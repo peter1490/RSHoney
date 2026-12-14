@@ -1,0 +1,80 @@
+# UNVERIFIED — not captured from a reference system
+#
+# A small Linux-like tree written by hand to exercise the filesystem in tests. Modes, owners,
+# sizes and link counts are plausible, not evidence. Real personas compile their manifest from a
+# capture of a reference system.
+rules:
+  flavor: unix
+  case_sensitive: true
+  dotdot: physical
+  max_component_len: 255
+  max_path_len: 4096
+  max_depth: 64
+  max_symlink_hops: 40
+  dir_link_count: subdirs_plus_two
+  block_size: 4096
+defaults:
+  file_mode: "0644"
+  dir_mode: "0755"
+  symlink_mode: "0777"
+  uid: 0
+  gid: 0
+  owner: root
+  group: root
+  mtime: "2024-02-11T08:15:00Z"
+  dir_size: 4096
+  first_inode: 2
+entries:
+  - { path: /etc, type: dir }
+  - path: /etc/passwd
+    type: file
+    content:
+      inline: "root:x:0:0:root:/root:/bin/bash\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\ndeploy:x:1000:1000::/home/deploy:/bin/bash\n"
+  - path: /etc/shadow
+    type: file
+    mode: "0640"
+    gid: 42
+    group: shadow
+    content: { inline: "root:$6$illustrative$notarealhash:19000:0:99999:7:::\n" }
+    honeytoken: { id: ht-shadow, kind: password_hash }
+  - { path: /etc/hostname, type: file, content: { inline: "web01\n" } }
+  - { path: /etc/loop1, type: symlink, target: loop2 }
+  - { path: /etc/loop2, type: symlink, target: loop1 }
+  - { path: /etc/escape, type: symlink, target: ../../../../../../../etc/passwd }
+  - { path: /tmp, type: dir, mode: "1777" }
+  - { path: /var/www, type: dir, uid: 33, gid: 33, owner: www-data, group: www-data }
+  - path: /var/www/html/index.html
+    type: file
+    uid: 33
+    gid: 33
+    owner: www-data
+    group: www-data
+    content: { inline: "<html><body>It works</body></html>\n" }
+  - path: /var/www/html/wp-config.php
+    type: file
+    uid: 33
+    gid: 33
+    owner: www-data
+    group: www-data
+    mode: "0640"
+    content: { generated: { provider: wp-config, params: { db_name: wordpress } } }
+    honeytoken: { id: ht-wpconfig, kind: db_password }
+  - { path: /var/www/html/uploads, type: dir, uid: 33, gid: 33, owner: www-data, group: www-data }
+  - { path: /var/www/current, type: symlink, target: /var/www/html }
+  - path: /var/backups/wordpress.sql
+    type: file
+    mode: "0600"
+    content:
+      blob: { sha256: 0b0c6ce93b3d796a3048348cab0f4e408b2e0ffabe13d67d8a7ce1d2c1ee6500, size: 78 }
+  - { path: /home/deploy, type: dir, uid: 1000, gid: 1000, owner: deploy, group: deploy, mode: "0750" }
+  - path: /home/deploy/.bash_history
+    type: file
+    uid: 1000
+    gid: 1000
+    owner: deploy
+    group: deploy
+    mode: "0600"
+    content: { inline: "ls -la\nmysql -u root -p\n" }
+  - { path: /home/deploy/empty, type: dir, uid: 1000, gid: 1000, owner: deploy, group: deploy }
+  - { path: /bin/bash, type: file, mode: "0755", content: { inline_base64: "f0VMRgIBAQAAAAAAAAAAAA==" } }
+  - { path: /bin/sh, type: symlink, target: bash }
