@@ -1,0 +1,280 @@
+# RSHoney default alert pack.
+#
+# Implements the severity model of docs/05 §6: one rule per bullet of each severity row, in
+# the order of the table. Field names follow docs/06 §2 and the rsh-core event schema; the
+# fields marked EXPECTED below are facts an upstream stage must set (see README.md,
+# "Fields the default pack expects").
+#
+# Exclusive groups keep one alert per event where §6 splits one behaviour across rows:
+#   exploit    — exposed assets (high) > product we run (medium) > product we do not run (low)
+#   credential — real user names (medium) > generic brute force (low)
+format: 1
+pack: rshoney-default
+version: 1
+description: "Severity model of docs/05 §6, one rule per bullet."
+rules:
+  # ---------------------------------------------------------------------------------------
+  # Critical
+  # ---------------------------------------------------------------------------------------
+  - id: crit.internal-decoy-interaction
+    version: 1
+    severity: critical
+    title: "Internal decoy {{rshoney.decoy.id}} touched by {{source.ip}}"
+    summary: >-
+      Interaction with internal decoy {{rshoney.decoy.id}} ({{rshoney.decoy.persona}}) from
+      {{source.ip}}: {{$count}} firing(s). Sessions: {{$entities.session}}. Accounts:
+      {{$entities.user}}.
+    description: >-
+      Any interaction with an internal decoy whose source is not a declared scanner. Internal
+      decoys are almost never noise (docs/05 §3 W3, docs/07 §3).
+    references: ["docs/05 §6 Critical 1", "docs/05 §3 W3"]
+    tags: [internal]
+    when:
+      all:
+        - { field: rshoney.decoy.exposure, eq: internal }
+        - { field: source.ip, exists: true }
+        - field: event.dataset
+          not_in: [rshoney.twin, rshoney.honeytoken, rshoney.triage, rshoney.containment, rshoney.alert]
+        - not:
+            any:
+              - { field: rshoney.attribution.source_class, eq: own_tooling }
+              - { field: rshoney.source.declared_scanner, eq: true } # EXPECTED (enrichment)
+    dedup: { by: [rshoney.decoy.id, source.ip] }
+    auto_close: 7d
+
+  - id: crit.honeytoken-production-use
+    version: 1
+    severity: critical
+    title: "Honeytoken {{rshoney.honeytoken.id}} used on production system {{rshoney.honeytoken.observed_system}}"
+    summary: >-
+      Token {{rshoney.honeytoken.id}} ({{rshoney.honeytoken.kind}}), planted on
+      {{rshoney.honeytoken.planted_decoy}} in session {{rshoney.honeytoken.planted_session}},
+      was used on {{rshoney.honeytoken.observed_system}} from {{source.ip}}.
+    references: ["docs/05 §6 Critical 2", "docs/05 §3 W3"]
+    tags: [honeytoken]
+    when:
+      all:
+        - { field: rshoney.honeytoken.action, eq: tripped }
+        - { field: rshoney.honeytoken.observed_on, eq: production }
+    dedup: { by: [rshoney.honeytoken.id, rshoney.honeytoken.observed_system] }
+    auto_close: 7d
+
+  - id: crit.credential-confirmed-valid
+    version: 1
+    severity: critical
+    title: "Credential tried on {{rshoney.decoy.id}} is valid for real account {{user.name}}"
+    summary: >-
+      An attempted credential for {{user.name}} from {{source.ip}} was confirmed valid by
+      credential intelligence. Sources so far: {{$entities.source}}.
+    references: ["docs/05 §6 Critical 3", "docs/05 §3 W2"]
+    tags: [credential]
+    when: { field: rshoney.credential.confirmed_valid, eq: true } # EXPECTED (credential intelligence)
+    dedup: { by: [user.name, user.domain] }
+    auto_close: 7d
+
+  - id: crit.novel-exploit-confirmed
+    version: 1
+    severity: critical
+    title: "Confirmed novel exploit on {{rshoney.decoy.profile}} (triage {{rshoney.triage.id}})"
+    summary: >-
+      Lab replay confirmed triage item {{rshoney.triage.id}} as a novel exploit. Decoys:
+      {{$entities.decoy}}. Sources: {{$entities.source}}.
+    references: ["docs/05 §6 Critical 4", "docs/05 §3 W7"]
+    tags: [novelty]
+    when: { field: rshoney.triage.status, eq: confirmed } # EXPECTED (novelty triage)
+    dedup: { by: [rshoney.triage.id] }
+    auto_close: 7d
+
+  - id: crit.containment-breach
+    version: 1
+    severity: critical
+    title: "Containment breach on {{rshoney.decoy.id}}"
+    summary: >-
+      Containment reported a breach on decoy {{rshoney.decoy.id}} (sensor
+      {{rshoney.sensor.id}}): {{rshoney.containment.detail}}.
+    references: ["docs/05 §6 Critical 5", "docs/07 §2"]
+    tags: [containment]
+    when: { field: rshoney.containment.breach, eq: true } # EXPECTED (containment monitor)
+    dedup: { by: ["rshoney.decoy.id || rshoney.sensor.id"] }
+    renotify: [5m, 15m, 1h]
+    auto_close: never
+
+  # ---------------------------------------------------------------------------------------
+  # High
+  # ---------------------------------------------------------------------------------------
+  - id: high.targeted-branded-decoy
+    version: 1
+    severity: high
+    title: "Targeted activity on branded decoy {{rshoney.decoy.id}} from {{source.ip}}"
+    summary: >-
+      Source class `targeted` on branded decoy {{rshoney.decoy.id}}: {{$count}} firing(s).
+      Users tried: {{$entities.user}}.
+    references: ["docs/05 §6 High 1", "docs/06 §4.4"]
+    tags: [branded, targeted]
+    when:
+      all:
+        - { field: rshoney.decoy.exposure, eq: external_branded }
+        - { field: rshoney.attribution.source_class, eq: targeted }
+    dedup: { by: ["rshoney.actor.id || source.ip", rshoney.decoy.id] }
+
+  - id: high.execution-then-manual
+    version: 1
+    severity: high
+    title: "Exploit reached execution, then manual activity ({{$group}})"
+    summary: >-
+      Execution stage followed by interactive activity within {{$window}}, same actor.
+      Vulnerabilities: {{$entities.vulnerability}}. Sessions: {{$entities.session}}.
+    references: ["docs/05 §6 High 2", "docs/06 §4.3"]
+    tags: [exploit, hands-on]
+    sequence:
+      ordered: true
+      within: 1d
+      by: ["rshoney.actor.id || source.ip"]
+      steps:
+        - name: execution
+          when: { field: rshoney.attribution.stage, eq: execution }
+        - name: manual
+          when:
+            any:
+              - { field: rshoney.attribution.stage, eq: interactive }
+              - all:
+                  - { field: event.dataset, eq: rshoney.command }
+                  - { field: rshoney.attribution.source_class, eq: hands_on_operator }
+
+  - id: high.new-malware-family
+    version: 1
+    severity: high
+    title: "Previously unseen malware family {{$values}}"
+    summary: >-
+      Family {{$values}} seen for the first time, artifact {{rshoney.artifact.id}} from
+      {{source.ip}} on {{rshoney.decoy.id}}.
+    references: ["docs/05 §6 High 3", "docs/06 §7"]
+    tags: [malware]
+    when: { field: rshoney.artifact.family, exists: true } # EXPECTED (malware pipeline)
+    first_seen: { value: rshoney.artifact.family, mode: new }
+
+  - id: high.exploit-exposed-assets
+    version: 1
+    severity: high
+    exclusive: exploit
+    title: "{{rshoney.attribution.vuln}} exploited; {{rshoney.estate.exposed_assets}} exposed asset(s) of ours"
+    summary: >-
+      Exploitation of {{rshoney.attribution.vuln}} (stage {{rshoney.attribution.stage}}) on
+      {{rshoney.decoy.profile}}. Sources: {{$entities.source}}. Decoys: {{$entities.decoy}}.
+    references: ["docs/05 §6 High 4", "docs/05 §3 W1"]
+    tags: [exploit, exposure]
+    when:
+      all:
+        - { field: rshoney.attribution.vuln, exists: true }
+        - { field: rshoney.attribution.stage, in: [trigger, payload_delivery, execution, interactive] }
+        - { field: rshoney.estate.exposed_assets, gte: 1 } # EXPECTED (exposure correlation)
+    dedup: { by: [rshoney.attribution.vuln] }
+
+  # ---------------------------------------------------------------------------------------
+  # Medium
+  # ---------------------------------------------------------------------------------------
+  - id: med.known-exploit-product-run
+    version: 1
+    severity: medium
+    exclusive: exploit
+    title: "Known exploit {{rshoney.attribution.vuln}} against a product we run"
+    summary: >-
+      {{$count}} attempt(s) on {{rshoney.decoy.profile}}. Sources: {{$entities.source}}.
+      Decoys: {{$entities.decoy}}.
+    references: ["docs/05 §6 Medium 1"]
+    tags: [exploit]
+    when:
+      all:
+        - { field: rshoney.attribution.vuln, exists: true }
+        - { field: rshoney.estate.product_run, eq: true } # EXPECTED (exposure correlation)
+    dedup: { by: [rshoney.attribution.vuln] }
+
+  - id: med.credential-real-usernames
+    version: 1
+    severity: medium
+    exclusive: credential
+    title: "Credential attack with real user names on {{rshoney.decoy.id}}"
+    summary: >-
+      {{$count}} attempt(s) using user names of real employees. Users: {{$entities.user}}.
+      Sources: {{$entities.source}}.
+    references: ["docs/05 §6 Medium 2", "docs/05 §3 W2"]
+    tags: [credential]
+    when:
+      all:
+        - { field: event.dataset, eq: rshoney.credential }
+        - { field: rshoney.credential.directory_match, eq: true } # EXPECTED (credential intelligence)
+    dedup: { by: [rshoney.decoy.id] }
+
+  - id: med.novel-candidate
+    version: 1
+    severity: medium
+    title: "New novel candidate awaiting triage on {{rshoney.decoy.profile}}"
+    summary: >-
+      Triage item {{rshoney.triage.id}} (novelty {{rshoney.novelty}}) from {{source.ip}}.
+    references: ["docs/05 §6 Medium 3", "docs/06 §5"]
+    tags: [novelty]
+    when: { field: rshoney.triage.status, eq: candidate } # EXPECTED (novelty triage)
+    dedup: { by: [rshoney.triage.id] }
+
+  # ---------------------------------------------------------------------------------------
+  # Low
+  # ---------------------------------------------------------------------------------------
+  - id: low.known-exploit-product-not-run
+    version: 1
+    severity: low
+    exclusive: exploit
+    title: "Known exploit {{rshoney.attribution.vuln}} against a product we do not run"
+    summary: "{{$count}} attempt(s). Sources: {{$entities.source}}."
+    references: ["docs/05 §6 Low 1"]
+    tags: [exploit]
+    when:
+      all:
+        - { field: rshoney.attribution.vuln, exists: true }
+        - not: { field: rshoney.estate.product_run, eq: true }
+    dedup: { by: [rshoney.attribution.vuln] }
+
+  - id: low.bruteforce-generic
+    version: 1
+    severity: low
+    exclusive: credential
+    title: "Brute force from {{source.ip}} on {{rshoney.decoy.id}}"
+    summary: "{{$count}} attempts in {{$window}} without real user names. Users: {{$entities.user}}."
+    references: ["docs/05 §6 Low 2"]
+    tags: [credential]
+    when:
+      all:
+        - { field: event.dataset, eq: rshoney.credential }
+        - not: { field: rshoney.credential.directory_match, eq: true }
+    threshold: { window: 10m, type: sliding, by: [source.ip, rshoney.decoy.id], gte: 10 }
+
+  # ---------------------------------------------------------------------------------------
+  # Informational
+  # ---------------------------------------------------------------------------------------
+  - id: info.commodity-scanning
+    version: 1
+    severity: informational
+    title: "Commodity scanning from {{source.ip}}"
+    summary: "{{$count}} event(s) across decoys {{$entities.decoy}}."
+    references: ["docs/05 §6 Informational 1", "docs/06 §4.4"]
+    tags: [noise]
+    when:
+      all:
+        - { field: rshoney.attribution.source_class, eq: commodity_bot }
+        - not: { field: rshoney.attribution.vuln, exists: true }
+        - { field: event.dataset, ne: rshoney.credential }
+    dedup: { by: [source.ip] }
+    renotify: never
+
+  - id: info.research-scanner
+    version: 1
+    severity: informational
+    title: "Known research scanner {{source.as.organization.name}} ({{source.ip}})"
+    summary: "{{$count}} event(s), collapsed. Sources: {{$entities.source}}."
+    references: ["docs/05 §6 Informational 2", "docs/06 §4.4"]
+    tags: [noise]
+    when:
+      any:
+        - { field: rshoney.attribution.source_class, eq: research_scanner }
+        - { field: rshoney.source.known_scanner, eq: true } # EXPECTED (enrichment)
+    dedup: { by: ["source.as.organization.name || source.ip"] }
+    renotify: never

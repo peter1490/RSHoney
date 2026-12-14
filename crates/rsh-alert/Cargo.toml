@@ -1,6 +1,6 @@
 [package]
 name = "rsh-alert"
-description = "RSHoney: rsh-alert"
+description = "RSHoney: alert rules, severity, deduplication, suppression and routing"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,19 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+hex = { workspace = true }
+regex = { workspace = true }
+rsh-base = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
 
 [lints]
 workspace = true

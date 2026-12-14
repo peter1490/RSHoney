@@ -1,0 +1,103 @@
+# Illustrative rules: one per rule kind, all disabled. They show the language (RULES.md) and
+# serve as starting points in the console; they are not part of the default severity model.
+format: 1
+pack: rshoney-examples
+version: 1
+description: "Illustrative examples of every rule kind (disabled)."
+rules:
+  - id: ex.distinct-usernames
+    version: 1
+    enabled: false
+    severity: low
+    title: "More than 5 distinct user names from {{source.ip}} on {{rshoney.decoy.id}} in 10 minutes"
+    summary: "{{$distinct}} distinct user names ({{$values}}) in {{$window}}."
+    when: { field: event.dataset, eq: rshoney.credential }
+    threshold:
+      window: 10m
+      type: sliding
+      by: [source.ip, rshoney.decoy.id]
+      distinct: user.name
+      gt: 5
+
+  - id: ex.hourly-volume
+    version: 1
+    enabled: false
+    severity: informational
+    title: "Volume spike on {{rshoney.decoy.id}}"
+    summary: "{{$count}} events in the hour bucket."
+    when: true
+    threshold: { window: 1h, type: tumbling, by: [rshoney.decoy.id], gte: 10000 }
+
+  - id: ex.trigger-then-credential
+    version: 1
+    enabled: false
+    severity: high
+    title: "Exploit trigger then credential use by {{$group}}"
+    summary: "Vulnerabilities {{$entities.vulnerability}}, users {{$entities.user}}, within {{$window}}."
+    sequence:
+      ordered: true
+      within: 1d
+      by: ["rshoney.actor.id || source.ip"]
+      steps:
+        - name: trigger
+          when: { field: rshoney.attribution.stage, eq: trigger }
+        - name: credential
+          when:
+            any:
+              - { field: rshoney.credential.result, eq: accepted }
+              - { field: rshoney.honeytoken.action, eq: tripped }
+
+  - id: ex.login-and-command-any-order
+    version: 1
+    enabled: false
+    severity: medium
+    title: "Login and command in session {{rshoney.session.id}}"
+    sequence:
+      ordered: false
+      within: 1h
+      by: [rshoney.session.id]
+      steps:
+        - name: login
+          when: { field: rshoney.credential.result, eq: accepted }
+        - name: command
+          when: { field: event.dataset, eq: rshoney.command }
+
+  - id: ex.decoy-silent
+    version: 1
+    enabled: false
+    severity: medium
+    title: "Decoy {{rshoney.decoy.id}} received nothing for {{$idle}}"
+    summary: "No traffic since the last event; check the sensor or a burn (docs/05 §3 W5)."
+    when: { field: rshoney.decoy.id, exists: true }
+    absence:
+      after: 6h
+      by: [rshoney.decoy.id]
+      expected: []
+    auto_close: 1h
+
+  - id: ex.new-vulnerability
+    version: 1
+    enabled: false
+    severity: medium
+    title: "Vulnerability {{$values}} seen for the first time on any decoy"
+    when: { field: rshoney.attribution.vuln, exists: true }
+    first_seen: { value: rshoney.attribution.vuln, mode: new }
+
+  - id: ex.source-class-change
+    version: 1
+    enabled: false
+    severity: low
+    title: "Source {{source.ip}} changed class: {{$values}}"
+    when: { field: rshoney.attribution.source_class, exists: true }
+    first_seen: { value: rshoney.attribution.source_class, by: [source.ip], mode: change }
+
+  - id: ex.internal-scan-cidr
+    version: 1
+    enabled: false
+    severity: high
+    title: "Store network host {{source.ip}} probing {{destination.port}}"
+    when:
+      all:
+        - { field: source.ip, cidr: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16] }
+        - { field: url.path, regex: "(?i)(\\.\\./|%2e%2e)" }
+        - { field: rshoney.novelty, gte: 0.8 }
