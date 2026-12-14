@@ -1,6 +1,6 @@
 [package]
 name = "rsh-bus"
-description = "RSHoney: rsh-bus"
+description = "RSHoney: event transport between the honeyfarm and the data platform (JetStream, in-memory, store-and-forward spool, key-value)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,23 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rsh-base = { workspace = true }
+async-nats = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+crc32fast = "1.5.6"
+
+[dev-dependencies]
+proptest = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true
