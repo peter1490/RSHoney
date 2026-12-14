@@ -1,0 +1,218 @@
+//! Capture rig: runs a probe set against a target N times under a labelled condition and stores
+//! the result as a capture directory.
+
+pub mod model;
+pub mod rig;
+pub mod store;
+pub mod tls;
+pub mod view;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rsh_base::Env;
+
+use crate::capture::model::{
+    BlobRef, CAPTURE_SCHEMA, ClientSetup, Condition, CorpusRef, Manifest, ProbeInfo, WireRecord,
+};
+use crate::capture::rig::{RawRun, RigConfig, RunIds, run_probe};
+use crate::capture::store::CaptureWriter;
+use crate::corpus::ProbeSet;
+use crate::error::LabError;
+use crate::target::TargetDef;
+
+/// Options of one capture.
+#[derive(Clone, Debug)]
+pub struct CaptureOptions {
+    /// Repetitions of every probe (round-robin: rep 0 of every probe, then rep 1…).
+    pub reps: u32,
+    /// Pause between two probe runs.
+    pub interval_ms: u64,
+    pub condition: Condition,
+    /// Only these probe ids (all when empty).
+    pub probes: Vec<String>,
+    /// Only probes carrying one of these tags (all when empty).
+    pub tags: Vec<String>,
+    pub rig: RigConfig,
+    /// Capture id; generated when `None`.
+    pub capture_id: Option<String>,
+}
+
+impl CaptureOptions {
+    /// Defaults with the given condition.
+    pub fn new(condition: Condition) -> Self {
+        Self {
+            reps: 5,
+            interval_ms: 0,
+            condition,
+            probes: Vec::new(),
+            tags: Vec::new(),
+            rig: RigConfig::default(),
+            capture_id: None,
+        }
+    }
+}
+
+fn sanitize(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// `<ref>-<variant>-<label>-<UTC time>-<random>`.
+pub fn new_capture_id(target: &TargetDef, cond: &Condition, env: &dyn Env) -> String {
+    let secs = rsh_base::unix_seconds(env);
+    let stamp = time::OffsetDateTime::from_unix_timestamp(i64::try_from(secs).unwrap_or(0))
+        .ok()
+        .map(|t| {
+            format!(
+                "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+                t.year(),
+                u8::from(t.month()),
+                t.day(),
+                t.hour(),
+                t.minute(),
+                t.second()
+            )
+        })
+        .unwrap_or_else(|| "00000000T000000Z".into());
+    let rnd: [u8; 2] = rsh_base::random_array(env);
+    sanitize(&format!(
+        "{}-{}-{}-{}-{}",
+        target.ref_id,
+        target.variant,
+        cond.label,
+        stamp,
+        hex::encode(rnd)
+    ))
+}
+
+fn rfc3339(env: &dyn Env) -> String {
+    let secs = rsh_base::unix_seconds(env);
+    time::OffsetDateTime::from_unix_timestamp(i64::try_from(secs).unwrap_or(0))
+        .ok()
+        .and_then(|t| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_default()
+}
+
+/// Summary of a probe for the manifest.
+pub fn probe_info(p: &crate::corpus::Probe) -> ProbeInfo {
+    ProbeInfo {
+        id: p.id.clone(),
+        tags: p.tags.clone(),
+        route_class: p.route_class(),
+        transport: p.transport,
+        service: p.service.clone(),
+        recv_steps: p.recv_steps(),
+    }
+}
+
+/// Stores the bytes of a raw run and writes its record.
+pub fn store_run(w: &mut CaptureWriter, mut raw: RawRun) -> Result<(), LabError> {
+    raw.run.tx = w.put_blob(&raw.tx)?;
+    raw.run.rx = w.put_blob(&raw.rx)?;
+    for (rec, certs) in raw.run.tls.iter_mut().zip(raw.certs.iter()) {
+        let mut refs: Vec<BlobRef> = Vec::new();
+        for c in certs {
+            refs.push(w.put_blob(c)?);
+        }
+        rec.certs = refs;
+    }
+    if let Some((tx, rx, events)) = raw.wire.take() {
+        raw.run.wire = Some(WireRecord {
+            tx: w.put_blob(&tx)?,
+            rx: w.put_blob(&rx)?,
+            events,
+        });
+    }
+    w.write_run(&raw.run)
+}
+
+/// Runs `set` against `target` and writes `<out_root>/<capture_id>/`. Returns that directory.
+pub async fn capture(
+    set: &ProbeSet,
+    target: &TargetDef,
+    opts: &CaptureOptions,
+    env: Arc<dyn Env>,
+    out_root: &Path,
+) -> Result<PathBuf, LabError> {
+    if opts.reps == 0 {
+        return Err(LabError::Invalid("reps must be at least 1".into()));
+    }
+    let selected: Vec<_> = set
+        .probes
+        .iter()
+        .filter(|p| opts.probes.is_empty() || opts.probes.contains(&p.id))
+        .filter(|p| opts.tags.is_empty() || p.tags.iter().any(|t| opts.tags.contains(t)))
+        .collect();
+    if selected.is_empty() {
+        return Err(LabError::Invalid("no probe selected".into()));
+    }
+    let capture_id = opts
+        .capture_id
+        .clone()
+        .unwrap_or_else(|| new_capture_id(target, &opts.condition, env.as_ref()));
+    let manifest = Manifest {
+        schema: CAPTURE_SCHEMA.to_owned(),
+        capture_id: capture_id.clone(),
+        created_at: rfc3339(env.as_ref()),
+        tool: format!("rsh-lab {}", env!("CARGO_PKG_VERSION")),
+        condition: opts.condition.clone(),
+        target: target.clone(),
+        corpus: CorpusRef {
+            set: set.set.clone(),
+            version: set.version,
+            sha256: set.sha256.clone(),
+        },
+        reps: opts.reps,
+        interval_ms: opts.interval_ms,
+        client: ClientSetup {
+            bind: opts.rig.bind,
+            tls: opts.rig.tls.clone(),
+        },
+        probes: Vec::new(),
+        skipped: Vec::new(),
+        runs: 0,
+    };
+    let mut runnable = Vec::new();
+    let mut w = CaptureWriter::create(out_root, manifest)?;
+    for p in selected {
+        if target.service(&p.service).is_none() {
+            w.skip(
+                &p.id,
+                &format!("service {:?} not in target definition", p.service),
+            );
+        } else {
+            runnable.push(p);
+        }
+    }
+    let mut seq = 0u64;
+    for rep in 0..opts.reps {
+        for p in &runnable {
+            let ids = RunIds {
+                capture_id: capture_id.clone(),
+                seq,
+                rep,
+            };
+            let raw = run_probe(p, &set.set, target, &opts.rig, env.clone(), &ids).await;
+            tracing::debug!(probe = %p.id, rep, outcome = ?raw.run.outcome.kind, "probe run");
+            store_run(&mut w, raw)?;
+            seq += 1;
+            if opts.interval_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(opts.interval_ms)).await;
+            }
+        }
+    }
+    w.set_probes(runnable.iter().map(|p| probe_info(p)).collect());
+    w.finish()
+}
