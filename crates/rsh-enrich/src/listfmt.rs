@@ -1,0 +1,581 @@
+//! Text list formats, merging, and allow-list overlap reports.
+//!
+//! Accepted line forms (one entry per line; anything after `#`, `;` or `//` is a comment;
+//! fields after the first whitespace or comma are ignored):
+//!
+//! * a prefix, `192.0.2.0/24` or `2001:db8::/32` (host bits are cleared, with a warning);
+//! * a bare address, `192.0.2.7` (a /32 or /128);
+//! * an inclusive range, `192.0.2.10-192.0.2.20` (split into prefixes);
+//! * an autonomous system, `AS64500` or `ASN64500` (any case); a bare number only in
+//!   [`ListFormat::Asn`] lists.
+//!
+//! Parsing never fails as a whole: bad lines are reported in [`ParseReport::issues`] and
+//! skipped, and limits bound memory on hostile or corrupted input.
+
+use std::borrow::Cow;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use ipnet::{IpNet, Ipv4Subnets, Ipv6Subnets};
+use serde::{Deserialize, Serialize};
+
+use crate::lists::{ListClass, ListEngine, ListError, ListMeta, NetList};
+
+/// How to read bare numbers in a list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListFormat {
+    /// Prefixes, addresses, ranges and `AS`-prefixed numbers.
+    #[default]
+    Auto,
+    /// As [`ListFormat::Auto`], and a bare number is an autonomous-system number.
+    Asn,
+}
+
+/// Bounds applied while parsing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParseLimits {
+    /// Lines longer than this are skipped.
+    pub max_line_len: usize,
+    /// Parsing stops after this many entries (prefixes plus ASNs).
+    pub max_entries: usize,
+    /// At most this many issues are kept in the report (all are counted).
+    pub max_issues: usize,
+    /// At most this many prefixes are produced from one range line.
+    pub max_prefixes_per_range: usize,
+}
+
+impl Default for ParseLimits {
+    fn default() -> Self {
+        Self {
+            max_line_len: 4096,
+            max_entries: 20_000_000,
+            max_issues: 100,
+            max_prefixes_per_range: 256,
+        }
+    }
+}
+
+/// What was wrong with a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueKind {
+    /// Not a prefix, address, range or ASN.
+    Invalid,
+    /// Host bits were set; the prefix was truncated to its network.
+    HostBitsCleared,
+    /// The line exceeded [`ParseLimits::max_line_len`].
+    LineTooLong,
+    /// The range produced more prefixes than [`ParseLimits::max_prefixes_per_range`].
+    RangeTooWide,
+    /// [`ParseLimits::max_entries`] was reached; the rest of the input was ignored.
+    EntryLimitReached,
+}
+
+/// One problem found while parsing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParseIssue {
+    /// 1-based line number.
+    pub line: usize,
+    pub kind: IssueKind,
+    /// The offending text, escaped and shortened.
+    pub text: String,
+}
+
+/// Result of parsing a list.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParseReport {
+    pub prefixes: Vec<IpNet>,
+    pub asns: Vec<u32>,
+    /// Lines read (including comments and blanks).
+    pub lines: usize,
+    /// Total number of issues (only the first [`ParseLimits::max_issues`] are kept).
+    pub issue_count: usize,
+    pub issues: Vec<ParseIssue>,
+    /// True when [`ParseLimits::max_entries`] stopped the parse.
+    pub truncated: bool,
+}
+
+impl ParseReport {
+    fn issue(&mut self, limits: &ParseLimits, line: usize, kind: IssueKind, text: &str) {
+        self.issue_count = self.issue_count.saturating_add(1);
+        if self.issues.len() < limits.max_issues {
+            self.issues.push(ParseIssue {
+                line,
+                kind,
+                text: shorten(text, 120),
+            });
+        }
+    }
+
+    fn entries(&self) -> usize {
+        self.prefixes.len().saturating_add(self.asns.len())
+    }
+}
+
+/// Escapes control characters and cuts `s` to at most `max` characters.
+pub(crate) fn shorten(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (count, c) in s.chars().enumerate() {
+        if count >= max {
+            out.push('…');
+            break;
+        }
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Strips comments and returns the entry of a line: its first field, or `a-b` when the
+/// line is a range written with spaces around the dash.
+fn first_field(line: &str) -> Cow<'_, str> {
+    let mut end = line.len();
+    for marker in ["#", ";", "//"] {
+        if let Some(i) = line.find(marker) {
+            end = end.min(i);
+        }
+    }
+    let content = line.get(..end).unwrap_or("");
+    let mut tokens = content
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty());
+    let first = tokens.next().unwrap_or("");
+    match (tokens.next(), tokens.next()) {
+        (Some("-"), Some(last)) => Cow::Owned(format!("{first}-{last}")),
+        _ => Cow::Borrowed(first),
+    }
+}
+
+fn parse_asn(token: &str, bare_ok: bool) -> Option<u32> {
+    let lower = token.to_ascii_lowercase();
+    let digits = if let Some(rest) = lower.strip_prefix("asn") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("as") {
+        rest
+    } else if bare_ok {
+        lower.as_str()
+    } else {
+        return None;
+    };
+    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+enum Parsed {
+    Net(IpNet, bool),
+    Range(Vec<IpNet>),
+    RangeTooWide,
+    Asn(u32),
+}
+
+fn parse_range(a: &str, b: &str, max: usize) -> Option<Parsed> {
+    let a: IpAddr = a.trim().parse().ok()?;
+    let b: IpAddr = b.trim().parse().ok()?;
+    let nets: Vec<IpNet> = match (a, b) {
+        (IpAddr::V4(a), IpAddr::V4(b)) if a <= b => Ipv4Subnets::new(a, b, 0)
+            .take(max.saturating_add(1))
+            .map(IpNet::V4)
+            .collect(),
+        (IpAddr::V6(a), IpAddr::V6(b)) if a <= b => Ipv6Subnets::new(a, b, 0)
+            .take(max.saturating_add(1))
+            .map(IpNet::V6)
+            .collect(),
+        _ => return None,
+    };
+    if nets.len() > max {
+        Some(Parsed::RangeTooWide)
+    } else {
+        Some(Parsed::Range(nets))
+    }
+}
+
+fn parse_token(token: &str, format: ListFormat, limits: &ParseLimits) -> Option<Parsed> {
+    if let Some(asn) = parse_asn(token, format == ListFormat::Asn) {
+        return Some(Parsed::Asn(asn));
+    }
+    if let Some((a, b)) = token.split_once('-') {
+        return parse_range(a, b, limits.max_prefixes_per_range);
+    }
+    if token.contains('/') {
+        let net: IpNet = token.parse().ok()?;
+        let trunc = net.trunc();
+        return Some(Parsed::Net(trunc, trunc != net));
+    }
+    let ip: IpAddr = token.parse().ok()?;
+    Some(Parsed::Net(IpNet::from(ip), false))
+}
+
+/// Parses a text list. Never panics; see the module documentation for accepted forms.
+pub fn parse_list(text: &str, format: ListFormat, limits: &ParseLimits) -> ParseReport {
+    let mut report = ParseReport::default();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for (i, line) in text.lines().enumerate() {
+        let lineno = i.saturating_add(1);
+        report.lines = lineno;
+        if line.len() > limits.max_line_len {
+            report.issue(limits, lineno, IssueKind::LineTooLong, line);
+            continue;
+        }
+        let token = first_field(line);
+        let token = token.as_ref();
+        if token.is_empty() {
+            continue;
+        }
+        if report.entries() >= limits.max_entries {
+            report.truncated = true;
+            report.issue(limits, lineno, IssueKind::EntryLimitReached, token);
+            break;
+        }
+        match parse_token(token, format, limits) {
+            Some(Parsed::Net(net, cleared)) => {
+                if cleared {
+                    report.issue(limits, lineno, IssueKind::HostBitsCleared, token);
+                }
+                report.prefixes.push(net);
+            }
+            Some(Parsed::Range(nets)) => {
+                let room = limits.max_entries.saturating_sub(report.entries());
+                if nets.len() > room {
+                    report.truncated = true;
+                    report.prefixes.extend(nets.into_iter().take(room));
+                    report.issue(limits, lineno, IssueKind::EntryLimitReached, token);
+                    break;
+                }
+                report.prefixes.extend(nets);
+            }
+            Some(Parsed::RangeTooWide) => {
+                report.issue(limits, lineno, IssueKind::RangeTooWide, token);
+            }
+            Some(Parsed::Asn(asn)) => report.asns.push(asn),
+            None => report.issue(limits, lineno, IssueKind::Invalid, token),
+        }
+    }
+    report
+}
+
+/// Sorts, deduplicates and merges prefixes: contained prefixes are dropped and adjacent ones
+/// joined, giving the smallest equivalent set. IPv4-mapped IPv6 prefixes become IPv4.
+pub fn aggregate(prefixes: &[IpNet]) -> Vec<IpNet> {
+    let canonical: Vec<IpNet> = prefixes
+        .iter()
+        .map(|p| crate::prefix::canonical_net(*p))
+        .collect();
+    IpNet::aggregate(&canonical)
+}
+
+/// Merges several lists' contents into one aggregated set of prefixes and sorted, unique ASNs.
+pub fn merge<'a, I>(parts: I) -> (Vec<IpNet>, Vec<u32>)
+where
+    I: IntoIterator<Item = (&'a [IpNet], &'a [u32])>,
+{
+    let mut prefixes = Vec::new();
+    let mut asns = Vec::new();
+    for (p, a) in parts {
+        prefixes.extend_from_slice(p);
+        asns.extend_from_slice(a);
+    }
+    asns.sort_unstable();
+    asns.dedup();
+    (aggregate(&prefixes), asns)
+}
+
+/// How a block candidate relates to an exempt prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlapRelation {
+    /// Same prefix.
+    Equal,
+    /// The candidate lies inside the exempt prefix: it must not be published.
+    CandidateInsideExempt,
+    /// The exempt prefix lies inside the candidate: publish only what remains, or nothing.
+    ExemptInsideCandidate,
+}
+
+/// One overlap between a block candidate and an exempt list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Overlap {
+    pub candidate: IpNet,
+    pub exempt_prefix: IpNet,
+    pub list: String,
+    pub class: ListClass,
+    pub reason: Option<String>,
+    pub relation: OverlapRelation,
+}
+
+/// Reports overlaps between block candidates and lists of the given classes (typically
+/// [`ListClass::is_block_exempt`] classes, or only [`ListClass::Allow`]). At most
+/// `limit_per_candidate` overlaps are reported per candidate.
+///
+/// Only prefix lists are compared; ASN entries need an ASN database and are not covered.
+pub fn overlaps(
+    engine: &ListEngine,
+    candidates: &[IpNet],
+    classes: &[ListClass],
+    limit_per_candidate: usize,
+) -> Vec<Overlap> {
+    let mut out = Vec::new();
+    for cand in candidates {
+        let cand = crate::prefix::canonical_net(*cand);
+        for (prefix, meta) in engine.overlapping(cand, classes, limit_per_candidate) {
+            let relation = if prefix == cand {
+                OverlapRelation::Equal
+            } else if prefix.contains(&cand) {
+                OverlapRelation::CandidateInsideExempt
+            } else {
+                OverlapRelation::ExemptInsideCandidate
+            };
+            out.push(Overlap {
+                candidate: cand,
+                exempt_prefix: prefix,
+                list: meta.name,
+                class: meta.class,
+                reason: meta.reason,
+                relation,
+            });
+        }
+    }
+    out
+}
+
+/// Every class that exempts an address from blocking feeds.
+pub fn block_exempt_classes() -> Vec<ListClass> {
+    vec![
+        ListClass::Allow,
+        ListClass::ResearchScanner,
+        ListClass::Cdn,
+        ListClass::SharedEgress,
+        ListClass::OwnNetwork,
+        ListClass::OwnTooling,
+        ListClass::Internal,
+    ]
+}
+
+/// A list read from a file, as described in configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSource {
+    #[serde(flatten)]
+    pub meta: ListMeta,
+    pub path: PathBuf,
+    #[serde(default)]
+    pub format: ListFormat,
+    /// Files larger than this are refused.
+    #[serde(default = "default_max_list_bytes")]
+    pub max_bytes: u64,
+}
+
+fn default_max_list_bytes() -> u64 {
+    512 * 1024 * 1024
+}
+
+/// Reads and parses a list file. When the configuration gives no `updated_at`, the file's
+/// modification time is used as the list's freshness. Invalid UTF-8 is replaced, not fatal.
+pub fn load_list(
+    source: &ListSource,
+    limits: &ParseLimits,
+) -> Result<(NetList, ParseReport), ListError> {
+    let read_err = |e: std::io::Error| ListError::Read {
+        name: source.meta.name.clone(),
+        reason: e.to_string(),
+    };
+    let md = std::fs::metadata(&source.path).map_err(read_err)?;
+    if md.len() > source.max_bytes {
+        return Err(ListError::TooLarge {
+            name: source.meta.name.clone(),
+            limit: source.max_bytes,
+        });
+    }
+    let bytes = read_bounded(&source.path, source.max_bytes).map_err(read_err)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let report = parse_list(&text, source.format, limits);
+    let mut meta = source.meta.clone();
+    if meta.updated_at.is_none() {
+        meta.updated_at = md.modified().ok().map(crate::timeutil::to_offset);
+    }
+    let list = NetList {
+        meta,
+        prefixes: report.prefixes.clone(),
+        asns: report.asns.clone(),
+    };
+    Ok((list, report))
+}
+
+fn read_bounded(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Convenience: parse a list from text with a name, source and class.
+pub fn list_from_text(
+    meta: ListMeta,
+    text: &str,
+    format: ListFormat,
+    limits: &ParseLimits,
+) -> (NetList, ParseReport) {
+    let report = parse_list(text, format, limits);
+    (
+        NetList {
+            meta,
+            prefixes: report.prefixes.clone(),
+            asns: report.asns.clone(),
+        },
+        report,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> IpNet {
+        s.parse().expect("prefix")
+    }
+
+    #[test]
+    fn parses_common_forms() {
+        let text = "\u{feff}# header comment\n\
+            192.0.2.0/24 ; SBL-like trailing comment\n\
+            198.51.100.7\n\
+            2001:db8::/32 # v6\n\
+            203.0.113.10-203.0.113.13\n\
+            203.0.113.64 - 203.0.113.127\n\
+            AS64500\n\
+            asn64501, Example\n\
+            10.1.2.3/8\n\
+            \n\
+            garbage here\n\
+            1.2.3.4/33\n\
+            64502\n";
+        let r = parse_list(text, ListFormat::Auto, &ParseLimits::default());
+        assert_eq!(
+            r.prefixes,
+            vec![
+                p("192.0.2.0/24"),
+                p("198.51.100.7/32"),
+                p("2001:db8::/32"),
+                p("203.0.113.10/31"),
+                p("203.0.113.12/31"),
+                p("203.0.113.64/26"),
+                p("10.0.0.0/8"),
+            ]
+        );
+        assert_eq!(r.asns, vec![64500, 64501]);
+        let kinds: Vec<IssueKind> = r.issues.iter().map(|i| i.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                IssueKind::HostBitsCleared,
+                IssueKind::Invalid,
+                IssueKind::Invalid,
+                IssueKind::Invalid
+            ]
+        );
+        assert_eq!(r.issues[1].line, 11);
+        let asn = parse_list("64502\nAS1\n", ListFormat::Asn, &ParseLimits::default());
+        assert_eq!(asn.asns, vec![64502, 1]);
+    }
+
+    #[test]
+    fn limits_are_enforced() {
+        let limits = ParseLimits {
+            max_line_len: 30,
+            max_entries: 2,
+            max_issues: 1,
+            max_prefixes_per_range: 4,
+        };
+        let r = parse_list(
+            "0.0.0.1-255.255.255.254\n192.0.2.1 this line is far too long to keep\n1.1.1.1\n2.2.2.2\n3.3.3.3\n",
+            ListFormat::Auto,
+            &limits,
+        );
+        assert_eq!(r.prefixes.len(), 2);
+        assert!(r.truncated);
+        assert_eq!(r.issue_count, 3);
+        assert_eq!(r.issues.len(), 1);
+        assert_eq!(r.issues[0].kind, IssueKind::RangeTooWide);
+    }
+
+    #[test]
+    fn aggregate_merges_adjacent_and_contained() {
+        let merged = aggregate(&[
+            p("192.0.2.0/25"),
+            p("192.0.2.128/25"),
+            p("192.0.2.7/32"),
+            p("::ffff:198.51.100.0/120"),
+            p("198.51.100.0/24"),
+        ]);
+        assert_eq!(merged, vec![p("192.0.2.0/24"), p("198.51.100.0/24")]);
+        let (prefixes, asns) = merge([
+            (&[p("10.0.0.0/9")][..], &[3u32, 1][..]),
+            (&[p("10.128.0.0/9")][..], &[1u32][..]),
+        ]);
+        assert_eq!(prefixes, vec![p("10.0.0.0/8")]);
+        assert_eq!(asns, vec![1, 3]);
+    }
+
+    #[test]
+    fn overlap_report() {
+        let mut allow = crate::lists::ListMeta {
+            name: "allow-partners".into(),
+            source: "test".into(),
+            class: ListClass::Allow,
+            updated_at: None,
+            label: None,
+            reason: Some("partner VPN".into()),
+        };
+        let engine = ListEngine::build(vec![
+            NetList {
+                meta: allow.clone(),
+                prefixes: vec![p("198.51.100.0/24"), p("192.0.2.16/28")],
+                asns: vec![],
+            },
+            NetList {
+                meta: {
+                    allow.name = "cdn".into();
+                    allow.class = ListClass::Cdn;
+                    allow.reason = None;
+                    allow
+                },
+                prefixes: vec![p("203.0.113.0/24")],
+                asns: vec![],
+            },
+        ])
+        .expect("engine");
+        let cands = [
+            p("198.51.100.9/32"),
+            p("192.0.2.0/24"),
+            p("203.0.113.0/24"),
+            p("8.8.8.8/32"),
+        ];
+        let only_allow = overlaps(&engine, &cands, &[ListClass::Allow], 10);
+        assert_eq!(only_allow.len(), 2);
+        assert_eq!(
+            only_allow[0].relation,
+            OverlapRelation::CandidateInsideExempt
+        );
+        assert_eq!(only_allow[0].reason.as_deref(), Some("partner VPN"));
+        assert_eq!(
+            only_allow[1].relation,
+            OverlapRelation::ExemptInsideCandidate
+        );
+        let all = overlaps(&engine, &cands, &block_exempt_classes(), 10);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[2].relation, OverlapRelation::Equal);
+        assert_eq!(all[2].class, ListClass::Cdn);
+    }
+
+    #[test]
+    fn shorten_escapes_controls() {
+        assert_eq!(shorten("a\u{0}b", 10), "a\\u{0}b");
+        assert_eq!(shorten("abcdef", 3), "abc…");
+    }
+}
