@@ -1,0 +1,16 @@
+HTTP/1.1 200 OK
+Date: Sun, 01 Mar 2026 12:00:00 GMT
+Server: DemoGateway
+content-type: text/html; charset=utf-8
+Last-Modified: Thu, 01 Jan 2026 00:00:00 GMT
+ETag: "a28512425e168660"
+Set-Cookie: SID=7c2ba16e19bce068f758fddf09af7d8c; Path=/; Secure; HttpOnly
+Content-Length: 336
+
+<!-- UNVERIFIED — not captured from a reference system -->
+<!DOCTYPE html>
+<html><head><title>Demo Gateway - gw-edge-01</title></head>
+<body><form method="post" action="/api/login">
+<input type="hidden" name="csrf" value="yJX679pPGGLS1N5wLsVXSAGO">
+<input name="username"><input name="password" type="password">
+</form></body></html>

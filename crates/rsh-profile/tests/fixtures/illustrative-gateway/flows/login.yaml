@@ -1,0 +1,40 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Login state per actor: five failures lock the actor out for five minutes.
+id: login
+scope: actor
+initial: anonymous
+ttl_secs: 86400
+vars:
+  failures: { int: 0 }
+  user: { text: "" }
+states:
+  anonymous: {}
+  authenticated:
+    expires_after_secs: 1800
+    then: anonymous
+    reset_on_expiry: [user]
+  locked:
+    expires_after_secs: 300
+    then: anonymous
+    reset_on_expiry: [failures]
+transitions:
+  - on: success
+    from: [anonymous]
+    to: authenticated
+    actions:
+      - reset: failures
+      - set: { var: user, value: "${auth.username}" }
+  - on: failure
+    from: [anonymous]
+    guard: { flow_var: { flow: login, var: failures, int: { min: 4 } } }
+    to: locked
+    actions:
+      - incr: { var: failures }
+  - on: failure
+    from: [anonymous]
+    actions:
+      - incr: { var: failures }
+  - on: logout
+    to: anonymous
+    actions: [reset_all]

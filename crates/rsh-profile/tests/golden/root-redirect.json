@@ -1,0 +1,64 @@
+{
+  "answer": {
+    "message": {
+      "http": {
+        "status_line": "HTTP/1.1 302 Found",
+        "status_code": 302,
+        "headers": [
+          {
+            "pair": {
+              "name": "Date",
+              "separator": ": ",
+              "value": "Sun, 01 Mar 2026 12:00:00 GMT"
+            }
+          },
+          {
+            "pair": {
+              "name": "Server",
+              "separator": ": ",
+              "value": "DemoGateway"
+            }
+          },
+          {
+            "pair": {
+              "name": "Location",
+              "separator": ": ",
+              "value": "/login.html"
+            }
+          },
+          {
+            "pair": {
+              "name": "Content-Length",
+              "separator": ": ",
+              "value": "0"
+            }
+          }
+        ],
+        "line_ending": "crlf",
+        "body": "",
+        "framing": "content_length"
+      }
+    },
+    "connection": "keep_alive",
+    "delay": {
+      "secs": 0,
+      "nanos": 800000
+    },
+    "annotations": {
+      "profile": "illustrative-gateway",
+      "route_id": "root-redirect",
+      "source": "exact",
+      "tier": "exact",
+      "layer": "webserver",
+      "params": [],
+      "vuln": null,
+      "signature": null,
+      "handoff": null,
+      "honeytokens": [],
+      "state_changes": [],
+      "credentials": [],
+      "handler": null,
+      "evidence": "capture-illustrative-1#3"
+    }
+  }
+}

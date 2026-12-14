@@ -1,0 +1,6 @@
+HTTP/1.1 200 OK
+Content-Type: application/javascript
+Content-Length: 52
+
+/* app-main */
+window.build = "4.2.1 (build 1187)";

@@ -1,0 +1,52 @@
+{
+  "answer": {
+    "message": {
+      "http": {
+        "status_line": "HTTP/1.1 200 OK",
+        "status_code": 200,
+        "headers": [
+          {
+            "pair": {
+              "name": "Content-Type",
+              "separator": ": ",
+              "value": "image/x-icon"
+            }
+          },
+          {
+            "pair": {
+              "name": "Content-Length",
+              "separator": ": ",
+              "value": "58"
+            }
+          }
+        ],
+        "line_ending": "crlf",
+        "body": {
+          "hex": "554e564552494649454420e28094206e6f742063617074757265642066726f6d2061207265666572656e63652073797374656d0a000102feff80"
+        },
+        "framing": "content_length"
+      }
+    },
+    "connection": "keep_alive",
+    "delay": {
+      "secs": 0,
+      "nanos": 800000
+    },
+    "annotations": {
+      "profile": "illustrative-gateway",
+      "route_id": "favicon",
+      "source": "exact",
+      "tier": "exact",
+      "layer": "webserver",
+      "params": [],
+      "vuln": null,
+      "signature": null,
+      "handoff": null,
+      "honeytokens": [],
+      "state_changes": [],
+      "credentials": [],
+      "handler": null,
+      "evidence": null
+    }
+  }
+}

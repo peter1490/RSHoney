@@ -1,0 +1,807 @@
+//! Compiled matchers and conditions.
+
+use std::collections::HashMap;
+
+use regex::bytes::{Regex, RegexBuilder};
+use rsh_base::ConnInfo;
+
+use crate::request::{RequestParts, normalise};
+use crate::spec::{
+    AuthStateSpec, BytesMatchSpec, ConditionSpec, FieldFromSpec, NormaliseSpec, OccurrenceSpec,
+    OrderModeSpec, RangeSpec,
+};
+use crate::state::{FlowInstance, FlowValue};
+use crate::template::FlowNames;
+
+/// Inclusive range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Range {
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+}
+
+impl From<&RangeSpec> for Range {
+    fn from(r: &RangeSpec) -> Self {
+        Self {
+            min: r.min,
+            max: r.max,
+        }
+    }
+}
+
+impl Range {
+    pub(crate) fn contains(&self, v: i64) -> bool {
+        self.min.is_none_or(|m| v >= m) && self.max.is_none_or(|m| v <= m)
+    }
+
+    pub(crate) fn contains_len(&self, n: usize) -> bool {
+        self.contains(i64::try_from(n).unwrap_or(i64::MAX))
+    }
+
+    pub(crate) fn contains_u64(&self, n: u64) -> bool {
+        self.contains(i64::try_from(n).unwrap_or(i64::MAX))
+    }
+}
+
+/// A compiled [`BytesMatchSpec`].
+#[derive(Clone, Debug)]
+pub(crate) struct BytesMatcher {
+    normalise: Vec<NormaliseSpec>,
+    ci: bool,
+    equals: Option<Vec<u8>>,
+    one_of: Vec<Vec<u8>>,
+    prefix: Option<Vec<u8>>,
+    suffix: Option<Vec<u8>>,
+    contains: Option<Vec<u8>>,
+    regex: Option<Regex>,
+    length: Option<Range>,
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+}
+
+impl BytesMatcher {
+    pub(crate) fn compile(spec: &BytesMatchSpec, regex_limit: usize) -> Result<Self, String> {
+        let fold = |v: &[u8]| {
+            if spec.case_insensitive {
+                v.to_ascii_lowercase()
+            } else {
+                v.to_vec()
+            }
+        };
+        let regex = match &spec.regex {
+            Some(r) => Some(
+                RegexBuilder::new(r)
+                    .case_insensitive(spec.case_insensitive)
+                    .size_limit(regex_limit)
+                    .dfa_size_limit(regex_limit)
+                    .build()
+                    .map_err(|e| format!("invalid regex: {e}"))?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            normalise: spec.normalise.clone(),
+            ci: spec.case_insensitive,
+            equals: spec.equals.as_ref().map(|l| fold(l.as_bytes())),
+            one_of: spec
+                .one_of
+                .iter()
+                .flatten()
+                .map(|l| fold(l.as_bytes()))
+                .collect(),
+            prefix: spec.prefix.as_ref().map(|l| fold(l.as_bytes())),
+            suffix: spec.suffix.as_ref().map(|l| fold(l.as_bytes())),
+            contains: spec.contains.as_ref().map(|l| fold(l.as_bytes())),
+            regex,
+            length: spec.length.as_ref().map(Range::from),
+        })
+    }
+
+    pub(crate) fn matches(&self, subject: &[u8]) -> bool {
+        let normalised;
+        let subject = if self.normalise.is_empty() {
+            subject
+        } else {
+            normalised = normalise(&self.normalise, subject);
+            &normalised
+        };
+        if let Some(r) = &self.length
+            && !r.contains_len(subject.len())
+        {
+            return false;
+        }
+        if let Some(re) = &self.regex
+            && !re.is_match(subject)
+        {
+            return false;
+        }
+        let folded;
+        let s = if self.ci {
+            folded = subject.to_ascii_lowercase();
+            &folded
+        } else {
+            subject
+        };
+        if let Some(e) = &self.equals
+            && s != e.as_slice()
+        {
+            return false;
+        }
+        if !self.one_of.is_empty() && !self.one_of.iter().any(|o| o.as_slice() == s) {
+            return false;
+        }
+        if let Some(p) = &self.prefix
+            && !s.starts_with(p)
+        {
+            return false;
+        }
+        if let Some(p) = &self.suffix
+            && !s.ends_with(p)
+        {
+            return false;
+        }
+        if let Some(p) = &self.contains
+            && !find(s, p)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// One segment of a path pattern.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PatSeg {
+    Lit(Vec<u8>),
+    Param {
+        prefix: Vec<u8>,
+        name: String,
+        suffix: Vec<u8>,
+    },
+}
+
+/// A parametric path pattern: `/owa/{version}/themes/{file}.css`, `/static/{rest*}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PathPattern {
+    segs: Vec<PatSeg>,
+    rest: Option<String>,
+    normalise: Vec<NormaliseSpec>,
+    ci: bool,
+    pub names: Vec<String>,
+}
+
+fn valid_param_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+impl PathPattern {
+    pub(crate) fn compile(
+        path: &str,
+        normalise: &[NormaliseSpec],
+        ci: bool,
+    ) -> Result<Self, String> {
+        let body = path
+            .strip_prefix('/')
+            .ok_or_else(|| "a path pattern starts with `/`".to_owned())?;
+        let parts: Vec<&str> = body.split('/').collect();
+        let mut segs = Vec::new();
+        let mut rest = None;
+        let mut names: Vec<String> = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            let open = part.find('{');
+            let close = part.find('}');
+            match (open, close) {
+                (None, None) => segs.push(PatSeg::Lit(part.as_bytes().to_vec())),
+                (Some(o), Some(c)) if o < c => {
+                    if part[c + 1..].contains(['{', '}']) || part[..o].contains('}') {
+                        return Err(format!("segment `{part}` has more than one parameter"));
+                    }
+                    let inner = &part[o + 1..c];
+                    if let Some(name) = inner.strip_suffix('*') {
+                        if o != 0 || c + 1 != part.len() || i + 1 != parts.len() {
+                            return Err(format!("`{{{inner}}}` must be the whole last segment"));
+                        }
+                        if !valid_param_name(name) {
+                            return Err(format!("invalid parameter name `{name}`"));
+                        }
+                        if names.iter().any(|n| n == name) {
+                            return Err(format!("duplicate parameter `{name}`"));
+                        }
+                        names.push(name.to_owned());
+                        rest = Some(name.to_owned());
+                    } else {
+                        if !valid_param_name(inner) {
+                            return Err(format!("invalid parameter name `{inner}`"));
+                        }
+                        if names.iter().any(|n| n == inner) {
+                            return Err(format!("duplicate parameter `{inner}`"));
+                        }
+                        names.push(inner.to_owned());
+                        segs.push(PatSeg::Param {
+                            prefix: part.as_bytes()[..o].to_vec(),
+                            name: inner.to_owned(),
+                            suffix: part.as_bytes()[c + 1..].to_vec(),
+                        });
+                    }
+                }
+                _ => return Err(format!("unbalanced braces in segment `{part}`")),
+            }
+        }
+        Ok(Self {
+            segs,
+            rest,
+            normalise: normalise.to_vec(),
+            ci,
+            names,
+        })
+    }
+
+    fn lit_eq(&self, a: &[u8], b: &[u8]) -> bool {
+        if self.ci {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    }
+
+    /// Captured parameters when `path` matches.
+    pub(crate) fn matches(&self, path: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+        let normalised;
+        let path = if self.normalise.is_empty() {
+            path
+        } else {
+            normalised = normalise(&self.normalise, path);
+            &normalised
+        };
+        let body = path.strip_prefix(b"/")?;
+        let parts: Vec<&[u8]> = body.split(|&b| b == b'/').collect();
+        let fixed = self.segs.len();
+        if self.rest.is_some() {
+            if parts.len() <= fixed {
+                return None;
+            }
+        } else if parts.len() != fixed {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (seg, part) in self.segs.iter().zip(parts.iter()) {
+            match seg {
+                PatSeg::Lit(l) => {
+                    if !self.lit_eq(l, part) {
+                        return None;
+                    }
+                }
+                PatSeg::Param {
+                    prefix,
+                    name,
+                    suffix,
+                } => {
+                    let min = prefix.len().checked_add(suffix.len())?.checked_add(1)?;
+                    if part.len() < min {
+                        return None;
+                    }
+                    let (head, tail) = part.split_at(prefix.len());
+                    let (mid, end) = tail.split_at(tail.len() - suffix.len());
+                    if !self.lit_eq(head, prefix) || !self.lit_eq(end, suffix) {
+                        return None;
+                    }
+                    out.push((name.clone(), mid.to_vec()));
+                }
+            }
+        }
+        if let Some(name) = &self.rest {
+            let rest = parts.get(fixed..).unwrap_or(&[]).join(&b'/');
+            out.push((name.clone(), rest));
+        }
+        Some(out)
+    }
+}
+
+/// A compiled condition.
+#[derive(Clone, Debug)]
+pub(crate) enum Cond {
+    All(Vec<Cond>),
+    Any(Vec<Cond>),
+    Not(Box<Cond>),
+    Always(bool),
+    Method(BytesMatcher),
+    Target(BytesMatcher),
+    Path(BytesMatcher),
+    Query(BytesMatcher),
+    QueryPresent(bool),
+    Version(BytesMatcher),
+    Header {
+        name: Vec<u8>,
+        case_sensitive: bool,
+        present: Option<bool>,
+        value: Option<BytesMatcher>,
+        occurrence: OccurrenceSpec,
+        count: Option<Range>,
+    },
+    HeaderOrder {
+        names: Vec<Vec<u8>>,
+        mode: OrderModeSpec,
+        case_sensitive: bool,
+    },
+    HeaderCount(Range),
+    Body {
+        length: Option<Range>,
+        content: Option<BytesMatcher>,
+    },
+    Field {
+        from: FieldFromSpec,
+        name: Vec<u8>,
+        present: Option<bool>,
+        value: Option<BytesMatcher>,
+    },
+    Tls(bool),
+    Sni(BytesMatcher),
+    Anomaly(String),
+    FlowState {
+        flow: usize,
+        states: Vec<String>,
+    },
+    FlowVar {
+        flow: usize,
+        var: String,
+        int: Option<Range>,
+        text: Option<BytesMatcher>,
+    },
+    Auth {
+        state: AuthStateSpec,
+        extractor: Option<usize>,
+    },
+}
+
+/// Names a condition may refer to.
+pub(crate) struct CondNames<'a> {
+    pub flows: &'a HashMap<String, FlowNames>,
+    pub extractors: Option<&'a HashMap<String, usize>>,
+    pub params: Option<&'a [String]>,
+    pub regex_limit: usize,
+}
+
+fn bm(spec: &BytesMatchSpec, n: &CondNames<'_>) -> Result<BytesMatcher, String> {
+    BytesMatcher::compile(spec, n.regex_limit)
+}
+
+/// Compiles a condition. Errors carry a path suffix relative to the condition.
+pub(crate) fn compile_cond(
+    spec: &ConditionSpec,
+    n: &CondNames<'_>,
+) -> Result<Cond, (String, String)> {
+    let here = |m: String| (String::new(), m);
+    Ok(match spec {
+        ConditionSpec::All(v) | ConditionSpec::Any(v) => {
+            let key = if matches!(spec, ConditionSpec::All(_)) {
+                "all"
+            } else {
+                "any"
+            };
+            let mut out = Vec::with_capacity(v.len());
+            for (i, c) in v.iter().enumerate() {
+                out.push(compile_cond(c, n).map_err(|(p, m)| (format!(".{key}[{i}]{p}"), m))?);
+            }
+            if key == "all" {
+                Cond::All(out)
+            } else {
+                Cond::Any(out)
+            }
+        }
+        ConditionSpec::Not(c) => Cond::Not(Box::new(
+            compile_cond(c, n).map_err(|(p, m)| (format!(".not{p}"), m))?,
+        )),
+        ConditionSpec::Always(b) => Cond::Always(*b),
+        ConditionSpec::Method(m) => Cond::Method(bm(m, n).map_err(here)?),
+        ConditionSpec::Target(m) => Cond::Target(bm(m, n).map_err(here)?),
+        ConditionSpec::Path(m) => Cond::Path(bm(m, n).map_err(here)?),
+        ConditionSpec::Query(m) => Cond::Query(bm(m, n).map_err(here)?),
+        ConditionSpec::QueryPresent(b) => Cond::QueryPresent(*b),
+        ConditionSpec::Version(m) => Cond::Version(bm(m, n).map_err(here)?),
+        ConditionSpec::Header(h) => {
+            let name = if h.name_case_sensitive {
+                h.name.as_bytes().to_vec()
+            } else {
+                h.name.as_bytes().to_ascii_lowercase()
+            };
+            Cond::Header {
+                name,
+                case_sensitive: h.name_case_sensitive,
+                present: h.present,
+                value: h
+                    .value
+                    .as_ref()
+                    .map(|v| bm(v, n))
+                    .transpose()
+                    .map_err(here)?,
+                occurrence: h.occurrence,
+                count: h.count.as_ref().map(Range::from),
+            }
+        }
+        ConditionSpec::HeaderOrder(o) => Cond::HeaderOrder {
+            names: o
+                .names
+                .iter()
+                .map(|l| {
+                    if o.case_sensitive {
+                        l.as_bytes().to_vec()
+                    } else {
+                        l.as_bytes().to_ascii_lowercase()
+                    }
+                })
+                .collect(),
+            mode: o.mode,
+            case_sensitive: o.case_sensitive,
+        },
+        ConditionSpec::HeaderCount(r) => Cond::HeaderCount(Range::from(r)),
+        ConditionSpec::Body(b) => Cond::Body {
+            length: b.length.as_ref().map(Range::from),
+            content: b
+                .content
+                .as_ref()
+                .map(|v| bm(v, n))
+                .transpose()
+                .map_err(here)?,
+        },
+        ConditionSpec::Field(f) => {
+            if f.from == FieldFromSpec::Param {
+                let name = String::from_utf8_lossy(f.name.as_bytes()).into_owned();
+                match n.params {
+                    Some(p) if p.contains(&name) => {}
+                    Some(_) => return Err(here(format!("the route has no parameter `{name}`"))),
+                    None => return Err(here("only parametric routes have parameters".into())),
+                }
+            }
+            Cond::Field {
+                from: f.from,
+                name: f.name.as_bytes().to_vec(),
+                present: f.present,
+                value: f
+                    .value
+                    .as_ref()
+                    .map(|v| bm(v, n))
+                    .transpose()
+                    .map_err(here)?,
+            }
+        }
+        ConditionSpec::Tls(b) => Cond::Tls(*b),
+        ConditionSpec::Sni(m) => Cond::Sni(bm(m, n).map_err(here)?),
+        ConditionSpec::Anomaly(a) => Cond::Anomaly(a.clone()),
+        ConditionSpec::FlowState(f) => {
+            let fl = n
+                .flows
+                .get(&f.flow)
+                .ok_or_else(|| here(format!("unknown or invisible flow `{}`", f.flow)))?;
+            for s in &f.in_states {
+                if !fl.states.iter().any(|x| x == s) {
+                    return Err(here(format!("flow `{}` has no state `{s}`", f.flow)));
+                }
+            }
+            Cond::FlowState {
+                flow: fl.index,
+                states: f.in_states.clone(),
+            }
+        }
+        ConditionSpec::FlowVar(f) => {
+            let fl = n
+                .flows
+                .get(&f.flow)
+                .ok_or_else(|| here(format!("unknown or invisible flow `{}`", f.flow)))?;
+            if !fl.vars.contains(&f.var) {
+                return Err(here(format!(
+                    "flow `{}` has no variable `{}`",
+                    f.flow, f.var
+                )));
+            }
+            Cond::FlowVar {
+                flow: fl.index,
+                var: f.var.clone(),
+                int: f.int.as_ref().map(Range::from),
+                text: f
+                    .text
+                    .as_ref()
+                    .map(|v| bm(v, n))
+                    .transpose()
+                    .map_err(here)?,
+            }
+        }
+        ConditionSpec::Auth(a) => {
+            let ex = n
+                .extractors
+                .ok_or_else(|| here("`auth` conditions are not allowed here".into()))?;
+            let extractor = match &a.extractor {
+                Some(id) => Some(
+                    *ex.get(id)
+                        .ok_or_else(|| here(format!("unknown credential extractor `{id}`")))?,
+                ),
+                None => None,
+            };
+            Cond::Auth {
+                state: a.state,
+                extractor,
+            }
+        }
+    })
+}
+
+/// Result of credential extraction for one extractor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AuthRecord {
+    pub extractor: usize,
+    pub accepted: bool,
+}
+
+/// What conditions are evaluated against.
+pub(crate) struct EvalInput<'a> {
+    pub req: &'a RequestParts<'a>,
+    pub conn: &'a ConnInfo,
+    pub params: &'a [(String, Vec<u8>)],
+    pub flows: &'a [FlowInstance],
+    pub auth: &'a [AuthRecord],
+}
+
+fn order_matches(actual: &[&[u8]], wanted: &[Vec<u8>], mode: OrderModeSpec) -> bool {
+    match mode {
+        OrderModeSpec::Exact => {
+            actual.len() == wanted.len()
+                && actual.iter().zip(wanted).all(|(a, w)| *a == w.as_slice())
+        }
+        OrderModeSpec::Prefix => {
+            actual.len() >= wanted.len()
+                && actual.iter().zip(wanted).all(|(a, w)| *a == w.as_slice())
+        }
+        OrderModeSpec::Subsequence => {
+            let mut it = actual.iter();
+            wanted.iter().all(|w| it.any(|a| *a == w.as_slice()))
+        }
+    }
+}
+
+impl Cond {
+    pub(crate) fn eval(&self, i: &EvalInput<'_>) -> bool {
+        match self {
+            Cond::All(v) => v.iter().all(|c| c.eval(i)),
+            Cond::Any(v) => v.iter().any(|c| c.eval(i)),
+            Cond::Not(c) => !c.eval(i),
+            Cond::Always(b) => *b,
+            Cond::Method(m) => m.matches(&i.req.view.method),
+            Cond::Target(m) => m.matches(&i.req.view.target),
+            Cond::Path(m) => m.matches(i.req.path),
+            Cond::Query(m) => m.matches(i.req.query.unwrap_or(b"")),
+            Cond::QueryPresent(b) => i.req.query.is_some() == *b,
+            Cond::Version(m) => m.matches(&i.req.view.version),
+            Cond::Header {
+                name,
+                case_sensitive,
+                present,
+                value,
+                occurrence,
+                count,
+            } => {
+                let values: Vec<&[u8]> = i
+                    .req
+                    .headers()
+                    .filter(|(raw, _, lc)| {
+                        if *case_sensitive {
+                            *raw == name.as_slice()
+                        } else {
+                            *lc == name.as_slice()
+                        }
+                    })
+                    .map(|(_, v, _)| v)
+                    .collect();
+                if let Some(p) = present
+                    && values.is_empty() == *p
+                {
+                    return false;
+                }
+                if let Some(c) = count
+                    && !c.contains_len(values.len())
+                {
+                    return false;
+                }
+                match value {
+                    None => true,
+                    Some(m) => match occurrence {
+                        OccurrenceSpec::Any => values.iter().any(|v| m.matches(v)),
+                        OccurrenceSpec::First => values.first().is_some_and(|v| m.matches(v)),
+                        OccurrenceSpec::Last => values.last().is_some_and(|v| m.matches(v)),
+                        OccurrenceSpec::All => {
+                            !values.is_empty() && values.iter().all(|v| m.matches(v))
+                        }
+                    },
+                }
+            }
+            Cond::HeaderOrder {
+                names,
+                mode,
+                case_sensitive,
+            } => {
+                let actual: Vec<&[u8]> = i
+                    .req
+                    .headers()
+                    .map(|(raw, _, lc)| if *case_sensitive { raw } else { lc })
+                    .collect();
+                order_matches(&actual, names, *mode)
+            }
+            Cond::HeaderCount(r) => r.contains_len(i.req.view.headers.len()),
+            Cond::Body { length, content } => {
+                length.is_none_or(|r| r.contains_u64(i.req.view.body_length))
+                    && content.as_ref().is_none_or(|m| m.matches(i.req.body))
+            }
+            Cond::Field {
+                from,
+                name,
+                present,
+                value,
+            } => {
+                let v: Option<&[u8]> = match from {
+                    FieldFromSpec::Query => RequestParts::field(i.req.query_params(), name),
+                    FieldFromSpec::Form => RequestParts::field(i.req.form(), name),
+                    FieldFromSpec::Cookie => RequestParts::field(i.req.cookies(), name),
+                    FieldFromSpec::Param => i
+                        .params
+                        .iter()
+                        .find(|(k, _)| k.as_bytes() == name.as_slice())
+                        .map(|(_, v)| v.as_slice()),
+                };
+                if let Some(p) = present
+                    && v.is_some() != *p
+                {
+                    return false;
+                }
+                match value {
+                    None => true,
+                    Some(m) => v.is_some_and(|v| m.matches(v)),
+                }
+            }
+            Cond::Tls(b) => i.conn.tls.is_some() == *b,
+            Cond::Sni(m) => i
+                .conn
+                .tls
+                .as_ref()
+                .and_then(|t| t.sni.as_deref())
+                .is_some_and(|s| m.matches(s.as_bytes())),
+            Cond::Anomaly(a) => i.req.view.anomalies.iter().any(|x| x == a),
+            Cond::FlowState { flow, states } => i
+                .flows
+                .get(*flow)
+                .is_some_and(|f| states.contains(&f.state)),
+            Cond::FlowVar {
+                flow,
+                var,
+                int,
+                text,
+            } => {
+                let Some(v) = i.flows.get(*flow).and_then(|f| f.vars.get(var)) else {
+                    return false;
+                };
+                if let Some(r) = int {
+                    match v {
+                        FlowValue::Int(n) if r.contains(*n) => {}
+                        _ => return false,
+                    }
+                }
+                text.as_ref().is_none_or(|m| m.matches(&v.to_bytes()))
+            }
+            Cond::Auth { state, extractor } => {
+                let relevant: Vec<&AuthRecord> = i
+                    .auth
+                    .iter()
+                    .filter(|a| extractor.is_none_or(|e| e == a.extractor))
+                    .collect();
+                match state {
+                    AuthStateSpec::None => relevant.is_empty(),
+                    AuthStateSpec::Accepted => relevant.iter().any(|a| a.accepted),
+                    AuthStateSpec::Rejected => {
+                        !relevant.is_empty() && relevant.iter().all(|a| !a.accepted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lit::ByteLit;
+
+    #[test]
+    fn bytes_matcher() {
+        let m = BytesMatcher::compile(
+            &BytesMatchSpec {
+                normalise: vec![NormaliseSpec::PercentDecodeUnreserved],
+                case_insensitive: true,
+                prefix: Some(ByteLit::from("/OWA/")),
+                suffix: Some(ByteLit::from(".aspx")),
+                length: Some(RangeSpec {
+                    min: Some(5),
+                    max: Some(100),
+                }),
+                ..Default::default()
+            },
+            1 << 20,
+        )
+        .expect("compile");
+        assert!(m.matches(b"/owa/%41uth/logon.ASPX"));
+        assert!(!m.matches(b"/ecp/logon.aspx"));
+        let r = BytesMatcher::compile(
+            &BytesMatchSpec {
+                regex: Some("^/a+b$".into()),
+                ..Default::default()
+            },
+            1 << 20,
+        )
+        .expect("compile");
+        assert!(r.matches(b"/aaab"));
+        assert!(!r.matches(b"/b"));
+        assert!(
+            BytesMatcher::compile(
+                &BytesMatchSpec {
+                    regex: Some("(".into()),
+                    ..Default::default()
+                },
+                1 << 20
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn path_patterns() {
+        let p = PathPattern::compile("/owa/{ver}/themes/{file}.css", &[], true).expect("p");
+        assert_eq!(
+            p.matches(b"/OWA/15.1.2507/themes/main.css"),
+            Some(vec![
+                ("ver".into(), b"15.1.2507".to_vec()),
+                ("file".into(), b"main".to_vec())
+            ])
+        );
+        assert_eq!(p.matches(b"/owa/x/themes/.css"), None);
+        let r = PathPattern::compile("/static/{rest*}", &[], false).expect("p");
+        assert_eq!(
+            r.matches(b"/static/a/b/c"),
+            Some(vec![("rest".into(), b"a/b/c".to_vec())])
+        );
+        assert_eq!(
+            r.matches(b"/static/"),
+            Some(vec![("rest".into(), Vec::new())])
+        );
+        assert_eq!(r.matches(b"/static"), None);
+        assert!(PathPattern::compile("/a/{x*}/b", &[], false).is_err());
+        assert!(PathPattern::compile("/a/{x}{y}", &[], false).is_err());
+        assert!(PathPattern::compile("/a/{x}/{x}", &[], false).is_err());
+        assert!(PathPattern::compile("a", &[], false).is_err());
+        assert!(PathPattern::compile("/a/{", &[], false).is_err());
+    }
+
+    #[test]
+    fn header_order() {
+        let a: Vec<&[u8]> = vec![b"host", b"user-agent", b"accept"];
+        assert!(order_matches(
+            &a,
+            &[b"host".to_vec(), b"accept".to_vec()],
+            OrderModeSpec::Subsequence
+        ));
+        assert!(!order_matches(
+            &a,
+            &[b"accept".to_vec(), b"host".to_vec()],
+            OrderModeSpec::Subsequence
+        ));
+        assert!(order_matches(
+            &a,
+            &[b"host".to_vec()],
+            OrderModeSpec::Prefix
+        ));
+        assert!(!order_matches(
+            &a,
+            &[b"host".to_vec()],
+            OrderModeSpec::Exact
+        ));
+    }
+}

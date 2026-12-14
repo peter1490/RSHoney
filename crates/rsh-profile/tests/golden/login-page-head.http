@@ -1,0 +1,6 @@
+HTTP/1.1 200 OK
+Date: Sun, 01 Mar 2026 12:00:00 GMT
+Server: DemoGateway
+content-type: text/html; charset=utf-8
+Content-Length: 336
+

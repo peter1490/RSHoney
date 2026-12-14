@@ -1,0 +1,83 @@
+{
+  "answer": {
+    "message": {
+      "http": {
+        "status_line": "HTTP/1.1 200 OK",
+        "status_code": 200,
+        "headers": [
+          {
+            "pair": {
+              "name": "Content-Type",
+              "separator": ": ",
+              "value": "application/octet-stream"
+            }
+          },
+          {
+            "pair": {
+              "name": "Content-Length",
+              "separator": ": ",
+              "value": "116"
+            }
+          }
+        ],
+        "line_ending": "crlf",
+        "body": "# store d70d3259 on gw-edge-01\nadmin:admin-hash-for-dcy-illustrative:0\nsvc-backup:backup-key-for-dcy-illustrative:1\n",
+        "framing": "content_length"
+      }
+    },
+    "connection": "keep_alive",
+    "delay": {
+      "secs": 0,
+      "nanos": 800000
+    },
+    "annotations": {
+      "profile": "illustrative-gateway",
+      "route_id": "traversal-trigger",
+      "source": "exact",
+      "tier": "parametric",
+      "layer": "framework",
+      "params": [],
+      "vuln": {
+        "pack": "illustrative-traversal",
+        "stage": "trigger",
+        "cves": [
+          "CVE-0000-00001"
+        ],
+        "outcome": "file_read"
+      },
+      "signature": "sig.illustrative-traversal",
+      "handoff": {
+        "pack": "illustrative-traversal",
+        "kind": "vfs",
+        "target": "illustrative-gateway-rootfs",
+        "params": {
+          "root": "/"
+        }
+      },
+      "honeytokens": [
+        {
+          "token": "admin-hash",
+          "kind": "hash",
+          "pack": "illustrative-traversal"
+        },
+        {
+          "token": "backup-key",
+          "kind": "api_key",
+          "pack": "illustrative-traversal"
+        }
+      ],
+      "state_changes": [
+        {
+          "flow": "exploit",
+          "event": "leak",
+          "from": "clean",
+          "to": "leaked",
+          "ignored": false
+        }
+      ],
+      "credentials": [],
+      "handler": null,
+      "evidence": null
+    }
+  }
+}

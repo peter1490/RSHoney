@@ -1,0 +1,22 @@
+# UNVERIFIED — not captured from a reference system
+routes:
+  # TRACK is dropped by resetting the connection, without an answer.
+  - id: kernel-drop-track
+    layer: kernel
+    match: { class: { validated: true, validation: diff-illustrative-1 } }
+    when: { method: { equals: TRACK } }
+    priority: 10
+    response:
+      silent: true
+      connection: reset
+    signature: sig.track-probe
+
+  # Everything else the kernel layer answers gets a canned 400, sent as raw wire bytes.
+  - id: kernel-bad-request
+    layer: kernel
+    match: { class: { validated: true, validation: diff-illustrative-1 } }
+    when: { always: true }
+    response:
+      raw:
+        literal: "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+      connection: close

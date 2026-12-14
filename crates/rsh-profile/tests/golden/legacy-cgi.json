@@ -1,0 +1,49 @@
+{
+  "answer": {
+    "message": {
+      "http": {
+        "status_line": "HTTP/1.0 200 OK",
+        "status_code": 200,
+        "headers": [
+          {
+            "pair": {
+              "name": "Content-Type",
+              "separator": ": ",
+              "value": "text/plain"
+            }
+          }
+        ],
+        "line_ending": "lf",
+        "body": "status=ok\nuptime=18720000\nserial=174487\nkey=banner-key-for-dcy-illustrative\nseen-ua=&lt;script&gt;alert(1)&lt;/script&gt;\n",
+        "framing": "close_delimited"
+      }
+    },
+    "connection": "close",
+    "delay": {
+      "secs": 0,
+      "nanos": 800000
+    },
+    "annotations": {
+      "profile": "illustrative-gateway",
+      "route_id": "legacy-cgi",
+      "source": "exact",
+      "tier": "exact",
+      "layer": "webserver",
+      "params": [],
+      "vuln": null,
+      "signature": null,
+      "handoff": null,
+      "honeytokens": [
+        {
+          "token": "banner-key",
+          "kind": "api_key",
+          "pack": null
+        }
+      ],
+      "state_changes": [],
+      "credentials": [],
+      "handler": null,
+      "evidence": null
+    }
+  }
+}

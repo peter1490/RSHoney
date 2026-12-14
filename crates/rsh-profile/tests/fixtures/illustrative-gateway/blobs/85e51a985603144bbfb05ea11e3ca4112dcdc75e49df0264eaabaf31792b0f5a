@@ -1,0 +1,7 @@
+<!-- UNVERIFIED — not captured from a reference system -->
+<!DOCTYPE html>
+<html><head><title>Demo Gateway - @@HOST@@</title></head>
+<body><form method="post" action="/api/login">
+<input type="hidden" name="csrf" value="@@CSRF@@">
+<input name="username"><input name="password" type="password">
+</form></body></html>

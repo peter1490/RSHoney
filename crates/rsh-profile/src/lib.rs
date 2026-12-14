@@ -1,1 +1,72 @@
-//! rsh-profile — placeholder until its owner implements it.
+//! RSHoney profile bundles and the Replica runtime.
+//!
+//! A *profile* is compiled from captures of a real product. On disk it is a directory
+//! (format documented in `FORMAT.md`):
+//!
+//! ```text
+//! profile.yaml          identity, source, surfaces, gate, variables, layers, texts
+//! routes/*.yaml         request matchers and response templates
+//! flows/*.yaml          per-session / per-actor state machines
+//! vuln-packs/<id>/      pack.yaml, routes/*.yaml, flows/*.yaml
+//! blobs/<sha256>        content-addressed bodies and static assets
+//! handlers/<id>.wasm    optional scripted handlers (executed by a HandlerHost)
+//! manifest.yaml         sha256 + size of every file (integrity)
+//! signature.yaml        optional signature over manifest.yaml
+//! ```
+//!
+//! [`Bundle::load_dir`] parses and validates a bundle with precise error locations;
+//! [`Runtime::new`] instantiates it for one decoy (persona facts, enabled vuln packs) and
+//! [`Runtime::respond`] turns an [`HttpRequestView`] into an [`Outcome`]: either an answer
+//! ([`ResponsePlan`], bytes-exact, with annotations) or a [`Miss`] carrying the nearest
+//! degraded answer and the reason.
+//!
+//! [`TextTemplates`] exposes the same template language (facts, generators, encoders) for
+//! non-HTTP banners and texts.
+//!
+//! Everything fingerprintable comes from the bundle and the persona; time and randomness come
+//! only from [`rsh_base::Env`].
+
+#![forbid(unsafe_code)]
+
+mod bundle;
+mod compile;
+mod cond;
+mod error;
+mod generators;
+mod hooks;
+mod lit;
+mod model;
+mod plan;
+mod render;
+mod request;
+mod runtime;
+pub mod spec;
+mod state;
+mod template;
+mod text;
+
+pub use bundle::{
+    Bundle, GateStatus, HandlerModule, LoadOptions, SignatureStatus, build_manifest, manifest_yaml,
+    read_dir_files, write_manifest,
+};
+pub use error::{
+    BundleError, Diagnostic, InstantiateError, Location, RenderError, Severity, StateError,
+};
+pub use generators::{GenContext, Generator, GeneratorFactory, GeneratorRegistry};
+pub use hooks::{
+    HandlerCall, HandlerError, HandlerHost, HandlerResponse, HoneytokenRequest, HoneytokenSource,
+    SignatureVerifier,
+};
+pub use lit::{ByteLit, TemplateSource};
+pub use model::Limits;
+pub use plan::{
+    Annotations, ChunkPlan, ConnectionDisposition, CredentialAttempt, Framing, HandoffDescriptor,
+    HoneytokenEmission, HttpMessage, LineEnding, MatchTier, Miss, MissReason, Outcome,
+    PlannedHeader, PlannedMessage, ResponsePlan, ResponseSource, StateChange, VulnAnnotation,
+};
+pub use render::StateTtls;
+pub use request::HttpRequestView;
+pub use runtime::{DecoyConfig, RequestContext, Runtime, RuntimeDeps, SeededFile, TextRequest};
+pub use state::{FlowInstance, FlowValue, MemoryStateStore, ScopeKey, StateKey, StateStore};
+pub use template::escape_template;
+pub use text::{TextInput, TextState, TextTemplates};

@@ -1,0 +1,4 @@
+HTTP/1.1 200 OK
+Content-Length: 71
+
+handler=diag route=api-diagnostics module=6ee8139a bytes=72 mode="ping"

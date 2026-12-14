@@ -1,0 +1,8 @@
+HTTP/1.1 200 OK
+Server: DemoGateway
+X-Powered-By:Demo
+X-Request-Id:   D70D3259-E4E1-4B63-9C66-3CF4D73C4C04
+Content-Length: 200
+
+<!-- UNVERIFIED — not captured from a reference system -->
+<html><body><h1>Help</h1><p>Host gw-edge-01, generated Sun, 01 Mar 2026 12:00:00 GMT.</p><p>Literal dollar: ${not_a_var}</p></body></html>

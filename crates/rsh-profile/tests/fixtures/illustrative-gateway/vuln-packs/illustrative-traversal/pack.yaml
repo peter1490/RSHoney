@@ -1,0 +1,36 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Fictional flaw for tests: path traversal in /api/download. The CVE identifier is a
+# placeholder that cannot collide with a real record.
+id: illustrative-traversal
+title: Illustrative path traversal in the download endpoint
+advisory: ILLUSTRATIVE-ADVISORY-1
+cves: [CVE-0000-00001]
+kev_added: "2026-02-01"
+affected_builds: ["4.2.0-*", "4.2.1-*"]
+fixed_builds: ["4.2.2-1200"]
+signature:
+  id: sig.illustrative-traversal
+  description: Traversal to the local credential store through the download endpoint.
+  attack: [T1190, T1552.001]
+outcome:
+  kind: file_read
+  description: Reads the appliance's local credential store.
+handoff:
+  kind: vfs
+  target: illustrative-gateway-rootfs
+  params: { root: / }
+variables:
+  leak_id: { random: { hex: { bytes: 4 } }, scope: actor }
+honeytokens:
+  - id: admin-hash
+    kind: hash
+    description: Admin password hash planted in the leaked store.
+  - id: backup-key
+    kind: api_key
+seeded_content:
+  - id: cred-store
+    path: /data/config/users.db
+    body:
+      text: "# store ${leak_id} on ${hostname}\nadmin:${honeytoken.admin-hash}:0\nsvc-backup:${honeytoken.backup-key}:1\n"
+    metadata: { mode: "0600", owner: root, mtime_fact: files.index_mtime }

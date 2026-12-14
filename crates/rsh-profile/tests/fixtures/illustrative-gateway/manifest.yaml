@@ -1,0 +1,17 @@
+# UNVERIFIED — not captured from a reference system
+format: rsh-profile-manifest/1
+files:
+  - { path: "blobs/1e6639ec82ff591269aef77e1c2c8b5b4c13ade3ca55debf9974644d2abf06f2", sha256: 1e6639ec82ff591269aef77e1c2c8b5b4c13ade3ca55debf9974644d2abf06f2, size: 180 }
+  - { path: "blobs/85e51a985603144bbfb05ea11e3ca4112dcdc75e49df0264eaabaf31792b0f5a", sha256: 85e51a985603144bbfb05ea11e3ca4112dcdc75e49df0264eaabaf31792b0f5a, size: 318 }
+  - { path: "blobs/d9eb0b8c84f1a99c07b25faba1227dfcb2de9e8513cf0e33620d100eb615317e", sha256: d9eb0b8c84f1a99c07b25faba1227dfcb2de9e8513cf0e33620d100eb615317e, size: 58 }
+  - { path: "coverage.yaml", sha256: f62a20c7091146e59776ceba5bf5e32c3a6431a2c4f1373dd5e1d7a05e6160ac, size: 283 }
+  - { path: "flows/login.yaml", sha256: 84bec53fd246a40d1d8f2741f89eb2e34316027655457ba3db750d6b797c5e4e, size: 924 }
+  - { path: "handlers/diag.wasm", sha256: 6ee8139a36b5156cb5ba2a2d0e2135a510a628b16403c02947db23118054c25d, size: 72 }
+  - { path: "profile.yaml", sha256: f43417bf32c4193cf8f70d2d2807418059692e82067d00007e27f3c3dd2a642d, size: 5670 }
+  - { path: "routes/conditions.yaml", sha256: 447ead6ab16155c0949b31c05df2f7171caf432a45523690d04ef71966565138, size: 6724 }
+  - { path: "routes/framework.yaml", sha256: 9123f6110727bb59f341fccd27bfafaadcab05b0bc98ff92aad42f8e46fe794d, size: 5693 }
+  - { path: "routes/kernel.yaml", sha256: 097b19d73d9b236195c6af4c51628bc45554bcc9d6cb3471f1c6f1235734c41c, size: 774 }
+  - { path: "routes/webserver.yaml", sha256: 8eb058bb1e68b6ab84e6fcde1b8592674805fd721f36fa154c759da79cbb0398, size: 4806 }
+  - { path: "vuln-packs/illustrative-traversal/flows/exploit.yaml", sha256: 79bd7c5a707a759849f8bc4be4956ff6f04d29751fd8149cf4e21478ee02074a, size: 168 }
+  - { path: "vuln-packs/illustrative-traversal/pack.yaml", sha256: f2ce338b5d8009b04761a620fc1e52eff0072a3b84e6f2c535a2f06f3c5af9fb, size: 1255 }
+  - { path: "vuln-packs/illustrative-traversal/routes/traversal.yaml", sha256: dc2e5d72abfe24ee7205132d15cec46e16aa87a1cf4f7bf65449e46d65abb9b5, size: 1894 }

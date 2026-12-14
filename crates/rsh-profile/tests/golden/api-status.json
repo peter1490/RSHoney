@@ -1,0 +1,86 @@
+{
+  "answer": {
+    "message": {
+      "http": {
+        "status_line": "HTTP/1.1 200 OK",
+        "status_code": 200,
+        "headers": [
+          {
+            "pair": {
+              "name": "Date",
+              "separator": ": ",
+              "value": "Sun, 01 Mar 2026 12:00:00 GMT"
+            }
+          },
+          {
+            "pair": {
+              "name": "Content-Type",
+              "separator": ": ",
+              "value": "application/json"
+            }
+          },
+          {
+            "pair": {
+              "name": "Transfer-Encoding",
+              "separator": ": ",
+              "value": "chunked"
+            }
+          },
+          {
+            "pair": {
+              "name": "Trailer",
+              "separator": ": ",
+              "value": "X-Checksum"
+            }
+          }
+        ],
+        "line_ending": "crlf",
+        "body": "{\"host\":\"gw-edge-01\",\"uptime_cs\":18720000,\"seq\":1000,\"id\":\"D70D3259-E4E1-4B63-9C66-3CF4D73C4C04\",\"at\":\"2026-03-01 13:00:00\",\"ms\":1772366400000,\"nonce\":\"022ab1ba804098e6\"}",
+        "framing": {
+          "chunked": {
+            "sizes": [
+              16,
+              32,
+              32,
+              32,
+              32,
+              26
+            ],
+            "upper": true,
+            "width": 4,
+            "trailers": [
+              {
+                "pair": {
+                  "name": "X-Checksum",
+                  "separator": ": ",
+                  "value": "a28512425e168660"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "connection": "keep_alive",
+    "delay": {
+      "secs": 0,
+      "nanos": 4674000
+    },
+    "annotations": {
+      "profile": "illustrative-gateway",
+      "route_id": "api-status",
+      "source": "exact",
+      "tier": "exact",
+      "layer": "framework",
+      "params": [],
+      "vuln": null,
+      "signature": null,
+      "handoff": null,
+      "honeytokens": [],
+      "state_changes": [],
+      "credentials": [],
+      "handler": null,
+      "evidence": null
+    }
+  }
+}

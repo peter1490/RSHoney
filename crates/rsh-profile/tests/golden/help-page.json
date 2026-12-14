@@ -1,0 +1,60 @@
+{
+  "answer": {
+    "message": {
+      "http": {
+        "status_line": "HTTP/1.1 200 OK",
+        "status_code": 200,
+        "headers": [
+          {
+            "pair": {
+              "name": "Server",
+              "separator": ": ",
+              "value": "DemoGateway"
+            }
+          },
+          {
+            "pair": {
+              "name": "X-Powered-By",
+              "separator": ":",
+              "value": "Demo"
+            }
+          },
+          {
+            "raw": "X-Request-Id:   D70D3259-E4E1-4B63-9C66-3CF4D73C4C04"
+          },
+          {
+            "pair": {
+              "name": "Content-Length",
+              "separator": ": ",
+              "value": "200"
+            }
+          }
+        ],
+        "line_ending": "crlf",
+        "body": "<!-- UNVERIFIED — not captured from a reference system -->\n<html><body><h1>Help</h1><p>Host gw-edge-01, generated Sun, 01 Mar 2026 12:00:00 GMT.</p><p>Literal dollar: ${not_a_var}</p></body></html>\n",
+        "framing": "content_length"
+      }
+    },
+    "connection": "keep_alive",
+    "delay": {
+      "secs": 0,
+      "nanos": 800000
+    },
+    "annotations": {
+      "profile": "illustrative-gateway",
+      "route_id": "help-page",
+      "source": "exact",
+      "tier": "exact",
+      "layer": "webserver",
+      "params": [],
+      "vuln": null,
+      "signature": null,
+      "handoff": null,
+      "honeytokens": [],
+      "state_changes": [],
+      "credentials": [],
+      "handler": null,
+      "evidence": null
+    }
+  }
+}

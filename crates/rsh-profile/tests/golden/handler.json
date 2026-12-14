@@ -1,0 +1,43 @@
+{
+  "answer": {
+    "message": {
+      "http": {
+        "status_line": "HTTP/1.1 200 OK",
+        "status_code": 200,
+        "headers": [
+          {
+            "pair": {
+              "name": "Content-Length",
+              "separator": ": ",
+              "value": "71"
+            }
+          }
+        ],
+        "line_ending": "crlf",
+        "body": "handler=diag route=api-diagnostics module=6ee8139a bytes=72 mode=\"ping\"",
+        "framing": "content_length"
+      }
+    },
+    "connection": "keep_alive",
+    "delay": {
+      "secs": 0,
+      "nanos": 800000
+    },
+    "annotations": {
+      "profile": "illustrative-gateway",
+      "route_id": "api-diagnostics",
+      "source": "exact",
+      "tier": "exact",
+      "layer": "framework",
+      "params": [],
+      "vuln": null,
+      "signature": null,
+      "handoff": null,
+      "honeytokens": [],
+      "state_changes": [],
+      "credentials": [],
+      "handler": "diag",
+      "evidence": null
+    }
+  }
+}

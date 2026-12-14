@@ -1,0 +1,2 @@
+<!-- UNVERIFIED — not captured from a reference system -->
+<html><body><h1>Help</h1><p>Host ${hostname}, generated ${date}.</p><p>Literal dollar: $${not_a_var}</p></body></html>
