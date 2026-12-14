@@ -1,6 +1,6 @@
 [package]
 name = "rsh-fakenet"
-description = "RSHoney: rsh-fakenet"
+description = "RSHoney: fake internet (DNS sinkhole, catch-all listeners, sink CA) and policy-controlled fetch proxy for sandboxed twins"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,35 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rsh-base = { workspace = true }
+
+base64 = { workspace = true }
+bytes = { workspace = true }
+hex = { workspace = true }
+parking_lot = { workspace = true }
+rcgen = { workspace = true, features = ["x509-parser"] }
+serde = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing = { workspace = true }
+
+# Crate-specific (not in the workspace table). ring backend, same as rsh-tls; no OpenSSL.
+http-body-util = "0.1.3"
+httparse = "1.10.1"
+hyper = { version = "1.8", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+url = "2.5.9"
+webpki-roots = "1.0.12"
+
+[dev-dependencies]
+proptest = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
 
 [lints]
 workspace = true
