@@ -1,0 +1,360 @@
+//! File, directory and volume information classes (MS-FSCC section 2.4 and 2.5).
+
+use crate::fs::FileMeta;
+use crate::persona::VolumePersona;
+use crate::wire::{Put, filetime_from_unix, utf16le};
+
+/// File information classes served.
+pub(crate) mod file_class {
+    pub(crate) const DIRECTORY: u8 = 1;
+    pub(crate) const FULL_DIRECTORY: u8 = 2;
+    pub(crate) const BOTH_DIRECTORY: u8 = 3;
+    pub(crate) const BASIC: u8 = 4;
+    pub(crate) const STANDARD: u8 = 5;
+    pub(crate) const INTERNAL: u8 = 6;
+    pub(crate) const EA: u8 = 7;
+    pub(crate) const ACCESS: u8 = 8;
+    pub(crate) const RENAME: u8 = 10;
+    pub(crate) const NAMES: u8 = 12;
+    pub(crate) const DISPOSITION: u8 = 13;
+    pub(crate) const POSITION: u8 = 14;
+    pub(crate) const FULL_EA: u8 = 15;
+    pub(crate) const MODE: u8 = 16;
+    pub(crate) const ALIGNMENT: u8 = 17;
+    pub(crate) const ALL: u8 = 18;
+    pub(crate) const ALLOCATION: u8 = 19;
+    pub(crate) const END_OF_FILE: u8 = 20;
+    pub(crate) const ALTERNATE_NAME: u8 = 21;
+    pub(crate) const STREAM: u8 = 22;
+    pub(crate) const COMPRESSION: u8 = 28;
+    pub(crate) const NETWORK_OPEN: u8 = 34;
+    pub(crate) const ATTRIBUTE_TAG: u8 = 35;
+    pub(crate) const ID_BOTH_DIRECTORY: u8 = 37;
+    pub(crate) const ID_FULL_DIRECTORY: u8 = 38;
+    pub(crate) const DISPOSITION_EX: u8 = 64;
+    pub(crate) const RENAME_EX: u8 = 65;
+}
+
+/// File-system information classes served.
+pub(crate) mod fs_class {
+    pub(crate) const VOLUME: u8 = 1;
+    pub(crate) const SIZE: u8 = 3;
+    pub(crate) const DEVICE: u8 = 4;
+    pub(crate) const ATTRIBUTE: u8 = 5;
+    pub(crate) const FULL_SIZE: u8 = 7;
+    pub(crate) const OBJECT_ID: u8 = 8;
+    pub(crate) const SECTOR_SIZE: u8 = 11;
+}
+
+/// Fixed length of an entry of each directory class, `None` when the class is not served.
+pub(crate) fn dir_entry_fixed_len(class: u8) -> Option<usize> {
+    match class {
+        file_class::DIRECTORY => Some(64),
+        file_class::FULL_DIRECTORY => Some(68),
+        file_class::BOTH_DIRECTORY => Some(94),
+        file_class::NAMES => Some(12),
+        file_class::ID_BOTH_DIRECTORY => Some(104),
+        file_class::ID_FULL_DIRECTORY => Some(80),
+        _ => None,
+    }
+}
+
+/// One directory entry of class `class`, without `NextEntryOffset` patching.
+pub(crate) fn dir_entry(class: u8, m: &FileMeta, name: &str, file_index: u32) -> Vec<u8> {
+    let name16 = utf16le(name);
+    let name_len = u32::try_from(name16.len()).unwrap_or(0);
+    let mut b = Vec::with_capacity(104 + name16.len());
+    b.put_u32(0);
+    b.put_u32(file_index);
+    if class == file_class::NAMES {
+        b.put_u32(name_len);
+        b.put_slice(&name16);
+        return b;
+    }
+    b.put_u64(m.creation_time);
+    b.put_u64(m.last_access_time);
+    b.put_u64(m.last_write_time);
+    b.put_u64(m.change_time);
+    b.put_u64(m.size);
+    b.put_u64(m.allocation_size);
+    b.put_u32(m.attributes);
+    b.put_u32(name_len);
+    match class {
+        file_class::DIRECTORY => {}
+        file_class::FULL_DIRECTORY => b.put_u32(m.ea_size),
+        file_class::ID_FULL_DIRECTORY => {
+            b.put_u32(m.ea_size);
+            b.put_u32(0);
+            b.put_u64(m.file_id);
+        }
+        file_class::BOTH_DIRECTORY | file_class::ID_BOTH_DIRECTORY => {
+            b.put_u32(m.ea_size);
+            let short = m.short_name.as_deref().map(utf16le).unwrap_or_default();
+            let short = &short[..short.len().min(24)];
+            b.put_u8(u8::try_from(short.len()).unwrap_or(0));
+            b.put_u8(0);
+            let mut field = [0u8; 24];
+            field[..short.len()].copy_from_slice(short);
+            b.put_slice(&field);
+            if class == file_class::ID_BOTH_DIRECTORY {
+                b.put_u16(0);
+                b.put_u64(m.file_id);
+            }
+        }
+        _ => {}
+    }
+    b.put_slice(&name16);
+    b
+}
+
+/// Context for file information queries.
+pub(crate) struct FileInfoCtx<'a> {
+    pub(crate) meta: &'a FileMeta,
+    /// Path from the share root with a leading backslash.
+    pub(crate) full_name: &'a str,
+    pub(crate) granted_access: u32,
+    pub(crate) mode: u32,
+    pub(crate) alignment: u32,
+    pub(crate) stream_name: &'a str,
+    pub(crate) delete_pending: bool,
+}
+
+fn basic(b: &mut Vec<u8>, m: &FileMeta) {
+    b.put_u64(m.creation_time);
+    b.put_u64(m.last_access_time);
+    b.put_u64(m.last_write_time);
+    b.put_u64(m.change_time);
+    b.put_u32(m.attributes);
+    b.put_u32(0);
+}
+
+fn standard(b: &mut Vec<u8>, c: &FileInfoCtx<'_>) {
+    let m = c.meta;
+    b.put_u64(m.allocation_size);
+    b.put_u64(m.size);
+    b.put_u32(1);
+    b.put_u8(u8::from(c.delete_pending));
+    b.put_u8(u8::from(m.is_directory));
+    b.put_u16(0);
+}
+
+/// Encoded file information of class `class`, with the minimum length of its fixed part,
+/// or `None` when the class is not served.
+pub(crate) fn file_info(class: u8, c: &FileInfoCtx<'_>) -> Option<(Vec<u8>, usize)> {
+    let m = c.meta;
+    let mut b = Vec::with_capacity(128);
+    let fixed = match class {
+        file_class::BASIC => {
+            basic(&mut b, m);
+            40
+        }
+        file_class::STANDARD => {
+            standard(&mut b, c);
+            24
+        }
+        file_class::INTERNAL => {
+            b.put_u64(m.file_id);
+            8
+        }
+        file_class::EA => {
+            b.put_u32(m.ea_size);
+            4
+        }
+        file_class::ACCESS => {
+            b.put_u32(c.granted_access);
+            4
+        }
+        file_class::POSITION => {
+            b.put_u64(0);
+            8
+        }
+        file_class::MODE => {
+            b.put_u32(c.mode);
+            4
+        }
+        file_class::ALIGNMENT => {
+            b.put_u32(c.alignment);
+            4
+        }
+        file_class::ALL => {
+            basic(&mut b, m);
+            standard(&mut b, c);
+            b.put_u64(m.file_id);
+            b.put_u32(m.ea_size);
+            b.put_u32(c.granted_access);
+            b.put_u64(0);
+            b.put_u32(c.mode);
+            b.put_u32(c.alignment);
+            let n = utf16le(c.full_name);
+            b.put_u32(u32::try_from(n.len()).unwrap_or(0));
+            b.put_slice(&n);
+            100
+        }
+        file_class::ALTERNATE_NAME => {
+            let n = m
+                .short_name
+                .as_deref()
+                .map(utf16le)
+                .unwrap_or_else(|| utf16le(&m.name));
+            b.put_u32(u32::try_from(n.len()).unwrap_or(0));
+            b.put_slice(&n);
+            4
+        }
+        file_class::STREAM => {
+            if !m.is_directory {
+                let n = utf16le(c.stream_name);
+                b.put_u32(0);
+                b.put_u32(u32::try_from(n.len()).unwrap_or(0));
+                b.put_u64(m.size);
+                b.put_u64(m.allocation_size);
+                b.put_slice(&n);
+            }
+            0
+        }
+        file_class::COMPRESSION => {
+            b.put_u64(m.size);
+            b.put_u16(0);
+            b.put_u8(0);
+            b.put_u8(0);
+            b.put_u8(0);
+            b.put_slice(&[0, 0, 0]);
+            16
+        }
+        file_class::NETWORK_OPEN => {
+            b.put_u64(m.creation_time);
+            b.put_u64(m.last_access_time);
+            b.put_u64(m.last_write_time);
+            b.put_u64(m.change_time);
+            b.put_u64(m.allocation_size);
+            b.put_u64(m.size);
+            b.put_u32(m.attributes);
+            b.put_u32(0);
+            56
+        }
+        file_class::ATTRIBUTE_TAG => {
+            b.put_u32(m.attributes);
+            b.put_u32(0);
+            8
+        }
+        _ => return None,
+    };
+    Some((b, fixed))
+}
+
+/// Encoded file-system information of class `class`, with its fixed length,
+/// or `None` when the class is not served.
+pub(crate) fn fs_info(class: u8, v: &VolumePersona) -> Option<(Vec<u8>, usize)> {
+    let mut b = Vec::with_capacity(64);
+    let fixed = match class {
+        fs_class::VOLUME => {
+            let label = utf16le(&v.label);
+            b.put_u64(filetime_from_unix(v.creation_time_unix_secs));
+            b.put_u32(v.serial_number);
+            b.put_u32(u32::try_from(label.len()).unwrap_or(0));
+            b.put_u8(u8::from(v.supports_objects));
+            b.put_u8(0);
+            b.put_slice(&label);
+            18
+        }
+        fs_class::SIZE => {
+            b.put_u64(v.total_allocation_units);
+            b.put_u64(v.available_allocation_units);
+            b.put_u32(v.sectors_per_allocation_unit);
+            b.put_u32(v.bytes_per_sector);
+            24
+        }
+        fs_class::DEVICE => {
+            b.put_u32(v.device_type);
+            b.put_u32(v.device_characteristics);
+            8
+        }
+        fs_class::ATTRIBUTE => {
+            let name = utf16le(&v.fs_name);
+            b.put_u32(v.fs_attributes);
+            b.put_u32(v.max_component_name_length);
+            b.put_u32(u32::try_from(name.len()).unwrap_or(0));
+            b.put_slice(&name);
+            12
+        }
+        fs_class::FULL_SIZE => {
+            b.put_u64(v.total_allocation_units);
+            b.put_u64(v.available_allocation_units);
+            b.put_u64(v.available_allocation_units);
+            b.put_u32(v.sectors_per_allocation_unit);
+            b.put_u32(v.bytes_per_sector);
+            32
+        }
+        fs_class::OBJECT_ID => {
+            if v.object_id.0.len() != 64 {
+                return None;
+            }
+            b.put_slice(&v.object_id.0);
+            64
+        }
+        fs_class::SECTOR_SIZE => {
+            for x in v.sector_size_information {
+                b.put_u32(x);
+            }
+            28
+        }
+        _ => return None,
+    };
+    Some((b, fixed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta() -> FileMeta {
+        FileMeta {
+            name: "a.txt".into(),
+            is_directory: false,
+            size: 5,
+            allocation_size: 8,
+            creation_time: 1,
+            last_access_time: 2,
+            last_write_time: 3,
+            change_time: 4,
+            attributes: 0x20,
+            file_id: 0x99,
+            short_name: Some("A.TXT".into()),
+            ea_size: 0,
+            security_descriptor: None,
+        }
+    }
+
+    #[test]
+    fn dir_entry_sizes_match_fscc() {
+        let m = meta();
+        for class in [1u8, 2, 3, 12, 37, 38] {
+            let e = dir_entry(class, &m, "a.txt", 0);
+            let fixed = dir_entry_fixed_len(class).unwrap_or(0);
+            assert_eq!(e.len(), fixed + 10, "class {class}");
+        }
+        let e = dir_entry(37, &m, "a.txt", 0);
+        // FileId at offset 96, short name length at 68.
+        assert_eq!(e[68], 10);
+        assert_eq!(&e[96..104], &0x99u64.to_le_bytes());
+    }
+
+    #[test]
+    fn all_information_layout() {
+        let m = meta();
+        let c = FileInfoCtx {
+            meta: &m,
+            full_name: "\\a.txt",
+            granted_access: 0x0012_0089,
+            mode: 0,
+            alignment: 0,
+            stream_name: "::$DATA",
+            delete_pending: false,
+        };
+        let (b, fixed) = file_info(file_class::ALL, &c).unwrap_or_default();
+        assert_eq!(fixed, 100);
+        assert_eq!(b.len(), 100 + 12);
+        assert_eq!(&b[64..72], &0x99u64.to_le_bytes());
+        assert_eq!(&b[96..100], &12u32.to_le_bytes());
+        assert!(file_info(200, &c).is_none());
+    }
+}
