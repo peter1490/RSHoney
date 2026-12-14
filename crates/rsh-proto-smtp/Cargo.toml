@@ -1,6 +1,6 @@
 [package]
 name = "rsh-proto-smtp"
-description = "RSHoney: rsh-proto-smtp"
+description = "RSHoney: data-driven SMTP server engine (persona replies, STARTTLS, SASL capture, mail sink)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,26 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = { workspace = true }
+bytes = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+md-5 = { workspace = true }
+rsh-base = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "tokio1", "builder"] }
+proptest = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -1,0 +1,323 @@
+//! Buffered connection: bounded line reads, bounded chunk reads, held writes, and the hand-off
+//! of the raw stream for STARTTLS.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::{BufMut, BytesMut};
+use rsh_base::BoxedIo;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::events::LineEndingSeen;
+use crate::handler::SmtpHandler;
+use crate::persona::LineEnding;
+
+/// Bytes requested from the transport per read.
+pub(crate) const READ_CHUNK: usize = 8192;
+/// Longest excerpt of client bytes copied into an event.
+pub(crate) const EXCERPT: usize = 512;
+
+/// Why a read or write did not produce data.
+#[derive(Debug)]
+pub(crate) enum StreamError {
+    /// Nothing arrived within the timeout.
+    Timeout,
+    /// A write did not complete within the write timeout.
+    WriteTimeout,
+    /// The client closed; `partial` holds an unterminated line (capped), if any.
+    Eof { partial: Vec<u8> },
+    /// Transport error.
+    Io(String),
+    /// The session input limit was reached.
+    InputLimit,
+    /// The caller asked the engine to stop.
+    Shutdown,
+}
+
+/// One command or SASL line.
+#[derive(Debug, Clone)]
+pub(crate) struct Line {
+    /// Content without terminator; at most `max` bytes when `too_long`.
+    pub content: Vec<u8>,
+    /// Terminator.
+    pub ending: LineEndingSeen,
+    /// The line was longer than the limit.
+    pub too_long: bool,
+    /// Full content length, including discarded bytes.
+    pub length: usize,
+}
+
+pub(crate) struct Stream {
+    io: Option<BoxedIo>,
+    buf: BytesMut,
+    out: Vec<u8>,
+    handler: Arc<dyn SmtpHandler>,
+    max_input: u64,
+    write_timeout: Duration,
+    eof: bool,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub peak: usize,
+}
+
+impl Stream {
+    pub fn new(
+        io: BoxedIo,
+        handler: Arc<dyn SmtpHandler>,
+        max_input: u64,
+        write_timeout: Duration,
+    ) -> Self {
+        Self {
+            io: Some(io),
+            buf: BytesMut::with_capacity(READ_CHUNK),
+            out: Vec::new(),
+            handler,
+            max_input,
+            write_timeout,
+            eof: false,
+            bytes_in: 0,
+            bytes_out: 0,
+            peak: 0,
+        }
+    }
+
+    /// Bytes received and not yet consumed.
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// The unconsumed bytes.
+    pub fn buffered_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// A capped copy of the unconsumed bytes.
+    pub fn excerpt(&self) -> Vec<u8> {
+        self.buf
+            .get(..self.buf.len().min(EXCERPT))
+            .unwrap_or(&[])
+            .to_vec()
+    }
+
+    /// Drops `n` unconsumed bytes (fewer if fewer are buffered).
+    pub fn consume(&mut self, n: usize) {
+        let n = n.min(self.buf.len());
+        let _ = self.buf.split_to(n);
+    }
+
+    /// Takes up to `n` unconsumed bytes.
+    pub fn take(&mut self, n: usize) -> BytesMut {
+        let n = n.min(self.buf.len());
+        self.buf.split_to(n)
+    }
+
+    /// Drops every unconsumed byte and returns how many there were.
+    pub fn discard_buffer(&mut self) -> usize {
+        let n = self.buf.len();
+        self.buf.clear();
+        n
+    }
+
+    /// Queues reply bytes.
+    pub fn queue(&mut self, bytes: &[u8]) {
+        self.out.extend_from_slice(bytes);
+    }
+
+    /// Writes queued bytes.
+    pub async fn flush(&mut self) -> Result<(), StreamError> {
+        if self.out.is_empty() {
+            return Ok(());
+        }
+        let data = std::mem::take(&mut self.out);
+        let Some(io) = self.io.as_mut() else {
+            return Err(StreamError::Io("stream unavailable".into()));
+        };
+        let write = async {
+            io.write_all(&data).await?;
+            io.flush().await
+        };
+        match tokio::time::timeout(self.write_timeout, write).await {
+            Err(_) => Err(StreamError::WriteTimeout),
+            Ok(Err(e)) => Err(StreamError::Io(e.to_string())),
+            Ok(Ok(())) => {
+                self.bytes_out = self.bytes_out.saturating_add(data.len() as u64);
+                Ok(())
+            }
+        }
+    }
+
+    /// Flushes, then reads once (at most [`READ_CHUNK`] bytes) into the buffer.
+    pub async fn fill(&mut self, timeout: Duration) -> Result<(), StreamError> {
+        self.flush().await?;
+        if self.eof {
+            return Err(StreamError::Eof {
+                partial: Vec::new(),
+            });
+        }
+        let remaining = self.max_input.saturating_sub(self.bytes_in);
+        if remaining == 0 {
+            return Err(StreamError::InputLimit);
+        }
+        let want = usize::try_from(remaining)
+            .unwrap_or(READ_CHUNK)
+            .min(READ_CHUNK);
+        self.buf.reserve(want);
+        let Some(io) = self.io.as_mut() else {
+            return Err(StreamError::Io("stream unavailable".into()));
+        };
+        let mut limited = (&mut self.buf).limit(want);
+        let read = tokio::select! {
+            biased;
+            () = self.handler.shutdown_signal() => return Err(StreamError::Shutdown),
+            r = tokio::time::timeout(timeout, io.read_buf(&mut limited)) => r,
+        };
+        match read {
+            Err(_) => Err(StreamError::Timeout),
+            Ok(Err(e)) => Err(StreamError::Io(e.to_string())),
+            Ok(Ok(0)) => {
+                self.eof = true;
+                Err(StreamError::Eof {
+                    partial: Vec::new(),
+                })
+            }
+            Ok(Ok(n)) => {
+                self.bytes_in = self.bytes_in.saturating_add(n as u64);
+                self.peak = self.peak.max(self.buf.len());
+                Ok(())
+            }
+        }
+    }
+
+    /// Reads one line of at most `max` content bytes. Longer lines are consumed to their end
+    /// in bounded memory and returned truncated with `too_long` set.
+    pub async fn read_line(
+        &mut self,
+        max: usize,
+        timeout: Duration,
+        mode: LineEnding,
+    ) -> Result<Line, StreamError> {
+        let mut scanned = 0usize;
+        let mut discarding = false;
+        let mut kept: Vec<u8> = Vec::new();
+        let mut dropped_total = 0usize;
+        loop {
+            if let Some(end) = find_eol(&self.buf, scanned, mode) {
+                let raw = self.buf.split_to(end.saturating_add(1));
+                let (content_len, ending) = classify(&raw);
+                let content = raw.get(..content_len).unwrap_or(&[]);
+                if discarding {
+                    return Ok(Line {
+                        content: kept,
+                        ending,
+                        too_long: true,
+                        length: dropped_total.saturating_add(content_len),
+                    });
+                }
+                if content_len > max {
+                    return Ok(Line {
+                        content: content.get(..max).unwrap_or(&[]).to_vec(),
+                        ending,
+                        too_long: true,
+                        length: content_len,
+                    });
+                }
+                return Ok(Line {
+                    content: content.to_vec(),
+                    ending,
+                    too_long: false,
+                    length: content_len,
+                });
+            }
+            scanned = self.buf.len();
+            if self.buf.len() > max.saturating_add(1) {
+                // Over-long: keep a prefix for the event, drop the rest, but keep a final CR
+                // that may start the CRLF.
+                let keep_tail = self.buf.last() == Some(&b'\r');
+                let cut = self.buf.len().saturating_sub(usize::from(keep_tail));
+                let dropped = self.buf.split_to(cut);
+                if !discarding {
+                    kept = dropped
+                        .get(..max.min(dropped.len()))
+                        .unwrap_or(&[])
+                        .to_vec();
+                    discarding = true;
+                }
+                dropped_total = dropped_total.saturating_add(dropped.len());
+                scanned = 0;
+            }
+            match self.fill(timeout).await {
+                Ok(()) => {}
+                Err(StreamError::Eof { .. }) => {
+                    let mut partial = if discarding { kept } else { self.excerpt() };
+                    if partial.is_empty() && !self.buf.is_empty() {
+                        partial = self.excerpt();
+                    }
+                    self.buf.clear();
+                    return Err(StreamError::Eof { partial });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Takes the transport for an in-band upgrade. Unconsumed bytes stay in the buffer.
+    pub fn take_io(&mut self) -> Option<BoxedIo> {
+        self.io.take()
+    }
+
+    /// Puts back the (upgraded) transport.
+    pub fn set_io(&mut self, io: BoxedIo) {
+        self.io = Some(io);
+        self.eof = false;
+    }
+
+    /// Flushes and shuts the write side, best effort.
+    pub async fn close(&mut self) {
+        let _ = self.flush().await;
+        if let Some(io) = self.io.as_mut() {
+            let _ = tokio::time::timeout(self.write_timeout, io.shutdown()).await;
+        }
+    }
+}
+
+/// Index of the LF ending the first complete line at or after `from`.
+fn find_eol(buf: &[u8], from: usize, mode: LineEnding) -> Option<usize> {
+    let tail = buf.get(from..)?;
+    match mode {
+        LineEnding::LfAccepted => tail.iter().position(|&b| b == b'\n').map(|p| p + from),
+        LineEnding::CrlfOnly => (from..)
+            .zip(tail.iter())
+            .find(|&(i, &b)| b == b'\n' && i > 0 && buf.get(i - 1) == Some(&b'\r'))
+            .map(|(i, _)| i),
+    }
+}
+
+/// Content length and terminator of a line that ends with LF.
+fn classify(raw: &[u8]) -> (usize, LineEndingSeen) {
+    let len = raw.len();
+    if len >= 2 && raw.get(len - 2) == Some(&b'\r') {
+        (len - 2, LineEndingSeen::Crlf)
+    } else {
+        (len.saturating_sub(1), LineEndingSeen::Lf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_crlf_only_when_required() {
+        assert_eq!(find_eol(b"ab\ncd\r\n", 0, LineEnding::CrlfOnly), Some(6));
+        assert_eq!(find_eol(b"ab\ncd\r\n", 0, LineEnding::LfAccepted), Some(2));
+        assert_eq!(find_eol(b"\r", 0, LineEnding::CrlfOnly), None);
+        assert_eq!(find_eol(b"\r\n", 1, LineEnding::CrlfOnly), Some(1));
+    }
+
+    #[test]
+    fn classifies_endings() {
+        assert_eq!(classify(b"ab\r\n"), (2, LineEndingSeen::Crlf));
+        assert_eq!(classify(b"ab\n"), (2, LineEndingSeen::Lf));
+        assert_eq!(classify(b"\n"), (0, LineEndingSeen::Lf));
+    }
+}
