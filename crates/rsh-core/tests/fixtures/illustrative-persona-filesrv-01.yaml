@@ -1,0 +1,58 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative Windows persona for tests: fictional names, documentation addresses, product
+# facts written from memory.
+persona: filesrv-01
+world:
+  id: northwind-retail
+  organisation: Northwind Retail (fictional)
+host:
+  hostname: filesrv-01
+  netbios_name: FILESRV-01
+  dns_domain: paris.corp.northwind.example
+  netbios_domain: PARIS
+  forest: corp.northwind.example
+os:
+  family: windows
+  name: Windows Server 2019 Standard
+  version: "10.0"
+  build: "17763"
+addresses:
+  - ip: 192.0.2.41
+    interface: Ethernet0
+    prefix_len: 24
+timezone: Europe/Paris
+install_date: 2021-11-03T14:22:10Z
+patch:
+  level: "2026-10 cumulative update"
+  installed: 2026-10-16T02:05:33Z
+last_boot: 2026-10-16T02:11:47Z
+certificates:
+  - id: rdp
+    usage: [rdp]
+    template: rdp-self-signed
+    subject_cn: filesrv-01.paris.corp.northwind.example
+    self_signed: true
+    not_before: 2026-08-02T03:00:12Z
+    not_after: 2027-02-01T03:00:12Z
+accounts:
+  - username: Administrator
+    role: administrator
+    password: "P@ssw0rd2021"
+    honey: true
+    services: [smb, rdp]
+  - username: svc_backup
+    domain: PARIS
+    role: service
+    password: "Backup!2022"
+    honey: true
+    services: [smb]
+    email: svc_backup@corp.northwind.example
+    created: 2022-02-11T10:00:00Z
+  - username: j.martin
+    domain: PARIS
+    role: user
+    display_name: Jeanne Martin
+content_roots:
+  - name: share:finance
+    source: worlds/northwind-retail/shares/finance
+    mount: 'D:\Shares\Finance'

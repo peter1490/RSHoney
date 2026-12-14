@@ -1,6 +1,6 @@
 [package]
 name = "rsh-core"
-description = "RSHoney: rsh-core"
+description = "RSHoney: shared vocabulary of the integration crates (ids, event model, persona, fleet, ports)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,27 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rsh-base = { workspace = true }
+bytes = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+uuid = { workspace = true }
+# Crate-specific dependencies (not in the workspace table).
+ed25519-dalek = "3.0.0"
+schemars = "1.2.3"
+serde_path_to_error = "0.1.20"
+
+[dev-dependencies]
+jsonschema = { version = "0.66.1", default-features = false }
+proptest = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

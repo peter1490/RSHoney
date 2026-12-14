@@ -1,0 +1,361 @@
+# rsh-core
+
+Shared vocabulary of the RSHoney integration crates: the farm, workers, store, admin API and
+world builder all speak it. Protocol engines do **not** depend on it: they emit their own typed
+events, and the integration crates adapt them into `rsh_core::Event`.
+
+Depends only on `rsh-base` and light external crates (serde, schemars, ed25519-dalek, hmac/sha2,
+time, uuid). `#![forbid(unsafe_code)]`, no I/O, no global clock or RNG: time and randomness come
+from `rsh_base::Env`.
+
+| Module | What it holds |
+|---|---|
+| `ids` | Typed, prefixed, time-sortable IDs (`dcy_`, `prs_`, `sns_`, `ses_`, `txn_`, `act_`, `cmp_`, `art_`, `tok_`, `alr_`, `cas_`) |
+| `event` | The event envelope (ECS names plus `rshoney.*`), typed per-dataset payloads, the flat projection |
+| `schema` | JSON Schema generation (`schemas/event.schema.json`) and field-path listing |
+| `persona` | Typed persona fact sheet, YAML loading with precise errors, dotted-path facts, consistency checker |
+| `fleet` | Desired state (decoys, sensors, farm nodes, twin pools), validation, ed25519 signing |
+| `ports` | Object-safe async traits `EventSink`, `ObjectStore`, `ActorStateStore`, `SecretBox`, plus in-memory doubles |
+| `vocab` | `Severity` (docs/05 §6), `SourceClass` (docs/06 §4.4), `ResponseSource`, `Fidelity`, `AttackStage`, `ExposureClass` |
+| `timestamp`, `digest`, `profile_ref` | `Timestamp` (UTC, canonical RFC 3339), `Sha256Digest`, `ProfileRef` (`name@version`) |
+
+## Public API sketch
+
+```rust
+// IDs: `<prefix>_<26 lower-case Crockford base32 chars>`, a UUIDv7 in TypeID layout.
+let decoy = DecoyId::generate(env);              // time from env.now(), randomness from env
+let parsed: DecoyId = "dcy_01h455vb4pex5vsknk084sn02q".parse()?;  // strict: prefix, v7, variant
+let any: AnyId = text.parse()?;                  // any of the 11 kinds
+decoy.created_at(); decoy.uuid(); decoy.cast::<kind::Persona>();
+
+// Events.
+let mut e = Event::from_payload(Timestamp::now(env), Payload::Ssh(detail)); // sets dataset, kind, category, type, protocol
+e.set_conn(&conn_info);                          // endpoints, transport, TLS summary, decoy and session IDs
+e.attribution_mut().vuln = Some(vec!["CVE-2024-3400".into()]);
+let payload: Option<Payload> = e.payload();      // typed view back
+let issues: Vec<Issue> = e.validate();           // IDs, units, CVE/ATT&CK shapes, digests, clear secrets
+e.seal_secrets(&*secret_box).await?;             // credential secret -> SecretField::Sealed
+let row: FlatRow = e.to_flat_row();              // one value per `event::columns()` entry
+let e = Event::from_json_slice(bytes, &EventLimits::default())?; // bounded, error carries the JSON path
+let json: serde_json::Value = e.to_json_value(); // unknown fields preserved
+
+// Credentials.
+let attempt = CredentialAttempt::from_captured("ssh", &captured, Some(&decision));
+let back: Option<CapturedCredential> = attempt.to_captured();
+
+// Schema.
+let schema: serde_json::Value = rsh_core::schema::event_schema();
+let paths: Vec<String> = rsh_core::schema::field_paths(&schema);
+
+// Personas.
+let persona = Persona::from_yaml_str(text)?;     // PersonaError::Parse { path, line, column, .. }
+let findings: Vec<Finding> = persona::check(&persona, now);
+let facts = persona.facts_at(env);               // serde_json::Value tree
+persona::lookup(&facts, "host.fqdn");            // Option<&Value>
+
+// Fleet.
+let issues: Vec<FleetIssue> = desired.validate(now);
+let doc: SignedDocument = desired.sign(&signing_key, &key_id_for(&signing_key.verifying_key()))?;
+let desired = DesiredState::verify(&doc, &trusted_keys)?;   // kind-bound, strict ed25519
+
+// Ports (all return rsh_base::BoxFuture, usable as Arc<dyn Trait>).
+trait EventSink       { fn publish(&self, &Event) -> Result<(), PortError>; }
+trait ObjectStore     { fn put(&self, Bytes) -> StoredObject; fn get(&self, &Sha256Digest) -> Option<Bytes>; fn exists(..) -> bool; }
+trait ActorStateStore { fn get(ns, key) -> Option<Bytes>; fn put(ns, key, Bytes, ttl: Option<Duration>); fn delete(ns, key); fn keys(ns, limit) -> Vec<String>; }
+trait SecretBox       { fn seal(context, &[u8]) -> SealedSecret; fn open(context, &SealedSecret) -> Vec<u8>; fn keyed_hash(context, &[u8]) -> String; }
+```
+
+## Event model
+
+One `Event` struct mirrors the JSON document of docs/06 §2: ECS field sets at the top
+(`@timestamp`, `event`, `source`, `destination`, `network`, `related`, `tls`, `http`, `url`,
+`user_agent`, `user`, `dns`, `process`, `file`, `email`, `rule`) and RSHoney's own block under
+`rshoney`. The common `rshoney` sub-blocks are `decoy {id, persona, profile, exposure}`, `sensor`,
+`session`, `transaction`, `actor {id, confidence}`, `response {source, fidelity, route}`,
+`attribution {vuln[], stage, technique[], tool, source_class, confidence}`, `novelty` and
+`capture {pcap, request_body_sha256, response_body_sha256, keylog}`. Each dataset adds its
+detail block (`rshoney.ssh`, `rshoney.credential`…).
+
+Wire rules:
+
+- **Unknown fields survive.** Every object has a flattened `extra` map, at every level, so a
+  newer producer's fields round-trip through an older consumer.
+- **Lossless round trip** of the docs/06 §2 example (`tests/docs_example.rs`), with these
+  normalisations: an explicit `null` on an optional field reads as absent, except in
+  `rshoney.attribution`, where `null` means "evaluated, nothing found" and is kept (tri-state:
+  absent / null / value); timestamps are rewritten in canonical form (`Z`, 0/3/6/9 fraction
+  digits); IP addresses in canonical spelling. `[]` and an absent array stay distinct.
+- **ID references are plain strings on the wire**, checked by `Event::validate()`, so an event
+  with a malformed ID is still readable and reported rather than dropped.
+- **Credential secrets** sit in `rshoney.credential.secret` as `{"state": "clear" | "sealed" |
+  "redacted"}`. Workers seal them through `SecretBox` before publishing (field-level encryption);
+  `secret_hash` is a keyed hash for correlation. The flat row and `event_json` never carry a
+  clear secret.
+- Closed vocabularies (ours: severity, source class, stage, response source, fidelity…) reject
+  unknown values; ECS vocabularies (`event.kind`, `event.category`, `event.type`,
+  `event.outcome`) are open and keep unknown values.
+
+### Datasets
+
+<!-- datasets:begin -->
+| `event.dataset` | What it records | Detail section | `event.kind` | `event.category` |
+|---|---|---|---|---|
+| `rshoney.connection` | Connection opened or closed. | `rshoney.connection` | `event` | `network` |
+| `rshoney.tls` | TLS handshake. | `tls` | `event` | `network` |
+| `rshoney.http` | HTTP transaction. | `http` | `event` | `network`, `web` |
+| `rshoney.line` | One command of a line protocol (SMTP, FTP, POP3, IMAP, Telnet). | `rshoney.line` | `event` | `network` |
+| `rshoney.ssh` | SSH key exchange, authentication step, channel or exec. | `rshoney.ssh` | `event` | `network` |
+| `rshoney.rdp` | RDP negotiation and connection. | `rshoney.rdp` | `event` | `network` |
+| `rshoney.smb` | SMB negotiation, session, tree and file operations. | `rshoney.smb` | `event` | `network` |
+| `rshoney.ike` | IKE / IPsec negotiation. | `rshoney.ike` | `event` | `network` |
+| `rshoney.snmp` | SNMP request. | `rshoney.snmp` | `event` | `network` |
+| `rshoney.ldap` | LDAP operation. | `rshoney.ldap` | `event` | `network` |
+| `rshoney.db` | Database protocol command (MySQL, PostgreSQL, TDS, Redis…). | `rshoney.db` | `event` | `database`, `network` |
+| `rshoney.dns` | DNS query. | `dns` | `event` | `network` |
+| `rshoney.credential` | Credential attempt. | `rshoney.credential` | `event` | `authentication` |
+| `rshoney.command` | Command in a shell, CLI or webshell. | `process` | `event` | `process` |
+| `rshoney.file` | File artifact (upload or fetch). | `file` | `event` | `file` |
+| `rshoney.outbound` | Outbound attempt from a twin. | `rshoney.outbound` | `event` | `network` |
+| `rshoney.honeytoken` | Honeytoken emitted or tripped. | `rshoney.honeytoken` | `event` | `threat` |
+| `rshoney.twin` | Twin lifecycle. | `rshoney.twin` | `state` | `host` |
+| `rshoney.alert` | Alert raised. | `rshoney.alert` | `alert` | `intrusion_detection` |
+| `rshoney.anomaly` | Protocol anomaly. | `rshoney.anomaly` | `event` | `network` |
+<!-- datasets:end -->
+
+## Flat projection
+
+`event::columns()` is the static, ordered column list the store crate derives its DDL from;
+`Event::to_flat_row()` returns one value per column in that order. Columns are append-only.
+`StringArray` columns are never null (empty when absent). The last column, `event_json`, keeps
+the whole event, so nothing without a column of its own is lost.
+
+<!-- columns:begin -->
+| # | Column | Type | Null | Low card. | Source | Description |
+|---|---|---|---|---|---|---|
+| 1 | `timestamp` | Timestamp |  |  | `@timestamp` | When the activity happened (UTC). |
+| 2 | `event_id` | String | yes |  | `event.id` | Unique event identifier. |
+| 3 | `event_dataset` | String |  | yes | `event.dataset` | Dataset (payload type). |
+| 4 | `event_kind` | String | yes | yes | `event.kind` | ECS kind. |
+| 5 | `event_category` | StringArray |  | yes | `event.category` | ECS categories. |
+| 6 | `event_type` | StringArray |  | yes | `event.type` | ECS types. |
+| 7 | `event_action` | String | yes | yes | `event.action` | Action. |
+| 8 | `event_outcome` | String | yes | yes | `event.outcome` | Outcome. |
+| 9 | `event_severity` | Int64 | yes |  | `event.severity` | Numeric severity. |
+| 10 | `event_duration` | UInt64 | yes |  | `event.duration` | Duration, nanoseconds. |
+| 11 | `event_ingested` | Timestamp | yes |  | `event.ingested` | When the pipeline ingested it. |
+| 12 | `source_ip` | Ip | yes |  | `source.ip` | Attacker (or twin) address. |
+| 13 | `source_port` | UInt16 | yes |  | `source.port` | Source port. |
+| 14 | `source_domain` | String | yes |  | `source.domain` | Source domain (reverse DNS). |
+| 15 | `source_bytes` | UInt64 | yes |  | `source.bytes` | Bytes sent by the source. |
+| 16 | `source_packets` | UInt64 | yes |  | `source.packets` | Packets sent by the source. |
+| 17 | `source_as_number` | UInt32 | yes |  | `source.as.number` | Source autonomous system. |
+| 18 | `source_as_organization_name` | String | yes | yes | `source.as.organization.name` | Holder of the source autonomous system. |
+| 19 | `source_geo_country_iso_code` | String | yes | yes | `source.geo.country_iso_code` | Source country. |
+| 20 | `destination_ip` | Ip | yes |  | `destination.ip` | Decoy (or outbound target) address. |
+| 21 | `destination_port` | UInt16 | yes |  | `destination.port` | Destination port. |
+| 22 | `destination_domain` | String | yes |  | `destination.domain` | Destination domain. |
+| 23 | `destination_bytes` | UInt64 | yes |  | `destination.bytes` | Bytes sent by the destination. |
+| 24 | `destination_packets` | UInt64 | yes |  | `destination.packets` | Packets sent by the destination. |
+| 25 | `network_transport` | String | yes | yes | `network.transport` | Transport. |
+| 26 | `network_protocol` | String | yes | yes | `network.protocol` | Application protocol. |
+| 27 | `network_direction` | String | yes | yes | `network.direction` | Direction. |
+| 28 | `network_community_id` | String | yes |  | `network.community_id` | Community ID flow hash. |
+| 29 | `related_ip` | StringArray |  |  | `related.ip` | Every IP address in the event. |
+| 30 | `related_user` | StringArray |  |  | `related.user` | Every user name in the event. |
+| 31 | `related_hash` | StringArray |  |  | `related.hash` | Every hash in the event. |
+| 32 | `tls_version` | String | yes | yes | `tls.version` | TLS version. |
+| 33 | `tls_cipher` | String | yes | yes | `tls.cipher` | Negotiated cipher suite. |
+| 34 | `tls_established` | Bool | yes |  | `tls.established` | Handshake completed. |
+| 35 | `tls_next_protocol` | String | yes | yes | `tls.next_protocol` | Negotiated ALPN. |
+| 36 | `tls_client_server_name` | String | yes |  | `tls.client.server_name` | SNI. |
+| 37 | `tls_client_ja3` | String | yes |  | `tls.client.ja3` | JA3. |
+| 38 | `tls_client_ja4` | String | yes |  | `tls.client.ja4` | JA4. |
+| 39 | `tls_server_ja3s` | String | yes |  | `tls.server.ja3s` | JA3S of our server hello. |
+| 40 | `http_version` | String | yes | yes | `http.version` | HTTP version. |
+| 41 | `http_request_method` | String | yes | yes | `http.request.method` | Method as sent. |
+| 42 | `http_request_body_bytes` | UInt64 | yes |  | `http.request.body.bytes` | Request body size. |
+| 43 | `http_response_status_code` | UInt16 | yes |  | `http.response.status_code` | Status code. |
+| 44 | `http_response_body_bytes` | UInt64 | yes |  | `http.response.body.bytes` | Response body size. |
+| 45 | `url_original` | String | yes |  | `url.original` | Request target as sent. |
+| 46 | `url_path` | String | yes |  | `url.path` | Path. |
+| 47 | `url_query` | String | yes |  | `url.query` | Query string. |
+| 48 | `url_domain` | String | yes |  | `url.domain` | Host part. |
+| 49 | `user_agent_original` | String | yes |  | `user_agent.original` | User agent as sent. |
+| 50 | `user_name` | String | yes |  | `user.name` | User name presented. |
+| 51 | `user_domain` | String | yes |  | `user.domain` | Domain, realm or database. |
+| 52 | `dns_question_name` | String | yes |  | `dns.question.name` | Name queried. |
+| 53 | `dns_question_type` | String | yes | yes | `dns.question.type` | Record type queried. |
+| 54 | `dns_response_code` | String | yes | yes | `dns.response_code` | Response code. |
+| 55 | `process_command_line` | String | yes |  | `process.command_line` | Command line. |
+| 56 | `process_working_directory` | String | yes |  | `process.working_directory` | Working directory. |
+| 57 | `process_exit_code` | Int64 | yes |  | `process.exit_code` | Exit code. |
+| 58 | `file_name` | String | yes |  | `file.name` | File name. |
+| 59 | `file_path` | String | yes |  | `file.path` | File path. |
+| 60 | `file_size` | UInt64 | yes |  | `file.size` | File size. |
+| 61 | `file_mime_type` | String | yes | yes | `file.mime_type` | Sniffed MIME type. |
+| 62 | `file_hash_sha256` | String | yes |  | `file.hash.sha256` | SHA-256 of the file. |
+| 63 | `rule_name` | String | yes | yes | `rule.name` | Rule behind an alert. |
+| 64 | `rshoney_decoy_id` | String | yes |  | `rshoney.decoy.id` | Decoy. |
+| 65 | `rshoney_decoy_persona` | String | yes | yes | `rshoney.decoy.persona` | Persona name. |
+| 66 | `rshoney_decoy_profile` | String | yes | yes | `rshoney.decoy.profile` | Profile `name@version`. |
+| 67 | `rshoney_decoy_exposure` | String | yes | yes | `rshoney.decoy.exposure` | Exposure class. |
+| 68 | `rshoney_sensor_id` | String | yes | yes | `rshoney.sensor.id` | Sensor. |
+| 69 | `rshoney_session_id` | String | yes |  | `rshoney.session.id` | Session. |
+| 70 | `rshoney_transaction_id` | String | yes |  | `rshoney.transaction.id` | Transaction. |
+| 71 | `rshoney_transaction_sequence` | UInt64 | yes |  | `rshoney.transaction.sequence` | Position of the transaction in its session. |
+| 72 | `rshoney_actor_id` | String | yes |  | `rshoney.actor.id` | Actor. |
+| 73 | `rshoney_actor_confidence` | Float64 | yes |  | `rshoney.actor.confidence` | Confidence of the actor attribution. |
+| 74 | `rshoney_response_source` | String | yes | yes | `rshoney.response.source` | Component that answered. |
+| 75 | `rshoney_response_fidelity` | String | yes | yes | `rshoney.response.fidelity` | Exactness of the answer. |
+| 76 | `rshoney_response_route` | String | yes | yes | `rshoney.response.route` | Route matched. |
+| 77 | `rshoney_attribution_vuln` | StringArray |  | yes | `rshoney.attribution.vuln` | CVE identifiers. |
+| 78 | `rshoney_attribution_stage` | String | yes | yes | `rshoney.attribution.stage` | Exploit stage reached. |
+| 79 | `rshoney_attribution_technique` | StringArray |  | yes | `rshoney.attribution.technique` | ATT&CK techniques. |
+| 80 | `rshoney_attribution_tool` | String | yes | yes | `rshoney.attribution.tool` | Tool identified. |
+| 81 | `rshoney_attribution_source_class` | String | yes | yes | `rshoney.attribution.source_class` | Source class. |
+| 82 | `rshoney_attribution_confidence` | Float64 | yes |  | `rshoney.attribution.confidence` | Confidence of the attribution. |
+| 83 | `rshoney_novelty` | Float64 | yes |  | `rshoney.novelty` | Novelty score. |
+| 84 | `rshoney_capture_pcap` | String | yes |  | `rshoney.capture.pcap` | Packet capture URI. |
+| 85 | `rshoney_capture_request_body_sha256` | String | yes |  | `rshoney.capture.request_body_sha256` | Request body digest. |
+| 86 | `rshoney_capture_response_body_sha256` | String | yes |  | `rshoney.capture.response_body_sha256` | Response body digest. |
+| 87 | `rshoney_connection_phase` | String | yes | yes | `rshoney.connection.phase` | Open or close. |
+| 88 | `rshoney_connection_close_reason` | String | yes | yes | `rshoney.connection.close_reason` | Why the connection closed. |
+| 89 | `rshoney_tls_client_hello_sha256` | String | yes |  | `rshoney.tls.client_hello.sha256` | Digest of the raw client hello. |
+| 90 | `rshoney_http_header_order` | String | yes |  | `rshoney.http.header_order` | Request header names in order. |
+| 91 | `rshoney_http_ja4h` | String | yes |  | `rshoney.http.ja4h` | JA4H. |
+| 92 | `rshoney_line_protocol` | String | yes | yes | `rshoney.line.protocol` | Line protocol. |
+| 93 | `rshoney_line_verb` | String | yes | yes | `rshoney.line.verb` | Command verb. |
+| 94 | `rshoney_line_argument` | String | yes |  | `rshoney.line.argument` | Command argument. |
+| 95 | `rshoney_line_reply_code` | UInt16 | yes |  | `rshoney.line.reply_code` | Reply code sent. |
+| 96 | `rshoney_ssh_client_version` | String | yes | yes | `rshoney.ssh.client_version` | SSH client identification string. |
+| 97 | `rshoney_ssh_hassh` | String | yes |  | `rshoney.ssh.hassh` | HASSH. |
+| 98 | `rshoney_ssh_channel_request` | String | yes | yes | `rshoney.ssh.channel.request` | Channel request type. |
+| 99 | `rshoney_ssh_exec_command` | String | yes |  | `rshoney.ssh.exec.command` | Exec command. |
+| 100 | `rshoney_rdp_cookie` | String | yes |  | `rshoney.rdp.cookie` | RDP routing cookie. |
+| 101 | `rshoney_rdp_requested_protocols` | StringArray |  | yes | `rshoney.rdp.requested_protocols` | RDP protocols requested. |
+| 102 | `rshoney_smb_dialect` | String | yes | yes | `rshoney.smb.dialect` | SMB dialect. |
+| 103 | `rshoney_smb_command` | String | yes | yes | `rshoney.smb.command` | SMB command. |
+| 104 | `rshoney_smb_share` | String | yes |  | `rshoney.smb.share` | SMB share. |
+| 105 | `rshoney_smb_path` | String | yes |  | `rshoney.smb.path` | Path inside the share. |
+| 106 | `rshoney_ike_exchange` | String | yes | yes | `rshoney.ike.exchange` | IKE exchange type. |
+| 107 | `rshoney_ike_vendor_ids` | StringArray |  |  | `rshoney.ike.vendor_ids` | IKE vendor IDs, hexadecimal. |
+| 108 | `rshoney_snmp_version` | String | yes | yes | `rshoney.snmp.version` | SNMP version. |
+| 109 | `rshoney_snmp_pdu` | String | yes | yes | `rshoney.snmp.pdu` | SNMP PDU type. |
+| 110 | `rshoney_snmp_oids` | StringArray |  |  | `rshoney.snmp.oids` | OIDs requested. |
+| 111 | `rshoney_ldap_operation` | String | yes | yes | `rshoney.ldap.operation` | LDAP operation. |
+| 112 | `rshoney_ldap_base_dn` | String | yes |  | `rshoney.ldap.base_dn` | LDAP base DN. |
+| 113 | `rshoney_ldap_filter` | String | yes |  | `rshoney.ldap.filter` | LDAP search filter. |
+| 114 | `rshoney_db_system` | String | yes | yes | `rshoney.db.system` | Database system. |
+| 115 | `rshoney_db_statement` | String | yes |  | `rshoney.db.statement` | Statement text. |
+| 116 | `rshoney_credential_service` | String | yes | yes | `rshoney.credential.service` | Service attacked. |
+| 117 | `rshoney_credential_mechanism` | String | yes | yes | `rshoney.credential.mechanism` | Authentication mechanism. |
+| 118 | `rshoney_credential_secret_kind` | String | yes | yes | `rshoney.credential.secret_kind` | Form of the secret. |
+| 119 | `rshoney_credential_secret_hash` | String | yes |  | `rshoney.credential.secret_hash` | Keyed hash of the secret (no clear text). |
+| 120 | `rshoney_credential_public_key_fingerprint_sha256` | String | yes |  | `rshoney.credential.public_key_fingerprint_sha256` | Public-key fingerprint. |
+| 121 | `rshoney_credential_result` | String | yes | yes | `rshoney.credential.result` | Accepted or rejected. |
+| 122 | `rshoney_credential_honey_account` | Bool | yes |  | `rshoney.credential.honey_account` | User name is a honey account. |
+| 123 | `rshoney_command_interface` | String | yes | yes | `rshoney.command.interface` | Shell, CLI, webshell… |
+| 124 | `rshoney_command_synthetic` | Bool | yes |  | `rshoney.command.synthetic` | Output generated without a reference. |
+| 125 | `rshoney_artifact_id` | String | yes |  | `rshoney.artifact.id` | Artifact. |
+| 126 | `rshoney_artifact_origin` | String | yes | yes | `rshoney.artifact.origin` | Upload, fetch or dropped. |
+| 127 | `rshoney_artifact_source_url` | String | yes |  | `rshoney.artifact.source_url` | Where a fetched artifact came from. |
+| 128 | `rshoney_outbound_verdict` | String | yes | yes | `rshoney.outbound.verdict` | Egress verdict. |
+| 129 | `rshoney_honeytoken_id` | String | yes |  | `rshoney.honeytoken.id` | Honeytoken. |
+| 130 | `rshoney_honeytoken_kind` | String | yes | yes | `rshoney.honeytoken.kind` | Token kind. |
+| 131 | `rshoney_honeytoken_action` | String | yes | yes | `rshoney.honeytoken.action` | Emitted or tripped. |
+| 132 | `rshoney_twin_id` | String | yes |  | `rshoney.twin.id` | Twin instance. |
+| 133 | `rshoney_twin_state` | String | yes | yes | `rshoney.twin.state` | Twin state. |
+| 134 | `rshoney_alert_id` | String | yes |  | `rshoney.alert.id` | Alert. |
+| 135 | `rshoney_alert_severity` | String | yes | yes | `rshoney.alert.severity` | Alert severity. |
+| 136 | `rshoney_anomaly_code` | String | yes | yes | `rshoney.anomaly.code` | Anomaly code. |
+| 137 | `event_json` | Json |  |  | `(whole event)` | The whole event as JSON, clear-text secrets redacted. |
+<!-- columns:end -->
+
+## Schemas (`/schemas`)
+
+- `event.schema.json`: JSON Schema (draft 2020-12, `$id` `urn:rshoney:schema:event:v1`)
+  generated from the types, keys sorted. `tests/schema_fresh.rs` fails when it is stale;
+  regenerate with `RSH_UPDATE_SCHEMAS=1 cargo test --test schema_fresh`.
+- `ocsf-mapping.yaml`: per-dataset OCSF class and field correspondences, with protocol variants
+  (SMTP → Email Activity, FTP → FTP Activity, tripped honeytoken → Detection Finding).
+  `tests/ocsf_mapping.rs` checks that every dataset is mapped once, that `category_uid` matches
+  `class_uid`, and that every RSHoney path named exists in the schema.
+
+## Persona reference
+
+A persona is the fictional identity of one host, loaded from YAML. Unknown keys are rejected,
+errors carry the path, line and column. Default size limit 1 MiB.
+
+| Key | Type | Notes |
+|---|---|---|
+| `persona` | slug | required, lower-case letters, digits and `-` |
+| `id` | `prs_…` | optional |
+| `world` | `{id, organisation}` | the fictional organisation |
+| `host` | `{hostname, fqdn, netbios_name, dns_domain, netbios_domain, forest}` | `fqdn` derived from `hostname` + `dns_domain` when absent |
+| `os` | `{family, name, version, build, edition, release_date}` | |
+| `addresses[]` | `{ip, interface, prefix_len, mac}` | |
+| `timezone` | IANA name | |
+| `install_date`, `last_boot` | timestamp | |
+| `patch` | `{level, installed, released}` | |
+| `certificates[]` | `{id, usage[], reference, template, subject_cn, subject_alt_names[], issuer_cn, self_signed, not_before, not_after, key_algorithm, key_bits, serial, parameters}` | `reference` points at a captured certificate; `template` at a generator |
+| `accounts[]` | `{username, domain, password, role, honey, services[], display_name, email, created, disabled}` | `role`: administrator, operator, user, read_only, service, guest |
+| `content_roots[]` | `{name, source, mount}` | VFS content to mount |
+| `facts` | free YAML map | product-specific facts, addressed as `facts.<…>` |
+
+`Persona::facts()` turns it into a `serde_json::Value` tree addressable by dotted path
+(`host.fqdn`, `os.build`, `accounts.0.username`, `facts.appliance.serial`); `facts_at(env)` adds
+`runtime.now` and `runtime.uptime_seconds`.
+
+`persona::check(&persona, now)` returns `Finding {code, severity, path, message}` for
+inconsistencies an attacker could notice: dates in the future or out of order (install, boot,
+OS release, patch, certificate validity, account creation), certificate names that do not match
+the host, NetBIOS / domain / forest mismatches, duplicate accounts (case-insensitive),
+certificates or addresses, and honey accounts without a password or a service.
+
+## Fleet
+
+`DesiredState {generation, issued_at, decoys, sensors, farm_nodes, twin_pools}` is what the admin
+backend publishes and nodes apply. `validate(now)` reports duplicates, address conflicts,
+addresses not owned by the sensor, unknown sensor groups or twin pools, surface conflicts,
+exposure or controlled callbacks without the required approvals (docs/05 §7), expired callbacks,
+inert twin policies and inverted pool sizes.
+
+Signing: `SignedDocument {kind, key_id, payload, signature}`. The signed message is
+`"rshoney signed document\0" + kind + "\0" + payload`, so a signature for one document kind is
+never valid for another; verification uses `verify_strict`, a trusted-key map keyed by
+`key_id_for(key)` (first 16 hex digits of the key's SHA-256) and a payload size limit (16 MiB for
+desired state).
+
+## Verified against a real system, and not
+
+- **Verified by tests:** the docs/06 §2 example round-trips to an equal JSON value; every sample
+  event validates against the generated schema (`jsonschema` crate); every flat value fits its
+  column type; the README, schema and OCSF mapping are checked against the code; property tests
+  feed arbitrary bytes, JSON trees, mutated sample events and mutated persona YAML to every parser
+  and verifier without a panic.
+- **Assumed, not verified:** ECS field names and vocabularies were written from knowledge of ECS
+  8.x, not checked against the ECS reference. OCSF class UIDs and attribute names in
+  `ocsf-mapping.yaml` were written from knowledge of OCSF 1.3 and are marked `status: unverified`.
+  The two persona fixtures under `tests/fixtures/` are `illustrative-*` and not captured from
+  reference systems. `MemorySecretBox` (HMAC-SHA256 counter mode, encrypt-then-MAC) is a test
+  double, not a production cipher.
+
+## Known gaps
+
+- `ActorStateStore` has no compare-and-swap or revision; concurrent writers last-write-win.
+- IDs generated within the same millisecond are not ordered among themselves (random tail).
+- The OCSF mapping is a correspondence table; there is no exporter in this crate.
+- `rsh_base::CapturedSecret` has no `JsonSchema`, so the schema uses a hand-written mirror
+  (`CapturedSecretSchema`); a change to that enum in `rsh-base` must be mirrored here.
+- Persona checks cover dates, names and duplicates; product-specific consistency (for example a
+  FortiOS build against its release date) belongs to profile descriptors.
+
+## Tests
+
+```sh
+cd crates/rsh-core
+cargo test                                         # all suites
+RSH_UPDATE_SCHEMAS=1 cargo test --test schema_fresh    # regenerate schemas/event.schema.json
+RSH_UPDATE_README=1 cargo test --test readme           # regenerate the tables above
+PROPTEST_CASES=100000 cargo test --release --test proptests
+```
