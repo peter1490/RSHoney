@@ -1,0 +1,58 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative persona for tests only: a legacy-appliance server shape with an invented
+# product name (CBC ciphers, SHA-1, RSA host key, keyboard-interactive, banner, pre-banner
+# lines, server KEXINIT sent only after the client's).
+name: illustrative-legacy-appliance
+identification:
+  version: "SSH-2.0-ExampleAppliance_7.1"
+  pre_banner_lines:
+    - "Example appliance management interface (illustrative)"
+  timing: immediately
+  kexinit_timing: after_client_kex_init
+kexinit:
+  kex_algorithms:
+    - diffie-hellman-group14-sha1
+    - diffie-hellman-group1-sha1
+    - ecdh-sha2-nistp256
+    - diffie-hellman-group14-sha256
+  server_host_key_algorithms: [ssh-rsa, rsa-sha2-256]
+  encryption_client_to_server: [aes128-cbc, aes256-cbc, 3des-cbc, aes128-ctr, aes256-ctr]
+  encryption_server_to_client: [aes128-cbc, aes256-cbc, 3des-cbc, aes128-ctr, aes256-ctr]
+  mac_client_to_server: [hmac-sha1, hmac-sha1-96, hmac-md5, hmac-sha2-256]
+  mac_server_to_client: [hmac-sha1, hmac-sha1-96, hmac-md5, hmac-sha2-256]
+  compression_client_to_server: [none]
+  compression_server_to_client: [none]
+  languages_client_to_server: []
+  languages_server_to_client: []
+  first_kex_packet_follows: false
+packet:
+  padding_fill: zero
+auth:
+  methods: [keyboard-interactive, password]
+  max_attempts: 3
+  count_none: true
+  failure_delay: { min_ms: 0, max_ms: 0 }
+  banner:
+    text: "Authorized access only (illustrative banner)\r\n"
+    timing: before_first_reply
+  on_max_attempts:
+    send_failure_first: true
+    reaction:
+      action: disconnect
+      code: 14
+      description: "Authentication failed (illustrative)"
+  keyboard_interactive:
+    name: ""
+    instruction: ""
+    prompts:
+      - text: "Password: "
+        echo: false
+connection:
+  direct_tcpip:
+    action: refuse
+    code: 1
+    description: "administratively prohibited (illustrative)"
+  session:
+    close_sequence: [eof, exit_status, close]
+violations:
+  unknown_message: { action: unimplemented }
