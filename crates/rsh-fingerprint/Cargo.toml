@@ -1,13 +1,36 @@
 [package]
 name = "rsh-fingerprint"
-description = "RSHoney: rsh-fingerprint"
+description = "RSHoney: passive client fingerprints and lab server fingerprints (JA3/JA4, JARM, HASSH, HTTP, HTTP/2, TCP, X.509 shape)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# JA4+ extended family (JA4S, JA4H, JA4X, JA4T, JA4TS). These methods are published by FoxIO
+# under the FoxIO License 1.1, separate from the BSD-licensed JA4 TLS client fingerprint. The
+# licence has not been cleared for this project yet: keep this feature OFF unless it has been.
+ja4plus = []
+
 [dependencies]
+rsh-base = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+md-5 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+rcgen = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [lints]
 workspace = true
