@@ -1,1 +1,77 @@
-//! rsh-tls — placeholder until its owner implements it.
+//! `rsh-tls` — a TLS server whose wire behaviour is entirely data-driven.
+//!
+//! Off-the-shelf TLS libraries fix the layout of their ServerHello, their extension order,
+//! their alerts and their record framing, so every decoy built on them carries the
+//! library's fingerprint. This crate is a purpose-built handshake and record layer on top of
+//! audited RustCrypto primitives, in which every observable choice comes from a
+//! [`TlsPersona`]:
+//!
+//! * protocol versions, cipher suites, groups and signature schemes, with server or client
+//!   preference;
+//! * the exact set and order of extensions in ServerHello, HelloRetryRequest and
+//!   EncryptedExtensions;
+//! * ALPN, SNI, session-ID and ticket behaviour, downgrade sentinel and fallback SCSV;
+//! * record fragmentation, coalescing of handshake messages and TCP write pattern;
+//! * the reaction (alert, silent close, hang) to every abnormal condition.
+//!
+//! Entry points:
+//!
+//! * [`accept`] — server handshake on any [`rsh_base::Io`];
+//! * [`PersonaUpgrader`] — the same behind [`rsh_base::TlsUpgrader`] for in-band upgrades;
+//! * [`cert`] — certificate factory producing product-shaped certificates;
+//! * [`describe`] — parse captured server bytes (ServerHello, flight, alerts) and compute
+//!   JA3S/JA4S;
+//! * [`probe`] — JARM-style ClientHello probes for testing and the lab.
+//!
+//! The engine protects nothing of value (it serves decoys), but it parses hostile input all
+//! day: no panics, bounded memory, bounded time.
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )
+)]
+
+pub mod cert;
+mod codec;
+pub mod codes;
+mod conn;
+mod crypto;
+pub mod describe;
+pub mod error;
+pub mod hello;
+mod hexser;
+pub mod identity;
+#[cfg(test)]
+mod kat_tests;
+pub mod keys;
+mod kx;
+mod negotiate;
+pub mod persona;
+pub mod probe;
+mod record;
+mod server;
+pub mod stream;
+mod suites;
+mod tls12;
+mod tls13;
+mod upgrader;
+
+pub use codes::{
+    AlertDescription, CipherSuite, ExtensionType, NamedGroup, ProtocolVersion, SignatureScheme,
+};
+pub use error::{TlsError, TlsErrorKind};
+pub use hello::{ClientHelloInfo, HelloAnomaly, HelloError, KeyShareEntry, RawExtension};
+pub use identity::{CertifiedKey, IdentityEntry, ServerIdentity};
+pub use keys::{KeyError, KeyKind, PrivateKey};
+pub use persona::{ExtensionRule, PersonaError, PersonaWarning, Reaction, TlsPersona};
+pub use server::{HandshakeInfo, accept};
+pub use stream::TlsStream;
+pub use suites::{implemented_cipher_suites, implemented_groups, implemented_versions};
+pub use upgrader::{PersonaUpgrader, TlsObserver};

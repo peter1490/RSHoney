@@ -1,0 +1,398 @@
+//! ClientHello parsing. Every field is kept in wire order; nothing is normalised away.
+
+use serde::{Deserialize, Serialize};
+
+use crate::codec::{Reader, u16_list};
+use crate::codes::{CipherSuite, ExtensionType, NamedGroup, ProtocolVersion, SignatureScheme, ext};
+use crate::hexser;
+
+/// One extension as sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawExtension {
+    /// Extension type.
+    #[serde(rename = "type")]
+    pub ext_type: ExtensionType,
+    /// Extension body, raw.
+    #[serde(with = "hexser::bytes")]
+    pub data: Vec<u8>,
+}
+
+/// One TLS 1.3 key share offered by the client.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyShareEntry {
+    /// Group of the share.
+    pub group: NamedGroup,
+    /// Public key bytes, raw.
+    #[serde(with = "hexser::bytes")]
+    pub key_exchange: Vec<u8>,
+}
+
+/// Something unusual in a ClientHello that did not prevent parsing. Useful for client
+/// fingerprinting and tool attribution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HelloAnomaly {
+    /// The `server_name` host name is not valid UTF-8 or not a plausible host name.
+    InvalidServerName,
+    /// `pre_shared_key` is not the last extension (RFC 8446 §4.2.11).
+    PreSharedKeyNotLast,
+    /// The client sent a non-empty `renegotiation_info` in an initial handshake.
+    NonEmptyRenegotiationInfo,
+    /// Bytes after the extensions block.
+    TrailingBytes {
+        /// Number of trailing bytes.
+        count: usize,
+    },
+    /// An ALPN protocol name that is not valid UTF-8 (kept lossily in `alpn`).
+    NonUtf8Alpn,
+    /// The record carrying the hello declared an unusual version.
+    UnusualRecordVersion {
+        /// The declared record version.
+        version: ProtocolVersion,
+    },
+}
+
+/// A parsed ClientHello. Everything an attacker sent, in the order they sent it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientHelloInfo {
+    /// Version in the header of the first record.
+    pub record_version: ProtocolVersion,
+    /// `ClientHello.legacy_version`.
+    pub legacy_version: ProtocolVersion,
+    /// `ClientHello.random`.
+    #[serde(with = "hexser::bytes")]
+    pub random: Vec<u8>,
+    /// `ClientHello.legacy_session_id`.
+    #[serde(with = "hexser::bytes")]
+    pub session_id: Vec<u8>,
+    /// Cipher suites in wire order (GREASE and SCSVs included).
+    pub cipher_suites: Vec<CipherSuite>,
+    /// Compression methods in wire order.
+    #[serde(with = "hexser::bytes")]
+    pub compression_methods: Vec<u8>,
+    /// All extensions, in wire order, raw.
+    pub extensions: Vec<RawExtension>,
+    /// `supported_versions` in wire order.
+    pub supported_versions: Vec<ProtocolVersion>,
+    /// `supported_groups` in wire order.
+    pub supported_groups: Vec<NamedGroup>,
+    /// `ec_point_formats` in wire order.
+    #[serde(with = "hexser::bytes")]
+    pub ec_point_formats: Vec<u8>,
+    /// `signature_algorithms` in wire order.
+    pub signature_algorithms: Vec<SignatureScheme>,
+    /// `signature_algorithms_cert` in wire order.
+    pub signature_algorithms_cert: Vec<SignatureScheme>,
+    /// First `host_name` of `server_name`, when it is valid UTF-8.
+    pub sni: Option<String>,
+    /// ALPN protocol names (lossy UTF-8; raw bytes are in `extensions`).
+    pub alpn: Vec<String>,
+    /// TLS 1.3 key shares in wire order.
+    pub key_shares: Vec<KeyShareEntry>,
+    /// `psk_key_exchange_modes` in wire order.
+    #[serde(with = "hexser::bytes")]
+    pub psk_key_exchange_modes: Vec<u8>,
+    /// `max_fragment_length` code (1–4), if sent.
+    pub max_fragment_length: Option<u8>,
+    /// Oddities that did not prevent parsing.
+    pub anomalies: Vec<HelloAnomaly>,
+    /// ALPN protocol names as raw bytes (not serialised: in `extensions`).
+    #[serde(skip)]
+    pub(crate) alpn_raw: Vec<Vec<u8>>,
+}
+
+/// Why a ClientHello was rejected as malformed.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HelloError {
+    /// The message ended early.
+    #[error("ClientHello truncated or with inconsistent lengths")]
+    Truncated,
+    /// A list that must not be empty was empty.
+    #[error("empty cipher suite or compression list")]
+    EmptyList,
+    /// The same extension type appeared twice.
+    #[error("duplicate extension {ext_type}")]
+    DuplicateExtension {
+        /// The repeated type.
+        ext_type: ExtensionType,
+    },
+    /// An extension body did not parse.
+    #[error("malformed extension {ext_type}")]
+    MalformedExtension {
+        /// The extension's type.
+        ext_type: ExtensionType,
+    },
+}
+
+impl ClientHelloInfo {
+    /// Whether the client sent extension `t`.
+    pub fn has_extension(&self, t: u16) -> bool {
+        self.extensions.iter().any(|e| e.ext_type.0 == t)
+    }
+
+    /// Raw body of extension `t`.
+    pub fn extension(&self, t: u16) -> Option<&[u8]> {
+        self.extensions
+            .iter()
+            .find(|e| e.ext_type.0 == t)
+            .map(|e| e.data.as_slice())
+    }
+
+    pub(crate) fn offers_suite(&self, s: u16) -> bool {
+        self.cipher_suites.iter().any(|c| c.0 == s)
+    }
+
+    /// True if the hello offers TLS 1.3 through `supported_versions`.
+    pub(crate) fn supports_versions_ext(&self) -> bool {
+        self.has_extension(ext::SUPPORTED_VERSIONS)
+    }
+
+    /// Parses a ClientHello body (the handshake message without its four-byte header).
+    pub fn parse(body: &[u8], record_version: u16) -> Result<Self, HelloError> {
+        let mut r = Reader::new(body);
+        let legacy_version = r.u16().ok_or(HelloError::Truncated)?;
+        let random = r.take(32).ok_or(HelloError::Truncated)?.to_vec();
+        let session_id = r.vec8().ok_or(HelloError::Truncated)?;
+        if session_id.len() > 32 {
+            return Err(HelloError::Truncated);
+        }
+        let suites = r.vec16().ok_or(HelloError::Truncated)?;
+        let cipher_suites: Vec<CipherSuite> = u16_list(suites)
+            .ok_or(HelloError::Truncated)?
+            .into_iter()
+            .map(CipherSuite)
+            .collect();
+        let compression = r.vec8().ok_or(HelloError::Truncated)?;
+        if cipher_suites.is_empty() || compression.is_empty() {
+            return Err(HelloError::EmptyList);
+        }
+        let mut hello = ClientHelloInfo {
+            record_version: ProtocolVersion(record_version),
+            legacy_version: ProtocolVersion(legacy_version),
+            random,
+            session_id: session_id.to_vec(),
+            cipher_suites,
+            compression_methods: compression.to_vec(),
+            extensions: Vec::new(),
+            supported_versions: Vec::new(),
+            supported_groups: Vec::new(),
+            ec_point_formats: Vec::new(),
+            signature_algorithms: Vec::new(),
+            signature_algorithms_cert: Vec::new(),
+            sni: None,
+            alpn: Vec::new(),
+            key_shares: Vec::new(),
+            psk_key_exchange_modes: Vec::new(),
+            max_fragment_length: None,
+            anomalies: Vec::new(),
+            alpn_raw: Vec::new(),
+        };
+        if !(0x0300..=0x0304).contains(&record_version) {
+            hello.anomalies.push(HelloAnomaly::UnusualRecordVersion {
+                version: ProtocolVersion(record_version),
+            });
+        }
+        if r.is_empty() {
+            return Ok(hello);
+        }
+        let exts = r.vec16().ok_or(HelloError::Truncated)?;
+        if !r.is_empty() {
+            hello.anomalies.push(HelloAnomaly::TrailingBytes {
+                count: r.remaining(),
+            });
+        }
+        let mut er = Reader::new(exts);
+        while !er.is_empty() {
+            let t = er.u16().ok_or(HelloError::Truncated)?;
+            let data = er.vec16().ok_or(HelloError::Truncated)?;
+            if hello.has_extension(t) {
+                return Err(HelloError::DuplicateExtension {
+                    ext_type: ExtensionType(t),
+                });
+            }
+            hello.extensions.push(RawExtension {
+                ext_type: ExtensionType(t),
+                data: data.to_vec(),
+            });
+            hello.parse_extension(t, data)?;
+        }
+        if let Some(pos) = hello
+            .extensions
+            .iter()
+            .position(|e| e.ext_type.0 == ext::PRE_SHARED_KEY)
+            && pos.saturating_add(1) != hello.extensions.len()
+        {
+            hello.anomalies.push(HelloAnomaly::PreSharedKeyNotLast);
+        }
+        Ok(hello)
+    }
+
+    fn parse_extension(&mut self, t: u16, data: &[u8]) -> Result<(), HelloError> {
+        let bad = || HelloError::MalformedExtension {
+            ext_type: ExtensionType(t),
+        };
+        let mut r = Reader::new(data);
+        match t {
+            ext::SERVER_NAME => {
+                if data.is_empty() {
+                    // Allowed in a ServerHello; tolerated in a ClientHello as "no name".
+                    return Ok(());
+                }
+                let list = r.vec16().ok_or_else(bad)?;
+                if !r.is_empty() || list.is_empty() {
+                    return Err(bad());
+                }
+                let mut lr = Reader::new(list);
+                while !lr.is_empty() {
+                    let name_type = lr.u8().ok_or_else(bad)?;
+                    let name = lr.vec16().ok_or_else(bad)?;
+                    if name_type == 0 && self.sni.is_none() {
+                        match std::str::from_utf8(name) {
+                            Ok(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()) => {
+                                self.sni = Some(s.to_owned());
+                            }
+                            _ => self.anomalies.push(HelloAnomaly::InvalidServerName),
+                        }
+                    }
+                }
+            }
+            ext::SUPPORTED_GROUPS => {
+                let list = r.vec16().ok_or_else(bad)?;
+                if !r.is_empty() {
+                    return Err(bad());
+                }
+                self.supported_groups = u16_list(list)
+                    .ok_or_else(bad)?
+                    .into_iter()
+                    .map(NamedGroup)
+                    .collect();
+            }
+            ext::EC_POINT_FORMATS => {
+                let list = r.vec8().ok_or_else(bad)?;
+                if !r.is_empty() {
+                    return Err(bad());
+                }
+                self.ec_point_formats = list.to_vec();
+            }
+            ext::SIGNATURE_ALGORITHMS | ext::SIGNATURE_ALGORITHMS_CERT => {
+                let list = r.vec16().ok_or_else(bad)?;
+                if !r.is_empty() {
+                    return Err(bad());
+                }
+                let v: Vec<SignatureScheme> = u16_list(list)
+                    .ok_or_else(bad)?
+                    .into_iter()
+                    .map(SignatureScheme)
+                    .collect();
+                if t == ext::SIGNATURE_ALGORITHMS {
+                    self.signature_algorithms = v;
+                } else {
+                    self.signature_algorithms_cert = v;
+                }
+            }
+            ext::ALPN => {
+                let list = r.vec16().ok_or_else(bad)?;
+                if !r.is_empty() || list.is_empty() {
+                    return Err(bad());
+                }
+                let mut lr = Reader::new(list);
+                while !lr.is_empty() {
+                    let p = lr.vec8().ok_or_else(bad)?;
+                    if p.is_empty() {
+                        return Err(bad());
+                    }
+                    if std::str::from_utf8(p).is_err()
+                        && !self.anomalies.contains(&HelloAnomaly::NonUtf8Alpn)
+                    {
+                        self.anomalies.push(HelloAnomaly::NonUtf8Alpn);
+                    }
+                    self.alpn.push(String::from_utf8_lossy(p).into_owned());
+                    self.alpn_raw.push(p.to_vec());
+                }
+            }
+            ext::SUPPORTED_VERSIONS => {
+                let list = r.vec8().ok_or_else(bad)?;
+                if !r.is_empty() {
+                    return Err(bad());
+                }
+                self.supported_versions = u16_list(list)
+                    .ok_or_else(bad)?
+                    .into_iter()
+                    .map(ProtocolVersion)
+                    .collect();
+            }
+            ext::KEY_SHARE => {
+                let list = r.vec16().ok_or_else(bad)?;
+                if !r.is_empty() {
+                    return Err(bad());
+                }
+                let mut lr = Reader::new(list);
+                while !lr.is_empty() {
+                    let group = lr.u16().ok_or_else(bad)?;
+                    let key = lr.vec16().ok_or_else(bad)?;
+                    if key.is_empty() {
+                        return Err(bad());
+                    }
+                    self.key_shares.push(KeyShareEntry {
+                        group: NamedGroup(group),
+                        key_exchange: key.to_vec(),
+                    });
+                }
+            }
+            ext::PSK_KEY_EXCHANGE_MODES => {
+                let list = r.vec8().ok_or_else(bad)?;
+                if !r.is_empty() {
+                    return Err(bad());
+                }
+                self.psk_key_exchange_modes = list.to_vec();
+            }
+            ext::MAX_FRAGMENT_LENGTH => {
+                let v = r.u8().ok_or_else(bad)?;
+                if !r.is_empty() {
+                    return Err(bad());
+                }
+                self.max_fragment_length = Some(v);
+            }
+            ext::RENEGOTIATION_INFO => {
+                let inner = r.vec8().ok_or_else(bad)?;
+                if !r.is_empty() {
+                    return Err(bad());
+                }
+                if !inner.is_empty() {
+                    self.anomalies.push(HelloAnomaly::NonEmptyRenegotiationInfo);
+                }
+            }
+            ext::EXTENDED_MASTER_SECRET if !data.is_empty() => return Err(bad()),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimal_hello_without_extensions() {
+        let mut b = vec![3, 1];
+        b.extend_from_slice(&[0u8; 32]);
+        b.extend_from_slice(&[0, 0, 2, 0, 0x2f, 1, 0]);
+        let h = ClientHelloInfo::parse(&b, 0x0301).expect("parses");
+        assert_eq!(h.cipher_suites, vec![CipherSuite(0x2f)]);
+        assert!(h.extensions.is_empty());
+    }
+
+    #[test]
+    fn duplicate_extension_is_rejected() {
+        let mut b = vec![3, 3];
+        b.extend_from_slice(&[0u8; 32]);
+        b.extend_from_slice(&[0, 0, 2, 0, 0x2f, 1, 0]);
+        b.extend_from_slice(&[0, 8, 0, 23, 0, 0, 0, 23, 0, 0]);
+        assert!(matches!(
+            ClientHelloInfo::parse(&b, 0x0301),
+            Err(HelloError::DuplicateExtension { .. })
+        ));
+    }
+}

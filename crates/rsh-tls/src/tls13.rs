@@ -1,0 +1,639 @@
+//! TLS 1.3 server handshake (RFC 8446), full (EC)DHE handshake with optional
+//! HelloRetryRequest. PSK resumption and 0-RTT are refused (tickets may still be issued).
+
+use crate::codec::{Writer, handshake_message};
+use crate::codes::ExtensionType;
+use crate::codes::{content, ext, hs};
+use crate::conn::{Conn, Fail, Msg};
+use crate::crypto::{HashAlg, ct_eq, derive_secret, hkdf_expand_label, hkdf_extract, hmac};
+use crate::error::TlsErrorKind;
+use crate::hello::ClientHelloInfo;
+use crate::identity::ServerIdentity;
+use crate::kx::Ephemeral;
+use crate::negotiate as neg;
+use crate::persona::{CompatCcs, Preference, SniAck, TlsPersona, When};
+use crate::record::{AeadKey, Cipher, DirState};
+use crate::server::{Established, Tls13Keys};
+use crate::suites::{Bulk, SuiteInfo};
+
+/// `ServerHello.random` of a HelloRetryRequest (SHA-256 of "HelloRetryRequest").
+pub(crate) const HRR_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
+/// Handshake-stage secrets of the RFC 8446 §7.1 key schedule (no PSK).
+pub(crate) struct HandshakeSecrets {
+    pub handshake_secret: Vec<u8>,
+    pub client: Vec<u8>,
+    pub server: Vec<u8>,
+}
+
+/// Derives the handshake secret and both handshake traffic secrets from the (EC)DHE shared
+/// secret and the transcript hash through ServerHello.
+pub(crate) fn handshake_secrets(
+    hash: HashAlg,
+    shared: &[u8],
+    th_server_hello: &[u8],
+) -> HandshakeSecrets {
+    let zeros = vec![0u8; hash.output_len()];
+    let empty_hash = hash.hash(&[]);
+    let early = hkdf_extract(hash, &[], &zeros);
+    let derived = derive_secret(hash, &early, b"derived", &empty_hash);
+    let handshake_secret = hkdf_extract(hash, &derived, shared);
+    let client = derive_secret(hash, &handshake_secret, b"c hs traffic", th_server_hello);
+    let server = derive_secret(hash, &handshake_secret, b"s hs traffic", th_server_hello);
+    HandshakeSecrets {
+        handshake_secret,
+        client,
+        server,
+    }
+}
+
+/// Application-stage secrets of the key schedule.
+pub(crate) struct AppSecrets {
+    pub client: Vec<u8>,
+    pub server: Vec<u8>,
+    pub exporter: Vec<u8>,
+}
+
+/// Derives both application traffic secrets and the exporter secret from
+/// the handshake secret and the transcript hash through the server Finished.
+pub(crate) fn app_secrets(
+    hash: HashAlg,
+    handshake_secret: &[u8],
+    th_server_finished: &[u8],
+) -> AppSecrets {
+    let zeros = vec![0u8; hash.output_len()];
+    let empty_hash = hash.hash(&[]);
+    let derived = derive_secret(hash, handshake_secret, b"derived", &empty_hash);
+    let master = hkdf_extract(hash, &derived, &zeros);
+    AppSecrets {
+        client: derive_secret(hash, &master, b"c ap traffic", th_server_finished),
+        server: derive_secret(hash, &master, b"s ap traffic", th_server_finished),
+        exporter: derive_secret(hash, &master, b"exp master", th_server_finished),
+    }
+}
+
+/// Finished `verify_data` for a traffic secret and transcript hash (RFC 8446 §4.4.4).
+pub(crate) fn finished_verify_data(
+    hash: HashAlg,
+    traffic_secret: &[u8],
+    transcript_hash: &[u8],
+) -> Vec<u8> {
+    let key = hkdf_expand_label(hash, traffic_secret, b"finished", &[], hash.output_len());
+    hmac(hash, &key, &[transcript_hash])
+}
+
+/// Protection state from a TLS 1.3 traffic secret.
+pub(crate) fn traffic_state(hash: HashAlg, bulk: Bulk, secret: &[u8]) -> Option<DirState> {
+    let key = hkdf_expand_label(hash, secret, b"key", &[], bulk.key_len());
+    let iv: [u8; 12] = hkdf_expand_label(hash, secret, b"iv", &[], 12)
+        .try_into()
+        .ok()?;
+    Some(DirState {
+        cipher: Cipher::Aead13 {
+            key: AeadKey::new(bulk, &key).ok()?,
+            iv,
+        },
+        seq: 0,
+    })
+}
+
+enum GroupDecision {
+    /// Use the client's share for this group.
+    Share(u16),
+    /// Ask for this group with a HelloRetryRequest.
+    Retry(u16),
+    None,
+}
+
+fn decide_group(persona: &TlsPersona, ch: &ClientHelloInfo) -> GroupDecision {
+    let common = neg::common_groups(persona, ch);
+    let shares: Vec<u16> = ch.key_shares.iter().map(|k| k.group.0).collect();
+    let Some(best) = common.first().copied() else {
+        return GroupDecision::None;
+    };
+    if shares.contains(&best) {
+        return GroupDecision::Share(best);
+    }
+    if persona.hello_retry.enabled
+        && persona.hello_retry.prefer_server_group
+        && persona.group_preference == Preference::Server
+    {
+        return GroupDecision::Retry(best);
+    }
+    if let Some(g) = common.iter().copied().find(|g| shares.contains(g)) {
+        return GroupDecision::Share(g);
+    }
+    if persona.hello_retry.enabled {
+        GroupDecision::Retry(best)
+    } else {
+        GroupDecision::None
+    }
+}
+
+fn missing(persona: &TlsPersona, t: u16) -> Fail {
+    Fail::react(
+        TlsErrorKind::MissingExtension {
+            ext_type: ExtensionType(t),
+        },
+        &persona.reactions.missing_extension,
+    )
+}
+
+fn check_hello(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<(), Fail> {
+    for t in [
+        ext::SUPPORTED_GROUPS,
+        ext::KEY_SHARE,
+        ext::SIGNATURE_ALGORITHMS,
+    ] {
+        if !ch.has_extension(t) {
+            return Err(missing(persona, t));
+        }
+    }
+    if ch.compression_methods != [0] {
+        return Err(Fail::react(
+            TlsErrorKind::NoNullCompression,
+            &persona.reactions.no_null_compression,
+        ));
+    }
+    Ok(())
+}
+
+fn want_compat_ccs(persona: &TlsPersona, ch: &ClientHelloInfo) -> bool {
+    match persona.records.tls13_compat_ccs {
+        CompatCcs::Never => false,
+        CompatCcs::Always => true,
+        CompatCcs::IfClientSessionId => !ch.session_id.is_empty(),
+    }
+}
+
+fn enc<T>(
+    r: Result<T, crate::codec::Overflow>,
+    persona: &TlsPersona,
+    what: &str,
+) -> Result<T, Fail> {
+    r.map_err(|_| Fail::internal(format!("{what} encoding"), persona))
+}
+
+/// Encodes a ServerHello or HelloRetryRequest.
+fn server_hello_message(
+    random: &[u8],
+    ch: &ClientHelloInfo,
+    suite: u16,
+    exts: &[(u16, Vec<u8>)],
+) -> Result<Vec<u8>, crate::codec::Overflow> {
+    let mut w = Writer::new();
+    w.u16(0x0303).bytes(random).vec8(|w| {
+        w.bytes(&ch.session_id);
+    });
+    w.u16(suite).u8(0);
+    neg::encode_extensions(&mut w, exts);
+    handshake_message(hs::SERVER_HELLO, &w.finish()?)
+}
+
+pub(crate) async fn handshake<S: rsh_base::Io>(
+    conn: &mut Conn<'_, S>,
+    identity: &ServerIdentity,
+    first: ClientHelloInfo,
+) -> Result<Established, Fail> {
+    let persona = conn.persona;
+    let env = conn.env;
+    conn.version = Some(0x0304);
+    check_hello(persona, &first)?;
+
+    let suite: &'static SuiteInfo = neg::select_suite_13(persona, &first).ok_or_else(|| {
+        Fail::react(
+            TlsErrorKind::NoCommonCipher,
+            &persona.reactions.no_common_cipher,
+        )
+    })?;
+    let hash = suite.prf;
+    let mut ch = first;
+    let mut ch_raw = conn.client_hello_raw.clone().unwrap_or_default();
+    let mut ccs_sent = false;
+    let mut hello_retry = false;
+    let mut initial_client_hello_raw = None;
+
+    let group = match decide_group(persona, &ch) {
+        GroupDecision::Share(g) => g,
+        GroupDecision::None => {
+            return Err(Fail::react(
+                TlsErrorKind::NoCommonGroup,
+                &persona.reactions.no_common_group,
+            ));
+        }
+        GroupDecision::Retry(g) => {
+            // Transcript restarts with message_hash(ClientHello1).
+            let h1 = hash.hash(&ch_raw);
+            let mut synthetic = vec![hs::MESSAGE_HASH, 0, 0];
+            synthetic.push(u8::try_from(h1.len()).unwrap_or(0));
+            synthetic.extend_from_slice(&h1);
+            conn.transcript = synthetic;
+            let mut cookie = vec![0u8; usize::from(persona.hello_retry.cookie_len)];
+            env.fill_random(&mut cookie);
+            let exts = neg::build_extensions(&persona.hello_retry.extensions, &ch, |rule| {
+                let data = rule.data.clone();
+                match rule.ext_type.0 {
+                    ext::SUPPORTED_VERSIONS => Some(vec![0x03, 0x04]),
+                    ext::KEY_SHARE => Some(g.to_be_bytes().to_vec()),
+                    ext::COOKIE => {
+                        if cookie.is_empty() {
+                            return None;
+                        }
+                        let mut w = Writer::new();
+                        w.vec16(|w| {
+                            w.bytes(&cookie);
+                        });
+                        w.finish().ok()
+                    }
+                    _ => Some(data.unwrap_or_default()),
+                }
+            });
+            // Mandatory HRR extensions are always "offered" in a TLS 1.3 hello.
+            let hrr = enc(
+                server_hello_message(&HRR_RANDOM, &ch, suite.code, &exts),
+                persona,
+                "HelloRetryRequest",
+            )?;
+            conn.queue_handshake(hrr);
+            if want_compat_ccs(persona, &ch) {
+                conn.queue_ccs()?;
+                ccs_sent = true;
+            }
+            conn.flush().await?;
+            hello_retry = true;
+            initial_client_hello_raw = Some(ch_raw.clone());
+
+            // Second ClientHello (a compatibility CCS may precede it).
+            let raw2 = loop {
+                match conn.next_message().await? {
+                    Msg::Ccs => continue,
+                    Msg::Handshake {
+                        typ: hs::CLIENT_HELLO,
+                        raw,
+                    } => break raw,
+                    Msg::Handshake { typ, .. } => {
+                        return Err(conn.unexpected(content::HANDSHAKE, Some(typ)));
+                    }
+                }
+            };
+            let record_version = conn.client_record_version.unwrap_or(0x0301);
+            let ch2 = ClientHelloInfo::parse(raw2.get(4..).unwrap_or(&[]), record_version)
+                .map_err(|reason| {
+                    Fail::react(
+                        TlsErrorKind::MalformedHello { reason },
+                        &persona.reactions.malformed_hello,
+                    )
+                })?;
+            conn.client_hello = Some(Box::new(ch2.clone()));
+            conn.client_hello_raw = Some(raw2.clone());
+            check_hello(persona, &ch2)?;
+            let bad = || {
+                Fail::react(
+                    TlsErrorKind::BadKeyExchange,
+                    &persona.reactions.bad_key_exchange,
+                )
+            };
+            if !ch2.key_shares.iter().any(|k| k.group.0 == g)
+                || !ch2.supported_versions.iter().any(|v| v.0 == 0x0304)
+                || !ch2.offers_suite(suite.code)
+            {
+                return Err(bad());
+            }
+            if !cookie.is_empty() {
+                let mut w = Writer::new();
+                w.vec16(|w| {
+                    w.bytes(&cookie);
+                });
+                if ch2.extension(ext::COOKIE) != w.finish().ok().as_deref() {
+                    return Err(bad());
+                }
+            }
+            ch = ch2;
+            ch_raw = raw2;
+            g
+        }
+    };
+    conn.transcript.extend_from_slice(&ch_raw);
+
+    let (entry, sni_matched) = neg::select_identity(conn, identity, &ch)?;
+    let alpn = neg::select_alpn(conn, &ch)?;
+    let (sig_scheme, cert) = neg::select_sig_13(persona, &ch, entry).ok_or_else(|| {
+        Fail::react(
+            TlsErrorKind::NoCommonSignature,
+            &persona.reactions.no_common_signature,
+        )
+    })?;
+
+    let share = ch
+        .key_shares
+        .iter()
+        .find(|k| k.group.0 == group)
+        .ok_or_else(|| {
+            Fail::react(
+                TlsErrorKind::BadKeyExchange,
+                &persona.reactions.bad_key_exchange,
+            )
+        })?;
+    let eph = Ephemeral::generate(group, env)
+        .ok_or_else(|| Fail::internal("group not implemented", persona))?;
+    let shared = eph.agree(&share.key_exchange).map_err(|_| {
+        Fail::react(
+            TlsErrorKind::BadKeyExchange,
+            &persona.reactions.bad_key_exchange,
+        )
+    })?;
+
+    let mut server_random = [0u8; 32];
+    env.fill_random(&mut server_random);
+    let exts = neg::build_extensions(&persona.server_hello.tls13_extensions, &ch, |rule| {
+        let data = rule.data.clone();
+        match rule.ext_type.0 {
+            ext::SUPPORTED_VERSIONS => Some(vec![0x03, 0x04]),
+            ext::KEY_SHARE => {
+                let mut w = Writer::new();
+                w.u16(group).vec16(|w| {
+                    w.bytes(&eph.public);
+                });
+                w.finish().ok()
+            }
+            ext::COOKIE => None,
+            _ => Some(data.unwrap_or_default()),
+        }
+    });
+    let server_hello = enc(
+        server_hello_message(&server_random, &ch, suite.code, &exts),
+        persona,
+        "ServerHello",
+    )?;
+    conn.queue_handshake(server_hello.clone());
+    if !ccs_sent && want_compat_ccs(persona, &ch) {
+        conn.queue_ccs()?;
+    }
+
+    // Handshake secrets.
+    let th_sh = conn.transcript_hash(hash);
+    let HandshakeSecrets {
+        handshake_secret: hs_secret,
+        client: c_hs,
+        server: s_hs,
+    } = handshake_secrets(hash, &shared, &th_sh);
+    let s_state = traffic_state(hash, suite.bulk, &s_hs)
+        .ok_or_else(|| Fail::internal("key setup", persona))?;
+    let c_state = traffic_state(hash, suite.bulk, &c_hs)
+        .ok_or_else(|| Fail::internal("key setup", persona))?;
+    conn.set_write(s_state)?;
+
+    // EncryptedExtensions.
+    let mfl = neg::max_fragment_code(&ch).filter(|_| {
+        persona
+            .encrypted_extensions
+            .iter()
+            .any(|r| r.ext_type.0 == ext::MAX_FRAGMENT_LENGTH)
+    });
+    let rsl = neg::client_record_size_limit(&ch).filter(|_| {
+        persona
+            .encrypted_extensions
+            .iter()
+            .any(|r| r.ext_type.0 == ext::RECORD_SIZE_LIMIT)
+    });
+    let staple_listed = persona
+        .encrypted_extensions
+        .iter()
+        .any(|r| r.ext_type.0 == ext::STATUS_REQUEST);
+    let ee_exts = neg::build_extensions(&persona.encrypted_extensions, &ch, |rule| {
+        let data = rule.data.clone();
+        match rule.ext_type.0 {
+            ext::SERVER_NAME => {
+                let ack = match persona.sni.ack {
+                    SniAck::Matched => sni_matched,
+                    SniAck::Any => ch.sni.is_some(),
+                };
+                ack.then(Vec::new)
+            }
+            ext::ALPN => alpn.as_deref().map(neg::alpn_body),
+            ext::SUPPORTED_GROUPS => Some(data.unwrap_or_else(|| neg::groups_body(persona))),
+            ext::MAX_FRAGMENT_LENGTH => mfl.map(|c| vec![c]),
+            ext::RECORD_SIZE_LIMIT => {
+                if rule.when == When::IfOffered && rsl.is_none() {
+                    return None;
+                }
+                Some(data.unwrap_or_else(|| {
+                    persona
+                        .records
+                        .max_fragment
+                        .saturating_add(1)
+                        .to_be_bytes()
+                        .to_vec()
+                }))
+            }
+            ext::HEARTBEAT => Some(data.unwrap_or_else(|| vec![1])),
+            // status_request in this list means "staple in the leaf CertificateEntry".
+            ext::STATUS_REQUEST | ext::SUPPORTED_VERSIONS | ext::KEY_SHARE | ext::COOKIE => None,
+            _ => Some(data.unwrap_or_default()),
+        }
+    });
+    let mut w = Writer::new();
+    neg::encode_extensions(&mut w, &ee_exts);
+    let ee = enc(
+        handshake_message(
+            hs::ENCRYPTED_EXTENSIONS,
+            &enc(w.finish(), persona, "EncryptedExtensions")?,
+        ),
+        persona,
+        "EncryptedExtensions",
+    )?;
+    conn.queue_handshake(ee);
+
+    // Certificate.
+    let staple = staple_listed && ch.has_extension(ext::STATUS_REQUEST);
+    let mut w = Writer::new();
+    w.u8(0).vec24(|w| {
+        for (i, c) in cert.chain.iter().enumerate() {
+            w.vec24(|w| {
+                w.bytes(c);
+            });
+            w.vec16(|w| {
+                if i == 0
+                    && staple
+                    && let Some(ocsp) = &cert.ocsp_response
+                {
+                    w.u16(ext::STATUS_REQUEST).vec16(|w| {
+                        w.u8(1).vec24(|w| {
+                            w.bytes(ocsp);
+                        });
+                    });
+                }
+            });
+        }
+    });
+    let certificate = enc(
+        handshake_message(hs::CERTIFICATE, &enc(w.finish(), persona, "Certificate")?),
+        persona,
+        "Certificate",
+    )?;
+    conn.queue_handshake(certificate);
+
+    // CertificateVerify.
+    let mut signed = vec![0x20u8; 64];
+    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\x00");
+    signed.extend_from_slice(&conn.transcript_hash(hash));
+    let sig = cert.key.sign(sig_scheme, &signed, env).map_err(|e| {
+        Fail::react(
+            TlsErrorKind::Unimplemented {
+                what: format!("signature: {e}"),
+            },
+            &persona.reactions.no_common_signature,
+        )
+    })?;
+    let mut w = Writer::new();
+    w.u16(sig_scheme).vec16(|w| {
+        w.bytes(&sig);
+    });
+    let cv = enc(
+        handshake_message(
+            hs::CERTIFICATE_VERIFY,
+            &enc(w.finish(), persona, "CertificateVerify")?,
+        ),
+        persona,
+        "CertificateVerify",
+    )?;
+    conn.queue_handshake(cv);
+
+    // Finished.
+    let s_verify = finished_verify_data(hash, &s_hs, &conn.transcript_hash(hash));
+    conn.queue_handshake(enc(
+        handshake_message(hs::FINISHED, &s_verify),
+        persona,
+        "Finished",
+    )?);
+    conn.flush().await?;
+
+    // Application secrets (transcript through server Finished).
+    let th_sf = conn.transcript_hash(hash);
+    let AppSecrets {
+        client: c_ap,
+        server: s_ap,
+        exporter,
+        ..
+    } = app_secrets(hash, &hs_secret, &th_sf);
+
+    // Client Finished.
+    conn.read = c_state;
+    if ch.has_extension(ext::EARLY_DATA) {
+        conn.early_data_budget = persona.limits.max_early_data;
+    }
+    let mut ccs_seen = 0u8;
+    let fin = loop {
+        match conn.next_message().await? {
+            Msg::Ccs if ccs_seen == 0 => ccs_seen = 1,
+            Msg::Ccs => return Err(conn.unexpected(content::CHANGE_CIPHER_SPEC, None)),
+            Msg::Handshake {
+                typ: hs::FINISHED,
+                raw,
+            } => break raw,
+            Msg::Handshake { typ, .. } => {
+                return Err(conn.unexpected(content::HANDSHAKE, Some(typ)));
+            }
+        }
+    };
+    conn.early_data_budget = 0;
+    let c_verify = finished_verify_data(hash, &c_hs, &th_sf);
+    if !ct_eq(fin.get(4..).unwrap_or(&[]), &c_verify) {
+        return Err(Fail::react(
+            TlsErrorKind::BadFinished,
+            &persona.reactions.bad_finished,
+        ));
+    }
+    conn.transcript.extend_from_slice(&fin);
+
+    conn.read = traffic_state(hash, suite.bulk, &c_ap)
+        .ok_or_else(|| Fail::internal("key setup", persona))?;
+    conn.set_write(
+        traffic_state(hash, suite.bulk, &s_ap)
+            .ok_or_else(|| Fail::internal("key setup", persona))?,
+    )?;
+
+    // NewSessionTicket messages. Resumption is not accepted, so the tickets are opaque random
+    // bytes of the persona's length.
+    for i in 0..persona.sessions.tls13_ticket_count {
+        let mut age_add = [0u8; 4];
+        env.fill_random(&mut age_add);
+        let mut ticket = vec![0u8; usize::from(persona.sessions.ticket_len)];
+        env.fill_random(&mut ticket);
+        let nonce_len = usize::from(persona.sessions.tls13_ticket_nonce_len);
+        let counter = u64::from(i).to_be_bytes();
+        let mut nonce = vec![0u8; nonce_len];
+        for (d, s) in nonce.iter_mut().rev().zip(counter.iter().rev()) {
+            *d = *s;
+        }
+        let mut w = Writer::new();
+        w.u32(persona.sessions.tls13_ticket_lifetime)
+            .bytes(&age_add);
+        w.vec8(|w| {
+            w.bytes(&nonce);
+        });
+        w.vec16(|w| {
+            w.bytes(&ticket);
+        });
+        w.vec16(|_| {});
+        let nst = enc(
+            handshake_message(
+                hs::NEW_SESSION_TICKET,
+                &enc(w.finish(), persona, "NewSessionTicket")?,
+            ),
+            persona,
+            "NewSessionTicket",
+        )?;
+        conn.queue_handshake(nst);
+    }
+    conn.flush().await?;
+
+    let cr = hex::encode(&ch.random);
+    let keylog = vec![
+        format!(
+            "CLIENT_HANDSHAKE_TRAFFIC_SECRET {cr} {}",
+            hex::encode(&c_hs)
+        ),
+        format!(
+            "SERVER_HANDSHAKE_TRAFFIC_SECRET {cr} {}",
+            hex::encode(&s_hs)
+        ),
+        format!("CLIENT_TRAFFIC_SECRET_0 {cr} {}", hex::encode(&c_ap)),
+        format!("SERVER_TRAFFIC_SECRET_0 {cr} {}", hex::encode(&s_ap)),
+        format!("EXPORTER_SECRET {cr} {}", hex::encode(&exporter)),
+    ];
+    let mut max_fragment = usize::from(persona.records.max_fragment);
+    if let Some(c) = mfl {
+        max_fragment = max_fragment.min(neg::max_fragment_size(c));
+    }
+    if let Some(l) = rsl {
+        // RFC 8449: the limit counts the content type byte in TLS 1.3.
+        max_fragment = max_fragment.min(l.saturating_sub(1));
+    }
+    if hello_retry {
+        conn.client_hello = Some(Box::new(ch.clone()));
+    }
+    Ok(Established {
+        version: 0x0304,
+        suite: suite.code,
+        group: Some(group),
+        sig_scheme: Some(sig_scheme),
+        alpn,
+        sni_matched,
+        ems: false,
+        hello_retry,
+        server_hello_raw: server_hello,
+        initial_client_hello_raw,
+        keylog,
+        tls13: Some(Tls13Keys {
+            hash,
+            bulk: suite.bulk,
+            client_secret: c_ap,
+            server_secret: s_ap,
+        }),
+        max_fragment,
+    })
+}

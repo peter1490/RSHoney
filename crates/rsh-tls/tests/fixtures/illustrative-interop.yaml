@@ -1,0 +1,82 @@
+# UNVERIFIED — not captured from a reference system
+# Test persona: enables every version, suite, group and scheme the engine implements, so that
+# interoperability tests can reach each code path. It imitates no product.
+name: illustrative-interop
+description: All implemented features enabled; for interop tests only.
+versions: [tls1.3, tls1.2, tls1.1, tls1.0]
+cipher_suites:
+  - TLS_AES_128_GCM_SHA256
+  - TLS_AES_256_GCM_SHA384
+  - TLS_CHACHA20_POLY1305_SHA256
+  - TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+  - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+  - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+  - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+  - TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+  - TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+  - TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256
+  - TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256
+  - TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384
+  - TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384
+  - TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA
+  - TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+  - TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA
+  - TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
+  - TLS_RSA_WITH_AES_128_GCM_SHA256
+  - TLS_RSA_WITH_AES_256_GCM_SHA384
+  - TLS_RSA_WITH_AES_128_CBC_SHA256
+  - TLS_RSA_WITH_AES_256_CBC_SHA256
+  - TLS_RSA_WITH_AES_128_CBC_SHA
+  - TLS_RSA_WITH_AES_256_CBC_SHA
+  - TLS_ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA
+  - TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA
+  - TLS_RSA_WITH_3DES_EDE_CBC_SHA
+cipher_preference: client
+groups: [x25519, secp256r1, secp384r1]
+group_preference: client
+signature_schemes:
+  - ecdsa_secp256r1_sha256
+  - ecdsa_secp384r1_sha384
+  - rsa_pss_rsae_sha256
+  - rsa_pss_rsae_sha384
+  - rsa_pss_rsae_sha512
+  - rsa_pkcs1_sha256
+  - rsa_pkcs1_sha384
+  - rsa_pkcs1_sha512
+  - rsa_pkcs1_sha1
+  - ecdsa_sha1
+signature_preference: client
+server_hello:
+  tls12_extensions:
+    - { type: renegotiation_info }
+    - { type: server_name }
+    - { type: ec_point_formats }
+    - { type: session_ticket }
+    - { type: extended_master_secret }
+    - { type: application_layer_protocol_negotiation }
+    - { type: status_request }
+  random: random
+  session_id: { mode: random, length: 32 }
+encrypted_extensions:
+  - { type: server_name }
+  - { type: supported_groups }
+  - { type: application_layer_protocol_negotiation }
+hello_retry:
+  enabled: true
+alpn:
+  protocols: [h2, http/1.1]
+  preference: server
+sessions:
+  tls12_tickets: true
+  tls12_ticket_lifetime_hint: 7200
+  tls13_ticket_count: 2
+  tls13_ticket_lifetime: 7200
+  tls13_ticket_nonce_len: 8
+  ticket_len: 160
+records:
+  tls13_compat_ccs: if_client_session_id
+post_handshake:
+  heartbeat: ignore
+  reply_close_notify: true
+limits:
+  handshake_timeout_ms: 10000

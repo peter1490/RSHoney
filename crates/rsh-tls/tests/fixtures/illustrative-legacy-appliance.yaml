@@ -1,0 +1,33 @@
+# UNVERIFIED — not captured from a reference system
+# A made-up "legacy appliance" persona used by the JARM-style determinism tests: TLS 1.0–1.2
+# only, client cipher preference, CBC suites, gmt_unix_time random, silent close on errors.
+# Values were chosen to exercise the engine, not copied from any product.
+name: illustrative-legacy-appliance
+versions: [tls1.2, tls1.1, tls1.0]
+cipher_suites:
+  - TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+  - TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
+  - TLS_RSA_WITH_AES_128_CBC_SHA
+  - TLS_RSA_WITH_AES_256_CBC_SHA
+  - TLS_RSA_WITH_3DES_EDE_CBC_SHA
+  - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+cipher_preference: client
+groups: [secp256r1, secp384r1]
+signature_schemes: [rsa_pkcs1_sha256, rsa_pkcs1_sha1]
+tls12_missing_signature_algorithms: assume_sha1
+server_hello:
+  tls12_extensions:
+    - { type: ec_point_formats }
+    - { type: renegotiation_info }
+  random: unix_time_prefix
+  session_id: { mode: random, length: 32 }
+  empty_extensions_block: empty
+downgrade:
+  sentinel: false
+  honor_fallback_scsv: false
+reactions:
+  no_common_cipher: { action: close }
+  unsupported_version: { action: alert, description: handshake_failure }
+records:
+  coalesce_handshake: false
+  single_write_flight: false

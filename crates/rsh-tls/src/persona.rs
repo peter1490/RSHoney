@@ -1,0 +1,1071 @@
+//! The TLS persona: every server-side choice an observer could fingerprint, as data.
+//!
+//! A persona is compiled from captures of a reference system (see `docs/03-fidelity-engine.md`).
+//! The engine reads it and never substitutes a built-in behaviour for a missing field: serde
+//! defaults exist only so that hand-written test personas stay short, and they are neutral
+//! (no extensions, no tickets, RFC alert codes), not modelled on any product.
+
+use serde::{Deserialize, Serialize};
+
+use crate::codes::{
+    AlertDescription, CipherSuite, ExtensionType, NamedGroup, ProtocolVersion, SignatureScheme,
+};
+use crate::codes::{ext, level};
+use crate::{kx, suites};
+
+/// The complete wire behaviour of a TLS server.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsPersona {
+    /// Identifier, for logs and telemetry.
+    pub name: String,
+    /// Free text: where this persona was captured from.
+    #[serde(default)]
+    pub description: String,
+    /// Protocol versions accepted, in the server's preference order (normally highest first).
+    pub versions: Vec<ProtocolVersion>,
+    /// Cipher suites, in the server's preference order. Suites this engine does not implement
+    /// are skipped at selection time (see [`TlsPersona::validate`]).
+    pub cipher_suites: Vec<CipherSuite>,
+    /// Whose order decides the cipher suite.
+    #[serde(default)]
+    pub cipher_preference: Preference,
+    /// A client offers TLS 1.3 in `supported_versions` but no TLS 1.3 suite the persona
+    /// enables: fail with `reactions.no_common_cipher`, or negotiate the next common version.
+    #[serde(default)]
+    pub tls13_without_common_suite: Tls13WithoutSuite,
+    /// Key-exchange groups, in the server's preference order.
+    pub groups: Vec<NamedGroup>,
+    /// Whose order decides the key-exchange group.
+    #[serde(default)]
+    pub group_preference: Preference,
+    /// Signature schemes for `ServerKeyExchange` and `CertificateVerify`, in preference order.
+    pub signature_schemes: Vec<SignatureScheme>,
+    /// Whose order decides the signature scheme.
+    #[serde(default)]
+    pub signature_preference: Preference,
+    /// TLS 1.2 client without `signature_algorithms`.
+    #[serde(default)]
+    pub tls12_missing_signature_algorithms: MissingSignatureAlgorithms,
+    /// ServerHello layout.
+    pub server_hello: ServerHelloRules,
+    /// TLS 1.3 `EncryptedExtensions`, in wire order.
+    #[serde(default)]
+    pub encrypted_extensions: Vec<ExtensionRule>,
+    /// TLS 1.3 `HelloRetryRequest` behaviour.
+    #[serde(default)]
+    pub hello_retry: HelloRetryRules,
+    /// Application-layer protocol negotiation.
+    #[serde(default)]
+    pub alpn: AlpnRules,
+    /// Server name indication.
+    #[serde(default)]
+    pub sni: SniRules,
+    /// Session IDs and tickets.
+    #[serde(default)]
+    pub sessions: SessionRules,
+    /// Record framing.
+    #[serde(default)]
+    pub records: RecordRules,
+    /// Downgrade protection.
+    #[serde(default)]
+    pub downgrade: DowngradeRules,
+    /// Behaviour after the handshake.
+    #[serde(default)]
+    pub post_handshake: PostHandshakeRules,
+    /// What the server does on each abnormal condition.
+    #[serde(default)]
+    pub reactions: Reactions,
+    /// Resource limits (also observable: a real stack's limits are part of its fingerprint).
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+/// What to do when TLS 1.3 is the best common version but no TLS 1.3 suite is common.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tls13WithoutSuite {
+    /// Keep TLS 1.3 and fail cipher selection.
+    #[default]
+    Fail,
+    /// Negotiate the best common version below TLS 1.3 instead.
+    NextVersion,
+}
+
+/// Whose preference order wins a negotiation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Preference {
+    /// The server's list order wins.
+    #[default]
+    Server,
+    /// The client's list order wins.
+    Client,
+}
+
+/// TLS 1.2 behaviour when the client sends no `signature_algorithms` extension.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingSignatureAlgorithms {
+    /// RFC 5246 §7.4.1.4.1: assume SHA-1 with the certificate's algorithm.
+    #[default]
+    AssumeSha1,
+    /// Use the first persona scheme the key supports.
+    FirstSupported,
+    /// Treat as no common signature algorithm.
+    Refuse,
+}
+
+/// When an extension listed in a rule appears.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum When {
+    /// Only if the client sent the same extension (and the engine condition of the type
+    /// holds, see [`ExtensionRule`]).
+    #[default]
+    IfOffered,
+    /// Whenever the engine condition of the type holds, even if the client did not offer it.
+    Always,
+}
+
+/// One extension in a server message, at the position of the rule in its list.
+///
+/// Engine conditions by type, on top of [`When`]:
+/// * `server_name`: see [`SniRules::ack`]; empty body.
+/// * `ec_point_formats`: only when the negotiated suite uses ECDHE or ECDSA; body is `data`
+///   (default `0100`, uncompressed only).
+/// * `renegotiation_info`: offered means the extension or the SCSV; body `00`.
+/// * `extended_master_secret`: always requires the client's offer; enables RFC 7627.
+/// * `session_ticket`: requires [`SessionRules::tls12_tickets`]; enables `NewSessionTicket`.
+/// * `status_request`: requires an OCSP response in the identity; enables `CertificateStatus`.
+/// * `application_layer_protocol_negotiation`: only when a protocol was selected.
+/// * `max_fragment_length`: echoes a valid client value and applies it.
+/// * `record_size_limit`: body is `data` (two bytes) or the persona fragment size.
+/// * `heartbeat`: body is `data` (default `01`).
+/// * `supported_versions`, `key_share`, `cookie`: TLS 1.3 ServerHello and HelloRetryRequest.
+/// * `supported_groups`: body is the persona group list.
+/// * any other type: body is `data` (default empty).
+///
+/// Types whose behaviour the engine does not implement (`encrypt_then_mac`, `early_data`,
+/// `pre_shared_key`, `next_protocol_negotiation`) are rejected by [`TlsPersona::validate`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionRule {
+    /// Extension type (name, `0x…` or number).
+    #[serde(rename = "type")]
+    pub ext_type: ExtensionType,
+    /// When the extension is sent.
+    #[serde(default)]
+    pub when: When,
+    /// Body override, hexadecimal.
+    #[serde(
+        default,
+        with = "crate::hexser::opt_bytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub data: Option<Vec<u8>>,
+}
+
+impl ExtensionRule {
+    /// A rule with default condition and body.
+    pub fn new(ext_type: u16) -> Self {
+        Self {
+            ext_type: ExtensionType(ext_type),
+            when: When::IfOffered,
+            data: None,
+        }
+    }
+}
+
+/// ServerHello layout and identifiers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerHelloRules {
+    /// Extensions of a TLS 1.0–1.2 ServerHello, in wire order.
+    #[serde(default)]
+    pub tls12_extensions: Vec<ExtensionRule>,
+    /// Extensions of a TLS 1.3 ServerHello, in wire order. Must contain `supported_versions`
+    /// and `key_share` when TLS 1.3 is enabled.
+    #[serde(default = "default_tls13_sh_extensions")]
+    pub tls13_extensions: Vec<ExtensionRule>,
+    /// Shape of `ServerHello.random` (TLS ≤ 1.2).
+    #[serde(default)]
+    pub random: RandomRule,
+    /// `ServerHello.session_id` for TLS ≤ 1.2 full handshakes.
+    #[serde(default)]
+    pub session_id: SessionIdRule,
+    /// `ServerHello.session_id` for TLS ≤ 1.2 when a session ticket will be issued; `None`
+    /// means the same as [`Self::session_id`].
+    #[serde(default)]
+    pub session_id_with_ticket: Option<SessionIdRule>,
+    /// TLS ≤ 1.2 ServerHello with no extension to send: omit the block or send `00 00`.
+    #[serde(default)]
+    pub empty_extensions_block: EmptyExtensions,
+}
+
+/// Encoding of an empty TLS ≤ 1.2 ServerHello extension block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmptyExtensions {
+    /// No extensions field at all.
+    #[default]
+    Omit,
+    /// A zero-length extensions field.
+    Empty,
+}
+
+impl Default for ServerHelloRules {
+    fn default() -> Self {
+        Self {
+            tls12_extensions: Vec::new(),
+            tls13_extensions: default_tls13_sh_extensions(),
+            random: RandomRule::default(),
+            session_id: SessionIdRule::default(),
+            session_id_with_ticket: None,
+            empty_extensions_block: EmptyExtensions::default(),
+        }
+    }
+}
+
+fn default_tls13_sh_extensions() -> Vec<ExtensionRule> {
+    vec![
+        ExtensionRule::new(ext::SUPPORTED_VERSIONS),
+        ExtensionRule::new(ext::KEY_SHARE),
+    ]
+}
+
+/// `ServerHello.random` shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RandomRule {
+    /// 32 random bytes.
+    #[default]
+    Random,
+    /// Four bytes of Unix time then 28 random bytes (RFC 5246 `gmt_unix_time`).
+    UnixTimePrefix,
+}
+
+/// `ServerHello.session_id` for TLS ≤ 1.2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "mode")]
+pub enum SessionIdRule {
+    /// Random bytes of the given length (1–32).
+    Random {
+        /// Number of bytes.
+        length: u8,
+    },
+    /// Zero-length session ID.
+    Empty,
+    /// Echo the client's session ID (empty if none).
+    Echo,
+}
+
+impl Default for SessionIdRule {
+    fn default() -> Self {
+        SessionIdRule::Random { length: 32 }
+    }
+}
+
+/// TLS 1.3 HelloRetryRequest behaviour.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelloRetryRules {
+    /// Send a HelloRetryRequest when the client offered no usable key share but supports a
+    /// common group. When false the handshake fails with `reactions.no_common_group`.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// With server group preference: ask for the preferred group even when the client already
+    /// offered a share for another acceptable group.
+    #[serde(default)]
+    pub prefer_server_group: bool,
+    /// Length of an opaque `cookie` to include (0 = no cookie).
+    #[serde(default)]
+    pub cookie_len: u16,
+    /// HelloRetryRequest extensions, in wire order.
+    #[serde(default = "default_hrr_extensions")]
+    pub extensions: Vec<ExtensionRule>,
+}
+
+impl Default for HelloRetryRules {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prefer_server_group: false,
+            cookie_len: 0,
+            extensions: default_hrr_extensions(),
+        }
+    }
+}
+
+fn default_hrr_extensions() -> Vec<ExtensionRule> {
+    vec![
+        ExtensionRule::new(ext::KEY_SHARE),
+        ExtensionRule::new(ext::SUPPORTED_VERSIONS),
+        ExtensionRule {
+            ext_type: ExtensionType(ext::COOKIE),
+            when: When::Always,
+            data: None,
+        },
+    ]
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Application-layer protocol negotiation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlpnRules {
+    /// Protocols the server accepts, in preference order. Empty: ALPN is ignored.
+    #[serde(default)]
+    pub protocols: Vec<String>,
+    /// Whose order decides the protocol.
+    #[serde(default)]
+    pub preference: Preference,
+    /// The client offered ALPN but no protocol overlaps. `continue` omits the extension.
+    #[serde(default = "continue_")]
+    pub on_no_overlap: Reaction,
+}
+
+impl Default for AlpnRules {
+    fn default() -> Self {
+        Self {
+            protocols: Vec::new(),
+            preference: Preference::Server,
+            on_no_overlap: Reaction::Continue,
+        }
+    }
+}
+
+fn continue_() -> Reaction {
+    Reaction::Continue
+}
+
+/// Server name indication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SniRules {
+    /// The client asked for a name no identity entry carries. `continue` serves the default
+    /// identity.
+    #[serde(default = "continue_")]
+    pub on_unknown: Reaction,
+    /// When the empty `server_name` acknowledgement is sent (if listed in the extension order).
+    #[serde(default)]
+    pub ack: SniAck,
+}
+
+impl Default for SniRules {
+    fn default() -> Self {
+        Self {
+            on_unknown: Reaction::Continue,
+            ack: SniAck::default(),
+        }
+    }
+}
+
+/// When the `server_name` extension is acknowledged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SniAck {
+    /// Only when the name matched an identity entry.
+    #[default]
+    Matched,
+    /// Whenever the client sent a name.
+    Any,
+}
+
+/// Session identifiers and tickets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRules {
+    /// Issue RFC 5077 tickets in TLS ≤ 1.2 (needs `session_ticket` in the ServerHello list).
+    #[serde(default)]
+    pub tls12_tickets: bool,
+    /// `ticket_lifetime_hint` of TLS ≤ 1.2 tickets, seconds.
+    #[serde(default)]
+    pub tls12_ticket_lifetime_hint: u32,
+    /// Number of TLS 1.3 `NewSessionTicket` messages sent after the handshake.
+    #[serde(default)]
+    pub tls13_ticket_count: u8,
+    /// `ticket_lifetime` of TLS 1.3 tickets, seconds.
+    #[serde(default)]
+    pub tls13_ticket_lifetime: u32,
+    /// Length of the TLS 1.3 `ticket_nonce`.
+    #[serde(default)]
+    pub tls13_ticket_nonce_len: u8,
+    /// Length of the opaque ticket (both versions).
+    #[serde(default = "default_ticket_len")]
+    pub ticket_len: u16,
+}
+
+impl Default for SessionRules {
+    fn default() -> Self {
+        Self {
+            tls12_tickets: false,
+            tls12_ticket_lifetime_hint: 0,
+            tls13_ticket_count: 0,
+            tls13_ticket_lifetime: 0,
+            tls13_ticket_nonce_len: 0,
+            ticket_len: default_ticket_len(),
+        }
+    }
+}
+
+fn default_ticket_len() -> u16 {
+    128
+}
+
+/// Record-layer framing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordRules {
+    /// Largest application-data plaintext per record (64–16384).
+    #[serde(default = "max_fragment")]
+    pub max_fragment: u16,
+    /// Largest handshake plaintext per record (64–16384).
+    #[serde(default = "max_fragment")]
+    pub handshake_fragment: u16,
+    /// Pack consecutive handshake messages of a flight into shared records (true) or start a
+    /// new record for each message (false).
+    #[serde(default = "yes")]
+    pub coalesce_handshake: bool,
+    /// Send a flight with one write (true) or one write per record (false). Changes TCP
+    /// segmentation, which passive fingerprinting sees.
+    #[serde(default = "yes")]
+    pub single_write_flight: bool,
+    /// Record-header version of messages sent before the version is negotiated (alerts on a
+    /// malformed hello) and of the first flight.
+    #[serde(default)]
+    pub initial_record_version: RecordVersionRule,
+    /// TLS 1.2 AES-GCM explicit nonce.
+    #[serde(default)]
+    pub gcm_explicit_nonce: ExplicitNonce,
+    /// TLS 1.3 middlebox-compatibility `ChangeCipherSpec` after ServerHello/HelloRetryRequest.
+    #[serde(default)]
+    pub tls13_compat_ccs: CompatCcs,
+}
+
+impl Default for RecordRules {
+    fn default() -> Self {
+        Self {
+            max_fragment: max_fragment(),
+            handshake_fragment: max_fragment(),
+            coalesce_handshake: true,
+            single_write_flight: true,
+            initial_record_version: RecordVersionRule::default(),
+            gcm_explicit_nonce: ExplicitNonce::default(),
+            tls13_compat_ccs: CompatCcs::default(),
+        }
+    }
+}
+
+fn max_fragment() -> u16 {
+    16384
+}
+
+/// Record-header version before and during the first flight.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "mode", content = "version")]
+pub enum RecordVersionRule {
+    /// The negotiated version (`0x0303` for TLS 1.3); before negotiation, the client's
+    /// record version.
+    #[default]
+    Negotiated,
+    /// The version of the client's first record.
+    ClientRecord,
+    /// A fixed value.
+    Fixed(ProtocolVersion),
+}
+
+/// TLS 1.2 AES-GCM `nonce_explicit` source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplicitNonce {
+    /// The record sequence number.
+    #[default]
+    Sequence,
+    /// Random bytes.
+    Random,
+}
+
+/// TLS 1.3 compatibility `ChangeCipherSpec`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompatCcs {
+    /// Never send one.
+    Never,
+    /// Always send one.
+    Always,
+    /// When the client sent a non-empty legacy session ID (RFC 8446 Appendix D.4).
+    #[default]
+    IfClientSessionId,
+}
+
+/// Version-downgrade protection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DowngradeRules {
+    /// Put the RFC 8446 `DOWNGRD` sentinel in the random when negotiating below the highest
+    /// supported version.
+    #[serde(default = "yes")]
+    pub sentinel: bool,
+    /// Honour `TLS_FALLBACK_SCSV` (RFC 7507): react with `reactions.inappropriate_fallback`.
+    #[serde(default = "yes")]
+    pub honor_fallback_scsv: bool,
+}
+
+impl Default for DowngradeRules {
+    fn default() -> Self {
+        Self {
+            sentinel: true,
+            honor_fallback_scsv: true,
+        }
+    }
+}
+
+/// Behaviour after the handshake.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostHandshakeRules {
+    /// Client-initiated renegotiation (a ClientHello after the handshake, TLS ≤ 1.2).
+    /// `continue` ignores the message. Renegotiation itself is never performed.
+    #[serde(default = "no_renegotiation")]
+    pub renegotiation: Reaction,
+    /// Heartbeat requests (content type 24).
+    #[serde(default)]
+    pub heartbeat: HeartbeatRule,
+    /// Answer the client's `close_notify` with our own.
+    #[serde(default = "yes")]
+    pub reply_close_notify: bool,
+}
+
+impl Default for PostHandshakeRules {
+    fn default() -> Self {
+        Self {
+            renegotiation: no_renegotiation(),
+            heartbeat: HeartbeatRule::default(),
+            reply_close_notify: true,
+        }
+    }
+}
+
+fn no_renegotiation() -> Reaction {
+    Reaction::Alert {
+        level: level::WARNING,
+        description: AlertDescription(100),
+        linger_ms: 0,
+    }
+}
+
+/// Handling of heartbeat requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeartbeatRule {
+    /// Discard them.
+    #[default]
+    Ignore,
+    /// Answer well-formed requests per RFC 6520 (never more bytes than were received).
+    Respond,
+}
+
+/// A server's reaction to an abnormal condition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "action")]
+pub enum Reaction {
+    /// Send an alert, then optionally keep reading (and discarding) for `linger_ms` before
+    /// closing. A warning-level alert on a condition that allows it lets the handshake go on.
+    Alert {
+        /// 1 = warning, 2 = fatal (default).
+        #[serde(default = "fatal")]
+        level: u8,
+        /// Alert description.
+        description: AlertDescription,
+        /// Keep the connection open this long after the alert before closing.
+        #[serde(default)]
+        linger_ms: u64,
+    },
+    /// Close the connection without sending anything.
+    Close,
+    /// Send nothing and keep the connection open, discarding input, until the peer closes or
+    /// `max_ms` elapses.
+    Hang {
+        /// How long to hold the connection (capped by `limits.max_hang_ms`).
+        max_ms: u64,
+    },
+    /// Carry on as if nothing happened. Only meaningful for conditions documented as allowing it
+    /// (unknown SNI, ALPN mismatch, renegotiation); elsewhere it behaves like `close`.
+    Continue,
+}
+
+fn fatal() -> u8 {
+    level::FATAL
+}
+
+impl Reaction {
+    /// A fatal alert.
+    pub fn alert(description: u8) -> Self {
+        Reaction::Alert {
+            level: level::FATAL,
+            description: AlertDescription(description),
+            linger_ms: 0,
+        }
+    }
+}
+
+/// Reactions to abnormal conditions during the handshake.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reactions {
+    /// The first bytes are not a TLS record (for example an HTTP request on the TLS port).
+    #[serde(default = "r_close")]
+    pub not_tls: Reaction,
+    /// An SSL 2.0-compatible ClientHello.
+    #[serde(default = "r_close")]
+    pub sslv2_hello: Reaction,
+    /// A ClientHello that does not parse, or has duplicate extensions.
+    #[serde(default = "r_decode_error")]
+    pub malformed_hello: Reaction,
+    /// No common protocol version.
+    #[serde(default = "r_protocol_version")]
+    pub unsupported_version: Reaction,
+    /// No common cipher suite.
+    #[serde(default = "r_handshake_failure")]
+    pub no_common_cipher: Reaction,
+    /// No common key-exchange group.
+    #[serde(default = "r_handshake_failure")]
+    pub no_common_group: Reaction,
+    /// No usable signature scheme.
+    #[serde(default = "r_handshake_failure")]
+    pub no_common_signature: Reaction,
+    /// The client did not offer the null compression method.
+    #[serde(default = "r_illegal_parameter")]
+    pub no_null_compression: Reaction,
+    /// `TLS_FALLBACK_SCSV` on a downgraded connection.
+    #[serde(default = "r_inappropriate_fallback")]
+    pub inappropriate_fallback: Reaction,
+    /// A TLS 1.3 ClientHello without a mandatory extension.
+    #[serde(default = "r_missing_extension")]
+    pub missing_extension: Reaction,
+    /// A message of the wrong type for the handshake state.
+    #[serde(default = "r_unexpected_message")]
+    pub unexpected_message: Reaction,
+    /// A record with a bad header, an undecodable body, or a handshake message or record
+    /// count over the limit.
+    #[serde(default = "r_decode_error")]
+    pub bad_record: Reaction,
+    /// A record longer than `limits.max_record_len`, or plaintext longer than 2^14.
+    #[serde(default = "r_record_overflow")]
+    pub record_overflow: Reaction,
+    /// A protected record that does not decrypt.
+    #[serde(default = "r_bad_record_mac")]
+    pub bad_record_mac: Reaction,
+    /// An invalid key-exchange share or `ClientKeyExchange`.
+    #[serde(default = "r_illegal_parameter")]
+    pub bad_key_exchange: Reaction,
+    /// A client `Finished` that does not verify.
+    #[serde(default = "r_decrypt_error")]
+    pub bad_finished: Reaction,
+    /// The negotiation selected something the engine does not implement (should not happen
+    /// with a validated persona).
+    #[serde(default = "r_internal_error")]
+    pub unimplemented: Reaction,
+    /// The handshake did not complete within `limits.handshake_timeout_ms`.
+    #[serde(default = "r_close")]
+    pub timeout: Reaction,
+}
+
+impl Default for Reactions {
+    fn default() -> Self {
+        Self {
+            not_tls: r_close(),
+            sslv2_hello: r_close(),
+            malformed_hello: r_decode_error(),
+            unsupported_version: r_protocol_version(),
+            no_common_cipher: r_handshake_failure(),
+            no_common_group: r_handshake_failure(),
+            no_common_signature: r_handshake_failure(),
+            no_null_compression: r_illegal_parameter(),
+            inappropriate_fallback: r_inappropriate_fallback(),
+            missing_extension: r_missing_extension(),
+            unexpected_message: r_unexpected_message(),
+            bad_record: r_decode_error(),
+            record_overflow: r_record_overflow(),
+            bad_record_mac: r_bad_record_mac(),
+            bad_key_exchange: r_illegal_parameter(),
+            bad_finished: r_decrypt_error(),
+            unimplemented: r_internal_error(),
+            timeout: r_close(),
+        }
+    }
+}
+
+fn r_close() -> Reaction {
+    Reaction::Close
+}
+fn r_decode_error() -> Reaction {
+    Reaction::alert(50)
+}
+fn r_record_overflow() -> Reaction {
+    Reaction::alert(22)
+}
+fn r_protocol_version() -> Reaction {
+    Reaction::alert(70)
+}
+fn r_handshake_failure() -> Reaction {
+    Reaction::alert(40)
+}
+fn r_illegal_parameter() -> Reaction {
+    Reaction::alert(47)
+}
+fn r_inappropriate_fallback() -> Reaction {
+    Reaction::alert(86)
+}
+fn r_missing_extension() -> Reaction {
+    Reaction::alert(109)
+}
+fn r_unexpected_message() -> Reaction {
+    Reaction::alert(10)
+}
+fn r_bad_record_mac() -> Reaction {
+    Reaction::alert(20)
+}
+fn r_decrypt_error() -> Reaction {
+    Reaction::alert(51)
+}
+fn r_internal_error() -> Reaction {
+    Reaction::alert(80)
+}
+
+/// Resource limits. Hostile input never makes the engine exceed these.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// The whole handshake must complete within this time.
+    #[serde(default = "d_handshake_timeout")]
+    pub handshake_timeout_ms: u64,
+    /// Largest record body accepted (ciphertext), at most 18432.
+    #[serde(default = "d_max_record")]
+    pub max_record_len: u16,
+    /// Largest handshake message accepted.
+    #[serde(default = "d_max_hs")]
+    pub max_handshake_message: u32,
+    /// Records accepted before the handshake completes.
+    #[serde(default = "d_max_records")]
+    pub max_handshake_records: u32,
+    /// Consecutive empty records accepted.
+    #[serde(default = "d_small")]
+    pub max_empty_records: u32,
+    /// Warning alerts accepted over a connection.
+    #[serde(default = "d_small")]
+    pub max_warning_alerts: u32,
+    /// Client bytes kept for [`crate::TlsError`] and telemetry.
+    #[serde(default = "d_captured")]
+    pub max_captured_bytes: u32,
+    /// Undecryptable bytes skipped when the client sends rejected 0-RTT data.
+    #[serde(default = "d_early")]
+    pub max_early_data: u32,
+    /// Upper bound applied to every `hang` and `linger_ms`.
+    #[serde(default = "d_max_hang")]
+    pub max_hang_ms: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            handshake_timeout_ms: d_handshake_timeout(),
+            max_record_len: d_max_record(),
+            max_handshake_message: d_max_hs(),
+            max_handshake_records: d_max_records(),
+            max_empty_records: d_small(),
+            max_warning_alerts: d_small(),
+            max_captured_bytes: d_captured(),
+            max_early_data: d_early(),
+            max_hang_ms: d_max_hang(),
+        }
+    }
+}
+
+fn d_handshake_timeout() -> u64 {
+    15_000
+}
+fn d_max_record() -> u16 {
+    18_432
+}
+fn d_max_hs() -> u32 {
+    65_536
+}
+fn d_max_records() -> u32 {
+    512
+}
+fn d_small() -> u32 {
+    32
+}
+fn d_captured() -> u32 {
+    65_536
+}
+fn d_early() -> u32 {
+    65_536
+}
+fn d_max_hang() -> u64 {
+    120_000
+}
+
+/// A persona that cannot be served as written.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid TLS persona {persona:?}: {problems:?}")]
+pub struct PersonaError {
+    /// Name of the persona.
+    pub persona: String,
+    /// Every problem found.
+    pub problems: Vec<String>,
+}
+
+/// Something the persona asks for that the engine will skip (reported, not fatal).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PersonaWarning {
+    /// A version the engine cannot negotiate (skipped).
+    UnimplementedVersion {
+        /// The version.
+        version: ProtocolVersion,
+    },
+    /// A cipher suite the engine does not implement (skipped at selection).
+    UnimplementedCipherSuite {
+        /// The suite.
+        suite: CipherSuite,
+    },
+    /// A key-exchange group the engine does not implement (skipped).
+    UnimplementedGroup {
+        /// The group.
+        group: NamedGroup,
+    },
+    /// A signature scheme the engine does not implement (skipped).
+    UnimplementedSignatureScheme {
+        /// The scheme.
+        scheme: SignatureScheme,
+    },
+}
+
+const UNIMPLEMENTED_EXTENSIONS: &[u16] = &[
+    ext::ENCRYPT_THEN_MAC,
+    ext::EARLY_DATA,
+    ext::PRE_SHARED_KEY,
+    13172, // next_protocol_negotiation
+];
+
+const IMPLEMENTED_SCHEMES: &[u16] = &[
+    0x0201, 0x0203, 0x0401, 0x0403, 0x0501, 0x0503, 0x0601, 0x0603, 0x0804, 0x0805, 0x0806,
+];
+
+impl TlsPersona {
+    /// Checks that the engine can serve this persona exactly. Errors are configurations that
+    /// would put bytes on the wire the persona did not ask for; warnings list entries the
+    /// engine will skip during negotiation (they are refused as if absent).
+    pub fn validate(&self) -> Result<Vec<PersonaWarning>, PersonaError> {
+        let mut problems = Vec::new();
+        let mut warnings = Vec::new();
+        let implemented_versions = suites::implemented_versions();
+        if self.versions.is_empty() {
+            problems.push("no protocol version".to_owned());
+        }
+        for v in &self.versions {
+            if !implemented_versions.contains(v) {
+                warnings.push(PersonaWarning::UnimplementedVersion { version: *v });
+            }
+        }
+        let tls13 = self.versions.contains(&ProtocolVersion::TLS13);
+        let below13 = self
+            .versions
+            .iter()
+            .any(|v| implemented_versions.contains(v) && *v != ProtocolVersion::TLS13);
+        let mut has13 = false;
+        let mut has12 = false;
+        for s in &self.cipher_suites {
+            match suites::lookup(s.0) {
+                Some(info) if info.min_version == 0x0304 => has13 = true,
+                Some(_) => has12 = true,
+                None => warnings.push(PersonaWarning::UnimplementedCipherSuite { suite: *s }),
+            }
+        }
+        if tls13 && !has13 {
+            problems.push("TLS 1.3 enabled without an implemented TLS 1.3 cipher suite".to_owned());
+        }
+        if below13 && !has12 {
+            problems.push("TLS ≤ 1.2 enabled without an implemented TLS ≤ 1.2 suite".to_owned());
+        }
+        for g in &self.groups {
+            if !kx::is_implemented(g.0) {
+                warnings.push(PersonaWarning::UnimplementedGroup { group: *g });
+            }
+        }
+        for s in &self.signature_schemes {
+            if !IMPLEMENTED_SCHEMES.contains(&s.0) {
+                warnings.push(PersonaWarning::UnimplementedSignatureScheme { scheme: *s });
+            }
+        }
+        let lists: [(&str, &[ExtensionRule]); 4] = [
+            (
+                "server_hello.tls12_extensions",
+                &self.server_hello.tls12_extensions,
+            ),
+            (
+                "server_hello.tls13_extensions",
+                &self.server_hello.tls13_extensions,
+            ),
+            ("hello_retry.extensions", &self.hello_retry.extensions),
+            ("encrypted_extensions", &self.encrypted_extensions),
+        ];
+        for (name, list) in lists {
+            let mut seen = Vec::new();
+            for rule in list {
+                if seen.contains(&rule.ext_type.0) {
+                    problems.push(format!("{name}: duplicate extension {}", rule.ext_type));
+                }
+                seen.push(rule.ext_type.0);
+                if UNIMPLEMENTED_EXTENSIONS.contains(&rule.ext_type.0) {
+                    problems.push(format!(
+                        "{name}: extension {} is not implemented by this engine",
+                        rule.ext_type
+                    ));
+                }
+                if rule.ext_type.0 == ext::RECORD_SIZE_LIMIT
+                    && rule.data.as_ref().is_some_and(|d| d.len() != 2)
+                {
+                    problems.push(format!("{name}: record_size_limit data must be two bytes"));
+                }
+            }
+        }
+        if tls13 {
+            let sh: Vec<u16> = self
+                .server_hello
+                .tls13_extensions
+                .iter()
+                .map(|r| r.ext_type.0)
+                .collect();
+            for needed in [ext::SUPPORTED_VERSIONS, ext::KEY_SHARE] {
+                if !sh.contains(&needed) {
+                    problems.push(format!(
+                        "server_hello.tls13_extensions lacks mandatory {}",
+                        ExtensionType(needed)
+                    ));
+                }
+            }
+            let hrr: Vec<u16> = self
+                .hello_retry
+                .extensions
+                .iter()
+                .map(|r| r.ext_type.0)
+                .collect();
+            if self.hello_retry.enabled {
+                for needed in [ext::SUPPORTED_VERSIONS, ext::KEY_SHARE] {
+                    if !hrr.contains(&needed) {
+                        problems.push(format!(
+                            "hello_retry.extensions lacks mandatory {}",
+                            ExtensionType(needed)
+                        ));
+                    }
+                }
+                let cookie_always = self
+                    .hello_retry
+                    .extensions
+                    .iter()
+                    .any(|r| r.ext_type.0 == ext::COOKIE && r.when == When::Always);
+                if self.hello_retry.cookie_len > 0 && !cookie_always {
+                    problems.push(
+                        "hello_retry.cookie_len set but cookie not listed with when: always"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        for (name, v) in [
+            ("records.max_fragment", self.records.max_fragment),
+            (
+                "records.handshake_fragment",
+                self.records.handshake_fragment,
+            ),
+        ] {
+            if !(64..=16384).contains(&v) {
+                problems.push(format!("{name} must be within 64..=16384"));
+            }
+        }
+        if self.limits.max_record_len < 64 || self.limits.max_record_len > 18_432 {
+            problems.push("limits.max_record_len must be within 64..=18432".to_owned());
+        }
+        if self.limits.max_handshake_message < 1024 || self.limits.max_handshake_message > 1 << 24 {
+            problems.push("limits.max_handshake_message must be within 1024..=16 MiB".to_owned());
+        }
+        if let SessionIdRule::Random { length } = self.server_hello.session_id
+            && !(1..=32).contains(&length)
+        {
+            problems.push("server_hello.session_id length must be within 1..=32".to_owned());
+        }
+        if let Some(SessionIdRule::Random { length }) = self.server_hello.session_id_with_ticket
+            && !(1..=32).contains(&length)
+        {
+            problems.push("server_hello.session_id_with_ticket length must be 1..=32".to_owned());
+        }
+        if self.sessions.ticket_len == 0
+            && (self.sessions.tls12_tickets || self.sessions.tls13_ticket_count > 0)
+        {
+            problems
+                .push("sessions.ticket_len must be positive when tickets are issued".to_owned());
+        }
+        for p in &self.alpn.protocols {
+            if p.is_empty() || p.len() > 255 {
+                problems.push(format!("alpn protocol {p:?} must be 1..=255 bytes"));
+            }
+        }
+        if problems.is_empty() {
+            Ok(warnings)
+        } else {
+            Err(PersonaError {
+                persona: self.name.clone(),
+                problems,
+            })
+        }
+    }
+
+    /// A persona with every list empty except what the caller fills in. Test helper and a
+    /// starting point for the profile compiler; not a model of any product.
+    pub fn minimal(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            description: String::new(),
+            versions: Vec::new(),
+            cipher_suites: Vec::new(),
+            cipher_preference: Preference::Server,
+            tls13_without_common_suite: Tls13WithoutSuite::default(),
+            groups: Vec::new(),
+            group_preference: Preference::Server,
+            signature_schemes: Vec::new(),
+            signature_preference: Preference::Server,
+            tls12_missing_signature_algorithms: MissingSignatureAlgorithms::default(),
+            server_hello: ServerHelloRules::default(),
+            encrypted_extensions: Vec::new(),
+            hello_retry: HelloRetryRules::default(),
+            alpn: AlpnRules::default(),
+            sni: SniRules::default(),
+            sessions: SessionRules::default(),
+            records: RecordRules::default(),
+            downgrade: DowngradeRules::default(),
+            post_handshake: PostHandshakeRules::default(),
+            reactions: Reactions::default(),
+            limits: Limits::default(),
+        }
+    }
+
+    /// Highest implemented version the persona accepts.
+    pub(crate) fn max_version(&self) -> Option<u16> {
+        self.versions
+            .iter()
+            .map(|v| v.0)
+            .filter(|v| (0x0301..=0x0304).contains(v))
+            .max()
+    }
+
+    pub(crate) fn accepts_version(&self, v: u16) -> bool {
+        (0x0301..=0x0304).contains(&v) && self.versions.iter().any(|p| p.0 == v)
+    }
+}
