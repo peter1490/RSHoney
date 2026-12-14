@@ -86,6 +86,7 @@ rsh-proto-ssh = { path = "crates/rsh-proto-ssh" }
 rsh-proto-rdp = { path = "crates/rsh-proto-rdp" }
 rsh-proto-smb = { path = "crates/rsh-proto-smb" }
 rsh-proto-ike = { path = "crates/rsh-proto-ike" }
+rsh-proto-kerberos = { path = "crates/rsh-proto-kerberos" }
 rsh-proto-snmp = { path = "crates/rsh-proto-snmp" }
 rsh-proto-ldap = { path = "crates/rsh-proto-ldap" }
 rsh-proto-ftp = { path = "crates/rsh-proto-ftp" }
