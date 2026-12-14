@@ -1,0 +1,67 @@
+# UNVERIFIED — not captured from a reference system
+# Illustrative persona for engine tests. Every value was chosen to exercise a mechanism; none
+# describes a real product. Do not deploy.
+label: illustrative-alpha
+preface:
+  timing: on_connect
+  settings:
+    - { id: MAX_CONCURRENT_STREAMS, value: 128 }
+    - { id: INITIAL_WINDOW_SIZE, value: 65536 }
+    - { id: MAX_FRAME_SIZE, value: 16777215 }
+  then:
+    - { frame: window_update, increment: 983041 }
+settings_ack: { send: true, delay_ms: 0, before_server_preface: false }
+hpack:
+  max_table_size: 4096
+  size_update: on_change
+  huffman: shorter
+  default_literal: incremental_indexing
+  static_exact: true
+  static_name: true
+  dynamic_exact: true
+  dynamic_name: true
+  prefer: static
+  max_entry_size: 4096
+  rules:
+    - { name: date, literal: without_indexing }
+response_headers: { pseudo_placement: first, name_case: lowercase, max_fragment_size: 16384 }
+data:
+  max_frame_size: 8192
+  end_stream: on_last_data
+  empty_body: end_stream_on_headers
+  padding: 0
+  split_to_window: true
+  scheduling: round_robin
+flow_control:
+  connection: { mode: threshold, bytes: 32768 }
+  stream: { mode: threshold, bytes: 32768 }
+ping: { respond: true, delay_ms: 0 }
+goaway:
+  last_stream: highest_processed
+  linger_ms: 50
+  on_client_goaway: { action: finish_streams }
+errors:
+  fallback: { action: goaway, code: ENHANCE_YOUR_CALM }
+  reactions:
+    bad_preface: { action: goaway, code: PROTOCOL_ERROR, debug: "alpha: bad preface" }
+limits:
+  max_concurrent_streams: 4
+  max_streams_per_connection: 1000
+  max_header_list_size: 16384
+  max_header_block_bytes: 32768
+  max_continuation_frames: 8
+  max_request_body_bytes: 1048576
+  max_http1_head_bytes: 8192
+  rapid_reset: { max: 20, window_ms: 1000 }
+  settings_flood: { max: 10, window_ms: 1000 }
+  ping_flood: { max: 10, window_ms: 1000 }
+  priority_flood: { max: 50, window_ms: 1000 }
+  window_update_flood: { max: 1000, window_ms: 1000 }
+  empty_frame_flood: { max: 20, window_ms: 1000 }
+  reset_flood: { max: 50, window_ms: 1000 }
+  max_pending_control_frames: 64
+  max_telemetry_items: 64
+timeouts: { preface_ms: 5000, idle_ms: 30000, send_stall_ms: 10000, write_ms: 5000, lifetime_ms: 300000 }
+cleartext:
+  prior_knowledge: true
+http1_on_h2_endpoint: { action: goaway, code: PROTOCOL_ERROR, debug: "alpha: HTTP/1 on h2 endpoint" }

@@ -1,0 +1,74 @@
+# UNVERIFIED — not captured from a reference system
+# Illustrative persona for engine tests. Every value was chosen to exercise a mechanism; none
+# describes a real product. Do not deploy.
+label: illustrative-beta
+preface:
+  timing: after_client_preface
+  settings:
+    - { id: HEADER_TABLE_SIZE, value: 8192 }
+    - { id: ENABLE_PUSH, value: 0 }
+    - { id: MAX_CONCURRENT_STREAMS, value: 100 }
+    - { id: INITIAL_WINDOW_SIZE, value: 1048576 }
+    - { id: MAX_HEADER_LIST_SIZE, value: 16384 }
+    - { id: 2570, value: 0 }
+  then: []
+settings_ack: { send: true, delay_ms: 0, before_server_preface: false }
+hpack:
+  max_table_size: 0
+  size_update: first_block_and_on_change
+  huffman: never
+  default_literal: without_indexing
+  static_exact: true
+  static_name: true
+  dynamic_exact: false
+  dynamic_name: false
+  prefer: static
+  max_entry_size: 0
+  rules:
+    - { name: set-cookie, literal: never_indexed }
+response_headers: { pseudo_placement: first, name_case: lowercase, max_fragment_size: 16384 }
+data:
+  max_frame_size: 16384
+  end_stream: separate_empty_frame
+  empty_body: empty_data_frame
+  padding: 0
+  split_to_window: true
+  scheduling: sequential
+flow_control:
+  connection: { mode: every_frame }
+  stream: { mode: every_frame }
+ping: { respond: true, delay_ms: 0 }
+goaway:
+  last_stream: highest_seen
+  linger_ms: 50
+  on_client_goaway: { action: close }
+errors:
+  fallback: { action: close }
+  reactions:
+    rapid_reset: { action: goaway, code: ENHANCE_YOUR_CALM, debug: "beta: too many resets" }
+    uppercase_header_name: { action: deliver }
+limits:
+  max_concurrent_streams: 100
+  max_streams_per_connection: 1000
+  max_header_list_size: 16384
+  max_header_block_bytes: 32768
+  max_continuation_frames: 4
+  max_request_body_bytes: 1048576
+  max_http1_head_bytes: 8192
+  rapid_reset: { max: 5, window_ms: 1000 }
+  settings_flood: { max: 5, window_ms: 1000 }
+  ping_flood: { max: 5, window_ms: 1000 }
+  priority_flood: { max: 50, window_ms: 1000 }
+  window_update_flood: { max: 1000, window_ms: 1000 }
+  empty_frame_flood: { max: 20, window_ms: 1000 }
+  reset_flood: { max: 50, window_ms: 1000 }
+  max_pending_control_frames: 64
+  max_telemetry_items: 64
+timeouts: { preface_ms: 5000, idle_ms: 30000, send_stall_ms: 10000, write_ms: 5000, lifetime_ms: 300000 }
+cleartext:
+  prior_knowledge: true
+  h2c_upgrade:
+    response: "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
+http1_on_h2_endpoint:
+  action: respond
+  raw: "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
