@@ -1,0 +1,28 @@
+# Prometheus for the RSHoney development stack (profile `monitoring`).
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["127.0.0.1:9090"]
+
+  - job_name: clickhouse
+    static_configs:
+      - targets: ["clickhouse:9363"]
+
+  - job_name: dex
+    static_configs:
+      - targets: ["oidc:5558"]
+
+  - job_name: grafana
+    static_configs:
+      - targets: ["grafana:3000"]
+
+  # RSHoney binaries running on the host (`just run <bin>`). Edit
+  # targets/rsh.yaml; Prometheus reloads the file on change.
+  - job_name: rsh
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/*.yaml"]
+        refresh_interval: 30s

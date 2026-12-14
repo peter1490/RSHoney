@@ -1,0 +1,134 @@
+# cargo-deny policy for RSHoney.
+#
+#   cargo deny check                 # all four checks
+#   cargo deny check licenses        # one check
+#
+# Policy owner: platform security. Every exception below carries a reason;
+# add new ones the same way, never with a bare allow.
+# Reference: https://embarkstudios.github.io/cargo-deny/
+# Written for cargo-deny 0.20 and later (CI pins the version in .github/workflows/ci.yml).
+
+[graph]
+# Licences and bans are evaluated for the platforms we ship and develop on,
+# so that Windows-only or wasm-only crates do not add noise.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+all-features = true
+
+[output]
+feature-depth = 1
+
+# ---------------------------------------------------------------------------
+# Advisories (RustSec)
+# ---------------------------------------------------------------------------
+[advisories]
+db-urls = ["https://github.com/rustsec/advisory-db"]
+# Vulnerabilities are always errors. Unmaintained and unsound crates are
+# errors anywhere in the graph: a honeypot parses hostile input, and an
+# abandoned parser is a liability even when it is a transitive dependency.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+# Each ignore needs: the advisory id, why it does not apply, an owner, and a
+# date to revisit. Example:
+#   { id = "RUSTSEC-0000-0000", reason = "only reachable from the lab build; owner: rsh-lab; revisit 2027-03-01" },
+ignore = [
+    # curve25519-dalek 4.1.3 (via async-nats -> nkeys -> ed25519-dalek, rsh-bus).
+    # Only builds that select the AVX-512 backend are affected: nightly or an
+    # explicit `curve25519_dalek_backend` cfg / `-C target-cpu=native` on an
+    # AVX-512 host. RSHoney builds on the pinned stable toolchain
+    # (rust-toolchain.toml) with no such flags, in CI and in deploy/docker.
+    # Owner: rsh-bus. Remove when async-nats moves to curve25519-dalek >= 5.1.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend not selected on stable; revisit 2027-03-31" },
+    # unsafe-libyaml is unmaintained (via serde_yaml_ng, a root workspace
+    # dependency). It parses only internally authored, signed configuration
+    # (profiles, personas, fixtures), never network input.
+    # Owner: workspace. Follow-up: move to a safe-Rust YAML parser (serde-saphyr).
+    { id = "RUSTSEC-2024-0449", reason = "YAML of trusted, signed configuration only; migrate off serde_yaml_ng; revisit 2027-03-31" },
+    # chrono is flagged unmaintained; it arrives only through ntlmclient, a
+    # dev-dependency of rsh-proto-ntlm used as a test oracle. Not shipped.
+    { id = "RUSTSEC-2026-0543", reason = "dev-dependency only (ntlmclient test oracle); revisit 2027-03-31" },
+]
+
+# ---------------------------------------------------------------------------
+# Licences
+# ---------------------------------------------------------------------------
+[licenses]
+confidence-threshold = 0.93
+# The allow-list is a policy, not a mirror of today's lockfile: entries that
+# no crate uses yet are fine.
+unused-allowed-license = "allow"
+# Permissive licences acceptable for any dependency.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    # Weak, file-level copyleft. Acceptable for unmodified third-party
+    # dependencies only; RSHoney's own code is never released under it.
+    # Workspace crates are private (publish = false) and excluded below.
+    "MPL-2.0",
+]
+# Exceptions for one crate each, with the reason. Keep this list short.
+exceptions = [
+    # Mozilla's root certificate list is distributed under CDLA-Permissive-2.0
+    # (a permissive data licence). Pulled in by rustls certificate roots.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+]
+
+[licenses.private]
+# Our own crates carry `LicenseRef-Proprietary` and `publish = false`.
+ignore = true
+
+# ---------------------------------------------------------------------------
+# Bans
+# ---------------------------------------------------------------------------
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies between private workspace crates are not wildcards.
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+deny = [
+    # No OpenSSL, directly or through a wrapper (CLAUDE.md, docs/07 §4).
+    # TLS is rustls; crypto is RustCrypto, ring or aws-lc-rs.
+    # (openssl-probe is NOT banned: it is pure Rust and only locates the
+    # system CA bundle for rustls-native-certs; it links nothing.)
+    { crate = "openssl", reason = "no OpenSSL: use rustls" },
+    { crate = "openssl-sys", reason = "no OpenSSL: use rustls" },
+    { crate = "openssl-src", reason = "no OpenSSL: use rustls" },
+    { crate = "native-tls", reason = "links OpenSSL on Linux: use rustls" },
+    { crate = "tokio-native-tls", reason = "native-tls wrapper: use tokio-rustls" },
+    { crate = "hyper-tls", reason = "native-tls wrapper: use hyper-rustls" },
+    { crate = "async-native-tls", reason = "native-tls wrapper: use rustls" },
+    { crate = "curl-sys", reason = "links libcurl and usually OpenSSL" },
+    { crate = "libssh2-sys", reason = "links OpenSSL" },
+]
+
+# Duplicate versions that are known and accepted. Add with a reason.
+skip = []
+skip-tree = []
+
+# ---------------------------------------------------------------------------
+# Sources
+# ---------------------------------------------------------------------------
+[sources]
+# Only crates.io. A git dependency needs a reviewed entry in allow-git.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

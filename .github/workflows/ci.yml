@@ -1,0 +1,327 @@
+# Continuous integration: formatting, lints, tests, supply-chain policy,
+# SBOM, console checks, Dockerfile lint and image builds (no push).
+#
+# Conventions
+#   - `permissions: {}` at the top; each job asks for the least it needs.
+#   - Third-party actions are pinned to a full commit SHA (`just check-pins`).
+#   - Checkouts never persist the token.
+#   - Caches are written only by pushes and scheduled runs, never by PRs.
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  schedule:
+    # Daily, so that new RustSec advisories surface without a commit.
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: short
+  # Tool versions installed with taiki-e/install-action (checksum-verified).
+  TOOL_CARGO_DENY: cargo-deny@0.22.3
+  TOOL_CARGO_AUDIT: cargo-audit@0.23.0
+  TOOL_CARGO_CYCLONEDX: cargo-cyclonedx@0.5.10
+  TOOL_JUST: just@1.59.0
+  NODE_VERSION: "24.24.0"
+  HADOLINT_IMAGE: hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d
+  ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: clippy
+          save-cache: ${{ github.event_name != 'pull_request' }}
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: test-${{ matrix.arch }}
+          save-cache: ${{ github.event_name != 'pull_request' }}
+      # Docker is available on these runners; tests that need it and cannot
+      # find it skip themselves (CLAUDE.md), so a Docker hiccup never hides
+      # a unit-test failure.
+      - run: cargo test --workspace --locked --no-fail-fast
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: ${{ env.TOOL_CARGO_DENY }}
+      # advisories, licenses, bans, sources — policy in deny.toml.
+      - run: cargo deny --all-features check
+
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: ${{ env.TOOL_CARGO_AUDIT }},${{ env.TOOL_JUST }}
+      # Vulnerabilities, unsound and yanked crates fail; unmaintained crates
+      # are reported as warnings. Accepted advisories: deny.toml only.
+      - name: cargo audit
+        run: just audit
+      # New dependencies in a pull request: known vulnerabilities and
+      # licences. Needs the dependency graph (GitHub Advanced Security on
+      # private repositories); informative until that is enabled.
+      - name: Dependency review
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: moderate
+          comment-summary-in-pr: never
+
+  sbom:
+    name: SBOM (CycloneDX)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: ${{ env.TOOL_CARGO_CYCLONEDX }},${{ env.TOOL_JUST }}
+      - name: Rust SBOMs
+        run: just sbom
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: hashFiles('console/package-lock.json') != ''
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Console SBOM
+        if: hashFiles('console/package-lock.json') != ''
+        working-directory: console
+        run: |
+          npm ci --ignore-scripts
+          npm sbom --sbom-format cyclonedx --omit dev > ../target/sbom/rsh-console.cdx.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ github.sha }}
+          path: target/sbom/
+          if-no-files-found: error
+          retention-days: 30
+
+  console:
+    name: console
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Detect console
+        id: detect
+        run: |
+          if [ -f console/package-lock.json ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "present=false" >> "$GITHUB_OUTPUT"; echo "::notice::console/package-lock.json not found; console checks skipped"; fi
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.detect.outputs.present == 'true'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - name: Install (lockfile only, no install scripts)
+        if: steps.detect.outputs.present == 'true'
+        working-directory: console
+        run: npm ci --ignore-scripts
+      - name: Lint
+        if: steps.detect.outputs.present == 'true'
+        working-directory: console
+        run: npm run lint --if-present
+      - name: Type-check
+        if: steps.detect.outputs.present == 'true'
+        working-directory: console
+        run: npm run typecheck --if-present
+      - name: Test
+        if: steps.detect.outputs.present == 'true'
+        working-directory: console
+        run: npm run test --if-present
+      - name: Build
+        if: steps.detect.outputs.present == 'true'
+        working-directory: console
+        run: npm run build
+      - name: npm audit (production dependencies)
+        if: steps.detect.outputs.present == 'true'
+        working-directory: console
+        run: npm audit --omit=dev --audit-level=high
+
+  repo-lint:
+    name: Dockerfiles, workflows, pins
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: hadolint
+        run: >-
+          docker run --rm -v "$PWD:/repo:ro" -w /repo "$HADOLINT_IMAGE"
+          hadolint --config deploy/docker/hadolint.yaml deploy/docker/rust.Dockerfile deploy/docker/console.Dockerfile
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo "$ACTIONLINT_IMAGE"
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: ${{ env.TOOL_JUST }}
+      - name: Toolchain, image and action pins
+        run: just check-pins
+      - name: Dev stack compose file
+        run: docker compose -f deploy/dev/compose.yaml --env-file deploy/dev/.env.example --profile monitoring --profile init config --quiet
+
+  plan-images:
+    name: plan images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      services: ${{ steps.plan.outputs.services }}
+      console: ${{ steps.plan.outputs.console }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      # Service crates that currently have a binary target (placeholders
+      # without one, such as a library-only crate, are skipped).
+      - id: plan
+        run: |
+          set -euo pipefail
+          wanted='["rsh-farm","rsh-edge","rsh-workers","rsh-api","rsh-cli","rsh-mcp","rsh-lab"]'
+          services=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -c --argjson wanted "$wanted" \
+              '[.packages[] | .name as $p | .targets[] | select((.kind | index("bin")) and .name == $p and ($wanted | index($p))) | .name] | unique')
+          echo "services=$services" >> "$GITHUB_OUTPUT"
+          if [ -f console/package-lock.json ]; then echo "console=true" >> "$GITHUB_OUTPUT"; else echo "console=false" >> "$GITHUB_OUTPUT"; fi
+          echo "images: $services (console: $([ -f console/package-lock.json ] && echo yes || echo no))"
+
+  image:
+    name: image ${{ matrix.service }}
+    needs: plan-images
+    if: needs.plan-images.outputs.services != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.plan-images.outputs.services) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/docker/rust.Dockerfile
+          build-args: |
+            PACKAGE=${{ matrix.service }}
+            REVISION=${{ github.sha }}
+          tags: rshoney/${{ matrix.service }}:ci
+          push: false
+          load: false
+          cache-from: type=gha,scope=image-${{ matrix.service }}
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope=image-{0}', matrix.service) || '' }}
+
+  image-console:
+    name: image rsh-console
+    needs: plan-images
+    if: needs.plan-images.outputs.console == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/docker/console.Dockerfile
+          build-args: |
+            REVISION=${{ github.sha }}
+          tags: rshoney/rsh-console:ci
+          push: false
+          load: false
+          cache-from: type=gha,scope=image-console
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=image-console' || '' }}

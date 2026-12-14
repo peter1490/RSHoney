@@ -1,0 +1,11 @@
+# hadolint configuration for deploy/docker/*.Dockerfile
+# (`just lint-docker`, and the dockerfile-lint job in CI).
+failure-threshold: warning
+# Base images are pinned by tag *and* digest through ARG defaults, which
+# hadolint cannot see through (DL3006/DL3007 would flag `FROM ${ARG}`).
+ignored:
+  - DL3006
+trustedRegistries:
+  - docker.io
+  - gcr.io
+  - ghcr.io

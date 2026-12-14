@@ -1,0 +1,39 @@
+<?xml version="1.0"?>
+<!--
+  ClickHouse server overrides for the RSHoney development stack. DEVELOPMENT ONLY.
+  Goals: small memory footprint on a shared laptop, logs on stdout, a
+  Prometheus endpoint for the optional monitoring profile.
+-->
+<clickhouse>
+    <logger>
+        <level>information</level>
+        <console>1</console>
+        <log remove="remove"/>
+        <errorlog remove="remove"/>
+    </logger>
+
+    <!-- The container's memory limit is the ceiling; keep caches small. -->
+    <max_server_memory_usage_to_ram_ratio>0.75</max_server_memory_usage_to_ram_ratio>
+    <mark_cache_size>268435456</mark_cache_size>
+    <index_mark_cache_size>67108864</index_mark_cache_size>
+    <uncompressed_cache_size>16777216</uncompressed_cache_size>
+    <max_concurrent_queries>50</max_concurrent_queries>
+
+    <!-- Verbose system logs are off; query_log stays for debugging queries. -->
+    <trace_log remove="remove"/>
+    <metric_log remove="remove"/>
+    <asynchronous_metric_log remove="remove"/>
+    <text_log remove="remove"/>
+    <processors_profile_log remove="remove"/>
+    <query_metric_log remove="remove"/>
+    <latency_log remove="remove"/>
+    <error_log remove="remove"/>
+
+    <prometheus>
+        <endpoint>/metrics</endpoint>
+        <port>9363</port>
+        <metrics>true</metrics>
+        <events>true</events>
+        <asynchronous_metrics>true</asynchronous_metrics>
+    </prometheus>
+</clickhouse>

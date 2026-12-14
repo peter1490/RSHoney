@@ -1,0 +1,57 @@
+# static-web-server configuration for the RSHoney admin console image.
+# Rendered at build time: @CSP_CONNECT_SRC@ is replaced by the
+# CSP_CONNECT_SRC build argument (origins the console may call: API, OIDC).
+
+[general]
+host = "::"
+port = 8080
+root = "/public"
+log-level = "info"
+log-remote-address = false
+
+# Single-page app: unknown paths serve index.html (client-side routing).
+page-fallback = "/public/index.html"
+index-files = "index.html"
+redirect-trailing-slash = true
+
+# No directory listings, no dotfiles, no symlinks out of /public.
+directory-listing = false
+ignore-hidden-files = true
+disable-symlinks = true
+
+compression = true
+compression-static = false
+
+# Liveness/readiness probe: GET /health.
+health = true
+
+# Built-in header sets are off: the explicit, stricter set below replaces
+# them, and duplicates would merge unpredictably.
+security-headers = false
+cache-control-headers = false
+
+grace-period = 5
+
+[advanced]
+
+# Applied to every response.
+[[advanced.headers]]
+source = "**"
+[advanced.headers.headers]
+Content-Security-Policy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src @CSP_CONNECT_SRC@; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+Strict-Transport-Security = "max-age=63072000; includeSubDomains"
+X-Content-Type-Options = "nosniff"
+X-Frame-Options = "DENY"
+Referrer-Policy = "no-referrer"
+Permissions-Policy = "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()"
+Cross-Origin-Opener-Policy = "same-origin"
+Cross-Origin-Resource-Policy = "same-origin"
+Cross-Origin-Embedder-Policy = "require-corp"
+X-Permitted-Cross-Domain-Policies = "none"
+Cache-Control = "no-cache"
+
+# Content-hashed build output (Vite's default assets directory) never changes.
+[[advanced.headers]]
+source = "/assets/**"
+[advanced.headers.headers]
+Cache-Control = "public, max-age=31536000, immutable"

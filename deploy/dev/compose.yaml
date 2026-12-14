@@ -1,0 +1,320 @@
+# RSHoney development data platform. DEVELOPMENT ONLY.
+#
+#   just dev-up                 # core services, waits until healthy
+#   just dev-up-monitoring      # core + Prometheus and Grafana
+#   just dev-down               # stop, keep volumes
+#   just dev-reset              # stop and delete volumes (re-runs init SQL)
+#
+# Plain compose works too (from the repository root):
+#   docker compose -f deploy/dev/compose.yaml --env-file deploy/dev/.env.example up -d --wait
+#   docker compose -f deploy/dev/compose.yaml --env-file deploy/dev/.env.example run --rm s3-init
+#
+# Rules for this file:
+#   - every image pinned by tag and digest (bump both together);
+#   - every published port bound to 127.0.0.1;
+#   - every credential from the env file (.env.example holds dev-only values);
+#   - every stateful service on a named volume, every service with a health check.
+
+name: rsh-dev
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  # --- Event bus ----------------------------------------------------------
+  nats:
+    <<: *hardening
+    image: nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
+    command: ["--config", "/etc/nats/nats.conf"]
+    environment:
+      NATS_PLATFORM_USER: ${NATS_PLATFORM_USER:?set in deploy/dev/.env}
+      NATS_PLATFORM_PASSWORD: ${NATS_PLATFORM_PASSWORD:?set in deploy/dev/.env}
+      NATS_FARM_USER: ${NATS_FARM_USER:?set in deploy/dev/.env}
+      NATS_FARM_PASSWORD: ${NATS_FARM_PASSWORD:?set in deploy/dev/.env}
+    ports:
+      - "127.0.0.1:${NATS_PORT:-4222}:4222"
+      - "127.0.0.1:${NATS_MONITOR_PORT:-8222}:8222"
+    volumes:
+      - ./nats/nats.conf:/etc/nats/nats.conf:ro
+      - nats-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+      start_interval: 1s
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+
+  # --- Events store -------------------------------------------------------
+  clickhouse:
+    <<: *hardening
+    image: clickhouse/clickhouse-server:26.8.65.19-alpine@sha256:50ed04185e5da1dde9199083a0056475842a552b92e877752330858bc7b92600
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:?set in deploy/dev/.env}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:?set in deploy/dev/.env}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set in deploy/dev/.env}
+      # Lets the dev user run CREATE USER / ROLE / ROW POLICY from the init DDL.
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "127.0.0.1:${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+      - "127.0.0.1:${CLICKHOUSE_NATIVE_PORT:-9000}:9000"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse/config.d/rsh-dev.xml:/etc/clickhouse-server/config.d/rsh-dev.xml:ro
+      # Runs *.sql and *.sh once, when the data volume is empty.
+      # Re-apply later with `just dev-migrate`.
+      - ./init/clickhouse:/docker-entrypoint-initdb.d:ro
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8123/ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+      start_interval: 2s
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+
+  # --- State store --------------------------------------------------------
+  postgres:
+    <<: *hardening
+    image: postgres:18.7-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?set in deploy/dev/.env}
+      POSTGRES_USER: ${POSTGRES_USER:?set in deploy/dev/.env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in deploy/dev/.env}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --data-checksums"
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # PostgreSQL 18 images keep PGDATA under /var/lib/postgresql/18/docker:
+      # mount the parent, not .../data.
+      - postgres-data:/var/lib/postgresql
+      # Runs *.sql, *.sql.gz and *.sh once, when the data volume is empty.
+      # Re-apply later with `just dev-migrate`.
+      - ./init/postgres:/docker-entrypoint-initdb.d:ro
+    shm_size: 128m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -h 127.0.0.1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+      start_interval: 1s
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+
+  # --- Object store (S3 API) ------------------------------------------------
+  s3:
+    <<: *hardening
+    image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:?set in deploy/dev/.env}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:?set in deploy/dev/.env}
+      RUSTFS_REGION: ${S3_REGION:-us-east-1}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+      RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS: http://127.0.0.1:${S3_CONSOLE_PORT:-9901}
+      RUSTFS_OBS_ENVIRONMENT: development
+      RUSTFS_OBS_LOGGER_LEVEL: warn
+    ports:
+      - "127.0.0.1:${S3_PORT:-9900}:9000"
+      - "127.0.0.1:${S3_CONSOLE_PORT:-9901}:9001"
+    volumes:
+      - s3-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9000/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+      start_interval: 1s
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+
+  # One-shot job: create the buckets listed in S3_BUCKETS (idempotent).
+  # It sits in the `init` profile because `up --wait` treats any exited
+  # container as a failure; `just dev-up` runs it after the stack is healthy:
+  #   docker compose ... run --rm s3-init
+  s3-init:
+    <<: *hardening
+    profiles: [init]
+    image: rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+    depends_on:
+      s3:
+        condition: service_healthy
+    environment:
+      S3_BUCKETS: ${S3_BUCKETS:?set in deploy/dev/.env}
+      RCLONE_CONFIG_DEV_TYPE: s3
+      RCLONE_CONFIG_DEV_PROVIDER: Other
+      RCLONE_CONFIG_DEV_ENDPOINT: http://s3:9000
+      RCLONE_CONFIG_DEV_REGION: ${S3_REGION:-us-east-1}
+      RCLONE_CONFIG_DEV_FORCE_PATH_STYLE: "true"
+      RCLONE_CONFIG_DEV_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?set in deploy/dev/.env}
+      RCLONE_CONFIG_DEV_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?set in deploy/dev/.env}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for bucket in $$S3_BUCKETS; do
+          rclone mkdir "dev:$$bucket"
+          echo "bucket ready: $$bucket"
+        done
+    read_only: true
+    cap_drop: [ALL]
+    restart: "no"
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+
+  # --- OIDC provider ----------------------------------------------------------
+  oidc:
+    <<: *hardening
+    image: ghcr.io/dexidp/dex:v2.46.1@sha256:65b72ca0f4b0bf6d4ada84ec21da8851782563404ac7b8f926923d27ceced9ab
+    command: ["dex", "serve", "/etc/dex/config.yaml"]
+    environment:
+      OIDC_ISSUER: ${OIDC_ISSUER:?set in deploy/dev/.env}
+      OIDC_API_CLIENT_SECRET: ${OIDC_API_CLIENT_SECRET:?set in deploy/dev/.env}
+      OIDC_GRAFANA_CLIENT_SECRET: ${OIDC_GRAFANA_CLIENT_SECRET:?set in deploy/dev/.env}
+      GRAFANA_PORT: ${GRAFANA_PORT:-3000}
+    ports:
+      - "127.0.0.1:${OIDC_PORT:-5556}:5556"
+    volumes:
+      - ./dex/config.yaml:/etc/dex/config.yaml:ro
+    # The entrypoint renders the config template into /tmp.
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5558/healthz/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+      start_interval: 1s
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+
+  # --- Observability (profile: monitoring) ---------------------------------
+  prometheus:
+    <<: *hardening
+    profiles: [monitoring]
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.listen-address=0.0.0.0:9090
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/targets:/etc/prometheus/targets:ro
+      - prometheus-data:/prometheus
+    # Lets Prometheus scrape binaries running on the host (`just run`).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+
+  grafana:
+    <<: *hardening
+    profiles: [monitoring]
+    image: grafana/grafana:13.3.3@sha256:0446304a3080a17bd1a795e37471547791d04ca3a72f40279013202e04a61e64
+    depends_on:
+      prometheus:
+        condition: service_healthy
+      oidc:
+        condition: service_healthy
+    environment:
+      GF_SERVER_ROOT_URL: http://127.0.0.1:${GRAFANA_PORT:-3000}/
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:?set in deploy/dev/.env}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set in deploy/dev/.env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # No phone-home from a security team's laptop.
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      # Sign-in through the dev OIDC provider; rsh-admin maps to Grafana Admin.
+      GF_AUTH_GENERIC_OAUTH_ENABLED: "true"
+      GF_AUTH_GENERIC_OAUTH_NAME: RSHoney dev (Dex)
+      GF_AUTH_GENERIC_OAUTH_CLIENT_ID: rsh-grafana
+      GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET: ${OIDC_GRAFANA_CLIENT_SECRET:?set in deploy/dev/.env}
+      GF_AUTH_GENERIC_OAUTH_SCOPES: openid profile email groups
+      GF_AUTH_GENERIC_OAUTH_AUTH_URL: ${OIDC_ISSUER}/auth
+      GF_AUTH_GENERIC_OAUTH_TOKEN_URL: http://oidc:5556/dex/token
+      GF_AUTH_GENERIC_OAUTH_API_URL: http://oidc:5556/dex/userinfo
+      GF_AUTH_GENERIC_OAUTH_USE_PKCE: "true"
+      GF_AUTH_GENERIC_OAUTH_GROUPS_ATTRIBUTE_PATH: groups
+      GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH: "contains(groups[*], 'rsh-admin') && 'Admin' || 'Viewer'"
+      GF_AUTH_GENERIC_OAUTH_ALLOW_SIGN_UP: "true"
+      # Read by the provisioned PostgreSQL datasource.
+      POSTGRES_DB: ${POSTGRES_DB:?set in deploy/dev/.env}
+      POSTGRES_USER: ${POSTGRES_USER:?set in deploy/dev/.env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in deploy/dev/.env}
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana-dashboards:ro
+      - grafana-data:/var/lib/grafana
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+
+volumes:
+  nats-data:
+  clickhouse-data:
+  postgres-data:
+  s3-data:
+  prometheus-data:
+  grafana-data:

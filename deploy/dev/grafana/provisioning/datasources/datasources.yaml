@@ -1,0 +1,29 @@
+# Grafana datasources for the RSHoney development stack (profile `monitoring`).
+# ${VAR} references are expanded by Grafana from its container environment.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: rsh-prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+
+  - name: PostgreSQL (state store)
+    uid: rsh-postgres
+    type: grafana-postgresql-datasource
+    access: proxy
+    url: postgres:5432
+    user: ${POSTGRES_USER}
+    jsonData:
+      database: ${POSTGRES_DB}
+      sslmode: disable
+      postgresVersion: 1800
+    secureJsonData:
+      password: ${POSTGRES_PASSWORD}
+    editable: false
+
+# ClickHouse needs the grafana-clickhouse-datasource plugin, which is not
+# installed (no plugin downloads at start-up). See deploy/dev/README.md.

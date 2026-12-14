@@ -1,0 +1,12 @@
+# Dashboards loaded from deploy/dev/grafana/dashboards (profile `monitoring`).
+apiVersion: 1
+
+providers:
+  - name: rsh-dev
+    folder: RSHoney
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana-dashboards
+      foldersFromFilesStructure: false

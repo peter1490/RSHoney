@@ -1,0 +1,432 @@
+# Release: runs ONLY on version tags (v1.2.3, v1.2.3-rc.1).
+#
+#   1. gate          the CI checks again, on the tagged commit; tag == workspace version
+#   2. binaries      linux x86_64 + aarch64 tarballs, SHA256SUMS,
+#                    keyless cosign signatures (Sigstore bundles) and
+#                    SLSA build provenance (GitHub attestations)
+#   3. images        per-architecture images pushed by digest to GHCR, then
+#                    multi-arch manifests, BuildKit SBOM + provenance,
+#                    keyless cosign signature and GitHub provenance attestation
+#   4. sbom          CycloneDX SBOMs (Rust workspace, console), signed
+#   5. release       a DRAFT GitHub release with every artifact: a person
+#                    reviews and publishes it (docs/07 §4, two-person spirit)
+#
+# Images go to ghcr.io/<owner>/rshoney/<service>. Packages pushed from a
+# private repository are private by default; keep them so (docs/07 §5.4).
+# Verification commands are in deploy/docker/README.md.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  TOOL_CARGO_DENY: cargo-deny@0.22.3
+  TOOL_CARGO_CYCLONEDX: cargo-cyclonedx@0.5.10
+  TOOL_JUST: just@1.59.0
+  COSIGN_RELEASE: v3.1.6
+  NODE_VERSION: "24.24.0"
+
+jobs:
+  gate:
+    name: release gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          use-cache: "false"
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: ${{ env.TOOL_CARGO_DENY }},${{ env.TOOL_JUST }}
+      - name: Tag matches workspace version
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '[.packages[] | select(.name == "rsh-farm") | .version][0]')
+          [ "$tag" = "$version" ] || { echo "::error::tag $GITHUB_REF_NAME does not match workspace version $version"; exit 1; }
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo deny --all-features check
+      - run: just check-pins
+
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      services: ${{ steps.plan.outputs.services }}
+      version: ${{ steps.plan.outputs.version }}
+      namespace: ${{ steps.plan.outputs.namespace }}
+      epoch: ${{ steps.plan.outputs.epoch }}
+      console: ${{ steps.plan.outputs.console }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          use-cache: "false"
+      - id: plan
+        run: |
+          set -euo pipefail
+          wanted='["rsh-farm","rsh-edge","rsh-workers","rsh-api","rsh-cli","rsh-mcp","rsh-lab"]'
+          services=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -c --argjson wanted "$wanted" \
+              '[.packages[] | .name as $p | .targets[] | select((.kind | index("bin")) and .name == $p and ($wanted | index($p))) | .name] | unique')
+          {
+            echo "services=$services"
+            echo "version=${GITHUB_REF_NAME#v}"
+            echo "namespace=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/rshoney"
+            # Reproducible timestamps in tarballs and image layers.
+            echo "epoch=$(git log -1 --format=%ct)"
+            if [ -f console/package-lock.json ]; then echo "console=true"; else echo "console=false"; fi
+          } >> "$GITHUB_OUTPUT"
+
+  binaries:
+    name: binaries (${{ matrix.target }})
+    needs: [gate, plan]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # keyless signing and attestations
+      attestations: write
+    env:
+      SOURCE_DATE_EPOCH: ${{ needs.plan.outputs.epoch }}
+      SERVICES: ${{ needs.plan.outputs.services }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          use-cache: "false"
+      - name: Build
+        run: |
+          set -euo pipefail
+          args=()
+          for s in $(jq -r '.[]' <<<"$SERVICES"); do args+=(--package "$s" --bin "$s"); done
+          cargo build --release --locked "${args[@]}"
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for s in $(jq -r '.[]' <<<"$SERVICES"); do
+            name="${s}-${VERSION}-${{ matrix.target }}"
+            tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH}" \
+              -C target/release -cf - "$s" | gzip -n -9 > "dist/${name}.tar.gz"
+          done
+          (cd dist && sha256sum ./*.tar.gz > "SHA256SUMS-${{ matrix.target }}")
+          cat "dist/SHA256SUMS-${{ matrix.target }}"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_RELEASE }}
+      - name: Sign (keyless, Sigstore bundle per file)
+        run: |
+          set -euo pipefail
+          for f in dist/*.tar.gz "dist/SHA256SUMS-${{ matrix.target }}"; do
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
+          done
+      - name: Build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-binaries-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  images:
+    name: image ${{ matrix.service }} (${{ matrix.platform.arch }})
+    needs: [gate, plan]
+    strategy:
+      fail-fast: true
+      matrix:
+        service: ${{ fromJSON(needs.plan.outputs.services) }}
+        platform:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.plan.outputs.epoch }}
+        with:
+          context: .
+          file: deploy/docker/rust.Dockerfile
+          platforms: linux/${{ matrix.platform.arch }}
+          build-args: |
+            PACKAGE=${{ matrix.service }}
+            VERSION=${{ needs.plan.outputs.version }}
+            REVISION=${{ github.sha }}
+          outputs: type=image,name=${{ needs.plan.outputs.namespace }}/${{ matrix.service }},push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          no-cache: true
+      - name: Record digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.service }}-${{ matrix.platform.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  images-merge:
+    name: manifest ${{ matrix.service }}
+    needs: [plan, images]
+    strategy:
+      fail-fast: true
+      matrix:
+        service: ${{ fromJSON(needs.plan.outputs.services) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # keyless signing and attestations
+      attestations: write
+    env:
+      IMAGE: ${{ needs.plan.outputs.namespace }}/${{ matrix.service }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digests-${{ matrix.service }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=long
+      - name: Create multi-arch manifest
+        id: manifest
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2046
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<<"$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "${IMAGE}@sha256:%s " *)
+          first_tag=$(jq -r '.tags[0]' <<<"$DOCKER_METADATA_OUTPUT_JSON")
+          digest=$(docker buildx imagetools inspect "$first_tag" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$IMAGE@$digest"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_RELEASE }}
+      - name: Sign image (keyless)
+        env:
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+      - name: Build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+  console-image:
+    name: image rsh-console
+    needs: [gate, plan]
+    if: needs.plan.outputs.console == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # keyless signing and attestations
+      attestations: write
+    env:
+      IMAGE: ${{ needs.plan.outputs.namespace }}/rsh-console
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=long
+      # The build stage runs on the build platform and the runtime stage only
+      # copies files, so both architectures build without emulation.
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.plan.outputs.epoch }}
+        with:
+          context: .
+          file: deploy/docker/console.Dockerfile
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            VERSION=${{ needs.plan.outputs.version }}
+            REVISION=${{ github.sha }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          push: true
+          provenance: mode=max
+          sbom: true
+          no-cache: true
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_RELEASE }}
+      - name: Sign image (keyless)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+      - name: Build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  sbom:
+    name: SBOM
+    needs: [gate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # keyless signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          use-cache: "false"
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: ${{ env.TOOL_CARGO_CYCLONEDX }},${{ env.TOOL_JUST }}
+      - run: just sbom
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: hashFiles('console/package-lock.json') != ''
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Console SBOM
+        if: hashFiles('console/package-lock.json') != ''
+        working-directory: console
+        run: |
+          npm ci --ignore-scripts
+          npm sbom --sbom-format cyclonedx --omit dev > ../target/sbom/rsh-console.cdx.json
+      - name: Bundle
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          tar --sort=name --owner=0 --group=0 --numeric-owner -C target -cf - sbom | gzip -n -9 \
+            > "dist/rshoney-${GITHUB_REF_NAME#v}-sbom-cyclonedx.tar.gz"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_RELEASE }}
+      - name: Sign (keyless)
+        run: |
+          for f in dist/*.tar.gz; do cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-sbom
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: draft GitHub release
+    needs: [binaries, images-merge, console-image, sbom]
+    # console-image is skipped while console/ has no lockfile.
+    if: >-
+      always() &&
+      needs.binaries.result == 'success' &&
+      needs.images-merge.result == 'success' &&
+      needs.sbom.result == 'success' &&
+      (needs.console-image.result == 'success' || needs.console-image.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "RSHoney $GITHUB_REF_NAME" \
+            --notes "Draft created by the release workflow. Every artifact carries a Sigstore bundle (*.sigstore.json) and a GitHub build-provenance attestation; container images are signed by digest. Review, then publish." \
+            dist/*

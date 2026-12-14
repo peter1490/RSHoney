@@ -1,0 +1,11 @@
+# Metrics endpoints of RSHoney binaries running on the host.
+# Ports are placeholders until each binary settles its metrics listener;
+# a target that is not running shows as down, which is harmless.
+- targets: ["host.docker.internal:9101"]
+  labels: { service: rsh-api }
+- targets: ["host.docker.internal:9102"]
+  labels: { service: rsh-workers }
+- targets: ["host.docker.internal:9103"]
+  labels: { service: rsh-farm }
+- targets: ["host.docker.internal:9104"]
+  labels: { service: rsh-edge }

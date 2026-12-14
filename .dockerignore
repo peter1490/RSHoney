@@ -1,0 +1,38 @@
+# Default build-context filter for Dockerfiles that have no
+# <Dockerfile>.dockerignore of their own. The images in deploy/docker/ use
+# their own allow-lists (rust.Dockerfile.dockerignore,
+# console.Dockerfile.dockerignore); keep this file as a safe fallback.
+
+# VCS, CI and editor state
+.git/
+.github/
+.idea/
+.vscode/
+**/.DS_Store
+
+# Build output and dependencies
+target/
+**/target/
+crates/*/.cargo/
+**/node_modules/
+console/dist/
+**/.vite/
+**/__pycache__/
+**/.venv/
+
+# Local secrets and settings
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key
+!**/tests/fixtures/**/*.pem
+!**/tests/fixtures/**/*.key
+.claude/
+
+# Restricted or bulky material that never belongs in an image (docs/07 §5.4)
+lab/captures/
+lab/out/
+**/*.pcap
+**/*.pcapng
+docs/

@@ -1,0 +1,37 @@
+# Keeps the pins fresh: Dependabot updates commit-SHA pins of actions (and the
+# version comment next to them), image tags with digests, and lockfiles.
+# Every update still goes through CI (cargo-deny, audit, image builds).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories: ["/", "/.github/actions/*"]
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: npm
+    directory: /console
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: docker
+    directory: /deploy/docker
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: docker-compose
+    directory: /deploy/dev
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
