@@ -1,0 +1,36 @@
+# Rust
+/target/
+**/target/
+# Per-crate build settings used while many agents build in parallel
+crates/*/.cargo/
+
+# Node
+node_modules/
+dist/
+.vite/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Lab output (captures can be large and contain vendor material)
+lab/captures/
+lab/out/
+*.pcap
+*.pcapng
+
+# Secrets and local settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+!**/tests/fixtures/**/*.pem
+!**/tests/fixtures/**/*.key
+.claude/settings.local.json
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

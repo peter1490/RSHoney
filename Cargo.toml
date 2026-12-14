@@ -1,0 +1,111 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["handlers", "target"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "LicenseRef-Proprietary"
+publish = false
+
+# Shared third-party dependencies. Crates reference these with `{ workspace = true }`
+# and may add features locally. Crate-specific dependencies go in the crate's own manifest.
+[workspace.dependencies]
+anyhow = "1"
+async-nats = "0.53"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.23"
+bytes = "1.12"
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+getrandom = "0.4"
+hex = "0.4"
+hmac = "0.13"
+indexmap = { version = "2", features = ["serde"] }
+md-5 = "0.11"
+nom = "8"
+parking_lot = "0.13"
+proptest = "1"
+rand = "0.10"
+rcgen = "0.14"
+regex = "1"
+reqwest = { version = "0.13", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+sha1 = "0.11"
+sha2 = "0.11"
+smallvec = "1"
+sqlx = "0.9"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
+tokio = { version = "1.54", features = ["full"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+wasmtime = "51"
+
+# Internal crates.
+rsh-base = { path = "crates/rsh-base" }
+rsh-core = { path = "crates/rsh-core" }
+rsh-tls = { path = "crates/rsh-tls" }
+rsh-http = { path = "crates/rsh-http" }
+rsh-http2 = { path = "crates/rsh-http2" }
+rsh-netstack = { path = "crates/rsh-netstack" }
+rsh-profile = { path = "crates/rsh-profile" }
+rsh-script = { path = "crates/rsh-script" }
+rsh-handler-sdk = { path = "crates/rsh-handler-sdk" }
+rsh-vfs = { path = "crates/rsh-vfs" }
+rsh-clishell = { path = "crates/rsh-clishell" }
+rsh-fingerprint = { path = "crates/rsh-fingerprint" }
+rsh-lab = { path = "crates/rsh-lab" }
+rsh-twin = { path = "crates/rsh-twin" }
+rsh-fakenet = { path = "crates/rsh-fakenet" }
+rsh-recorder = { path = "crates/rsh-recorder" }
+rsh-bus = { path = "crates/rsh-bus" }
+rsh-store = { path = "crates/rsh-store" }
+rsh-enrich = { path = "crates/rsh-enrich" }
+rsh-attrib = { path = "crates/rsh-attrib" }
+rsh-cluster = { path = "crates/rsh-cluster" }
+rsh-novelty = { path = "crates/rsh-novelty" }
+rsh-alert = { path = "crates/rsh-alert" }
+rsh-publish = { path = "crates/rsh-publish" }
+rsh-credintel = { path = "crates/rsh-credintel" }
+rsh-malware = { path = "crates/rsh-malware" }
+rsh-honeytoken = { path = "crates/rsh-honeytoken" }
+rsh-world = { path = "crates/rsh-world" }
+rsh-proto-ntlm = { path = "crates/rsh-proto-ntlm" }
+rsh-proto-smtp = { path = "crates/rsh-proto-smtp" }
+rsh-proto-mailbox = { path = "crates/rsh-proto-mailbox" }
+rsh-proto-ssh = { path = "crates/rsh-proto-ssh" }
+rsh-proto-rdp = { path = "crates/rsh-proto-rdp" }
+rsh-proto-smb = { path = "crates/rsh-proto-smb" }
+rsh-proto-ike = { path = "crates/rsh-proto-ike" }
+rsh-proto-snmp = { path = "crates/rsh-proto-snmp" }
+rsh-proto-ldap = { path = "crates/rsh-proto-ldap" }
+rsh-proto-ftp = { path = "crates/rsh-proto-ftp" }
+rsh-proto-telnet = { path = "crates/rsh-proto-telnet" }
+rsh-proto-mysql = { path = "crates/rsh-proto-mysql" }
+rsh-proto-postgres = { path = "crates/rsh-proto-postgres" }
+rsh-proto-tds = { path = "crates/rsh-proto-tds" }
+rsh-proto-redis = { path = "crates/rsh-proto-redis" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Dependencies: no debug info (disk), light optimisation (crypto and parsers in tests).
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"
