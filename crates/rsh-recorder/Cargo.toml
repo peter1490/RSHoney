@@ -1,6 +1,6 @@
 [package]
 name = "rsh-recorder"
-description = "RSHoney: rsh-recorder"
+description = "RSHoney: session recorder — transparent stream taps, PCAPNG captures, hash-addressed bodies, sealed manifests"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,30 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rsh-base = { workspace = true }
+bytes = { workspace = true }
+hex = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+# Manifest seal. Pure Rust, BSD-3-Clause.
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+# Independent readers used to check what we write.
+pcap-parser = "0.17"
+etherparse = "0.21"
+# Real TLS 1.3 sessions, to check that key-log capture makes captures decryptable.
+rcgen = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [lints]
 workspace = true
