@@ -1,0 +1,129 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Hand-written persona used by the tests. Its overall shape (TTL 64, MSS/SACK/TS/NOP/WS
+# SYN-ACK layout with MSS clamped to the peer, zero IP ID on TCP replies, per-destination
+# IP ID on ICMP) is loosely modelled on a server-OS family from memory; individual values
+# are chosen to exercise features and are NOT that system's behaviour. Never deploy.
+name: illustrative-beta
+description: Illustrative persona B for tests (TTL 64, ECN, per-destination IP ID).
+provenance:
+  kind: illustrative
+  note: Written from memory for tests; not captured. Values chosen to exercise the engine.
+ip:
+  ttl: 64
+  df: set
+  tos: zero
+  ip_id: perdst
+  ip_id_generators:
+    perdst: { mode: per_destination, step: 1, buckets: 1024 }
+    zero: { mode: zero }
+  per_class:
+    syn_ack: { ip_id: zero }
+    open_port_reset: { ip_id: zero }
+    closed_port_reset: { ip_id: zero }
+    established: { ip_id: zero }
+    icmp_echo_reply: { df: echo }
+    icmp_error: { df: clear, tos: { fixed: 192 } }
+tcp:
+  isn: { mode: hashed_clock, clock_hz: 250000 }
+  timestamps: { hz: 1000, offset: random_per_peer }
+  syn_ack:
+    window:
+      rule: mss_multiple
+      multiplier: 44
+      source: effective
+      fallback: 64240
+    window_scale: 7
+    mss: { value: 1460, clamp_to_peer: true }
+    options:
+      padding: eol
+      items:
+        - emit: [mss]
+        - when: { all: [{ offered: sack_permitted }, { offered: timestamp }] }
+          emit: [sack_permitted, timestamp]
+        - when: { all: [{ offered: sack_permitted }, { not_offered: timestamp }] }
+          emit: [nop, nop, sack_permitted]
+        - when: { all: [{ not_offered: sack_permitted }, { offered: timestamp }] }
+          emit: [nop, nop, timestamp]
+        - when: { offered: window_scale }
+          emit: [nop, window_scale]
+    tsecr: echo
+    ecn: { setup_reply: E, mark_data_ect: false }
+    retransmit: { timeouts_ms: [1000, 2000, 4000, 8000, 16000, 32000], on_exhausted: silent }
+  syn_validation:
+    malformed_options: silent
+    max_window_scale: 14
+    min_peer_mss: 88
+    default_peer_mss: 536
+  open_port:
+    syn_fin: silent
+    syn_ack:
+      reply: { flags: R, seq: probe_ack, ack: zero, window: 0 }
+    null: silent
+    ack:
+      reply: { flags: R, seq: probe_ack, ack: zero, window: 0 }
+    fin: silent
+    xmas: silent
+    other: silent
+  closed_port:
+    syn:
+      reply: { flags: AR, seq: zero, ack: probe_seq_plus1, window: 0 }
+    syn_fin:
+      reply: { flags: AR, seq: zero, ack: probe_seq_plus_len, window: 0 }
+    syn_ack:
+      reply: { flags: R, seq: probe_ack, ack: zero, window: 0 }
+    null:
+      reply: { flags: AR, seq: zero, ack: probe_seq, window: 0 }
+    ack:
+      reply: { flags: R, seq: probe_ack, ack: zero, window: 0 }
+    fin:
+      reply: { flags: AR, seq: zero, ack: probe_seq_plus_len, window: 0 }
+    xmas:
+      reply: { flags: AR, seq: zero, ack: probe_seq_plus_len, window: 0 }
+    other:
+      reply: { flags: AR, seq: zero, ack: probe_seq_plus_len, window: 0 }
+  backlog: 128
+  on_backlog_full: silent
+  connection:
+    rcv_buffer: 131072
+    snd_buffer: 65536
+    initial_cwnd_segments: 10
+    rto: { initial_ms: 1000, min_ms: 200, max_ms: 120000 }
+    max_retransmits: 15
+    on_retransmit_exhausted: silent
+    delayed_ack_ms: 40
+    ack_every_segments: 2
+    keepalive: { idle_ms: 7200000, interval_ms: 75000, probes: 9, probe_byte: false }
+    time_wait_ms: 60000
+    fin_wait2_timeout_ms: 60000
+    close_with_unread_data: reset
+    challenge_ack: true
+    segment_options:
+      items:
+        - when: { offered: timestamp }
+          emit: [nop, nop, timestamp]
+    reset_flags: R
+    reset_window: 0
+  active_open:
+    window: 64240
+    options: [mss, sack_permitted, timestamp, nop, window_scale]
+    retransmit: { timeouts_ms: [1000, 2000, 4000, 8000, 16000, 32000], on_exhausted: silent }
+icmp:
+  echo:
+    respond: true
+    respond_to_nonzero_code: true
+    code: echo
+    payload: echo
+  unreachable:
+    quote: { rule: up_to, max_reply_len: 576 }
+    unused: 0
+    returned:
+      total_length: echo
+      id: echo
+      ip_checksum: echo
+      udp_checksum: echo
+      payload: echo
+    rate_limit: { burst: 6, per_second: 1, scope: per_destination }
+  protocol_unreachable: true
+udp:
+  closed_port: port_unreachable

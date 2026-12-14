@@ -1,0 +1,15 @@
+# Captured: nmap 7.98 -O against rsh-netstack serving tests/fixtures/illustrative-beta.yaml over a
+# Linux TUN device (Docker, aarch64), 2026-12-14. Output of nmap, verbatim; the persona
+# itself is illustrative. Regenerate with scripts/nmap-lab.sh.
+OS:SCAN(V=7.98%E=4%D=12/14%OT=80%CT=1%CU=32277%PV=Y%DS=1%DC=I%G=Y%TM=6B207C
+OS:7D%P=aarch64-unknown-linux-gnu)SEQ(SP=103%GCD=1%ISR=10B%TI=Z%CI=Z%II=I%T
+OS:S=A)SEQ(SP=103%GCD=1%ISR=10D%TI=Z%CI=Z%II=I%TS=A)SEQ(SP=104%GCD=1%ISR=10
+OS:E%TI=Z%CI=Z%II=I%TS=A)SEQ(SP=106%GCD=1%ISR=104%TI=Z%CI=Z%II=I%TS=A)SEQ(S
+OS:P=F7%GCD=1%ISR=106%TI=Z%CI=Z%II=I%TS=A)OPS(O1=M5B4ST11NW7%O2=M578ST11NW7
+OS:%O3=M280NNT11NW7%O4=M5B4ST11NW7%O5=M218ST11NW7%O6=M109ST11)WIN(W1=FAF0%W
+OS:2=F0A0%W3=6E00%W4=5C20%W5=5C20%W6=2D8C)ECN(R=Y%DF=Y%T=40%W=FAF0%O=M5B4NN
+OS:SNW7%CC=Y%Q=)T1(R=Y%DF=Y%T=40%S=O%A=S+%F=AS%RD=0%Q=)T2(R=N)T3(R=N)T4(R=Y
+OS:%DF=Y%T=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)T5(R=Y%DF=Y%T=40%W=0%S=Z%A=S+%F=AR
+OS:%O=%RD=0%Q=)T6(R=Y%DF=Y%T=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)T7(R=Y%DF=Y%T=40
+OS:%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)U1(R=Y%DF=N%T=40%IPL=164%UN=0%RIPL=G%RID=G
+OS:%RIPCK=G%RUCK=G%RUD=G)IE(R=Y%DFI=S%T=40%CD=S)
