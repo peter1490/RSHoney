@@ -1,0 +1,187 @@
+.root {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 260px;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+@media (max-width: 1100px) {
+  .root {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.player {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.screen {
+  margin: 0;
+  padding: var(--space-4);
+  background: var(--term-bg);
+  color: var(--term-fg);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.35;
+  overflow: auto;
+  white-space: pre;
+  font-variant-ligatures: none;
+}
+
+.screen:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+.controls {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--color-surface);
+  border-top: 1px solid var(--color-border);
+  flex-wrap: wrap;
+}
+
+.scrubber {
+  flex: 1;
+  min-width: 160px;
+  accent-color: var(--color-accent);
+}
+
+.clock {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  white-space: nowrap;
+  min-width: 13ch;
+  text-align: right;
+}
+
+.commands {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 520px;
+}
+
+.commandsHead {
+  padding: var(--space-3) var(--space-4);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.commandList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+}
+
+.command {
+  all: unset;
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: 6ch 1fr;
+  gap: var(--space-3);
+  width: 100%;
+  padding: var(--space-2) var(--space-4);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  cursor: pointer;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.command:hover {
+  background: var(--color-surface-hover);
+}
+
+.command:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+.commandDone {
+  color: var(--color-text);
+}
+
+.commandPending {
+  color: var(--color-text-subtle);
+}
+
+.commandTime {
+  color: var(--color-text-subtle);
+}
+
+.commandText {
+  overflow-wrap: anywhere;
+}
+
+.empty {
+  padding: var(--space-4);
+  font-size: var(--text-sm);
+  color: var(--color-text-subtle);
+}
+
+.bold {
+  font-weight: var(--weight-bold);
+}
+
+/* xterm 16-colour palette; the terminal background is dark in both themes. */
+.fg0 {
+  color: #3b3b3b;
+}
+.fg1 {
+  color: #e06c75;
+}
+.fg2 {
+  color: #98c379;
+}
+.fg3 {
+  color: #e5c07b;
+}
+.fg4 {
+  color: #61afef;
+}
+.fg5 {
+  color: #c678dd;
+}
+.fg6 {
+  color: #56b6c2;
+}
+.fg7 {
+  color: #d0d0d0;
+}
+.fg8 {
+  color: #7f848e;
+}
+.fg9 {
+  color: #ff7b86;
+}
+.fg10 {
+  color: #b5e890;
+}
+.fg11 {
+  color: #ffd88a;
+}
+.fg12 {
+  color: #8cc8ff;
+}
+.fg13 {
+  color: #e09cf2;
+}
+.fg14 {
+  color: #7fd8e3;
+}
+.fg15 {
+  color: #ffffff;
+}

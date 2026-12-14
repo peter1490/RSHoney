@@ -1,0 +1,281 @@
+/*
+ * Design tokens. Components use these variables only — never raw colours or pixel values for
+ * spacing, type, radii or elevation — so that themes and density can change in one place.
+ * Light is the default; dark applies with data-theme="dark" on <html> (set before first paint by
+ * public/theme-init.js and kept in sync by ThemeProvider).
+ */
+
+:root {
+  /* Type */
+  --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'Cascadia Mono', 'Roboto Mono', Menlo, Consolas, monospace;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 13px;
+  --text-lg: 15px;
+  --text-xl: 18px;
+  --text-2xl: 22px;
+  --text-3xl: 28px;
+  --leading-tight: 1.25;
+  --leading-normal: 1.5;
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+
+  /* Spacing (4 px grid, with 2 and 6 for dense data views) */
+  --space-0: 0;
+  --space-1: 2px;
+  --space-2: 4px;
+  --space-3: 6px;
+  --space-4: 8px;
+  --space-5: 12px;
+  --space-6: 16px;
+  --space-7: 20px;
+  --space-8: 24px;
+  --space-9: 32px;
+  --space-10: 40px;
+  --space-11: 48px;
+
+  /* Radii */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-pill: 999px;
+
+  /* Layout */
+  --sidebar-width: 232px;
+  --sidebar-width-collapsed: 56px;
+  --topbar-height: 52px;
+  --control-height-sm: 26px;
+  --control-height-md: 32px;
+  --control-height-lg: 38px;
+  --row-height: 32px;
+  --byte-row-height: 20px;
+
+  /* Motion */
+  --duration-fast: 120ms;
+  --duration-normal: 200ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+
+  /* Layers */
+  --z-sticky: 10;
+  --z-dropdown: 50;
+  --z-toast: 90;
+
+  /* ---- Colour: light theme ---- */
+  color-scheme: light;
+  --color-bg: #f4f5f7;
+  --color-surface: #ffffff;
+  --color-surface-2: #f8f9fb;
+  --color-surface-sunken: #eef0f3;
+  --color-surface-hover: #f0f2f5;
+  --color-surface-selected: #e7eefc;
+  --color-border: #dde1e7;
+  --color-border-strong: #c4cad3;
+  --color-text: #1b1f27;
+  --color-text-muted: #4b5563;
+  --color-text-subtle: #6b7280;
+  --color-text-inverse: #ffffff;
+  --color-brand: #c58f0a;
+  --color-accent: #2f5bd3;
+  --color-accent-hover: #244bb5;
+  --color-accent-subtle: #e7eefc;
+  --color-accent-text: #1f47ae;
+  --color-focus: #2f5bd3;
+  --color-sidebar-bg: #171b24;
+  --color-sidebar-text: #c9ced8;
+  --color-sidebar-text-active: #ffffff;
+  --color-sidebar-hover: #222837;
+  --color-sidebar-active: #2a3244;
+  --color-sidebar-muted: #7f8899;
+
+  --color-info-fg: #1f5fbf;
+  --color-info-bg: #e8f0fd;
+  --color-info-border: #b9cff5;
+  --color-success-fg: #1c7c43;
+  --color-success-bg: #e6f5ec;
+  --color-success-border: #b1dfc3;
+  --color-warning-fg: #8a5a00;
+  --color-warning-bg: #fdf3dc;
+  --color-warning-border: #f1d48f;
+  --color-danger-fg: #b42318;
+  --color-danger-bg: #fdecea;
+  --color-danger-border: #f5c1bb;
+
+  /* Severity scale (docs/05 §6); always paired with a text label, never colour alone. */
+  --severity-critical-fg: #ffffff;
+  --severity-critical-bg: #a01b1b;
+  --severity-high-fg: #8f2a06;
+  --severity-high-bg: #fde4d6;
+  --severity-medium-fg: #7a5200;
+  --severity-medium-bg: #fbefc9;
+  --severity-low-fg: #1f4f9a;
+  --severity-low-bg: #e3ecfb;
+  --severity-info-fg: #4b5563;
+  --severity-info-bg: #eceef2;
+
+  /* Response sources and fidelity (docs/03 §9). */
+  --source-replica: #00b894;
+  --source-twin: #6a4ce2;
+  --source-dressed-twin: #f47230;
+  --fidelity-degraded: #c2410c;
+  --fidelity-synthetic: #be185d;
+
+  /* Byte views */
+  --bytes-offset: #8a93a3;
+  --bytes-nonprint: #a0a7b4;
+  --bytes-selection: #c9dafc;
+  --bytes-cursor: #2f5bd3;
+  --mark-accent: #dbe6ff;
+  --mark-info: #d7eefc;
+  --mark-warning: #fbe7b5;
+  --mark-danger: #fbd0cb;
+  --diff-delete-bg: #fde2e0;
+  --diff-delete-mark: #f5a8a0;
+  --diff-insert-bg: #e1f5e7;
+  --diff-insert-mark: #94d6a9;
+
+  /* Categorical chart palette: fixed order, validated for colour-vision deficiency (adjacent
+     pairs CVD ΔE ≥ 8, normal-vision ΔE ≥ 15). Slots 2–5 are under 3:1 on white, so every chart
+     ships a legend and a data table. Never cycle: fold extra series into "Other". */
+  --chart-1: #257de0;
+  --chart-2: #f47230;
+  --chart-3: #00b894;
+  --chart-4: #f2a600;
+  --chart-5: #ee7fac;
+  --chart-6: #008a17;
+  --chart-7: #6a4ce2;
+  --chart-8: #ec4647;
+  --chart-other: #9a9da5;
+  --chart-grid: #e3e6eb;
+  --chart-axis: #6b7280;
+
+  /* Sequential heat scale (ATT&CK matrix): one hue, light to dark; level 0 means none. */
+  --heat-0: #f1f3f6;
+  --heat-1: #cce3fd;
+  --heat-2: #84b9f3;
+  --heat-3: #338ced;
+  --heat-4: #1b64be;
+  --heat-5: #0e3d7e;
+  --heat-text-0: var(--color-text-muted);
+  --heat-text-1: #0e3d7e;
+  --heat-text-2: #0e2a57;
+  --heat-text-3: #0b1a33;
+  --heat-text-4: #ffffff;
+  --heat-text-5: #ffffff;
+
+  /* Terminal */
+  --term-bg: #10131a;
+  --term-fg: #d7dbe3;
+
+  /* Elevation */
+  --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.06);
+  --shadow-md: 0 4px 12px rgba(16, 24, 40, 0.1);
+  --shadow-lg: 0 12px 32px rgba(16, 24, 40, 0.18);
+  --backdrop: rgba(15, 18, 26, 0.45);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --color-bg: #0f1218;
+  --color-surface: #161a22;
+  --color-surface-2: #1b2029;
+  --color-surface-sunken: #11151c;
+  --color-surface-hover: #202633;
+  --color-surface-selected: #1f2b47;
+  --color-border: #2a303c;
+  --color-border-strong: #3a4250;
+  --color-text: #e6e9ef;
+  --color-text-muted: #b0b7c3;
+  --color-text-subtle: #8a93a3;
+  --color-text-inverse: #0f1218;
+  --color-brand: #e3b23c;
+  --color-accent: #7aa2ff;
+  --color-accent-hover: #94b5ff;
+  --color-accent-subtle: #1f2b47;
+  --color-accent-text: #a9c2ff;
+  --color-focus: #7aa2ff;
+  --color-sidebar-bg: #0b0e13;
+  --color-sidebar-text: #b9c0cc;
+  --color-sidebar-text-active: #ffffff;
+  --color-sidebar-hover: #161b25;
+  --color-sidebar-active: #1f2738;
+  --color-sidebar-muted: #6d7686;
+
+  --color-info-fg: #8db4ff;
+  --color-info-bg: #16233d;
+  --color-info-border: #2a3f66;
+  --color-success-fg: #6fd39a;
+  --color-success-bg: #12291d;
+  --color-success-border: #1f4a33;
+  --color-warning-fg: #f2c25c;
+  --color-warning-bg: #2d2412;
+  --color-warning-border: #57441b;
+  --color-danger-fg: #ff8b80;
+  --color-danger-bg: #351817;
+  --color-danger-border: #61302c;
+
+  --severity-critical-fg: #ffffff;
+  --severity-critical-bg: #c42b2b;
+  --severity-high-fg: #ffb48f;
+  --severity-high-bg: #43220f;
+  --severity-medium-fg: #f2c25c;
+  --severity-medium-bg: #3a2e10;
+  --severity-low-fg: #9cbcff;
+  --severity-low-bg: #1b2943;
+  --severity-info-fg: #b0b7c3;
+  --severity-info-bg: #252b36;
+
+  --source-replica: #00a888;
+  --source-twin: #9887ef;
+  --source-dressed-twin: #e76624;
+  --fidelity-degraded: #fb923c;
+  --fidelity-synthetic: #f472b6;
+
+  --bytes-offset: #6d7686;
+  --bytes-nonprint: #5d6574;
+  --bytes-selection: #2a3f6e;
+  --bytes-cursor: #7aa2ff;
+  --mark-accent: #22325a;
+  --mark-info: #173346;
+  --mark-warning: #3d3013;
+  --mark-danger: #4a1f1c;
+  --diff-delete-bg: #3a1a1a;
+  --diff-delete-mark: #7a2f2a;
+  --diff-insert-bg: #15301f;
+  --diff-insert-mark: #276b41;
+
+  --chart-1: #338ced;
+  --chart-2: #e76624;
+  --chart-3: #00a888;
+  --chart-4: #d28e05;
+  --chart-5: #e24d8b;
+  --chart-6: #0aac23;
+  --chart-7: #9887ef;
+  --chart-8: #eb6263;
+  --chart-other: #6b7180;
+  --chart-grid: #262c37;
+  --chart-axis: #8a93a3;
+
+  --heat-0: #1b2029;
+  --heat-1: #0e3d7e;
+  --heat-2: #1757ac;
+  --heat-3: #519ced;
+  --heat-4: #84b9f3;
+  --heat-5: #b6d5f8;
+  --heat-text-0: var(--color-text-subtle);
+  --heat-text-1: #cce3fd;
+  --heat-text-2: #ffffff;
+  --heat-text-3: #0b1a33;
+  --heat-text-4: #0b1a33;
+  --heat-text-5: #0b1a33;
+
+  --term-bg: #0a0c10;
+  --term-fg: #d7dbe3;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 14px 36px rgba(0, 0, 0, 0.6);
+  --backdrop: rgba(0, 0, 0, 0.6);
+}
