@@ -1,0 +1,340 @@
+//! What the handler receives: a parsed [`Request`] or an [`Unparseable`] raw prefix.
+//!
+//! Also the sans-IO head step shared by the engine and [`parse_request`].
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+
+use crate::anomaly::{Anomaly, AnomalySink, NonHttpKind, Phase};
+use crate::body::{BodyFraming, BodyProgress, BodyReader, RequestBody, decide_framing};
+use crate::head::{HeadScanner, RequestHead, Scan, parse_head};
+use crate::policy::{ConnPolicy, SignatureAction};
+use crate::raw::RawBytes;
+use crate::sniff::{Sniff, invalid_method_byte, sniff};
+
+/// When the parts of a request arrived, in microseconds since the connection started
+/// (according to the engine's [`rsh_base::Env`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestTiming {
+    pub first_byte_us: u64,
+    pub head_done_us: u64,
+    /// When body reading stopped; `None` when no body was read.
+    pub body_done_us: Option<u64>,
+}
+
+/// A request whose head was delimited (by an empty line or as an HTTP/0.9 request).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    pub head: RequestHead,
+    pub body: RequestBody,
+    /// Every anomaly of the head and the body, in detection order.
+    pub anomalies: Vec<Anomaly>,
+    pub timing: RequestTiming,
+    /// Whether the client asked for `100-continue`.
+    pub expect_continue: bool,
+}
+
+/// Why bytes could not be delimited as a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cause", rename_all = "snake_case")]
+pub enum UnparseableCause {
+    /// Another protocol was recognised.
+    NonHttp,
+    /// `non_http.cutoff_on_invalid_method_byte` fired.
+    InvalidMethodByte,
+    /// A size limit was broken before the head ended.
+    Limit,
+    /// A timeout fired.
+    Timeout { phase: Phase },
+    /// The client stopped sending.
+    Eof { phase: Phase },
+}
+
+/// Bytes that do not form a delimited request head.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unparseable {
+    /// Every byte received for this exchange.
+    pub raw: RawBytes,
+    pub cause: UnparseableCause,
+    /// The anomaly that caused delivery first, then what the best-effort parse found.
+    pub anomalies: Vec<Anomaly>,
+    /// Best-effort parse of `raw` as a head, when it starts like one.
+    pub partial: Option<RequestHead>,
+    /// When the first byte arrived (`None` for an idle timeout).
+    pub first_byte_us: Option<u64>,
+}
+
+/// The two kinds of exchange input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Exchange {
+    Request(Box<Request>),
+    Unparseable(Box<Unparseable>),
+}
+
+/// Input of one call to [`crate::HttpHandler::respond`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExchangeInput {
+    /// Zero-based exchange number on this connection.
+    pub index: u64,
+    /// This is the last exchange `max_requests` allows: the engine closes after it, and the
+    /// handler may want to say so (a `Connection: close` header, for example).
+    pub last_allowed: bool,
+    pub exchange: Exchange,
+}
+
+impl ExchangeInput {
+    /// The request, if the input is one.
+    pub fn request(&self) -> Option<&Request> {
+        match &self.exchange {
+            Exchange::Request(r) => Some(r),
+            Exchange::Unparseable(_) => None,
+        }
+    }
+
+    /// The unparseable prefix, if the input is one.
+    pub fn unparseable(&self) -> Option<&Unparseable> {
+        match &self.exchange {
+            Exchange::Request(_) => None,
+            Exchange::Unparseable(u) => Some(u),
+        }
+    }
+
+    /// Every anomaly of the input.
+    pub fn anomalies(&self) -> &[Anomaly] {
+        match &self.exchange {
+            Exchange::Request(r) => &r.anomalies,
+            Exchange::Unparseable(u) => &u.anomalies,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sans-IO head step
+// ---------------------------------------------------------------------------------------------
+
+/// Outcome of looking at the bytes of a request received so far.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HeadStep {
+    NeedMore,
+    Complete { end: usize, http09: bool },
+    Limit(Anomaly),
+    NonHttp,
+    Cutoff,
+}
+
+/// Head-phase state: signature sniffing, early cutoff and the end-of-head scanner.
+#[derive(Debug, Default)]
+pub(crate) struct HeadState {
+    scanner: HeadScanner,
+    sniffed: bool,
+    tls_need: Option<usize>,
+    /// Anomalies found before the head was parsed (signature, cutoff byte).
+    pub(crate) early: Vec<Anomaly>,
+}
+
+impl HeadState {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn step(&mut self, buf: &[u8], policy: &ConnPolicy) -> HeadStep {
+        let limits = &policy.limits;
+        if !self.sniffed {
+            match sniff(buf) {
+                Sniff::NeedMore => {}
+                Sniff::Http => self.sniffed = true,
+                Sniff::NonHttp(kind) => {
+                    self.sniffed = true;
+                    let tls_len = match kind {
+                        NonHttpKind::Tls { record_len, .. } => Some(record_len),
+                        _ => None,
+                    };
+                    self.early.push(Anomaly::NonHttp(kind));
+                    match (policy.non_http.on_signature, tls_len) {
+                        (SignatureAction::ParseAsHttp, _) => {}
+                        (SignatureAction::DeliverAfterRecord, Some(len)) => {
+                            let need = usize::from(len).saturating_add(5).min(limits.max_head);
+                            self.tls_need = Some(need);
+                        }
+                        _ => return HeadStep::NonHttp,
+                    }
+                }
+            }
+        }
+        if let Some(need) = self.tls_need {
+            return if buf.len() >= need {
+                HeadStep::NonHttp
+            } else {
+                HeadStep::NeedMore
+            };
+        }
+        if policy.non_http.cutoff_on_invalid_method_byte
+            && !self.scanner.request_line_done()
+            && let Some((offset, byte)) = invalid_method_byte(buf)
+        {
+            self.early.push(Anomaly::InvalidMethodByte { offset, byte });
+            return HeadStep::Cutoff;
+        }
+        match self
+            .scanner
+            .scan(buf, limits, policy.parse.http09_simple_request)
+        {
+            Scan::NeedMore => HeadStep::NeedMore,
+            Scan::Complete { end, http09 } => HeadStep::Complete { end, http09 },
+            Scan::Limit(a) => HeadStep::Limit(a),
+        }
+    }
+}
+
+/// A parsed head with its framing decision; the anomaly list is still open for the body.
+pub(crate) struct ParsedHead {
+    pub(crate) head: RequestHead,
+    pub(crate) sink: AnomalySink,
+    pub(crate) framing: BodyFraming,
+    pub(crate) expect_continue: bool,
+}
+
+pub(crate) fn parse_complete_head(
+    raw: Bytes,
+    http09: bool,
+    early: Vec<Anomaly>,
+    policy: &ConnPolicy,
+) -> ParsedHead {
+    let mut sink = AnomalySink::new(policy.limits.max_anomalies);
+    for a in early {
+        sink.push(a);
+    }
+    let head = parse_head(raw, http09, &mut sink);
+    let (framing, expect_continue) =
+        decide_framing(&head, policy.parse.framing_precedence, &mut sink);
+    ParsedHead {
+        head,
+        sink,
+        framing,
+        expect_continue,
+    }
+}
+
+/// Builds an [`Unparseable`] from every byte received for an exchange.
+pub(crate) fn unparseable(
+    raw: Bytes,
+    cause: UnparseableCause,
+    first: Vec<Anomaly>,
+    first_byte_us: Option<u64>,
+    policy: &ConnPolicy,
+) -> Unparseable {
+    let mut sink = AnomalySink::new(policy.limits.max_anomalies);
+    for a in first {
+        sink.push(a);
+    }
+    let partial = if cause == UnparseableCause::NonHttp || raw.is_empty() {
+        None
+    } else {
+        Some(parse_head(raw.clone(), false, &mut sink))
+    };
+    Unparseable {
+        raw: RawBytes(raw),
+        cause,
+        anomalies: sink.finish(),
+        partial,
+        first_byte_us,
+    }
+}
+
+/// Classifies leftover bytes after a request.
+pub(crate) fn leftover_anomaly(rest: &[u8]) -> Option<Anomaly> {
+    let first = *rest.first()?;
+    let starts_request = first == b'\r' || first == b'\n' || crate::head::is_tchar(first);
+    Some(if starts_request {
+        Anomaly::PipelinedData { len: rest.len() }
+    } else {
+        Anomaly::TrailingGarbage { len: rest.len() }
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// One-shot parser
+// ---------------------------------------------------------------------------------------------
+
+/// Result of [`parse_request`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Parsed {
+    /// A request and the number of input bytes it used. `body.complete` is false when the
+    /// input ended inside the body or the body broke a limit or its framing.
+    Request {
+        request: Box<Request>,
+        consumed: usize,
+    },
+    /// The bytes cannot be delimited as a request (non-HTTP, cutoff, limit).
+    Unparseable(Box<Unparseable>),
+    /// The head has not ended within `input`.
+    Incomplete,
+}
+
+/// Parses one request from the start of `input` exactly as the engine would, without I/O,
+/// hooks or timing. For tests, corpus tooling and offline analysis of captures.
+pub fn parse_request(input: &[u8], policy: &ConnPolicy) -> Parsed {
+    let mut state = HeadState::new();
+    let step = state.step(input, policy);
+    let early = std::mem::take(&mut state.early);
+    let all = Bytes::copy_from_slice(input);
+    match step {
+        HeadStep::NeedMore => Parsed::Incomplete,
+        HeadStep::NonHttp => Parsed::Unparseable(Box::new(unparseable(
+            all,
+            UnparseableCause::NonHttp,
+            early,
+            Some(0),
+            policy,
+        ))),
+        HeadStep::Cutoff => Parsed::Unparseable(Box::new(unparseable(
+            all,
+            UnparseableCause::InvalidMethodByte,
+            early,
+            Some(0),
+            policy,
+        ))),
+        HeadStep::Limit(a) => {
+            let mut first = early;
+            first.push(a);
+            Parsed::Unparseable(Box::new(unparseable(
+                all,
+                UnparseableCause::Limit,
+                first,
+                Some(0),
+                policy,
+            )))
+        }
+        HeadStep::Complete { end, http09 } => {
+            let end = end.min(all.len());
+            let mut p = parse_complete_head(all.slice(..end), http09, early, policy);
+            let rest = all.slice(end..);
+            let mut reader = BodyReader::new(p.framing, &policy.limits);
+            let progress = reader.advance(&rest, &mut p.sink);
+            let used = reader.consumed().min(rest.len());
+            let complete = progress == BodyProgress::Done;
+            let raw = if progress == BodyProgress::NeedMore {
+                rest.clone()
+            } else {
+                rest.slice(..used)
+            };
+            let consumed = end.saturating_add(raw.len());
+            let body = reader.finish(raw, complete, &mut p.sink);
+            if let Some(a) = all.get(consumed..).and_then(leftover_anomaly) {
+                p.sink.push(a);
+            }
+            let expect_continue = p.expect_continue;
+            Parsed::Request {
+                request: Box::new(Request {
+                    head: p.head,
+                    body,
+                    anomalies: p.sink.finish(),
+                    timing: RequestTiming::default(),
+                    expect_continue,
+                }),
+                consumed,
+            }
+        }
+    }
+}
