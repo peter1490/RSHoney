@@ -1,0 +1,107 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative kind descriptors written from general knowledge, to exercise the descriptor
+# format end to end. None of these shapes has been checked against a live product; do not
+# plant them in a decoy until a profile captured from the reference build confirms the
+# alphabet, length, prefix, checksum and claim order.
+- type: template
+  id: illustrative-php-session
+  class: session_id
+  carriers:
+    - role: secret
+      format:
+        case: lower
+        templates:
+          - - { chars: alnum_lower, len: 26 }
+
+- type: template
+  id: illustrative-cloud-access-key
+  class: cloud_access_key
+  carriers:
+    - role: access_key_id
+      format:
+        templates:
+          - - literal: "AKIA"
+            - { chars: base32, len: 16 }
+    - role: secret_access_key
+      format:
+        templates:
+          - - { chars: base64, len: 40 }
+  render: "{access_key_id}"
+
+- type: template
+  id: illustrative-prefixed-api-token
+  class: api_key
+  carriers:
+    - role: secret
+      format:
+        templates:
+          - - literal: "tkn_"
+            - { chars: base62, len: 30 }
+            - { checksum: crc32, alphabet: base62, len: 6, skip_prefix: true }
+
+- type: template
+  id: illustrative-password
+  class: password
+  carriers:
+    - role: secret
+      rules: { min_length: 12, require_upper: true, require_lower: true, require_digit: true, require_symbol: true }
+      format:
+        word_lists:
+          nouns: [anchor, badger, beacon, bottle, branch, bridge, candle, canyon, carpet, castle,
+                  cedar, cherry, circle, cloud, comet, copper, coral, cotton, crystal, dancer,
+                  desert, dragon, eagle, ember, falcon, feather, forest, garden, glacier, granite,
+                  harbor, hazel, helmet, island, jacket, jungle, kettle, ladder, lantern, lemon,
+                  marble, meadow, mirror, monkey, needle, orange, orchid, oyster, panda, pepper,
+                  pillow, planet, pocket, rabbit, ribbon, river, rocket, saddle, silver, spider,
+                  summer, thunder, tiger, velvet]
+        templates:
+          - - { word: nouns, cases: [capitalized] }
+            - { word: nouns, cases: [capitalized] }
+            - { word: nouns, cases: [lower] }
+            - { chars: digits, len: 4 }
+            - { chars: { set: "!#$%*?" }, len: 1 }
+
+- type: template
+  id: illustrative-canary-dns
+  class: canary_dns
+  carriers:
+    - role: label
+      format:
+        case: lower
+        templates:
+          - - { chars: alnum_lower, len: 26 }
+  render: "{label}.static-cdn.example.net"
+
+- type: jwt
+  id: illustrative-jwt
+  algorithm: HS256
+  jti: { case: lower, templates: [[{ chars: hex_lower, len: 32 }]] }
+  header:
+    - { name: alg, value: HS256 }
+    - { name: typ, value: JWT }
+  claims:
+    - { name: sub, value: "admin" }
+    - { name: iat, from: issued_at }
+    - { name: exp, from: expiry }
+    - { name: jti, from: jti }
+  lifetime_secs: 86400
+
+- type: password_hash
+  id: illustrative-shadow-sha512
+  hash: { scheme: sha512_crypt }
+  password:
+    word_lists:
+      w: [anchor, badger, beacon, bottle, branch, bridge, candle, canyon, carpet, castle, cedar, cherry,
+          circle, cloud, comet, copper, coral, cotton, crystal, dancer, desert, dragon, eagle, ember,
+          falcon, feather, forest, garden, glacier, granite, harbor, hazel]
+    templates:
+      - - { word: w, cases: [capitalized] }
+        - { word: w, cases: [capitalized] }
+        - { word: w, cases: [capitalized] }
+        - { chars: digits, len: 4 }
+        - { chars: { set: "!#$%" }, len: 1 }
+
+- type: private_key
+  id: illustrative-ed25519
+  algorithm: ed25519_pkcs8
