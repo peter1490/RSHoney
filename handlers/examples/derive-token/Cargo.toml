@@ -1,0 +1,17 @@
+[package]
+name = "rsh-example-derive-token"
+description = "Example RSHoney handler: a token derived from request and persona facts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rsh-handler-sdk = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "rsh-script"
-description = "RSHoney: rsh-script"
+description = "RSHoney: sandboxed WebAssembly host for profile handlers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,23 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast"] }
+hex = { workspace = true }
+parking_lot = { workspace = true }
+rsh-base = { workspace = true }
+# The ABI types and codec are shared with handler modules; the task assigns both crates.
+rsh-handler-sdk = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+wasmtime = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+wat = "1.264"
 
 [lints]
 workspace = true

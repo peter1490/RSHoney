@@ -1,0 +1,27 @@
+# Handler modules, built for wasm32-unknown-unknown. Excluded from the root workspace on
+# purpose: they target the sandbox, not the host. Build with ./build.sh.
+[workspace]
+resolver = "3"
+members = ["examples/derive-token", "examples/session-counter"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "LicenseRef-Proprietary"
+publish = false
+
+[workspace.dependencies]
+rsh-handler-sdk = { path = "../crates/rsh-handler-sdk" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+# Small, deterministic modules: no unwinding (the sandbox turns a panic into a trap).
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

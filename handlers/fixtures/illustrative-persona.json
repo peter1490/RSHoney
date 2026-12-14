@@ -1,0 +1,37 @@
+{
+  "_comment": "UNVERIFIED — not captured from a reference system. Illustrative persona for the example handlers only; JSON has no comment syntax, so this key carries the marker.",
+  "host": { "name": "edge-gw-01" },
+  "device": { "serial": "EXAMPLE-SERIAL-0001" },
+  "handlers": {
+    "derive-token": {
+      "window_secs": 300,
+      "token_len": 32,
+      "client_header": "X-Client-Nonce",
+      "token_kind": "example-derived-api-token",
+      "response": {
+        "status_line": "HTTP/1.1 200 OK",
+        "headers": [
+          ["Content-Type", "application/json"],
+          ["X-Request-Id", "{request_id}"]
+        ],
+        "body": "{\"token\":\"{token}\",\"node\":\"{host}\"}"
+      }
+    },
+    "session-counter": {
+      "threshold": 3,
+      "counter_key": "login_attempts",
+      "lock_tag": "example-lockout",
+      "normal": {
+        "status_line": "HTTP/1.1 401 Unauthorized",
+        "headers": [["Content-Type", "text/plain"]],
+        "body": "attempt {attempt}, {remaining} left"
+      },
+      "locked": {
+        "status_line": "HTTP/1.1 429 Too Many Requests",
+        "headers": [["Content-Type", "text/plain"], ["Retry-After", "300"]],
+        "body": "locked on {host}",
+        "disposition": "close"
+      }
+    }
+  }
+}
