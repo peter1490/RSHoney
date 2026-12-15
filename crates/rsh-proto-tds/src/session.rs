@@ -1,0 +1,1575 @@
+//! The connection state machine.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rsh_base::{
+    AuthDecision, BoxFuture, CapturedCredential, CapturedSecret, ConnInfo, Env, Mechanism,
+    TlsSummary, TokenStep,
+};
+use tokio::time::Instant;
+
+use crate::SERVICE;
+use crate::TdsSummary;
+use crate::codec::login7::{self, FedAuthRequest, Login7, LoginLimits, fedauth_library};
+use crate::codec::packet::{Assembler, Message, frame, ptype, status};
+use crate::codec::prelogin;
+use crate::codec::request::{
+    RpcLimits, parse_fed_auth_token, parse_rpc, parse_sql_batch, parse_transaction_manager, tm,
+};
+use crate::codec::token::{TokenWriter, is_wide};
+use crate::codec::types::code;
+use crate::codec::ucs2;
+use crate::events::{
+    AnomalyKind, AnswerInfo, CallSummary, EndReason, FailureReason, MissRequest, ParamSummary,
+    ResponseSource, TdsEvent, TdsEventKind, TlsOutcome,
+};
+use crate::handler::TdsHandler;
+use crate::persona::{
+    EncMode, Failure, HeaderSpid, PacketIdMode, PreloginValue, Reaction, StrictMode, TdsPersona,
+};
+use crate::responder::{Answer, Request, RequestContext, SessionView, statement_of};
+use crate::spec::{LoginAckData, RenderCtx, TokenSpec, render};
+use crate::sql::classify::{CallArg, Fact, Input, ProcCall, classify};
+use crate::sql::lexer::{lex, normalize};
+use crate::sql::statements::{Builtin, builtin};
+use crate::template::Vars;
+use crate::tls::{PacketTlsIo, PrefixedIo, SharedIo, TlsControl};
+use crate::wire::{Wire, WireError};
+
+/// Control flow: `Err` ends the connection with that reason.
+type Flow<T> = Result<T, EndReason>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Prelogin,
+    Login,
+    Session,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Login,
+    Idle,
+}
+
+/// Most `SET` options remembered.
+const MAX_OPTIONS: usize = 64;
+/// Bytes of raw material kept in events.
+const MAX_EVENT_BYTES: usize = 8 * 1024;
+
+pub(crate) struct Session {
+    conn: ConnInfo,
+    persona: Arc<TdsPersona>,
+    handler: Arc<dyn TdsHandler>,
+    env: Arc<dyn Env>,
+    wire: Wire,
+    shared: SharedIo,
+    assembler: Assembler,
+    started: Duration,
+    session_deadline: Instant,
+    login_deadline: Instant,
+    seq: u64,
+    spid: u16,
+    next_packet_id: u8,
+    tds_version: u32,
+    client_tds_version: Option<u32>,
+    packet_size: u32,
+    logged_in: bool,
+    enc_mode: Option<EncMode>,
+    in_band_tls: bool,
+    tls: Option<TlsSummary>,
+    vars: Vars,
+    login_ack: Option<LoginAckData>,
+    feature_acks: Vec<(u8, Vec<u8>)>,
+    login_database: String,
+    language: String,
+    options: Vec<(String, String)>,
+    transaction: Option<u64>,
+    principal: Option<String>,
+    user: Option<String>,
+    credentials: u32,
+    /// Final integrated-authentication token, sent before the success tokens.
+    sspi_final: Option<Vec<u8>>,
+    batches: u32,
+    rpcs: u32,
+    misses: u32,
+    messages: u64,
+}
+
+fn cap_chars(s: &str, n: usize) -> (String, bool) {
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i >= n {
+            return (out, true);
+        }
+        out.push(c);
+    }
+    (out, false)
+}
+
+fn cap_bytes(b: &[u8]) -> Vec<u8> {
+    b.get(..b.len().min(MAX_EVENT_BYTES))
+        .unwrap_or(&[])
+        .to_vec()
+}
+
+fn mechanism_of(token: &[u8]) -> Mechanism {
+    if token.starts_with(b"NTLMSSP\0") {
+        Mechanism::Ntlm
+    } else if matches!(token.first(), Some(0x60 | 0xA0 | 0xA1)) {
+        Mechanism::Spnego
+    } else {
+        Mechanism::Other("unknown".into())
+    }
+}
+
+fn mechanism_name(m: &Mechanism) -> String {
+    match m {
+        Mechanism::Ntlm => "ntlm".into(),
+        Mechanism::Spnego => "spnego".into(),
+        Mechanism::Other(s) => s.clone(),
+    }
+}
+
+fn redact_login(payload: &[u8], l: &Login7) -> Vec<u8> {
+    let mut raw = payload.to_vec();
+    let mut zero = |ref_at: usize| {
+        let Some(r) = raw.get(ref_at..ref_at + 4) else {
+            return;
+        };
+        let off = usize::from(u16::from_le_bytes([r[0], r[1]]));
+        let len = usize::from(u16::from_le_bytes([r[2], r[3]])) * 2;
+        if let Some(s) = raw.get_mut(off..off + len) {
+            s.fill(0);
+        }
+    };
+    zero(44);
+    if l.fixed_len == login7::FIXED_LEN_72 {
+        zero(86);
+    }
+    cap_bytes(&raw)
+}
+
+fn secret_of(bytes: &[u8]) -> CapturedSecret {
+    match ucs2::decode_strict(bytes) {
+        Some(password) => CapturedSecret::Plaintext { password },
+        None => CapturedSecret::PlaintextBytes {
+            password: bytes.to_vec(),
+        },
+    }
+}
+
+fn token_text(token: &[u8]) -> String {
+    match ucs2::decode_strict(token) {
+        Some(s) if s.chars().all(|c| c.is_ascii_graphic()) && !s.is_empty() => s,
+        _ => match std::str::from_utf8(token) {
+            Ok(s) if s.chars().all(|c| c.is_ascii_graphic()) => s.to_owned(),
+            _ => hex::encode(token),
+        },
+    }
+}
+
+async fn pause(d: Duration) {
+    if !d.is_zero() {
+        tokio::time::sleep(d).await;
+    }
+}
+
+fn non_empty(s: &str) -> Option<String> {
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
+impl Session {
+    pub(crate) fn new(
+        io: rsh_base::BoxedIo,
+        conn: ConnInfo,
+        persona: Arc<TdsPersona>,
+        handler: Arc<dyn TdsHandler>,
+        env: Arc<dyn Env>,
+    ) -> Self {
+        let shared = SharedIo::new(io);
+        let to = &persona.timeouts;
+        let now = Instant::now();
+        let wire = Wire::new(
+            Box::new(shared.clone()),
+            Duration::from_secs(to.write_secs),
+            persona.limits.max_input_bytes,
+        );
+        let f = &persona.framing;
+        let span = u64::from(f.spid_max - f.spid_min) + 1;
+        let r = u64::from_le_bytes(rsh_base::random_array::<8>(env.as_ref()));
+        let spid = f.spid_min + u16::try_from(r % span).unwrap_or(0);
+        let vars = Vars {
+            server: persona.identity.server_name.clone(),
+            instance: persona.identity.instance.clone(),
+            machine: persona.identity.machine_name.clone(),
+            database: persona.login.default_database.clone(),
+            old_database: persona.login.default_database.clone(),
+            language: persona.login.language.clone(),
+            client_ip: conn.peer.ip().to_string(),
+            client_port: conn.peer.port().to_string(),
+            local_ip: conn.local.ip().to_string(),
+            local_port: conn.local.port().to_string(),
+            packet_size: f.initial_packet_size.to_string(),
+            old_packet_size: f.initial_packet_size.to_string(),
+            spid: spid.to_string(),
+            ..Vars::default()
+        };
+        let first_version = persona
+            .login
+            .versions
+            .first()
+            .map_or(0x7400_0004, |v| v.answer);
+        Self {
+            tls: conn.tls.clone(),
+            conn,
+            assembler: Assembler::new(persona.limits.max_message_bytes),
+            started: env.monotonic(),
+            session_deadline: now + Duration::from_secs(to.session_secs),
+            login_deadline: now + Duration::from_secs(to.login_secs),
+            seq: 0,
+            spid,
+            next_packet_id: f.first_packet_id,
+            tds_version: first_version,
+            client_tds_version: None,
+            packet_size: f.initial_packet_size,
+            logged_in: false,
+            enc_mode: None,
+            in_band_tls: false,
+            vars,
+            login_ack: None,
+            feature_acks: Vec::new(),
+            login_database: persona.login.default_database.clone(),
+            language: persona.login.language.clone(),
+            options: Vec::new(),
+            transaction: None,
+            principal: None,
+            user: None,
+            credentials: 0,
+            sspi_final: None,
+            batches: 0,
+            rpcs: 0,
+            misses: 0,
+            messages: 0,
+            wire,
+            shared,
+            persona,
+            handler,
+            env,
+        }
+    }
+
+    fn emit(&mut self, kind: TdsEventKind) {
+        let elapsed = self.env.monotonic().saturating_sub(self.started);
+        let ev = TdsEvent {
+            seq: self.seq,
+            elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            kind,
+        };
+        self.seq += 1;
+        self.handler.on_event(&self.conn, &ev);
+    }
+
+    fn anomaly(&mut self, kind: AnomalyKind, detail: impl Into<String>) {
+        self.emit(TdsEventKind::Anomaly {
+            kind,
+            detail: detail.into(),
+        });
+    }
+
+    fn shutdown_fn(&self) -> impl Fn() -> BoxFuture<'static, ()> + use<> {
+        let h = self.handler.clone();
+        move || {
+            let h = h.clone();
+            Box::pin(async move { h.shutdown_signal().await })
+        }
+    }
+
+    pub(crate) async fn run(mut self) -> TdsSummary {
+        let tls = self.conn.tls.is_some();
+        let spid = self.spid;
+        self.emit(TdsEventKind::SessionStart { tls, spid });
+        let reason = match self.serve().await {
+            Ok(()) => EndReason::ClientClosed,
+            Err(r) => r,
+        };
+        self.emit(TdsEventKind::SessionEnd {
+            reason: reason.clone(),
+        });
+        self.wire.close().await;
+        let elapsed = self.env.monotonic().saturating_sub(self.started);
+        TdsSummary {
+            end_reason: reason,
+            spid: self.spid,
+            client_tds_version: self.client_tds_version,
+            tds_version: self.logged_in.then_some(self.tds_version),
+            encryption: self.enc_mode,
+            tls: self.tls.clone(),
+            user: self.user.clone(),
+            principal: self.principal.clone(),
+            authenticated: self.logged_in,
+            credentials: self.credentials,
+            batches: self.batches,
+            rpcs: self.rpcs,
+            misses: self.misses,
+            messages: self.messages,
+            bytes_in: self.wire.bytes_in,
+            bytes_out: self.wire.bytes_out,
+            peak_buffered: self.wire.peak,
+            duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // I/O helpers
+
+    fn deadline(&self, phase: Phase) -> (Instant, &'static str) {
+        let (d, what) = match phase {
+            Phase::Login => (self.login_deadline, "login"),
+            Phase::Idle => {
+                let idle = self.persona.timeouts.idle_secs;
+                if idle == 0 {
+                    (self.session_deadline, "session")
+                } else {
+                    (Instant::now() + Duration::from_secs(idle), "idle")
+                }
+            }
+        };
+        if self.session_deadline < d {
+            (self.session_deadline, "session")
+        } else {
+            (d, what)
+        }
+    }
+
+    fn wire_end(&self, e: WireError, what: &str) -> EndReason {
+        match e {
+            WireError::Closed => EndReason::ClientClosed,
+            WireError::Timeout => EndReason::Timeout { state: what.into() },
+            WireError::WriteTimeout => EndReason::Timeout {
+                state: "write".into(),
+            },
+            WireError::Io(error) => EndReason::Io { error },
+            WireError::Framing(_) => EndReason::PolicyClose,
+            WireError::InputLimit => EndReason::InputLimit,
+            WireError::Shutdown => EndReason::Shutdown,
+        }
+    }
+
+    async fn read_message(&mut self, phase: Phase) -> Flow<Message> {
+        loop {
+            let (deadline, what) = self.deadline(phase);
+            let max = self.persona.limits.max_packet_len;
+            let sd = self.shutdown_fn();
+            let pkt = self.wire.read_packet(deadline, max, sd).await;
+            let (h, payload) = match pkt {
+                Ok(p) => p,
+                Err(WireError::Framing(fe)) => {
+                    self.anomaly(AnomalyKind::Framing, fe.to_string());
+                    self.framing_violation().await?;
+                    return Err(EndReason::PolicyClose);
+                }
+                Err(e) => return Err(self.wire_end(e, what)),
+            };
+            match self.assembler.push(h, &payload) {
+                Ok(Some(m)) => return Ok(m),
+                Ok(None) => {}
+                Err(fe) => {
+                    self.anomaly(AnomalyKind::Framing, fe.to_string());
+                    self.framing_violation().await?;
+                    return Err(EndReason::PolicyClose);
+                }
+            }
+        }
+    }
+
+    async fn framing_violation(&mut self) -> Flow<()> {
+        let r = if self.logged_in {
+            self.persona.session.malformed.clone()
+        } else {
+            self.persona.prelogin.unexpected.clone()
+        };
+        let stage = if self.logged_in {
+            Stage::Session
+        } else {
+            Stage::Prelogin
+        };
+        // The stream is desynchronised: whatever the persona says, close afterwards.
+        let _ = self.react(&r, stage).await;
+        Ok(())
+    }
+
+    fn header_spid(&self, stage: Stage) -> u16 {
+        let f = &self.persona.framing;
+        let mode = match stage {
+            Stage::Prelogin => f.prelogin_spid,
+            Stage::Login => f.login_spid,
+            Stage::Session => f.session_spid,
+        };
+        match mode {
+            HeaderSpid::Zero => 0,
+            HeaderSpid::Session => self.spid,
+        }
+    }
+
+    async fn send(&mut self, payload: &[u8], stage: Stage) -> Flow<()> {
+        let f = &self.persona.framing;
+        let first = match f.packet_id {
+            PacketIdMode::PerMessage => f.first_packet_id,
+            PacketIdMode::PerConnection => self.next_packet_id,
+        };
+        let size = usize::try_from(self.packet_size).unwrap_or(4096);
+        let (bytes, next) = frame(
+            ptype::TABULAR_RESULT,
+            0,
+            payload,
+            size,
+            self.header_spid(stage),
+            first,
+        );
+        self.next_packet_id = next;
+        self.wire
+            .write_all(&bytes)
+            .await
+            .map_err(|e| self.wire_end(e, "write"))
+    }
+
+    fn render(&mut self, specs: &[TokenSpec]) -> Flow<Vec<u8>> {
+        let fed = self
+            .persona
+            .login
+            .fedauth
+            .as_ref()
+            .map(|f| (f.sts_url.clone(), f.spn.clone()));
+        let ctx = RenderCtx {
+            vars: &self.vars,
+            env: self.env.as_ref(),
+            tds_version: self.tds_version,
+            login_ack: self.login_ack.as_ref(),
+            feature_acks: &self.feature_acks,
+            fed_auth_info: fed.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+            transaction: self.transaction,
+        };
+        match render(specs, &ctx) {
+            Ok(b) => Ok(b),
+            Err(e) => {
+                self.anomaly(AnomalyKind::RenderFailure, e.to_string());
+                Err(EndReason::Internal {
+                    error: e.to_string(),
+                })
+            }
+        }
+    }
+
+    /// Applies a reaction; `Err(PolicyClose)` when it closes.
+    async fn react(&mut self, r: &Reaction, stage: Stage) -> Flow<()> {
+        let d = r.delay.draw(self.env.as_ref());
+        pause(d).await;
+        if !r.tokens.is_empty() {
+            let b = self.render(&r.tokens)?;
+            self.send(&b, stage).await?;
+        }
+        if r.close {
+            Err(EndReason::PolicyClose)
+        } else {
+            Ok(())
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Connection phases
+
+    async fn serve(&mut self) -> Flow<()> {
+        if self.persona.tls.strict != StrictMode::Disabled && self.tls.is_none() {
+            let (deadline, what) = self.deadline(Phase::Login);
+            let sd = self.shutdown_fn();
+            let first = self
+                .wire
+                .peek(deadline, sd)
+                .await
+                .map_err(|e| self.wire_end(e, what))?;
+            if first == 0x16 {
+                self.strict_upgrade().await?;
+            } else if self.persona.tls.strict == StrictMode::Require {
+                self.anomaly(
+                    AnomalyKind::StrictTlsExpected,
+                    format!("first byte {first:#04x}"),
+                );
+                let r = self.persona.tls.strict_violation.clone();
+                self.react(&r, Stage::Prelogin).await?;
+            }
+        }
+
+        // Pre-login.
+        let mut pending_login: Option<Message> = None;
+        loop {
+            let msg = self.read_message(Phase::Login).await?;
+            match msg.ptype {
+                ptype::PRELOGIN => {
+                    if self.handle_prelogin(&msg).await? {
+                        break;
+                    }
+                }
+                ptype::LOGIN7 => {
+                    self.anomaly(AnomalyKind::LoginWithoutPrelogin, "login record first");
+                    if let Some(r) = self.persona.prelogin.without_prelogin.clone() {
+                        self.react(&r, Stage::Prelogin).await?;
+                        continue;
+                    }
+                    pending_login = Some(msg);
+                    break;
+                }
+                ptype::PRE_TDS7_LOGIN => {
+                    self.anomaly(
+                        AnomalyKind::LegacyLogin,
+                        format!("{} bytes", msg.payload.len()),
+                    );
+                    let r = self.persona.prelogin.legacy_login.clone();
+                    self.react(&r, Stage::Prelogin).await?;
+                }
+                other => {
+                    self.anomaly(
+                        AnomalyKind::UnexpectedPacket,
+                        format!("type {other:#04x} before login"),
+                    );
+                    let r = self.persona.prelogin.unexpected.clone();
+                    self.react(&r, Stage::Prelogin).await?;
+                }
+            }
+        }
+
+        // In-protocol TLS.
+        if matches!(self.enc_mode, Some(EncMode::LoginOnly | EncMode::Full)) && self.tls.is_none() {
+            self.in_band_upgrade().await?;
+        }
+
+        // Login.
+        loop {
+            let msg = match pending_login.take() {
+                Some(m) => m,
+                None => self.read_message(Phase::Login).await?,
+            };
+            match msg.ptype {
+                ptype::LOGIN7 => {
+                    if self.handle_login(&msg).await? {
+                        break;
+                    }
+                }
+                ptype::PRELOGIN => {
+                    let r = self.persona.prelogin.on_repeat.clone();
+                    self.react(&r, Stage::Prelogin).await?;
+                }
+                other => {
+                    self.anomaly(
+                        AnomalyKind::UnexpectedPacket,
+                        format!("type {other:#04x} before login"),
+                    );
+                    let r = self.persona.prelogin.unexpected.clone();
+                    self.react(&r, Stage::Login).await?;
+                }
+            }
+        }
+
+        self.command_loop().await
+    }
+
+    async fn strict_upgrade(&mut self) -> Flow<()> {
+        let leftover = self.wire.take_buffered();
+        let io: rsh_base::BoxedIo = Box::new(PrefixedIo::new(leftover, self.shared.clone()));
+        let summary = self.do_upgrade(io).await?;
+        self.emit(TdsEventKind::Tls(TlsOutcome::Upgraded {
+            tls: summary,
+            stage: "strict".into(),
+        }));
+        Ok(())
+    }
+
+    async fn do_upgrade(&mut self, io: rsh_base::BoxedIo) -> Flow<TlsSummary> {
+        let handler = self.handler.clone();
+        let Some(up) = handler.tls_upgrader() else {
+            self.emit(TdsEventKind::Tls(TlsOutcome::Unavailable));
+            return Err(EndReason::TlsFailed {
+                error: "no TLS upgrader".into(),
+            });
+        };
+        let secs = self.persona.timeouts.tls_handshake_secs;
+        let conn = self.conn.clone();
+        let sd = self.shutdown_fn();
+        let res = tokio::select! {
+            biased;
+            () = sd() => return Err(EndReason::Shutdown),
+            r = tokio::time::timeout(Duration::from_secs(secs), up.upgrade(io, &conn)) => r,
+        };
+        match res {
+            Err(_) => Err(EndReason::Timeout {
+                state: "tls".into(),
+            }),
+            Ok(Err(e)) => {
+                self.emit(TdsEventKind::Tls(TlsOutcome::Failed { error: e.0.clone() }));
+                Err(EndReason::TlsFailed { error: e.0 })
+            }
+            Ok(Ok((tls_io, summary))) => {
+                self.wire.set_io(tls_io);
+                self.tls = Some(summary.clone());
+                self.conn.tls = Some(summary.clone());
+                Ok(summary)
+            }
+        }
+    }
+
+    async fn in_band_upgrade(&mut self) -> Flow<()> {
+        let leftover = self.wire.take_buffered();
+        let ctl = Arc::new(TlsControl::default());
+        let t = &self.persona.tls;
+        let adapter = PacketTlsIo::new(
+            PrefixedIo::new(leftover, self.shared.clone()),
+            ctl.clone(),
+            t.handshake_packet_type,
+            t.handshake_packet_size,
+            self.persona.framing.first_packet_id,
+            self.persona.limits.max_packet_len,
+            t.accept_raw_records,
+        );
+        let summary = self.do_upgrade(Box::new(adapter)).await?;
+        ctl.finish_handshake();
+        self.in_band_tls = true;
+        self.emit(TdsEventKind::Tls(TlsOutcome::Upgraded {
+            tls: summary,
+            stage: "prelogin".into(),
+        }));
+        Ok(())
+    }
+
+    /// Returns `true` when the pre-login exchange is complete.
+    async fn handle_prelogin(&mut self, msg: &Message) -> Flow<bool> {
+        if self.enc_mode.is_some() {
+            let r = self.persona.prelogin.on_repeat.clone();
+            self.react(&r, Stage::Prelogin).await?;
+            return Ok(false);
+        }
+        let p = match prelogin::parse(&msg.payload, self.persona.prelogin.max_options) {
+            Ok(p) => p,
+            Err(e) => {
+                self.anomaly(AnomalyKind::MalformedPrelogin, e.to_string());
+                let r = self.persona.prelogin.on_malformed.clone();
+                self.react(&r, Stage::Prelogin).await?;
+                return Ok(false);
+            }
+        };
+        if !p.issues.is_empty() {
+            self.anomaly(AnomalyKind::PreloginIrregular, p.issues.join("; "));
+        }
+        let client_enc = p.encryption();
+        self.emit(TdsEventKind::PreLogin {
+            version: p.version(),
+            encryption: client_enc,
+            instance: p.instance(),
+            thread_id: p.thread_id(),
+            mars: p.mars(),
+            fed_auth_required: p.fed_auth_required(),
+            prelogin: p.clone(),
+        });
+        let (answer, mode) = self.persona.encryption.rule(client_enc);
+        self.emit(TdsEventKind::EncryptionNegotiated {
+            client: client_enc,
+            answer,
+            mode,
+        });
+        let mut options = Vec::new();
+        for item in &self.persona.prelogin.response {
+            if item.when == crate::persona::OptionWhen::ClientSent && !p.has(item.token) {
+                continue;
+            }
+            let value = match &item.value {
+                PreloginValue::Hex(h) => h.0.clone(),
+                PreloginValue::Encryption => vec![answer],
+                PreloginValue::Random { len } => {
+                    let mut v = vec![0u8; usize::from(*len)];
+                    self.env.fill_random(&mut v);
+                    v
+                }
+            };
+            options.push((item.token, value));
+        }
+        let payload = prelogin::encode(&options).map_err(|e| EndReason::Internal {
+            error: e.to_string(),
+        })?;
+        let d = self.persona.pacing.prelogin.draw(self.env.as_ref());
+        pause(d).await;
+        self.send(&payload, Stage::Prelogin).await?;
+        self.enc_mode = Some(mode);
+        if mode == EncMode::Close {
+            return Err(EndReason::PolicyClose);
+        }
+        Ok(true)
+    }
+
+    /// Returns `true` when the login succeeded.
+    async fn handle_login(&mut self, msg: &Message) -> Flow<bool> {
+        let limits = LoginLimits {
+            max_features: self.persona.limits.max_features,
+        };
+        let login = match login7::parse(&msg.payload, limits) {
+            Ok(l) => l,
+            Err(e) => {
+                self.anomaly(AnomalyKind::MalformedLogin, e.to_string());
+                let r = self.persona.login.malformed.clone();
+                self.react(&r, Stage::Login).await?;
+                return Ok(false);
+            }
+        };
+        let mut shown = login.clone();
+        shown.password.clear();
+        shown.change_password.clear();
+        self.emit(TdsEventKind::Login {
+            raw_redacted: redact_login(&msg.payload, &login),
+            login: Box::new(shown),
+        });
+        if !login.issues.is_empty() {
+            let detail = serde_json_lite(&login.issues);
+            self.anomaly(AnomalyKind::LoginIrregular, detail);
+        }
+        if self.in_band_tls && self.enc_mode == Some(EncMode::LoginOnly) {
+            // Encryption covered the login record only: continue in clear on the socket.
+            self.wire.set_io(Box::new(self.shared.clone()));
+            self.in_band_tls = false;
+            self.conn.tls = None;
+            self.emit(TdsEventKind::Tls(TlsOutcome::LoginOnlyEnded));
+        }
+        self.client_tds_version = Some(login.tds_version);
+        self.vars.user = login.username.clone();
+        self.vars.app = login.app_name.clone();
+        self.vars.client_host = login.hostname.clone();
+        self.vars.requested_database = login.database.clone();
+        self.user = non_empty(&login.username);
+
+        let Some(version) = self.persona.login.version_for(login.tds_version) else {
+            self.tds_version = login.tds_version;
+            return self.fail(FailureReason::UnsupportedVersion).await;
+        };
+        self.tds_version = version;
+
+        let ps = self.persona.login.packet_size;
+        let requested = if login.packet_size == 0 {
+            ps.zero_means
+        } else {
+            login.packet_size
+        };
+        let negotiated = if (ps.min..=ps.max).contains(&requested) {
+            requested
+        } else if ps.clamp {
+            requested.clamp(ps.min, ps.max)
+        } else {
+            return self.fail(FailureReason::BadPacketSize).await;
+        };
+        self.vars.packet_size = negotiated.to_string();
+
+        let outcome = if login.integrated_security() {
+            self.sspi_auth(&login).await?
+        } else if let Some(fa) = login.fed_auth() {
+            self.fed_auth(&login, fa).await?
+        } else {
+            self.sql_auth(&login).await?
+        };
+        let principal = match outcome {
+            Ok(p) => p,
+            Err(reason) => {
+                if !login.username.is_empty() {
+                    let now = self.env.now();
+                    self.handler
+                        .login_tracker()
+                        .record_failure(&login.username.to_lowercase(), now);
+                }
+                return self.fail(reason).await;
+            }
+        };
+        if !login.username.is_empty() {
+            self.handler
+                .login_tracker()
+                .record_success(&login.username.to_lowercase());
+        }
+
+        let db = if login.database.is_empty() {
+            Some(self.persona.login.default_database.clone())
+        } else {
+            self.persona
+                .login
+                .find_database(&login.database)
+                .map(str::to_owned)
+        };
+        let Some(db) = db else {
+            return self.fail(FailureReason::UnknownDatabase).await;
+        };
+        self.vars.database = db.clone();
+        self.vars.principal = principal.clone();
+        self.login_database = db.clone();
+        self.principal = Some(principal.clone());
+        self.feature_acks = self
+            .persona
+            .login
+            .feature_acks
+            .iter()
+            .filter(|a| login.features.iter().any(|f| f.id == a.id))
+            .map(|a| (a.id, a.data.0.clone()))
+            .collect();
+        let la = &self.persona.login.login_ack;
+        let mut pv = [0u8; 4];
+        pv.copy_from_slice(la.prog_version.0.get(..4).unwrap_or(&[0; 4]));
+        self.login_ack = Some(LoginAckData {
+            interface: la.interface,
+            tds_version: version,
+            prog_name: la.prog_name.clone(),
+            prog_version: pv,
+        });
+        let success = self.persona.login.success.clone();
+        let mut bytes = Vec::new();
+        if let Some(t) = self.sspi_final.take() {
+            let mut w = TokenWriter::new(self.tds_version);
+            w.sspi(&t).map_err(|e| EndReason::Internal {
+                error: e.to_string(),
+            })?;
+            bytes = w.into_bytes();
+        }
+        bytes.extend(self.render(&success)?);
+        let d = self.persona.pacing.login.draw(self.env.as_ref());
+        pause(d).await;
+        self.send(&bytes, Stage::Login).await?;
+        self.packet_size = negotiated;
+        self.logged_in = true;
+        self.emit(TdsEventKind::LoginResult {
+            accepted: true,
+            principal: Some(principal),
+            reason: None,
+            logged_state: None,
+            tds_version: version,
+            packet_size: negotiated,
+            database: db,
+        });
+        Ok(true)
+    }
+
+    async fn fail(&mut self, reason: FailureReason) -> Flow<bool> {
+        let fl = &self.persona.login.failures;
+        let f: Failure = match reason {
+            FailureReason::UnknownUser => fl.unknown_user.clone(),
+            FailureReason::WrongPassword => fl.wrong_password.clone(),
+            FailureReason::EmptyUser => fl.empty_user.clone(),
+            FailureReason::IntegratedRejected => fl.integrated_rejected.clone(),
+            FailureReason::IntegratedUnavailable => fl.integrated_unavailable.clone(),
+            FailureReason::FedAuthRejected => fl.fedauth_rejected.clone(),
+            FailureReason::FedAuthUnavailable => fl.fedauth_unavailable.clone(),
+            FailureReason::UnknownDatabase => fl.unknown_database.clone(),
+            FailureReason::UnsupportedVersion => fl.unsupported_version.clone(),
+            FailureReason::BadPacketSize => fl.bad_packet_size.clone(),
+            FailureReason::LockedOut => match &self.persona.login.lockout {
+                Some(l) => l.failure.clone(),
+                None => fl.wrong_password.clone(),
+            },
+        };
+        let packet_size = self.packet_size;
+        let tds_version = self.tds_version;
+        let database = self.vars.requested_database.clone();
+        self.emit(TdsEventKind::LoginResult {
+            accepted: false,
+            principal: None,
+            reason: Some(reason),
+            logged_state: f.logged_state,
+            tds_version,
+            packet_size,
+            database,
+        });
+        let d = f.delay.draw(self.env.as_ref());
+        pause(d).await;
+        if !f.tokens.is_empty() {
+            let b = self.render(&f.tokens)?;
+            self.send(&b, Stage::Login).await?;
+        }
+        if f.close {
+            Err(EndReason::LoginFailed)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn locked_out(&self, user: &str) -> bool {
+        let Some(l) = &self.persona.login.lockout else {
+            return false;
+        };
+        let n = self.handler.login_tracker().failures(
+            &user.to_lowercase(),
+            self.env.now(),
+            Duration::from_secs(l.window_secs),
+        );
+        n >= l.threshold
+    }
+
+    async fn decide(&mut self, cred: CapturedCredential, locked: bool) -> AuthDecision {
+        let decision = if locked {
+            AuthDecision::Reject
+        } else {
+            let handler = self.handler.clone();
+            let conn = self.conn.clone();
+            handler.auth_policy().check(&conn, SERVICE, &cred).await
+        };
+        self.credentials = self.credentials.saturating_add(1);
+        self.emit(TdsEventKind::Credential {
+            credential: cred,
+            decision: decision.clone(),
+        });
+        decision
+    }
+
+    async fn sql_auth(&mut self, login: &Login7) -> Flow<Result<String, FailureReason>> {
+        let cred = CapturedCredential {
+            mechanism: "sql-login".into(),
+            username: non_empty(&login.username),
+            domain: non_empty(&login.database),
+            workstation: non_empty(&login.hostname),
+            secret: secret_of(&login.password),
+        };
+        if login.username.is_empty() {
+            self.decide(cred, true).await;
+            return Ok(Err(FailureReason::EmptyUser));
+        }
+        let locked = self.locked_out(&login.username);
+        let decision = self.decide(cred, locked).await;
+        if !login.change_password.is_empty() {
+            let new_cred = CapturedCredential {
+                mechanism: "sql-login-new-password".into(),
+                username: non_empty(&login.username),
+                domain: non_empty(&login.database),
+                workstation: non_empty(&login.hostname),
+                secret: secret_of(&login.change_password),
+            };
+            self.credentials = self.credentials.saturating_add(1);
+            self.emit(TdsEventKind::Credential {
+                credential: new_cred,
+                decision: decision.clone(),
+            });
+        }
+        if locked {
+            return Ok(Err(FailureReason::LockedOut));
+        }
+        Ok(match decision {
+            AuthDecision::Accept { principal } => Ok(principal),
+            AuthDecision::Reject => {
+                let known = self
+                    .handler
+                    .auth_policy()
+                    .known_password(SERVICE, &login.username, None)
+                    .is_some();
+                Err(if known {
+                    FailureReason::WrongPassword
+                } else {
+                    FailureReason::UnknownUser
+                })
+            }
+        })
+    }
+
+    async fn sspi_auth(&mut self, login: &Login7) -> Flow<Result<String, FailureReason>> {
+        let cfg = self.persona.login.sspi;
+        let handler = self.handler.clone();
+        let factory = match handler.token_exchange() {
+            Some(f) if cfg.enabled => f,
+            _ => return Ok(Err(FailureReason::IntegratedUnavailable)),
+        };
+        let mech = mechanism_of(&login.sspi);
+        let mech_name = mechanism_name(&mech);
+        let conn = self.conn.clone();
+        let mut ex = factory.start(mech, SERVICE, &conn);
+        let mut token = login.sspi.clone();
+        let mut leg = 1u32;
+        loop {
+            if leg > cfg.max_legs {
+                self.anomaly(
+                    AnomalyKind::TokenExchangeFailed,
+                    format!("more than {} legs", cfg.max_legs),
+                );
+                return Ok(Err(FailureReason::IntegratedRejected));
+            }
+            match ex.step(&token) {
+                TokenStep::Continue(out) => {
+                    self.emit(TdsEventKind::SspiLeg {
+                        leg,
+                        mechanism: mech_name.clone(),
+                        client_token: cap_bytes(&token),
+                        server_token_len: out.len(),
+                    });
+                    let mut w = TokenWriter::new(self.tds_version);
+                    w.sspi(&out).map_err(|e| EndReason::Internal {
+                        error: e.to_string(),
+                    })?;
+                    self.send(&w.into_bytes(), Stage::Login).await?;
+                    let msg = self.read_message(Phase::Login).await?;
+                    if msg.ptype != ptype::SSPI {
+                        self.anomaly(
+                            AnomalyKind::UnexpectedPacket,
+                            format!("type {:#04x} during integrated authentication", msg.ptype),
+                        );
+                        return Ok(Err(FailureReason::IntegratedRejected));
+                    }
+                    token = msg.payload;
+                    leg += 1;
+                }
+                TokenStep::Complete {
+                    output,
+                    credential,
+                    decision,
+                    ..
+                } => {
+                    self.emit(TdsEventKind::SspiLeg {
+                        leg,
+                        mechanism: mech_name.clone(),
+                        client_token: cap_bytes(&token),
+                        server_token_len: output.as_ref().map_or(0, Vec::len),
+                    });
+                    if let Some(u) = &credential.username {
+                        self.user = Some(u.clone());
+                        self.vars.user = u.clone();
+                    }
+                    self.credentials = self.credentials.saturating_add(1);
+                    self.emit(TdsEventKind::Credential {
+                        credential,
+                        decision: decision.clone(),
+                    });
+                    if matches!(decision, AuthDecision::Accept { .. }) {
+                        self.sspi_final = output.filter(|o| !o.is_empty());
+                    }
+                    return Ok(match decision {
+                        AuthDecision::Accept { principal } => Ok(principal),
+                        AuthDecision::Reject => Err(FailureReason::IntegratedRejected),
+                    });
+                }
+                TokenStep::Failed { reason, .. } => {
+                    self.anomaly(AnomalyKind::TokenExchangeFailed, reason);
+                    return Ok(Err(FailureReason::IntegratedRejected));
+                }
+            }
+        }
+    }
+
+    async fn fed_auth(
+        &mut self,
+        login: &Login7,
+        fa: FedAuthRequest,
+    ) -> Flow<Result<String, FailureReason>> {
+        let Some(cfg) = self.persona.login.fedauth.clone() else {
+            self.emit(TdsEventKind::FedAuth {
+                request: fa,
+                token_len: 0,
+            });
+            return Ok(Err(FailureReason::FedAuthUnavailable));
+        };
+        let (token, scheme) = match fa.library {
+            fedauth_library::SECURITY_TOKEN => (fa.token.clone(), "fedauth-security-token"),
+            fedauth_library::MSAL => {
+                let b = self.render(&cfg.info_response)?;
+                self.send(&b, Stage::Login).await?;
+                let msg = self.read_message(Phase::Login).await?;
+                if msg.ptype != ptype::FEDAUTH_TOKEN {
+                    self.anomaly(
+                        AnomalyKind::UnexpectedPacket,
+                        format!("type {:#04x} instead of a federated token", msg.ptype),
+                    );
+                    return Ok(Err(FailureReason::FedAuthRejected));
+                }
+                match parse_fed_auth_token(&msg.payload) {
+                    Ok(t) => (t.token, "fedauth-msal"),
+                    Err(e) => {
+                        self.anomaly(AnomalyKind::MalformedLogin, e.to_string());
+                        (msg.payload.clone(), "fedauth-msal")
+                    }
+                }
+            }
+            _ => {
+                self.emit(TdsEventKind::FedAuth {
+                    request: fa,
+                    token_len: 0,
+                });
+                return Ok(Err(FailureReason::FedAuthUnavailable));
+            }
+        };
+        self.emit(TdsEventKind::FedAuth {
+            request: fa,
+            token_len: token.len(),
+        });
+        let cred = CapturedCredential {
+            mechanism: "fedauth".into(),
+            username: None,
+            domain: None,
+            workstation: non_empty(&login.hostname),
+            secret: CapturedSecret::Hash {
+                scheme: scheme.into(),
+                value: token_text(&token),
+            },
+        };
+        Ok(match self.decide(cred, false).await {
+            AuthDecision::Accept { principal } => Ok(principal),
+            AuthDecision::Reject => Err(FailureReason::FedAuthRejected),
+        })
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // After login
+
+    fn view(&self) -> SessionView {
+        SessionView {
+            spid: self.spid,
+            user: self.user.clone().unwrap_or_default(),
+            principal: self.principal.clone().unwrap_or_default(),
+            database: self.vars.database.clone(),
+            language: self.language.clone(),
+            packet_size: self.packet_size,
+            tds_version: self.tds_version,
+            options: self.options.clone(),
+            transaction: self.transaction,
+        }
+    }
+
+    fn new_transaction(&mut self) {
+        let mut d = u64::from_le_bytes(rsh_base::random_array::<8>(self.env.as_ref()));
+        if d == 0 {
+            d = 1;
+        }
+        self.transaction = Some(d);
+    }
+
+    async fn command_loop(&mut self) -> Flow<()> {
+        loop {
+            let msg = self.read_message(Phase::Idle).await?;
+            self.messages = self.messages.saturating_add(1);
+            if self.messages > self.persona.limits.max_messages {
+                return Err(EndReason::MessageLimit);
+            }
+            if msg.ignored {
+                self.anomaly(
+                    AnomalyKind::IgnoredMessage,
+                    format!("type {:#04x}", msg.ptype),
+                );
+                continue;
+            }
+            let reset = msg.first_status
+                & (status::RESET_CONNECTION | status::RESET_CONNECTION_SKIP_TRAN)
+                != 0;
+            let mut prefix = Vec::new();
+            if reset {
+                self.vars.old_database = self.vars.database.clone();
+                self.vars.database = self.login_database.clone();
+                self.options.clear();
+                self.language = self.persona.login.language.clone();
+                self.vars.language = self.language.clone();
+                if msg.first_status & status::RESET_CONNECTION_SKIP_TRAN == 0 {
+                    self.transaction = None;
+                }
+                let specs = self.persona.session.reset_ack.clone();
+                prefix = self.render(&specs)?;
+            }
+            match msg.ptype {
+                ptype::SQL_BATCH => self.handle_batch(&msg, prefix, reset).await?,
+                ptype::RPC => self.handle_rpc(&msg, prefix, reset).await?,
+                ptype::ATTENTION => {
+                    self.emit(TdsEventKind::Attention);
+                    let specs = self.persona.session.attention.clone();
+                    let mut b = prefix;
+                    b.extend(self.render(&specs)?);
+                    self.send(&b, Stage::Session).await?;
+                }
+                ptype::TRANSACTION_MANAGER => self.handle_tm(&msg, prefix).await?,
+                ptype::BULK_LOAD => {
+                    self.misses = self.misses.saturating_add(1);
+                    self.emit(TdsEventKind::Miss(MissRequest::BulkLoad {
+                        len: msg.payload.len(),
+                    }));
+                    let specs = self.persona.session.miss.clone();
+                    let mut b = prefix;
+                    b.extend(self.render(&specs)?);
+                    self.send(&b, Stage::Session).await?;
+                }
+                other => {
+                    self.anomaly(
+                        AnomalyKind::UnexpectedPacket,
+                        format!("type {other:#04x} after login"),
+                    );
+                    let r = self.persona.session.unexpected.clone();
+                    self.react(&r, Stage::Session).await?;
+                }
+            }
+        }
+    }
+
+    fn check_descriptor(&mut self, headers: Option<&crate::codec::request::AllHeaders>) {
+        if let Some((d, _)) = headers.and_then(|h| h.transaction())
+            && d != self.transaction.unwrap_or(0)
+        {
+            self.anomaly(
+                AnomalyKind::TransactionDescriptorMismatch,
+                format!(
+                    "client {d:#018x}, session {:#018x}",
+                    self.transaction.unwrap_or(0)
+                ),
+            );
+        }
+    }
+
+    fn pace(&self, miss: bool) -> Duration {
+        let mut d = self.persona.pacing.batch.draw(self.env.as_ref());
+        if miss {
+            d += self.persona.pacing.miss.draw(self.env.as_ref());
+        }
+        d
+    }
+
+    /// The builtin answer for state statements, if the batch is one.
+    fn builtin_answer(&mut self, b: Builtin) -> Flow<(Vec<u8>, &'static str)> {
+        let s = self.persona.session.clone();
+        Ok(match b {
+            Builtin::Use(db) => match self.persona.login.find_database(&db).map(str::to_owned) {
+                Some(canon) => {
+                    self.vars.old_database = self.vars.database.clone();
+                    self.vars.database = canon;
+                    (self.render(&s.use_database)?, "builtin:use")
+                }
+                None => {
+                    self.vars.requested_database = db;
+                    (self.render(&s.use_unknown_database)?, "builtin:use-unknown")
+                }
+            },
+            Builtin::SetOptions(opts) => {
+                for (k, v) in opts {
+                    if k == "LANGUAGE" {
+                        self.language = v.clone();
+                        self.vars.language = v.clone();
+                    }
+                    if let Some(slot) = self.options.iter_mut().find(|(n, _)| *n == k) {
+                        slot.1 = v;
+                    } else if self.options.len() < MAX_OPTIONS {
+                        self.options.push((k, v));
+                    }
+                }
+                (self.render(&s.set_batch)?, "builtin:set")
+            }
+            Builtin::BeginTransaction => {
+                self.new_transaction();
+                (self.render(&s.begin_transaction)?, "builtin:begin")
+            }
+            Builtin::Commit => {
+                let b = self.render(&s.commit_transaction)?;
+                self.transaction = None;
+                (b, "builtin:commit")
+            }
+            Builtin::Rollback => {
+                let b = self.render(&s.rollback_transaction)?;
+                self.transaction = None;
+                (b, "builtin:rollback")
+            }
+        })
+    }
+
+    async fn ask_responder(&mut self, request: Request<'_>) -> Answer {
+        let view = self.view();
+        let handler = self.handler.clone();
+        let ctx = RequestContext {
+            conn: &self.conn,
+            session: &view,
+            request,
+            vars: &self.vars,
+            env: self.env.as_ref(),
+            login_ack: self.login_ack.as_ref(),
+        };
+        handler.responder().respond(&ctx).await
+    }
+
+    async fn handle_batch(&mut self, msg: &Message, prefix: Vec<u8>, reset: bool) -> Flow<()> {
+        let lim = &self.persona.limits;
+        let batch = match parse_sql_batch(&msg.payload, is_wide(self.tds_version), lim.max_headers)
+        {
+            Ok(b) => b,
+            Err(e) => {
+                self.anomaly(AnomalyKind::MalformedRequest, e.to_string());
+                let r = self.persona.session.malformed.clone();
+                return self.react(&r, Stage::Session).await;
+            }
+        };
+        self.batches = self.batches.saturating_add(1);
+        self.check_descriptor(batch.headers.as_ref());
+        let classifier_tokens = self.handler.classifier().max_tokens;
+        let lexed = lex(&batch.text, classifier_tokens);
+        if lexed.unterminated {
+            self.anomaly(
+                AnomalyKind::UnterminatedSql,
+                "unterminated literal or comment",
+            );
+        }
+        let normalized = normalize(&lexed.tokens);
+        let facts = classify(
+            self.handler.classifier(),
+            &Input {
+                text: Some(&batch.text),
+                calls: Vec::new(),
+            },
+        );
+        let (bytes, answer) = match builtin(&lexed.tokens) {
+            Some(b) => {
+                let (bytes, rule) = self.builtin_answer(b)?;
+                (
+                    bytes,
+                    AnswerInfo {
+                        source: ResponseSource::Exact,
+                        rule: Some(rule.into()),
+                    },
+                )
+            }
+            None => {
+                let ans = self
+                    .ask_responder(Request::Batch {
+                        text: &batch.text,
+                        normalized: &normalized,
+                    })
+                    .await;
+                match ans {
+                    Answer::Respond {
+                        tokens,
+                        source,
+                        rule,
+                    } => (tokens, AnswerInfo { source, rule }),
+                    Answer::Miss => {
+                        let specs = self.persona.session.miss.clone();
+                        (
+                            self.render(&specs)?,
+                            AnswerInfo {
+                                source: ResponseSource::Miss,
+                                rule: None,
+                            },
+                        )
+                    }
+                }
+            }
+        };
+        let max = self.persona.limits.max_event_text;
+        let (text, truncated) = cap_chars(&batch.text, max);
+        let (norm_cap, _) = cap_chars(&normalized, max);
+        let is_miss = answer.source == ResponseSource::Miss;
+        self.emit(TdsEventKind::Batch {
+            text: text.clone(),
+            truncated,
+            normalized: norm_cap.clone(),
+            raw_len: batch.text_raw.len(),
+            headers: batch.headers.clone(),
+            facts,
+            answer,
+            reset_connection: reset,
+        });
+        if is_miss {
+            self.misses = self.misses.saturating_add(1);
+            self.emit(TdsEventKind::Miss(MissRequest::Batch {
+                text,
+                normalized: norm_cap,
+                raw: cap_bytes(&batch.text_raw),
+            }));
+        }
+        pause(self.pace(is_miss)).await;
+        let mut out = prefix;
+        out.extend(bytes);
+        self.send(&out, Stage::Session).await
+    }
+
+    async fn handle_rpc(&mut self, msg: &Message, prefix: Vec<u8>, reset: bool) -> Flow<()> {
+        let lim = &self.persona.limits;
+        let limits = RpcLimits {
+            max_calls: lim.max_rpc_calls,
+            max_params: lim.max_rpc_params,
+            max_value: lim.max_value_bytes,
+            max_headers: lim.max_headers,
+        };
+        let req = match parse_rpc(&msg.payload, is_wide(self.tds_version), limits) {
+            Ok(r) if !r.calls.is_empty() => r,
+            Ok(_) => {
+                self.anomaly(AnomalyKind::MalformedRequest, "RPC without a call");
+                let r = self.persona.session.malformed.clone();
+                return self.react(&r, Stage::Session).await;
+            }
+            Err(e) => {
+                self.anomaly(AnomalyKind::MalformedRequest, e.to_string());
+                let r = self.persona.session.malformed.clone();
+                return self.react(&r, Stage::Session).await;
+            }
+        };
+        self.rpcs = self.rpcs.saturating_add(1);
+        self.check_descriptor(req.headers.as_ref());
+        if !req.unparsed.is_empty() {
+            self.anomaly(
+                AnomalyKind::UnparsedRpc,
+                req.stop_reason.clone().unwrap_or_default(),
+            );
+        }
+        let max_text = self.persona.limits.max_event_text;
+        let mut facts: Vec<Fact> = Vec::new();
+        let mut out = prefix;
+        let mut answer = AnswerInfo {
+            source: ResponseSource::Exact,
+            rule: None,
+        };
+        let mut summaries = Vec::new();
+        for call in &req.calls {
+            let proc = call.proc.display_name();
+            let statement = statement_of(call);
+            let normalized = statement
+                .as_deref()
+                .map(|s| normalize(&lex(s, self.handler.classifier().max_tokens).tokens));
+            let pcall = ProcCall {
+                name: proc.rsplit('.').next().unwrap_or(&proc).to_uppercase(),
+                full_name: proc.clone(),
+                args: call
+                    .params
+                    .iter()
+                    .map(|p| CallArg {
+                        name: non_empty(&p.name.to_uppercase()),
+                        value: p.rendered().unwrap_or_default(),
+                        is_string: matches!(
+                            p.type_info.code(),
+                            code::NVARCHAR
+                                | code::NCHAR
+                                | code::NTEXT
+                                | code::BIGVARCHAR
+                                | code::BIGCHAR
+                                | code::TEXT
+                        ),
+                    })
+                    .collect(),
+            };
+            for f in classify(
+                self.handler.classifier(),
+                &Input {
+                    text: statement.as_deref(),
+                    calls: vec![pcall],
+                },
+            ) {
+                if !facts.contains(&f) {
+                    facts.push(f);
+                }
+            }
+            summaries.push(CallSummary {
+                proc: proc.clone(),
+                option_flags: call.option_flags,
+                params: call
+                    .params
+                    .iter()
+                    .map(|p| ParamSummary {
+                        name: p.name.clone(),
+                        type_code: p.type_info.code(),
+                        value: p.rendered().map(|v| cap_chars(&v, max_text).0),
+                        len: p.value.data.len(),
+                    })
+                    .collect(),
+                complete: call.complete,
+            });
+            let ans = self
+                .ask_responder(Request::Rpc {
+                    call,
+                    statement: statement.as_deref(),
+                    normalized: normalized.as_deref(),
+                })
+                .await;
+            match ans {
+                Answer::Respond {
+                    tokens,
+                    source,
+                    rule,
+                } => {
+                    out.extend(tokens);
+                    if answer.source != ResponseSource::Miss {
+                        answer = AnswerInfo { source, rule };
+                    }
+                }
+                Answer::Miss => {
+                    let specs = self.persona.session.miss.clone();
+                    out.extend(self.render(&specs)?);
+                    answer = AnswerInfo {
+                        source: ResponseSource::Miss,
+                        rule: None,
+                    };
+                    self.misses = self.misses.saturating_add(1);
+                    let st = statement.as_deref().map(|s| cap_chars(s, max_text).0);
+                    let nm = normalized.as_deref().map(|s| cap_chars(s, max_text).0);
+                    self.emit(TdsEventKind::Miss(MissRequest::Rpc {
+                        proc,
+                        statement: st,
+                        normalized: nm,
+                        raw: cap_bytes(&msg.payload),
+                    }));
+                }
+            }
+        }
+        let is_miss = answer.source == ResponseSource::Miss;
+        self.emit(TdsEventKind::Rpc {
+            calls: summaries,
+            unparsed_len: req.unparsed.len(),
+            facts,
+            answer,
+            reset_connection: reset,
+        });
+        pause(self.pace(is_miss)).await;
+        self.send(&out, Stage::Session).await
+    }
+
+    async fn handle_tm(&mut self, msg: &Message, prefix: Vec<u8>) -> Flow<()> {
+        let lim = self.persona.limits.max_headers;
+        let req = match parse_transaction_manager(&msg.payload, is_wide(self.tds_version), lim) {
+            Ok(r) => r,
+            Err(e) => {
+                self.anomaly(AnomalyKind::MalformedRequest, e.to_string());
+                let r = self.persona.session.malformed.clone();
+                return self.react(&r, Stage::Session).await;
+            }
+        };
+        self.check_descriptor(req.headers.as_ref());
+        let s = self.persona.session.clone();
+        let (bytes, answer) = match req.request_type {
+            tm::BEGIN_XACT => {
+                self.new_transaction();
+                (self.render(&s.tm_begin)?, Some("builtin:tm-begin"))
+            }
+            tm::COMMIT_XACT => {
+                let b = self.render(&s.tm_commit)?;
+                self.transaction = None;
+                (b, Some("builtin:tm-commit"))
+            }
+            tm::ROLLBACK_XACT => {
+                let b = self.render(&s.tm_rollback)?;
+                self.transaction = None;
+                (b, Some("builtin:tm-rollback"))
+            }
+            other => {
+                self.misses = self.misses.saturating_add(1);
+                self.emit(TdsEventKind::Miss(MissRequest::TransactionManager {
+                    request_type: other,
+                }));
+                (self.render(&s.miss)?, None)
+            }
+        };
+        self.emit(TdsEventKind::TransactionManager {
+            request_type: req.request_type,
+            answer: AnswerInfo {
+                source: if answer.is_some() {
+                    ResponseSource::Exact
+                } else {
+                    ResponseSource::Miss
+                },
+                rule: answer.map(str::to_owned),
+            },
+        });
+        let mut out = prefix;
+        out.extend(bytes);
+        self.send(&out, Stage::Session).await
+    }
+}
+
+fn serde_json_lite(issues: &[login7::LoginIssue]) -> String {
+    issues
+        .iter()
+        .map(|i| format!("{i:?}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}

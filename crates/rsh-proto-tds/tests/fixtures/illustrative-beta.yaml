@@ -1,0 +1,212 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative TDS persona "beta". Every value below is invented for tests and differs from
+# "alpha" on purpose: option order and values, encryption table, SPIDs in packet headers,
+# per-connection packet ids, texts and codes, success sequence, lockout, integrated and
+# federated authentication, strict (TLS-first) acceptance, pacing and idle timeout.
+identity:
+  server_name: BETA-SRV
+  instance: BETA
+  machine_name: beta-node-7
+
+framing:
+  initial_packet_size: 4096
+  spid_min: 70
+  spid_max: 79
+  prelogin_spid: session
+  login_spid: session
+  session_spid: session
+  packet_id: per_connection
+  first_packet_id: 1
+
+prelogin:
+  response:
+    - { token: 0, value: { hex: "07 07 0707 0001" } }   # version
+    - { token: 1, value: encryption }
+    - { token: 2, value: { hex: "4245544100" } }        # instance "BETA"
+    - { token: 3, value: { random: { len: 4 } }, when: client_sent }
+    - { token: 4, value: { hex: "00" } }
+    - { token: 6, value: { hex: "00" }, when: client_sent }
+  max_options: 16
+  on_malformed:
+    tokens:
+      - error: { number: 70001, state: 2, class: 20, message: "Beta: pre-login rejected.", server: "{server}", procedure: "", line: 0 }
+    close: true
+  on_repeat: { close: true }
+  without_prelogin: { close: true }
+  legacy_login: { close: true, delay: { min_ms: 10, max_ms: 10 } }
+  unexpected: { close: true }
+
+encryption:
+  answers:
+    - { client: 0, answer: 0, mode: login_only }
+    - { client: 1, answer: 1, mode: full }
+    - { client: 2, answer: 2, mode: none }
+    - { client: 3, answer: 3, mode: full }
+  otherwise: { answer: 2, mode: close }
+  mask_client_cert_bit: false
+
+tls:
+  handshake_packet_type: 0x12
+  handshake_packet_size: 2048
+  strict: accept
+  strict_violation: { close: true }
+
+login:
+  malformed: { close: true }
+  versions:
+    - { min_client: 0x74000004, answer: 0x74000004 }
+    - { min_client: 0x71000001, answer: 0x71000001 }
+  login_ack: { interface: 1, prog_name: "Beta Example DB", prog_version: "07070707" }
+  success:
+    - env_change: { type: 1, new: "{database}", old: "{database}" }
+    - env_change_bytes: { type: 7, new: { hex: "0904d00035" }, old: empty }
+    - env_change: { type: 2, new: "{language}", old: "" }
+    - info: { number: 70100, state: 2, class: 0, message: "Beta: session for {user} on {database} ready.", server: "{server}\\{instance}", procedure: "", line: 0 }
+    - login_ack
+    - feature_ext_ack
+    - env_change: { type: 4, new: "{packet_size}", old: "{old_packet_size}" }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  default_database: betadb
+  databases: [betadb, Reports]
+  database_case_insensitive: false
+  language: beta_lang
+  packet_size: { min: 1024, max: 16384, zero_means: 8192, clamp: false }
+  feature_acks:
+    - { id: 2, data: "" }
+  failures:
+    unknown_user:
+      tokens:
+        - error: { number: 70200, state: 1, class: 14, message: "Beta: authentication failed.", server: "{server}\\{instance}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      delay: { min_ms: 100, max_ms: 100 }
+      close: false
+      logged_state: 5
+    wrong_password:
+      tokens:
+        - error: { number: 70200, state: 1, class: 14, message: "Beta: authentication failed.", server: "{server}\\{instance}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      delay: { min_ms: 100, max_ms: 100 }
+      close: false
+      logged_state: 8
+    empty_user:
+      tokens:
+        - error: { number: 70201, state: 1, class: 14, message: "Beta: a user name is required.", server: "{server}\\{instance}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    integrated_rejected:
+      tokens:
+        - error: { number: 70202, state: 1, class: 14, message: "Beta: integrated authentication failed.", server: "{server}\\{instance}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    integrated_unavailable:
+      tokens:
+        - error: { number: 70203, state: 1, class: 14, message: "Beta: integrated authentication unavailable.", server: "{server}\\{instance}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    fedauth_rejected:
+      tokens:
+        - error: { number: 70204, state: 1, class: 14, message: "Beta: token rejected.", server: "{server}\\{instance}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    fedauth_unavailable:
+      tokens:
+        - error: { number: 70205, state: 1, class: 14, message: "Beta: token authentication unavailable.", server: "{server}\\{instance}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    unknown_database:
+      tokens:
+        - error: { number: 70210, state: 3, class: 11, message: "Beta: no database '{requested_database}'.", server: "{server}\\{instance}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    unsupported_version:
+      tokens:
+        - error: { number: 70211, state: 1, class: 20, message: "Beta: protocol version not supported.", server: "{server}\\{instance}", procedure: "", line: 0 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    bad_packet_size:
+      tokens:
+        - error: { number: 70212, state: 1, class: 16, message: "Beta: packet size out of range.", server: "{server}\\{instance}", procedure: "", line: 0 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+  lockout:
+    threshold: 3
+    window_secs: 300
+    failure:
+      tokens:
+        - error: { number: 70220, state: 1, class: 14, message: "Beta: account temporarily locked.", server: "{server}\\{instance}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+      logged_state: 9
+  sspi: { enabled: true, max_legs: 3 }
+  fedauth:
+    sts_url: "https://sts.beta.invalid/tenant"
+    spn: "https://db.beta.invalid/"
+    info_response:
+      - fed_auth_info
+
+session:
+  use_database:
+    - env_change: { type: 1, new: "{database}", old: "{old_database}" }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  use_unknown_database:
+    - error: { number: 70300, state: 2, class: 16, message: "Beta: unknown database {requested_database}.", server: "{server}\\{instance}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 0, rowcount: 0 }
+  set_batch:
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  begin_transaction:
+    - env_change_bytes: { type: 8, new: transaction, old: empty }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  commit_transaction:
+    - env_change_bytes: { type: 9, new: empty, old: transaction }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  rollback_transaction:
+    - env_change_bytes: { type: 10, new: empty, old: transaction }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  tm_begin:
+    - env_change_bytes: { type: 8, new: transaction, old: empty }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  tm_commit:
+    - env_change_bytes: { type: 9, new: empty, old: transaction }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  tm_rollback:
+    - env_change_bytes: { type: 10, new: empty, old: transaction }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  attention:
+    - done: { status: 32, curcmd: 0, rowcount: 0 }
+  reset_ack:
+    - env_change_bytes: { type: 18, new: empty, old: empty }
+  miss:
+    - error: { number: 70400, state: 1, class: 15, message: "Beta: syntax not recognised near '{rand_hex:4}'.", server: "{server}\\{instance}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 0, rowcount: 0 }
+  malformed: { close: true }
+  unexpected:
+    tokens:
+      - error: { number: 70401, state: 1, class: 16, message: "Beta: unexpected request.", server: "{server}\\{instance}", procedure: "", line: 0 }
+      - done: { status: 2, curcmd: 0, rowcount: 0 }
+    close: false
+
+limits:
+  max_packet_len: 16384
+  max_message_bytes: 262144
+  max_messages: 50
+  max_input_bytes: 1048576
+  max_rpc_calls: 4
+  max_rpc_params: 16
+  max_value_bytes: 8192
+  max_headers: 4
+  max_features: 8
+  max_event_text: 1024
+
+timeouts:
+  login_secs: 20
+  idle_secs: 120
+  session_secs: 1800
+  write_secs: 10
+  tls_handshake_secs: 10
+
+pacing:
+  prelogin: { min_ms: 5, max_ms: 5 }
+  login: { min_ms: 50, max_ms: 50 }
+  batch: { min_ms: 0, max_ms: 0 }
+  miss: { min_ms: 20, max_ms: 20 }

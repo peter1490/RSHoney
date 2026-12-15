@@ -1,0 +1,781 @@
+//! The TDS persona: every byte, ordering, code, text, limit and timing an attacker could
+//! fingerprint. The engine holds no product text; fields are required unless documented
+//! otherwise, so a persona always states the behaviour instead of inheriting a default.
+
+use std::time::Duration;
+
+use rsh_base::Env;
+use serde::{Deserialize, Serialize};
+
+use crate::spec::{HexBytes, TokenSpec, check};
+
+/// An inconsistent persona.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid TDS persona at `{path}`: {reason}")]
+pub struct PersonaError {
+    /// Dotted path of the offending field.
+    pub path: String,
+    /// What is wrong.
+    pub reason: String,
+}
+
+fn perr(path: impl Into<String>, reason: impl Into<String>) -> PersonaError {
+    PersonaError {
+        path: path.into(),
+        reason: reason.into(),
+    }
+}
+
+/// Complete description of one SQL Server build as served by one decoy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TdsPersona {
+    /// Names.
+    pub identity: Identity,
+    /// Packet framing of server messages.
+    pub framing: Framing,
+    /// Pre-login exchange.
+    pub prelogin: PreloginConfig,
+    /// Encryption negotiation.
+    pub encryption: EncryptionConfig,
+    /// TLS carriage.
+    pub tls: TlsConfig,
+    /// Login and authentication.
+    pub login: LoginConfig,
+    /// Behaviour after login.
+    pub session: SessionConfig,
+    /// Bounds.
+    pub limits: Limits,
+    /// Timeouts.
+    pub timeouts: Timeouts,
+    /// Response delays.
+    pub pacing: Pacing,
+}
+
+/// Names rendered by `{server}`, `{instance}`, `{machine}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    /// Server name as it appears in messages.
+    pub server_name: String,
+    /// Instance name.
+    pub instance: String,
+    /// Machine name.
+    pub machine_name: String,
+}
+
+/// Which session identifier goes into packet headers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeaderSpid {
+    /// Zero.
+    Zero,
+    /// The session identifier.
+    Session,
+}
+
+/// How packet identifiers advance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PacketIdMode {
+    /// Restart at `first_packet_id` for each message.
+    PerMessage,
+    /// Keep counting across messages.
+    PerConnection,
+}
+
+/// Packet framing of server messages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Framing {
+    /// Packet size before the login negotiates one.
+    pub initial_packet_size: u32,
+    /// Range of session identifiers drawn per connection.
+    pub spid_min: u16,
+    /// Upper bound (inclusive).
+    pub spid_max: u16,
+    /// SPID in the header of the pre-login response.
+    pub prelogin_spid: HeaderSpid,
+    /// SPID in the header of the login response.
+    pub login_spid: HeaderSpid,
+    /// SPID in headers after login.
+    pub session_spid: HeaderSpid,
+    /// Packet identifier progression.
+    pub packet_id: PacketIdMode,
+    /// First packet identifier.
+    pub first_packet_id: u8,
+}
+
+/// A behaviour for input the product does not accept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reaction {
+    /// Tokens sent (none: silent).
+    #[serde(default)]
+    pub tokens: Vec<TokenSpec>,
+    /// Close the connection afterwards.
+    pub close: bool,
+    /// Delay before reacting.
+    #[serde(default)]
+    pub delay: DelaySpec,
+}
+
+/// A uniform delay range in milliseconds (`{}` means none).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelaySpec {
+    /// Minimum.
+    #[serde(default)]
+    pub min_ms: u64,
+    /// Maximum.
+    #[serde(default)]
+    pub max_ms: u64,
+}
+
+impl DelaySpec {
+    /// Draws a delay from the range.
+    pub fn draw(&self, env: &dyn Env) -> Duration {
+        if self.max_ms <= self.min_ms {
+            return Duration::from_millis(self.min_ms);
+        }
+        let span = self.max_ms - self.min_ms + 1;
+        let r = u64::from_le_bytes(rsh_base::random_array::<8>(env));
+        Duration::from_millis(self.min_ms + r % span)
+    }
+
+    fn check(&self, path: &str) -> Result<(), PersonaError> {
+        if self.max_ms != 0 && self.max_ms < self.min_ms {
+            return Err(perr(path, "max_ms below min_ms"));
+        }
+        Ok(())
+    }
+}
+
+/// Value of one pre-login response option.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PreloginValue {
+    /// Fixed bytes.
+    Hex(HexBytes),
+    /// The encryption answer chosen by `encryption`.
+    Encryption,
+    /// `len` random bytes (nonce).
+    Random {
+        /// Length.
+        len: u16,
+    },
+}
+
+/// When an option is included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionWhen {
+    /// Always.
+    #[default]
+    Always,
+    /// Only if the client sent the same option.
+    ClientSent,
+}
+
+/// One pre-login response option.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreloginItem {
+    /// Option token.
+    pub token: u8,
+    /// Value.
+    pub value: PreloginValue,
+    /// Condition (default: always).
+    #[serde(default)]
+    pub when: OptionWhen,
+}
+
+/// Pre-login exchange.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreloginConfig {
+    /// Response options, in order.
+    pub response: Vec<PreloginItem>,
+    /// Most options accepted in a request.
+    pub max_options: usize,
+    /// Pre-login that does not parse.
+    pub on_malformed: Reaction,
+    /// A second pre-login after the first.
+    pub on_repeat: Reaction,
+    /// A login record without pre-login. `None`: process it.
+    #[serde(default)]
+    pub without_prelogin: Option<Reaction>,
+    /// A pre-7.0 login packet.
+    pub legacy_login: Reaction,
+    /// Any other packet type before login.
+    pub unexpected: Reaction,
+}
+
+/// What follows the pre-login response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncMode {
+    /// No TLS.
+    None,
+    /// TLS for the login record only.
+    LoginOnly,
+    /// TLS for the whole connection.
+    Full,
+    /// Close after the pre-login response.
+    Close,
+}
+
+/// One encryption rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncryptionAnswer {
+    /// Client value (after masking the client-certificate bit if configured).
+    pub client: u8,
+    /// Server answer.
+    pub answer: u8,
+    /// What follows.
+    pub mode: EncMode,
+}
+
+/// Default encryption rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncryptionDefault {
+    /// Server answer.
+    pub answer: u8,
+    /// What follows.
+    pub mode: EncMode,
+}
+
+/// Encryption negotiation as a table from the client's value to the server's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncryptionConfig {
+    /// Rules by client value.
+    pub answers: Vec<EncryptionAnswer>,
+    /// Rule for other values (and for a missing option).
+    pub otherwise: EncryptionDefault,
+    /// Strip the client-certificate bit (`0x80`) before looking the value up.
+    pub mask_client_cert_bit: bool,
+}
+
+impl EncryptionConfig {
+    /// Rule for a client value.
+    pub fn rule(&self, client: Option<u8>) -> (u8, EncMode) {
+        let Some(mut v) = client else {
+            return (self.otherwise.answer, self.otherwise.mode);
+        };
+        if self.mask_client_cert_bit {
+            v &= 0x7F;
+        }
+        self.answers
+            .iter()
+            .find(|a| a.client == v)
+            .map_or((self.otherwise.answer, self.otherwise.mode), |a| {
+                (a.answer, a.mode)
+            })
+    }
+}
+
+/// TLS before pre-login (protocol 8.0 "strict").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrictMode {
+    /// Not offered: a TLS record is an unexpected packet.
+    Disabled,
+    /// Offered when the first byte is a TLS handshake record.
+    Accept,
+    /// Required: anything else gets `strict_violation`.
+    Require,
+}
+
+/// TLS carriage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// Packet type of server packets carrying the in-protocol handshake.
+    pub handshake_packet_type: u8,
+    /// Largest such packet, header included.
+    pub handshake_packet_size: usize,
+    /// Strict mode.
+    pub strict: StrictMode,
+    /// Reaction to a non-TLS first packet when strict mode is required.
+    pub strict_violation: Reaction,
+    /// During the in-protocol handshake, accept a client that stops wrapping its TLS records
+    /// in pre-login packets before the server considers the handshake finished (some clients
+    /// do this with TLS 1.3, sending their last flight unwrapped). Optional, default `false`:
+    /// such a client is disconnected.
+    #[serde(default)]
+    pub accept_raw_records: bool,
+}
+
+/// A failed login.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Failure {
+    /// Tokens sent.
+    pub tokens: Vec<TokenSpec>,
+    /// Delay before sending them.
+    #[serde(default)]
+    pub delay: DelaySpec,
+    /// Close afterwards.
+    pub close: bool,
+    /// The state the product records internally for this reason (reported in events, not
+    /// sent).
+    #[serde(default)]
+    pub logged_state: Option<u8>,
+}
+
+/// Failures by reason.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Failures {
+    /// The login name is not a known account.
+    pub unknown_user: Failure,
+    /// Known account, wrong password.
+    pub wrong_password: Failure,
+    /// Empty login name without integrated authentication.
+    pub empty_user: Failure,
+    /// Integrated authentication rejected.
+    pub integrated_rejected: Failure,
+    /// Integrated authentication not available.
+    pub integrated_unavailable: Failure,
+    /// Federated token rejected.
+    pub fedauth_rejected: Failure,
+    /// Federated authentication not available.
+    pub fedauth_unavailable: Failure,
+    /// The requested database does not exist (after authentication).
+    pub unknown_database: Failure,
+    /// The client's protocol version is below every rule.
+    pub unsupported_version: Failure,
+    /// The requested packet size is refused.
+    pub bad_packet_size: Failure,
+}
+
+/// Account lockout after repeated failures.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lockout {
+    /// Failures within the window that lock the account.
+    pub threshold: u32,
+    /// Window in seconds.
+    pub window_secs: u64,
+    /// Answer while locked (even with the right password).
+    pub failure: Failure,
+}
+
+/// Protocol version answered for clients at or above a version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionRule {
+    /// Smallest client version this rule covers.
+    pub min_client: u32,
+    /// Version announced in `LOGINACK`.
+    pub answer: u32,
+}
+
+/// `LOGINACK` content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginAckSpec {
+    /// Interface byte.
+    pub interface: u8,
+    /// Program name.
+    pub prog_name: String,
+    /// Program version (four bytes).
+    pub prog_version: HexBytes,
+}
+
+/// Packet-size negotiation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PacketSizeRule {
+    /// Smallest accepted.
+    pub min: u32,
+    /// Largest accepted.
+    pub max: u32,
+    /// Size used when the client asks for 0.
+    pub zero_means: u32,
+    /// Out of range: clamp (`true`) or fail with `failures.bad_packet_size`.
+    pub clamp: bool,
+}
+
+/// A feature acknowledgement sent when the client requested the feature.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureAck {
+    /// Feature identifier.
+    pub id: u8,
+    /// Acknowledgement data.
+    pub data: HexBytes,
+}
+
+/// Federated authentication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FedAuthConfig {
+    /// STS URL sent in `FEDAUTHINFO`.
+    pub sts_url: String,
+    /// SPN sent in `FEDAUTHINFO`.
+    pub spn: String,
+    /// Response carrying `FEDAUTHINFO` (MSAL workflow).
+    pub info_response: Vec<TokenSpec>,
+}
+
+/// Integrated authentication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SspiConfig {
+    /// Offered at all.
+    pub enabled: bool,
+    /// Most client tokens per exchange.
+    pub max_legs: u32,
+}
+
+/// Login and authentication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginConfig {
+    /// A login record that does not parse.
+    pub malformed: Reaction,
+    /// Version rules, highest first.
+    pub versions: Vec<VersionRule>,
+    /// `LOGINACK`.
+    pub login_ack: LoginAckSpec,
+    /// Tokens of a successful login, in order (include `login_ack`).
+    pub success: Vec<TokenSpec>,
+    /// Database when the client names none.
+    pub default_database: String,
+    /// Databases that exist.
+    pub databases: Vec<String>,
+    /// Database names compare without case.
+    pub database_case_insensitive: bool,
+    /// Session language.
+    pub language: String,
+    /// Packet size negotiation.
+    pub packet_size: PacketSizeRule,
+    /// Feature acknowledgements.
+    #[serde(default)]
+    pub feature_acks: Vec<FeatureAck>,
+    /// Failures.
+    pub failures: Failures,
+    /// Lockout. Absent: no lockout.
+    #[serde(default)]
+    pub lockout: Option<Lockout>,
+    /// Integrated authentication.
+    pub sspi: SspiConfig,
+    /// Federated authentication. Absent: `failures.fedauth_unavailable`.
+    #[serde(default)]
+    pub fedauth: Option<FedAuthConfig>,
+}
+
+impl LoginConfig {
+    /// Version announced for a client version, if any rule covers it.
+    pub fn version_for(&self, client: u32) -> Option<u32> {
+        self.versions
+            .iter()
+            .find(|r| client >= r.min_client)
+            .map(|r| r.answer)
+    }
+
+    /// Canonical name of a database, if it exists.
+    pub fn find_database(&self, name: &str) -> Option<&str> {
+        self.databases
+            .iter()
+            .find(|d| {
+                if self.database_case_insensitive {
+                    d.eq_ignore_ascii_case(name)
+                } else {
+                    d.as_str() == name
+                }
+            })
+            .map(String::as_str)
+    }
+}
+
+/// Behaviour after login.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionConfig {
+    /// `USE <db>` for an existing database.
+    pub use_database: Vec<TokenSpec>,
+    /// `USE <db>` for a missing database.
+    pub use_unknown_database: Vec<TokenSpec>,
+    /// A batch made only of `SET` statements.
+    pub set_batch: Vec<TokenSpec>,
+    /// `BEGIN TRAN` alone.
+    pub begin_transaction: Vec<TokenSpec>,
+    /// `COMMIT` alone.
+    pub commit_transaction: Vec<TokenSpec>,
+    /// `ROLLBACK` alone.
+    pub rollback_transaction: Vec<TokenSpec>,
+    /// Transaction-manager begin.
+    pub tm_begin: Vec<TokenSpec>,
+    /// Transaction-manager commit.
+    pub tm_commit: Vec<TokenSpec>,
+    /// Transaction-manager rollback.
+    pub tm_rollback: Vec<TokenSpec>,
+    /// Answer to an attention.
+    pub attention: Vec<TokenSpec>,
+    /// Prepended to the response of a message with the reset-connection bit.
+    pub reset_ack: Vec<TokenSpec>,
+    /// Answer to anything no responder knows (a miss).
+    pub miss: Vec<TokenSpec>,
+    /// Malformed request.
+    pub malformed: Reaction,
+    /// Unexpected packet type after login.
+    pub unexpected: Reaction,
+}
+
+/// Bounds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// Largest client packet, header included.
+    pub max_packet_len: usize,
+    /// Largest reassembled client message.
+    pub max_message_bytes: usize,
+    /// Messages per connection.
+    pub max_messages: u64,
+    /// Bytes read per connection.
+    pub max_input_bytes: u64,
+    /// Calls per RPC request.
+    pub max_rpc_calls: usize,
+    /// Parameters per call.
+    pub max_rpc_params: usize,
+    /// Bytes per parameter value.
+    pub max_value_bytes: usize,
+    /// `ALL_HEADERS` entries.
+    pub max_headers: usize,
+    /// Feature extensions in a login record.
+    pub max_features: usize,
+    /// Characters of request text kept in events.
+    pub max_event_text: usize,
+}
+
+/// Timeouts in seconds (0: none, except where noted).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timeouts {
+    /// From connection to completed login (must be > 0).
+    pub login_secs: u64,
+    /// Between requests after login (0: no idle timeout).
+    pub idle_secs: u64,
+    /// Whole connection (must be > 0).
+    pub session_secs: u64,
+    /// A write to the client (must be > 0).
+    pub write_secs: u64,
+    /// A TLS handshake (must be > 0).
+    pub tls_handshake_secs: u64,
+}
+
+/// Response delays.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pacing {
+    /// Before the pre-login response.
+    #[serde(default)]
+    pub prelogin: DelaySpec,
+    /// Before a successful login response.
+    #[serde(default)]
+    pub login: DelaySpec,
+    /// Before a batch or RPC response.
+    #[serde(default)]
+    pub batch: DelaySpec,
+    /// Before a miss response (added to `batch`).
+    #[serde(default)]
+    pub miss: DelaySpec,
+}
+
+fn check_specs(path: &str, specs: &[TokenSpec]) -> Result<(), PersonaError> {
+    check(specs).map_err(|r| perr(path, r))
+}
+
+fn check_reaction(path: &str, r: &Reaction) -> Result<(), PersonaError> {
+    check_specs(&format!("{path}.tokens"), &r.tokens)?;
+    r.delay.check(&format!("{path}.delay"))
+}
+
+fn check_failure(path: &str, f: &Failure) -> Result<(), PersonaError> {
+    check_specs(&format!("{path}.tokens"), &f.tokens)?;
+    f.delay.check(&format!("{path}.delay"))
+}
+
+impl TdsPersona {
+    /// Parses a YAML persona (enum variants as single-key maps) and validates it.
+    pub fn from_yaml(text: &str) -> Result<Self, PersonaError> {
+        let p: Self = crate::yaml::from_str(text).map_err(|e| perr("(document)", e.to_string()))?;
+        p.validate()?;
+        Ok(p)
+    }
+
+    /// Checks internal consistency.
+    pub fn validate(&self) -> Result<(), PersonaError> {
+        let f = &self.framing;
+        if f.initial_packet_size < 512 || f.initial_packet_size > 32767 {
+            return Err(perr("framing.initial_packet_size", "outside 512..=32767"));
+        }
+        if f.spid_min == 0 || f.spid_max < f.spid_min {
+            return Err(perr("framing.spid_min", "empty or zero SPID range"));
+        }
+
+        let p = &self.prelogin;
+        if p.max_options == 0 {
+            return Err(perr("prelogin.max_options", "must be > 0"));
+        }
+        let mut enc = 0;
+        for (i, item) in p.response.iter().enumerate() {
+            if item.token == 0xFF {
+                return Err(perr(
+                    format!("prelogin.response[{i}]"),
+                    "0xFF is the terminator",
+                ));
+            }
+            if item.value == PreloginValue::Encryption {
+                enc += 1;
+            }
+            if let PreloginValue::Random { len } = item.value
+                && len > 1024
+            {
+                return Err(perr(
+                    format!("prelogin.response[{i}]"),
+                    "random value over 1024",
+                ));
+            }
+        }
+        if enc != 1 {
+            return Err(perr(
+                "prelogin.response",
+                "exactly one `encryption` value required",
+            ));
+        }
+        check_reaction("prelogin.on_malformed", &p.on_malformed)?;
+        check_reaction("prelogin.on_repeat", &p.on_repeat)?;
+        check_reaction("prelogin.legacy_login", &p.legacy_login)?;
+        check_reaction("prelogin.unexpected", &p.unexpected)?;
+        if let Some(r) = &p.without_prelogin {
+            check_reaction("prelogin.without_prelogin", r)?;
+        }
+
+        let mut seen = std::collections::BTreeSet::new();
+        for a in &self.encryption.answers {
+            if !seen.insert(a.client) {
+                return Err(perr(
+                    "encryption.answers",
+                    format!("duplicate client value {}", a.client),
+                ));
+            }
+        }
+
+        let t = &self.tls;
+        if t.handshake_packet_size < 512 || t.handshake_packet_size > 32767 {
+            return Err(perr("tls.handshake_packet_size", "outside 512..=32767"));
+        }
+        check_reaction("tls.strict_violation", &t.strict_violation)?;
+
+        let l = &self.login;
+        check_reaction("login.malformed", &l.malformed)?;
+        if l.versions.is_empty() {
+            return Err(perr("login.versions", "at least one rule"));
+        }
+        if l.login_ack.prog_version.0.len() != 4 {
+            return Err(perr("login.login_ack.prog_version", "exactly 4 bytes"));
+        }
+        if l.login_ack.prog_name.encode_utf16().count() > 255 {
+            return Err(perr("login.login_ack.prog_name", "over 255 characters"));
+        }
+        check_specs("login.success", &l.success)?;
+        if !l.success.contains(&TokenSpec::LoginAck) {
+            return Err(perr("login.success", "must contain login_ack"));
+        }
+        if l.find_database(&l.default_database).is_none() {
+            return Err(perr("login.default_database", "not in login.databases"));
+        }
+        let ps = &l.packet_size;
+        if ps.min < 512 || ps.max > 32767 || ps.min > ps.max {
+            return Err(perr("login.packet_size", "range must lie in 512..=32767"));
+        }
+        if ps.zero_means < ps.min || ps.zero_means > ps.max {
+            return Err(perr("login.packet_size.zero_means", "outside min..=max"));
+        }
+        let fl = &l.failures;
+        for (name, fail) in [
+            ("unknown_user", &fl.unknown_user),
+            ("wrong_password", &fl.wrong_password),
+            ("empty_user", &fl.empty_user),
+            ("integrated_rejected", &fl.integrated_rejected),
+            ("integrated_unavailable", &fl.integrated_unavailable),
+            ("fedauth_rejected", &fl.fedauth_rejected),
+            ("fedauth_unavailable", &fl.fedauth_unavailable),
+            ("unknown_database", &fl.unknown_database),
+            ("unsupported_version", &fl.unsupported_version),
+            ("bad_packet_size", &fl.bad_packet_size),
+        ] {
+            check_failure(&format!("login.failures.{name}"), fail)?;
+        }
+        if let Some(lo) = &l.lockout {
+            if lo.threshold == 0 || lo.window_secs == 0 {
+                return Err(perr("login.lockout", "threshold and window must be > 0"));
+            }
+            check_failure("login.lockout.failure", &lo.failure)?;
+        }
+        if l.sspi.enabled && l.sspi.max_legs == 0 {
+            return Err(perr("login.sspi.max_legs", "must be > 0"));
+        }
+        if let Some(fa) = &l.fedauth {
+            check_specs("login.fedauth.info_response", &fa.info_response)?;
+        }
+
+        let s = &self.session;
+        for (name, specs) in [
+            ("use_database", &s.use_database),
+            ("use_unknown_database", &s.use_unknown_database),
+            ("set_batch", &s.set_batch),
+            ("begin_transaction", &s.begin_transaction),
+            ("commit_transaction", &s.commit_transaction),
+            ("rollback_transaction", &s.rollback_transaction),
+            ("tm_begin", &s.tm_begin),
+            ("tm_commit", &s.tm_commit),
+            ("tm_rollback", &s.tm_rollback),
+            ("attention", &s.attention),
+            ("reset_ack", &s.reset_ack),
+            ("miss", &s.miss),
+        ] {
+            check_specs(&format!("session.{name}"), specs)?;
+        }
+        check_reaction("session.malformed", &s.malformed)?;
+        check_reaction("session.unexpected", &s.unexpected)?;
+
+        let lim = &self.limits;
+        if lim.max_packet_len < 512 || lim.max_packet_len > 65535 {
+            return Err(perr("limits.max_packet_len", "outside 512..=65535"));
+        }
+        if lim.max_message_bytes == 0
+            || lim.max_messages == 0
+            || lim.max_input_bytes == 0
+            || lim.max_rpc_calls == 0
+            || lim.max_rpc_params == 0
+            || lim.max_value_bytes == 0
+            || lim.max_headers == 0
+        {
+            return Err(perr("limits", "every limit must be > 0"));
+        }
+        let to = &self.timeouts;
+        if to.login_secs == 0
+            || to.session_secs == 0
+            || to.write_secs == 0
+            || to.tls_handshake_secs == 0
+        {
+            return Err(perr(
+                "timeouts",
+                "login, session, write and TLS timeouts must be > 0",
+            ));
+        }
+        let pc = &self.pacing;
+        pc.prelogin.check("pacing.prelogin")?;
+        pc.login.check("pacing.login")?;
+        pc.batch.check("pacing.batch")?;
+        pc.miss.check("pacing.miss")?;
+        Ok(())
+    }
+}

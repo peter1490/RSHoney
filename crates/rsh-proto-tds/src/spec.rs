@@ -1,0 +1,856 @@
+//! Declarative token streams: what a persona or a recorded-exchange descriptor says the
+//! server sends, and their rendering to bytes.
+//!
+//! A response is a list of [`TokenSpec`]s. Structured entries (`env_change`, `error`,
+//! `col_metadata`, `row`, `done`…) are encoded by the engine, so templated values keep every
+//! length field right. `raw` entries are replayed byte for byte, with optional fixed-width
+//! substitutions at declared offsets. `login_ack`, `feature_ext_ack` and `fed_auth_info` are
+//! placeholders filled from the login state.
+
+use rsh_base::Env;
+use serde::{Deserialize, Serialize};
+
+use crate::codec::token::{MessageToken, TokenWriter, tok};
+use crate::codec::types::{ColumnDef, RawValue, TypeInfo, code};
+use crate::codec::{CodecError, parse_hex, ucs2};
+use crate::template::{Template, Vars};
+
+/// Bytes written as hexadecimal in YAML or JSON.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HexBytes(pub Vec<u8>);
+
+impl Serialize for HexBytes {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for HexBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        parse_hex(&s)
+            .map(HexBytes)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Exactly five bytes (a collation), as hexadecimal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Collation(pub [u8; 5]);
+
+impl Serialize for Collation {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for Collation {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        let v = parse_hex(&s).map_err(serde::de::Error::custom)?;
+        let a: [u8; 5] = v
+            .try_into()
+            .map_err(|_| serde::de::Error::custom("a collation is exactly 5 bytes"))?;
+        Ok(Collation(a))
+    }
+}
+
+/// A token in a declared response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum TokenSpec {
+    /// `ENVCHANGE` with text values.
+    EnvChange(EnvChangeSpec),
+    /// `ENVCHANGE` with byte values (collation, transactions, reset acknowledgement).
+    EnvChangeBytes(EnvChangeBytesSpec),
+    /// `INFO`.
+    Info(MessageSpec),
+    /// `ERROR`.
+    Error(MessageSpec),
+    /// `LOGINACK` built from `login.login_ack` and the negotiated version.
+    LoginAck,
+    /// `FEATUREEXTACK` for the features the client requested and the persona acknowledges.
+    /// Omitted when there is nothing to acknowledge.
+    FeatureExtAck,
+    /// `FEDAUTHINFO` from `login.fedauth`.
+    FedAuthInfo,
+    /// `DONE`.
+    Done(DoneSpec),
+    /// `DONEPROC`.
+    DoneProc(DoneSpec),
+    /// `DONEINPROC`.
+    DoneInProc(DoneSpec),
+    /// `COLMETADATA`.
+    ColMetadata(ColMetadataSpec),
+    /// `ROW` for the preceding `col_metadata`.
+    Row(Vec<ValueSpec>),
+    /// `RETURNSTATUS`.
+    ReturnStatus(i32),
+    /// Bytes replayed as they are, with fixed-width substitutions.
+    Raw(RawSpec),
+}
+
+/// Text-valued environment change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvChangeSpec {
+    /// Change type.
+    #[serde(rename = "type")]
+    pub ty: u8,
+    /// New value.
+    pub new: Template,
+    /// Old value.
+    pub old: Template,
+}
+
+/// A byte value in an environment change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum BytesSpec {
+    /// Fixed bytes.
+    Hex(HexBytes),
+    /// The current transaction descriptor (eight bytes, little-endian); empty if none.
+    Transaction,
+    /// No bytes.
+    Empty,
+}
+
+/// Byte-valued environment change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvChangeBytesSpec {
+    /// Change type.
+    #[serde(rename = "type")]
+    pub ty: u8,
+    /// New value.
+    pub new: BytesSpec,
+    /// Old value.
+    pub old: BytesSpec,
+}
+
+/// `INFO` / `ERROR` fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessageSpec {
+    /// Message number.
+    pub number: i32,
+    /// State.
+    pub state: u8,
+    /// Class (severity).
+    pub class: u8,
+    /// Text.
+    pub message: Template,
+    /// Server name.
+    pub server: Template,
+    /// Procedure name.
+    pub procedure: Template,
+    /// Line number.
+    pub line: i32,
+}
+
+/// `DONE` family fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoneSpec {
+    /// Status bits.
+    pub status: u16,
+    /// Current command.
+    pub curcmd: u16,
+    /// Row count.
+    pub rowcount: u64,
+}
+
+/// Column list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColMetadataSpec {
+    /// Columns in order.
+    pub columns: Vec<ColumnSpec>,
+}
+
+/// One column.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnSpec {
+    /// Column name.
+    pub name: Template,
+    /// User type (0 when the column is not of a user-defined type).
+    #[serde(default)]
+    pub user_type: u32,
+    /// Column flags.
+    pub flags: u16,
+    /// Type.
+    pub sql_type: SqlType,
+}
+
+/// Column types the descriptor can declare (YAML keys are the lower-case names, with
+/// `nvarchar_max`, `varchar_max` and `varbinary_max` for the `MAX` types).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum SqlType {
+    /// `tinyint` (fixed).
+    Int1,
+    /// `smallint` (fixed).
+    Int2,
+    /// `int` (fixed).
+    Int4,
+    /// `bigint` (fixed).
+    Int8,
+    /// `bit` (fixed).
+    Bit,
+    /// `float` (fixed).
+    Flt8,
+    /// `datetime` (fixed).
+    Datetime,
+    /// Nullable integer of `len` bytes (1, 2, 4, 8).
+    IntN {
+        /// Width.
+        len: u8,
+    },
+    /// Nullable bit.
+    BitN,
+    /// Nullable float of `len` bytes (4, 8).
+    FltN {
+        /// Width.
+        len: u8,
+    },
+    /// `uniqueidentifier`.
+    Guid,
+    /// Nullable `datetime` of `len` bytes (4, 8).
+    DatetimN {
+        /// Width.
+        len: u8,
+    },
+    /// `nvarchar(n)`; `len` in bytes.
+    NVarChar {
+        /// Maximum length in bytes.
+        len: u16,
+        /// Collation.
+        collation: Collation,
+    },
+    /// `nchar(n)`; `len` in bytes.
+    NChar {
+        /// Length in bytes.
+        len: u16,
+        /// Collation.
+        collation: Collation,
+    },
+    /// `varchar(n)`.
+    VarChar {
+        /// Maximum length in bytes.
+        len: u16,
+        /// Collation.
+        collation: Collation,
+    },
+    /// `char(n)`.
+    Char {
+        /// Length in bytes.
+        len: u16,
+        /// Collation.
+        collation: Collation,
+    },
+    /// `nvarchar(max)`.
+    #[serde(rename = "nvarchar_max")]
+    NVarCharMax {
+        /// Collation.
+        collation: Collation,
+    },
+    /// `varchar(max)`.
+    #[serde(rename = "varchar_max")]
+    VarCharMax {
+        /// Collation.
+        collation: Collation,
+    },
+    /// `varbinary(n)`.
+    VarBinary {
+        /// Maximum length.
+        len: u16,
+    },
+    /// `binary(n)`.
+    Binary {
+        /// Length.
+        len: u16,
+    },
+    /// `varbinary(max)`.
+    #[serde(rename = "varbinary_max")]
+    VarBinaryMax,
+    /// `sql_variant`.
+    Variant {
+        /// Maximum length.
+        len: u32,
+    },
+    /// Any `TYPE_INFO`, given as raw bytes.
+    Raw(HexBytes),
+}
+
+impl SqlType {
+    /// The wire type description.
+    pub fn type_info(&self) -> Result<TypeInfo, CodecError> {
+        use crate::codec::types::PLP_MARKER;
+        Ok(match self {
+            SqlType::Int1 => TypeInfo::Fixed { ty: code::INT1 },
+            SqlType::Int2 => TypeInfo::Fixed { ty: code::INT2 },
+            SqlType::Int4 => TypeInfo::Fixed { ty: code::INT4 },
+            SqlType::Int8 => TypeInfo::Fixed { ty: code::INT8 },
+            SqlType::Bit => TypeInfo::Fixed { ty: code::BIT },
+            SqlType::Flt8 => TypeInfo::Fixed { ty: code::FLT8 },
+            SqlType::Datetime => TypeInfo::Fixed { ty: code::DATETIME },
+            SqlType::IntN { len } => TypeInfo::ByteLen {
+                ty: code::INTN,
+                len: *len,
+            },
+            SqlType::BitN => TypeInfo::ByteLen {
+                ty: code::BITN,
+                len: 1,
+            },
+            SqlType::FltN { len } => TypeInfo::ByteLen {
+                ty: code::FLTN,
+                len: *len,
+            },
+            SqlType::Guid => TypeInfo::ByteLen {
+                ty: code::GUID,
+                len: 16,
+            },
+            SqlType::DatetimN { len } => TypeInfo::ByteLen {
+                ty: code::DATETIMN,
+                len: *len,
+            },
+            SqlType::NVarChar { len, collation } => TypeInfo::ShortLen {
+                ty: code::NVARCHAR,
+                len: *len,
+                collation: Some(collation.0),
+            },
+            SqlType::NChar { len, collation } => TypeInfo::ShortLen {
+                ty: code::NCHAR,
+                len: *len,
+                collation: Some(collation.0),
+            },
+            SqlType::VarChar { len, collation } => TypeInfo::ShortLen {
+                ty: code::BIGVARCHAR,
+                len: *len,
+                collation: Some(collation.0),
+            },
+            SqlType::Char { len, collation } => TypeInfo::ShortLen {
+                ty: code::BIGCHAR,
+                len: *len,
+                collation: Some(collation.0),
+            },
+            SqlType::NVarCharMax { collation } => TypeInfo::ShortLen {
+                ty: code::NVARCHAR,
+                len: PLP_MARKER,
+                collation: Some(collation.0),
+            },
+            SqlType::VarCharMax { collation } => TypeInfo::ShortLen {
+                ty: code::BIGVARCHAR,
+                len: PLP_MARKER,
+                collation: Some(collation.0),
+            },
+            SqlType::VarBinary { len } => TypeInfo::ShortLen {
+                ty: code::BIGVARBINARY,
+                len: *len,
+                collation: None,
+            },
+            SqlType::Binary { len } => TypeInfo::ShortLen {
+                ty: code::BIGBINARY,
+                len: *len,
+                collation: None,
+            },
+            SqlType::VarBinaryMax => TypeInfo::ShortLen {
+                ty: code::BIGVARBINARY,
+                len: PLP_MARKER,
+                collation: None,
+            },
+            SqlType::Variant { len } => TypeInfo::Variant { len: *len },
+            SqlType::Raw(h) => {
+                let mut c = crate::codec::Cursor::new(&h.0);
+                let t = crate::codec::types::parse_type_info(&mut c)?;
+                if !c.is_empty() {
+                    return Err(CodecError::invalid(
+                        c.pos(),
+                        "trailing bytes after TYPE_INFO",
+                    ));
+                }
+                t
+            }
+        })
+    }
+}
+
+/// A value in a declared row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ValueSpec {
+    /// NULL (`~` in YAML).
+    Null(()),
+    /// An integer, encoded for the column type.
+    Int(i64),
+    /// Text (a template), encoded for the column type.
+    Text(Template),
+    /// The value bytes without their length prefix.
+    Hex {
+        /// Hexadecimal bytes.
+        hex: HexBytes,
+    },
+    /// A `sql_variant` holding an `nvarchar`.
+    VariantNVarChar {
+        /// The variant.
+        variant_nvarchar: VariantText,
+    },
+}
+
+/// `sql_variant` content of base type `nvarchar`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VariantText {
+    /// Text.
+    pub text: Template,
+    /// Collation.
+    pub collation: Collation,
+    /// Declared maximum length in bytes.
+    pub max_len: u16,
+}
+
+/// Raw bytes with substitutions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawSpec {
+    /// The recorded bytes.
+    pub hex: HexBytes,
+    /// Values written over the recorded bytes, each at a fixed offset and width.
+    #[serde(default)]
+    pub substitutions: Vec<Substitution>,
+}
+
+/// A fixed-width substitution in raw bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Substitution {
+    /// Offset in the recorded bytes.
+    pub offset: usize,
+    /// Encoding and width.
+    pub encoding: SubstEncoding,
+    /// Value (a template; integers are parsed from the rendered text).
+    pub value: Template,
+}
+
+/// Encoding of a substitution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SubstEncoding {
+    /// One byte.
+    U8,
+    /// Two bytes, little-endian.
+    U16Le,
+    /// Two bytes, big-endian.
+    U16Be,
+    /// Four bytes, little-endian.
+    U32Le,
+    /// Eight bytes, little-endian.
+    U64Le,
+    /// UTF-16LE text, padded with spaces or truncated to `chars` code units.
+    Utf16Fixed {
+        /// Width in code units.
+        chars: usize,
+    },
+}
+
+impl SubstEncoding {
+    fn width(&self) -> usize {
+        match self {
+            SubstEncoding::U8 => 1,
+            SubstEncoding::U16Le | SubstEncoding::U16Be => 2,
+            SubstEncoding::U32Le => 4,
+            SubstEncoding::U64Le => 8,
+            SubstEncoding::Utf16Fixed { chars } => chars.saturating_mul(2),
+        }
+    }
+}
+
+/// A declared response that cannot be rendered.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("cannot render token {index}: {reason}")]
+pub struct RenderError {
+    /// Position of the token in its list.
+    pub index: usize,
+    /// What went wrong.
+    pub reason: String,
+}
+
+/// Login-acknowledgement data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginAckData {
+    /// Interface byte.
+    pub interface: u8,
+    /// Negotiated version.
+    pub tds_version: u32,
+    /// Program name.
+    pub prog_name: String,
+    /// Program version.
+    pub prog_version: [u8; 4],
+}
+
+/// Everything a declared response may refer to.
+pub struct RenderCtx<'a> {
+    /// Template values.
+    pub vars: &'a Vars,
+    /// Randomness and time.
+    pub env: &'a dyn Env,
+    /// Negotiated protocol version (field widths).
+    pub tds_version: u32,
+    /// `LOGINACK` content.
+    pub login_ack: Option<&'a LoginAckData>,
+    /// Feature acknowledgements to send.
+    pub feature_acks: &'a [(u8, Vec<u8>)],
+    /// STS URL and SPN for `FEDAUTHINFO`.
+    pub fed_auth_info: Option<(&'a str, &'a str)>,
+    /// Current transaction descriptor.
+    pub transaction: Option<u64>,
+}
+
+fn int_bytes(v: i64, width: usize) -> Option<Vec<u8>> {
+    let b = v.to_le_bytes();
+    let fits = match width {
+        1 => (0..=255).contains(&v),
+        2 => i16::try_from(v).is_ok(),
+        4 => i32::try_from(v).is_ok(),
+        8 => true,
+        _ => false,
+    };
+    fits.then(|| b[..width].to_vec())
+}
+
+fn text_to_single_byte(s: &str) -> Vec<u8> {
+    s.chars()
+        .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
+        .collect()
+}
+
+fn encode_value_spec(
+    t: &TypeInfo,
+    v: &ValueSpec,
+    vars: &Vars,
+    env: &dyn Env,
+) -> Result<RawValue, String> {
+    match v {
+        ValueSpec::Null(()) => Ok(RawValue::null()),
+        ValueSpec::Hex { hex } => Ok(RawValue::new(hex.0.clone())),
+        ValueSpec::VariantNVarChar {
+            variant_nvarchar: vt,
+        } => {
+            if !matches!(t, TypeInfo::Variant { .. }) {
+                return Err("variant value in a non-variant column".into());
+            }
+            let mut d = vec![code::NVARCHAR, 7];
+            d.extend_from_slice(&vt.collation.0);
+            d.extend_from_slice(&vt.max_len.to_le_bytes());
+            d.extend_from_slice(&ucs2::encode(&vt.text.render(vars, env)));
+            Ok(RawValue::new(d))
+        }
+        ValueSpec::Int(i) => encode_int(t, *i),
+        ValueSpec::Text(tpl) => {
+            let s = tpl.render(vars, env);
+            match t.code() {
+                code::NVARCHAR | code::NCHAR | code::NTEXT => Ok(RawValue::new(ucs2::encode(&s))),
+                code::BIGVARCHAR | code::BIGCHAR | code::TEXT => {
+                    Ok(RawValue::new(text_to_single_byte(&s)))
+                }
+                code::BIGVARBINARY | code::BIGBINARY => Ok(RawValue::new(s.into_bytes())),
+                _ => {
+                    let i: i64 = s
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("`{s}` is not an integer for this column"))?;
+                    encode_int(t, i)
+                }
+            }
+        }
+    }
+}
+
+fn encode_int(t: &TypeInfo, i: i64) -> Result<RawValue, String> {
+    let bad = || format!("integer {i} does not fit the column type");
+    let bytes = match t {
+        TypeInfo::Fixed { ty } => match *ty {
+            code::INT1 | code::BIT => int_bytes(i, 1),
+            code::INT2 => int_bytes(i, 2),
+            code::INT4 => int_bytes(i, 4),
+            code::INT8 => int_bytes(i, 8),
+            code::FLT8 => Some((i as f64).to_le_bytes().to_vec()),
+            _ => None,
+        },
+        TypeInfo::ByteLen { ty, len } => match *ty {
+            code::INTN | code::BITN => int_bytes(i, usize::from(*len)),
+            code::FLTN if *len == 8 => Some((i as f64).to_le_bytes().to_vec()),
+            code::FLTN if *len == 4 => Some((i as f32).to_le_bytes().to_vec()),
+            _ => None,
+        },
+        TypeInfo::ShortLen { ty, .. } => match *ty {
+            code::NVARCHAR | code::NCHAR => Some(ucs2::encode(&i.to_string())),
+            code::BIGVARCHAR | code::BIGCHAR => Some(i.to_string().into_bytes()),
+            _ => None,
+        },
+        _ => None,
+    };
+    bytes.map(RawValue::new).ok_or_else(bad)
+}
+
+fn render_message(m: &MessageSpec, vars: &Vars, env: &dyn Env) -> MessageToken {
+    MessageToken {
+        number: m.number,
+        state: m.state,
+        class: m.class,
+        message: m.message.render(vars, env),
+        server: m.server.render(vars, env),
+        procedure: m.procedure.render(vars, env),
+        line: m.line,
+    }
+}
+
+fn bytes_of(b: &BytesSpec, tx: Option<u64>) -> Vec<u8> {
+    match b {
+        BytesSpec::Hex(h) => h.0.clone(),
+        BytesSpec::Transaction => tx.map(|t| t.to_le_bytes().to_vec()).unwrap_or_default(),
+        BytesSpec::Empty => Vec::new(),
+    }
+}
+
+fn columns(spec: &ColMetadataSpec, vars: &Vars, env: &dyn Env) -> Result<Vec<ColumnDef>, String> {
+    spec.columns
+        .iter()
+        .map(|c| {
+            Ok(ColumnDef {
+                user_type: c.user_type,
+                flags: c.flags,
+                type_info: c.sql_type.type_info().map_err(|e| e.to_string())?,
+                table_name: None,
+                name: c.name.render(vars, env),
+            })
+        })
+        .collect()
+}
+
+fn substitute(raw: &RawSpec, vars: &Vars, env: &dyn Env) -> Result<Vec<u8>, String> {
+    let mut out = raw.hex.0.clone();
+    for s in &raw.substitutions {
+        let text = s.value.render(vars, env);
+        let int = || -> Result<u64, String> {
+            text.trim()
+                .parse::<u64>()
+                .map_err(|_| format!("`{text}` is not an unsigned integer"))
+        };
+        let bytes: Vec<u8> = match &s.encoding {
+            SubstEncoding::U8 => vec![u8::try_from(int()?).map_err(|e| e.to_string())?],
+            SubstEncoding::U16Le => u16::try_from(int()?)
+                .map_err(|e| e.to_string())?
+                .to_le_bytes()
+                .to_vec(),
+            SubstEncoding::U16Be => u16::try_from(int()?)
+                .map_err(|e| e.to_string())?
+                .to_be_bytes()
+                .to_vec(),
+            SubstEncoding::U32Le => u32::try_from(int()?)
+                .map_err(|e| e.to_string())?
+                .to_le_bytes()
+                .to_vec(),
+            SubstEncoding::U64Le => int()?.to_le_bytes().to_vec(),
+            SubstEncoding::Utf16Fixed { chars } => {
+                let mut t = ucs2::truncate_units(&text, *chars);
+                while ucs2::units(&t) < *chars {
+                    t.push(' ');
+                }
+                ucs2::encode(&t)
+            }
+        };
+        let end = s.offset.saturating_add(bytes.len());
+        let slot = out
+            .get_mut(s.offset..end)
+            .ok_or_else(|| format!("substitution at {} outside the recorded bytes", s.offset))?;
+        slot.copy_from_slice(&bytes);
+    }
+    Ok(out)
+}
+
+/// Renders a declared response.
+pub fn render(specs: &[TokenSpec], ctx: &RenderCtx<'_>) -> Result<Vec<u8>, RenderError> {
+    let mut w = TokenWriter::new(ctx.tds_version);
+    let mut cols: Option<Vec<ColumnDef>> = None;
+    for (index, spec) in specs.iter().enumerate() {
+        let fail = |reason: String| RenderError { index, reason };
+        let codec = |e: CodecError| RenderError {
+            index,
+            reason: e.to_string(),
+        };
+        match spec {
+            TokenSpec::EnvChange(e) => w
+                .env_change_text(
+                    e.ty,
+                    &e.new.render(ctx.vars, ctx.env),
+                    &e.old.render(ctx.vars, ctx.env),
+                )
+                .map_err(codec)?,
+            TokenSpec::EnvChangeBytes(e) => w
+                .env_change_bytes(
+                    e.ty,
+                    &bytes_of(&e.new, ctx.transaction),
+                    &bytes_of(&e.old, ctx.transaction),
+                )
+                .map_err(codec)?,
+            TokenSpec::Info(m) => w
+                .message(false, &render_message(m, ctx.vars, ctx.env))
+                .map_err(codec)?,
+            TokenSpec::Error(m) => w
+                .message(true, &render_message(m, ctx.vars, ctx.env))
+                .map_err(codec)?,
+            TokenSpec::LoginAck => {
+                let a = ctx
+                    .login_ack
+                    .ok_or_else(|| fail("login_ack outside a login response".into()))?;
+                w.login_ack(a.interface, a.tds_version, &a.prog_name, a.prog_version)
+                    .map_err(codec)?;
+            }
+            TokenSpec::FeatureExtAck => {
+                if !ctx.feature_acks.is_empty() {
+                    w.feature_ext_ack(ctx.feature_acks).map_err(codec)?;
+                }
+            }
+            TokenSpec::FedAuthInfo => {
+                let (sts, spn) = ctx
+                    .fed_auth_info
+                    .ok_or_else(|| fail("fed_auth_info without login.fedauth".into()))?;
+                w.fed_auth_info(sts, spn).map_err(codec)?;
+            }
+            TokenSpec::Done(d) => w.done(tok::DONE, d.status, d.curcmd, d.rowcount),
+            TokenSpec::DoneProc(d) => w.done(tok::DONEPROC, d.status, d.curcmd, d.rowcount),
+            TokenSpec::DoneInProc(d) => w.done(tok::DONEINPROC, d.status, d.curcmd, d.rowcount),
+            TokenSpec::ColMetadata(c) => {
+                let defs = columns(c, ctx.vars, ctx.env).map_err(fail)?;
+                w.col_metadata(&defs).map_err(codec)?;
+                cols = Some(defs);
+            }
+            TokenSpec::Row(values) => {
+                let defs = cols
+                    .as_ref()
+                    .ok_or_else(|| fail("row without col_metadata".into()))?;
+                if defs.len() != values.len() {
+                    return Err(fail(format!(
+                        "{} values for {} columns",
+                        values.len(),
+                        defs.len()
+                    )));
+                }
+                let raw: Vec<RawValue> = defs
+                    .iter()
+                    .zip(values)
+                    .map(|(d, v)| encode_value_spec(&d.type_info, v, ctx.vars, ctx.env))
+                    .collect::<Result<_, _>>()
+                    .map_err(fail)?;
+                w.row(defs, &raw).map_err(codec)?;
+            }
+            TokenSpec::ReturnStatus(v) => w.return_status(*v),
+            TokenSpec::Raw(r) => w.raw(&substitute(r, ctx.vars, ctx.env).map_err(fail)?),
+        }
+    }
+    Ok(w.into_bytes())
+}
+
+/// Static checks on a declared response: rows follow metadata with the right arity, types
+/// are valid, substitutions fit. Returns the reason for the first problem.
+pub fn check(specs: &[TokenSpec]) -> Result<(), String> {
+    let mut ncols: Option<usize> = None;
+    for (i, s) in specs.iter().enumerate() {
+        match s {
+            TokenSpec::ColMetadata(c) => {
+                for col in &c.columns {
+                    col.sql_type
+                        .type_info()
+                        .map_err(|e| format!("token {i}: {e}"))?;
+                }
+                ncols = Some(c.columns.len());
+            }
+            TokenSpec::Row(v) => match ncols {
+                Some(n) if n == v.len() => {}
+                Some(n) => return Err(format!("token {i}: {} values for {n} columns", v.len())),
+                None => return Err(format!("token {i}: row without col_metadata")),
+            },
+            TokenSpec::Raw(r) => {
+                for sub in &r.substitutions {
+                    let end = sub.offset.saturating_add(sub.encoding.width());
+                    if end > r.hex.0.len() {
+                        return Err(format!(
+                            "token {i}: substitution at {} past the recorded bytes",
+                            sub.offset
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::token::{Token, decode_stream};
+    use rsh_base::TestEnv;
+
+    #[test]
+    fn renders_structured_and_raw() {
+        let yaml = r#"
+- env_change: { type: 1, new: "{database}", old: "master" }
+- col_metadata:
+    columns:
+      - { name: "", flags: 1, sql_type: { nvarchar: { len: 256, collation: "0904d00034" } } }
+      - { name: "spid", flags: 0, sql_type: { intn: { len: 2 } } }
+- row: [ "v{spid}", "{spid}" ]
+- row: [ ~, 7 ]
+- done: { status: 16, curcmd: 193, rowcount: 2 }
+- raw:
+    hex: "79 00000000"
+    substitutions: [ { offset: 1, encoding: u32_le, value: "{spid}" } ]
+"#;
+        let specs: Vec<TokenSpec> = crate::yaml::from_str(yaml).expect("parses");
+        check(&specs).expect("valid");
+        let vars = Vars {
+            database: "AppDb".into(),
+            spid: "57".into(),
+            ..Vars::default()
+        };
+        let env = TestEnv::default();
+        let ctx = RenderCtx {
+            vars: &vars,
+            env: &env,
+            tds_version: 0x7400_0004,
+            login_ack: None,
+            feature_acks: &[],
+            fed_auth_info: None,
+            transaction: None,
+        };
+        let bytes = render(&specs, &ctx).expect("renders");
+        assert_eq!(&bytes[bytes.len() - 5..], &[0x79, 57, 0, 0, 0]);
+        let d = decode_stream(&bytes, 0x7400_0004, 64);
+        assert_eq!(d.error, None);
+        assert_eq!(d.tokens.len(), 6);
+        assert_eq!(d.tokens[0].env_new_text().as_deref(), Some("AppDb"));
+        match &d.tokens[2] {
+            Token::Row { values, .. } => {
+                assert_eq!(values[0].data, ucs2::encode("v57"));
+                assert_eq!(values[1].data, vec![57, 0]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(render(&[TokenSpec::LoginAck], &ctx).is_err());
+    }
+
+    #[test]
+    fn check_catches_mistakes() {
+        let bad: Vec<TokenSpec> = crate::yaml::from_str("- row: [1]").expect("parses");
+        assert!(check(&bad).is_err());
+        let bad: Vec<TokenSpec> =
+            crate::yaml::from_str("- raw: { hex: \"00\", substitutions: [ { offset: 0, encoding: u32_le, value: \"1\" } ] }")
+                .expect("parses");
+        assert!(check(&bad).is_err());
+        assert!(crate::yaml::from_str::<Vec<TokenSpec>>("- bogus: 1").is_err());
+    }
+}

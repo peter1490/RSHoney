@@ -1,0 +1,59 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative recorded exchanges for tests. Texts, column layouts and values are invented.
+note: "Illustrative exchanges invented for rsh-proto-tds tests; not recorded from any server."
+exchanges:
+  - name: version
+    match: { batch: { normalized: "select @@version" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "", flags: 1, sql_type: { nvarchar: { len: 256, collation: "0904d00034" } } }
+      - row: [ "Illustrative Server 9.9 on {machine}" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+
+  - name: whoami
+    match: { batch: { exact: "SELECT SUSER_NAME(), DB_NAME(), @@SPID" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "", flags: 1, sql_type: { nvarchar: { len: 256, collation: "0904d00034" } } }
+            - { name: "", flags: 1, sql_type: { nvarchar: { len: 256, collation: "0904d00034" } } }
+            - { name: "", flags: 0, sql_type: { intn: { len: 2 } } }
+      - row: [ "{user}", "{database}", "{spid}" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+
+  - name: databases
+    match: { batch: { pattern: "^SELECT NAME FROM SYS\\.DATABASES\\b" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "name", flags: 0, sql_type: { nvarchar: { len: 256, collation: "0904d00034" } } }
+            - { name: "database_id", flags: 0, sql_type: int4 }
+      - row: [ "alphadb", 5 ]
+      - row: [ "appdb", 6 ]
+      - done: { status: 16, curcmd: 193, rowcount: 2 }
+
+  - name: prepared-databases
+    match:
+      rpc:
+        procedure: sp_executesql
+        statement: { pattern: "^SELECT NAME FROM SYS\\.DATABASES WHERE DATABASE_ID = @P1" }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "name", flags: 0, sql_type: { nvarchar: { len: 256, collation: "0904d00034" } } }
+      - row: [ "appdb" ]
+      - done_in_proc: { status: 16, curcmd: 193, rowcount: 1 }
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+
+  - name: raw-spid
+    match: { batch: { exact: "select @@spid as spid" } }
+    response:
+      # COLMETADATA (one INT4 column named "spid"), ROW, DONE — replayed byte for byte with the
+      # session SPID substituted at offset 20.
+      - raw:
+          hex: "81 0100 00000000 0000 38 04 7300700069006400 d1 00000000 fd 1000 c100 0100000000000000"
+          substitutions:
+            - { offset: 20, encoding: u32_le, value: "{spid}" }
