@@ -1,0 +1,468 @@
+//! Routes that share a match key (same raw method and target, different responses) are told
+//! apart by an ordered decision list.
+//!
+//! The runtime tries routes of one key by priority and takes the first whose condition holds.
+//! The compiler repeatedly puts first a route each of whose members has a conjunction of
+//! request features, held by every run of that member, that no run of the other remaining
+//! routes satisfies (greedy: the feature excluding most of what is left first, simpler on
+//! ties). The route left last is the key's default and needs no condition. Routes that no
+//! request feature separates fall back to connection history (the route that answered the
+//! previous request); if that does not separate them either, they are reported as conflicts.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use rsh_profile::ByteLit;
+use rsh_profile::spec::{ConditionSpec, FlowStateCondSpec, HeaderCondSpec, OccurrenceSpec};
+
+use crate::compiler::plan::SESSION_FLOW;
+use crate::compiler::plan::{self, Feature, ProbeIr};
+use crate::compiler::{FlowReport, RouteOut, flow_name};
+
+/// Most separating features combined for one member.
+const MAX_CONJUNCTION: usize = 8;
+
+/// One way a member's requests differ from other requests.
+#[derive(Clone, Debug)]
+enum Sep {
+    /// A feature of every request of the member.
+    Has(Box<Feature>),
+    /// A header (lower case) present in some other request and in no request of the member.
+    Lacks(Vec<u8>),
+}
+
+impl Sep {
+    fn rank(&self) -> u8 {
+        match self {
+            Sep::Has(f) => f.rank,
+            Sep::Lacks(_) => 2,
+        }
+    }
+
+    fn holds(&self, run: &[Feature]) -> bool {
+        match self {
+            Sep::Has(f) => run.iter().any(|y| y.cond == f.cond),
+            Sep::Lacks(n) => !run
+                .iter()
+                .any(|y| header_present_name(&y.cond).is_some_and(|m| m.eq_ignore_ascii_case(n))),
+        }
+    }
+
+    fn cond(&self) -> ConditionSpec {
+        match self {
+            Sep::Has(f) => f.cond.clone(),
+            Sep::Lacks(n) => ConditionSpec::Not(Box::new(ConditionSpec::Header(HeaderCondSpec {
+                name: ByteLit(n.clone()),
+                name_case_sensitive: false,
+                present: Some(true),
+                value: None,
+                occurrence: OccurrenceSpec::Any,
+                count: None,
+            }))),
+        }
+    }
+}
+
+/// Name of a header-presence feature.
+fn header_present_name(c: &ConditionSpec) -> Option<&[u8]> {
+    match c {
+        ConditionSpec::Header(h) if h.present == Some(true) && h.value.is_none() => {
+            Some(h.name.0.as_slice())
+        }
+        _ => None,
+    }
+}
+
+/// Whether a feature compares with a value that contains a reference-specific value.
+fn holds_reference_value(f: &Feature, ref_values: &[Vec<u8>]) -> bool {
+    let value = match &f.cond {
+        ConditionSpec::Header(h) => h.value.as_ref().and_then(|v| v.equals.as_ref()),
+        ConditionSpec::Body(b) => b.content.as_ref().and_then(|v| v.equals.as_ref()),
+        _ => None,
+    };
+    value.is_some_and(|v| {
+        ref_values
+            .iter()
+            .any(|n| crate::util::find(&v.0, n).is_some())
+    })
+}
+
+/// Features of every run, per member of a route, without features that would put a
+/// reference-specific value into a condition.
+fn member_runs(
+    r: &RouteOut,
+    probes: &[ProbeIr<'_>],
+    ref_values: &[Vec<u8>],
+) -> Vec<Vec<Vec<Feature>>> {
+    r.members
+        .iter()
+        .map(|&(pi, k)| {
+            probes.get(pi).map_or_else(Vec::new, |p| {
+                p.runs
+                    .iter()
+                    .zip(&p.exchanges)
+                    .filter_map(|(run, ex)| {
+                        ex.get(k).map(|e| {
+                            let mut f = plan::features(e, run);
+                            f.retain(|x| !holds_reference_value(x, ref_values));
+                            f
+                        })
+                    })
+                    .collect()
+            })
+        })
+        .collect()
+}
+
+/// A conjunction of separators that every run in `mine` satisfies and no run in `others` does;
+/// `None` when no such conjunction exists within [`MAX_CONJUNCTION`] terms.
+fn separate(mine: &[Vec<Feature>], others: &[&Vec<Feature>]) -> Option<Vec<Sep>> {
+    let first = mine.first()?;
+    let mut cands: Vec<Sep> = first
+        .iter()
+        .filter(|f| mine.iter().all(|r| r.iter().any(|y| y.cond == f.cond)))
+        .map(|f| Sep::Has(Box::new(f.clone())))
+        .collect();
+    let mut lacks: Vec<Vec<u8>> = Vec::new();
+    for o in others {
+        for f in o.iter() {
+            if let Some(n) = header_present_name(&f.cond) {
+                let n = n.to_ascii_lowercase();
+                if !lacks.contains(&n) && mine.iter().all(|r| Sep::Lacks(n.clone()).holds(r)) {
+                    lacks.push(n);
+                }
+            }
+        }
+    }
+    cands.extend(lacks.into_iter().map(Sep::Lacks));
+    let mut left: Vec<&Vec<Feature>> = others.to_vec();
+    let mut chosen: Vec<Sep> = Vec::new();
+    while !left.is_empty() {
+        if chosen.len() >= MAX_CONJUNCTION {
+            return None;
+        }
+        let (excluded, _, i) = cands
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                (
+                    left.iter().filter(|r| !c.holds(r)).count(),
+                    std::cmp::Reverse(c.rank()),
+                    std::cmp::Reverse(i),
+                )
+            })
+            .max()?;
+        if excluded == 0 {
+            return None;
+        }
+        let c = cands.remove(i.0);
+        left.retain(|r| c.holds(r));
+        chosen.push(c);
+    }
+    Some(chosen)
+}
+
+fn conjunction(mut seps: Vec<Sep>) -> Option<ConditionSpec> {
+    match seps.len() {
+        0 => None,
+        1 => seps.pop().map(|s| s.cond()),
+        _ => Some(ConditionSpec::All(seps.iter().map(Sep::cond).collect())),
+    }
+}
+
+fn add_condition(when: &mut Option<ConditionSpec>, cond: ConditionSpec) {
+    *when = Some(match when.take() {
+        None => cond,
+        Some(ConditionSpec::All(mut v)) => {
+            v.push(cond);
+            ConditionSpec::All(v)
+        }
+        Some(other) => ConditionSpec::All(vec![other, cond]),
+    });
+}
+
+/// The first route of `remaining` (positions into `runs`) whose every member separates from all
+/// other remaining routes, with its condition (`None`: no condition needed).
+fn pick(
+    remaining: &[usize],
+    runs: &[Vec<Vec<Vec<Feature>>>],
+) -> Option<(usize, usize, Option<ConditionSpec>)> {
+    'routes: for (pos, &j) in remaining.iter().enumerate() {
+        let others: Vec<&Vec<Feature>> = remaining
+            .iter()
+            .filter(|&&o| o != j)
+            .flat_map(|&o| runs[o].iter().flatten())
+            .collect();
+        let mut alts: Vec<ConditionSpec> = Vec::new();
+        for m in runs[j].iter().filter(|m| !m.is_empty()) {
+            let Some(seps) = separate(m, &others) else {
+                continue 'routes;
+            };
+            if let Some(c) = conjunction(seps)
+                && !alts.contains(&c)
+            {
+                alts.push(c);
+            }
+        }
+        let cond = match alts.len() {
+            0 => None,
+            1 => alts.pop(),
+            _ => Some(ConditionSpec::Any(alts)),
+        };
+        return Some((pos, j, cond));
+    }
+    None
+}
+
+/// Routes that answered the request before a route's members (`None`: first request).
+type Preds = BTreeSet<Option<usize>>;
+
+/// For each route of `rest`, the routes that answered the previous request of the connection
+/// in its members (`None`: first request); `Some` only when those sets are pairwise disjoint.
+fn history(
+    rest: &[usize],
+    routes: &[RouteOut],
+    cand_route: &HashMap<(usize, usize), usize>,
+) -> Option<Vec<Preds>> {
+    let preds: Vec<Preds> = rest
+        .iter()
+        .map(|&i| {
+            let mut s = BTreeSet::new();
+            for &(pi, k) in &routes.get(i)?.members {
+                if k == 0 {
+                    s.insert(None);
+                } else {
+                    s.insert(Some(*cand_route.get(&(pi, k - 1))?));
+                }
+            }
+            Some(s)
+        })
+        .collect::<Option<_>>()?;
+    let disjoint = (0..preds.len())
+        .all(|a| (0..preds.len()).all(|b| a == b || preds[a].is_disjoint(&preds[b])));
+    disjoint.then_some(preds)
+}
+
+/// Orders and conditions the routes of each shared key. Returns the routes that cannot be
+/// told apart, with the reason.
+pub(crate) fn discriminate(
+    routes: &mut [RouteOut],
+    probes: &[ProbeIr<'_>],
+    cand_route: &HashMap<(usize, usize), usize>,
+    ref_values: &[Vec<u8>],
+    flow_states: &mut BTreeMap<String, Vec<String>>,
+    report: &mut Vec<FlowReport>,
+) -> Vec<(usize, String)> {
+    let mut conflicts = Vec::new();
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, r) in routes.iter().enumerate() {
+        groups.entry(r.key.clone()).or_default().push(i);
+    }
+    for idxs in groups.values().filter(|g| g.len() > 1) {
+        let runs: Vec<Vec<Vec<Vec<Feature>>>> = idxs
+            .iter()
+            .map(|&i| member_runs(&routes[i], probes, ref_values))
+            .collect();
+        // Positions in `idxs`; routes with fewer runs are tried first, so the broadest route
+        // tends to be left as the default.
+        let mut remaining: Vec<usize> = (0..idxs.len()).collect();
+        remaining.sort_by_key(|&j| {
+            (
+                runs[j].iter().map(Vec::len).sum::<usize>(),
+                routes[idxs[j]].spec.id.clone(),
+            )
+        });
+        let mut order: Vec<(usize, Option<ConditionSpec>)> = Vec::new();
+        let mut by_history: Option<(Vec<usize>, Vec<Preds>)> = None;
+        loop {
+            while remaining.len() > 1 {
+                match pick(&remaining, &runs) {
+                    Some((pos, j, cond)) => {
+                        remaining.remove(pos);
+                        order.push((j, cond));
+                    }
+                    None => break,
+                }
+            }
+            if remaining.len() <= 1 {
+                break;
+            }
+            // Request features cannot separate what is left: connection history may.
+            let rest: Vec<usize> = remaining.iter().map(|&j| idxs[j]).collect();
+            if let Some(preds) = history(&rest, routes, cand_route) {
+                by_history = Some((rest, preds));
+                remaining.clear();
+                break;
+            }
+            // Otherwise the smallest of them is dropped (its probes are reported) and the
+            // others are separated again.
+            let Some(vpos) = (0..remaining.len()).min_by_key(|&p| {
+                let j = remaining[p];
+                (
+                    runs[j].iter().map(Vec::len).sum::<usize>(),
+                    routes[idxs[j]].spec.id.clone(),
+                )
+            }) else {
+                break;
+            };
+            let victim = remaining.remove(vpos);
+            let twin = remaining.iter().copied().find(|&o| {
+                let others: Vec<&Vec<Feature>> = runs[o].iter().flatten().collect();
+                runs[victim]
+                    .iter()
+                    .filter(|m| !m.is_empty())
+                    .any(|m| separate(m, &others).is_none())
+            });
+            let with = twin.map_or_else(String::new, |o| {
+                let r = &routes[idxs[o]];
+                let member = r
+                    .members
+                    .first()
+                    .and_then(|&(pi, k)| probes.get(pi).map(|p| format!("{}#{k}", p.model.probe)))
+                    .unwrap_or_default();
+                format!(" (as route {} answering {member})", r.spec.id)
+            });
+            conflicts.push((
+                idxs[victim],
+                format!("identical requests are answered differently{with} and neither a request feature nor the previous request of the connection explains it (request values that hold a reference-specific value are not usable: a condition cannot compare with a fact)"),
+            ));
+        }
+        if remaining.len() == 1 {
+            order.extend(remaining.drain(..).map(|j| (j, None)));
+        }
+        let n = order.len();
+        for (pos, (j, cond)) in order.into_iter().enumerate() {
+            let r = &mut routes[idxs[j]];
+            r.spec.priority = i32::try_from(n - pos).unwrap_or(i32::MAX);
+            if let Some(c) = cond {
+                add_condition(&mut r.spec.when, c);
+            }
+        }
+        let Some((rest, preds)) = by_history else {
+            continue;
+        };
+        for (i, ps) in rest.into_iter().zip(preds) {
+            let mut states = Vec::new();
+            for p in ps {
+                let st = match p {
+                    None => "start".to_owned(),
+                    Some(r) => flow_name("after-", &routes[r].spec.id),
+                };
+                if let Some(r) = p {
+                    flow_states
+                        .entry(routes[r].spec.id.clone())
+                        .or_default()
+                        .push(st.clone());
+                }
+                states.push(st);
+            }
+            let r = &mut routes[i];
+            add_condition(
+                &mut r.spec.when,
+                ConditionSpec::FlowState(FlowStateCondSpec {
+                    flow: SESSION_FLOW.into(),
+                    in_states: states.clone(),
+                }),
+            );
+            report.push(FlowReport {
+                kind: "history".into(),
+                detail: format!(
+                    "route {} answers only in state {}",
+                    r.spec.id,
+                    states.join(" or ")
+                ),
+            });
+        }
+    }
+    conflicts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn present(name: &str) -> Feature {
+        Feature {
+            cond: ConditionSpec::Header(HeaderCondSpec {
+                name: ByteLit(name.as_bytes().to_vec()),
+                name_case_sensitive: false,
+                present: Some(true),
+                value: None,
+                occurrence: OccurrenceSpec::Any,
+                count: None,
+            }),
+            rank: 2,
+            label: format!("header {name}"),
+        }
+    }
+
+    fn count(n: i64) -> Feature {
+        Feature {
+            cond: ConditionSpec::HeaderCount(rsh_profile::spec::RangeSpec {
+                min: Some(n),
+                max: Some(n),
+            }),
+            rank: 5,
+            label: format!("{n} header lines"),
+        }
+    }
+
+    #[test]
+    fn a_missing_header_separates() {
+        // Mine: Host only. Others: Host + If-Modified-Since.
+        let mine = vec![vec![present("Host"), count(1)]];
+        let other = vec![present("Host"), present("If-Modified-Since"), count(2)];
+        let seps = separate(&mine, &[&other]).expect("separable");
+        assert_eq!(seps.len(), 1);
+        // Header presence (rank 2) beats header count (rank 5).
+        assert!(matches!(&seps[0], Sep::Lacks(n) if n == b"if-modified-since"));
+    }
+
+    #[test]
+    fn identical_requests_do_not_separate() {
+        let mine = vec![vec![present("Host"), count(1)]];
+        let other = vec![present("Host"), count(1)];
+        assert!(separate(&mine, &[&other]).is_none());
+    }
+
+    #[test]
+    fn features_must_hold_in_every_run_of_the_member() {
+        // `X-A` only in one of my runs: not usable; the count is.
+        let mine = vec![
+            vec![present("Host"), present("X-A"), count(2)],
+            vec![present("Host"), present("X-B"), count(2)],
+        ];
+        let other = vec![present("Host"), present("X-A"), count(3)];
+        let seps = separate(&mine, &[&other]).expect("separable");
+        assert!(
+            seps.iter()
+                .all(|s| !matches!(s, Sep::Has(f) if f.label == "header X-A"))
+        );
+        assert!(seps.iter().all(|s| mine.iter().all(|r| s.holds(r))));
+        assert!(!seps.iter().all(|s| s.holds(&other)));
+    }
+
+    #[test]
+    fn the_decision_list_puts_the_separable_route_first() {
+        // Route 0: requests with If-None-Match; route 1: plain requests (the default).
+        let runs = vec![
+            vec![vec![vec![
+                present("Host"),
+                present("If-None-Match"),
+                count(2),
+            ]]],
+            vec![
+                vec![vec![present("Host"), count(1)]],
+                vec![vec![present("Host"), present("Accept"), count(2)]],
+            ],
+        ];
+        let (pos, j, cond) = pick(&[0, 1], &runs).expect("a separable route");
+        assert_eq!((pos, j), (0, 0));
+        assert!(matches!(cond, Some(ConditionSpec::Header(_))), "{cond:?}");
+        // Two routes with identical requests: nothing can be put first.
+        let same = vec![
+            vec![vec![vec![present("Host"), count(1)]]],
+            vec![vec![vec![present("Host"), count(1)]]],
+        ];
+        assert!(pick(&[0, 1], &same).is_none());
+    }
+}

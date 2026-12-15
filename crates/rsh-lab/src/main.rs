@@ -1,4 +1,5 @@
-//! `rsh-lab` command line: capture, analyze, diff, tools, score, corpus lint.
+//! `rsh-lab` command line: capture, analyze, diff, tools, score, corpus lint, and the profile
+//! compiler (compile, build, explain, learn, drift, coverage).
 //!
 //! Exit codes: 0 success, 1 operational error, 2 usage error (clap), 3 a check failed
 //! (unclassified variability, byte or timing differences, gate not passed, lint errors).
@@ -16,6 +17,11 @@ use rsh_lab::analysis::{AnalyzeOptions, analyze};
 use rsh_lab::capture::model::{Condition, ConditionKind, TlsClientProfile};
 use rsh_lab::capture::view::Captures;
 use rsh_lab::capture::{CaptureOptions, capture};
+use rsh_lab::compiler::build::{BuildOptions, load_persona};
+use rsh_lab::compiler::learn::SourcesFile;
+use rsh_lab::compiler::{
+    CompileError, CompileReport, CompilerConfig, Source, compile, write_bundle,
+};
 use rsh_lab::corpus::{Severity, lint_paths, load_set};
 use rsh_lab::differ::{DIFF_SCHEMA, DiffOptions, DiffReport, diff};
 use rsh_lab::report;
@@ -53,6 +59,18 @@ enum Cmd {
     Tools(ToolsArgs),
     /// Fidelity score and release gate from a diff (and tool-parity) report.
     Score(ScoreArgs),
+    /// Compile analyses and their captures into an rsh-profile bundle.
+    Compile(CompileArgs),
+    /// Compile (optional), serve the bundle in-process over TCP, replay the corpus, gate.
+    Build(BuildArgs),
+    /// Where a byte of a compiled response comes from.
+    Explain(ExplainArgs),
+    /// Recompile a bundle with new captures; report routes added, changed, generalised.
+    Learn(LearnArgs),
+    /// Compare fresh captures of a reference with the captures a bundle was compiled from.
+    Drift(DriftArgs),
+    /// Print the corpus coverage report of a compiled bundle.
+    Coverage(CoverageArgs),
     /// Corpus commands.
     Corpus {
         #[command(subcommand)]
@@ -219,6 +237,259 @@ struct ScoreArgs {
     out: Option<PathBuf>,
     #[arg(long)]
     report: Option<PathBuf>,
+}
+
+#[derive(Args, Clone)]
+struct SourceArgs {
+    /// Analysis JSON (repeat for several corpora).
+    #[arg(long = "analysis")]
+    analyses: Vec<PathBuf>,
+    /// Reference capture directories; each is matched to the analysis that lists its id.
+    #[arg(long = "captures", num_args = 1..)]
+    captures: Vec<PathBuf>,
+    /// Compiler configuration (YAML).
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Drop probes that cannot be compiled (reported) instead of failing.
+    #[arg(long)]
+    partial: bool,
+}
+
+#[derive(Args)]
+struct CompileArgs {
+    #[command(flatten)]
+    src: SourceArgs,
+    /// Bundle directory to write (replaced if it holds an earlier compiler output).
+    #[arg(long)]
+    out: PathBuf,
+    /// Markdown compile report.
+    #[arg(long)]
+    report: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct BuildArgs {
+    #[command(flatten)]
+    src: SourceArgs,
+    /// Bundle directory: compiled into when `--analysis` is given, else read (sources from
+    /// its `.lab/sources.json`).
+    #[arg(long)]
+    bundle: PathBuf,
+    /// Probe sets (directories or files; a corpus root works too).
+    #[arg(long = "corpus", num_args = 1.., required = true)]
+    corpora: Vec<PathBuf>,
+    /// Repetitions per probe.
+    #[arg(long, default_value_t = 5)]
+    reps: u32,
+    /// Persona facts (YAML/JSON); default: the bundle's illustrative persona.
+    #[arg(long)]
+    persona: Option<PathBuf>,
+    /// Where replica captures go.
+    #[arg(long, default_value = "lab/captures")]
+    captures_out: PathBuf,
+    /// KS significance level of the timing test.
+    #[arg(long, default_value_t = 0.05)]
+    timing_alpha: f64,
+    /// Build report (JSON, `rsh-lab/build@1`).
+    #[arg(long = "json")]
+    json: Option<PathBuf>,
+    /// Build report (Markdown).
+    #[arg(long)]
+    report: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct ExplainArgs {
+    /// Compiled bundle directory.
+    #[arg(long)]
+    bundle: PathBuf,
+    /// Route id (omit to list routes and their response sizes).
+    #[arg(long)]
+    route: Option<String>,
+    /// Byte offsets in the route's exemplar response (all bytes span by span when omitted).
+    #[arg(long = "offset")]
+    offsets: Vec<usize>,
+}
+
+#[derive(Args)]
+struct LearnArgs {
+    /// Existing compiled bundle.
+    #[arg(long)]
+    bundle: PathBuf,
+    /// New analyses (a corpus set already in the bundle is replaced).
+    #[arg(long = "analysis", required = true)]
+    analyses: Vec<PathBuf>,
+    /// Capture directories of the new analyses.
+    #[arg(long = "captures", num_args = 1.., required = true)]
+    captures: Vec<PathBuf>,
+    /// Configuration overriding the recorded one.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Output bundle (default: replace `--bundle`).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Also run the TCP build gate over the whole corpus with these probe sets.
+    #[arg(long = "corpus", num_args = 1..)]
+    corpora: Vec<PathBuf>,
+    /// Where replica captures of the gate go.
+    #[arg(long, default_value = "lab/captures")]
+    captures_out: PathBuf,
+    /// Learn report (JSON, `rsh-lab/learn@1`).
+    #[arg(long = "json")]
+    json: Option<PathBuf>,
+    /// Learn report (Markdown).
+    #[arg(long)]
+    report: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct DriftArgs {
+    /// Compiled bundle (its `.lab/sources.json` names the original captures).
+    #[arg(long)]
+    bundle: PathBuf,
+    /// Fresh capture directories of the reference.
+    #[arg(long = "fresh", num_args = 1.., required = true)]
+    fresh: Vec<PathBuf>,
+    /// KS significance level of the timing comparison.
+    #[arg(long, default_value_t = 0.05)]
+    timing_alpha: f64,
+    /// Drift report (JSON, `rsh-lab/drift@1`).
+    #[arg(long = "json")]
+    json: Option<PathBuf>,
+    /// Drift report (Markdown).
+    #[arg(long)]
+    report: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct CoverageArgs {
+    /// Compiled bundle directory.
+    #[arg(long)]
+    bundle: PathBuf,
+    /// Markdown output (default stdout).
+    #[arg(long)]
+    report: Option<PathBuf>,
+}
+
+/// Loads sources: each capture directory goes to the analysis that lists its capture id
+/// (else the one with its corpus set).
+fn load_sources(analyses: &[PathBuf], captures: &[PathBuf]) -> Result<Vec<Source>> {
+    let mut ans: Vec<(PathBuf, Analysis)> = Vec::new();
+    for p in analyses {
+        ans.push((p.clone(), read_json(p, ANALYSIS_SCHEMA)?));
+    }
+    let mut groups: Vec<Vec<PathBuf>> = vec![Vec::new(); ans.len()];
+    for d in captures {
+        let c = Captures::load(std::slice::from_ref(d))?;
+        let m = c
+            .meta
+            .first()
+            .with_context(|| format!("{}: empty capture", d.display()))?;
+        let i = ans
+            .iter()
+            .position(|(_, a)| a.captures.iter().any(|s| s.id == m.id))
+            .or_else(|| ans.iter().position(|(_, a)| a.corpus.set == m.corpus.set))
+            .with_context(|| {
+                format!(
+                    "{}: no analysis of corpus {} lists capture {}",
+                    d.display(),
+                    m.corpus.set,
+                    m.id
+                )
+            })?;
+        groups[i].push(d.clone());
+    }
+    let mut out = Vec::new();
+    for ((p, _), dirs) in ans.iter().zip(groups) {
+        if dirs.is_empty() {
+            bail!(
+                "{}: no capture directory given for this analysis",
+                p.display()
+            );
+        }
+        out.push(Source::load(p, &dirs)?);
+    }
+    Ok(out)
+}
+
+fn compiler_config(src: &SourceArgs) -> Result<CompilerConfig> {
+    let mut cfg = match &src.config {
+        Some(p) => {
+            let text =
+                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            CompilerConfig::from_yaml(&text).with_context(|| format!("parsing {}", p.display()))?
+        }
+        None => CompilerConfig::default(),
+    };
+    if src.partial {
+        cfg.partial = true;
+    }
+    Ok(cfg)
+}
+
+/// Exit code of a compile error: 3 for evidence problems, 1 for operational ones.
+fn compile_failure(e: &CompileError) -> u8 {
+    match e {
+        CompileError::Probes(_)
+        | CompileError::SelfCheck(_)
+        | CompileError::Provenance(_)
+        | CompileError::Leftover(_) => FAILED,
+        CompileError::Lab(_) | CompileError::Bundle(_) | CompileError::Invalid(_) => 1,
+    }
+}
+
+fn compile_markdown(r: &CompileReport) -> String {
+    let mut s = format!(
+        "# Compile\n\nProfile `{}`, {} route(s), manifest {}.\n\n",
+        r.profile,
+        r.routes,
+        r.digest.get(..12).unwrap_or("-")
+    );
+    let mut tiers: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for p in &r.probes {
+        *tiers.entry(p.tier.as_str()).or_insert(0) += 1;
+    }
+    s.push_str(&format!(
+        "Probes: {}.\n\n",
+        tiers
+            .iter()
+            .map(|(k, v)| format!("{k} {v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    if !r.proposals.is_empty() {
+        s.push_str("| proposal | family | members | accepted | reason |\n|---|---|---|---|---|\n");
+        for p in &r.proposals {
+            s.push_str(&format!(
+                "| {} | `{}` | {} | {} | {} |\n",
+                p.kind,
+                p.family,
+                p.members.len(),
+                p.accepted,
+                p.reason.replace('|', "\\|")
+            ));
+        }
+        s.push('\n');
+    }
+    for f in &r.flows {
+        s.push_str(&format!("- flow ({}): {}\n", f.kind, f.detail));
+    }
+    for u in &r.unproven {
+        s.push_str(&format!("- unproven: {u}\n"));
+    }
+    if !r.required_facts.is_empty() {
+        s.push_str("\nRequired persona facts:\n");
+        for f in &r.required_facts {
+            s.push_str(&format!("- `{}`: {}\n", f.path, f.note));
+        }
+    }
+    for e in &r.errors {
+        s.push_str(&format!("- error: {e}\n"));
+    }
+    for w in &r.warnings {
+        s.push_str(&format!("- warning: {w}\n"));
+    }
+    s
 }
 
 fn write_json<T: serde::Serialize>(v: &T, out: Option<&Path>) -> Result<()> {
@@ -429,6 +700,236 @@ async fn main_inner(cli: Cli) -> Result<u8> {
             } else {
                 FAILED
             })
+        }
+        Cmd::Compile(a) => {
+            let sources = load_sources(&a.src.analyses, &a.src.captures)?;
+            let cfg = compiler_config(&a.src)?;
+            let env: Arc<dyn rsh_base::Env> = Arc::new(SystemEnv::new());
+            match compile(&sources, &cfg, env).await {
+                Ok(c) => {
+                    write_bundle(&c, &a.out)?;
+                    write_report(compile_markdown(&c.report), a.report.as_deref())?;
+                    eprintln!(
+                        "compile: {} route(s), {} probe(s) dropped, bundle {}",
+                        c.report.routes,
+                        c.report
+                            .probes
+                            .iter()
+                            .filter(|p| p.tier == "failed")
+                            .count(),
+                        a.out.display()
+                    );
+                    Ok(0)
+                }
+                Err(e) => {
+                    eprintln!("rsh-lab: compile failed: {e}");
+                    Ok(compile_failure(&e))
+                }
+            }
+        }
+        Cmd::Build(a) => {
+            let env: Arc<dyn rsh_base::Env> = Arc::new(SystemEnv::new());
+            let sources = if a.src.analyses.is_empty() {
+                SourcesFile::load(&a.bundle)?.sources()?
+            } else {
+                let sources = load_sources(&a.src.analyses, &a.src.captures)?;
+                let cfg = compiler_config(&a.src)?;
+                match compile(&sources, &cfg, env.clone()).await {
+                    Ok(c) => write_bundle(&c, &a.bundle)?,
+                    Err(e) => {
+                        eprintln!("rsh-lab: compile failed: {e}");
+                        return Ok(compile_failure(&e));
+                    }
+                }
+                sources
+            };
+            let mut opts = BuildOptions::new(a.corpora.clone(), a.captures_out.clone());
+            opts.reps = a.reps;
+            opts.diff.timing_alpha = a.timing_alpha;
+            if let Some(p) = &a.persona {
+                opts.persona = Some(load_persona(p)?);
+            }
+            let out = match rsh_lab::compiler::build::build(&a.bundle, &sources, &opts, env).await {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("rsh-lab: build failed: {e}");
+                    return Ok(compile_failure(&e));
+                }
+            };
+            write_json(&out.report, a.json.as_deref())?;
+            write_report(
+                rsh_lab::compiler::build::markdown(&out.report),
+                a.report.as_deref(),
+            )?;
+            eprintln!(
+                "build: {:?} — {} probe(s), {} failed; not measured: {}",
+                out.report.verdict,
+                out.report.probes.len(),
+                out.report
+                    .probes
+                    .iter()
+                    .filter(|p| p.tier == "failed")
+                    .count(),
+                out.report.not_measured.join(", ")
+            );
+            Ok(if out.report.passed() { 0 } else { FAILED })
+        }
+        Cmd::Explain(a) => {
+            let prov = rsh_lab::compiler::load_provenance(&a.bundle)?;
+            let Some(route) = &a.route else {
+                for r in &prov.routes {
+                    let len: usize = r.wire.iter().map(|s| s.len).sum();
+                    println!(
+                        "{} ({}, {} bytes, {} member(s))",
+                        r.route,
+                        r.tier,
+                        len,
+                        r.members.len()
+                    );
+                }
+                return Ok(0);
+            };
+            let rp = prov
+                .routes
+                .iter()
+                .find(|r| &r.route == route)
+                .with_context(|| format!("no route {route} in the provenance"))?;
+            // The exemplar's bytes, when its capture is still on disk.
+            let rx = SourcesFile::load(&a.bundle)
+                .ok()
+                .and_then(|f| f.sources.get(rp.exemplar.source).cloned())
+                .and_then(|e| Captures::load(&e.captures).ok())
+                .and_then(|c| {
+                    c.runs
+                        .into_iter()
+                        .find(|r| r.run.run == rp.exemplar.run)
+                        .map(|r| r.rx)
+                });
+            let offsets: Vec<usize> = if a.offsets.is_empty() {
+                rp.wire.iter().map(|s| s.off).collect()
+            } else {
+                a.offsets.clone()
+            };
+            let mut bad = false;
+            for off in offsets {
+                match rsh_lab::compiler::provenance::explain(&prov, route, off, rx.as_deref()) {
+                    Ok(t) => println!("{t}"),
+                    Err(e) => {
+                        eprintln!("rsh-lab: {e}");
+                        bad = true;
+                    }
+                }
+            }
+            Ok(if bad { 1 } else { 0 })
+        }
+        Cmd::Learn(a) => {
+            let env: Arc<dyn rsh_base::Env> = Arc::new(SystemEnv::new());
+            let new = load_sources(&a.analyses, &a.captures)?;
+            let cfg = match &a.config {
+                Some(p) => Some(CompilerConfig::from_yaml(
+                    &std::fs::read_to_string(p)
+                        .with_context(|| format!("reading {}", p.display()))?,
+                )?),
+                None => None,
+            };
+            let (c, rep) =
+                match rsh_lab::compiler::learn::learn(&a.bundle, new, cfg, env.clone()).await {
+                    Ok(x) => x,
+                    Err(e) => {
+                        eprintln!("rsh-lab: learn failed: {e}");
+                        return Ok(compile_failure(&e));
+                    }
+                };
+            let out = a.out.clone().unwrap_or_else(|| a.bundle.clone());
+            write_bundle(&c, &out)?;
+            write_json(&rep, a.json.as_deref())?;
+            write_report(
+                rsh_lab::compiler::learn::markdown(&rep),
+                a.report.as_deref(),
+            )?;
+            eprintln!(
+                "learn: {} added, {} generalised, {} changed, {} removed, {} unchanged",
+                rep.added.len(),
+                rep.generalised.len(),
+                rep.changed.len(),
+                rep.removed.len(),
+                rep.unchanged
+            );
+            if a.corpora.is_empty() {
+                return Ok(0);
+            }
+            let sources = SourcesFile::load(&out)?.sources()?;
+            let opts = BuildOptions::new(a.corpora.clone(), a.captures_out.clone());
+            let b = match rsh_lab::compiler::build::build(&out, &sources, &opts, env).await {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("rsh-lab: build failed: {e}");
+                    return Ok(compile_failure(&e));
+                }
+            };
+            eprintln!("build: {:?}", b.report.verdict);
+            Ok(if b.report.passed() { 0 } else { FAILED })
+        }
+        Cmd::Drift(a) => {
+            let sources = SourcesFile::load(&a.bundle)?.sources()?;
+            let opts = DiffOptions {
+                timing_alpha: a.timing_alpha,
+                ..DiffOptions::default()
+            };
+            let mut report = rsh_lab::compiler::drift::DriftReport::default();
+            let mut groups: Vec<(String, Vec<PathBuf>)> = Vec::new();
+            for d in &a.fresh {
+                let c = Captures::load(std::slice::from_ref(d))?;
+                let set = c
+                    .meta
+                    .first()
+                    .map(|m| m.corpus.set.clone())
+                    .unwrap_or_default();
+                match groups.iter_mut().find(|(s, _)| *s == set) {
+                    Some((_, v)) => v.push(d.clone()),
+                    None => groups.push((set, vec![d.clone()])),
+                }
+            }
+            for (set, dirs) in groups {
+                let src = sources
+                    .iter()
+                    .find(|s| s.analysis.corpus.set == set)
+                    .with_context(|| format!("the bundle was not compiled from corpus {set}"))?;
+                let fresh = Captures::load(&dirs)?;
+                report.merge(rsh_lab::compiler::drift::drift(src, &fresh, &opts));
+            }
+            write_json(&report, a.json.as_deref())?;
+            write_report(
+                rsh_lab::compiler::drift::markdown(&report),
+                a.report.as_deref(),
+            )?;
+            eprintln!(
+                "drift: {} probe(s) compared, {} unchanged, {}",
+                report.compared,
+                report.unchanged,
+                report
+                    .by_class
+                    .iter()
+                    .map(|(k, v)| format!("{k} {v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            Ok(if report.is_clean() { 0 } else { FAILED })
+        }
+        Cmd::Coverage(a) => {
+            let p = a
+                .bundle
+                .join(rsh_lab::compiler::SIDECAR_DIR)
+                .join("coverage.json");
+            let text =
+                std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
+            let c: rsh_lab::compiler::coverage::Coverage = serde_json::from_str(&text)?;
+            let md = rsh_lab::compiler::coverage::markdown(&c);
+            match &a.report {
+                Some(p) => write_report(md, Some(p))?,
+                None => print!("{md}"),
+            }
+            Ok(0)
         }
         Cmd::Corpus {
             cmd: CorpusCmd::Lint { paths },

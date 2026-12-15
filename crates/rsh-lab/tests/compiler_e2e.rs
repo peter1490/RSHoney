@@ -1,0 +1,796 @@
+//! Profile compiler end to end: capture local reference servers (code in `tests/common`),
+//! analyse, compile, load with the real loader, serve with the real runtime behind the real HTTP
+//! engine, replay the corpus and gate.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use common::{Faults, ShiftEnv};
+use rsh_base::{Env, SystemEnv};
+use rsh_lab::analysis::{AnalyzeOptions, analyze};
+use rsh_lab::capture::model::{Condition, ConditionKind};
+use rsh_lab::capture::view::Captures;
+use rsh_lab::capture::{CaptureOptions, capture};
+use rsh_lab::compiler::build::{BuildOptions, build};
+use rsh_lab::compiler::{CompilerConfig, Source, compile, write_bundle};
+use rsh_lab::corpus::load_set;
+use rsh_lab::score::GateVerdict;
+use rsh_lab::target::load_target;
+
+pub async fn cap(
+    root: &Path,
+    corpus: &Path,
+    target: &Path,
+    kind: ConditionKind,
+    label: &str,
+    reps: u32,
+    env: Arc<dyn Env>,
+) -> PathBuf {
+    let set = load_set(corpus).unwrap();
+    let t = load_target(target).unwrap();
+    let mut opts = CaptureOptions::new(Condition {
+        kind,
+        label: label.into(),
+        note: None,
+    });
+    opts.reps = reps;
+    capture(&set, &t, &opts, env, &root.join("captures"))
+        .await
+        .unwrap()
+}
+
+/// Build options for the tests. The differ runs one KS test per route class at `timing_alpha`
+/// without a multiple-comparison correction; like `e2e_http.rs`, the tests use 0.001 so a
+/// faithful replica with many small classes does not fail by chance.
+pub fn build_opts(corpus: &Path, out: &Path) -> BuildOptions {
+    let mut o = BuildOptions::new(vec![corpus.to_path_buf()], out.to_path_buf());
+    o.diff.timing_alpha = 0.001;
+    o
+}
+
+pub fn config() -> CompilerConfig {
+    let mut c = CompilerConfig::default();
+    c.profile.vendor = Some("lab".into());
+    c.profile.name = Some("lab-demo".into());
+    c.profile.version = Some("2.4".into());
+    c.profile.build = Some("test".into());
+    c
+}
+
+/// Reference captures of the demo server: two personas, immediate repeats and a time shift.
+async fn demo_reference(root: &Path, env: Arc<ShiftEnv>) -> (PathBuf, Source) {
+    let corpus = common::write_corpus(root);
+    let a = common::start("web-a01", 41_000, env.clone(), Faults::default()).await;
+    let ta = common::write_target(root, "ref-a", "A", a.addr, "web-a01");
+    let c1 = cap(
+        root,
+        &corpus,
+        &ta,
+        ConditionKind::Immediate,
+        "immediate",
+        6,
+        env.clone(),
+    )
+    .await;
+    env.offset_ms.store(3 * 3_600_000, Ordering::SeqCst);
+    let c2 = cap(
+        root,
+        &corpus,
+        &ta,
+        ConditionKind::TimeShift,
+        "plus-3h",
+        3,
+        env.clone(),
+    )
+    .await;
+    env.offset_ms.store(0, Ordering::SeqCst);
+    let b = common::start("web-b07", 7, env.clone(), Faults::default()).await;
+    let tb = common::write_target(root, "ref-b", "B", b.addr, "web-b07");
+    let c3 = cap(
+        root,
+        &corpus,
+        &tb,
+        ConditionKind::PersonaVariant,
+        "variant-b",
+        3,
+        env.clone(),
+    )
+    .await;
+    let dirs = vec![c1, c2, c3];
+    let caps = Captures::load(&dirs).unwrap();
+    let an = analyze(&caps, &AnalyzeOptions::default()).unwrap();
+    assert!(an.verdict.ok, "{:#?}", an.issues);
+    let path = root.join("analysis.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&an).unwrap()).unwrap();
+    (corpus, Source::load(&path, &dirs).unwrap())
+}
+
+/// A temporary directory, kept (and printed) when `RSH_LAB_KEEP` is set.
+pub struct Tmp {
+    _guard: Option<tempfile::TempDir>,
+    pub path: PathBuf,
+}
+
+pub fn tmp() -> Tmp {
+    let t = tempfile::tempdir().unwrap();
+    if std::env::var_os("RSH_LAB_KEEP").is_some() {
+        let p = t.keep();
+        eprintln!("kept {}", p.display());
+        Tmp {
+            _guard: None,
+            path: p,
+        }
+    } else {
+        let p = t.path().to_path_buf();
+        Tmp {
+            _guard: Some(t),
+            path: p,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn faithful_round_trip_passes_the_gate() {
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let env = ShiftEnv::new();
+    let (corpus, src) = demo_reference(root, env.clone()).await;
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let compiled = match compile(std::slice::from_ref(&src), &config(), sys.clone()).await {
+        Ok(c) => c,
+        Err(e) => panic!("{e}"),
+    };
+    let out = root.join("bundle");
+    write_bundle(&compiled, &out).unwrap();
+    let opts = build_opts(&corpus, &root.join("replica-captures"));
+    let b = build(&out, std::slice::from_ref(&src), &opts, sys)
+        .await
+        .unwrap();
+    for d in &b.diffs {
+        for p in &d.probes {
+            assert!(
+                p.passed,
+                "{}: {:#?}",
+                p.probe,
+                p.findings.iter().take(4).collect::<Vec<_>>()
+            );
+        }
+    }
+    assert_eq!(
+        b.report.verdict,
+        GateVerdict::Pass,
+        "{:#?}\n{:#?}",
+        b.report.sets,
+        b.diffs.iter().map(|d| &d.timing).collect::<Vec<_>>()
+    );
+}
+
+const FAMILY: &str = r#"  - id: doc-alpha
+    steps:
+      - send: 'GET /docs/alpha HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: doc-bravo
+    steps:
+      - send: 'GET /docs/bravo HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: doc-charlie
+    steps:
+      - send: 'GET /docs/charlie HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: doc-delta
+    steps:
+      - send: 'GET /docs/delta HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: doc-foxtrot
+    steps:
+      - send: 'GET /docs/foxtrot HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: miss-old-page
+    tags: ["class:unknown-path"]
+    steps:
+      - send: 'GET /old/page.html HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: miss-admin
+    tags: ["class:unknown-path"]
+    steps:
+      - send: 'GET /administrator/index.php HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: miss-backup
+    tags: ["class:unknown-path"]
+    steps:
+      - send: 'GET /backup.tar.gz HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: miss-git
+    tags: ["class:unknown-path"]
+    steps:
+      - send: 'GET /.git/config HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+"#;
+
+/// Captures and analyses the family server (`special` treated differently).
+async fn family_reference(root: &Path, special: Option<&str>) -> (PathBuf, Source, common::Server) {
+    let env = ShiftEnv::new();
+    let corpus = common::write_set(root, "family", FAMILY);
+    let s = common::start_family(env.clone(), special.map(str::to_owned)).await;
+    let t = common::write_target(root, "family", "A", s.addr, "web-f01");
+    let c = cap(
+        root,
+        &corpus,
+        &t,
+        ConditionKind::Immediate,
+        "immediate",
+        4,
+        env.clone(),
+    )
+    .await;
+    let dirs = vec![c];
+    let an = analyze(&Captures::load(&dirs).unwrap(), &AnalyzeOptions::default()).unwrap();
+    assert!(an.verdict.ok, "{:#?}", an.issues);
+    let path = root.join("family-analysis.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&an).unwrap()).unwrap();
+    (corpus, Source::load(&path, &dirs).unwrap(), s)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generalisation_accepted_when_it_holds() {
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let (corpus, src, _server) = family_reference(root, None).await;
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let c = compile(std::slice::from_ref(&src), &config(), sys.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let props = &c.report.proposals;
+    let class = props
+        .iter()
+        .find(|p| p.kind == "class")
+        .expect("class proposal");
+    assert!(class.accepted, "{class:#?}");
+    assert_eq!(class.members.len(), 4);
+    assert!(!class.held_out.is_empty() && !class.trained.is_empty());
+    assert!(class.reason.contains("held-out"), "{}", class.reason);
+    let param = props
+        .iter()
+        .find(|p| p.kind == "parametric")
+        .expect("parametric proposal");
+    assert!(param.accepted, "{param:#?}");
+    assert_eq!(param.family, "/docs/{p}");
+    // The family's exact routes are gone: one class route, one parametric route.
+    assert_eq!(
+        c.routes.len(),
+        2,
+        "{:#?}",
+        c.routes.iter().map(|r| &r.id).collect::<Vec<_>>()
+    );
+    let tier = |p: &str| {
+        c.report
+            .probes
+            .iter()
+            .find(|x| x.probe == p)
+            .map(|x| x.tier.clone())
+            .unwrap()
+    };
+    assert_eq!(tier("miss-git"), "class");
+    assert_eq!(tier("doc-delta"), "parametric");
+    // Over TCP through the engine.
+    let out = root.join("bundle");
+    write_bundle(&c, &out).unwrap();
+    let b = build(
+        &out,
+        std::slice::from_ref(&src),
+        &build_opts(&corpus, &root.join("replica")),
+        sys,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        b.report.verdict,
+        GateVerdict::Pass,
+        "{:#?}\n{:#?}",
+        b.report.sets,
+        b.diffs.iter().map(|d| &d.timing).collect::<Vec<_>>()
+    );
+    assert!(b.report.probes.iter().any(|p| p.tier == "class"));
+    assert!(b.report.probes.iter().any(|p| p.tier == "parametric"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupted_bundle_fails_with_a_precise_finding() {
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let env = ShiftEnv::new();
+    let (corpus, src) = demo_reference(root, env.clone()).await;
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let mut c = compile(std::slice::from_ref(&src), &config(), sys.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    // One byte of one constant header, then a fresh manifest so the loader accepts it.
+    let routes = String::from_utf8(c.files["routes/compiled.yaml"].to_vec()).unwrap();
+    assert!(routes.contains("Server: lab-demo/2.4"));
+    c.files.insert(
+        "routes/compiled.yaml".into(),
+        routes
+            .replace("Server: lab-demo/2.4", "Server: lab-demo/2.5")
+            .into(),
+    );
+    c.files.remove("manifest.yaml");
+    let m = rsh_profile::build_manifest(&c.files);
+    c.files.insert(
+        "manifest.yaml".into(),
+        rsh_profile::manifest_yaml(&m).into(),
+    );
+    let out = root.join("bundle");
+    write_bundle(&c, &out).unwrap();
+    let b = build(
+        &out,
+        std::slice::from_ref(&src),
+        &build_opts(&corpus, &root.join("replica")),
+        sys,
+    )
+    .await
+    .unwrap();
+    assert_eq!(b.report.verdict, GateVerdict::Fail);
+    for p in &b.report.probes {
+        assert_eq!(p.tier, "failed", "{p:?}");
+        let f = p.first_difference.as_deref().unwrap_or("");
+        assert!(
+            f.contains("m0/h/server/0") && f.contains("2.4") && f.contains("2.5"),
+            "{f}"
+        );
+    }
+    let finding = b.diffs[0].probes[0]
+        .findings
+        .iter()
+        .find(|f| f.segment.as_deref() == Some("m0/h/server/0"))
+        .unwrap();
+    assert_eq!(finding.check, rsh_lab::differ::Check::HeaderValues);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generalisation_rejected_with_counter_example_and_holdout() {
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    // Which members the parametric proposal trains on and holds out (deterministic split).
+    let (_, uniform, s0) = family_reference(&root.join("uniform"), None).await;
+    drop(s0);
+    let c0 = compile(std::slice::from_ref(&uniform), &config(), sys.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let p0 = c0
+        .report
+        .proposals
+        .iter()
+        .find(|p| p.kind == "parametric")
+        .unwrap()
+        .clone();
+    let path_of = |label: &str| {
+        let probe = label
+            .split('/')
+            .nth(1)
+            .unwrap()
+            .split('#')
+            .next()
+            .unwrap()
+            .to_owned();
+        (
+            probe.clone(),
+            format!("/docs/{}", probe.trim_start_matches("doc-")),
+        )
+    };
+    // (1) A held-out member is special: training agrees, the hold-out prediction fails.
+    let (held_probe, held_path) = path_of(&p0.held_out[0]);
+    let dir = root.join("held");
+    let (corpus, src, _s) = family_reference(&dir, Some(&held_path)).await;
+    let c = compile(std::slice::from_ref(&src), &config(), sys.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let p = c
+        .report
+        .proposals
+        .iter()
+        .find(|p| p.kind == "parametric")
+        .unwrap();
+    assert!(!p.accepted);
+    assert!(
+        p.reason.starts_with("held-out") && p.reason.contains(&held_probe),
+        "{}",
+        p.reason
+    );
+    // Rejected members fall back to exact routes and still reproduce.
+    let tier = |c: &rsh_lab::compiler::Compiled, p: &str| {
+        c.report
+            .probes
+            .iter()
+            .find(|x| x.probe == p)
+            .map(|x| x.tier.clone())
+            .unwrap()
+    };
+    assert_eq!(tier(&c, &held_probe), "exact");
+    let out = dir.join("bundle");
+    write_bundle(&c, &out).unwrap();
+    let b = build(
+        &out,
+        std::slice::from_ref(&src),
+        &build_opts(&corpus, &dir.join("replica")),
+        sys.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        b.report.verdict,
+        GateVerdict::Pass,
+        "{:#?}",
+        b.report.probes
+    );
+    // (2) A trained member is special: the counter-example names both members and the byte.
+    let (trained_probe, trained_path) = path_of(&p0.trained[p0.trained.len() - 1]);
+    let dir = root.join("trained");
+    let (_, src, _s2) = family_reference(&dir, Some(&trained_path)).await;
+    let c = compile(std::slice::from_ref(&src), &config(), sys.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let p = c
+        .report
+        .proposals
+        .iter()
+        .find(|p| p.kind == "parametric")
+        .unwrap();
+    assert!(!p.accepted);
+    assert!(
+        p.reason.contains(&trained_probe) && p.reason.contains("first differing byte"),
+        "{}",
+        p.reason
+    );
+    assert_eq!(tier(&c, &trained_probe), "exact");
+}
+
+const FLOW: &str = r#"  - id: account-anon
+    steps:
+      - send: 'GET /account HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: idle, idle_ms: 150, timeout_ms: 3000 }
+      - close: { mode: fin }
+  - id: login-then-account
+    steps:
+      - send: 'POST /login HTTP/1.1\r\nHost: {{target.host}}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 22\r\n\r\nuser=alice&pass=secret'
+      - recv: { until: idle, idle_ms: 150, timeout_ms: 3000 }
+      - send: 'GET /account HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: idle, idle_ms: 150, timeout_ms: 3000 }
+      - close: { mode: fin }
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stateful_login_flow_compiled_and_replayed() {
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let env = ShiftEnv::new();
+    let corpus = common::write_set(root, "flow", FLOW);
+    let s = common::start_login(env.clone()).await;
+    let t = common::write_target(root, "login", "A", s.addr, "web-l01");
+    let dirs = vec![
+        cap(
+            root,
+            &corpus,
+            &t,
+            ConditionKind::Immediate,
+            "immediate",
+            5,
+            env.clone(),
+        )
+        .await,
+    ];
+    let an = analyze(&Captures::load(&dirs).unwrap(), &AnalyzeOptions::default()).unwrap();
+    assert!(an.verdict.ok, "{:#?}", an.issues);
+    assert!(
+        an.fields.iter().any(|f| matches!(
+            &f.class,
+            rsh_lab::analysis::model::FieldClass::State {
+                source: rsh_lab::analysis::model::StateSource::Echo { .. }
+            }
+        )),
+        "{:#?}",
+        an.fields
+    );
+    let path = root.join("analysis.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&an).unwrap()).unwrap();
+    let src = Source::load(&path, &dirs).unwrap();
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let c = compile(std::slice::from_ref(&src), &config(), sys.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        c.files.contains_key("flows/session.yaml"),
+        "{:?}",
+        c.files.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        c.report.flows.iter().any(|f| f.kind == "issued-value"),
+        "{:#?}",
+        c.report.flows
+    );
+    assert!(
+        c.report.flows.iter().any(|f| f.kind == "history"),
+        "{:#?}",
+        c.report.flows
+    );
+    let out = root.join("bundle");
+    write_bundle(&c, &out).unwrap();
+    let b = build(
+        &out,
+        std::slice::from_ref(&src),
+        &build_opts(&corpus, &root.join("replica")),
+        sys,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        b.report.verdict,
+        GateVerdict::Pass,
+        "{:#?}\n{:#?}",
+        b.report,
+        b.diffs.iter().map(|d| &d.probes).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provenance_covers_every_byte_and_explain_is_correct() {
+    use rsh_lab::compiler::provenance::{SpanKind, explain, verify};
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let env = ShiftEnv::new();
+    let (_, src) = demo_reference(root, env.clone()).await;
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let c = compile(std::slice::from_ref(&src), &config(), sys)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let rx_of = |rr: &rsh_lab::compiler::provenance::RunRef| {
+        src.captures
+            .runs
+            .iter()
+            .find(|r| r.run.run == rr.run)
+            .map(|r| r.rx.clone())
+    };
+    let blobs: std::collections::BTreeMap<String, Vec<u8>> = c
+        .files
+        .iter()
+        .filter_map(|(k, v)| k.strip_prefix("blobs/").map(|s| (s.to_owned(), v.to_vec())))
+        .collect();
+    verify(&c.provenance, &c.routes, &blobs, &rx_of).unwrap();
+    for rp in &c.provenance.routes {
+        let rx = rx_of(&rp.exemplar).unwrap();
+        let total: usize = rp.wire.iter().map(|s| s.len).sum();
+        // Spans tile the response and map to one contiguous range of the exemplar.
+        assert_eq!(
+            rp.wire.first().unwrap().rx[1] - rp.wire.first().unwrap().rx[0],
+            rp.wire[0].len
+        );
+        assert_eq!(
+            rp.wire.last().unwrap().rx[1] - rp.wire.first().unwrap().rx[0],
+            total
+        );
+        for off in (0..total).step_by(7).chain([total - 1]) {
+            let s = rp
+                .wire
+                .iter()
+                .find(|s| off >= s.off && off < s.off + s.len)
+                .unwrap();
+            let text = explain(&c.provenance, &rp.route, off, Some(&rx)).unwrap();
+            let at = s.rx[0] + (off - s.off);
+            assert!(text.contains(&format!("rx byte {at}")), "{text}");
+            assert!(text.contains(&format!("0x{:02x}", rx[at])), "{text}");
+            match &s.kind {
+                SpanKind::Literal { .. } => assert!(text.contains("literal"), "{text}"),
+                SpanKind::Field { expr, .. } => {
+                    assert!(text.contains(&format!("${{{expr}}}")), "{text}")
+                }
+                SpanKind::Computed { what } => assert!(text.contains(what.as_str()), "{text}"),
+            }
+        }
+        assert!(explain(&c.provenance, &rp.route, total, Some(&rx)).is_err());
+    }
+    // The date of the root route is a generator; a byte of `Server:` is a literal.
+    let root_route = c
+        .provenance
+        .routes
+        .iter()
+        .find(|r| r.route.contains("get-root"))
+        .unwrap();
+    assert!(root_route.wire.iter().any(|s| matches!(&s.kind, SpanKind::Field { class, .. } if class.contains("time") || class.contains("clock"))), "{:#?}", root_route.wire);
+    // A gap in the sidecar is caught.
+    let mut broken = c.provenance.clone();
+    broken.routes[0].wire.remove(1);
+    assert!(verify(&broken, &c.routes, &blobs, &rx_of).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leftover_reference_literal_fails_the_compile() {
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let env = ShiftEnv::new();
+    // The reference names its configured host (the target's `host:`) although the request says
+    // `localhost` (compiled to a persona fact), and carries its node name base64-encoded in a
+    // cookie, which the analysis does not bind: a literal that must not survive.
+    let corpus = common::write_set(
+        root,
+        "leak",
+        "  - id: root\n    steps:\n      - send: 'GET / HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n'\n      - recv: { until: close, timeout_ms: 5000 }\n",
+    );
+    let s = common::start_canonical(env.clone(), "www.example.test", "web-c01").await;
+    let t = common::write_target(root, "canonical", "A", s.addr, "web-c01");
+    let dirs = vec![
+        cap(
+            root,
+            &corpus,
+            &t,
+            ConditionKind::Immediate,
+            "immediate",
+            4,
+            env.clone(),
+        )
+        .await,
+    ];
+    let an = analyze(&Captures::load(&dirs).unwrap(), &AnalyzeOptions::default()).unwrap();
+    assert!(an.verdict.ok, "{:#?}", an.issues);
+    let path = root.join("analysis.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&an).unwrap()).unwrap();
+    let src = Source::load(&path, &dirs).unwrap();
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    match compile(std::slice::from_ref(&src), &config(), sys.clone()).await {
+        Err(rsh_lab::compiler::CompileError::Leftover(hits)) => {
+            assert!(
+                hits.iter().any(|h| h.file == "routes/compiled.yaml"
+                    && h.what == "persona fact hostname (Base64)"),
+                "{hits:#?}"
+            );
+            // The canonical host became a fact reference, not a literal.
+            assert!(hits.iter().all(|h| h.what != "target host"), "{hits:#?}");
+            // The report names what the value is, never the value.
+            assert!(
+                hits.iter()
+                    .all(|h| !h.what.contains("web-c01") && !h.what.contains("d2Vi"))
+            );
+        }
+        Err(e) => panic!("{e}"),
+        Ok(c) => panic!(
+            "a literal host name survived:\n{}",
+            String::from_utf8_lossy(&c.files["routes/compiled.yaml"])
+        ),
+    }
+    // An explicit allowance lets it through.
+    let mut cfg = config();
+    cfg.allow_literals = vec!["d2ViLWMwMQ==".into()];
+    let c = compile(std::slice::from_ref(&src), &cfg, sys)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let routes = String::from_utf8_lossy(&c.files["routes/compiled.yaml"]).into_owned();
+    assert!(
+        routes.contains("fact: canonical_host") && !routes.contains("www.example.test"),
+        "{routes}"
+    );
+    assert!(
+        c.report
+            .required_facts
+            .iter()
+            .any(|f| f.path == "canonical_host"),
+        "{:?}",
+        c.report.required_facts
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn learn_adds_routes_without_breaking_others() {
+    use rsh_lab::compiler::learn::learn;
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let env = ShiftEnv::new();
+    let (demo_corpus, demo) = demo_reference(&root.join("demo"), env.clone()).await;
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let c = compile(std::slice::from_ref(&demo), &config(), sys.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let out = root.join("bundle");
+    write_bundle(&c, &out).unwrap();
+    let before = c.routes.len();
+    let (family_corpus, family, _s) = family_reference(&root.join("family"), None).await;
+    let (c2, report) = learn(&out, vec![family.clone()], None, sys.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(report.added_sources, vec!["family".to_owned()]);
+    assert!(
+        report.removed.is_empty() && report.changed.is_empty(),
+        "{report:#?}"
+    );
+    assert_eq!(report.unchanged, before);
+    assert!(!report.generalised.is_empty() || !report.added.is_empty());
+    assert_eq!(
+        c2.routes.len(),
+        before + report.added.len() + report.generalised.len()
+    );
+    assert_ne!(report.old_digest, report.new_digest);
+    let out2 = root.join("bundle2");
+    write_bundle(&c2, &out2).unwrap();
+    // The gate over the whole corpus: both sets.
+    let mut o = build_opts(&demo_corpus, &root.join("replica"));
+    o.corpora.push(family_corpus);
+    let b = build(&out2, &[demo, family], &o, sys).await.unwrap();
+    assert_eq!(b.report.verdict, GateVerdict::Pass, "{:#?}", b.report);
+    assert_eq!(b.report.sets.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drift_detects_each_change_class() {
+    use common::FamilyMode;
+    use rsh_lab::compiler::drift::{DriftClass, drift};
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let (corpus, src, s0) = family_reference(root, None).await;
+    drop(s0);
+    let opts = rsh_lab::differ::DiffOptions {
+        timing_alpha: 0.001,
+        ..Default::default()
+    };
+    let fresh = |mode: FamilyMode, label: &'static str| {
+        let corpus = corpus.clone();
+        async move {
+            let env = ShiftEnv::new();
+            let s = common::start_family_mode(env.clone(), None, mode).await;
+            let t = common::write_target(root, &format!("family-{label}"), "A", s.addr, "web-f01");
+            let d = cap(
+                root,
+                &corpus,
+                &t,
+                ConditionKind::Immediate,
+                label,
+                3,
+                env.clone(),
+            )
+            .await;
+            Captures::load(&[d]).unwrap()
+        }
+    };
+    let same = drift(&src, &fresh(FamilyMode::Normal, "same").await, &opts);
+    assert!(same.is_clean(), "{:#?}", same.items);
+    assert_eq!(same.unchanged, same.compared);
+    let classes = |r: &rsh_lab::compiler::drift::DriftReport, probe: &str| {
+        r.probes
+            .iter()
+            .find(|p| p.probe == probe)
+            .and_then(|p| p.class)
+    };
+    let content = drift(
+        &src,
+        &fresh(FamilyMode::ContentChange, "content").await,
+        &opts,
+    );
+    assert_eq!(
+        classes(&content, "doc-alpha"),
+        Some(DriftClass::ContentChange),
+        "{:#?}",
+        content.items
+    );
+    assert_eq!(classes(&content, "miss-git"), None, "{:#?}", content.items);
+    let vary = drift(&src, &fresh(FamilyMode::RandomEtag, "vary").await, &opts);
+    assert_eq!(
+        classes(&vary, "doc-alpha"),
+        Some(DriftClass::NewVariability),
+        "{:#?}",
+        vary.items
+    );
+    assert!(
+        vary.items
+            .iter()
+            .any(|i| i.segment.as_deref().is_some_and(|s| s.contains("etag")))
+    );
+    let behaviour = drift(&src, &fresh(FamilyMode::HeaderOrder, "order").await, &opts);
+    assert_eq!(
+        classes(&behaviour, "miss-git"),
+        Some(DriftClass::BehaviouralChange),
+        "{:#?}",
+        behaviour.items
+    );
+    let md = rsh_lab::compiler::drift::markdown(&behaviour);
+    assert!(md.contains("behavioural-change"));
+}

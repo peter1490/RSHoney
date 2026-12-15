@@ -1,6 +1,8 @@
-//! Docker smoke test: two `nginx:alpine` containers as reference and candidate; capture,
-//! analyse, diff, and curl tool parity. Skips when Docker or the image is not available
-//! locally (never pulls).
+//! Docker tests with real nginx: (1) two `nginx:alpine` containers as reference and candidate;
+//! capture, analyse, diff, curl tool parity; (2) compile a bundle from captures of a real nginx
+//! container and gate the in-process replica against them. Both skip when Docker or the image
+//! is not available locally (never pull). Containers and networks are prefixed `rsh-lab` and
+//! removed afterwards.
 
 use std::process::Command;
 use std::sync::Arc;
@@ -43,6 +45,10 @@ impl Drop for Stack {
 }
 
 fn start_nginx(stack: &mut Stack, role: &str, sfx: &str) -> Option<(String, u16)> {
+    start_image(stack, role, sfx, IMAGE)
+}
+
+fn start_image(stack: &mut Stack, role: &str, sfx: &str, image: &str) -> Option<(String, u16)> {
     let name = format!("rsh-lab-nginx-{role}-{sfx}");
     docker(&[
         "run",
@@ -56,7 +62,7 @@ fn start_nginx(stack: &mut Stack, role: &str, sfx: &str) -> Option<(String, u16)
         "127.0.0.1::80",
         "--memory",
         "64m",
-        IMAGE,
+        image,
     ])?;
     stack.containers.push(name.clone());
     let port = docker(&["port", &name, "80/tcp"])?;
@@ -232,4 +238,173 @@ probes:
     );
     assert!(lines.iter().any(|l| l == "Date: <imf-date>"), "{lines:#?}");
     drop(stack);
+}
+
+/// The lab's pinned nginx image (lab/refs/nginx-1.30.9), else `nginx:alpine`; local only.
+const LAB_IMAGE: &str =
+    "nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce";
+
+const COMPILE_SET: &str = r#"set: nginx-compile
+version: 1
+defaults: { transport: tcp, service: http }
+probes:
+  - id: get-root
+    tags: [baseline]
+    steps:
+      - send: 'GET / HTTP/1.1\r\nHost: {{target.host}}\r\nConnection: close\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: get-random
+    tags: ["class:random-path"]
+    steps:
+      - send: 'GET /{{rand.alnum:12}} HTTP/1.1\r\nHost: {{target.host}}\r\nConnection: close\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: miss-admin
+    tags: ["class:unknown-path"]
+    steps:
+      - send: 'GET /admin/login.php HTTP/1.1\r\nHost: {{target.host}}\r\nConnection: close\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: miss-backup
+    tags: ["class:unknown-path"]
+    steps:
+      - send: 'GET /backup.zip HTTP/1.1\r\nHost: {{target.host}}\r\nConnection: close\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: miss-git
+    tags: ["class:unknown-path"]
+    steps:
+      - send: 'GET /.git/HEAD HTTP/1.1\r\nHost: {{target.host}}\r\nConnection: close\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: keep-alive-two
+    steps:
+      - send: 'GET / HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: idle, idle_ms: 200, timeout_ms: 5000 }
+      - send: 'GET /nope HTTP/1.1\r\nHost: {{target.host}}\r\nConnection: close\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: head-root
+    steps:
+      - send: 'HEAD / HTTP/1.1\r\nHost: {{target.host}}\r\nConnection: close\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: host-port-invalid
+    tags: [malformed]
+    steps:
+      - send: 'GET / HTTP/1.1\r\nHost: {{target.host}}:abc\r\nConnection: close\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: bad-version
+    tags: [malformed]
+    steps:
+      - send: 'GET / HTTP/9.9\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: unknown-method
+    tags: [malformed]
+    steps:
+      - send: 'BREW / HTTP/1.1\r\nHost: {{target.host}}\r\nConnection: close\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nginx_compiled_bundle_passes_the_gate() {
+    use rsh_lab::compiler::build::{BuildOptions, build};
+    use rsh_lab::compiler::{CompilerConfig, Source, compile, write_bundle};
+    use rsh_lab::score::GateVerdict;
+    if docker(&["info", "--format", "{{.ServerVersion}}"]).is_none() {
+        eprintln!("SKIP: docker not available");
+        return;
+    }
+    let image = [LAB_IMAGE, IMAGE]
+        .into_iter()
+        .find(|i| docker(&["image", "inspect", "--format", "{{.Id}}", i]).is_some());
+    let Some(image) = image else {
+        eprintln!("SKIP: neither {LAB_IMAGE} nor {IMAGE} is present locally");
+        return;
+    };
+    let sfx = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    );
+    let mut stack = Stack {
+        net: format!("rsh-lab-compile-{sfx}"),
+        containers: Vec::new(),
+    };
+    if docker(&["network", "create", &stack.net]).is_none() {
+        eprintln!("SKIP: cannot create a docker network");
+        return;
+    }
+    let (_, port) = start_image(&mut stack, "cref", &sfx, image).expect("start reference");
+    assert!(wait_ready(port).await, "nginx not ready");
+    let tmp = tempfile::tempdir().unwrap();
+    let root_buf = tmp.path().to_path_buf();
+    let root = root_buf.as_path();
+    // RSH_LAB_KEEP keeps the directory for inspection; otherwise it is removed at the end.
+    let _tmp = if std::env::var_os("RSH_LAB_KEEP").is_some() {
+        eprintln!("kept {}", root.display());
+        let _ = tmp.keep();
+        None
+    } else {
+        Some(tmp)
+    };
+    let set_dir = root.join("corpus/nginx-compile");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    std::fs::write(set_dir.join("probes.yaml"), COMPILE_SET).unwrap();
+    let tdir = root.join("refs/nginx");
+    std::fs::create_dir_all(&tdir).unwrap();
+    std::fs::write(
+        tdir.join("target.yaml"),
+        format!("ref: nginx-docker\nvariant: A\nhost: localhost\nproduct: {{ vendor: F5, name: nginx, version: \"{image}\", build: docker }}\nservices:\n  http: \"127.0.0.1:{port}\"\n"),
+    )
+    .unwrap();
+    let set = load_set(&set_dir).unwrap();
+    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let t = load_target(&tdir).unwrap();
+    let mut opts = CaptureOptions::new(Condition {
+        kind: ConditionKind::Immediate,
+        label: "reference".into(),
+        note: None,
+    });
+    opts.reps = 6;
+    let dir = capture(&set, &t, &opts, env.clone(), &root.join("captures"))
+        .await
+        .unwrap();
+    // The reference is no longer needed: the replica is gated against its captures.
+    drop(stack);
+    let caps = Captures::load(std::slice::from_ref(&dir)).unwrap();
+    let an = analyze(&caps, &AnalyzeOptions::default()).unwrap();
+    assert!(an.verdict.ok, "{:#?}", an.issues);
+    let apath = root.join("analysis.json");
+    std::fs::write(&apath, serde_json::to_vec_pretty(&an).unwrap()).unwrap();
+    let src = Source::load(&apath, std::slice::from_ref(&dir)).unwrap();
+    let c = compile(
+        std::slice::from_ref(&src),
+        &CompilerConfig::default(),
+        env.clone(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{e}"));
+    let class = c.report.proposals.iter().find(|p| p.kind == "class");
+    assert!(
+        class.is_some_and(|p| p.accepted),
+        "{:#?}",
+        c.report.proposals
+    );
+    let out = root.join("bundle");
+    write_bundle(&c, &out).unwrap();
+    let mut bo = BuildOptions::new(vec![set_dir.clone()], root.join("replica"));
+    bo.diff.timing_alpha = 0.001;
+    let b = build(&out, std::slice::from_ref(&src), &bo, env)
+        .await
+        .unwrap();
+    assert_eq!(
+        b.report.verdict,
+        GateVerdict::Pass,
+        "{:#?}\n{:#?}",
+        b.report,
+        b.diffs.iter().map(|d| &d.timing).collect::<Vec<_>>()
+    );
+    assert!(
+        b.report.probes.iter().all(|p| p.tier != "failed"),
+        "{:#?}",
+        b.report.probes
+    );
 }

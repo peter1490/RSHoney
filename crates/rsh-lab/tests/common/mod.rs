@@ -218,3 +218,237 @@ pub fn write_target(
     .unwrap();
     dir
 }
+
+fn response(status: &str, date: &str, extra: &str, body: &str, close: bool) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nDate: {date}\r\nServer: lab-demo/2.4\r\n{extra}Content-Type: text/html\r\nContent-Length: {}\r\n{}\r\n{body}",
+        body.len(),
+        if close { "Connection: close\r\n" } else { "" }
+    )
+}
+
+/// Reads one request (head plus `Content-Length` body); `None` at EOF.
+async fn read_request(
+    sock: &mut tokio::net::TcpStream,
+    buf: &mut Vec<u8>,
+) -> Option<(String, String, String)> {
+    let mut tmp = [0u8; 2048];
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            while buf.len() < end + 4 + len {
+                match sock.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+            }
+            let body = String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).into_owned();
+            buf.drain(..end + 4 + len);
+            let mut it = head.split(' ');
+            let method = it.next().unwrap_or("").to_owned();
+            let path = it.next().unwrap_or("/").to_owned();
+            return Some((method, path, body));
+        }
+        if buf.len() > 64 * 1024 {
+            return None;
+        }
+        match sock.read(&mut tmp).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+}
+
+/// Deliberate changes of the family server, for drift.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FamilyMode {
+    #[default]
+    Normal,
+    /// Documents say `Doc` instead of `Document` (consistently).
+    ContentChange,
+    /// The constant `ETag` becomes random per response.
+    RandomEtag,
+    /// `Server` moves after `Content-Type` (header order).
+    HeaderOrder,
+}
+
+/// A server with path families: `/docs/<name>` documents, everything else a 404 that reflects
+/// the path, and optionally one path treated specially (403) inside the `/docs/` family.
+/// One response per connection, then FIN.
+pub async fn start_family(env: Arc<ShiftEnv>, special: Option<String>) -> Server {
+    start_family_mode(env, special, FamilyMode::Normal).await
+}
+
+/// [`start_family`] with a drift mode.
+pub async fn start_family_mode(
+    env: Arc<ShiftEnv>,
+    special: Option<String>,
+    mode: FamilyMode,
+) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let env = env.clone();
+            let special = special.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let Some((_, path, _)) = read_request(&mut sock, &mut buf).await else {
+                    return;
+                };
+                tokio::time::sleep(Duration::from_micros(1_500)).await;
+                let date = http_date(env.now());
+                let etag = if mode == FamilyMode::RandomEtag {
+                    let mut r = [0u8; 8];
+                    env.fill_random(&mut r);
+                    hex(&r, false)
+                } else {
+                    "5f3a9c0d1e2b4a67".to_owned()
+                };
+                let (status, body) = if special.as_deref() == Some(path.as_str()) {
+                    ("403 Forbidden", "<h1>Forbidden</h1>\n".to_owned())
+                } else if let Some(name) = path.strip_prefix("/docs/") {
+                    let word = if mode == FamilyMode::ContentChange {
+                        "Doc"
+                    } else {
+                        "Document"
+                    };
+                    ("200 OK", format!("<h1>{word} {name}</h1>\n"))
+                } else {
+                    (
+                        "404 Not Found",
+                        format!("<p>The requested URL {path} was not found on this server.</p>\n"),
+                    )
+                };
+                let resp = if mode == FamilyMode::HeaderOrder {
+                    format!(
+                        "HTTP/1.1 {status}\r\nDate: {date}\r\nETag: \"{etag}\"\r\nContent-Type: text/html\r\nServer: lab-demo/2.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    response(status, &date, &format!("ETag: \"{etag}\"\r\n"), &body, true)
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    Server { addr, task }
+}
+
+/// A keep-alive server with a login: `POST /login` issues a random session id in a cookie;
+/// `GET /account` on the same connection answers 200 with that id, otherwise 401.
+pub async fn start_login(env: Arc<ShiftEnv>) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let env = env.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut session: Option<String> = None;
+                while let Some((method, path, body)) = read_request(&mut sock, &mut buf).await {
+                    tokio::time::sleep(Duration::from_micros(1_000)).await;
+                    let date = http_date(env.now());
+                    let resp = match (method.as_str(), path.as_str()) {
+                        ("POST", "/login") if body == "user=alice&pass=secret" => {
+                            let mut sid = [0u8; 16];
+                            env.fill_random(&mut sid);
+                            let sid = hex(&sid, false);
+                            let r = response(
+                                "200 OK",
+                                &date,
+                                &format!("Set-Cookie: sid={sid}; Path=/\r\n"),
+                                "Logged in\n",
+                                false,
+                            );
+                            session = Some(sid);
+                            r
+                        }
+                        ("POST", "/login") => {
+                            response("403 Forbidden", &date, "", "Bad credentials\n", false)
+                        }
+                        ("GET", "/account") => match &session {
+                            Some(sid) => response(
+                                "200 OK",
+                                &date,
+                                "",
+                                &format!("Welcome alice, session {sid}\n"),
+                                false,
+                            ),
+                            None => {
+                                response("401 Unauthorized", &date, "", "Login required\n", false)
+                            }
+                        },
+                        _ => response("404 Not Found", &date, "", "Not found\n", false),
+                    };
+                    if sock.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    Server { addr, task }
+}
+
+/// Writes a probe set; returns its directory.
+pub fn write_set(root: &Path, set: &str, body: &str) -> PathBuf {
+    let dir = root.join("corpus").join(set);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("probes.yaml"),
+        format!(
+            "set: {set}\nversion: 1\ndefaults: {{ transport: tcp, service: http }}\nprobes:\n{body}"
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+/// A server that names its configured canonical host in every response, whatever the request
+/// says (`Link: <http://{canonical}/>`), and sets a persistence cookie carrying its node name in
+/// base64 (as some load balancers do). One response per connection, then FIN.
+pub async fn start_canonical(env: Arc<ShiftEnv>, canonical: &str, node: &str) -> Server {
+    use base64::Engine as _;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let canonical = canonical.to_owned();
+    let cookie = base64::engine::general_purpose::STANDARD.encode(node);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let env = env.clone();
+            let canonical = canonical.clone();
+            let cookie = cookie.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                if read_request(&mut sock, &mut buf).await.is_none() {
+                    return;
+                }
+                let date = http_date(env.now());
+                let extra = format!(
+                    "Link: <http://{canonical}/>; rel=\"canonical\"\r\nSet-Cookie: node={cookie}; Path=/\r\n"
+                );
+                let resp = response("200 OK", &date, &extra, "ok\n", true);
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    Server { addr, task }
+}

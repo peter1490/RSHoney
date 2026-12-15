@@ -1,9 +1,11 @@
 # rsh-lab — Golden Lab tooling
 
-`rsh-lab` makes "byte-identical" measurable (docs/03 §4, §5, §9–§11; docs/01 §4). It runs probe
+`rsh-lab` makes "byte-identical" measurable (docs/03 §4, §5, §9–§13; docs/01 §4). It runs probe
 sets against a real reference, finds which bytes vary between runs and why, and compares a
 candidate decoy against that reference: bytes, variables, connection outcome, timing and
-the verdicts of external scanners. Library plus the `rsh-lab` binary.
+the verdicts of external scanners. Its profile compiler turns classified captures into an
+rsh-profile bundle and proves the bundle by replaying the corpus against it. Library plus the
+`rsh-lab` binary.
 
 ```
 corpus (lab/corpus/<set>/*.yaml) ──capture──▶ lab/captures/<id>/   (reference, N runs per condition)
@@ -14,6 +16,8 @@ corpus (lab/corpus/<set>/*.yaml) ──capture──▶ lab/captures/<id>/   (re
 candidate decoy ──capture──▶ captures ──diff──▶ diff.json / diff.md
 reference + candidate ──tools (Docker)──────▶ tools.json
 diff.json + tools.json ──score──────────────▶ score.json (gate verdict)
+analysis.json + captures ──compile──────────▶ bundle/ (rsh-profile) + bundle/.lab/ (provenance, reports)
+bundle ──build (runtime + rsh-http on 127.0.0.1:0, replay, diff, gate)──▶ build.json
 ```
 
 ## CLI
@@ -33,10 +37,20 @@ rsh-lab diff --analysis analysis.json --candidate lab/refs/decoy --corpus lab/co
         --reps 10 --json diff.json --report diff.md
 rsh-lab tools --reference lab/refs/apache-a --candidate lab/refs/decoy --tool curl-i --out tools.json
 rsh-lab score --diff diff.json --tools tools.json --gate gate.yaml --out score.json --report score.md
+# Profile compiler.
+rsh-lab compile --analysis analysis.json --captures lab/captures/apache-a-* lab/captures/apache-b-* \
+        --config compiler.yaml --out bundles/apache --report compile.md     # --partial to drop failures
+rsh-lab build --bundle bundles/apache --corpus lab/corpus/http-core --reps 5 --json build.json --report build.md
+rsh-lab explain --bundle bundles/apache --route http-core.get-root.0 --offset 0 --offset 120
+rsh-lab coverage --bundle bundles/apache
+rsh-lab learn --bundle bundles/apache --analysis new.json --captures lab/captures/new-* --corpus lab/corpus
+rsh-lab drift --bundle bundles/apache --fresh lab/captures/apache-a-2027* --report drift.md
 ```
 
 Exit codes: 0 ok, 1 operational error, 2 usage, 3 a check failed (unclassified variability,
-any byte/variable/outcome difference or timing failure, gate not passed, lint errors).
+any byte/variable/outcome difference or timing failure, gate not passed, lint errors, a probe
+or field the compiler cannot compile, incomplete provenance, a leftover reference literal,
+drift found).
 Conditions: `immediate`, `time-shift`, `persona-variant`, `client-variant`, `state`.
 Client variants: `--tls-version 1.2`, `--alpn h2 --alpn http/1.1`, `--bind <ip>`.
 
@@ -65,7 +79,21 @@ stats::ks_two_sample(&[f64], &[f64]) -> Option<KsResult>
 tools::{ToolsConfig::load, ToolRunner, DockerToolRunner, compare_tools(..) -> ToolParityReport}
 score::score(&DiffReport, Option<&ToolParityReport>, &GateConfig) -> ScoreReport // rsh-lab/score@1
 report::{analysis_markdown, diff_markdown, tools_markdown, score_markdown}
+// profile compiler
+compiler::compile(&[Source], &CompilerConfig, Arc<dyn Env>) -> Result<Compiled, CompileError>
+compiler::write_bundle(&Compiled, out) -> Result<(), LabError>
+compiler::build::build(bundle_dir, &[Source], &BuildOptions, Arc<dyn Env>) -> Result<BuildOutcome, CompileError>
+compiler::learn::learn(bundle_dir, Vec<Source>, Option<CompilerConfig>, Arc<dyn Env>)
+    -> Result<(Compiled, LearnReport), CompileError>
+compiler::drift::drift(&Source, &Captures, &DiffOptions) -> DriftReport
+compiler::provenance::{verify(..), explain(&Provenance, route, offset, rx) -> Result<String, String>}
+compiler::coverage::coverage(..) -> Coverage
+replica::start(Arc<Runtime>, ConnPolicy, decoy_id, Arc<dyn Env>) -> io::Result<Replica>  // 127.0.0.1:0
 ```
+
+`CompileError` separates operational failures (`Lab`, `Bundle`, `Invalid` → exit 1) from
+failed checks (`Probes`, `SelfCheck`, `Provenance`, `Leftover` → exit 3), each naming the probe,
+field, route or byte offset concerned.
 
 Time and randomness come from `rsh_base::Env` (run timestamps, placeholder values, capture ids);
 interval and timeout timers use tokio time.
@@ -75,10 +103,11 @@ interval and timeout timers use tokio time.
 - **Corpus**: [`lab/corpus/FORMAT.md`](../../lab/corpus/FORMAT.md) (steps, recv modes,
   escapes, placeholders, `lab/refs/<ref>/target.yaml`).
 - **File formats** (capture directory, analysis, diff, tools, score, explanations, gate,
-  `tools.yaml`): [`FORMATS.md`](FORMATS.md). The analysis JSON is the contract with the profile
+  `tools.yaml`, compiler configuration, provenance, compile/build/learn/drift/coverage
+  reports): [`FORMATS.md`](FORMATS.md). The analysis JSON is the contract with the profile
   compiler.
 - **Tools**: [`tools/tools.yaml`](tools/tools.yaml) — `curl-i` (`curlimages/curl:8.11.1`)
-  and `nmap-sv` (`instrumentisto/nmap:7.95`, `-sV -oX -` parsed to one line per port and script).
+  and `nmap-sv` (`instrumentisto/nmap:7.98`, pinned by digest like the lab wrappers, `-sV -oX -` parsed to one line per port and script).
   Add tools by configuration; images must be pinned; argv only, no shell.
 
 ## How variability is explained
@@ -104,12 +133,96 @@ body with line number, framing, outcome), validates every extracted value agains
 runs, actual body length), and runs a two-sample Kolmogorov–Smirnov test per route class
 (`class:<x>` tag, else the probe id) on response times.
 
+## Profile compiler
+
+`compile` reads analyses with their reference captures and writes an rsh-profile bundle that
+`Bundle::load_dir` accepts. Nothing in a response is written by hand: every literal byte is
+copied from a capture, every varying byte is a generator chosen from the field's
+classification (FORMATS.md §6 has the mapping), and a classification with no generator stops
+the compile with the field and the probe named (`--partial` drops such probes and reports them).
+
+1. **Routes** are keyed on the raw method and raw target. Routes that share a key form a
+   decision list: each is guarded by request features that hold in every run of its members
+   and in no run of the routes after it, and the last is the key's default. What features
+   cannot separate is told apart by the previous route on the connection (a proven `session`
+   flow state); otherwise the smaller route is dropped and reported with its twin. Features
+   holding a reference-specific value are never used. Raw TCP to a TLS port and probes without
+   a `recv` step are skipped (not measured).
+2. **Flows**: a value issued in one response and echoed in a later request or response
+   compiles to a flow variable set by the issuing route. Sequences that look stateful but are
+   not proven are listed under `unproven`.
+3. **Self-check**: each compiled route is rendered by the real `Runtime` for every member run
+   and must pass the differ before the bundle is written.
+4. **Generalisation**: class rules for `class:<x>` families and parametric routes for probes
+   that differ in one path segment are trained on part of the family and must predict the
+   held-out members through the runtime and the differ, then reproduce every member.
+   Rejected proposals keep exact routes and report a counter-example.
+5. **Provenance** (`.lab/provenance.json`) maps every byte of every route and blob to a capture,
+   a run and a byte range. Compile fails if any byte is uncovered. `explain` prints the origin
+   of a byte offset.
+6. **Persona separation**: persona values become `facts.*` references, the required facts are
+   listed, and the reference's values go to `.lab/persona-illustrative.yaml` (lab replays only).
+   Compile fails if a reference-specific literal survives (host names, addresses, vhost, SNI,
+   fact values in six encodings, certificate DER).
+7. **build** loads the bundle with the real loader, serves it with the real `Runtime` behind
+   the real rsh-http engine on an ephemeral loopback port, replays the corpus with the capture
+   rig, and runs the existing differ and gate. The per-probe report gives the tier (exact,
+   parametric, class, failed) and the first differing byte of each failure. Before the replay it
+   measures the replica's own floor latency (median of 32 exchanges) and subtracts it from
+   planned delays.
+8. **learn** recompiles from the recorded sources plus new captures and reports routes added,
+   removed, changed and generalised; with `--corpus` it re-runs the gate over the whole corpus.
+   **drift** diffs fresh reference captures against the bundle's sources and classifies every
+   change as content change, new variability, or behavioural change.
+
+### What a passing build gate proves
+
+- For every TCP HTTP probe in the replayed corpus, the bundle served by the production
+  runtime and engine produces responses whose bytes match the reference after the analysis'
+  normalisation: status line, header names, order, casing and values, body, framing, and
+  connection outcome. Every generated value is validated against its class (date format and
+  offset, alphabet and length, counter monotonicity, randomness across runs, computed lengths).
+- Per route class, response times are not distinguishable from the reference by a
+  two-sample Kolmogorov–Smirnov test at `--timing-alpha`.
+- The bundle loads with `Bundle::load_dir` and has complete provenance and no leftover
+  reference literal.
+
+### What it does not prove
+
+- Anything about requests the corpus does not contain, beyond what generalisation validated on
+  held-out members. Class and parametric rules are evidence for their family, not a proof.
+- TLS, TCP/TLS/HTTP fingerprints, external tool verdicts, detectors and cross-protocol
+  consistency: reported `not measured` and waived for this gate.
+- Behaviour with the decoy's real persona: the replay uses the illustrative persona unless
+  `--persona` is given.
+- Timing: one KS test per class without multiple-comparison correction, so with many classes
+  a false failure is likely at the default 0.05 (tests use 0.001). Latency was captured
+  client-side, so the lab's loopback round trip is part of the compiled distribution.
+- Behaviour under load, after long uptime, or across connections beyond the proven flows.
+- Requests with a known key but unseen headers: they get the key's default route (the last of
+  its decision list), which is the reference's answer to *some* request with that key.
+- Connection policy beyond the keep-alive idle timeout: other limits and timeouts are the
+  engine's defaults, not the product's.
+
 ## Verified against a real system vs not
 
 - Verified: capture/analysis/diff/tool parity against `nginx:alpine` 1.31.11 in Docker
   (`tests/docker_nginx.rs`): every field classified, a second container passes the diff, curl
   output identical after normalisation. TCP/TLS/STARTTLS/UDP rig behaviour against local
   servers (`tests/rig.rs`), including FIN, RST, client close, timeouts.
+- Compiler, verified: `tests/docker_nginx.rs` compiles a bundle from captures of a real
+  `nginx:1.30.9-alpine` container (exact routes, a class rule accepted by hold-out, HEAD,
+  malformed requests, keep-alive) and the build gate passes against it; the lab reference
+  `nginx-1.30.9` (corpus `http-core` v1, variant A, 5 runs) was compiled and gated through
+  the CLI on 2026-12-15: of 176 probes, 147 compiled (139 exact, 8 by an accepted `webdav`
+  class rule), 19 skipped (TLS, no `recv` step), 10 failed at compile with a reason (6
+  absolute/authority-form targets holding `{{target.host}}`, the 120-request pipeline, a HEAD
+  inside a pipeline, a multipart range boundary, and an answer before the request body). The
+  replay (157 TCP probes) gave byte parity 148/157: 8 of the 9 byte failures had not compiled,
+  the ninth was `post-expect-100` (compiled at that run, rejected by the compiler since), and
+  `pipeline-120` matched although its compile was refused. 106 of 107 timing classes passed
+  (`range` failed, p = 1.6e-5, candidate median 1080 µs vs 815 µs); the gate therefore
+  failed, as it must for a partial bundle. The other compiler tests use synthetic servers in `tests/common`.
 - Not verified: the image tags in `tools/tools.yaml` (chosen offline; pull and pin by digest
   before use); nmap XML parsing is tested on a hand-written report only; KS thresholds and
   the 120 s window for constant dates are engineering choices; the end-to-end test servers
@@ -130,3 +243,17 @@ runs, actual body length), and runs a two-sample Kolmogorov–Smirnov test per r
   Linux with `host-gateway`); targets bound to 127.0.0.1 on Linux need `--network`.
 - `curl-i` normalisation replaces IMF dates and tokens of ≥ 16 characters; counters in headers
   need a per-target rule.
+- Compiler: no layers (docs/03 §4.4 c); no generator for enumerated values, variable-length
+  random values, binary random bytes, or history-conditioned values without a proven
+  setter; `{{target.host}}` in an absolute-form or authority-form target has no route form;
+  responses that depend on a request count (nginx `keepalive_requests`) or on a client half
+  close are not expressible; a HEAD answer inside a pipeline is not segmented as such; the
+  connection policy holds only the keep-alive idle timeout; latency includes the lab's
+  loopback round trip.
+- Corpus format v1 limits the compiler: no variables captured from an earlier response, no
+  persona-fact placeholders (probes that send the reference's own values cannot be
+  discriminated without leaking them), no computed lengths, no marker for probes that need a
+  fresh server.
+- Persona variants that serve different site content (lab `nginx-1.30.9` B) cannot be analysed
+  together with A: the differing bodies are content, not facts. Compile from one variant; a
+  content pack per persona is outside this crate.
