@@ -1,0 +1,84 @@
+//! Shared test support: rsh-core's own sample events (read-only include) and helpers.
+#![allow(dead_code)]
+
+#[path = "../../../rsh-core/tests/common/mod.rs"]
+pub mod core_common;
+
+use rsh_core::Event;
+
+/// The clear password inside rsh-core's credential sample.
+pub const SAMPLE_PASSWORD: &str = "Northwind2023!";
+
+/// rsh-core's sample events, one per dataset.
+pub fn samples() -> Vec<Event> {
+    core_common::sample_events()
+}
+
+/// The JSON schema validator of rsh-core events.
+pub fn schema() -> jsonschema::Validator {
+    jsonschema::validator_for(&rsh_core::schema::event_schema()).expect("schema compiles")
+}
+
+/// Errors of `ev` against the schema.
+pub fn schema_errors(v: &jsonschema::Validator, ev: &Event) -> Vec<String> {
+    let value = serde_json::to_value(ev).expect("event serialises");
+    v.iter_errors(&value)
+        .map(|e| format!("{} at {}", e, e.instance_path()))
+        .collect()
+}
+
+/// Whether `needle` occurs in `hay`.
+pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use rsh_base::TestEnv;
+use rsh_core::event::SessionBlock;
+use rsh_core::ids::{DecoyId, SessionId};
+use rsh_core::{Dataset, Timestamp};
+use rsh_workers::harness::TEST_START_UNIX_SECS;
+
+/// A deterministic test environment at the harness start time.
+pub fn test_env(seed: u64) -> Arc<TestEnv> {
+    Arc::new(TestEnv::new(TEST_START_UNIX_SECS, seed))
+}
+
+/// A fresh session identifier.
+pub fn session_id(env: &TestEnv) -> String {
+    SessionId::generate(env).to_string()
+}
+
+/// A fresh decoy identifier.
+pub fn decoy_id(env: &TestEnv) -> String {
+    DecoyId::generate(env).to_string()
+}
+
+/// rsh-core's sample of `ds`.
+pub fn sample(ds: Dataset) -> Event {
+    samples()
+        .into_iter()
+        .find(|e| e.dataset() == ds)
+        .expect("a sample per dataset")
+}
+
+/// `secs` after the harness start time.
+pub fn at(secs: i64) -> Timestamp {
+    Timestamp::from_unix_seconds(i64::try_from(TEST_START_UNIX_SECS).unwrap() + secs).unwrap()
+}
+
+/// `ev` re-addressed: session, source, decoy, time and a unique event id.
+pub fn readdress(mut ev: Event, sid: &str, ip: &str, decoy: &str, secs: i64, n: u64) -> Event {
+    ev.rshoney.session = Some(SessionBlock {
+        id: Some(sid.to_owned()),
+        ..Default::default()
+    });
+    let src = ev.source.get_or_insert_with(Default::default);
+    src.ip = Some(ip.parse::<IpAddr>().unwrap());
+    ev.decoy_mut().id = Some(decoy.to_owned());
+    ev.timestamp = at(secs);
+    ev.event.id = Some(format!("{n:032x}"));
+    ev
+}
