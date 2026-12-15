@@ -1,0 +1,151 @@
+{
+  "//": "UNVERIFIED — not captured from a reference system. Synthetic actors and campaigns for the actors and overview tests: documentation addresses (RFC 5737), invented products, tools and vulnerability identifiers (CVE-2099-*).",
+  "actors": [
+    {
+      "name": "Edge sprayer",
+      "cohesion": 0.82,
+      "sources": [
+        {
+          "source": "ip:203.0.113.10",
+          "first_seen": "2025-12-30T08:00:00Z",
+          "last_seen": "2025-12-31T22:00:00Z",
+          "class": "exploit_sprayer",
+          "addresses": ["203.0.113.10"],
+          "networks": ["203.0.113.0/24"],
+          "autonomous_systems": [64500],
+          "hosting": ["example-hosting"],
+          "fingerprints": [{"kind": "tls_client", "value": "fp-tls-0001"}],
+          "tools": ["example-scanner/1.0"],
+          "decoys": ["edge-vpn-1"],
+          "products": ["ExampleGate VPN"],
+          "vulns": ["CVE-2099-0001"],
+          "techniques": ["T1190"],
+          "sessions": 12
+        },
+        {
+          "source": "ip:203.0.113.11",
+          "first_seen": "2025-12-31T01:00:00Z",
+          "last_seen": "2025-12-31T23:00:00Z",
+          "class": "exploit_sprayer",
+          "addresses": ["203.0.113.11"],
+          "networks": ["203.0.113.0/24"],
+          "autonomous_systems": [64500],
+          "fingerprints": [{"kind": "tls_client", "value": "fp-tls-0001"}],
+          "tools": ["example-scanner/1.0"],
+          "decoys": ["edge-vpn-1", "edge-vpn-2"],
+          "products": ["ExampleGate VPN"],
+          "vulns": ["CVE-2099-0001"],
+          "techniques": ["T1190"],
+          "sessions": 7
+        }
+      ]
+    },
+    {
+      "cohesion": 0.4,
+      "review_required": true,
+      "sources": [
+        {
+          "source": "ip:198.51.100.20",
+          "first_seen": "2025-12-29T10:00:00Z",
+          "last_seen": "2025-12-31T12:00:00Z",
+          "class": "commodity_bot",
+          "addresses": ["198.51.100.20"],
+          "tools": ["example-bot"],
+          "decoys": ["mail-1"],
+          "products": ["ExampleMail"],
+          "vulns": ["CVE-2099-0002"],
+          "sessions": 30
+        }
+      ]
+    },
+    {
+      "name": "Hands on keyboard",
+      "sources": [
+        {
+          "source": "ip:192.0.2.30",
+          "first_seen": "2025-12-31T18:00:00Z",
+          "last_seen": "2025-12-31T23:30:00Z",
+          "class": "hands_on_operator",
+          "addresses": ["192.0.2.30"],
+          "fingerprints": [{"kind": "ssh_client", "value": "fp-ssh-0042"}],
+          "decoys": ["jump-1"],
+          "products": ["ExampleSSH"],
+          "techniques": ["T1078", "T1059"],
+          "honeytokens_taken": ["hny-aws-key-1"],
+          "honeytokens_used": ["hny-aws-key-1"],
+          "intel_refs": ["intel-note-7"],
+          "sessions": 3
+        },
+        {
+          "source": "ip:192.0.2.31",
+          "first_seen": "2025-12-31T19:00:00Z",
+          "last_seen": "2025-12-31T21:00:00Z",
+          "class": "hands_on_operator",
+          "addresses": ["192.0.2.31"],
+          "fingerprints": [{"kind": "ssh_client", "value": "fp-ssh-0042"}],
+          "decoys": ["jump-1"],
+          "products": ["ExampleSSH"],
+          "techniques": ["T1078"],
+          "sessions": 2
+        },
+        {
+          "source": "ip:192.0.2.32",
+          "first_seen": "2025-12-31T20:00:00Z",
+          "last_seen": "2025-12-31T20:30:00Z",
+          "class": "hands_on_operator",
+          "addresses": ["192.0.2.32"],
+          "decoys": ["jump-1"],
+          "products": ["ExampleSSH"],
+          "sessions": 1
+        }
+      ]
+    },
+    {
+      "sources": [
+        {
+          "source": "ip:198.51.100.40",
+          "first_seen": "2025-12-20T00:00:00Z",
+          "last_seen": "2025-12-21T00:00:00Z",
+          "class": "research_scanner",
+          "addresses": ["198.51.100.40"],
+          "tools": ["example-census"],
+          "decoys": ["edge-vpn-1"],
+          "products": ["ExampleGate VPN"],
+          "sessions": 100
+        }
+      ]
+    }
+  ],
+  "campaigns": [
+    {
+      "start": "2025-12-30T08:00:00Z",
+      "last_seen": "2025-12-31T23:00:00Z",
+      "themes": [{"kind": "vuln", "value": "CVE-2099-0001"}],
+      "products": ["ExampleGate VPN"],
+      "vulns": ["CVE-2099-0001"],
+      "decoy_groups": ["edge"],
+      "techniques": ["T1190"],
+      "tools": ["example-scanner/1.0"],
+      "participants": [
+        {"source": "ip:203.0.113.10", "first": "2025-12-30T08:00:00Z", "last": "2025-12-31T22:00:00Z", "stage": "trigger"},
+        {"source": "ip:203.0.113.11", "first": "2025-12-31T01:00:00Z", "last": "2025-12-31T23:00:00Z", "stage": "trigger"},
+        {"source": "ip:198.51.100.40", "first": "2025-12-30T09:00:00Z", "last": "2025-12-30T09:05:00Z", "stage": "check"}
+      ],
+      "originator": "ip:203.0.113.10",
+      "resumptions": [
+        {"quiet_from": "2025-12-30T12:00:00Z", "resumed_at": "2025-12-31T01:00:00Z", "quiet_secs": 46800}
+      ]
+    },
+    {
+      "start": "2025-12-29T10:00:00Z",
+      "end": "2025-12-30T10:00:00Z",
+      "last_seen": "2025-12-30T10:00:00Z",
+      "themes": [{"kind": "payload_family", "value": "example-dropper"}],
+      "products": ["ExampleMail"],
+      "vulns": ["CVE-2099-0002"],
+      "participants": [
+        {"source": "ip:198.51.100.20", "first": "2025-12-29T10:00:00Z", "last": "2025-12-30T10:00:00Z", "stage": "payload_delivery"}
+      ]
+    }
+  ]
+}
