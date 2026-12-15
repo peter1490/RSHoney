@@ -1,0 +1,186 @@
+# UNVERIFIED — not captured from a reference system.
+# An invented organisation ("corp.example") for engine tests. Attribute names, matching-rule
+# OIDs under the 1.3.6.1.4.1.55555 arc, account flags and texts are invented; only the
+# matching-rule OIDs of RFC 4517 (2.5.13.x) are standard.
+schema:
+  default_syntax: case_ignore
+  attributes:
+    - { name: objectClass, oid: 2.5.4.0 }
+    - { name: cn, aliases: [commonName] }
+    - { name: sn }
+    - { name: uid }
+    - { name: dc }
+    - { name: ou }
+    - { name: mail }
+    - { name: userPrincipal }
+    - { name: description }
+    - { name: member, syntax: dn }
+    - { name: memberOf, syntax: dn }
+    - { name: manager, syntax: dn }
+    - { name: accountFlags, syntax: integer, single_valued: true }
+    - { name: accountState }
+    - { name: employeeNumber, syntax: integer }
+    - { name: servicePrincipal, sensitive: true }
+    - { name: secretNote, sensitive: true }
+    - { name: userPassword, syntax: octet, sensitive: true, password: plain }
+    - { name: quotedPassword, syntax: octet, sensitive: true, password: utf16le_quoted }
+    - { name: hasChildren, syntax: boolean, operational: true }
+    - { name: entryDN, syntax: dn, operational: true }
+    - { name: allGroups, syntax: dn, operational: true }
+    - { name: whenSeen, syntax: generalized_time, operational: true }
+  matching_rules:
+    - { oid: 1.3.6.1.4.1.55555.1.1, names: [bitAnd], kind: bit_and }
+    - { oid: 1.3.6.1.4.1.55555.1.2, names: [bitOr], kind: bit_or }
+    - { oid: 1.3.6.1.4.1.55555.1.3, names: [inChain], kind: in_chain }
+    - { oid: 2.5.13.5, names: [caseExactMatch], kind: { equality: case_exact } }
+    - { oid: 2.5.13.2, names: [caseIgnoreMatch], kind: { equality: case_ignore } }
+    - { oid: 2.5.13.15, names: [integerOrderingMatch], kind: { ordering: integer } }
+naming_contexts: ["dc=corp,dc=example"]
+indexes: [objectClass, uid, cn, mail, userPrincipal, member]
+constructed:
+  - { kind: back_link, attribute: memberOf, forward: member }
+  - { kind: transitive, attribute: allGroups, via: memberOf, collect: entryDN, max_depth: 8, operational: true }
+  - { kind: dn, attribute: entryDN, operational: true }
+  - { kind: has_subordinates, attribute: hasChildren, true_value: "TRUE", false_value: "FALSE", operational: true }
+  - kind: value
+    attribute: whenSeen
+    operational: true
+    object_class: person
+    value: { rule: time, format: "%Y%m%d%H%M%SZ" }
+entries:
+  - dn: dc=corp,dc=example
+    attributes:
+      objectClass: [top, domain]
+      dc: corp
+      description: Example Corporation (invented)
+  - dn: ou=people,dc=corp,dc=example
+    attributes: { objectClass: [top, organizationalUnit], ou: people }
+  - dn: ou=groups,dc=corp,dc=example
+    attributes: { objectClass: [top, organizationalUnit], ou: groups }
+  - dn: ou=services,dc=corp,dc=example
+    attributes: { objectClass: [top, organizationalUnit], ou: services }
+  - dn: uid=alice,ou=people,dc=corp,dc=example
+    attributes:
+      objectClass: [top, person, account]
+      uid: alice
+      cn: Alice Example
+      sn: Example
+      mail: alice@corp.example
+      userPrincipal: alice@corp.example
+      accountFlags: "512"
+      employeeNumber: "1001"
+      userPassword: "{X-INVENTED}c3RvcmVk"
+  - dn: uid=bob,ou=people,dc=corp,dc=example
+    attributes:
+      objectClass: [top, person, account]
+      uid: bob
+      cn: Bob Example
+      sn: Example
+      mail: bob@corp.example
+      userPrincipal: bob@corp.example
+      accountFlags: "514"
+      employeeNumber: "1002"
+  - dn: uid=carol,ou=people,dc=corp,dc=example
+    attributes:
+      objectClass: [top, person, account]
+      uid: carol
+      cn: Carol Example
+      accountFlags: "512"
+      accountState: locked
+      employeeNumber: "1003"
+      manager: uid=alice,ou=people,dc=corp,dc=example
+  - dn: uid=dave,ou=people,dc=corp,dc=example
+    attributes:
+      objectClass: [top, person, account]
+      uid: dave
+      cn: Dave Example
+      accountFlags: "512"
+      accountState: expired
+      employeeNumber: "1004"
+  - dn: uid=erin,ou=people,dc=corp,dc=example
+    attributes:
+      objectClass: [top, person, account]
+      uid: erin
+      cn: Erin Example
+      accountFlags: "512"
+      accountState: pwexpired
+      employeeNumber: "1005"
+  - dn: uid=frank,ou=people,dc=corp,dc=example
+    attributes:
+      objectClass: [top, person, account]
+      uid: frank
+      cn: Frank Example
+      accountFlags: "512"
+      accountState: mustchange
+      employeeNumber: "1006"
+  - dn: uid=grace,ou=people,dc=corp,dc=example
+    attributes:
+      objectClass: [top, person, account]
+      uid: grace
+      cn: Grace Example
+      accountFlags: "512"
+      accountState: restricted
+      employeeNumber: "1007"
+  - dn: uid=heidi,ou=people,dc=corp,dc=example
+    honeytoken: tok-entry-heidi
+    attributes:
+      objectClass: [top, person, account]
+      uid: heidi
+      cn: Heidi Example
+      accountFlags: "4194816"
+      employeeNumber: "1008"
+      secretNote:
+        - { rule: text, text: "vault code 7731", honeytoken: tok-note-heidi }
+  - dn: cn=svc-backup,ou=services,dc=corp,dc=example
+    attributes:
+      objectClass: [top, person, serviceAccount]
+      cn: svc-backup
+      uid: svc-backup
+      accountFlags: "66048"
+      servicePrincipal: [backup/files01.corp.example, backup/files02.corp.example]
+      description:
+        - { rule: text, text: "temporary password Spring-2026!", honeytoken: tok-desc-backup }
+  - dn: cn=admins,ou=groups,dc=corp,dc=example
+    attributes:
+      objectClass: [top, groupOfNames]
+      cn: admins
+      member: ["uid=alice,ou=people,dc=corp,dc=example"]
+  - dn: cn=operators,ou=groups,dc=corp,dc=example
+    attributes:
+      objectClass: [top, groupOfNames]
+      cn: operators
+      member: ["cn=admins,ou=groups,dc=corp,dc=example", "uid=grace,ou=people,dc=corp,dc=example"]
+  - dn: cn=staff,ou=groups,dc=corp,dc=example
+    attributes:
+      objectClass: [top, groupOfNames]
+      cn: staff
+      member:
+        - uid=alice,ou=people,dc=corp,dc=example
+        - uid=bob,ou=people,dc=corp,dc=example
+        - uid=carol,ou=people,dc=corp,dc=example
+        - uid=dave,ou=people,dc=corp,dc=example
+        - uid=erin,ou=people,dc=corp,dc=example
+        - uid=frank,ou=people,dc=corp,dc=example
+        - uid=grace,ou=people,dc=corp,dc=example
+        - uid=heidi,ou=people,dc=corp,dc=example
+        - cn=svc-backup,ou=services,dc=corp,dc=example
+ldif: |
+  # Extra entries loaded through the LDIF path.
+  dn: uid=ivan,ou=people,dc=corp,dc=example
+  objectClass: top
+  objectClass: person
+  objectClass: account
+  uid: ivan
+  cn:: SXZhbiDDiXhhbXBsZQ==
+  accountFlags: 512
+  employeeNumber: 1009
+  x-rsh-honeytoken: tok-entry-ivan
+
+  dn: uid=judy,ou=people,dc=corp,dc=example
+  objectClass: top
+  objectClass: person
+  objectClass: account
+  uid: judy
+  cn: Judy Example
+  accountFlags: 512
+  employeeNumber: 1010

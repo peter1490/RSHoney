@@ -1,0 +1,419 @@
+//! Connectionless LDAP (CLDAP): the root-entry query over UDP, as a sans-IO state machine.
+//!
+//! Clients use it to discover directory servers. A spoofed source address turns any answer
+//! into a reflection, so the responder bounds every reply: its size may not exceed
+//! `max_response_bytes` nor `request_size × max_amplification`, and each source address has
+//! a token bucket. Requests other than a base-scope search of the root entry are recorded
+//! and left unanswered.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use indexmap::IndexMap;
+
+use crate::ber::{DecodeCtx, frame_len};
+use crate::eval::{EntryView, Evaluator, Tri};
+use crate::events::{AnomalyKind, LdapEvent};
+use crate::filter::Filter;
+use crate::msg::{
+    LdapMessage, LdapResult, PartialAttribute, ProtocolOp, SearchRequest, SearchResultEntry,
+    decode_message, encode_message,
+};
+use crate::octets::Octets;
+use crate::persona::{
+    CldapPolicy, LdapPersona, Outcome, PersonaError, TemplatePart, expand_template,
+};
+use crate::store::{Attribute, DirectoryStore, Entry, Value};
+
+/// What the caller must do after a datagram.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CldapAction {
+    /// Send `payload` to `to`.
+    Reply { to: SocketAddr, payload: Vec<u8> },
+    /// Record an event.
+    Event(Box<LdapEvent>),
+}
+
+/// One attribute of the root entry as served over CLDAP.
+struct RootAttr {
+    name: String,
+    values: Vec<Vec<u8>>,
+    token: Option<String>,
+    on_request: bool,
+    /// Served only over CLDAP and only when requested by name.
+    ping: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Bucket {
+    /// Tokens × 1000.
+    milli: u64,
+    last: SystemTime,
+}
+
+/// The CLDAP responder of one decoy.
+pub struct CldapResponder {
+    persona: Arc<LdapPersona>,
+    policy: CldapPolicy,
+    directory: Arc<dyn DirectoryStore>,
+    peers: IndexMap<IpAddr, Bucket>,
+}
+
+impl std::fmt::Debug for CldapResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CldapResponder")
+            .field("persona", &self.persona.name)
+            .field("peers", &self.peers.len())
+            .finish()
+    }
+}
+
+fn hex_bytes(s: &str) -> Vec<u8> {
+    hex::decode(s).unwrap_or_default()
+}
+
+/// Assertion value of the first equality item for canonical `key` (And/Or descended).
+fn assertion<'f>(f: &'f Filter, key: &str, canon: &dyn Fn(&str) -> String) -> Option<&'f [u8]> {
+    match f {
+        Filter::Equality(a) => {
+            (canon(&String::from_utf8_lossy(&a.attribute)) == key).then_some(&a.value[..])
+        }
+        Filter::And(items) | Filter::Or(items) => {
+            items.iter().find_map(|i| assertion(i, key, canon))
+        }
+        _ => None,
+    }
+}
+
+impl CldapResponder {
+    /// A responder for `persona` (which must have a `cldap` section) over `directory`.
+    pub fn new(
+        persona: Arc<LdapPersona>,
+        directory: Arc<dyn DirectoryStore>,
+    ) -> Result<Self, PersonaError> {
+        persona.validate()?;
+        let policy = persona.cldap.clone().ok_or_else(|| PersonaError {
+            field: "cldap".into(),
+            reason: "the persona has no cldap section".into(),
+        })?;
+        Ok(Self {
+            persona,
+            policy,
+            directory,
+            peers: IndexMap::new(),
+        })
+    }
+
+    /// Number of source addresses currently tracked by the rate limiter.
+    pub fn tracked_peers(&self) -> usize {
+        self.peers.len()
+    }
+
+    fn allow(&mut self, now: SystemTime, ip: IpAddr) -> bool {
+        let rate = self.policy.rate;
+        let cap = u64::from(rate.burst).saturating_mul(1000);
+        let mut b = match self.peers.shift_remove(&ip) {
+            Some(b) => b,
+            None => Bucket {
+                milli: cap,
+                last: now,
+            },
+        };
+        let elapsed = now.duration_since(b.last).unwrap_or(Duration::ZERO);
+        let add = elapsed
+            .as_millis()
+            .saturating_mul(u128::from(rate.per_second));
+        b.milli = u64::try_from(u128::from(b.milli).saturating_add(add))
+            .unwrap_or(u64::MAX)
+            .min(cap);
+        if elapsed > Duration::ZERO {
+            b.last = now;
+        }
+        let ok = b.milli >= 1000;
+        if ok {
+            b.milli -= 1000;
+        }
+        while self.peers.len() >= self.policy.rate.max_peers as usize && !self.peers.is_empty() {
+            self.peers.shift_remove_index(0);
+        }
+        self.peers.insert(ip, b);
+        ok
+    }
+
+    fn event(
+        peer: SocketAddr,
+        message_id: Option<i64>,
+        req: Option<&SearchRequest>,
+        outcome: &str,
+        request_bytes: usize,
+        response_bytes: usize,
+    ) -> CldapAction {
+        CldapAction::Event(Box::new(LdapEvent::Cldap {
+            peer,
+            message_id,
+            filter: req.map(|r| r.filter.to_string()),
+            attributes: req.map(|r| r.attributes.clone()).unwrap_or_default(),
+            outcome: outcome.into(),
+            request_bytes,
+            response_bytes,
+        }))
+    }
+
+    /// Handles one datagram from `peer` received at wall-clock `now`.
+    pub fn handle_datagram(
+        &mut self,
+        now: SystemTime,
+        peer: SocketAddr,
+        bytes: &[u8],
+    ) -> Vec<CldapAction> {
+        let n = bytes.len();
+        let p = Arc::clone(&self.persona);
+        let cap = p.limits.max_event_bytes;
+        let raw = Octets(bytes.get(..n.min(cap)).unwrap_or_default().to_vec());
+        if n > self.policy.max_request_bytes {
+            return vec![
+                Self::event(peer, None, None, "refused", n, 0),
+                CldapAction::Event(Box::new(LdapEvent::Anomaly {
+                    kind: AnomalyKind::Oversized,
+                    message_id: None,
+                    detail: "cldap request".into(),
+                    deviations: Vec::new(),
+                    raw,
+                })),
+            ];
+        }
+        if !self.allow(now, peer.ip()) {
+            return vec![Self::event(peer, None, None, "rate_limited", n, 0)];
+        }
+        let ctx = DecodeCtx::new(p.limits.decode, p.tolerance);
+        let framed = matches!(frame_len(bytes, &ctx), Ok(Some(l)) if l == n);
+        let decoded = if framed {
+            decode_message(bytes, p.limits.decode, p.tolerance).ok()
+        } else {
+            None
+        };
+        let Some(d) = decoded else {
+            return vec![
+                Self::event(peer, None, None, "malformed", n, 0),
+                CldapAction::Event(Box::new(LdapEvent::Anomaly {
+                    kind: AnomalyKind::BadEnvelope,
+                    message_id: None,
+                    detail: "cldap datagram".into(),
+                    deviations: Vec::new(),
+                    raw,
+                })),
+            ];
+        };
+        let id = d.message.message_id;
+        let ProtocolOp::SearchRequest(req) = d.message.op else {
+            return vec![Self::event(peer, Some(id), None, "refused", n, 0)];
+        };
+        if !req.base.is_empty() || req.scope != 0 {
+            return vec![Self::event(peer, Some(id), Some(&req), "refused", n, 0)];
+        }
+        let mut actions = Vec::new();
+        let (entry, payloads, tokens) = self.answer(now, id, &req);
+        let total: usize = payloads.iter().map(Vec::len).sum();
+        let bound = self
+            .policy
+            .max_response_bytes
+            .min(n.saturating_mul(self.policy.max_amplification as usize));
+        if total > bound {
+            actions.push(Self::event(
+                peer,
+                Some(id),
+                Some(&req),
+                "amplification_bounded",
+                n,
+                0,
+            ));
+            return actions;
+        }
+        if entry {
+            for t in tokens {
+                actions.push(CldapAction::Event(Box::new(LdapEvent::HoneytokenRead {
+                    message_id: id,
+                    token: t.0,
+                    dn: String::new(),
+                    attribute: Some(t.1),
+                    via: "cldap".into(),
+                })));
+            }
+        }
+        actions.push(Self::event(
+            peer,
+            Some(id),
+            Some(&req),
+            "answered",
+            n,
+            total,
+        ));
+        actions.extend(
+            payloads
+                .into_iter()
+                .map(|payload| CldapAction::Reply { to: peer, payload }),
+        );
+        actions
+    }
+
+    /// Builds the answer datagrams; returns whether an entry was sent and the honeytokens
+    /// it carried.
+    fn answer(
+        &self,
+        now: SystemTime,
+        id: i64,
+        req: &SearchRequest,
+    ) -> (bool, Vec<Vec<u8>>, Vec<(String, String)>) {
+        let p = &self.persona;
+        let store = self.directory.as_ref();
+        let schema = store.schema();
+        let canon = |s: &str| schema.canonical(s);
+        // The root entry: persona attributes, then ping attributes.
+        let mut attrs: Vec<RootAttr> = Vec::new();
+        for a in &p.root_dse.attributes {
+            let token = a
+                .values
+                .iter()
+                .find_map(|v| v.honeytoken().map(str::to_owned));
+            attrs.push(RootAttr {
+                name: a.name.clone(),
+                values: a.values.iter().map(|v| v.render(now)).collect(),
+                token,
+                on_request: a.on_request_only,
+                ping: false,
+            });
+        }
+        for pa in &self.policy.ping_attributes {
+            let mut v = Vec::new();
+            let mut token = None;
+            for part in &pa.parts {
+                match part {
+                    TemplatePart::Hex(h) => v.extend(hex_bytes(h)),
+                    TemplatePart::Assertion { attribute } => {
+                        if let Some(a) = assertion(&req.filter, &canon(attribute), &canon) {
+                            v.extend_from_slice(a);
+                        }
+                    }
+                    TemplatePart::Value(spec) => {
+                        if token.is_none() {
+                            token = spec.honeytoken().map(str::to_owned);
+                        }
+                        v.extend(spec.render(now));
+                    }
+                }
+            }
+            attrs.push(RootAttr {
+                name: pa.name.clone(),
+                values: vec![v],
+                token,
+                on_request: true,
+                ping: true,
+            });
+        }
+        let matched = self.policy.filter_as_parameters || {
+            let entry = Entry {
+                dn: "".into(),
+                ndn: "".into(),
+                attributes: attrs
+                    .iter()
+                    .filter(|a| !a.ping)
+                    .map(|a| Attribute {
+                        name: Arc::from(a.name.as_str()),
+                        key: Arc::from(canon(&a.name).as_str()),
+                        values: a.values.iter().map(|v| Value::new(v.clone())).collect(),
+                    })
+                    .collect(),
+                token: None,
+            };
+            let none = |_: &str| false;
+            let ev = Evaluator::new(store, &p.matching, &none, now, p.limits.max_filter_steps);
+            matches!(
+                ev.eval(
+                    &req.filter,
+                    EntryView {
+                        entry: &entry,
+                        id: None
+                    }
+                ),
+                Ok(Tri::True)
+            )
+        };
+        // Selection.
+        let sel = &p.search.selectors;
+        let requested: Vec<String> = req
+            .attributes
+            .iter()
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        let all_user = requested.is_empty() || requested.contains(&sel.all_user);
+        let all_op = sel
+            .all_operational
+            .as_ref()
+            .is_some_and(|o| requested.contains(o));
+        let named: Vec<String> = requested.iter().map(|r| canon(r)).collect();
+        let mut out_attrs = Vec::new();
+        let mut tokens = Vec::new();
+        if matched {
+            for a in &attrs {
+                let key = canon(&a.name);
+                let by_name = named.contains(&key);
+                let take = by_name || (!a.ping && if a.on_request { all_op } else { all_user });
+                if !take || a.values.is_empty() {
+                    continue;
+                }
+                if let Some(t) = &a.token
+                    && !req.types_only
+                {
+                    tokens.push((t.clone(), a.name.clone()));
+                }
+                out_attrs.push(PartialAttribute {
+                    name: Octets::from(a.name.as_str()),
+                    values: if req.types_only {
+                        Vec::new()
+                    } else {
+                        a.values.iter().map(|v| Octets(v.clone())).collect()
+                    },
+                });
+            }
+        }
+        let done = p
+            .result(Outcome::Success)
+            .map(|s| LdapResult {
+                code: s.code,
+                matched_dn: Octets::default(),
+                message: Octets::from(expand_template(&s.message, &|_| None)),
+                referral: None,
+            })
+            .unwrap_or_default();
+        let style = &p.encoding.lengths;
+        let done_bytes = encode_message(
+            &LdapMessage::new(id, ProtocolOp::SearchResultDone(done)),
+            style,
+        );
+        let mut payloads = Vec::new();
+        if matched {
+            let entry_bytes = encode_message(
+                &LdapMessage::new(
+                    id,
+                    ProtocolOp::SearchResultEntry(SearchResultEntry {
+                        dn: Octets::default(),
+                        attributes: out_attrs,
+                    }),
+                ),
+                style,
+            );
+            if self.policy.single_datagram {
+                let mut one = entry_bytes;
+                one.extend_from_slice(&done_bytes);
+                payloads.push(one);
+            } else {
+                payloads.push(entry_bytes);
+                payloads.push(done_bytes);
+            }
+        } else {
+            payloads.push(done_bytes);
+        }
+        (matched, payloads, tokens)
+    }
+}

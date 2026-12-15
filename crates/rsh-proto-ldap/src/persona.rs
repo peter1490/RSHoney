@@ -1,0 +1,1244 @@
+//! [`LdapPersona`]: everything an LDAP client could fingerprint, as data (rule R1).
+//!
+//! The root entry exactly as captured (attribute order, values, dynamic slots); advertised
+//! controls, extended operations and SASL mechanisms and how each behaves; result codes and
+//! diagnostic texts for every outcome, including the bind-failure table that maps the
+//! [`rsh_base::AuthPolicy`] verdict and the directory account state to distinct messages;
+//! anonymous and per-identity access; limits; paging and cookie format; reactions to
+//! malformed input; transport security requirements; StartTLS; timeouts; referrals; pacing;
+//! write handling; matching; the connectionless root query.
+//!
+//! [`LdapPersona::validate`] rejects anything incomplete or out of bounds, so the engine never
+//! falls back to an invented default.
+
+use std::collections::BTreeMap;
+
+use rsh_base::Mechanism;
+use serde::{Deserialize, Serialize};
+
+use crate::ber::{DecodeLimits, Tolerance};
+use crate::eval::MatchingPolicy;
+use crate::filter::Filter;
+use crate::msg::EncodingStyle;
+use crate::values::ValueSpec;
+
+/// Every outcome the engine can produce. Each must have a [`ResultSpec`] in
+/// [`LdapPersona::results`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// A search (or root-entry read) that completed.
+    Success,
+    CompareTrue,
+    CompareFalse,
+    BindSuccess,
+    /// The bind name matched no account.
+    BindNoSuchUser,
+    /// The account exists and the password is wrong.
+    BindWrongPassword,
+    BindAccountDisabled,
+    BindAccountExpired,
+    BindPasswordExpired,
+    BindLockedOut,
+    BindMustChangePassword,
+    /// Logon hours, workstation or similar restrictions.
+    BindRestricted,
+    /// Anonymous bind (empty name and password) when refused.
+    BindAnonymousRefused,
+    /// Name with empty password, when refused.
+    BindUnauthenticatedRefused,
+    BindVersionUnsupported,
+    /// Unknown SASL mechanism or authentication choice.
+    BindMethodUnsupported,
+    /// Intermediate SASL leg.
+    BindSaslInProgress,
+    /// A token exchange that failed (malformed token, too many legs).
+    BindSaslFailed,
+    /// The bind name looks like a DN but does not parse.
+    BindInvalidDn,
+    /// An operation the current identity may not perform (typically before bind).
+    AnonymousDenied,
+    InsufficientAccess,
+    NoSuchObject,
+    InvalidDnSyntax,
+    /// A search whose base is outside every naming context, when no referral is sent.
+    OutsideNamingContexts,
+    /// A search whose base is outside every naming context, answered with a referral.
+    Referral,
+    /// Empty base with a scope other than base.
+    RootDseNonBase,
+    SizeLimitExceeded,
+    TimeLimitExceeded,
+    AdminLimitExceeded,
+    UnavailableCriticalExtension,
+    ProtocolError,
+    /// Compare on an attribute the entry does not have.
+    NoSuchAttribute,
+    /// Compare on an attribute the schema does not know.
+    UndefinedAttribute,
+    PagingInvalidCookie,
+    UnwillingToPerform,
+    WriteRefused,
+    WriteAccepted,
+    EntryAlreadyExists,
+    NotAllowedOnNonLeaf,
+    /// The per-principal overlay is full.
+    OverlayFull,
+    ExtendedUnsupported,
+    /// Generic success of an extended operation (who am I).
+    ExtendedSuccess,
+    StartTlsSuccess,
+    StartTlsUnavailable,
+    StartTlsAlreadyActive,
+    PasswordModifyAccepted,
+    PasswordModifyRefused,
+    /// Unsolicited notice of disconnection.
+    NoticeOfDisconnection,
+    /// Too many operations or connection-level limit.
+    Busy,
+    /// Idle timeout notice.
+    IdleTimeout,
+    /// Traffic protected by a SASL security layer the decoy cannot provide.
+    SaslLayerRefused,
+    StrongerAuthRequired,
+    ConfidentialityRequired,
+}
+
+impl Outcome {
+    /// All outcomes, for completeness checks.
+    pub const ALL: [Outcome; 53] = [
+        Outcome::Success,
+        Outcome::CompareTrue,
+        Outcome::CompareFalse,
+        Outcome::BindSuccess,
+        Outcome::BindNoSuchUser,
+        Outcome::BindWrongPassword,
+        Outcome::BindAccountDisabled,
+        Outcome::BindAccountExpired,
+        Outcome::BindPasswordExpired,
+        Outcome::BindLockedOut,
+        Outcome::BindMustChangePassword,
+        Outcome::BindRestricted,
+        Outcome::BindAnonymousRefused,
+        Outcome::BindUnauthenticatedRefused,
+        Outcome::BindVersionUnsupported,
+        Outcome::BindMethodUnsupported,
+        Outcome::BindSaslInProgress,
+        Outcome::BindSaslFailed,
+        Outcome::BindInvalidDn,
+        Outcome::AnonymousDenied,
+        Outcome::InsufficientAccess,
+        Outcome::NoSuchObject,
+        Outcome::InvalidDnSyntax,
+        Outcome::OutsideNamingContexts,
+        Outcome::Referral,
+        Outcome::RootDseNonBase,
+        Outcome::SizeLimitExceeded,
+        Outcome::TimeLimitExceeded,
+        Outcome::AdminLimitExceeded,
+        Outcome::UnavailableCriticalExtension,
+        Outcome::ProtocolError,
+        Outcome::NoSuchAttribute,
+        Outcome::UndefinedAttribute,
+        Outcome::PagingInvalidCookie,
+        Outcome::UnwillingToPerform,
+        Outcome::WriteRefused,
+        Outcome::WriteAccepted,
+        Outcome::EntryAlreadyExists,
+        Outcome::NotAllowedOnNonLeaf,
+        Outcome::OverlayFull,
+        Outcome::ExtendedUnsupported,
+        Outcome::ExtendedSuccess,
+        Outcome::StartTlsSuccess,
+        Outcome::StartTlsUnavailable,
+        Outcome::StartTlsAlreadyActive,
+        Outcome::PasswordModifyAccepted,
+        Outcome::PasswordModifyRefused,
+        Outcome::NoticeOfDisconnection,
+        Outcome::Busy,
+        Outcome::IdleTimeout,
+        Outcome::SaslLayerRefused,
+        Outcome::StrongerAuthRequired,
+        Outcome::ConfidentialityRequired,
+    ];
+
+    /// Whether the outcome is a bind failure that can appear in the account-state table.
+    pub fn is_bind_failure(&self) -> bool {
+        matches!(
+            self,
+            Outcome::BindNoSuchUser
+                | Outcome::BindWrongPassword
+                | Outcome::BindAccountDisabled
+                | Outcome::BindAccountExpired
+                | Outcome::BindPasswordExpired
+                | Outcome::BindLockedOut
+                | Outcome::BindMustChangePassword
+                | Outcome::BindRestricted
+        )
+    }
+}
+
+/// Where the matchedDN of a result comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchedDn {
+    /// Always empty.
+    #[default]
+    Empty,
+    /// The closest existing ancestor of the requested DN (RFC 4511 §4.1.9).
+    Closest,
+    /// The DN of the request, as sent.
+    Request,
+}
+
+/// The result an outcome produces: code, matchedDN rule, diagnostic message template and
+/// optional referral URIs.
+///
+/// Templates may use `{dn}` (DN of the request), `{user}` (bind name), `{oid}`,
+/// `{attribute}`, `{mechanism}`, `{op}`, `{code}`; `{{` and `}}` escape braces.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResultSpec {
+    pub code: i64,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub matched_dn: MatchedDn,
+    #[serde(default)]
+    pub referral: Option<Vec<String>>,
+}
+
+/// One attribute of the root entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootAttribute {
+    pub name: String,
+    pub values: Vec<ValueSpec>,
+    /// Returned only when requested by name or by the all-operational selector.
+    #[serde(default)]
+    pub on_request_only: bool,
+}
+
+/// The root entry (root DSE).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootDse {
+    /// Attributes in the order the reference returns them.
+    pub attributes: Vec<RootAttribute>,
+    /// Who may read it.
+    pub anonymous_readable: bool,
+}
+
+/// Bind name forms and the attribute used to find the account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "form", rename_all = "snake_case", deny_unknown_fields)]
+pub enum IdentityForm {
+    /// The name is a DN.
+    Dn,
+    /// `user@realm`: equality on `attribute` with the whole name.
+    Upn { attribute: String },
+    /// `DOMAIN\user`: equality on `attribute` with `user`; the domain must be one of
+    /// `domains` (case-insensitive) unless the list is empty.
+    DownLevel {
+        attribute: String,
+        #[serde(default)]
+        domains: Vec<String>,
+    },
+    /// A bare name: equality on `attribute`.
+    Plain { attribute: String },
+}
+
+/// One row of the account-state table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateRule {
+    /// Filter (RFC 4515) evaluated on the account's entry.
+    pub filter: String,
+    /// Bind failure outcome when it matches.
+    pub outcome: Outcome,
+    /// Only applies when the policy accepted the password (the reference reveals the
+    /// state only to someone who knows the password).
+    #[serde(default)]
+    pub requires_valid_password: bool,
+}
+
+/// Allow or refuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permit {
+    Allow,
+    Refuse,
+}
+
+/// Bind behaviour.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindPolicy {
+    /// Protocol versions accepted.
+    pub versions: Vec<i64>,
+    /// Empty name and empty password.
+    pub anonymous: Permit,
+    /// Name with an empty password (RFC 4513 §5.1.2): `allow` binds anonymously.
+    pub unauthenticated: Permit,
+    /// Name forms tried in order to find the account's entry.
+    pub identity: Vec<IdentityForm>,
+    /// Account-state table, first match wins.
+    #[serde(default)]
+    pub state_rules: Vec<StateRule>,
+}
+
+/// What a SASL mechanism does.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "behaviour", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SaslBehaviour {
+    /// Multi-leg token exchange through the [`rsh_base::TokenExchangeFactory`].
+    Exchange {
+        mechanism: Mechanism,
+        /// The mechanism can negotiate a security layer (signing/sealing) after the bind.
+        #[serde(default)]
+        may_negotiate_layer: bool,
+    },
+    /// RFC 4616 PLAIN credentials, decided like a simple bind.
+    Plain,
+    /// Credentials captured raw, then refused with `outcome`.
+    Refuse { outcome: Outcome },
+}
+
+/// One SASL mechanism.
+// `deny_unknown_fields` does not combine with `flatten`; the flattened kind rejects
+// unknown keys instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaslMechanism {
+    /// Mechanism name (case-insensitive match).
+    pub name: String,
+    #[serde(flatten)]
+    pub behaviour: SaslBehaviour,
+}
+
+/// Where the server's token goes in a vendor bind response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenField {
+    MatchedDn,
+    DiagnosticMessage,
+    ServerSaslCreds,
+}
+
+/// Role of a non-standard authentication choice (vendor bind protocols).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OtherAuthRole {
+    /// Package discovery: answered with `outcome`, `packages` placed in `field`.
+    Discovery {
+        packages: String,
+        outcome: Outcome,
+        field: TokenField,
+    },
+    /// First token: starts `mechanism`; the challenge goes in `field` with
+    /// `continue_outcome`.
+    Negotiate {
+        mechanism: Mechanism,
+        continue_outcome: Outcome,
+        field: TokenField,
+    },
+    /// Final token of an exchange begun by `negotiate`.
+    Response,
+}
+
+/// A context-tagged authentication choice other than simple `[0]` and SASL `[3]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OtherAuth {
+    pub tag: u32,
+    pub role: OtherAuthRole,
+}
+
+/// Termination reaction (used where no response can be sent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Reaction {
+    /// Close silently.
+    Close,
+    /// Send a notice of disconnection with `outcome`, then close.
+    Notice { outcome: Outcome },
+    /// Answer the message with `outcome` in the response type matching its operation
+    /// (an extended response when there is none), then continue or close.
+    Respond { outcome: Outcome, then_close: bool },
+    /// Drop the message and continue.
+    Ignore,
+}
+
+/// SASL behaviour.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaslPolicy {
+    #[serde(default)]
+    pub mechanisms: Vec<SaslMechanism>,
+    #[serde(default)]
+    pub other_auth: Vec<OtherAuth>,
+    /// What happens when, after a bind by a mechanism that may negotiate a layer, the client
+    /// sends layer-wrapped traffic the decoy cannot unwrap.
+    #[serde(default = "default_layer_reaction")]
+    pub on_wrapped_traffic: Reaction,
+    /// Most legs of one exchange.
+    #[serde(default = "default_sasl_legs")]
+    pub max_legs: u32,
+}
+
+impl Default for SaslPolicy {
+    fn default() -> Self {
+        Self {
+            mechanisms: Vec::new(),
+            other_auth: Vec::new(),
+            on_wrapped_traffic: default_layer_reaction(),
+            max_legs: default_sasl_legs(),
+        }
+    }
+}
+
+fn default_layer_reaction() -> Reaction {
+    Reaction::Close
+}
+
+fn default_sasl_legs() -> u32 {
+    4
+}
+
+/// Built-in behaviour of a control OID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ControlKind {
+    /// Simple paged results (value `SEQUENCE { size, cookie }`).
+    PagedResults,
+    /// Server-side sort; the response control uses `response_oid`.
+    ServerSort {
+        response_oid: String,
+        /// Most matching entries sorted; beyond, `too_many_result` is reported.
+        max_entries: u32,
+        /// sortResult code when there are too many entries to sort.
+        too_many_result: i64,
+        /// sortResult code when a sort key is not usable.
+        bad_key_result: i64,
+    },
+    /// Return referral objects as entries.
+    ManageDsaIt,
+    /// Recognised and ignored.
+    Ignore,
+}
+
+/// A control the persona recognises.
+// `deny_unknown_fields` does not combine with `flatten`; the flattened kind rejects
+// unknown keys instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlSpec {
+    pub oid: String,
+    #[serde(flatten)]
+    pub kind: ControlKind,
+}
+
+/// Built-in behaviour of an extended operation OID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExtendedKind {
+    StartTls,
+    /// Who am I: `template` with `{dn}` or `{principal}`; anonymous gets `anonymous_value`.
+    WhoAmI {
+        template: String,
+        anonymous_value: String,
+    },
+    /// Password modify (value parsed and captured); `accept` decides the answer for
+    /// authenticated principals.
+    PasswordModify {
+        accept: bool,
+    },
+    Refuse {
+        outcome: Outcome,
+    },
+}
+
+/// An extended operation the persona recognises.
+// `deny_unknown_fields` does not combine with `flatten`; the flattened kind rejects
+// unknown keys instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtendedSpec {
+    pub oid: String,
+    #[serde(flatten)]
+    pub kind: ExtendedKind,
+    /// Allowed before bind.
+    pub anonymous: bool,
+    /// Echo the OID as responseName in the answer.
+    pub response_name: bool,
+}
+
+/// Access policy of one identity class.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassPolicy {
+    /// May search the directory (the root entry is governed by `root_dse`).
+    pub search: bool,
+    pub compare: bool,
+    /// Outcome of a refused operation.
+    pub denied: Outcome,
+    /// Attributes never shown to this class.
+    #[serde(default)]
+    pub hidden_attributes: Vec<String>,
+    /// Entries invisible to this class (filter).
+    #[serde(default)]
+    pub hidden_entries: Option<String>,
+    /// Server size limit (0: none).
+    pub size_limit: u32,
+    /// Server time limit in seconds (0: none).
+    pub time_limit_secs: u32,
+}
+
+/// Who may read what.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessPolicy {
+    /// Attributes returned to nobody (even when stored).
+    #[serde(default)]
+    pub never_returned: Vec<String>,
+    /// Principals treated as privileged.
+    #[serde(default)]
+    pub privileged_principals: Vec<String>,
+    /// Bound entries matching this filter are privileged.
+    #[serde(default)]
+    pub privileged_filter: Option<String>,
+    pub anonymous: ClassPolicy,
+    pub authenticated: ClassPolicy,
+    pub privileged: ClassPolicy,
+}
+
+/// Cookie format of paged results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "format", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CookieFormat {
+    /// `length` random bytes from the environment.
+    Random { length: u8 },
+    /// A big-endian counter of `length` bytes starting at `start`.
+    Counter { length: u8, start: u64 },
+}
+
+/// Paged-results behaviour.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PagingPolicy {
+    /// Page sizes above this are reduced to it.
+    pub max_page_size: u32,
+    /// Paged searches kept per connection; the oldest is dropped beyond.
+    pub max_concurrent: u32,
+    pub cookie: CookieFormat,
+    /// The `size` field of the response control: `true` reports the total count of matches
+    /// (costs a full evaluation), `false` sends 0.
+    pub report_total: bool,
+    /// Paging lifts the per-class server size limit.
+    pub bypasses_size_limit: bool,
+    /// A cookie must come with the same base, scope, filter and attributes.
+    pub strict_cookie: bool,
+}
+
+/// Reactions to malformed input. Each must be one of [`Reaction`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MalformedPolicy {
+    /// Declared message size above the limit.
+    pub oversized: Reaction,
+    /// The envelope or message ID does not decode (the stream is closed afterwards in any
+    /// case when framing is lost).
+    pub undecodable: Reaction,
+    /// The operation does not decode.
+    pub bad_operation: Reaction,
+    /// A count or complexity limit was exceeded while decoding.
+    pub limit_exceeded: Reaction,
+    /// An operation tag this server does not implement.
+    pub unknown_operation: Reaction,
+    /// The client sent a response-type operation.
+    pub response_from_client: Reaction,
+    /// responseName of notices of disconnection (`None`: omitted).
+    pub notice_name: Option<String>,
+}
+
+/// Transport for a security rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportMatch {
+    Clear,
+    Tls,
+    Any,
+}
+
+/// Bind method for a security rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MethodMatch {
+    Simple,
+    Sasl,
+    Any,
+}
+
+/// A bind refused for transport-security reasons (signing or channel-binding requirements,
+/// clear-text simple binds). Credentials are still captured.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityRule {
+    pub transport: TransportMatch,
+    pub method: MethodMatch,
+    pub outcome: Outcome,
+}
+
+/// Bytes the client sent after its StartTLS request, before the handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelinedAction {
+    /// Discard them (they were sent in clear and cannot be trusted).
+    Discard,
+    /// Close the connection.
+    Close,
+    /// Feed them to the TLS handshake as if they had arrived after the response.
+    Feed,
+}
+
+/// StartTLS behaviour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartTlsPolicy {
+    pub pipelined: PipelinedAction,
+    /// StartTLS is allowed after a successful bind.
+    pub allowed_after_bind: bool,
+}
+
+impl Default for StartTlsPolicy {
+    fn default() -> Self {
+        Self {
+            pipelined: PipelinedAction::Discard,
+            allowed_after_bind: true,
+        }
+    }
+}
+
+/// Connection limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionPolicy {
+    pub idle_timeout_secs: u64,
+    pub idle_reaction: Reaction,
+    pub max_connection_secs: u64,
+    pub max_operations: u64,
+    pub over_operations: Reaction,
+    /// Messages read ahead while a search streams (for abandon handling).
+    pub max_read_ahead: u32,
+}
+
+/// Searches whose base is outside every naming context.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OutsideMode {
+    /// Answer [`Outcome::OutsideNamingContexts`].
+    NoSuchObject,
+    /// Answer [`Outcome::Referral`] with these URIs (`{dn}` is the requested base).
+    Referral { urls: Vec<String> },
+}
+
+/// A subordinate reference returned as a continuation in one-level and subtree searches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Continuation {
+    /// The DN of the reference point (its parent must be in the served tree).
+    pub at: String,
+    pub urls: Vec<String>,
+}
+
+/// Referral behaviour.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferralPolicy {
+    pub outside: OutsideMode,
+    #[serde(default)]
+    pub continuations: Vec<Continuation>,
+}
+
+/// A uniform delay range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Delay {
+    pub min_ms: u64,
+    pub max_ms: u64,
+}
+
+/// Response pacing: the engine pads its own processing time up to a value drawn from the
+/// range of the operation class.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Pacing {
+    pub bind_success: Delay,
+    pub bind_failure: Delay,
+    pub search: Delay,
+    pub other: Delay,
+}
+
+/// How writes are handled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteMode {
+    /// Every write is refused with [`Outcome::WriteRefused`].
+    Refuse,
+    /// Writes by authenticated principals go to their private overlay.
+    Overlay,
+}
+
+/// Write behaviour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WritePolicy {
+    pub mode: WriteMode,
+    /// Outcome for writes before bind.
+    pub anonymous: Outcome,
+    pub max_entries_per_principal: u32,
+    pub max_bytes_per_principal: usize,
+    pub max_principals: u32,
+}
+
+/// Attribute selection keywords.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selectors {
+    pub all_user: String,
+    pub all_operational: Option<String>,
+    pub no_attributes: String,
+}
+
+/// Attribute names in returned entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameCase {
+    AsStored,
+    AsRequested,
+}
+
+/// Order of returned attributes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributeOrder {
+    /// The entry's stored order.
+    Entry,
+    /// Explicitly requested attributes first, in request order.
+    Request,
+}
+
+/// Range retrieval of large multi-valued attributes (`name;range=low-high`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RangePolicy {
+    /// Most values returned at once.
+    pub max_values: u32,
+    /// Apply ranges even when the client did not ask (values beyond `max_values`).
+    pub automatic: bool,
+}
+
+/// Search behaviour.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchPolicy {
+    pub selectors: Selectors,
+    pub attribute_names: NameCase,
+    pub attribute_order: AttributeOrder,
+    #[serde(default)]
+    pub range: Option<RangePolicy>,
+    /// Outcome when the work budget (entries examined, filter steps) runs out.
+    pub work_exhausted: Outcome,
+    /// Outcome of an invalid scope or deref value.
+    pub bad_scope: Outcome,
+}
+
+/// Encoding choices beyond lengths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncodingPolicy {
+    pub lengths: EncodingStyle,
+    /// A successful SASL bind without a final token carries an empty serverSaslCreds
+    /// (`true`) or none (`false`).
+    pub empty_sasl_creds_on_success: bool,
+    /// Unknown extended operations are answered with the request OID as responseName.
+    pub echo_unknown_extended_name: bool,
+    /// Paged-results response controls carry an explicit criticality FALSE.
+    pub explicit_false_criticality: bool,
+}
+
+/// Rate limit for the connectionless root query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimit {
+    pub burst: u32,
+    pub per_second: u32,
+    /// Most peers tracked; the least recently seen is forgotten beyond.
+    pub max_peers: u32,
+}
+
+/// A part of a templated value served over CLDAP.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum TemplatePart {
+    /// Fixed bytes (hex).
+    Hex(String),
+    /// The assertion value of an equality item for `attribute` in the request filter.
+    Assertion { attribute: String },
+    /// A value rendered from a value spec.
+    Value(ValueSpec),
+}
+
+/// An attribute only served over CLDAP, built from template parts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PingAttribute {
+    pub name: String,
+    pub parts: Vec<TemplatePart>,
+}
+
+/// Connectionless (UDP) root query.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CldapPolicy {
+    pub max_request_bytes: usize,
+    pub max_response_bytes: usize,
+    /// Response size may not exceed `request size × max_amplification`.
+    pub max_amplification: u32,
+    pub rate: RateLimit,
+    /// Equality items in the filter are parameters, not conditions (the entry is returned
+    /// whatever their values); otherwise the filter is evaluated on the root entry.
+    pub filter_as_parameters: bool,
+    #[serde(default)]
+    pub ping_attributes: Vec<PingAttribute>,
+    /// Entry and done in one datagram (`true`) or two.
+    pub single_datagram: bool,
+}
+
+/// The LDAP persona.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LdapPersona {
+    pub name: String,
+    pub root_dse: RootDse,
+    pub encoding: EncodingPolicy,
+    pub tolerance: Tolerance,
+    pub limits: Limits,
+    pub results: BTreeMap<Outcome, ResultSpec>,
+    pub bind: BindPolicy,
+    #[serde(default)]
+    pub sasl: SaslPolicy,
+    #[serde(default)]
+    pub controls: Vec<ControlSpec>,
+    #[serde(default)]
+    pub extended: Vec<ExtendedSpec>,
+    pub access: AccessPolicy,
+    #[serde(default)]
+    pub paging: Option<PagingPolicy>,
+    pub malformed: MalformedPolicy,
+    #[serde(default)]
+    pub security: Vec<SecurityRule>,
+    #[serde(default)]
+    pub start_tls: StartTlsPolicy,
+    pub connection: ConnectionPolicy,
+    pub referrals: ReferralPolicy,
+    #[serde(default)]
+    pub pacing: Pacing,
+    pub writes: WritePolicy,
+    pub matching: MatchingPolicy,
+    pub search: SearchPolicy,
+    #[serde(default)]
+    pub cldap: Option<CldapPolicy>,
+}
+
+/// Engine work limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub decode: DecodeLimits,
+    /// Entries examined by one search before `search.work_exhausted`.
+    pub max_examined_entries: u64,
+    /// Filter evaluation steps for one search before `search.work_exhausted`.
+    pub max_filter_steps: u64,
+    /// Bytes of raw input copied into one event.
+    pub max_event_bytes: usize,
+}
+
+/// A persona that does not validate.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("persona {field}: {reason}")]
+pub struct PersonaError {
+    pub field: String,
+    pub reason: String,
+}
+
+fn perr(field: &str, reason: impl Into<String>) -> PersonaError {
+    PersonaError {
+        field: field.to_owned(),
+        reason: reason.into(),
+    }
+}
+
+/// Whether `s` is a dotted-decimal OID.
+pub fn is_oid(s: &str) -> bool {
+    let mut parts = 0;
+    for p in s.split('.') {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.len() > 12 {
+            return false;
+        }
+        parts += 1;
+    }
+    parts >= 2
+}
+
+/// Checks a template's braces and placeholders.
+pub fn check_template(t: &str) -> Result<(), String> {
+    const KNOWN: [&str; 8] = [
+        "dn",
+        "user",
+        "oid",
+        "attribute",
+        "mechanism",
+        "op",
+        "code",
+        "principal",
+    ];
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+            }
+            '{' => {
+                let mut name = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some(ch) => name.push(ch),
+                        None => return Err("unterminated placeholder".into()),
+                    }
+                }
+                if !KNOWN.contains(&name.as_str()) {
+                    return Err(format!("unknown placeholder {{{name}}}"));
+                }
+            }
+            '}' => return Err("unbalanced '}'".into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Expands a validated template.
+pub fn expand_template(t: &str, vars: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+                out.push('{');
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+                out.push('}');
+            }
+            '{' => {
+                let mut name = String::new();
+                for ch in chars.by_ref() {
+                    if ch == '}' {
+                        break;
+                    }
+                    name.push(ch);
+                }
+                out.push_str(&vars(&name).unwrap_or_default());
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn check_filter(field: &str, f: &str) -> Result<(), PersonaError> {
+    Filter::parse_str(f)
+        .map(|_| ())
+        .map_err(|e| perr(field, e.to_string()))
+}
+
+fn check_delay(field: &str, d: &Delay) -> Result<(), PersonaError> {
+    if d.min_ms > d.max_ms || d.max_ms > 120_000 {
+        return Err(perr(field, "delay must satisfy min <= max <= 120000 ms"));
+    }
+    Ok(())
+}
+
+fn check_reaction(field: &str, r: &Reaction) -> Result<(), PersonaError> {
+    let _ = (field, r);
+    Ok(())
+}
+
+impl LdapPersona {
+    /// Parses a YAML (or JSON) persona and validates it.
+    pub fn from_yaml(text: &str) -> Result<LdapPersona, PersonaError> {
+        let p: LdapPersona =
+            crate::yaml::from_str(text).map_err(|e| perr("document", e.to_string()))?;
+        p.validate()?;
+        Ok(p)
+    }
+
+    /// The result spec of `o` (validated to exist).
+    pub fn result(&self, o: Outcome) -> Option<&ResultSpec> {
+        self.results.get(&o)
+    }
+
+    /// Checks completeness and bounds.
+    pub fn validate(&self) -> Result<(), PersonaError> {
+        if self.name.trim().is_empty() {
+            return Err(perr("name", "empty"));
+        }
+        for o in Outcome::ALL {
+            let r = self
+                .results
+                .get(&o)
+                .ok_or_else(|| perr("results", format!("missing outcome {o:?}")))?;
+            if !(0..=i64::from(i32::MAX)).contains(&r.code) {
+                return Err(perr("results", format!("{o:?}: code out of range")));
+            }
+            check_template(&r.message).map_err(|e| perr("results", format!("{o:?}: {e}")))?;
+            if r.message.len() > 4096 {
+                return Err(perr("results", format!("{o:?}: message too long")));
+            }
+            for u in r.referral.iter().flatten() {
+                check_template(u).map_err(|e| perr("results", format!("{o:?}: {e}")))?;
+            }
+        }
+        // Root entry.
+        if self.root_dse.attributes.len() > 256 {
+            return Err(perr("root_dse", "too many attributes"));
+        }
+        for a in &self.root_dse.attributes {
+            if a.name.is_empty() {
+                return Err(perr("root_dse", "empty attribute name"));
+            }
+            for v in &a.values {
+                v.validate()
+                    .map_err(|e| perr("root_dse", format!("{}: {e}", a.name)))?;
+            }
+        }
+        // Limits.
+        let d = &self.limits.decode;
+        if d.max_message_bytes < 64 || d.max_message_bytes > 64 * 1024 * 1024 {
+            return Err(perr(
+                "limits.decode.max_message_bytes",
+                "must be 64 B..64 MiB",
+            ));
+        }
+        if d.max_depth == 0 || d.max_depth > 512 {
+            return Err(perr("limits.decode.max_depth", "must be 1..512"));
+        }
+        if d.max_elements == 0
+            || d.max_filter_items == 0
+            || d.max_filter_depth == 0
+            || d.max_attributes == 0
+            || d.max_values == 0
+        {
+            return Err(perr("limits.decode", "limits must be positive"));
+        }
+        if self.limits.max_examined_entries == 0 || self.limits.max_filter_steps == 0 {
+            return Err(perr("limits", "work limits must be positive"));
+        }
+        if self.limits.max_event_bytes > 1024 * 1024 {
+            return Err(perr("limits.max_event_bytes", "at most 1 MiB"));
+        }
+        // Bind.
+        if self.bind.versions.is_empty() {
+            return Err(perr("bind.versions", "empty"));
+        }
+        if self.bind.identity.is_empty() {
+            return Err(perr("bind.identity", "empty"));
+        }
+        for (i, r) in self.bind.state_rules.iter().enumerate() {
+            check_filter(&format!("bind.state_rules[{i}]"), &r.filter)?;
+            if !r.outcome.is_bind_failure() {
+                return Err(perr(
+                    &format!("bind.state_rules[{i}]"),
+                    "outcome must be a bind failure",
+                ));
+            }
+        }
+        if self.sasl.max_legs == 0 || self.sasl.max_legs > 16 {
+            return Err(perr("sasl.max_legs", "must be 1..16"));
+        }
+        for m in &self.sasl.mechanisms {
+            if m.name.is_empty() || m.name.len() > 64 {
+                return Err(perr("sasl.mechanisms", "bad mechanism name"));
+            }
+        }
+        // Controls and extended operations.
+        for c in &self.controls {
+            if !is_oid(&c.oid) {
+                return Err(perr("controls", format!("bad OID {:?}", c.oid)));
+            }
+            if let ControlKind::ServerSort { response_oid, .. } = &c.kind
+                && !is_oid(response_oid)
+            {
+                return Err(perr("controls", format!("bad OID {response_oid:?}")));
+            }
+            if c.kind == ControlKind::PagedResults && self.paging.is_none() {
+                return Err(perr("paging", "required when paged results are supported"));
+            }
+        }
+        for e in &self.extended {
+            if !is_oid(&e.oid) {
+                return Err(perr("extended", format!("bad OID {:?}", e.oid)));
+            }
+            if let ExtendedKind::WhoAmI { template, .. } = &e.kind {
+                check_template(template).map_err(|x| perr("extended", x))?;
+            }
+        }
+        if let Some(n) = &self.malformed.notice_name
+            && !is_oid(n)
+        {
+            return Err(perr("malformed.notice_name", "bad OID"));
+        }
+        // Access.
+        if let Some(f) = &self.access.privileged_filter {
+            check_filter("access.privileged_filter", f)?;
+        }
+        for (n, c) in [
+            ("anonymous", &self.access.anonymous),
+            ("authenticated", &self.access.authenticated),
+            ("privileged", &self.access.privileged),
+        ] {
+            if let Some(f) = &c.hidden_entries {
+                check_filter(&format!("access.{n}.hidden_entries"), f)?;
+            }
+        }
+        // Paging.
+        if let Some(p) = &self.paging {
+            if p.max_page_size == 0 || p.max_concurrent == 0 || p.max_concurrent > 64 {
+                return Err(perr(
+                    "paging",
+                    "page size and concurrency must be positive (≤64)",
+                ));
+            }
+            let len = match p.cookie {
+                CookieFormat::Random { length } | CookieFormat::Counter { length, .. } => length,
+            };
+            if len == 0 || len > 64 {
+                return Err(perr("paging.cookie", "length must be 1..64"));
+            }
+        }
+        // Connection.
+        let c = &self.connection;
+        if c.idle_timeout_secs == 0 || c.max_connection_secs == 0 || c.max_operations == 0 {
+            return Err(perr(
+                "connection",
+                "timeouts and operation limit must be positive",
+            ));
+        }
+        if c.max_read_ahead == 0 || c.max_read_ahead > 1024 {
+            return Err(perr("connection.max_read_ahead", "must be 1..1024"));
+        }
+        check_reaction("connection.idle_reaction", &c.idle_reaction)?;
+        // Referrals.
+        if let OutsideMode::Referral { urls } = &self.referrals.outside {
+            if urls.is_empty() {
+                return Err(perr("referrals.outside", "referral needs URLs"));
+            }
+            for u in urls {
+                check_template(u).map_err(|e| perr("referrals.outside", e))?;
+            }
+        }
+        for c in &self.referrals.continuations {
+            if crate::dn::Dn::parse(c.at.as_bytes()).is_err() || c.urls.is_empty() {
+                return Err(perr("referrals.continuations", "bad DN or no URL"));
+            }
+        }
+        // Pacing.
+        check_delay("pacing.bind_success", &self.pacing.bind_success)?;
+        check_delay("pacing.bind_failure", &self.pacing.bind_failure)?;
+        check_delay("pacing.search", &self.pacing.search)?;
+        check_delay("pacing.other", &self.pacing.other)?;
+        // Writes.
+        if self.writes.mode == WriteMode::Overlay
+            && (self.writes.max_entries_per_principal == 0
+                || self.writes.max_principals == 0
+                || self.writes.max_bytes_per_principal == 0)
+        {
+            return Err(perr("writes", "overlay limits must be positive"));
+        }
+        // Matching.
+        if self.matching.max_chain_depth == 0
+            || self.matching.max_chain_depth > 64
+            || self.matching.max_chain_nodes == 0
+        {
+            return Err(perr("matching", "chain limits must be 1..64 hops, ≥1 node"));
+        }
+        // Search.
+        if let Some(r) = &self.search.range
+            && r.max_values == 0
+        {
+            return Err(perr("search.range.max_values", "must be positive"));
+        }
+        if self.search.selectors.all_user.is_empty()
+            || self.search.selectors.no_attributes.is_empty()
+        {
+            return Err(perr("search.selectors", "empty selector"));
+        }
+        // CLDAP.
+        if let Some(c) = &self.cldap {
+            if c.max_amplification == 0 || c.max_amplification > 64 {
+                return Err(perr("cldap.max_amplification", "must be 1..64"));
+            }
+            if c.max_response_bytes == 0 || c.max_response_bytes > 65_507 {
+                return Err(perr("cldap.max_response_bytes", "must be 1..65507"));
+            }
+            if c.max_request_bytes == 0 || c.max_request_bytes > 65_507 {
+                return Err(perr("cldap.max_request_bytes", "must be 1..65507"));
+            }
+            if c.rate.burst == 0 || c.rate.max_peers == 0 {
+                return Err(perr("cldap.rate", "burst and max_peers must be positive"));
+            }
+            for a in &c.ping_attributes {
+                for p in &a.parts {
+                    match p {
+                        TemplatePart::Hex(h) => {
+                            hex::decode(h)
+                                .map_err(|e| perr("cldap.ping_attributes", e.to_string()))?;
+                        }
+                        TemplatePart::Value(v) => {
+                            v.validate()
+                                .map_err(|e| perr("cldap.ping_attributes", e.to_string()))?;
+                        }
+                        TemplatePart::Assertion { .. } => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oids() {
+        assert!(is_oid("1.2.3"));
+        assert!(!is_oid("1"));
+        assert!(!is_oid("1..2"));
+        assert!(!is_oid("a.b"));
+    }
+
+    #[test]
+    fn templates() {
+        assert!(check_template("bad {user} at {dn} {{x}}").is_ok());
+        assert!(check_template("{nope}").is_err());
+        assert!(check_template("{dn").is_err());
+        assert!(check_template("}").is_err());
+        let out = expand_template("u={user} {{lit}}", &|n| (n == "user").then(|| "bob".into()));
+        assert_eq!(out, "u=bob {lit}");
+    }
+}
