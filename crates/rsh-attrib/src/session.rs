@@ -127,6 +127,78 @@ pub struct TimingStats {
     pub cv: f64,
 }
 
+/// Version of [`SessionSnapshot`].
+pub const SESSION_SNAPSHOT_VERSION: u32 = 1;
+
+/// One observation inside a [`SessionSnapshot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HitSnapshot {
+    /// Index of the observation in its session.
+    pub index: u64,
+    /// Its timestamp, ms since the epoch.
+    pub ts_ms: u64,
+}
+
+fn hit_out(h: Hit) -> HitSnapshot {
+    HitSnapshot {
+        index: h.index,
+        ts_ms: h.ts,
+    }
+}
+
+fn hit_in(h: HitSnapshot) -> Hit {
+    Hit {
+        index: h.index,
+        ts: h.ts_ms,
+    }
+}
+
+/// Progress of one multi-step rule, keyed by a stable rule key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequenceSnapshot {
+    /// `signature:<id>` or `tool:<tool id>/<indicator id>`.
+    pub rule: String,
+    /// Remembered hits per step, oldest first.
+    pub steps: Vec<Vec<HitSnapshot>>,
+    /// Timestamp of the last progress (eviction order).
+    pub last_ts_ms: u64,
+}
+
+/// A tool indicator that matched in the session (first hit).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolHitSnapshot {
+    /// Tool identifier.
+    pub tool: String,
+    /// Indicator identifier, unique within the tool.
+    pub indicator: String,
+    /// The observation that matched it first.
+    pub hit: HitSnapshot,
+}
+
+/// Serialisable copy of a [`SessionState`], made by
+/// [`crate::Attributor::snapshot_session`] and read back by
+/// [`crate::Attributor::restore_session`].
+///
+/// Rule progress is keyed by rule identifiers, not by compile order, so a snapshot survives a
+/// restart with the same library and, for the rules that still exist with the same number of
+/// steps, a library reload. Restoring re-applies every [`Limits`] bound.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionSnapshot {
+    /// [`SESSION_SNAPSHOT_VERSION`].
+    pub version: u32,
+    /// Observations seen so far.
+    pub observations: u64,
+    /// Remembered timestamps (timing features), oldest first.
+    pub timestamps: Vec<u64>,
+    /// Furthest stage and its transitions.
+    pub stages: StageTracker,
+    /// Multi-step rules in progress.
+    pub sequences: Vec<SequenceSnapshot>,
+    /// Tool indicators matched so far.
+    pub tool_hits: Vec<ToolHitSnapshot>,
+}
+
 /// State one session carries between observations.
 #[derive(Clone, Debug, Default)]
 pub struct SessionState {
@@ -241,6 +313,139 @@ impl SessionState {
             return None;
         }
         Some(chosen)
+    }
+
+    /// Serialisable copy. `rule_key` names a sequence rule, `tool_key` a tool indicator; rule
+    /// progress is left out when the state belongs to another attributor (`generation`).
+    pub(crate) fn export(
+        &self,
+        generation: u64,
+        rule_key: impl Fn(u32) -> Option<String>,
+        tool_key: impl Fn(u32, u32) -> Option<(String, String)>,
+    ) -> SessionSnapshot {
+        let own = self.generation == generation;
+        let sequences = if own {
+            self.seq
+                .iter()
+                .filter_map(|(rule, p)| {
+                    Some(SequenceSnapshot {
+                        rule: rule_key(*rule)?,
+                        steps: p
+                            .steps
+                            .iter()
+                            .map(|q| q.iter().map(|h| hit_out(*h)).collect())
+                            .collect(),
+                        last_ts_ms: p.last_ts,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let tool_hits = if own {
+            self.tool_hits
+                .iter()
+                .filter_map(|((t, i), h)| {
+                    let (tool, indicator) = tool_key(*t, *i)?;
+                    Some(ToolHitSnapshot {
+                        tool,
+                        indicator,
+                        hit: hit_out(*h),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        SessionSnapshot {
+            version: SESSION_SNAPSHOT_VERSION,
+            observations: self.next_index,
+            timestamps: self.timestamps.iter().copied().collect(),
+            stages: self.stages.clone(),
+            sequences,
+            tool_hits,
+        }
+    }
+
+    /// Rebuilds a state from a snapshot, bound to `generation`. `rule` resolves a rule key to
+    /// the rule number and its step count, `tool` a tool indicator to its numbers; unknown
+    /// keys and mismatched step counts are dropped. Every bound of `limits` is re-applied.
+    pub(crate) fn import(
+        snap: &SessionSnapshot,
+        generation: u64,
+        rule: impl Fn(&str) -> Option<(u32, usize)>,
+        tool: impl Fn(&str, &str) -> Option<(u32, u32)>,
+        limits: &Limits,
+    ) -> SessionState {
+        let mut st = SessionState {
+            generation,
+            next_index: snap.observations,
+            ..SessionState::default()
+        };
+        let keep_ts = limits.max_session_timestamps.max(1);
+        let skip_ts = snap.timestamps.len().saturating_sub(keep_ts);
+        st.timestamps = snap.timestamps.iter().skip(skip_ts).copied().collect();
+
+        let mut stages = snap.stages.clone();
+        if stages.transitions.len() > limits.max_stage_transitions {
+            stages.transitions.truncate(limits.max_stage_transitions);
+            stages.truncated = true;
+        }
+        if stages.per_vuln.len() > limits.max_tracked_vulns {
+            let keep: BTreeMap<String, Stage> = stages
+                .per_vuln
+                .iter()
+                .take(limits.max_tracked_vulns)
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            stages.per_vuln = keep;
+            stages.truncated = true;
+        }
+        st.stages = stages;
+
+        // Most recently progressed rules first, so that the cap keeps those.
+        let mut seqs: Vec<&SequenceSnapshot> = snap.sequences.iter().collect();
+        seqs.sort_by(|a, b| {
+            b.last_ts_ms
+                .cmp(&a.last_ts_ms)
+                .then_with(|| a.rule.cmp(&b.rule))
+        });
+        let per_step = limits.max_hits_per_step.max(1);
+        for s in seqs {
+            if st.seq.len() >= limits.max_session_sequence_rules {
+                break;
+            }
+            let Some((rule_no, nsteps)) = rule(&s.rule) else {
+                continue;
+            };
+            if nsteps == 0 || s.steps.len() != nsteps || st.seq.contains_key(&rule_no) {
+                continue;
+            }
+            let steps = s
+                .steps
+                .iter()
+                .map(|q| {
+                    let skip = q.len().saturating_sub(per_step);
+                    q.iter().skip(skip).map(|h| hit_in(*h)).collect()
+                })
+                .collect();
+            st.seq.insert(
+                rule_no,
+                SeqProgress {
+                    steps,
+                    last_ts: s.last_ts_ms,
+                },
+            );
+        }
+        for th in &snap.tool_hits {
+            if st.tool_hits.len() >= limits.max_session_tool_hits {
+                break;
+            }
+            if let Some(k) = tool(&th.tool, &th.indicator) {
+                st.tool_hits.entry(k).or_insert_with(|| hit_in(th.hit));
+            }
+        }
+        st
     }
 
     /// Remembers that a tool indicator matched (first hit kept).

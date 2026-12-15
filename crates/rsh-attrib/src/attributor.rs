@@ -1,6 +1,6 @@
 //! The attributor: one call per transaction, synchronous and bounded.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,9 @@ use crate::library::{Library, TimingSpec};
 use crate::limits::Limits;
 use crate::matcher::{Matcher, MatcherStats, Owner, RuleBody};
 use crate::observation::Observation;
-use crate::session::{Hit, SessionState, StepEvidence, timing_stats};
+use crate::session::{
+    Hit, SESSION_SNAPSHOT_VERSION, SessionSnapshot, SessionState, StepEvidence, timing_stats,
+};
 use crate::templates::TemplateIndex;
 
 /// Configuration of an [`Attributor`].
@@ -82,6 +84,12 @@ pub struct Attributor {
     packs: BTreeMap<String, PackInfo>,
     timing_rules: Vec<(u32, u32, TimingSpec)>,
     generation: u64,
+    /// Stable key of each sequence rule (snapshots), by rule number.
+    sequence_keys: HashMap<u32, String>,
+    /// Rule number and step count of each sequence rule, by stable key.
+    sequence_rules: HashMap<String, (u32, usize)>,
+    /// Tool and indicator numbers, by identifiers.
+    tool_indicators: HashMap<(String, String), (u32, u32)>,
 }
 
 impl Attributor {
@@ -116,6 +124,37 @@ impl Attributor {
                 _ => None,
             })
             .collect();
+        let mut sequence_keys = HashMap::new();
+        let mut sequence_rules = HashMap::new();
+        for (n, r) in matcher.rules.iter().enumerate() {
+            let RuleBody::Sequence { units, .. } = &r.body else {
+                continue;
+            };
+            let Ok(n) = u32::try_from(n) else {
+                continue;
+            };
+            let key = match r.owner {
+                Owner::Signature(s) => library
+                    .signatures
+                    .get(s as usize)
+                    .map(|sig| format!("signature:{}", sig.spec.id)),
+                Owner::ToolIndicator { tool, indicator } => {
+                    indicator_ids(&library, tool, indicator).map(|(t, i)| format!("tool:{t}/{i}"))
+                }
+            };
+            if let Some(k) = key {
+                sequence_rules.insert(k.clone(), (n, units.len()));
+                sequence_keys.insert(n, k);
+            }
+        }
+        let mut tool_indicators = HashMap::new();
+        for (t, tool) in library.tools.iter().enumerate() {
+            for (i, ind) in tool.spec.indicators.iter().enumerate() {
+                if let (Ok(t), Ok(i)) = (u32::try_from(t), u32::try_from(i)) {
+                    tool_indicators.insert((tool.spec.id.clone(), ind.id.clone()), (t, i));
+                }
+            }
+        }
         tracing::debug!(
             signatures = library.signatures.len(),
             tools = library.tools.len(),
@@ -132,6 +171,9 @@ impl Attributor {
             packs,
             timing_rules,
             generation: GENERATION.fetch_add(1, Ordering::Relaxed),
+            sequence_keys,
+            sequence_rules,
+            tool_indicators,
         })
     }
 
@@ -160,6 +202,44 @@ impl Attributor {
         let mut s = SessionState::new();
         s.sync_generation(self.generation);
         s
+    }
+
+    /// A serialisable copy of a session's state (to checkpoint it). Rule progress is keyed by
+    /// rule identifiers; a state made by another attributor keeps only its stage history and
+    /// timing, as [`Self::attribute_in_session`] would.
+    pub fn snapshot_session(&self, st: &SessionState) -> SessionSnapshot {
+        st.export(
+            self.generation,
+            |rule| self.sequence_keys.get(&rule).cloned(),
+            |tool, indicator| {
+                indicator_ids(&self.library, tool, indicator)
+                    .map(|(t, i)| (t.to_owned(), i.to_owned()))
+            },
+        )
+    }
+
+    /// Rebuilds a session's state from [`Self::snapshot_session`], bound to this attributor.
+    /// Progress of rules this library no longer has (or whose step count changed) is dropped;
+    /// every bound of the configured [`crate::Limits`] is re-applied. Fails only on a snapshot
+    /// format this build does not read.
+    pub fn restore_session(&self, snap: &SessionSnapshot) -> Result<SessionState, String> {
+        if snap.version != SESSION_SNAPSHOT_VERSION {
+            return Err(format!(
+                "session snapshot version {} (this build reads {SESSION_SNAPSHOT_VERSION})",
+                snap.version
+            ));
+        }
+        Ok(SessionState::import(
+            snap,
+            self.generation,
+            |key| self.sequence_rules.get(key).copied(),
+            |tool, indicator| {
+                self.tool_indicators
+                    .get(&(tool.to_owned(), indicator.to_owned()))
+                    .copied()
+            },
+            &self.cfg.limits,
+        ))
     }
 
     /// Attributes one observation without caller-kept state. Multi-step signatures and tool
@@ -528,4 +608,11 @@ impl Attributor {
         });
         out
     }
+}
+
+/// Identifiers of tool `tool`'s indicator `indicator`.
+fn indicator_ids(library: &Library, tool: u32, indicator: u32) -> Option<(&str, &str)> {
+    let t = library.tools.get(tool as usize)?;
+    let i = t.spec.indicators.get(indicator as usize)?;
+    Some((t.spec.id.as_str(), i.id.as_str()))
 }

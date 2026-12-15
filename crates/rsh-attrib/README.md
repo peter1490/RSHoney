@@ -71,6 +71,11 @@ let mut session: SessionState = attributor.new_session();
 let a = attributor.attribute_in_session(&obs, &mut session);         // caller keeps state
 session.stages();                                                    // &StageTracker
 
+// Session checkpoints: rules and tool indicators named by id, so a changed library drops
+// only the progress of rules that no longer exist; limits are re-applied on restore.
+let snap: SessionSnapshot = attributor.snapshot_session(&session);   // serde
+let session: SessionState = attributor.restore_session(&snap)?;      // Err only on version
+
 // IDS alerts.
 let (alerts, errors) = IdsAlert::parse_eve_lines(bytes, 10_000);
 let mut index = IdsAlertIndex::new(100_000, 5_000);

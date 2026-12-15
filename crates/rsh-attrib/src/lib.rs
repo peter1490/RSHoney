@@ -80,7 +80,10 @@ pub use matcher::MatcherStats;
 pub use observation::{
     ConnectionFacts, DecoyFacts, HttpHeader, HttpObservation, Observation, RouteAnnotation,
 };
-pub use session::{SessionState, StageTracker, StageTransition, StepEvidence, TimingStats};
+pub use session::{
+    HitSnapshot, SESSION_SNAPSHOT_VERSION, SequenceSnapshot, SessionSnapshot, SessionState,
+    StageTracker, StageTransition, StepEvidence, TimingStats, ToolHitSnapshot,
+};
 pub use stage::Stage;
 pub use templates::{
     SkippedTemplate, TemplateConfig, TemplateIndex, TemplateIndexBuilder, TemplateInfo,
