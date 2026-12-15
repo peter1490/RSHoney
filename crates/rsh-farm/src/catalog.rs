@@ -104,6 +104,7 @@ pub struct Catalog {
     env: Arc<dyn Env>,
     verifier: Arc<BundleVerifier>,
     bundles: Mutex<BTreeMap<(PathBuf, String), Arc<Bundle>>>,
+    kept: Mutex<BTreeMap<(String, String), Vec<u8>>>,
 }
 
 impl std::fmt::Debug for Catalog {
@@ -123,6 +124,24 @@ fn read_limited(path: &Path) -> Result<Vec<u8>, FarmError> {
         )));
     }
     std::fs::read(path).map_err(|e| FarmError::io(path, e))
+}
+
+/// Writes `bytes` to a new file readable by its owner only.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 fn sha256_hex(b: &[u8]) -> String {
@@ -171,7 +190,74 @@ impl Catalog {
             env,
             verifier,
             bundles: Mutex::new(BTreeMap::new()),
+            kept: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// The text of service descriptor `name` of `kind`.
+    ///
+    /// A descriptor is a document a service parses itself: an engine persona, a directory,
+    /// a mailbox seed, a MIB tree. It is looked up in `catalog.descriptors[kind][name]`, then
+    /// as `<descriptors_dir>/<kind>/<name>.<ext>` with `ext` one of `yaml`, `yml`, `json`,
+    /// `toml`, `ldif`, `txt`. `kind` and `name` must be plain names; nothing is read outside
+    /// the configured locations, and at most [`MAX_DESCRIPTOR_BYTES`] are read.
+    pub fn descriptor(&self, kind: &str, name: &str) -> Result<String, FarmError> {
+        let missing =
+            || FarmError::Config(format!("descriptor {kind}/{name} is not in the catalogue"));
+        let path = match self.cfg.descriptors.get(kind).and_then(|m| m.get(name)) {
+            Some(p) => p.clone(),
+            None => {
+                let dir = self.cfg.descriptors_dir.as_ref().ok_or_else(missing)?;
+                let kind_dir = dir.join(safe_name(kind).ok_or_else(missing)?);
+                let name = safe_name(name).ok_or_else(missing)?;
+                ["yaml", "yml", "json", "toml", "ldif", "txt"]
+                    .iter()
+                    .map(|e| kind_dir.join(format!("{name}.{e}")))
+                    .find(|p| p.is_file())
+                    .ok_or_else(missing)?
+            }
+        };
+        String::from_utf8(read_limited(&path)?)
+            .map_err(|_| FarmError::Config(format!("{} is not UTF-8", path.display())))
+    }
+
+    /// Bytes generated once and kept: `generate` runs the first time `kind`/`name` is asked
+    /// for, and the same bytes are returned from then on, across restarts when the node has a
+    /// state directory (`state_dir/kept/<kind>/<name>`, readable by the owner only).
+    ///
+    /// For secrets a decoy must keep stable, such as SSH host keys or per-decoy service keys.
+    /// Without a state directory the bytes live for the life of the process.
+    pub fn persistent(
+        &self,
+        kind: &str,
+        name: &str,
+        generate: &mut dyn FnMut() -> Vec<u8>,
+    ) -> Result<Vec<u8>, FarmError> {
+        let bad = || FarmError::Config(format!("kept item {kind}/{name}: not a plain name"));
+        let kind = safe_name(kind).ok_or_else(bad)?;
+        let name = safe_name(name).ok_or_else(bad)?;
+        let key = (kind.to_owned(), name.to_owned());
+        let mut kept = self.kept.lock();
+        if let Some(b) = kept.get(&key) {
+            return Ok(b.clone());
+        }
+        let path = self
+            .state_dir
+            .as_ref()
+            .map(|d| d.join("kept").join(kind).join(name));
+        if let Some(path) = path.as_ref().filter(|p| p.is_file()) {
+            let bytes = read_limited(path)?;
+            kept.insert(key, bytes.clone());
+            return Ok(bytes);
+        }
+        let bytes = generate();
+        if let Some(path) = &path
+            && let Err(e) = write_private(path, &bytes)
+        {
+            tracing::warn!(error = %e, path = %path.display(), "could not store a kept item");
+        }
+        kept.insert(key, bytes.clone());
+        Ok(bytes)
     }
 
     /// The configuration.
@@ -552,6 +638,77 @@ mod tests {
         assert!(safe_name(".hidden").is_none());
         assert!(safe_name("a/b").is_none());
         assert!(safe_name("illustrative-gateway@4.2.1").is_some());
+    }
+
+    #[test]
+    fn descriptors_come_from_the_map_or_the_directory_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kind_dir = dir.path().join("ssh");
+        std::fs::create_dir_all(&kind_dir).expect("mkdir");
+        std::fs::write(kind_dir.join("edge.yaml"), "banner: x\n").expect("write");
+        let mapped = dir.path().join("elsewhere.json");
+        std::fs::write(&mapped, "{}").expect("write");
+        let mut cfg = CatalogConfig {
+            descriptors_dir: Some(dir.path().to_path_buf()),
+            ..CatalogConfig::default()
+        };
+        cfg.descriptors
+            .entry("snmp".to_owned())
+            .or_default()
+            .insert("tree".to_owned(), mapped);
+        let env: Arc<dyn Env> = Arc::new(rsh_base::TestEnv::default());
+        let cat = Catalog::new(cfg, None, env).expect("catalog");
+        assert_eq!(cat.descriptor("ssh", "edge").expect("dir"), "banner: x\n");
+        assert_eq!(cat.descriptor("snmp", "tree").expect("map"), "{}");
+        assert!(cat.descriptor("ssh", "missing").is_err());
+        assert!(cat.descriptor("ssh", "../ssh/edge").is_err());
+        assert!(cat.descriptor("../ssh", "edge").is_err());
+        assert!(cat.descriptor("ssh/..", "edge").is_err());
+    }
+
+    #[test]
+    fn kept_items_are_generated_once_and_survive_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = || {
+            let env: Arc<dyn Env> = Arc::new(rsh_base::TestEnv::default());
+            Catalog::new(
+                CatalogConfig::default(),
+                Some(dir.path().to_path_buf()),
+                env,
+            )
+            .expect("catalog")
+        };
+        let mut calls = 0u8;
+        let cat = open();
+        let mut make = || {
+            calls += 1;
+            vec![calls; 4]
+        };
+        let a = cat
+            .persistent("ssh-hostkey", "dcy_1", &mut make)
+            .expect("a");
+        let b = cat
+            .persistent("ssh-hostkey", "dcy_1", &mut make)
+            .expect("b");
+        let other = cat
+            .persistent("ssh-hostkey", "dcy_2", &mut make)
+            .expect("c");
+        assert_eq!(a, b);
+        assert_ne!(a, other);
+        let again = open()
+            .persistent("ssh-hostkey", "dcy_1", &mut make)
+            .expect("restart");
+        assert_eq!(a, again);
+        assert!(cat.persistent("../x", "dcy_1", &mut make).is_err());
+        assert!(cat.persistent("ssh-hostkey", "a/b", &mut make).is_err());
+        assert_eq!(calls, 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.path().join("kept").join("ssh-hostkey").join("dcy_1");
+            let mode = std::fs::metadata(p).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]

@@ -8,9 +8,40 @@ use rsh_base::Transport;
 
 use super::Service;
 
-/// Every built-in service.
+/// Every built-in service. Each service module exports `service()`; the `svc-*` features
+/// select which modules are compiled.
 pub fn builtin() -> Vec<Arc<dyn Service>> {
-    vec![Arc::new(super::http::HttpService)]
+    #[allow(unused_mut)]
+    let mut services: Vec<Arc<dyn Service>> = vec![Arc::new(super::http::HttpService)];
+    #[cfg(feature = "svc-shell")]
+    {
+        services.push(super::ssh::service());
+        services.push(super::telnet::service());
+    }
+    #[cfg(feature = "svc-ftp")]
+    services.push(super::ftp::service());
+    #[cfg(feature = "svc-mail")]
+    {
+        services.push(super::smtp::service());
+        services.push(super::imap::service());
+        services.push(super::pop3::service());
+    }
+    #[cfg(feature = "svc-windows")]
+    {
+        services.push(super::smb::service());
+        services.push(super::rdp::service());
+    }
+    #[cfg(feature = "svc-directory")]
+    {
+        services.push(super::ldap::service());
+        services.push(super::kerberos::service());
+    }
+    #[cfg(feature = "svc-datagram")]
+    {
+        services.push(super::snmp::service());
+        services.push(super::ike::service());
+    }
+    services
 }
 
 /// Services by surface protocol.

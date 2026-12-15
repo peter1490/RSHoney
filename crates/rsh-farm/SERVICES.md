@@ -7,10 +7,11 @@ or publish; the node does that around them.
 ## Adding a service
 
 1. One directory per service: `src/services/<name>/` with `mod.rs` holding `<Name>Service`
-   (implements `Service`) and `<Name>Instance` (implements `ServiceInstance`).
-2. Register it in the one registry file, `src/services/registry.rs` (`builtin()`), with the
-   surface `protocol` names and transports it serves. A surface no service claims stays
-   closed and `--check` reports it.
+   (implements `Service`), `<Name>Instance` (implements `ServiceInstance`) and
+   `pub fn service() -> Arc<dyn Service>`.
+2. It is registered in the one registry file, `src/services/registry.rs` (`builtin()`),
+   behind its group feature (see below), with the surface `protocol` names and transports it
+   serves. A surface no service claims stays closed and `--check` reports it.
 3. `Service::build(&DecoyContext)` runs once per decoy version. Load the engine persona from
    the catalogue by name (never from constants: rule R1) and fail with a message when
    something is missing; the reconciler then keeps the previous version.
@@ -20,6 +21,42 @@ or publish; the node does that around them.
    the recording and isolates panics. Honour `ctx.cancel`.
 5. Add an end-to-end test under `tests/` (port 0, illustrative fixtures) and a line in
    the table below.
+
+## Service groups and build features
+
+Every engine crate is a plain dependency of `rsh-farm`, so all builds share one dependency
+graph. A `svc-*` feature only selects which service modules are compiled:
+
+| Feature | Modules under `src/services/` |
+|---|---|
+| `svc-shell` | `ssh`, `telnet` |
+| `svc-ftp` | `ftp` |
+| `svc-mail` | `smtp`, `imap`, `pop3` |
+| `svc-windows` | `smb`, `rdp` |
+| `svc-directory` | `ldap` (LDAP and CLDAP), `kerberos` |
+| `svc-datagram` | `snmp`, `ike` |
+| `all-services` | all of the above |
+
+Each module exports `pub fn service() -> Arc<dyn Service>`; `registry.rs` and
+`services/mod.rs` already list every module behind its feature. While a group is being
+written, build and test it alone, so that another group's unfinished code cannot break the
+build: `cargo test --features svc-mail --lib` and `cargo test --features svc-mail --test
+svc_mail`. A group's tests live in `tests/svc_<group>*.rs`, start with
+`#![cfg(feature = "svc-<group>")]`, and keep fixtures under `tests/fixtures/svc-<group>/`.
+
+## Descriptors and kept secrets
+
+* `ctx.catalog.descriptor(kind, name) -> Result<String, FarmError>` returns the text of a
+  document the service parses itself, with the engine crate's own loader: the engine
+  persona, a directory, a mailbox seed, a MIB tree. It is read from
+  `catalog.descriptors[kind][name]` or `<catalog.descriptors_dir>/<kind>/<name>.<ext>`.
+  Convention: the service's own descriptor is `descriptor(<service name>,
+  <ctx.binding.profile.name>)`, a small YAML document that names everything else the service
+  loads (other descriptors, TLS persona, certificate, NTLM persona). Nothing an attacker can
+  fingerprint is a constant in the service (rule R1).
+* `ctx.catalog.persistent(kind, name, generate) -> Result<Vec<u8>, FarmError>` returns bytes
+  generated once and kept across restarts under the node's state directory, readable by the
+  owner only: SSH host keys, per-decoy service keys. Use the decoy id in `name`.
 
 ## What a service gets
 

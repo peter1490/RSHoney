@@ -233,6 +233,13 @@ pub struct CatalogConfig {
     /// NTLM persona per profile name (enables NTLM/Negotiate on HTTP/1).
     #[serde(default)]
     pub ntlm_by_profile: BTreeMap<String, String>,
+    /// Service descriptors by kind, then name: documents a service parses itself (engine
+    /// personas, directory contents, mailbox seeds, MIB trees…). See `SERVICES.md`.
+    #[serde(default)]
+    pub descriptors: BTreeMap<String, BTreeMap<String, PathBuf>>,
+    /// Directory of `<kind>/<name>.<ext>` service descriptors.
+    #[serde(default)]
+    pub descriptors_dir: Option<PathBuf>,
 }
 
 impl Default for CatalogConfig {
@@ -254,6 +261,8 @@ impl Default for CatalogConfig {
             h2_by_profile: BTreeMap::new(),
             ntlm_personas: BTreeMap::new(),
             ntlm_by_profile: BTreeMap::new(),
+            descriptors: BTreeMap::new(),
+            descriptors_dir: None,
         }
     }
 }

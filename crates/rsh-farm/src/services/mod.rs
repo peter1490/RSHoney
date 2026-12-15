@@ -9,6 +9,31 @@
 pub mod http;
 pub mod registry;
 
+#[cfg(feature = "svc-ftp")]
+pub mod ftp;
+#[cfg(feature = "svc-datagram")]
+pub mod ike;
+#[cfg(feature = "svc-mail")]
+pub mod imap;
+#[cfg(feature = "svc-directory")]
+pub mod kerberos;
+#[cfg(feature = "svc-directory")]
+pub mod ldap;
+#[cfg(feature = "svc-mail")]
+pub mod pop3;
+#[cfg(feature = "svc-windows")]
+pub mod rdp;
+#[cfg(feature = "svc-windows")]
+pub mod smb;
+#[cfg(feature = "svc-mail")]
+pub mod smtp;
+#[cfg(feature = "svc-datagram")]
+pub mod snmp;
+#[cfg(feature = "svc-shell")]
+pub mod ssh;
+#[cfg(feature = "svc-shell")]
+pub mod telnet;
+
 use std::sync::Arc;
 
 use rsh_base::{BoxFuture, BoxedIo, ConnInfo, Env, TlsUpgrader, Transport};
