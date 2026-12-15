@@ -1,0 +1,52 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative `stages.publish` section. Destination addresses, names and networks are
+# placeholders (documentation and benchmarking ranges, the reserved `.zz` label); nothing here
+# describes a real deployment, partner or product. See src/stages/publish/README.md.
+destinations:
+  - sink:
+      webhook:
+        name: partner-feed
+        url: "https://feeds.partner.zz/rshoney"
+        signing_secret: partner_feed_hmac
+    items: [indicators]
+    max_tlp: green
+    feed:
+      feed_id: partner-feed
+      name: Partner indicator set
+      purpose: indicator_set
+      kinds: [address, url, domain, file_hash]
+      min_confidence: 60
+      max_ttl_secs: 1209600
+    rate: { max_items: 500, window_secs: 3600 }
+  - sink:
+      webhook:
+        name: soc-alerts
+        url: "https://siem.internal.zz/hooks/rshoney"
+    items: [alerts]
+    max_tlp: red
+    min_severity: medium
+    opsec:
+      redact_fields: []
+policy:
+  indicator_exposures: [external_unattributed, external_branded]
+  min_confidence: 0.5
+  max_age_secs: 604800
+  default_ttl_secs: 604800
+  hash_min_verdict: malicious
+  spoofable_transports: [udp]
+  deny:
+    networks: ["192.0.2.0/24"]
+    domains: ["partner.zz"]
+    substrings: ["canary-"]
+own:
+  networks: ["198.51.100.0/24", "2001:db8::/32"]
+  domains: ["estate.zz"]
+  identifiers: ["ProjectNimbus"]
+limits:
+  max_outbox: 2048
+delivery:
+  drain_grace_ms: 5000
+  resubmit_after_ms: 60000
+  max_resubmits: 3
+secret_env_prefix: RSH_PUBLISH_
