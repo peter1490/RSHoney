@@ -1,0 +1,1063 @@
+//! The IMAP persona.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+use super::{
+    DateFormat, FinalToken, Identity, ImapReply, LineEnding, MechanismKind, PersonaError,
+    SessionLimits, StartTlsPipelined, ViolationAction, check_mechanisms, check_range, check_verbs,
+    perr,
+};
+use crate::template::Template;
+
+/// Verbs the IMAP engine implements. A persona enables them per state in
+/// [`CommandStates`]; `UID` covers `UID FETCH|SEARCH|STORE|COPY|MOVE|EXPUNGE`.
+pub const IMAP_VERBS: &[&str] = &[
+    "CAPABILITY",
+    "NOOP",
+    "LOGOUT",
+    "STARTTLS",
+    "LOGIN",
+    "AUTHENTICATE",
+    "ID",
+    "ENABLE",
+    "NAMESPACE",
+    "LIST",
+    "LSUB",
+    "STATUS",
+    "SELECT",
+    "EXAMINE",
+    "CREATE",
+    "DELETE",
+    "RENAME",
+    "SUBSCRIBE",
+    "UNSUBSCRIBE",
+    "APPEND",
+    "IDLE",
+    "CHECK",
+    "CLOSE",
+    "UNSELECT",
+    "EXPUNGE",
+    "SEARCH",
+    "FETCH",
+    "STORE",
+    "COPY",
+    "MOVE",
+    "UID",
+];
+
+/// Complete description of one IMAP product build as served by one decoy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapPersona {
+    /// Who the host is.
+    pub identity: Identity,
+    /// Format of `{date}`. Absent: `{date}` renders empty.
+    #[serde(default)]
+    pub date_format: Option<DateFormat>,
+    /// The connection greeting.
+    pub greeting: ImapGreeting,
+    /// Capability lists per state, in the exact order sent.
+    pub capabilities: CapabilitySets,
+    /// Parsing tolerance and output string style.
+    pub syntax: ImapSyntax,
+    /// Size and count limits.
+    pub limits: ImapLimits,
+    /// Idle and auto-logout timers.
+    pub timeouts: ImapTimeouts,
+    /// Which verbs are accepted in which state.
+    pub commands: CommandStates,
+    /// Generic error responses.
+    pub errors: ImapErrors,
+    /// Literal handling.
+    pub literals: ImapLiterals,
+    /// STARTTLS.
+    pub starttls: ImapStartTls,
+    /// LOGIN and AUTHENTICATE.
+    pub auth: ImapAuth,
+    /// ID (RFC 2971).
+    pub id: ImapId,
+    /// ENABLE (RFC 5161).
+    pub enable: ImapEnable,
+    /// NAMESPACE (RFC 2342).
+    pub namespace: ImapNamespace,
+    /// LIST and LSUB.
+    pub list: ImapList,
+    /// STATUS.
+    pub status: ImapStatusCommand,
+    /// SELECT and EXAMINE.
+    pub select: ImapSelect,
+    /// CREATE, DELETE, RENAME, SUBSCRIBE, UNSUBSCRIBE.
+    pub mailboxes: ImapMailboxCommands,
+    /// FETCH layout.
+    pub fetch: ImapFetch,
+    /// SEARCH.
+    pub search: ImapSearch,
+    /// STORE.
+    pub store: ImapStoreCommand,
+    /// COPY and MOVE.
+    pub copy: ImapCopy,
+    /// APPEND.
+    pub append: ImapAppend,
+    /// IDLE (RFC 2177).
+    pub idle: ImapIdle,
+    /// Flag lists.
+    pub flags: ImapFlags,
+    /// Responses of commands with a single outcome.
+    pub replies: ImapReplies,
+}
+
+/// The greeting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapGreeting {
+    /// Untagged OK (or PREAUTH/BYE). Put `CAPABILITY {capabilities}` in its code to advertise
+    /// capabilities in the greeting.
+    pub reply: ImapReply,
+    /// Time before the greeting is sent, in milliseconds.
+    #[serde(default)]
+    pub delay_ms: u64,
+    /// Behaviour for a client that talks before the greeting (only detectable with a delay).
+    pub early_talker: ViolationAction<ImapReply>,
+}
+
+/// Capability lists, each in the exact order sent. The engine derives what it supports from
+/// the list of the current state: `STARTTLS`, `LOGINDISABLED`, `AUTH=…`, `SASL-IR`,
+/// `LITERAL+`, `LITERAL-`, `IDLE`, `NAMESPACE`, `ID`, `ENABLE`, `UNSELECT`, `UIDPLUS`, `MOVE`,
+/// `CHILDREN`, `SPECIAL-USE`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilitySets {
+    /// Clear text, not authenticated.
+    pub plain: Vec<String>,
+    /// TLS (after STARTTLS or on an implicit-TLS port), not authenticated.
+    pub tls: Vec<String>,
+    /// Authenticated (clear text, or TLS when `tls_authenticated` is absent).
+    pub authenticated: Vec<String>,
+    /// Authenticated over TLS. Absent: `authenticated`.
+    #[serde(default)]
+    pub tls_authenticated: Option<Vec<String>>,
+}
+
+impl CapabilitySets {
+    /// The list advertised in a given state.
+    pub fn for_state(&self, tls: bool, authenticated: bool) -> &[String] {
+        match (tls, authenticated) {
+            (false, false) => &self.plain,
+            (true, false) => &self.tls,
+            (false, true) => &self.authenticated,
+            (true, true) => self
+                .tls_authenticated
+                .as_deref()
+                .unwrap_or(&self.authenticated),
+        }
+    }
+}
+
+/// Mailbox-name encoding on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailboxEncoding {
+    /// RFC 3501 modified UTF-7.
+    ModifiedUtf7,
+    /// Raw UTF-8.
+    Utf8,
+}
+
+/// How mailbox names are written in LIST, LSUB and STATUS responses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailboxQuoting {
+    /// As an atom when possible, quoted otherwise.
+    WhenNeeded,
+    /// Always as a quoted string.
+    Always,
+}
+
+/// Parsing tolerance and output string style.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapSyntax {
+    /// Line endings accepted.
+    pub line_ending: LineEnding,
+    /// Verbs and keywords are matched case-insensitively (RFC behaviour). If false, only
+    /// upper case is recognised.
+    pub verbs_case_insensitive: bool,
+    /// Mailbox-name encoding.
+    pub mailbox_encoding: MailboxEncoding,
+    /// Mailbox-name quoting in responses.
+    pub mailbox_quoting: MailboxQuoting,
+    /// Strings in responses (envelope fields, ID values) longer than this are sent as
+    /// literals; strings with CR, LF, NUL or 8-bit bytes always are.
+    pub max_quoted_len: usize,
+}
+
+/// Size and count limits. Every buffer and list the engine builds from input is bounded here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapLimits {
+    /// Longest line (literal data excluded), terminator excluded.
+    pub line_max: usize,
+    /// Largest command, literals included (APPEND message data excluded).
+    pub command_max: usize,
+    /// Largest literal inside a command (APPEND message data excluded).
+    pub literal_max: u64,
+    /// Literals per command.
+    pub literals_per_command: u32,
+    /// Largest APPEND message (`{limit}` in `append.too_big`).
+    pub append_max: u64,
+    /// Ranges in one sequence set.
+    pub sequence_ranges_max: usize,
+    /// Keys in one SEARCH.
+    pub search_keys_max: usize,
+    /// Parenthesis nesting depth in one command.
+    pub nesting_max: usize,
+    /// Items in one FETCH.
+    pub fetch_items_max: usize,
+    /// Field pairs in one ID.
+    pub id_fields_max: usize,
+    /// Flags in one STORE or APPEND.
+    pub flags_max: usize,
+    /// MIME nesting depth parsed for BODYSTRUCTURE and sections.
+    pub mime_depth_max: usize,
+    /// MIME parts parsed per message.
+    pub mime_parts_max: usize,
+    /// Message bytes one SEARCH may scan for text keys.
+    pub search_scan_bytes_max: u64,
+    /// Results of one LIST or LSUB.
+    pub list_results_max: usize,
+    /// Longest SASL response line.
+    pub auth_line_max: usize,
+    /// Round trips in one multi-leg AUTHENTICATE.
+    pub auth_legs_max: u32,
+    /// Connection-wide bounds.
+    pub session: SessionLimits,
+}
+
+/// Timers, in seconds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapTimeouts {
+    /// Waiting for a command before authentication.
+    pub not_authenticated_secs: u64,
+    /// Waiting for a command after authentication (auto-logout).
+    pub authenticated_secs: u64,
+    /// Longest IDLE.
+    pub idle_secs: u64,
+    /// Waiting for literal data after a continuation.
+    pub literal_secs: u64,
+    /// Waiting for a SASL response.
+    pub auth_secs: u64,
+    /// Waiting for the TLS handshake after STARTTLS.
+    pub tls_handshake_secs: u64,
+    /// Untagged BYE sent when a timer expires. Absent: silent close.
+    #[serde(default)]
+    pub autologout: Option<ImapReply>,
+}
+
+/// Verbs accepted per state, upper case. A verb the engine implements but no state lists is an
+/// unknown command. A listed verb used in the wrong state gets `errors.needs_auth`,
+/// `errors.needs_selected` or `errors.already_authenticated`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandStates {
+    /// Not authenticated.
+    pub not_authenticated: Vec<String>,
+    /// Authenticated, no mailbox selected.
+    pub authenticated: Vec<String>,
+    /// A mailbox is selected.
+    pub selected: Vec<String>,
+}
+
+/// Response to a line longer than `limits.line_max`. The rest of the line is read and dropped
+/// in bounded memory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverLongLine {
+    /// The response (use `close` to disconnect).
+    pub reply: ImapReply,
+    /// Prefix it with the command's tag when one could be read; otherwise `*`.
+    pub tagged: bool,
+}
+
+/// Generic error responses. Tagged unless stated otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapErrors {
+    /// Unknown or disabled verb (`{command}`).
+    pub unknown_command: ImapReply,
+    /// Malformed arguments (`{command}`).
+    pub syntax_error: ImapReply,
+    /// A line without a usable tag (untagged).
+    pub missing_tag: ImapReply,
+    /// Empty line (untagged). Absent: ignored silently.
+    #[serde(default)]
+    pub empty_line: Option<ImapReply>,
+    /// Command valid only after authentication.
+    pub needs_auth: ImapReply,
+    /// Command valid only with a selected mailbox.
+    pub needs_selected: ImapReply,
+    /// Command valid only before authentication.
+    pub already_authenticated: ImapReply,
+    /// Mailbox does not exist (`{mailbox}`).
+    pub no_such_mailbox: ImapReply,
+    /// Write attempted on a mailbox opened with EXAMINE.
+    pub read_only: ImapReply,
+    /// Message sequence number beyond the mailbox.
+    pub invalid_sequence: ImapReply,
+    /// The mail store failed.
+    pub server_failure: ImapReply,
+    /// Line longer than the limit.
+    pub over_long_line: OverLongLine,
+    /// Command (with its literals) larger than `limits.command_max` or with too many
+    /// literals or nested lists (untagged; normally closing).
+    pub command_too_large: ImapReply,
+    /// BAD responses allowed before the connection is closed. Absent: no limit.
+    #[serde(default)]
+    pub bad_limit: Option<u32>,
+    /// Untagged response sent when the BAD limit is reached (normally BYE, closing).
+    pub bad_limit_reply: ImapReply,
+    /// Untagged response sent when the service shuts down.
+    pub shutdown: ImapReply,
+}
+
+/// What to do with a non-synchronising literal above the limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OversizeNonSync {
+    /// Read and drop its data, then answer `literals.too_large`.
+    Discard,
+    /// Answer `literals.too_large` and close.
+    Disconnect,
+}
+
+/// Literal handling.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapLiterals {
+    /// Text of the `+ …` continuation sent after a synchronising literal marker.
+    pub continuation: Template,
+    /// Literal above `limits.literal_max` (`{limit}`): tagged, no continuation is sent.
+    pub too_large: ImapReply,
+    /// Non-synchronising literal above the limit.
+    pub nonsync_too_large: OversizeNonSync,
+    /// Non-synchronising literal (`{n+}`) when neither LITERAL+ nor LITERAL- is advertised,
+    /// or above 4096 bytes under LITERAL-. `reject` reads and drops the data, then sends the
+    /// (tagged) reply.
+    pub nonsync_unadvertised: ViolationAction<ImapReply>,
+}
+
+/// STARTTLS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapStartTls {
+    /// Tagged OK before the handshake.
+    pub ok: ImapReply,
+    /// STARTTLS not advertised, or no TLS upgrader wired in.
+    pub unavailable: ImapReply,
+    /// STARTTLS inside TLS.
+    pub already_active: ImapReply,
+    /// Bytes pipelined after STARTTLS.
+    pub pipelined_input: StartTlsPipelined<ImapReply>,
+}
+
+/// LOGIN and AUTHENTICATE.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapAuth {
+    /// Successful LOGIN (`CAPABILITY {capabilities}` in the code advertises the new list).
+    pub login_ok: ImapReply,
+    /// Successful AUTHENTICATE.
+    pub authenticate_ok: ImapReply,
+    /// Send `* CAPABILITY …` before a successful LOGIN/AUTHENTICATE response.
+    pub untagged_capability_on_success: bool,
+    /// Failed LOGIN (`delay_ms` reproduces the product's failure delay).
+    pub login_failed: ImapReply,
+    /// Failed AUTHENTICATE.
+    pub authenticate_failed: ImapReply,
+    /// LOGIN while LOGINDISABLED is advertised.
+    pub login_disabled: ImapReply,
+    /// Upper-case mechanism name → how it is served. Usable when advertised as `AUTH=<name>`
+    /// in the current list (or always, with `accept_unadvertised`).
+    pub mechanisms: BTreeMap<String, MechanismKind>,
+    /// Accept a mechanism of `mechanisms` even when the current list does not advertise it.
+    pub accept_unadvertised: bool,
+    /// CRAM-MD5 challenge before base64 (for example `<{rand_digits:10}.{unix_time}@{hostname}>`).
+    #[serde(default)]
+    pub cram_md5_challenge: Option<Template>,
+    /// LOGIN mechanism user-name prompt, before base64 (usually `Username:`).
+    pub login_username_prompt: Template,
+    /// LOGIN mechanism password prompt, before base64 (usually `Password:`).
+    pub login_password_prompt: Template,
+    /// Text of the continuation sent when the server has no challenge to send (`+ ` + text).
+    pub empty_continuation: Template,
+    /// JSON error sent base64-encoded in a continuation before a failed XOAUTH2/OAUTHBEARER
+    /// (the client then sends an empty line). Absent: the failure is sent at once.
+    #[serde(default)]
+    pub oauth_failure: Option<Template>,
+    /// What to do with a final token of a successful token exchange.
+    pub final_token: FinalToken,
+    /// Mechanism unknown, not offered, or initial response without SASL-IR.
+    pub unsupported: ImapReply,
+    /// Client cancelled with `*`.
+    pub cancelled: ImapReply,
+    /// SASL response that is not valid base64.
+    pub bad_base64: ImapReply,
+    /// Failed logins allowed per connection. Absent: no limit.
+    #[serde(default)]
+    pub max_failures: Option<u32>,
+    /// Untagged response sent after the failure that reaches the limit (normally BYE,
+    /// closing). Absent: silent close.
+    #[serde(default)]
+    pub too_many_failures: Option<ImapReply>,
+}
+
+/// One field of the ID response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdField {
+    /// Field name, such as `name` or `vendor`.
+    pub name: String,
+    /// Value; absent renders `NIL`.
+    #[serde(default)]
+    pub value: Option<Template>,
+}
+
+/// ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapId {
+    /// Fields of `* ID (…)`, in order. Absent: `* ID NIL`.
+    #[serde(default)]
+    pub fields: Option<Vec<IdField>>,
+    /// Tagged OK.
+    pub ok: ImapReply,
+}
+
+/// ENABLE.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapEnable {
+    /// Capabilities ENABLE reports as enabled when asked (upper case).
+    pub enableable: Vec<String>,
+    /// Tagged OK.
+    pub ok: ImapReply,
+}
+
+/// One namespace of the NAMESPACE response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamespaceEntry {
+    /// Prefix, such as `""` or `INBOX.`.
+    pub prefix: String,
+    /// Write `NIL` instead of the store's hierarchy delimiter.
+    #[serde(default)]
+    pub nil_delimiter: bool,
+}
+
+/// NAMESPACE.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapNamespace {
+    /// Personal namespaces. Absent: `NIL`.
+    #[serde(default)]
+    pub personal: Option<Vec<NamespaceEntry>>,
+    /// Other users' namespaces. Absent: `NIL`.
+    #[serde(default)]
+    pub other: Option<Vec<NamespaceEntry>>,
+    /// Shared namespaces. Absent: `NIL`.
+    #[serde(default)]
+    pub shared: Option<Vec<NamespaceEntry>>,
+    /// Tagged OK.
+    pub ok: ImapReply,
+}
+
+/// LIST and LSUB.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapList {
+    /// Tagged OK of LIST.
+    pub ok: ImapReply,
+    /// Tagged OK of LSUB.
+    pub lsub_ok: ImapReply,
+    /// Add `\HasChildren` / `\HasNoChildren`.
+    pub children_attributes: bool,
+    /// Add special-use attributes (`\Sent`, `\Trash`…).
+    pub special_use_attributes: bool,
+    /// Special-use attributes come before the others.
+    pub special_use_first: bool,
+}
+
+/// STATUS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapStatusCommand {
+    /// Tagged OK.
+    pub ok: ImapReply,
+}
+
+/// When an untagged SELECT line is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectCondition {
+    /// Always.
+    #[default]
+    Always,
+    /// Only when the mailbox has an unseen message (for `[UNSEEN n]`).
+    HasUnseen,
+    /// Only for SELECT.
+    ReadWrite,
+    /// Only for EXAMINE.
+    ReadOnly,
+}
+
+/// One untagged SELECT line: the text after `* `, with `{flags}`, `{permanent_flags}`,
+/// `{exists}`, `{recent}`, `{first_unseen}`, `{uid_validity}`, `{uid_next}`, `{mailbox}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SelectLine {
+    /// The line.
+    pub line: Template,
+    /// When it is sent.
+    pub when: SelectCondition,
+}
+
+impl<'de> Deserialize<'de> for SelectLine {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Line(Template),
+            Full {
+                line: Template,
+                #[serde(default)]
+                when: SelectCondition,
+            },
+        }
+        Ok(match Repr::deserialize(d)? {
+            Repr::Line(line) => SelectLine {
+                line,
+                when: SelectCondition::Always,
+            },
+            Repr::Full { line, when } => SelectLine { line, when },
+        })
+    }
+}
+
+/// SELECT and EXAMINE.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapSelect {
+    /// Untagged lines, in order.
+    pub untagged: Vec<SelectLine>,
+    /// Tagged OK of SELECT.
+    pub ok_read_write: ImapReply,
+    /// Tagged OK of EXAMINE.
+    pub ok_read_only: ImapReply,
+}
+
+/// CREATE, DELETE, RENAME, SUBSCRIBE, UNSUBSCRIBE.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapMailboxCommands {
+    /// CREATE succeeded.
+    pub create_ok: ImapReply,
+    /// DELETE succeeded.
+    pub delete_ok: ImapReply,
+    /// RENAME succeeded.
+    pub rename_ok: ImapReply,
+    /// SUBSCRIBE succeeded.
+    pub subscribe_ok: ImapReply,
+    /// UNSUBSCRIBE succeeded.
+    pub unsubscribe_ok: ImapReply,
+    /// The target mailbox already exists.
+    pub already_exists: ImapReply,
+    /// DELETE or RENAME of INBOX refused.
+    pub inbox_refused: ImapReply,
+    /// DELETE of a mailbox that has children.
+    pub has_children: ImapReply,
+    /// Name not acceptable (empty, too long, bad characters).
+    pub invalid_name: ImapReply,
+    /// The store's folder limit is reached.
+    pub limit_reached: ImapReply,
+}
+
+/// Where the implicit UID of a UID FETCH goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UidPlacement {
+    /// First item.
+    First,
+    /// Last item.
+    Last,
+}
+
+/// Case of field names echoed in `BODY[HEADER.FIELDS (…)]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldCase {
+    /// As the client wrote them.
+    AsRequested,
+    /// Upper case.
+    Upper,
+}
+
+/// Day-of-month padding in INTERNALDATE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DayPadding {
+    /// `" 7-Jul-2026"`.
+    Space,
+    /// `"07-Jul-2026"`.
+    Zero,
+}
+
+/// Case of MIME types, subtypes, encodings and parameter names in BODYSTRUCTURE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyCase {
+    /// As in the message (defaults as in the RFC: `"text" "plain"`).
+    Preserve,
+    /// Upper case.
+    Upper,
+    /// Lower case.
+    Lower,
+}
+
+/// FETCH layout.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapFetch {
+    /// Tagged OK.
+    pub ok: ImapReply,
+    /// Position of the implicit UID item of UID FETCH.
+    pub uid_placement: UidPlacement,
+    /// Case of echoed header-field names.
+    pub header_fields_case: FieldCase,
+    /// Append `FLAGS (…)` to a FETCH response that set `\Seen` implicitly.
+    pub report_implicit_seen: bool,
+    /// INTERNALDATE day padding.
+    pub internaldate_day: DayPadding,
+    /// BODYSTRUCTURE case.
+    pub bodystructure_case: BodyCase,
+}
+
+/// SEARCH.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapSearch {
+    /// Tagged OK.
+    pub ok: ImapReply,
+    /// Accepted CHARSET values (upper case).
+    pub charsets: Vec<String>,
+    /// Unsupported CHARSET.
+    pub bad_charset: ImapReply,
+    /// Write `* SEARCH ` (trailing space) for an empty result instead of `* SEARCH`.
+    pub empty_trailing_space: bool,
+}
+
+/// STORE.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapStoreCommand {
+    /// Tagged OK.
+    pub ok: ImapReply,
+}
+
+/// COPY and MOVE.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapCopy {
+    /// COPY succeeded, UIDPLUS not advertised.
+    pub copy_ok: ImapReply,
+    /// COPY succeeded, UIDPLUS advertised (`{uid_validity}`, `{source_uids}`, `{dest_uids}`).
+    pub copy_ok_uidplus: ImapReply,
+    /// MOVE succeeded.
+    pub move_ok: ImapReply,
+    /// Untagged response sent before the EXPUNGEs of a MOVE when UIDPLUS is advertised.
+    /// Absent: none.
+    #[serde(default)]
+    pub move_copyuid: Option<ImapReply>,
+    /// Destination does not exist.
+    pub trycreate: ImapReply,
+}
+
+/// APPEND.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapAppend {
+    /// Appended, UIDPLUS not advertised.
+    pub ok: ImapReply,
+    /// Appended, UIDPLUS advertised (`{uid_validity}`, `{uid}`).
+    pub ok_uidplus: ImapReply,
+    /// Destination does not exist.
+    pub trycreate: ImapReply,
+    /// Message above `limits.append_max` (`{limit}`); no continuation is sent.
+    pub too_big: ImapReply,
+    /// The store's overlay budget for the principal is exhausted.
+    pub over_quota: ImapReply,
+    /// Check the destination and the quota before sending the continuation.
+    pub early_checks: bool,
+}
+
+/// Periodic untagged response during IDLE.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdleKeepalive {
+    /// Interval.
+    pub every_secs: u64,
+    /// Untagged response (usually `OK Still here`).
+    pub reply: ImapReply,
+}
+
+/// IDLE.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapIdle {
+    /// Text of the `+ …` continuation.
+    pub continuation: Template,
+    /// Tagged OK after DONE.
+    pub done_ok: ImapReply,
+    /// Tagged response to a line other than DONE (IDLE ends).
+    pub bad_done: ImapReply,
+    /// Periodic untagged response. Absent: none.
+    #[serde(default)]
+    pub keepalive: Option<IdleKeepalive>,
+    /// How often the store is polled for changes made by other sessions.
+    pub poll_secs: u64,
+}
+
+/// Flag lists.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapFlags {
+    /// Flags of the `{flags}` list (keywords present in the mailbox are appended).
+    pub mailbox: Vec<String>,
+    /// Flags of the `{permanent_flags}` list (keywords are inserted before `\*`). Clients
+    /// may create new keywords only when `\*` is present.
+    pub permanent: Vec<String>,
+}
+
+/// Responses of commands with a single outcome.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapReplies {
+    /// CAPABILITY.
+    pub capability_ok: ImapReply,
+    /// NOOP.
+    pub noop_ok: ImapReply,
+    /// CHECK.
+    pub check_ok: ImapReply,
+    /// CLOSE.
+    pub close_ok: ImapReply,
+    /// UNSELECT.
+    pub unselect_ok: ImapReply,
+    /// EXPUNGE and UID EXPUNGE.
+    pub expunge_ok: ImapReply,
+    /// Untagged BYE of LOGOUT.
+    pub logout_bye: ImapReply,
+    /// Tagged OK of LOGOUT.
+    pub logout_ok: ImapReply,
+}
+
+impl ImapPersona {
+    /// Checks everything serde cannot. [`crate::imap::serve_connection`] calls it before
+    /// sending a byte.
+    pub fn validate(&self) -> Result<(), PersonaError> {
+        self.identity.check()?;
+        if let Some(df) = &self.date_format {
+            df.check().map_err(|e| perr("date_format", e))?;
+        }
+        let mut result = Ok(());
+        self.visit_replies(&mut |path, tagged, r| {
+            if result.is_ok()
+                && let Err(e) = r.check(tagged)
+            {
+                result = Err(perr(path, e));
+            }
+        });
+        result?;
+
+        for (state, list) in [
+            ("plain", Some(&self.capabilities.plain)),
+            ("tls", Some(&self.capabilities.tls)),
+            ("authenticated", Some(&self.capabilities.authenticated)),
+            (
+                "tls_authenticated",
+                self.capabilities.tls_authenticated.as_ref(),
+            ),
+        ] {
+            for (i, c) in list.into_iter().flatten().enumerate() {
+                if !is_atom(c) {
+                    return Err(perr(
+                        format!("capabilities.{state}[{i}]"),
+                        "capabilities must be non-empty atoms",
+                    ));
+                }
+            }
+        }
+        check_verbs(
+            "commands.not_authenticated",
+            &self.commands.not_authenticated,
+            IMAP_VERBS,
+        )?;
+        check_verbs(
+            "commands.authenticated",
+            &self.commands.authenticated,
+            IMAP_VERBS,
+        )?;
+        check_verbs("commands.selected", &self.commands.selected, IMAP_VERBS)?;
+        check_mechanisms(
+            "auth.mechanisms",
+            &self.auth.mechanisms,
+            self.auth.cram_md5_challenge.is_some(),
+        )?;
+
+        let l = &self.limits;
+        check_range("limits.line_max", l.line_max as u64, 64, 1 << 20)?;
+        check_range(
+            "limits.command_max",
+            l.command_max as u64,
+            l.line_max as u64,
+            64 << 20,
+        )?;
+        check_range("limits.literal_max", l.literal_max, 1, 64 << 20)?;
+        check_range(
+            "limits.literals_per_command",
+            u64::from(l.literals_per_command),
+            1,
+            4096,
+        )?;
+        check_range("limits.append_max", l.append_max, 1, 1 << 30)?;
+        check_range(
+            "limits.sequence_ranges_max",
+            l.sequence_ranges_max as u64,
+            1,
+            1 << 16,
+        )?;
+        check_range(
+            "limits.search_keys_max",
+            l.search_keys_max as u64,
+            1,
+            1 << 16,
+        )?;
+        check_range("limits.nesting_max", l.nesting_max as u64, 1, 256)?;
+        check_range("limits.fetch_items_max", l.fetch_items_max as u64, 1, 4096)?;
+        check_range("limits.id_fields_max", l.id_fields_max as u64, 1, 1024)?;
+        check_range("limits.flags_max", l.flags_max as u64, 1, 4096)?;
+        check_range("limits.mime_depth_max", l.mime_depth_max as u64, 1, 256)?;
+        check_range("limits.mime_parts_max", l.mime_parts_max as u64, 1, 65_536)?;
+        check_range(
+            "limits.search_scan_bytes_max",
+            l.search_scan_bytes_max,
+            0,
+            1 << 34,
+        )?;
+        check_range(
+            "limits.list_results_max",
+            l.list_results_max as u64,
+            1,
+            1 << 20,
+        )?;
+        check_range("limits.auth_line_max", l.auth_line_max as u64, 64, 1 << 20)?;
+        check_range("limits.auth_legs_max", u64::from(l.auth_legs_max), 1, 64)?;
+        l.session.check("limits.session")?;
+        let t = &self.timeouts;
+        for (p, v) in [
+            ("timeouts.not_authenticated_secs", t.not_authenticated_secs),
+            ("timeouts.authenticated_secs", t.authenticated_secs),
+            ("timeouts.idle_secs", t.idle_secs),
+            ("timeouts.literal_secs", t.literal_secs),
+            ("timeouts.auth_secs", t.auth_secs),
+            ("timeouts.tls_handshake_secs", t.tls_handshake_secs),
+            ("idle.poll_secs", self.idle.poll_secs),
+        ] {
+            check_range(p, v, 1, 86_400)?;
+        }
+        if let Some(k) = &self.idle.keepalive {
+            check_range("idle.keepalive.every_secs", k.every_secs, 1, 86_400)?;
+        }
+        check_range("greeting.delay_ms", self.greeting.delay_ms, 0, 600_000)?;
+        check_range(
+            "syntax.max_quoted_len",
+            self.syntax.max_quoted_len as u64,
+            1,
+            1 << 20,
+        )?;
+        for (i, f) in self
+            .flags
+            .mailbox
+            .iter()
+            .chain(self.flags.permanent.iter())
+            .enumerate()
+        {
+            let ok = f == "\\*" || f.strip_prefix('\\').is_some_and(is_atom) || is_atom(f);
+            if !ok {
+                return Err(perr(
+                    format!("flags[{i}]"),
+                    "flags must be atoms or \\atoms",
+                ));
+            }
+        }
+        for (i, l) in self.select.untagged.iter().enumerate() {
+            if l.line.source().is_empty() || l.line.source().contains(['\r', '\n']) {
+                return Err(perr(
+                    format!("select.untagged[{i}]"),
+                    "lines must be non-empty single lines",
+                ));
+            }
+        }
+        for (i, c) in self.enable.enableable.iter().enumerate() {
+            if !is_atom(c) {
+                return Err(perr(format!("enable.enableable[{i}]"), "must be an atom"));
+            }
+        }
+        if let Some(fields) = &self.id.fields {
+            for (i, f) in fields.iter().enumerate() {
+                if f.name.is_empty() || f.name.contains(['\r', '\n', '"', '\\']) {
+                    return Err(perr(format!("id.fields[{i}].name"), "bad field name"));
+                }
+            }
+        }
+        for t in [
+            &self.literals.continuation,
+            &self.idle.continuation,
+            &self.auth.empty_continuation,
+        ] {
+            if t.source().contains(['\r', '\n']) {
+                return Err(perr("continuation", "continuation text contains CR or LF"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Calls `f` for every response in the persona, with its path and whether it is tagged.
+    pub fn visit_replies(&self, f: &mut dyn FnMut(&str, bool, &ImapReply)) {
+        f("greeting.reply", false, &self.greeting.reply);
+        if let ViolationAction::Reject { reply } = &self.greeting.early_talker {
+            f("greeting.early_talker.reply", false, reply);
+        }
+        if let Some(r) = &self.timeouts.autologout {
+            f("timeouts.autologout", false, r);
+        }
+        let e = &self.errors;
+        for (p, t, r) in [
+            ("errors.unknown_command", true, &e.unknown_command),
+            ("errors.syntax_error", true, &e.syntax_error),
+            ("errors.missing_tag", false, &e.missing_tag),
+            ("errors.needs_auth", true, &e.needs_auth),
+            ("errors.needs_selected", true, &e.needs_selected),
+            (
+                "errors.already_authenticated",
+                true,
+                &e.already_authenticated,
+            ),
+            ("errors.no_such_mailbox", true, &e.no_such_mailbox),
+            ("errors.read_only", true, &e.read_only),
+            ("errors.invalid_sequence", true, &e.invalid_sequence),
+            ("errors.server_failure", true, &e.server_failure),
+            (
+                "errors.over_long_line.reply",
+                e.over_long_line.tagged,
+                &e.over_long_line.reply,
+            ),
+            ("errors.command_too_large", false, &e.command_too_large),
+            ("errors.bad_limit_reply", false, &e.bad_limit_reply),
+            ("errors.shutdown", false, &e.shutdown),
+            ("literals.too_large", true, &self.literals.too_large),
+            ("starttls.ok", true, &self.starttls.ok),
+            ("starttls.unavailable", true, &self.starttls.unavailable),
+            (
+                "starttls.already_active",
+                true,
+                &self.starttls.already_active,
+            ),
+        ] {
+            f(p, t, r);
+        }
+        if let Some(r) = &e.empty_line {
+            f("errors.empty_line", false, r);
+        }
+        if let ViolationAction::Reject { reply } = &self.literals.nonsync_unadvertised {
+            f("literals.nonsync_unadvertised.reply", true, reply);
+        }
+        if let StartTlsPipelined::Reject { reply } = &self.starttls.pipelined_input {
+            f("starttls.pipelined_input.reply", true, reply);
+        }
+        let a = &self.auth;
+        for (p, r) in [
+            ("auth.login_ok", &a.login_ok),
+            ("auth.authenticate_ok", &a.authenticate_ok),
+            ("auth.login_failed", &a.login_failed),
+            ("auth.authenticate_failed", &a.authenticate_failed),
+            ("auth.login_disabled", &a.login_disabled),
+            ("auth.unsupported", &a.unsupported),
+            ("auth.cancelled", &a.cancelled),
+            ("auth.bad_base64", &a.bad_base64),
+            ("id.ok", &self.id.ok),
+            ("enable.ok", &self.enable.ok),
+            ("namespace.ok", &self.namespace.ok),
+            ("list.ok", &self.list.ok),
+            ("list.lsub_ok", &self.list.lsub_ok),
+            ("status.ok", &self.status.ok),
+            ("select.ok_read_write", &self.select.ok_read_write),
+            ("select.ok_read_only", &self.select.ok_read_only),
+            ("mailboxes.create_ok", &self.mailboxes.create_ok),
+            ("mailboxes.delete_ok", &self.mailboxes.delete_ok),
+            ("mailboxes.rename_ok", &self.mailboxes.rename_ok),
+            ("mailboxes.subscribe_ok", &self.mailboxes.subscribe_ok),
+            ("mailboxes.unsubscribe_ok", &self.mailboxes.unsubscribe_ok),
+            ("mailboxes.already_exists", &self.mailboxes.already_exists),
+            ("mailboxes.inbox_refused", &self.mailboxes.inbox_refused),
+            ("mailboxes.has_children", &self.mailboxes.has_children),
+            ("mailboxes.invalid_name", &self.mailboxes.invalid_name),
+            ("mailboxes.limit_reached", &self.mailboxes.limit_reached),
+            ("fetch.ok", &self.fetch.ok),
+            ("search.ok", &self.search.ok),
+            ("search.bad_charset", &self.search.bad_charset),
+            ("store.ok", &self.store.ok),
+            ("copy.copy_ok", &self.copy.copy_ok),
+            ("copy.copy_ok_uidplus", &self.copy.copy_ok_uidplus),
+            ("copy.move_ok", &self.copy.move_ok),
+            ("copy.trycreate", &self.copy.trycreate),
+            ("append.ok", &self.append.ok),
+            ("append.ok_uidplus", &self.append.ok_uidplus),
+            ("append.trycreate", &self.append.trycreate),
+            ("append.too_big", &self.append.too_big),
+            ("append.over_quota", &self.append.over_quota),
+            ("idle.done_ok", &self.idle.done_ok),
+            ("idle.bad_done", &self.idle.bad_done),
+            ("replies.capability_ok", &self.replies.capability_ok),
+            ("replies.noop_ok", &self.replies.noop_ok),
+            ("replies.check_ok", &self.replies.check_ok),
+            ("replies.close_ok", &self.replies.close_ok),
+            ("replies.unselect_ok", &self.replies.unselect_ok),
+            ("replies.expunge_ok", &self.replies.expunge_ok),
+            ("replies.logout_ok", &self.replies.logout_ok),
+        ] {
+            f(p, true, r);
+        }
+        if let Some(r) = &a.too_many_failures {
+            f("auth.too_many_failures", false, r);
+        }
+        if let Some(r) = &self.copy.move_copyuid {
+            f("copy.move_copyuid", false, r);
+        }
+        if let Some(k) = &self.idle.keepalive {
+            f("idle.keepalive.reply", false, &k.reply);
+        }
+        f("replies.logout_bye", false, &self.replies.logout_bye);
+    }
+}
+
+/// An IMAP atom: non-empty, printable ASCII without `(){ %*"\]` or space.
+pub(crate) fn is_atom(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_graphic()
+                && !matches!(
+                    b,
+                    b'(' | b')' | b'{' | b' ' | b'%' | b'*' | b'"' | b'\\' | b']'
+                )
+        })
+}

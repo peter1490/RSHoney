@@ -1,0 +1,799 @@
+//! In-memory [`MailStore`] with a bounded per-principal overlay.
+//!
+//! The seed is compiled once and never modified. The first time a principal is seen, a
+//! copy-on-write view of its seeded mailbox is made: folder and message metadata are copied,
+//! message bodies are shared (`Bytes`). Every mutation lands in that view, so a returning
+//! attacker sees their own changes and other principals see theirs. At most
+//! `max_principals` views are kept; when full, the least recently used view without changes
+//! is dropped first (it is rebuilt identically from the seed), then the least recently used
+//! one with changes.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
+
+use bytes::Bytes;
+use rsh_base::BoxFuture;
+use serde::{Deserialize, Serialize};
+
+use super::seed::{FolderState, MailboxState, Msg, derive_guid};
+use super::{
+    AppendResult, CopyResult, FlagUpdates, FolderInfo, FolderSnapshot, FolderStatus, MailDate,
+    MailStore, MessageMeta, SearchLimits, SearchOutcome, StoreError, StoreResult, StoreSeed,
+    canonical_flag, same_folder,
+};
+use crate::events::FlagOp;
+use crate::persona::{PersonaError, perr};
+use crate::search::{SearchKey, matches};
+
+/// Bounds of the memory store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreLimits {
+    /// Principal views kept.
+    pub max_principals: usize,
+    /// Bytes one principal may append in total.
+    pub append_bytes_per_principal: u64,
+    /// Folders per principal.
+    pub folders_per_principal: usize,
+    /// Messages per folder.
+    pub messages_per_folder: usize,
+    /// Distinct keywords per folder.
+    pub keywords_per_folder: usize,
+    /// Flags per message.
+    pub flags_per_message: usize,
+    /// Longest folder name in bytes.
+    pub folder_name_max: usize,
+}
+
+impl Default for StoreLimits {
+    fn default() -> Self {
+        Self {
+            max_principals: 1024,
+            append_bytes_per_principal: 50 << 20,
+            folders_per_principal: 256,
+            messages_per_folder: 10_000,
+            keywords_per_folder: 64,
+            flags_per_message: 32,
+            folder_name_max: 255,
+        }
+    }
+}
+
+struct Compiled {
+    accounts: HashMap<String, MailboxState>,
+    default: Option<String>,
+    empty: MailboxState,
+}
+
+struct Principal {
+    mailbox: MailboxState,
+    last_used: u64,
+    dirty: bool,
+    appended: u64,
+}
+
+struct Inner {
+    principals: HashMap<String, Principal>,
+    tick: u64,
+}
+
+/// The in-memory store. Cheap to share behind an `Arc`.
+pub struct MemoryStore {
+    delimiter: char,
+    seed: Compiled,
+    limits: StoreLimits,
+    inner: Mutex<Inner>,
+}
+
+impl std::fmt::Debug for MemoryStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryStore")
+            .field("delimiter", &self.delimiter)
+            .field("accounts", &self.seed.accounts.len())
+            .field("limits", &self.limits)
+            .finish()
+    }
+}
+
+impl MemoryStore {
+    /// Compiles `seed`. Fails on inconsistent seeds (duplicate folders, UIDs out of order,
+    /// bad dates or base64).
+    pub fn new(seed: &StoreSeed, limits: StoreLimits) -> Result<Self, PersonaError> {
+        if seed.delimiter.is_control() || seed.delimiter.is_alphanumeric() {
+            return Err(perr(
+                "delimiter",
+                "must be a printable non-alphanumeric character",
+            ));
+        }
+        if seed.empty_uid_validity == 0 {
+            return Err(perr("empty_uid_validity", "must be non-zero"));
+        }
+        let mut accounts = HashMap::new();
+        for (name, mb) in &seed.accounts {
+            accounts.insert(name.clone(), mb.compile(&format!("accounts.{name}"))?);
+        }
+        if let Some(d) = &seed.default_account
+            && !accounts.contains_key(d)
+        {
+            return Err(perr("default_account", format!("unknown account {d:?}")));
+        }
+        Ok(Self {
+            delimiter: seed.delimiter,
+            seed: Compiled {
+                accounts,
+                default: seed.default_account.clone(),
+                empty: MailboxState {
+                    folders: vec![FolderState::empty("INBOX", seed.empty_uid_validity)],
+                },
+            },
+            limits,
+            inner: Mutex::new(Inner {
+                principals: HashMap::new(),
+                tick: 0,
+            }),
+        })
+    }
+
+    /// Number of principal views currently kept.
+    pub fn principals_in_memory(&self) -> usize {
+        self.lock().principals.len()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn seed_for(&self, principal: &str) -> &MailboxState {
+        if let Some(m) = self.seed.accounts.get(principal) {
+            return m;
+        }
+        if let Some(d) = &self.seed.default
+            && let Some(m) = self.seed.accounts.get(d)
+        {
+            return m;
+        }
+        &self.seed.empty
+    }
+
+    /// Runs `f` on the principal's view, creating it from the seed if needed.
+    fn with<R>(&self, principal: &str, f: impl FnOnce(&mut Principal, &StoreLimits) -> R) -> R {
+        let mut g = self.lock();
+        g.tick = g.tick.wrapping_add(1);
+        let tick = g.tick;
+        if !g.principals.contains_key(principal) {
+            if g.principals.len() >= self.limits.max_principals.max(1) {
+                let victim = g
+                    .principals
+                    .iter()
+                    .min_by_key(|(_, p)| (p.dirty, p.last_used))
+                    .map(|(k, _)| k.clone());
+                if let Some(v) = victim {
+                    g.principals.remove(&v);
+                }
+            }
+            let mailbox = self.seed_for(principal).clone();
+            g.principals.insert(
+                principal.to_owned(),
+                Principal {
+                    mailbox,
+                    last_used: tick,
+                    dirty: false,
+                    appended: 0,
+                },
+            );
+        }
+        match g.principals.get_mut(principal) {
+            Some(p) => {
+                p.last_used = tick;
+                f(p, &self.limits)
+            }
+            // Unreachable: inserted above. Run on a throw-away view rather than panic.
+            None => {
+                let mut p = Principal {
+                    mailbox: self.seed_for(principal).clone(),
+                    last_used: tick,
+                    dirty: false,
+                    appended: 0,
+                };
+                f(&mut p, &self.limits)
+            }
+        }
+    }
+
+    fn valid_name(&self, name: &str) -> bool {
+        let d = self.delimiter;
+        !name.is_empty()
+            && name.len() <= self.limits.folder_name_max
+            && !name.chars().any(|c| c.is_control() || c == '*' || c == '%')
+            && !name.starts_with(d)
+            && !name.split(d).any(str::is_empty)
+    }
+}
+
+fn find(mb: &MailboxState, name: &str) -> Option<usize> {
+    mb.folders.iter().position(|f| same_folder(&f.name, name))
+}
+
+fn find_mut<'a>(mb: &'a mut MailboxState, name: &str) -> StoreResult<&'a mut FolderState> {
+    mb.folders
+        .iter_mut()
+        .find(|f| same_folder(&f.name, name))
+        .ok_or(StoreError::NoSuchFolder)
+}
+
+fn selectable(f: &FolderState) -> bool {
+    !f.attributes
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("\\Noselect"))
+}
+
+fn meta(m: &Msg) -> MessageMeta {
+    MessageMeta {
+        uid: m.uid,
+        flags: m.flags.clone(),
+        internal_date: m.internal_date,
+        size: m.raw.len() as u64,
+        guid: m.guid.clone(),
+    }
+}
+
+fn status_of(f: &FolderState) -> FolderStatus {
+    let mut unseen = 0u32;
+    let mut recent = 0u32;
+    for m in &f.messages {
+        if !m.flags.iter().any(|x| x == "\\Seen") {
+            unseen = unseen.saturating_add(1);
+        }
+        if m.recent {
+            recent = recent.saturating_add(1);
+        }
+    }
+    FolderStatus {
+        uid_validity: f.uid_validity,
+        uid_next: f.uid_next,
+        messages: u32::try_from(f.messages.len()).unwrap_or(u32::MAX),
+        recent,
+        unseen,
+        keywords: f.keywords.clone(),
+    }
+}
+
+/// Adds keywords of `flags` to the folder's list when allowed; returns the flags to apply.
+fn admit_flags(
+    folder: &mut FolderState,
+    flags: &[String],
+    allow_new: bool,
+    limits: &StoreLimits,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in flags {
+        let c = canonical_flag(f);
+        if c == "\\Recent" || out.contains(&c) {
+            continue;
+        }
+        if c.starts_with('\\') {
+            if matches!(
+                c.as_str(),
+                "\\Seen" | "\\Answered" | "\\Flagged" | "\\Deleted" | "\\Draft"
+            ) {
+                out.push(c);
+            }
+            continue;
+        }
+        if folder.keywords.iter().any(|k| k.eq_ignore_ascii_case(&c)) {
+            out.push(c);
+        } else if allow_new && folder.keywords.len() < limits.keywords_per_folder {
+            folder.keywords.push(c.clone());
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn next_uid(folder: &mut FolderState) -> StoreResult<u32> {
+    let uid = folder.uid_next;
+    folder.uid_next = uid
+        .checked_add(1)
+        .ok_or_else(|| StoreError::LimitReached("UID space exhausted".into()))?;
+    Ok(uid)
+}
+
+fn uid_validity_for_new(mb: &MailboxState, now: SystemTime) -> u32 {
+    let mut uv = match now.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => u32::try_from(d.as_secs()).unwrap_or(u32::MAX),
+        Err(_) => 1,
+    }
+    .max(1);
+    while mb.folders.iter().any(|f| f.uid_validity == uv) {
+        uv = uv.wrapping_add(1).max(1);
+    }
+    uv
+}
+
+impl MemoryStore {
+    fn copy_impl(
+        &self,
+        principal: &str,
+        from: &str,
+        uids: &[u32],
+        to: &str,
+        remove: bool,
+    ) -> StoreResult<CopyResult> {
+        self.with(principal, |p, limits| {
+            let src_i = find(&p.mailbox, from).ok_or(StoreError::NoSuchFolder)?;
+            let dst_i = find(&p.mailbox, to).ok_or(StoreError::NoSuchFolder)?;
+            if !p.mailbox.folders.get(dst_i).is_some_and(selectable) {
+                return Err(StoreError::NotSelectable);
+            }
+            let picked: Vec<Msg> = p
+                .mailbox
+                .folders
+                .get(src_i)
+                .map(|f| {
+                    f.messages
+                        .iter()
+                        .filter(|m| uids.contains(&m.uid))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let dst = p
+                .mailbox
+                .folders
+                .get_mut(dst_i)
+                .ok_or(StoreError::NoSuchFolder)?;
+            let same = src_i == dst_i;
+            if !same && dst.messages.len().saturating_add(picked.len()) > limits.messages_per_folder
+            {
+                return Err(StoreError::LimitReached("messages per folder".into()));
+            }
+            let mut mapping = Vec::with_capacity(picked.len());
+            let mut added = Vec::with_capacity(picked.len());
+            for m in picked {
+                let uid = next_uid(dst)?;
+                for k in m.flags.iter().filter(|f| !f.starts_with('\\')) {
+                    if !dst.keywords.contains(k) && dst.keywords.len() < limits.keywords_per_folder
+                    {
+                        dst.keywords.push(k.clone());
+                    }
+                }
+                mapping.push((m.uid, uid));
+                added.push(Msg {
+                    uid,
+                    recent: true,
+                    ..m
+                });
+            }
+            dst.messages.extend(added);
+            let uid_validity = dst.uid_validity;
+            if remove && let Some(src) = p.mailbox.folders.get_mut(src_i) {
+                // New UIDs are above every existing one, so this drops only the originals,
+                // also when moving into the same folder.
+                let moved: Vec<u32> = mapping.iter().map(|(s, _)| *s).collect();
+                src.messages.retain(|m| !moved.contains(&m.uid));
+            }
+            p.dirty = true;
+            Ok(CopyResult {
+                uid_validity,
+                mapping,
+            })
+        })
+    }
+}
+
+impl MailStore for MemoryStore {
+    fn delimiter(&self) -> char {
+        self.delimiter
+    }
+
+    fn folders<'a>(&'a self, principal: &'a str) -> BoxFuture<'a, StoreResult<Vec<FolderInfo>>> {
+        let r = self.with(principal, |p, _| {
+            p.mailbox
+                .folders
+                .iter()
+                .map(|f| FolderInfo {
+                    name: f.name.clone(),
+                    attributes: f.attributes.clone(),
+                    special_use: f.special_use.clone(),
+                    subscribed: f.subscribed,
+                })
+                .collect()
+        });
+        Box::pin(async move { Ok(r) })
+    }
+
+    fn status<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+    ) -> BoxFuture<'a, StoreResult<FolderStatus>> {
+        let r = self.with(principal, |p, _| {
+            let f = p
+                .mailbox
+                .folders
+                .iter()
+                .find(|f| same_folder(&f.name, folder))
+                .ok_or(StoreError::NoSuchFolder)?;
+            if !selectable(f) {
+                return Err(StoreError::NotSelectable);
+            }
+            Ok(status_of(f))
+        });
+        Box::pin(async move { r })
+    }
+
+    fn open<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+        claim_recent: bool,
+    ) -> BoxFuture<'a, StoreResult<FolderSnapshot>> {
+        let r = self.with(principal, |p, _| {
+            let f = find_mut(&mut p.mailbox, folder)?;
+            if !selectable(f) {
+                return Err(StoreError::NotSelectable);
+            }
+            let status = status_of(f);
+            let messages = f.messages.iter().map(meta).collect();
+            let recent = f
+                .messages
+                .iter()
+                .filter(|m| m.recent)
+                .map(|m| m.uid)
+                .collect();
+            if claim_recent {
+                for m in &mut f.messages {
+                    m.recent = false;
+                }
+            }
+            Ok(FolderSnapshot {
+                status,
+                messages,
+                recent,
+            })
+        });
+        Box::pin(async move { r })
+    }
+
+    fn messages<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Vec<MessageMeta>>> {
+        let r = self.with(principal, |p, _| {
+            let f = find_mut(&mut p.mailbox, folder)?;
+            Ok(f.messages.iter().map(meta).collect())
+        });
+        Box::pin(async move { r })
+    }
+
+    fn read<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+        uid: u32,
+        range: Range<u64>,
+    ) -> BoxFuture<'a, StoreResult<Bytes>> {
+        let r = self.with(principal, |p, _| {
+            let f = find_mut(&mut p.mailbox, folder)?;
+            let m = f
+                .messages
+                .iter()
+                .find(|m| m.uid == uid)
+                .ok_or(StoreError::NoSuchMessage)?;
+            let len = m.raw.len();
+            let start = usize::try_from(range.start).unwrap_or(usize::MAX).min(len);
+            let end = usize::try_from(range.end)
+                .unwrap_or(usize::MAX)
+                .min(len)
+                .max(start);
+            Ok(m.raw.slice(start..end))
+        });
+        Box::pin(async move { r })
+    }
+
+    fn search<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+        key: &'a SearchKey,
+        limits: SearchLimits,
+    ) -> BoxFuture<'a, StoreResult<SearchOutcome>> {
+        // Copy the (cheap) message list out, then evaluate without holding the lock.
+        let snapshot = self.with(principal, |p, _| {
+            let f = find_mut(&mut p.mailbox, folder)?;
+            Ok::<_, StoreError>(
+                f.messages
+                    .iter()
+                    .map(|m| (meta(m), m.raw.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        Box::pin(async move {
+            let snapshot = snapshot?;
+            let mut budget = limits.scan_bytes;
+            let mut out = SearchOutcome::default();
+            for (m, raw) in &snapshot {
+                if matches(key, m, raw, &mut budget, &limits) {
+                    out.uids.push(m.uid);
+                }
+            }
+            out.budget_exhausted = budget == 0 && limits.scan_bytes > 0 && key.has_text_keys();
+            Ok(out)
+        })
+    }
+
+    fn set_flags<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+        uids: &'a [u32],
+        op: FlagOp,
+        flags: &'a [String],
+        allow_new_keywords: bool,
+    ) -> BoxFuture<'a, StoreResult<FlagUpdates>> {
+        let r = self.with(principal, |p, limits| {
+            let f = find_mut(&mut p.mailbox, folder)?;
+            let admitted = admit_flags(f, flags, allow_new_keywords, limits);
+            let mut out = Vec::new();
+            let mut changed = false;
+            for m in f.messages.iter_mut().filter(|m| uids.contains(&m.uid)) {
+                let before = m.flags.clone();
+                match op {
+                    FlagOp::Replace => {
+                        m.flags = admitted.clone();
+                    }
+                    FlagOp::Add => {
+                        for a in &admitted {
+                            if !m.flags.contains(a) && m.flags.len() < limits.flags_per_message {
+                                m.flags.push(a.clone());
+                            }
+                        }
+                    }
+                    FlagOp::Remove => {
+                        let removed: Vec<String> =
+                            flags.iter().map(|x| canonical_flag(x)).collect();
+                        m.flags
+                            .retain(|x| !removed.iter().any(|r| r.eq_ignore_ascii_case(x)));
+                    }
+                }
+                m.flags.truncate(limits.flags_per_message);
+                changed |= before != m.flags;
+                out.push((m.uid, m.flags.clone()));
+            }
+            if changed {
+                p.dirty = true;
+            }
+            Ok(out)
+        });
+        Box::pin(async move { r })
+    }
+
+    fn expunge<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+        only: Option<&'a [u32]>,
+    ) -> BoxFuture<'a, StoreResult<Vec<u32>>> {
+        let r = self.with(principal, |p, _| {
+            let f = find_mut(&mut p.mailbox, folder)?;
+            let mut gone = Vec::new();
+            f.messages.retain(|m| {
+                let del = m.flags.iter().any(|x| x == "\\Deleted")
+                    && only.is_none_or(|o| o.contains(&m.uid));
+                if del {
+                    gone.push(m.uid);
+                }
+                !del
+            });
+            if !gone.is_empty() {
+                p.dirty = true;
+            }
+            gone.sort_unstable();
+            Ok(gone)
+        });
+        Box::pin(async move { r })
+    }
+
+    fn copy<'a>(
+        &'a self,
+        principal: &'a str,
+        from: &'a str,
+        uids: &'a [u32],
+        to: &'a str,
+    ) -> BoxFuture<'a, StoreResult<CopyResult>> {
+        let r = self.copy_impl(principal, from, uids, to, false);
+        Box::pin(async move { r })
+    }
+
+    fn move_messages<'a>(
+        &'a self,
+        principal: &'a str,
+        from: &'a str,
+        uids: &'a [u32],
+        to: &'a str,
+    ) -> BoxFuture<'a, StoreResult<CopyResult>> {
+        let r = self.copy_impl(principal, from, uids, to, true);
+        Box::pin(async move { r })
+    }
+
+    fn append_budget<'a>(&'a self, principal: &'a str) -> BoxFuture<'a, u64> {
+        let r = self.with(principal, |p, limits| {
+            limits.append_bytes_per_principal.saturating_sub(p.appended)
+        });
+        Box::pin(async move { r })
+    }
+
+    fn append<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+        flags: &'a [String],
+        internal_date: MailDate,
+        message: Bytes,
+    ) -> BoxFuture<'a, StoreResult<AppendResult>> {
+        let r = self.with(principal, |p, limits| {
+            let size = message.len() as u64;
+            if p.appended.saturating_add(size) > limits.append_bytes_per_principal {
+                return Err(StoreError::OverQuota);
+            }
+            let f = find_mut(&mut p.mailbox, folder)?;
+            if !selectable(f) {
+                return Err(StoreError::NotSelectable);
+            }
+            if f.messages.len() >= limits.messages_per_folder {
+                return Err(StoreError::LimitReached("messages per folder".into()));
+            }
+            let admitted = admit_flags(f, flags, true, limits);
+            let uid = next_uid(f)?;
+            let guid = derive_guid(f.uid_validity, uid, &message);
+            let uid_validity = f.uid_validity;
+            f.messages.push(Msg {
+                uid,
+                flags: admitted,
+                internal_date,
+                raw: message,
+                guid,
+                recent: true,
+            });
+            p.appended = p.appended.saturating_add(size);
+            p.dirty = true;
+            Ok(AppendResult { uid_validity, uid })
+        });
+        Box::pin(async move { r })
+    }
+
+    fn create<'a>(
+        &'a self,
+        principal: &'a str,
+        name: &'a str,
+        now: SystemTime,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        let d = self.delimiter;
+        let name = name.strip_suffix(d).unwrap_or(name);
+        let valid = self.valid_name(name);
+        let r = self.with(principal, |p, limits| {
+            if !valid {
+                return Err(StoreError::InvalidName);
+            }
+            if find(&p.mailbox, name).is_some() {
+                return Err(StoreError::AlreadyExists);
+            }
+            // Missing parents are created too.
+            let mut to_create: Vec<String> = Vec::new();
+            let mut prefix = String::new();
+            for (i, level) in name.split(d).enumerate() {
+                if i > 0 {
+                    prefix.push(d);
+                }
+                prefix.push_str(level);
+                if find(&p.mailbox, &prefix).is_none() {
+                    to_create.push(prefix.clone());
+                }
+            }
+            if p.mailbox.folders.len().saturating_add(to_create.len())
+                > limits.folders_per_principal
+            {
+                return Err(StoreError::LimitReached("folders".into()));
+            }
+            for n in to_create {
+                let uv = uid_validity_for_new(&p.mailbox, now);
+                p.mailbox.folders.push(FolderState::empty(&n, uv));
+            }
+            p.dirty = true;
+            Ok(())
+        });
+        Box::pin(async move { r })
+    }
+
+    fn delete<'a>(&'a self, principal: &'a str, name: &'a str) -> BoxFuture<'a, StoreResult<()>> {
+        let d = self.delimiter;
+        let r = self.with(principal, |p, _| {
+            if name.eq_ignore_ascii_case("INBOX") {
+                return Err(StoreError::InboxRefused);
+            }
+            let i = find(&p.mailbox, name).ok_or(StoreError::NoSuchFolder)?;
+            let full = p
+                .mailbox
+                .folders
+                .get(i)
+                .map(|f| f.name.clone())
+                .unwrap_or_default();
+            let child_prefix = format!("{full}{d}");
+            if p.mailbox
+                .folders
+                .iter()
+                .any(|f| f.name.starts_with(&child_prefix))
+            {
+                return Err(StoreError::HasChildren);
+            }
+            p.mailbox.folders.remove(i);
+            p.dirty = true;
+            Ok(())
+        });
+        Box::pin(async move { r })
+    }
+
+    fn rename<'a>(
+        &'a self,
+        principal: &'a str,
+        from: &'a str,
+        to: &'a str,
+        _now: SystemTime,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        let d = self.delimiter;
+        let to = to.strip_suffix(d).unwrap_or(to);
+        let valid = self.valid_name(to);
+        let r = self.with(principal, |p, _| {
+            if from.eq_ignore_ascii_case("INBOX") || to.eq_ignore_ascii_case("INBOX") {
+                return Err(StoreError::InboxRefused);
+            }
+            if !valid {
+                return Err(StoreError::InvalidName);
+            }
+            let i = find(&p.mailbox, from).ok_or(StoreError::NoSuchFolder)?;
+            if find(&p.mailbox, to).is_some() {
+                return Err(StoreError::AlreadyExists);
+            }
+            let old = p
+                .mailbox
+                .folders
+                .get(i)
+                .map(|f| f.name.clone())
+                .unwrap_or_default();
+            if to.starts_with(&format!("{old}{d}")) {
+                return Err(StoreError::InvalidName);
+            }
+            let child_prefix = format!("{old}{d}");
+            for f in &mut p.mailbox.folders {
+                if f.name == old {
+                    f.name = to.to_owned();
+                } else if let Some(rest) = f.name.strip_prefix(&child_prefix) {
+                    f.name = format!("{to}{d}{rest}");
+                }
+            }
+            p.dirty = true;
+            Ok(())
+        });
+        Box::pin(async move { r })
+    }
+
+    fn subscribe<'a>(
+        &'a self,
+        principal: &'a str,
+        name: &'a str,
+        subscribed: bool,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        let r = self.with(principal, |p, _| {
+            let f = find_mut(&mut p.mailbox, name)?;
+            if f.subscribed != subscribed {
+                f.subscribed = subscribed;
+                p.dirty = true;
+            }
+            Ok(())
+        });
+        Box::pin(async move { r })
+    }
+}

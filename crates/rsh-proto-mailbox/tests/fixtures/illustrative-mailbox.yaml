@@ -1,0 +1,160 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative seeded mailboxes with invented people, companies and content. Domains use the
+# reserved example.test names. For engine tests only.
+delimiter: "/"
+empty_uid_validity: 1700000000
+accounts:
+  alice:
+    folders:
+      - name: INBOX
+        uid_validity: 1714000001
+        messages:
+          - uid: 1
+            flags: ['\Seen']
+            internal_date: "2026-03-02T10:00:05+01:00"
+            raw: |
+              Return-Path: <ops@example.test>
+              Date: Mon, 2 Mar 2026 10:00:00 +0100
+              From: Ops Team <ops@example.test>
+              To: Alice Martin <alice@example.test>
+              Subject: VPN maintenance window
+              Message-ID: <20260302100000.1@example.test>
+              MIME-Version: 1.0
+              Content-Type: text/plain; charset=us-ascii
+
+              Hi Alice,
+
+              The VPN gateway will be restarted on Saturday at 06:00.
+              .Lines starting with a dot must be stuffed in POP3.
+
+              Ops
+          - uid: 2
+            flags: ['\Seen', '\Answered']
+            internal_date: "2026-03-03T14:22:41+01:00"
+            raw: |
+              Date: Tue, 3 Mar 2026 14:22:30 +0100
+              From: "Durand, Paul" <paul.durand@example.test>
+              To: Alice Martin <alice@example.test>
+              Cc: finance@example.test
+              Subject: =?utf-8?Q?R=C3=A9sultats_trimestriels?=
+              Message-ID: <q1-results@example.test>
+              MIME-Version: 1.0
+              Content-Type: multipart/alternative; boundary="alt-1"
+
+              --alt-1
+              Content-Type: text/plain; charset=utf-8
+              Content-Transfer-Encoding: quoted-printable
+
+              Les r=C3=A9sultats du trimestre sont en pi=C3=A8ce jointe du prochain mail.
+              --alt-1
+              Content-Type: text/html; charset=utf-8
+              Content-Transfer-Encoding: quoted-printable
+
+              <p>Les r=C3=A9sultats du trimestre sont en pi=C3=A8ce jointe.</p>
+              --alt-1--
+          - uid: 4
+            flags: []
+            recent: true
+            internal_date: "2026-03-04T09:12:00+01:00"
+            raw: |
+              Date: Wed, 4 Mar 2026 09:11:52 +0100
+              From: Paul Durand <paul.durand@example.test>
+              To: Alice Martin <alice@example.test>
+              Subject: Q1 figures (confidential)
+              Message-ID: <q1-figures@example.test>
+              In-Reply-To: <q1-results@example.test>
+              MIME-Version: 1.0
+              Content-Type: multipart/mixed; boundary="mix-7"
+
+              This is a multi-part message in MIME format.
+              --mix-7
+              Content-Type: text/plain; charset=utf-8
+
+              Figures attached. The VPN password for the finance share is in the PDF.
+              --mix-7
+              Content-Type: application/pdf; name="q1-figures.pdf"
+              Content-Disposition: attachment; filename="q1-figures.pdf"
+              Content-Transfer-Encoding: base64
+
+              JVBERi0xLjQKJcfsj6IKMSAwIG9iago8PC9UeXBlL0NhdGFsb2c+PgplbmRvYmoKdHJhaWxlcgo8
+              PC9Sb290IDEgMCBSPj4KJSVFT0YK
+              --mix-7--
+          - uid: 5
+            flags: ['$Forwarded']
+            recent: true
+            internal_date: "2026-03-05T18:40:10+01:00"
+            raw: |
+              Date: Thu, 5 Mar 2026 18:40:00 +0100
+              From: IT Helpdesk <helpdesk@example.test>
+              To: undisclosed-recipients:;
+              Subject: Fwd: Password reset request
+              Message-ID: <fwd-reset@example.test>
+              MIME-Version: 1.0
+              Content-Type: multipart/mixed; boundary="fwd"
+
+              --fwd
+              Content-Type: text/plain
+
+              See the forwarded request below.
+              --fwd
+              Content-Type: message/rfc822
+
+              Date: Thu, 5 Mar 2026 17:02:00 +0100
+              From: Bob Lee <bob@example.test>
+              To: IT Helpdesk <helpdesk@example.test>
+              Subject: Password reset request
+
+              Please reset my password, I am locked out.
+              --fwd--
+      - name: Sent
+        special_use: '\Sent'
+        uid_validity: 1714000002
+        messages:
+          - uid: 1
+            flags: ['\Seen']
+            internal_date: "2026-03-03T15:01:00+01:00"
+            raw: |
+              Date: Tue, 3 Mar 2026 15:00:55 +0100
+              From: Alice Martin <alice@example.test>
+              To: "Durand, Paul" <paul.durand@example.test>
+              Subject: Re: =?utf-8?Q?R=C3=A9sultats_trimestriels?=
+              Message-ID: <re-q1@example.test>
+
+              Thanks Paul, please send the figures.
+      - name: Drafts
+        special_use: '\Drafts'
+        uid_validity: 1714000003
+      - name: Trash
+        special_use: '\Trash'
+        uid_validity: 1714000004
+      - name: Archive/2025
+        uid_validity: 1714000005
+        subscribed: false
+        messages:
+          - uid: 1
+            flags: ['\Seen', '\Flagged']
+            internal_date: "2025-11-20T08:00:00+00:00"
+            raw: |
+              Date: Thu, 20 Nov 2025 08:00:00 +0000
+              From: Facilities <facilities@example.test>
+              To: Alice Martin <alice@example.test>
+              Subject: Badge renewal
+
+              Your badge expires at the end of the year.
+      - name: "Équipe"
+        uid_validity: 1714000006
+  bob:
+    folders:
+      - name: INBOX
+        uid_validity: 1714100001
+        messages:
+          - uid: 1
+            internal_date: "2026-03-01T12:00:00+00:00"
+            raw: |
+              Date: Sun, 1 Mar 2026 12:00:00 +0000
+              From: Alice Martin <alice@example.test>
+              To: Bob Lee <bob@example.test>
+              Subject: Lunch
+
+              Lunch on Friday?
