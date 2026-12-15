@@ -1,0 +1,21 @@
+# File types: extension, IANA media type, median size and spread (per mille; 3000 means most
+# files are within a factor of 3 of the median). Sizes are rough office-document magnitudes.
+file_types:
+  - { ext: docx, mime: application/vnd.openxmlformats-officedocument.wordprocessingml.document, median: 45000, spread_permille: 3000 }
+  - { ext: xlsx, mime: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, median: 38000, spread_permille: 4000 }
+  - { ext: pptx, mime: application/vnd.openxmlformats-officedocument.presentationml.presentation, median: 1800000, spread_permille: 3000 }
+  - { ext: pdf, mime: application/pdf, median: 250000, spread_permille: 5000 }
+  - { ext: txt, mime: text/plain, median: 2500, spread_permille: 4000 }
+  - { ext: csv, mime: text/csv, median: 60000, spread_permille: 6000 }
+  - { ext: jpg, mime: image/jpeg, median: 1500000, spread_permille: 3000 }
+  - { ext: png, mime: image/png, median: 300000, spread_permille: 4000 }
+  - { ext: zip, mime: application/zip, median: 4000000, spread_permille: 5000 }
+  - { ext: msg, mime: application/vnd.ms-outlook, median: 90000, spread_permille: 3000 }
+  - { ext: vsdx, mime: application/vnd.ms-visio.drawing.main+xml, median: 120000, spread_permille: 3000 }
+  - { ext: ini, mime: text/plain, median: 1200, spread_permille: 2000 }
+  - { ext: conf, mime: text/plain, median: 2000, spread_permille: 2000 }
+  - { ext: xml, mime: application/xml, median: 8000, spread_permille: 4000 }
+  - { ext: log, mime: text/plain, median: 400000, spread_permille: 6000 }
+  - { ext: ps1, mime: text/plain, median: 3000, spread_permille: 3000 }
+  - { ext: sh, mime: text/x-shellscript, median: 1500, spread_permille: 3000 }
+  - { ext: mp4, mime: video/mp4, median: 30000000, spread_permille: 4000 }

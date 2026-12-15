@@ -1,0 +1,5 @@
+# Reserved names. Example suffixes never resolve on the public internet and can be used freely
+# (RFC 2606, RFC 6761). Internal suffixes are for private networks only (RFC 6762 `.local`,
+# RFC 8375 `home.arpa`, and `.internal`, reserved by ICANN for private use).
+example_suffixes: [example, test, invalid, localhost, example.com, example.net, example.org]
+internal_suffixes: [internal, local, home.arpa]

@@ -1,0 +1,58 @@
+# Naming pack: conventions an organisation may use, how a site's address block is divided,
+# password policies and words for technical accounts. A world picks one of each; an operator
+# who wants to mirror an internal convention passes it in the specification instead.
+conventions:
+  - id: site-role-seq
+    server: { pattern: "{site}-{role}{seq:2}", case: lower, max_len: 15 }
+    workstation: { pattern: "{site}-{role}{seq:4}", case: lower, max_len: 15 }
+    user_account: { pattern: "{given}.{surname}{n}", case: lower, max_len: 20 }
+    admin_account: { pattern: "adm.{given:1}{surname}{n}", case: lower, max_len: 20 }
+    mail_local: { pattern: "{given}.{surname}{n}", case: lower, max_len: 64 }
+    service_account: { pattern: "svc_{word}", case: lower, max_len: 20 }
+    group: { pattern: "GRP_{dept}_{word}", case: upper, max_len: 64 }
+    site_code_len: 3
+  - id: compact-upper
+    server: { pattern: "{site}{role}{seq:3}", case: upper, max_len: 15 }
+    workstation: { pattern: "{site}{role}{seq:5}", case: upper, max_len: 15 }
+    user_account: { pattern: "{given:1}{surname:7}{n}", case: lower, max_len: 20 }
+    admin_account: { pattern: "adm-{given:1}{surname:7}{n}", case: lower, max_len: 20 }
+    mail_local: { pattern: "{given}.{surname}{n}", case: lower, max_len: 64 }
+    service_account: { pattern: "svc-{word}", case: lower, max_len: 20 }
+    group: { pattern: "G-{dept}-{word}", case: upper, max_len: 64 }
+    site_code_len: 3
+  - id: role-site
+    server: { pattern: "{role}-{site}-{seq:2}", case: lower, max_len: 15 }
+    workstation: { pattern: "{role}{site}{seq:4}", case: lower, max_len: 15 }
+    user_account: { pattern: "{surname:8}{given:1}{n}", case: lower, max_len: 20 }
+    mail_local: { pattern: "{given:1}.{surname}{n}", case: lower, max_len: 64 }
+    service_account: { pattern: "sa-{word}", case: lower, max_len: 20 }
+    group: { pattern: "{dept}-{word}", case: lower, max_len: 64 }
+    site_code_len: 3
+internal_domain_labels: [corp, ad, intra, "{short}"]
+password_max_age_days: [60, 90, 90, 180, 365]
+technical_words: [contractor, support, audit, partner, vendor, integration, maintenance, reporting, deploy, helpdesk]
+address_layouts:
+  - id: wide
+    site_prefix: 16
+    servers: { index: 10, prefix: 24, vlan: 10 }
+    management: { index: 99, prefix: 24, vlan: 99 }
+    dmz: { index: 50, prefix: 24, vlan: 50 }
+    users: { index: 128, vlan: 20 }
+    users_min_prefix: 18
+    guest: { index: 200, prefix: 22, vlan: 200 }
+  - id: wide-b
+    site_prefix: 16
+    servers: { index: 1, prefix: 24, vlan: 101 }
+    management: { index: 2, prefix: 24, vlan: 102 }
+    dmz: { index: 3, prefix: 24, vlan: 103 }
+    users: { index: 32, vlan: 110 }
+    users_min_prefix: 19
+    guest: { index: 128, prefix: 23, vlan: 150 }
+  - id: compact
+    site_prefix: 19
+    servers: { index: 0, prefix: 24, vlan: 10 }
+    management: { index: 1, prefix: 24, vlan: 20 }
+    dmz: { index: 2, prefix: 24, vlan: 30 }
+    users: { index: 8, vlan: 40 }
+    users_min_prefix: 21
+    guest: { index: 4, prefix: 23, vlan: 50 }

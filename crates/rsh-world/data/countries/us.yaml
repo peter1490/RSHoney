@@ -1,0 +1,32 @@
+# Country pack: United States (Eastern time, federal holidays most employers observe). Public
+# calendar facts and common given names and surnames; combinations are random and checked
+# against the operator's deny lists. Observed-on-weekday shifts are not modelled.
+code: us
+name: United States
+languages: [en]
+zone:
+  iana: America/New_York
+  standard_offset_minutes: -300
+  dst:
+    save_minutes: 60
+    start: { month: 3, nth: second, weekday: sunday, minutes: 120, basis: local_wall }
+    end: { month: 11, nth: first, weekday: sunday, minutes: 120, basis: local_wall }
+working_days: [monday, tuesday, wednesday, thursday, friday]
+day_start_minutes: [450, 540]
+day_end_minutes: [1020, 1110]
+maintenance_minutes: [0, 300]
+holidays:
+  - { rule: fixed, name: "New Year's Day", month: 1, day: 1 }
+  - { rule: nth_weekday, name: "Martin Luther King Jr. Day", month: 1, nth: third, weekday: monday }
+  - { rule: nth_weekday, name: "Presidents' Day", month: 2, nth: third, weekday: monday }
+  - { rule: nth_weekday, name: "Memorial Day", month: 5, nth: last, weekday: monday }
+  - { rule: fixed, name: "Juneteenth", month: 6, day: 19 }
+  - { rule: fixed, name: "Independence Day", month: 7, day: 4 }
+  - { rule: nth_weekday, name: "Labor Day", month: 9, nth: first, weekday: monday }
+  - { rule: nth_weekday, name: "Thanksgiving", month: 11, nth: fourth, weekday: thursday }
+  - { rule: fixed, name: "Christmas Day", month: 12, day: 25 }
+phone_extension_digits: 4
+cities: [Boston, Philadelphia, Atlanta, Charlotte, Pittsburgh, Raleigh, Baltimore, Richmond, Columbus, Cleveland, Hartford, Albany, Buffalo, Providence, Orlando, Tampa]
+legal_forms: [Inc., LLC, Corp.]
+given_names: [James, Robert, John, Michael, David, William, Richard, Joseph, Thomas, Christopher, Charles, Daniel, Matthew, Anthony, Mark, Steven, Andrew, Joshua, Kevin, Brian, Jason, Ryan, Eric, Jose, Carlos, Mary, Patricia, Jennifer, Linda, Elizabeth, Barbara, Susan, Jessica, Sarah, Karen, Lisa, Nancy, Ashley, Emily, Michelle, Amanda, Melissa, Stephanie, Rebecca, Laura, Megan, Nicole, Maria, Rosa, Keisha, Wei, Priya, Tyrone, Darnell]
+surnames: [Smith, Johnson, Williams, Brown, Jones, Garcia, Miller, Davis, Rodriguez, Martinez, Hernandez, Lopez, Gonzalez, Wilson, Anderson, Thomas, Taylor, Moore, Jackson, Martin, Lee, Perez, Thompson, White, Harris, Sanchez, Clark, Ramirez, Lewis, Robinson, Walker, Young, Allen, King, Wright, Scott, Torres, Nguyen, Hill, Flores, Green, Adams, Nelson, Baker, Hall, Rivera, Campbell, Mitchell, Carter, Roberts, Gomez, Phillips, Evans, Turner, Diaz, Parker, Cruz, Edwards, Collins, Reyes, Stewart, Morris, Morales, Murphy, Cook, Rogers, Gutierrez, Ortiz, Morgan, Cooper, Peterson, Bailey, Reed, Kelly, Howard, Ramos, Kim, Cox, Ward, Richardson, Watson, Brooks, Chavez, Wood, James, Bennett, Gray, Mendoza, Ruiz, Hughes, Price, Alvarez, Castillo, Sanders, Patel, Myers, Long, Ross, Foster, Jimenez]
