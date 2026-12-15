@@ -1,0 +1,1829 @@
+//! The FTP control-connection state machine.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret, ConnInfo, Env, TlsSummary};
+use tokio::time::Instant;
+
+use crate::command::{self, EprtError, EpsvArg};
+use crate::control::{Control, EXCERPT, Line, StreamError};
+use crate::data::{AddressFamily, PassiveListener, PassiveRequest, pasv_tuple};
+use crate::events::{
+    AnomalyKind, EndReason, FsOp, FtpEvent, FtpEventKind, LineEndingSeen, TlsOutcome,
+};
+use crate::fs::{FileKind, FsError, FtpFileSystem};
+use crate::handler::FtpHandler;
+use crate::listing::{self, MlsKind};
+use crate::path::{self, FtpPath, PathShape};
+use crate::persona::{
+    AfterAuthInput, Announce, AnonymousPassword, EmptyArgument, ExtraInput, FlushPolicy,
+    FtpPersona, KNOWN_VERBS, MlstPath, OkFail, OverLongLine, format_unix,
+};
+use crate::reply::Reply;
+use crate::template::RenderContext;
+use crate::{FtpSummary, SERVICE};
+
+/// Most reply codes recorded per command event.
+const MAX_REPLY_CODES: usize = 16;
+/// Most active targets kept in the summary.
+const MAX_TARGETS: usize = 32;
+
+/// What the loop does next.
+#[derive(Debug)]
+pub(crate) enum Flow {
+    Continue,
+    Close(EndReason),
+}
+
+/// Per-reply template values beyond the session ones.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Extra<'a> {
+    pub path: Option<&'a [u8]>,
+    pub arg: Option<&'a [u8]>,
+    pub size: Option<u64>,
+    pub offset: Option<u64>,
+    pub mtime: Option<&'a str>,
+    pub command: Option<&'a str>,
+    pub pasv: Option<&'a str>,
+    pub port: Option<u16>,
+    pub address: Option<&'a str>,
+    pub bytes: Option<u64>,
+    pub facts: Option<&'a str>,
+    pub target: Option<&'a str>,
+}
+
+pub(crate) enum LoginState {
+    None,
+    User { raw: Vec<u8>, anonymous: bool },
+    In { principal: String },
+}
+
+pub(crate) enum DataSetup {
+    None,
+    Passive { listener: Box<dyn PassiveListener> },
+    Active { target: SocketAddr },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum XferType {
+    Ascii,
+    Image,
+}
+
+/// Why a path argument cannot be used.
+enum PathFail {
+    /// No argument and the persona has a reply for that.
+    Missing,
+    /// The path cannot exist.
+    Invalid,
+}
+
+pub(crate) struct Session {
+    pub conn: ConnInfo,
+    pub persona: Arc<FtpPersona>,
+    pub handler: Arc<dyn FtpHandler>,
+    pub env: Arc<dyn Env>,
+    pub ctl: Control,
+    pub start: Duration,
+    pub deadline: Instant,
+    pub login_deadline: Option<Instant>,
+    pub seq: u64,
+    pub login: LoginState,
+    pub user_raw: Option<Vec<u8>>,
+    pub failed_logins: u32,
+    pub fs: Option<Arc<dyn FtpFileSystem>>,
+    pub root: FtpPath,
+    pub cwd: FtpPath,
+    pub writable: bool,
+    pub upload_dirs: Vec<FtpPath>,
+    pub xtype: XferType,
+    pub rest: u64,
+    pub rnfr: Option<FtpPath>,
+    pub tls: Option<TlsSummary>,
+    pub pbsz: bool,
+    pub prot_private: bool,
+    pub data: DataSetup,
+    pub epsv_all: bool,
+    pub mlst_enabled: Vec<bool>,
+    pub replies_this_cmd: Vec<u16>,
+    pub path_anomaly_sent: bool,
+    /// Events emitted after the current command's event (an `ABOR` read during a transfer).
+    pub deferred: Vec<FtpEventKind>,
+    // Summary counters.
+    pub commands: u32,
+    pub credentials: u32,
+    pub listings: u32,
+    pub downloads: u32,
+    pub uploads: u32,
+    pub bytes_downloaded: u64,
+    pub bytes_uploaded: u64,
+    pub active_targets: Vec<SocketAddr>,
+    pub anonymous: bool,
+}
+
+impl Session {
+    pub fn new(
+        io: rsh_base::BoxedIo,
+        conn: ConnInfo,
+        persona: Arc<FtpPersona>,
+        handler: Arc<dyn FtpHandler>,
+        env: Arc<dyn Env>,
+    ) -> Self {
+        let l = &persona.limits;
+        let ctl = Control::new(
+            io,
+            Arc::clone(&handler),
+            l.max_session_input_bytes,
+            Duration::from_secs(l.write_timeout_secs),
+        );
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(l.max_session_secs);
+        let login_deadline = persona
+            .timeouts
+            .login_secs
+            .map(|s| now + Duration::from_secs(s));
+        let mlst_enabled = persona
+            .mlst
+            .as_ref()
+            .map(|m| m.facts.iter().map(|f| f.default).collect())
+            .unwrap_or_default();
+        let start = env.monotonic();
+        let tls = conn.tls.clone();
+        let prot_private =
+            tls.is_some() && persona.tls.as_ref().is_some_and(|t| t.implicit_private);
+        Self {
+            conn,
+            persona,
+            handler,
+            env,
+            ctl,
+            start,
+            deadline,
+            login_deadline,
+            seq: 0,
+            login: LoginState::None,
+            user_raw: None,
+            failed_logins: 0,
+            fs: None,
+            root: FtpPath::root(),
+            cwd: FtpPath::root(),
+            writable: false,
+            upload_dirs: Vec::new(),
+            xtype: XferType::Ascii,
+            rest: 0,
+            rnfr: None,
+            pbsz: tls.is_some(),
+            tls,
+            prot_private,
+            data: DataSetup::None,
+            epsv_all: false,
+            mlst_enabled,
+            replies_this_cmd: Vec::new(),
+            path_anomaly_sent: false,
+            deferred: Vec::new(),
+            commands: 0,
+            credentials: 0,
+            listings: 0,
+            downloads: 0,
+            uploads: 0,
+            bytes_downloaded: 0,
+            bytes_uploaded: 0,
+            active_targets: Vec::new(),
+            anonymous: false,
+        }
+    }
+
+    pub(crate) fn emit(&mut self, kind: FtpEventKind) {
+        let elapsed = self.env.monotonic().saturating_sub(self.start);
+        let ev = FtpEvent {
+            seq: self.seq,
+            elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            kind,
+        };
+        self.seq = self.seq.saturating_add(1);
+        self.handler.on_event(&self.conn, &ev);
+    }
+
+    pub(crate) fn anomaly(&mut self, kind: AnomalyKind, detail: &str, raw: Option<&[u8]>) {
+        self.emit(FtpEventKind::Anomaly {
+            kind,
+            detail: detail.to_owned(),
+            raw: raw.map(|r| r.get(..r.len().min(EXCERPT)).unwrap_or(&[]).to_vec()),
+            shapes: Vec::new(),
+        });
+    }
+
+    fn principal(&self) -> Option<&str> {
+        match &self.login {
+            LoginState::In { principal, .. } => Some(principal),
+            _ => None,
+        }
+    }
+
+    /// The principal, or empty before login.
+    pub(crate) fn principal_name(&self) -> String {
+        self.principal().unwrap_or_default().to_owned()
+    }
+
+    pub(crate) fn logged_in(&self) -> bool {
+        matches!(self.login, LoginState::In { .. })
+    }
+
+    /// The jail view of a full path.
+    pub(crate) fn display(&self, p: &FtpPath) -> Vec<u8> {
+        p.relative_to(&self.root).to_bytes()
+    }
+
+    pub(crate) fn now_unix(&self) -> i64 {
+        i64::try_from(rsh_base::unix_seconds(self.env.as_ref())).unwrap_or(i64::MAX)
+    }
+
+    pub(crate) fn render(&self, r: &Reply, x: &Extra<'_>) -> Vec<u8> {
+        let cwd = self.display(&self.cwd);
+        let ctx = RenderContext {
+            user: self.user_raw.as_deref(),
+            principal: self.principal(),
+            cwd: Some(&cwd),
+            path: x.path,
+            arg: x.arg,
+            size: x.size,
+            offset: x.offset,
+            mtime: x.mtime,
+            command: x.command,
+            pasv: x.pasv,
+            port: x.port,
+            address: x.address,
+            bytes: x.bytes,
+            facts: x.facts,
+            target: x.target,
+            ..RenderContext::new(
+                self.env.as_ref(),
+                &self.conn,
+                &self.persona.identity.hostname,
+                self.persona.date_format.as_ref(),
+            )
+        };
+        r.render(&ctx, self.persona.wire.reply_line_ending)
+    }
+
+    /// Sends a reply. Returns `Close` if the reply closes the connection or cannot be written.
+    pub(crate) async fn reply(&mut self, r: &Reply, x: &Extra<'_>) -> Flow {
+        if r.delay_ms > 0 {
+            if let Err(e) = self.ctl.flush().await {
+                return Flow::Close(stream_end(e));
+            }
+            tokio::time::sleep(Duration::from_millis(r.delay_ms)).await;
+        }
+        let bytes = self.render(r, x);
+        self.queue_raw(&bytes, r.code);
+        let flush = self.persona.wire.pipelining.flush == FlushPolicy::EachReply
+            || self.ctl.buffered() == 0;
+        if flush && let Err(e) = self.ctl.flush().await {
+            return Flow::Close(stream_end(e));
+        }
+        if r.close {
+            return Flow::Close(EndReason::PolicyClose);
+        }
+        Flow::Continue
+    }
+
+    /// Queues already-rendered reply bytes.
+    pub(crate) fn queue_raw(&mut self, bytes: &[u8], code: u16) {
+        self.ctl.queue(bytes);
+        if self.replies_this_cmd.len() < MAX_REPLY_CODES {
+            self.replies_this_cmd.push(code);
+        }
+    }
+
+    /// Sends a reply and closes afterwards whatever it says.
+    async fn reply_then_close(&mut self, r: Option<&Reply>, reason: EndReason) -> Flow {
+        if let Some(r) = r {
+            let r = r.clone();
+            if let Flow::Close(EndReason::Io { error }) = self.reply(&r, &Extra::default()).await {
+                return Flow::Close(EndReason::Io { error });
+            }
+        }
+        Flow::Close(reason)
+    }
+
+    pub async fn run(mut self) -> FtpSummary {
+        let tls = self.tls.is_some();
+        self.emit(FtpEventKind::SessionStart { tls });
+        let reason = self.serve().await;
+        self.emit(FtpEventKind::SessionEnd(reason.clone()));
+        self.ctl.close().await;
+        let elapsed = self.env.monotonic().saturating_sub(self.start);
+        FtpSummary {
+            end_reason: reason,
+            user: self
+                .user_raw
+                .as_ref()
+                .map(|u| String::from_utf8_lossy(u).into_owned()),
+            authenticated_as: self.principal().map(str::to_owned),
+            anonymous: self.anonymous,
+            tls: self.tls.clone(),
+            commands: self.commands,
+            credentials: self.credentials,
+            failed_logins: self.failed_logins,
+            listings: self.listings,
+            downloads: self.downloads,
+            uploads: self.uploads,
+            bytes_downloaded: self.bytes_downloaded,
+            bytes_uploaded: self.bytes_uploaded,
+            active_targets: self.active_targets.clone(),
+            bytes_in: self.ctl.bytes_in,
+            bytes_out: self.ctl.bytes_out,
+            peak_buffered: self.ctl.peak,
+            duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
+    async fn serve(&mut self) -> EndReason {
+        let p = Arc::clone(&self.persona);
+        if p.greeting.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(p.greeting.delay_ms)).await;
+        }
+        if let Flow::Close(r) = self.reply(&p.greeting.reply, &Extra::default()).await {
+            return r;
+        }
+        loop {
+            if let Flow::Close(r) = self.next_command().await {
+                return r;
+            }
+        }
+    }
+
+    /// Time until the nearest deadline, capped by the idle timeout.
+    fn read_timeout(&self) -> Duration {
+        let now = Instant::now();
+        let mut t = Duration::from_secs(self.persona.timeouts.idle_secs);
+        t = t.min(self.deadline.saturating_duration_since(now));
+        if !self.logged_in()
+            && let Some(d) = self.login_deadline
+        {
+            t = t.min(d.saturating_duration_since(now));
+        }
+        t
+    }
+
+    async fn next_command(&mut self) -> Flow {
+        let p = Arc::clone(&self.persona);
+        let timeout = self.read_timeout();
+        match self
+            .ctl
+            .read_line(p.limits.line_max, timeout, p.wire.line_ending)
+            .await
+        {
+            Ok(line) => self.handle_line(line).await,
+            Err(StreamError::Timeout) => {
+                let now = Instant::now();
+                if now >= self.deadline {
+                    self.reply_then_close(p.replies.session_limit.as_ref(), EndReason::SessionLimit)
+                        .await
+                } else if !self.logged_in() && self.login_deadline.is_some_and(|d| now >= d) {
+                    self.reply_then_close(p.replies.login_timeout.as_ref(), EndReason::LoginTimeout)
+                        .await
+                } else {
+                    self.reply_then_close(p.replies.idle_timeout.as_ref(), EndReason::IdleTimeout)
+                        .await
+                }
+            }
+            Err(StreamError::Eof { partial }) => {
+                if !partial.is_empty() {
+                    self.anomaly(
+                        AnomalyKind::UnterminatedLine,
+                        "connection closed in the middle of a line",
+                        Some(&partial),
+                    );
+                }
+                Flow::Close(EndReason::ClientClosed)
+            }
+            Err(StreamError::Shutdown) => {
+                self.reply_then_close(p.replies.shutdown.as_ref(), EndReason::Shutdown)
+                    .await
+            }
+            Err(e) => Flow::Close(stream_end(e)),
+        }
+    }
+
+    async fn handle_line(&mut self, line: Line) -> Flow {
+        let p = Arc::clone(&self.persona);
+        self.commands = self.commands.saturating_add(1);
+        self.replies_this_cmd.clear();
+        self.path_anomaly_sent = false;
+        if line.ending == LineEndingSeen::Lf {
+            self.anomaly(
+                AnomalyKind::BareLfLineEnding,
+                "command line ended by LF without CR",
+                Some(&line.content),
+            );
+        }
+        if line.content.contains(&0) {
+            self.anomaly(
+                AnomalyKind::NulByte,
+                "NUL byte in command line",
+                Some(&line.content),
+            );
+        }
+        if line.content.contains(&b'\r') {
+            self.anomaly(
+                AnomalyKind::BareCr,
+                "CR inside a command line",
+                Some(&line.content),
+            );
+        }
+        let mut redacted = false;
+        let mut verb_for_event = String::new();
+        let flow = 'cmd: {
+            if line.too_long {
+                self.anomaly(
+                    AnomalyKind::OverLongLine,
+                    &format!("{} bytes, limit {}", line.length, p.limits.line_max),
+                    Some(&line.content),
+                );
+                match &p.limits.over_long_line {
+                    OverLongLine::Reply { reply } => {
+                        break 'cmd self.reply(reply, &Extra::default()).await;
+                    }
+                    OverLongLine::Disconnect { reply } => {
+                        break 'cmd self
+                            .reply_then_close(reply.as_ref(), EndReason::PolicyClose)
+                            .await;
+                    }
+                    OverLongLine::Truncate => {}
+                }
+            }
+            let telnet = command::strip_telnet(&line.content, p.wire.telnet);
+            if let Some(first) = telnet.sequences.first() {
+                let detail = format!("{} Telnet sequence(s)", telnet.sequences.len());
+                let first = first.clone();
+                self.anomaly(AnomalyKind::TelnetSequence, &detail, Some(&first));
+            }
+            if !telnet.reply.is_empty() {
+                self.ctl.queue(&telnet.reply);
+            }
+            let parsed = command::split(&telnet.cleaned, &p.wire);
+            if parsed.verb_raw.is_empty() && parsed.arg.is_none() {
+                break 'cmd match &p.replies.empty_line {
+                    Some(r) => self.reply(r, &Extra::default()).await,
+                    None => Flow::Continue,
+                };
+            }
+            let Some(verb) = parsed.verb.clone() else {
+                self.anomaly(
+                    AnomalyKind::BinaryVerb,
+                    "verb is not printable ASCII",
+                    Some(&parsed.verb_raw),
+                );
+                let r = if self.logged_in() {
+                    p.replies.unknown_command.clone()
+                } else {
+                    p.pre_login
+                        .unknown
+                        .clone()
+                        .unwrap_or_else(|| p.replies.unknown_command.clone())
+                };
+                break 'cmd self.reply(&r, &Extra::default()).await;
+            };
+            let verb = p.aliases.get(&verb).cloned().unwrap_or(verb);
+            verb_for_event.clone_from(&verb);
+            if let Some(a) = &parsed.arg
+                && a.len() > p.limits.argument_anomaly_len
+            {
+                self.anomaly(
+                    AnomalyKind::OversizedArgument,
+                    &format!("{verb}: {} bytes", a.len()),
+                    Some(a),
+                );
+            }
+            if verb == "PASS" {
+                redacted = true;
+            }
+            if verb != "RNTO" {
+                self.rnfr = None;
+            }
+            if let Some(r) = p.custom_commands.get(&verb) {
+                let x = Extra {
+                    arg: parsed.arg.as_deref(),
+                    command: Some(&verb),
+                    ..Extra::default()
+                };
+                break 'cmd self.reply(r, &x).await;
+            }
+            self.dispatch(&verb, parsed.arg.as_deref()).await
+        };
+        let raw = if redacted {
+            let mut r = line.content.clone();
+            if let Some(sp) = r.iter().position(|&b| b == b' ') {
+                r.truncate(sp.saturating_add(1));
+            }
+            r
+        } else {
+            line.content.clone()
+        };
+        let replies = std::mem::take(&mut self.replies_this_cmd);
+        self.emit(FtpEventKind::Command {
+            verb: verb_for_event,
+            raw,
+            redacted,
+            line_ending: line.ending,
+            replies,
+        });
+        for ev in std::mem::take(&mut self.deferred) {
+            self.emit(ev);
+        }
+        if matches!(flow, Flow::Continue)
+            && p.wire.pipelining.extra_input == ExtraInput::Discard
+            && self.ctl.buffered() > 0
+        {
+            self.ctl.discard_buffer();
+        }
+        flow
+    }
+
+    async fn dispatch(&mut self, verb: &str, arg: Option<&[u8]>) -> Flow {
+        let p = Arc::clone(&self.persona);
+        let known = KNOWN_VERBS.contains(&verb);
+        if !self.logged_in()
+            && verb != "USER"
+            && verb != "PASS"
+            && !p.pre_login.allowed.iter().any(|v| v == verb)
+        {
+            let r = if known {
+                p.pre_login.reply.clone()
+            } else {
+                p.pre_login
+                    .unknown
+                    .clone()
+                    .unwrap_or_else(|| p.replies.unknown_command.clone())
+            };
+            let x = Extra {
+                arg,
+                command: Some(verb),
+                ..Extra::default()
+            };
+            return self.reply(&r, &x).await;
+        }
+        if !known {
+            let x = Extra {
+                arg,
+                command: Some(verb),
+                ..Extra::default()
+            };
+            return self.reply(&p.replies.unknown_command, &x).await;
+        }
+        if !p.implements(verb) {
+            let x = Extra {
+                command: Some(verb),
+                ..Extra::default()
+            };
+            return self.reply(&p.replies.not_implemented, &x).await;
+        }
+        let c = &p.commands;
+        let x = Extra {
+            arg,
+            command: Some(verb),
+            ..Extra::default()
+        };
+        match verb {
+            "USER" => self.cmd_user(arg).await,
+            "PASS" => self.cmd_pass(arg).await,
+            "QUIT" => {
+                let r = c.quit.clone();
+                match self.reply(&r, &x).await {
+                    Flow::Close(EndReason::Io { error }) => Flow::Close(EndReason::Io { error }),
+                    _ => Flow::Close(EndReason::Quit),
+                }
+            }
+            "ACCT" => self.fixed(c.acct.as_ref(), &x).await,
+            "NOOP" => self.fixed(c.noop.as_ref(), &x).await,
+            "SYST" => self.fixed(c.syst.as_ref(), &x).await,
+            "ALLO" => self.fixed(c.allo.as_ref(), &x).await,
+            "SMNT" => self.fixed(c.smnt.as_ref(), &x).await,
+            "HOST" => self.fixed(c.host.as_ref(), &x).await,
+            "FEAT" => {
+                let Some(f) = &c.feat else {
+                    return Flow::Continue;
+                };
+                let r = match (&self.tls, &f.tls) {
+                    (Some(_), Some(t)) => t,
+                    _ => &f.plain,
+                };
+                self.reply(r, &x).await
+            }
+            "HELP" => {
+                let Some(h) = &c.help else {
+                    return Flow::Continue;
+                };
+                match (arg, &h.command) {
+                    (Some(a), Some(r)) => {
+                        let cmd = String::from_utf8_lossy(a).to_ascii_uppercase();
+                        let x = Extra {
+                            command: Some(&cmd),
+                            ..x
+                        };
+                        self.reply(r, &x).await
+                    }
+                    _ => self.reply(&h.general, &x).await,
+                }
+            }
+            "STAT" => self.cmd_stat(arg).await,
+            "SITE" => {
+                let Some(s) = &c.site else {
+                    return Flow::Continue;
+                };
+                let Some(a) = arg else {
+                    return self.reply(&s.missing_arg, &x).await;
+                };
+                let sp = a.iter().position(|&b| b == b' ').unwrap_or(a.len());
+                let sub = String::from_utf8_lossy(a.get(..sp).unwrap_or(&[])).to_ascii_uppercase();
+                let rest = a.get(sp.saturating_add(1)..).filter(|r| !r.is_empty());
+                let x = Extra {
+                    arg: rest,
+                    command: Some(&sub),
+                    ..Extra::default()
+                };
+                let r = s.commands.get(&sub).unwrap_or(&s.unknown);
+                self.reply(r, &x).await
+            }
+            "PWD" => self.fixed(c.pwd.as_ref(), &x).await,
+            "CWD" => self.cmd_cwd(arg, c.cwd.as_ref()).await,
+            "CDUP" => self.cmd_cwd(Some(b".."), c.cdup.as_ref()).await,
+            "MKD" => self.cmd_fs(FsOp::Mkdir, arg, c.mkd.as_ref()).await,
+            "RMD" => self.cmd_fs(FsOp::Rmdir, arg, c.rmd.as_ref()).await,
+            "DELE" => self.cmd_fs(FsOp::Delete, arg, c.dele.as_ref()).await,
+            "RNFR" => self.cmd_rnfr(arg).await,
+            "RNTO" => self.cmd_rnto(arg).await,
+            "SIZE" => self.cmd_size(arg).await,
+            "MDTM" => self.cmd_mdtm(arg).await,
+            "REST" => {
+                let Some(r) = &c.rest else {
+                    return Flow::Continue;
+                };
+                let n = arg
+                    .and_then(|a| std::str::from_utf8(a).ok())
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|s| s.parse::<u64>().ok());
+                match n {
+                    Some(n) => {
+                        self.rest = n;
+                        let x = Extra {
+                            offset: Some(n),
+                            ..x
+                        };
+                        self.reply(&r.ok, &x).await
+                    }
+                    None => self.reply(&r.bad, &x).await,
+                }
+            }
+            "TYPE" => self.cmd_type(arg).await,
+            "MODE" | "STRU" => {
+                let (pr, accepted) = if verb == "MODE" {
+                    (c.mode.as_ref(), b"S".as_slice())
+                } else {
+                    (c.stru.as_ref(), b"F".as_slice())
+                };
+                let Some(pr) = pr else { return Flow::Continue };
+                let ok = arg.is_some_and(|a| a.eq_ignore_ascii_case(accepted));
+                self.reply(if ok { &pr.accepted } else { &pr.other }, &x)
+                    .await
+            }
+            "REIN" => {
+                self.login = LoginState::None;
+                self.fs = None;
+                self.root = FtpPath::root();
+                self.cwd = FtpPath::root();
+                self.writable = false;
+                self.upload_dirs.clear();
+                self.xtype = XferType::Ascii;
+                self.rest = 0;
+                self.data = DataSetup::None;
+                self.epsv_all = false;
+                self.fixed(c.rein.as_ref(), &x).await
+            }
+            "ABOR" => {
+                let Some(a) = &c.abor else {
+                    return Flow::Continue;
+                };
+                self.data = DataSetup::None;
+                self.reply(&a.idle, &x).await
+            }
+            "OPTS" => self.cmd_opts(arg).await,
+            "PASV" => self.cmd_pasv(false, arg).await,
+            "EPSV" => self.cmd_pasv(true, arg).await,
+            "PORT" | "EPRT" => self.cmd_port(verb, arg).await,
+            "LIST" | "NLST" | "MLSD" => self.cmd_list(verb, arg).await,
+            "MLST" => self.cmd_mlst(arg).await,
+            "RETR" => self.cmd_retr(arg).await,
+            "STOR" | "APPE" | "STOU" => self.cmd_store(verb, arg).await,
+            "AUTH" => self.cmd_auth(arg).await,
+            "PBSZ" => {
+                let Some(t) = &p.tls else {
+                    return Flow::Continue;
+                };
+                if self.tls.is_none() {
+                    return self.reply(&t.pbsz_before_auth, &x).await;
+                }
+                self.pbsz = true;
+                self.reply(&t.pbsz_ok, &x).await
+            }
+            "PROT" => {
+                let Some(t) = &p.tls else {
+                    return Flow::Continue;
+                };
+                if self.tls.is_none() || !self.pbsz {
+                    return self.reply(&t.prot_before_pbsz, &x).await;
+                }
+                let level = arg.map(<[u8]>::to_ascii_uppercase);
+                match level.as_deref() {
+                    Some(b"C") => {
+                        self.prot_private = false;
+                        self.reply(&t.prot_clear, &x).await
+                    }
+                    Some(b"P") => {
+                        self.prot_private = true;
+                        self.reply(&t.prot_private, &x).await
+                    }
+                    Some(b"S" | b"E") => self.reply(&t.prot_unsupported, &x).await,
+                    _ => self.reply(&t.prot_unknown, &x).await,
+                }
+            }
+            "CCC" => {
+                let r = p.tls.as_ref().and_then(|t| t.ccc.as_ref());
+                self.fixed(r, &x).await
+            }
+            _ => self.reply(&p.replies.unknown_command, &x).await,
+        }
+    }
+
+    async fn fixed(&mut self, r: Option<&Reply>, x: &Extra<'_>) -> Flow {
+        match r {
+            Some(r) => self.reply(r, x).await,
+            None => Flow::Continue,
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Login
+    // -----------------------------------------------------------------------------------------
+
+    fn is_anonymous_name(&self, name: &[u8]) -> bool {
+        self.persona.anonymous.as_ref().is_some_and(|a| {
+            a.usernames
+                .iter()
+                .any(|u| u.as_bytes().eq_ignore_ascii_case(name))
+        })
+    }
+
+    async fn cmd_user(&mut self, arg: Option<&[u8]>) -> Flow {
+        let p = Arc::clone(&self.persona);
+        let Some(name) = arg else {
+            let r = p
+                .replies
+                .missing_argument
+                .as_ref()
+                .unwrap_or(&p.replies.syntax_error);
+            return self.reply(r, &Extra::default()).await;
+        };
+        if self.logged_in() {
+            if let Some(r) = &p.login.user_after_login {
+                return self.reply(r, &Extra::default()).await;
+            }
+            self.login = LoginState::None;
+            self.fs = None;
+        }
+        let anonymous = self.is_anonymous_name(name);
+        self.user_raw = Some(name.to_vec());
+        if let Some(t) = &p.tls
+            && t.require_before_login
+            && self.tls.is_none()
+            && !(anonymous && t.anonymous_exempt)
+        {
+            self.login = LoginState::None;
+            return self.reply(&t.login_requires_tls, &Extra::default()).await;
+        }
+        self.login = LoginState::User {
+            raw: name.to_vec(),
+            anonymous,
+        };
+        let r = match (&p.anonymous, anonymous) {
+            (Some(a), true) => &a.user_ok,
+            _ => &p.login.user_ok,
+        };
+        self.reply(r, &Extra::default()).await
+    }
+
+    async fn cmd_pass(&mut self, arg: Option<&[u8]>) -> Flow {
+        let p = Arc::clone(&self.persona);
+        let (user, anonymous) = match &self.login {
+            LoginState::In { .. } => {
+                return self
+                    .reply(&p.login.already_logged_in, &Extra::default())
+                    .await;
+            }
+            LoginState::None => {
+                return self
+                    .reply(&p.login.pass_without_user, &Extra::default())
+                    .await;
+            }
+            LoginState::User { raw, anonymous } => (raw.clone(), *anonymous),
+        };
+        let password = arg.unwrap_or_default().to_vec();
+        let delay = p.login.check_delay.pick(self.env.as_ref());
+        if !delay.is_zero() {
+            if let Err(e) = self.ctl.flush().await {
+                return Flow::Close(stream_end(e));
+            }
+            tokio::time::sleep(delay).await;
+        }
+        let secret = match String::from_utf8(password.clone()) {
+            Ok(s) => CapturedSecret::Plaintext { password: s },
+            Err(_) => CapturedSecret::PlaintextBytes { password },
+        };
+        let credential = CapturedCredential {
+            mechanism: if anonymous { "anonymous" } else { "password" }.to_owned(),
+            username: Some(String::from_utf8_lossy(&user).into_owned()),
+            domain: None,
+            workstation: None,
+            secret,
+        };
+        let decision = match (&p.anonymous, anonymous) {
+            (Some(a), true) => {
+                let pw = arg.unwrap_or_default();
+                let ok = match a.password {
+                    AnonymousPassword::Any => true,
+                    AnonymousPassword::NonEmpty => !pw.is_empty(),
+                    AnonymousPassword::EmailLike => pw.contains(&b'@'),
+                };
+                if ok {
+                    AuthDecision::Accept {
+                        principal: a.principal.clone(),
+                    }
+                } else {
+                    AuthDecision::Reject
+                }
+            }
+            _ => {
+                self.handler
+                    .auth_policy()
+                    .check(&self.conn, SERVICE, &credential)
+                    .await
+            }
+        };
+        self.credentials = self.credentials.saturating_add(1);
+        self.emit(FtpEventKind::Credential {
+            credential,
+            username_raw: user.clone(),
+            decision: decision.clone(),
+        });
+        match decision {
+            AuthDecision::Reject => {
+                self.login = LoginState::None;
+                self.failed_logins = self.failed_logins.saturating_add(1);
+                let r = match (&p.anonymous, anonymous) {
+                    (Some(a), true) => &a.bad_password,
+                    _ => &p.login.failed,
+                };
+                if let Flow::Close(reason) = self.reply(r, &Extra::default()).await {
+                    return Flow::Close(reason);
+                }
+                if p.limits
+                    .max_failed_logins
+                    .is_some_and(|m| self.failed_logins >= m)
+                {
+                    return self
+                        .reply_then_close(p.login.limit_reply.as_ref(), EndReason::LoginLimit)
+                        .await;
+                }
+                Flow::Continue
+            }
+            AuthDecision::Accept { principal } => {
+                self.start_session(principal, anonymous, &user).await
+            }
+        }
+    }
+
+    async fn start_session(&mut self, principal: String, anonymous: bool, user: &[u8]) -> Flow {
+        let p = Arc::clone(&self.persona);
+        let fs = self.handler.filesystem(&self.conn, &principal);
+        let (root, cwd, writable, uploads) = match (&p.anonymous, anonymous) {
+            (Some(a), true) => {
+                let root = FtpPath::parse(&a.root);
+                let uploads = a
+                    .upload_dirs
+                    .iter()
+                    .map(|d| FtpPath::parse(d).under(&root))
+                    .collect();
+                (root.clone(), root, a.writable, uploads)
+            }
+            _ => {
+                let ctx = RenderContext {
+                    user: Some(user),
+                    principal: Some(&principal),
+                    ..RenderContext::new(
+                        self.env.as_ref(),
+                        &self.conn,
+                        &p.identity.hostname,
+                        p.date_format.as_ref(),
+                    )
+                };
+                let rendered = p.login.home.render(&ctx);
+                let home = FtpPath::parse(&String::from_utf8_lossy(&rendered));
+                let exists = fs.stat(&home).await.is_ok_and(|m| m.is_dir());
+                let home = if exists {
+                    home
+                } else if let Some(r) = &p.login.missing_home {
+                    self.login = LoginState::None;
+                    let r = r.clone();
+                    return self.reply(&r, &Extra::default()).await;
+                } else {
+                    FtpPath::root()
+                };
+                let root = if p.login.chroot {
+                    home.clone()
+                } else {
+                    FtpPath::root()
+                };
+                (root, home, p.login.writable, Vec::new())
+            }
+        };
+        self.fs = Some(fs);
+        self.root = root;
+        self.cwd = cwd;
+        self.writable = writable;
+        self.upload_dirs = uploads;
+        self.anonymous = anonymous;
+        self.mlst_enabled = p
+            .mlst
+            .as_ref()
+            .map(|m| m.facts.iter().map(|f| f.default).collect())
+            .unwrap_or_default();
+        self.login = LoginState::In {
+            principal: principal.clone(),
+        };
+        let root_display = self.root.display_lossy();
+        self.emit(FtpEventKind::Login {
+            principal,
+            anonymous,
+            root: root_display,
+        });
+        let r = match (&p.anonymous, anonymous) {
+            (Some(a), true) => &a.logged_in,
+            _ => &p.login.logged_in,
+        };
+        self.reply(r, &Extra::default()).await
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Paths and filesystem commands
+    // -----------------------------------------------------------------------------------------
+
+    fn resolve_arg(&mut self, arg: Option<&[u8]>) -> Result<FtpPath, PathFail> {
+        let p = Arc::clone(&self.persona);
+        let Some(a) = arg else {
+            if p.replies.missing_argument.is_some() {
+                return Err(PathFail::Missing);
+            }
+            return match p.paths.empty_argument {
+                EmptyArgument::CurrentDirectory => Ok(self.cwd.clone()),
+                EmptyArgument::Invalid => Err(PathFail::Invalid),
+            };
+        };
+        let r = path::resolve(&self.cwd, &self.root, a, &p.paths, p.limits.max_path_bytes);
+        if !r.shapes.is_empty() {
+            self.path_anomaly(&r.shapes, a);
+        }
+        r.path.ok_or(PathFail::Invalid)
+    }
+
+    pub(crate) fn path_anomaly(&mut self, shapes: &[PathShape], raw: &[u8]) {
+        if self.path_anomaly_sent {
+            return;
+        }
+        self.path_anomaly_sent = true;
+        self.emit(FtpEventKind::Anomaly {
+            kind: AnomalyKind::PathTraversal,
+            detail: "suspicious path argument".to_owned(),
+            raw: Some(raw.get(..raw.len().min(EXCERPT)).unwrap_or(&[]).to_vec()),
+            shapes: shapes.to_vec(),
+        });
+    }
+
+    /// Replies for a path failure: the missing-argument reply or `fail`.
+    async fn path_fail(&mut self, f: PathFail, fail: &Reply, x: &Extra<'_>) -> Flow {
+        let p = Arc::clone(&self.persona);
+        match (f, &p.replies.missing_argument) {
+            (PathFail::Missing, Some(r)) => self.reply(r, x).await,
+            _ => self.reply(fail, x).await,
+        }
+    }
+
+    pub(crate) fn fs(&self) -> Option<Arc<dyn FtpFileSystem>> {
+        self.fs.clone()
+    }
+
+    async fn cmd_cwd(&mut self, arg: Option<&[u8]>, r: Option<&OkFail>) -> Flow {
+        let Some(r) = r.cloned() else {
+            return Flow::Continue;
+        };
+        let x = Extra {
+            arg,
+            ..Extra::default()
+        };
+        let target = match self.resolve_arg(arg) {
+            Ok(t) => t,
+            Err(f) => return self.path_fail(f, &r.fail, &x).await,
+        };
+        let ok = match self.fs() {
+            Some(fs) => fs.stat(&target).await.is_ok_and(|m| m.is_dir()),
+            None => false,
+        };
+        let shown = self.display(&target);
+        let x = Extra {
+            path: Some(&shown),
+            ..x
+        };
+        if ok {
+            self.cwd = target;
+            self.reply(&r.ok, &x).await
+        } else {
+            self.reply(&r.fail, &x).await
+        }
+    }
+
+    pub(crate) fn can_write(&self, path: &FtpPath, upload: bool) -> bool {
+        self.writable
+            || (upload
+                && self
+                    .upload_dirs
+                    .iter()
+                    .any(|d| path.parent().starts_with(d)))
+    }
+
+    async fn cmd_fs(&mut self, op: FsOp, arg: Option<&[u8]>, r: Option<&OkFail>) -> Flow {
+        let Some(r) = r.cloned() else {
+            return Flow::Continue;
+        };
+        let x = Extra {
+            arg,
+            ..Extra::default()
+        };
+        let target = match self.resolve_arg(arg) {
+            Ok(t) => t,
+            Err(f) => return self.path_fail(f, &r.fail, &x).await,
+        };
+        let shown = self.display(&target);
+        let x = Extra {
+            path: Some(&shown),
+            ..x
+        };
+        if !self.can_write(&target, false) {
+            let deny = self.persona.replies.permission_denied.clone();
+            self.emit(FtpEventKind::FsChange {
+                op,
+                path: target.display_lossy(),
+                to: None,
+                error: Some(FsError::PermissionDenied),
+            });
+            return self.reply(&deny, &x).await;
+        }
+        let Some(fs) = self.fs() else {
+            return self.reply(&r.fail, &x).await;
+        };
+        let now = self.now_unix();
+        let res = match op {
+            FsOp::Mkdir => fs.mkdir(&target, now).await,
+            FsOp::Rmdir => fs.remove_dir(&target).await,
+            FsOp::Delete => fs.remove_file(&target).await,
+            FsOp::Rename => Err(FsError::Unsupported),
+        };
+        self.emit(FtpEventKind::FsChange {
+            op,
+            path: target.display_lossy(),
+            to: None,
+            error: res.clone().err(),
+        });
+        match res {
+            Ok(()) => self.reply(&r.ok, &x).await,
+            Err(_) => self.reply(&r.fail, &x).await,
+        }
+    }
+
+    async fn cmd_rnfr(&mut self, arg: Option<&[u8]>) -> Flow {
+        let Some(r) = self.persona.commands.rnfr.clone() else {
+            return Flow::Continue;
+        };
+        let x = Extra {
+            arg,
+            ..Extra::default()
+        };
+        let target = match self.resolve_arg(arg) {
+            Ok(t) => t,
+            Err(f) => return self.path_fail(f, &r.fail, &x).await,
+        };
+        let shown = self.display(&target);
+        let x = Extra {
+            path: Some(&shown),
+            ..x
+        };
+        if !self.can_write(&target, false) {
+            let deny = self.persona.replies.permission_denied.clone();
+            return self.reply(&deny, &x).await;
+        }
+        let exists = match self.fs() {
+            Some(fs) => fs.stat(&target).await.is_ok(),
+            None => false,
+        };
+        if exists {
+            self.rnfr = Some(target);
+            self.reply(&r.ok, &x).await
+        } else {
+            self.reply(&r.fail, &x).await
+        }
+    }
+
+    async fn cmd_rnto(&mut self, arg: Option<&[u8]>) -> Flow {
+        let Some(r) = self.persona.commands.rnto.clone() else {
+            return Flow::Continue;
+        };
+        let x = Extra {
+            arg,
+            ..Extra::default()
+        };
+        let Some(from) = self.rnfr.take() else {
+            return self.reply(&r.without_rnfr, &x).await;
+        };
+        let to = match self.resolve_arg(arg) {
+            Ok(t) => t,
+            Err(f) => return self.path_fail(f, &r.fail, &x).await,
+        };
+        let shown = self.display(&to);
+        let x = Extra {
+            path: Some(&shown),
+            ..x
+        };
+        if !self.can_write(&to, false) {
+            let deny = self.persona.replies.permission_denied.clone();
+            return self.reply(&deny, &x).await;
+        }
+        let now = self.now_unix();
+        let res = match self.fs() {
+            Some(fs) => fs.rename(&from, &to, now).await,
+            None => Err(FsError::NotFound),
+        };
+        self.emit(FtpEventKind::FsChange {
+            op: FsOp::Rename,
+            path: from.display_lossy(),
+            to: Some(to.display_lossy()),
+            error: res.clone().err(),
+        });
+        match res {
+            Ok(()) => self.reply(&r.ok, &x).await,
+            Err(_) => self.reply(&r.fail, &x).await,
+        }
+    }
+
+    async fn stat_file(
+        &mut self,
+        arg: Option<&[u8]>,
+    ) -> Result<(FtpPath, crate::fs::FileMeta), Option<PathFail>> {
+        let target = self.resolve_arg(arg).map_err(Some)?;
+        let fs = self.fs().ok_or(None)?;
+        match fs.stat(&target).await {
+            Ok(m) if !m.is_dir() => Ok((target, m)),
+            _ => Err(None),
+        }
+    }
+
+    async fn cmd_size(&mut self, arg: Option<&[u8]>) -> Flow {
+        let Some(r) = self.persona.commands.size.clone() else {
+            return Flow::Continue;
+        };
+        let x = Extra {
+            arg,
+            ..Extra::default()
+        };
+        if self.xtype == XferType::Ascii
+            && let Some(refused) = &r.ascii_refused
+        {
+            return self.reply(refused, &x).await;
+        }
+        match self.stat_file(arg).await {
+            Ok((path, meta)) => {
+                let shown = self.display(&path);
+                let x = Extra {
+                    path: Some(&shown),
+                    size: Some(meta.size),
+                    ..x
+                };
+                self.reply(&r.ok, &x).await
+            }
+            Err(Some(f)) => self.path_fail(f, &r.fail, &x).await,
+            Err(None) => self.reply(&r.fail, &x).await,
+        }
+    }
+
+    async fn cmd_mdtm(&mut self, arg: Option<&[u8]>) -> Flow {
+        let Some(r) = self.persona.commands.mdtm.clone() else {
+            return Flow::Continue;
+        };
+        let x = Extra {
+            arg,
+            ..Extra::default()
+        };
+        match self.stat_file(arg).await {
+            Ok((path, meta)) => {
+                let shown = self.display(&path);
+                let mtime =
+                    format_unix(&r.format, meta.mtime, r.utc_offset_minutes).unwrap_or_default();
+                let x = Extra {
+                    path: Some(&shown),
+                    mtime: Some(&mtime),
+                    size: Some(meta.size),
+                    ..x
+                };
+                self.reply(&r.ok, &x).await
+            }
+            Err(Some(f)) => self.path_fail(f, &r.fail, &x).await,
+            Err(None) => self.reply(&r.fail, &x).await,
+        }
+    }
+
+    async fn cmd_type(&mut self, arg: Option<&[u8]>) -> Flow {
+        let t = self.persona.commands.type_.clone();
+        let x = Extra {
+            arg,
+            ..Extra::default()
+        };
+        let a = arg.map(<[u8]>::to_ascii_uppercase).unwrap_or_default();
+        let words: Vec<&[u8]> = a.split(|&b| b == b' ').filter(|w| !w.is_empty()).collect();
+        match words.as_slice() {
+            [b"A"] | [b"A", b"N"] => {
+                self.xtype = XferType::Ascii;
+                self.reply(&t.ascii, &x).await
+            }
+            [b"I"] => {
+                self.xtype = XferType::Image;
+                self.reply(&t.image, &x).await
+            }
+            [b"L", b"8"] | [b"L8"] if t.local8.is_some() => {
+                self.xtype = XferType::Image;
+                let r = t.local8.clone().unwrap_or_else(|| t.unknown.clone());
+                self.reply(&r, &x).await
+            }
+            _ => self.reply(&t.unknown, &x).await,
+        }
+    }
+
+    async fn cmd_opts(&mut self, arg: Option<&[u8]>) -> Flow {
+        let p = Arc::clone(&self.persona);
+        let Some(o) = &p.commands.opts else {
+            return Flow::Continue;
+        };
+        let x = Extra {
+            arg,
+            ..Extra::default()
+        };
+        let upper = arg.map(<[u8]>::to_ascii_uppercase).unwrap_or_default();
+        let words: Vec<&[u8]> = upper
+            .split(|&b| b == b' ')
+            .filter(|w| !w.is_empty())
+            .collect();
+        match words.as_slice() {
+            [b"UTF8" | b"UTF-8", b"ON"] | [b"UTF8" | b"UTF-8"] => self.reply(&o.utf8_on, &x).await,
+            [b"UTF8" | b"UTF-8", b"OFF"] => {
+                let r = o.utf8_off.as_ref().unwrap_or(&o.unknown);
+                self.reply(r, &x).await
+            }
+            [b"MLST", rest @ ..] if p.mlst.is_some() => {
+                let Some(m) = &p.mlst else {
+                    return Flow::Continue;
+                };
+                let wanted: Vec<Vec<u8>> = rest
+                    .first()
+                    .map(|l| {
+                        l.split(|&b| b == b';')
+                            .filter(|f| !f.is_empty())
+                            .map(<[u8]>::to_vec)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.mlst_enabled = m
+                    .facts
+                    .iter()
+                    .map(|f| {
+                        wanted
+                            .iter()
+                            .any(|w| w.eq_ignore_ascii_case(f.name.as_bytes()))
+                    })
+                    .collect();
+                let facts = listing::enabled_names(m, &self.mlst_enabled);
+                let x = Extra {
+                    facts: Some(&facts),
+                    ..x
+                };
+                self.reply(&m.opts_ok, &x).await
+            }
+            _ => self.reply(&o.unknown, &x).await,
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // STAT and MLST (listings on the control connection)
+    // -----------------------------------------------------------------------------------------
+
+    async fn cmd_stat(&mut self, arg: Option<&[u8]>) -> Flow {
+        let p = Arc::clone(&self.persona);
+        let Some(s) = &p.commands.stat else {
+            return Flow::Continue;
+        };
+        let x = Extra {
+            arg,
+            ..Extra::default()
+        };
+        if arg.is_none() || !self.logged_in() {
+            return self.reply(&s.general, &x).await;
+        }
+        let args = listing::parse_list_args(arg, p.listing.flags);
+        let target = match args.path.as_deref() {
+            Some(a) => {
+                let r = path::resolve(&self.cwd, &self.root, a, &p.paths, p.limits.max_path_bytes);
+                if !r.shapes.is_empty() {
+                    self.path_anomaly(&r.shapes, a);
+                }
+                r.path
+            }
+            None => Some(self.cwd.clone()),
+        };
+        let lines = match target.as_ref() {
+            Some(t) => {
+                self.long_lines(t, args.path.as_deref(), args.all, args.directory)
+                    .await
+            }
+            None => None,
+        };
+        let shown = target.as_ref().map(|t| self.display(t)).unwrap_or_default();
+        let x = Extra {
+            path: Some(&shown),
+            ..x
+        };
+        if lines.is_none()
+            && let Some(nf) = &s.not_found
+        {
+            return self.reply(nf, &x).await;
+        }
+        let (lines, entries) = lines.unwrap_or_default();
+        let eol = p.wire.reply_line_ending.bytes();
+        let mut out = format!("{:03}-", s.path_code).into_bytes();
+        out.extend(self.render_template(&s.path_first, &x));
+        out.extend_from_slice(eol);
+        let mut bytes = 0u64;
+        for l in &lines {
+            out.extend_from_slice(s.path_line_prefix.as_bytes());
+            out.extend_from_slice(l);
+            out.extend_from_slice(eol);
+            bytes = bytes.saturating_add(l.len() as u64);
+        }
+        out.extend(format!("{:03} ", s.path_code).into_bytes());
+        out.extend(self.render_template(&s.path_last, &x));
+        out.extend_from_slice(eol);
+        self.queue_raw(&out, s.path_code);
+        self.listings = self.listings.saturating_add(1);
+        self.emit(FtpEventKind::Listing {
+            verb: "STAT".into(),
+            path: target.map(|t| t.display_lossy()).unwrap_or_default(),
+            entries: u32::try_from(entries).unwrap_or(u32::MAX),
+            bytes,
+        });
+        Flow::Continue
+    }
+
+    pub(crate) fn render_template(&self, t: &crate::template::Template, x: &Extra<'_>) -> Vec<u8> {
+        let r = Reply {
+            code: 200,
+            text: Vec::new(),
+            continuation: crate::reply::Continuation::CodeDash,
+            raw: Some(t.clone()),
+            delay_ms: 0,
+            close: false,
+        };
+        self.render(&r, x)
+    }
+
+    /// Long-listing lines for a path: a directory's entries, or one line for a file (or for
+    /// the directory itself with `-d`), and the number of entries among them (the `total`
+    /// line excluded). `None` when the path does not exist.
+    pub(crate) async fn long_lines(
+        &mut self,
+        target: &FtpPath,
+        given: Option<&[u8]>,
+        all: bool,
+        directory: bool,
+    ) -> Option<(Vec<Vec<u8>>, usize)> {
+        let p = Arc::clone(&self.persona);
+        let fs = self.fs()?;
+        let meta = fs.stat(target).await.ok()?;
+        let now = self.now_unix();
+        let rules = &p.listing;
+        let mut out = Vec::new();
+        let mut header = 0usize;
+        if meta.is_dir() && !directory {
+            let entries = fs.list(target, p.limits.max_listing_entries).await.ok()?;
+            let entries = listing::prepare(rules, entries, all);
+            if let Some(t) = &rules.total_line {
+                let mut blocks = listing::total_blocks(&entries);
+                if all && rules.dot_entries {
+                    blocks = blocks.saturating_add(meta.size.div_ceil(1024).saturating_mul(2));
+                }
+                let x = Extra {
+                    size: Some(blocks),
+                    ..Extra::default()
+                };
+                out.push(self.render_template(t, &x));
+                header = 1;
+            }
+            if all && rules.dot_entries {
+                out.push(listing::long_line(rules, b".", &meta, now));
+                // The jail root is its own parent, as in a chroot.
+                let parent = if *target == self.root {
+                    meta.clone()
+                } else {
+                    fs.stat(&target.parent())
+                        .await
+                        .unwrap_or_else(|_| meta.clone())
+                };
+                out.push(listing::long_line(rules, b"..", &parent, now));
+            }
+            for e in entries {
+                out.push(listing::long_line(rules, &e.name, &e.meta, now));
+            }
+        } else {
+            let name = given.map_or_else(|| b".".to_vec(), <[u8]>::to_vec);
+            let mut m = meta;
+            // Show a link as a link when it was named directly.
+            if let Some(n) = target.name()
+                && let Ok(entries) = fs
+                    .list(&target.parent(), p.limits.max_listing_entries)
+                    .await
+                && let Some(e) = entries.iter().find(|e| e.name == n)
+                && matches!(e.meta.kind, FileKind::Symlink { .. })
+            {
+                m = e.meta.clone();
+            }
+            out.push(listing::long_line(rules, &name, &m, now));
+        }
+        let entries = out.len().saturating_sub(header);
+        Some((out, entries))
+    }
+
+    async fn cmd_mlst(&mut self, arg: Option<&[u8]>) -> Flow {
+        let p = Arc::clone(&self.persona);
+        let Some(m) = &p.mlst else {
+            return Flow::Continue;
+        };
+        let x = Extra {
+            arg,
+            ..Extra::default()
+        };
+        let target = match self.resolve_arg(arg) {
+            Ok(t) => t,
+            Err(f) => return self.path_fail(f, &m.not_found, &x).await,
+        };
+        let meta = match self.fs() {
+            Some(fs) => fs.stat(&target).await.ok(),
+            None => None,
+        };
+        let shown = self.display(&target);
+        let x = Extra {
+            path: Some(&shown),
+            ..x
+        };
+        let Some(meta) = meta else {
+            return self.reply(&m.not_found, &x).await;
+        };
+        let name = match (m.mlst_path, arg) {
+            (MlstPath::AsGiven, Some(a)) => a.to_vec(),
+            _ => shown.clone(),
+        };
+        let facts = listing::facts(
+            m,
+            &self.mlst_enabled,
+            &meta,
+            MlsKind::Entry,
+            &target.to_bytes(),
+            self.can_write(&target, false),
+        );
+        let eol = p.wire.reply_line_ending.bytes();
+        let mut out = format!("{:03}-", m.mlst_code).into_bytes();
+        out.extend(self.render_template(&m.mlst_first, &x));
+        out.extend_from_slice(eol);
+        out.push(b' ');
+        out.extend_from_slice(&facts);
+        out.push(b' ');
+        out.extend(name.iter().copied().filter(|&b| b != b'\r' && b != b'\n'));
+        out.extend_from_slice(eol);
+        out.extend(format!("{:03} ", m.mlst_code).into_bytes());
+        out.extend(self.render_template(&m.mlst_last, &x));
+        out.extend_from_slice(eol);
+        self.queue_raw(&out, m.mlst_code);
+        self.listings = self.listings.saturating_add(1);
+        self.emit(FtpEventKind::Listing {
+            verb: "MLST".into(),
+            path: target.display_lossy(),
+            entries: 1,
+            bytes: facts.len() as u64,
+        });
+        Flow::Continue
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // TLS
+    // -----------------------------------------------------------------------------------------
+
+    async fn cmd_auth(&mut self, arg: Option<&[u8]>) -> Flow {
+        let p = Arc::clone(&self.persona);
+        let Some(t) = &p.tls else {
+            return Flow::Continue;
+        };
+        let x = Extra {
+            arg,
+            ..Extra::default()
+        };
+        if self.tls.is_some() {
+            return self.reply(&t.already_active, &x).await;
+        }
+        let Some(a) = arg else {
+            let r = p
+                .replies
+                .missing_argument
+                .as_ref()
+                .unwrap_or(&p.replies.syntax_error);
+            return self.reply(r, &x).await;
+        };
+        let mech = String::from_utf8_lossy(a).to_ascii_uppercase();
+        if !t.mechanisms.contains(&mech) {
+            return self.reply(&t.auth_unknown, &x).await;
+        }
+        if self.handler.tls_upgrader().is_none() {
+            return self.reply(&t.unavailable, &x).await;
+        }
+        if let Flow::Close(r) = self.reply(&t.auth_ok, &x).await {
+            return Flow::Close(r);
+        }
+        if let Err(e) = self.ctl.flush().await {
+            return Flow::Close(stream_end(e));
+        }
+        let pipelined = self.ctl.buffered();
+        let (discarded, carried) = if pipelined > 0 {
+            self.anomaly(
+                AnomalyKind::AuthTlsInjection,
+                &format!("{pipelined} plain-text bytes pipelined after AUTH"),
+                None,
+            );
+            match t.pipelined_after_auth {
+                AfterAuthInput::Discard => (self.ctl.discard_buffer() as u64, 0),
+                AfterAuthInput::Process => (0, pipelined as u64),
+            }
+        } else {
+            (0, 0)
+        };
+        let Some(io) = self.ctl.take_io() else {
+            return Flow::Close(EndReason::Io {
+                error: "stream unavailable".into(),
+            });
+        };
+        let handler = Arc::clone(&self.handler);
+        let Some(up) = handler.tls_upgrader() else {
+            return Flow::Close(EndReason::Io {
+                error: "upgrader vanished".into(),
+            });
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(p.timeouts.tls_handshake_secs),
+            up.upgrade(io, &self.conn),
+        )
+        .await;
+        match res {
+            Ok(Ok((io, summary))) => {
+                self.ctl.set_io(io);
+                self.tls = Some(summary.clone());
+                self.conn.tls = Some(summary.clone());
+                if mech == "SSL" && t.ssl_implies_private {
+                    self.pbsz = true;
+                    self.prot_private = true;
+                }
+                self.emit(FtpEventKind::Tls(TlsOutcome::Upgraded {
+                    mechanism: mech,
+                    tls: summary,
+                    discarded_bytes: discarded,
+                    carried_bytes: carried,
+                }));
+                Flow::Continue
+            }
+            Ok(Err(e)) => {
+                self.emit(FtpEventKind::Tls(TlsOutcome::Failed { error: e.0.clone() }));
+                Flow::Close(EndReason::TlsFailed { error: e.0 })
+            }
+            Err(_) => {
+                let error = "handshake timeout".to_owned();
+                self.emit(FtpEventKind::Tls(TlsOutcome::Failed {
+                    error: error.clone(),
+                }));
+                Flow::Close(EndReason::TlsFailed { error })
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Data-connection setup
+    // -----------------------------------------------------------------------------------------
+
+    fn control_family(&self) -> AddressFamily {
+        AddressFamily::of(self.conn.peer.ip())
+    }
+
+    async fn cmd_pasv(&mut self, extended: bool, arg: Option<&[u8]>) -> Flow {
+        let p = Arc::clone(&self.persona);
+        let pr = &p.passive;
+        let x = Extra {
+            arg,
+            ..Extra::default()
+        };
+        let reply = if extended {
+            pr.epsv.as_ref()
+        } else {
+            pr.pasv.as_ref()
+        };
+        let Some(reply) = reply else {
+            return Flow::Continue;
+        };
+        let family = self.control_family();
+        if extended {
+            match command::parse_epsv(arg) {
+                EpsvArg::All => {
+                    self.epsv_all = true;
+                    return self.reply(&pr.epsv_all, &x).await;
+                }
+                EpsvArg::Protocol(1) if family == AddressFamily::V4 => {}
+                EpsvArg::Protocol(2) if family == AddressFamily::V6 => {}
+                EpsvArg::Protocol(_) => return self.reply(&pr.epsv_bad_protocol, &x).await,
+                EpsvArg::Bad => {
+                    self.anomaly(AnomalyKind::BadAddressArgument, "bad EPSV argument", arg);
+                    return self.reply(&p.replies.syntax_error, &x).await;
+                }
+                EpsvArg::None => {}
+            }
+        } else {
+            if self.epsv_all {
+                return self.reply(&pr.after_epsv_all, &x).await;
+            }
+            if family == AddressFamily::V6 {
+                return self.reply(&pr.pasv_on_ipv6, &x).await;
+            }
+        }
+        self.data = DataSetup::None;
+        let req = PassiveRequest {
+            family,
+            port_range: pr.port_range,
+            extended,
+        };
+        let handler = Arc::clone(&self.handler);
+        let listener = match handler.data_channels().open_passive(&self.conn, req).await {
+            Ok(l) => l,
+            Err(_) => return self.reply(&pr.unavailable, &x).await,
+        };
+        let bound = listener.local_addr();
+        let ip: IpAddr = match &pr.announce {
+            Announce::ControlLocal => self.conn.local.ip(),
+            Announce::Listener => bound.ip(),
+            Announce::Fixed { address } => *address,
+        };
+        let announced = SocketAddr::new(ip, bound.port());
+        let tuple = pasv_tuple(ip, bound.port());
+        if !extended && tuple.is_none() {
+            return self.reply(&pr.unavailable, &x).await;
+        }
+        let tuple = tuple.unwrap_or_default();
+        let address = ip.to_string();
+        self.data = DataSetup::Passive { listener };
+        self.emit(FtpEventKind::PassiveOpened {
+            verb: if extended { "EPSV" } else { "PASV" }.into(),
+            listener: bound,
+            announced,
+        });
+        let x = Extra {
+            pasv: Some(&tuple),
+            port: Some(bound.port()),
+            address: Some(&address),
+            ..x
+        };
+        self.reply(reply, &x).await
+    }
+
+    async fn cmd_port(&mut self, verb: &str, arg: Option<&[u8]>) -> Flow {
+        let p = Arc::clone(&self.persona);
+        let a = &p.active;
+        let x = Extra {
+            arg,
+            ..Extra::default()
+        };
+        let ok = if verb == "PORT" {
+            a.port.as_ref()
+        } else {
+            a.eprt.as_ref()
+        };
+        let Some(ok) = ok else { return Flow::Continue };
+        if self.epsv_all {
+            return self.reply(&p.passive.after_epsv_all, &x).await;
+        }
+        let parsed = match (verb, arg) {
+            ("PORT", Some(arg)) => command::parse_port(arg).ok_or(EprtError::Syntax),
+            ("EPRT", Some(arg)) => command::parse_eprt(arg),
+            _ => Err(EprtError::Syntax),
+        };
+        let target = match parsed {
+            Ok(t) => t,
+            Err(e) => {
+                self.anomaly(
+                    AnomalyKind::BadAddressArgument,
+                    &format!("bad {verb} argument"),
+                    arg,
+                );
+                let r = if e == EprtError::Protocol {
+                    &a.eprt_bad_protocol
+                } else {
+                    &a.bad_syntax
+                };
+                return self.reply(r, &x).await;
+            }
+        };
+        let foreign = canonical(target.ip()) != canonical(self.conn.peer.ip());
+        let privileged = target.port() < 1024;
+        let text = target.to_string();
+        if foreign {
+            self.anomaly(
+                AnomalyKind::BounceAttempt,
+                &format!("{verb} to {text}"),
+                arg,
+            );
+        }
+        if privileged {
+            self.anomaly(
+                AnomalyKind::PrivilegedPort,
+                &format!("{verb} to {text}"),
+                arg,
+            );
+        }
+        if self.active_targets.len() < MAX_TARGETS {
+            self.active_targets.push(target);
+        }
+        let refusal = if foreign && a.refuse_foreign.is_some() {
+            a.refuse_foreign.as_ref()
+        } else if privileged && a.refuse_privileged.is_some() {
+            a.refuse_privileged.as_ref()
+        } else {
+            None
+        };
+        self.emit(FtpEventKind::ActiveTarget {
+            verb: verb.into(),
+            target,
+            foreign,
+            privileged,
+            accepted: refusal.is_none(),
+        });
+        let x = Extra {
+            target: Some(&text),
+            ..x
+        };
+        if let Some(r) = refusal {
+            return self.reply(r, &x).await;
+        }
+        self.data = DataSetup::Active { target };
+        self.reply(ok, &x).await
+    }
+}
+
+/// An IPv4-mapped IPv6 address compared as IPv4.
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+pub(crate) fn peer_matches(a: IpAddr, b: IpAddr) -> bool {
+    canonical(a) == canonical(b)
+}
+
+pub(crate) fn stream_end(e: StreamError) -> EndReason {
+    match e {
+        StreamError::Timeout => EndReason::IdleTimeout,
+        StreamError::WriteTimeout => EndReason::WriteTimeout,
+        StreamError::Eof { .. } => EndReason::ClientClosed,
+        StreamError::Io(error) => EndReason::Io { error },
+        StreamError::InputLimit => EndReason::InputLimit,
+        StreamError::Shutdown => EndReason::Shutdown,
+    }
+}

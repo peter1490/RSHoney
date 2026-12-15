@@ -1,0 +1,22 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Invented file tree for the illustrative "Kestrel FTPd" persona.
+defaults:
+  owner: ftp
+  group: ftp
+  uid: 2001
+  gid: 2001
+  dir_mode: "0755"
+  file_mode: "0644"
+  mtime: "2025-11-20T10:15:00Z"
+entries:
+  - { path: /srv/ftp/pub/readme.txt, content: "Kestrel public area.\nNothing to see.\n" }
+  - { path: /srv/ftp/pub/firmware.bin, size: 10000, pattern: "KSTR" }
+  - { path: /srv/ftp/pub/archive-2023.tar.gz, size: 2048, pattern: "\x1f\x8b", mtime: "2023-03-04T08:00:00Z" }
+  - { path: /srv/ftp/pub/.listing-cache, content: "x\n" }
+  - { path: /srv/ftp/pub/latest, type: symlink, target: firmware.bin, mode: "0777" }
+  - { path: /srv/ftp/pub/big.iso, size: 67108864, pattern: "ISO-9660 " }
+  - { path: /srv/ftp/incoming, type: dir, mode: "0733" }
+  - { path: /home/alice, type: dir, owner: alice, group: users, uid: 1001, gid: 100 }
+  - { path: /home/alice/notes.txt, content: "line one\nline two\n", owner: alice, group: users, uid: 1001, gid: 100, mode: "0600" }
+  - { path: /home/alice/projects, type: dir, owner: alice, group: users, uid: 1001, gid: 100 }

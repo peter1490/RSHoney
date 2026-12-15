@@ -1,0 +1,1634 @@
+//! The FTP persona: every byte, limit and behaviour an attacker could fingerprint.
+//!
+//! The engine contains no product text. Everything it sends comes from an [`FtpPersona`],
+//! which deserialises from YAML or JSON. Fields are required unless documented otherwise, so a
+//! persona always states the product's behaviour instead of inheriting a default. An optional
+//! command block that is absent means the product does not implement that command: it gets
+//! the persona's `not_implemented` reply.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::listing::LineFormat;
+use crate::reply::{Reply, ReplyLineEnding};
+use crate::template::Template;
+
+/// Error raised by an inconsistent persona.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid FTP persona at `{path}`: {reason}")]
+pub struct PersonaError {
+    /// Dotted path of the offending field.
+    pub path: String,
+    /// What is wrong with it.
+    pub reason: String,
+}
+
+pub(crate) fn perr(path: impl Into<String>, reason: impl Into<String>) -> PersonaError {
+    PersonaError {
+        path: path.into(),
+        reason: reason.into(),
+    }
+}
+
+/// Every verb of RFC 959 and of the common extensions the engine implements (RFC 775
+/// aliases are configured through [`FtpPersona::aliases`]).
+pub const KNOWN_VERBS: &[&str] = &[
+    "USER", "PASS", "ACCT", "CWD", "CDUP", "SMNT", "REIN", "QUIT", "PORT", "PASV", "TYPE", "STRU",
+    "MODE", "RETR", "STOR", "STOU", "APPE", "ALLO", "REST", "RNFR", "RNTO", "ABOR", "DELE", "RMD",
+    "MKD", "PWD", "LIST", "NLST", "SITE", "SYST", "STAT", "HELP", "NOOP", "FEAT", "OPTS", "SIZE",
+    "MDTM", "MLST", "MLSD", "EPRT", "EPSV", "AUTH", "PBSZ", "PROT", "CCC", "HOST",
+];
+
+/// Complete description of one FTP product build as served by one decoy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FtpPersona {
+    /// Who the host is.
+    pub identity: Identity,
+    /// Format of `{date}` in templates. Absent: `{date}` renders empty.
+    #[serde(default)]
+    pub date_format: Option<DateFormat>,
+    /// Line, case and Telnet handling on the control connection.
+    pub wire: WireRules,
+    /// The connection banner.
+    pub greeting: Greeting,
+    /// Size, count and length limits.
+    pub limits: Limits,
+    /// Timeouts.
+    pub timeouts: Timeouts,
+    /// Replies not tied to one command.
+    pub replies: GeneralReplies,
+    /// What may be done before login.
+    pub pre_login: PreLogin,
+    /// USER / PASS.
+    pub login: LoginRules,
+    /// Anonymous login. Absent: anonymous names are ordinary user names.
+    #[serde(default)]
+    pub anonymous: Option<AnonymousRules>,
+    /// Explicit TLS (`AUTH`, `PBSZ`, `PROT`, `CCC`). Absent: the product has no TLS.
+    #[serde(default)]
+    pub tls: Option<TlsRules>,
+    /// Path syntax.
+    pub paths: PathRules,
+    /// `LIST`, `NLST` and `STAT <path>` layout.
+    pub listing: ListingRules,
+    /// `MLST` and `MLSD`. Absent: not implemented.
+    #[serde(default)]
+    pub mlst: Option<MlstRules>,
+    /// `PASV` and `EPSV`.
+    pub passive: PassiveRules,
+    /// `PORT` and `EPRT`.
+    pub active: ActiveRules,
+    /// Data transfers.
+    pub transfer: TransferRules,
+    /// Per-command replies.
+    pub commands: CommandReplies,
+    /// Alternative verbs mapped to a known verb, e.g. `XPWD: PWD` (RFC 775).
+    #[serde(default)]
+    pub aliases: BTreeMap<String, String>,
+    /// Extra verbs answered with a fixed reply. They take precedence over built-in commands.
+    #[serde(default)]
+    pub custom_commands: BTreeMap<String, Reply>,
+}
+
+/// Host identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    /// Host name, rendered by `{hostname}`.
+    pub hostname: String,
+}
+
+/// A `time` crate format description (version 1) and the host's clock offset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DateFormat {
+    /// For example `[weekday repr:short] [month repr:short] [day] [hour]:[minute]:[second] [year]`.
+    pub format: String,
+    /// Offset from UTC of the host's clock, in minutes.
+    #[serde(default)]
+    pub utc_offset_minutes: i16,
+}
+
+impl DateFormat {
+    pub(crate) fn check(&self) -> Result<(), String> {
+        check_time_format(&self.format)?;
+        offset(self.utc_offset_minutes).ok_or("bad UTC offset")?;
+        Ok(())
+    }
+
+    /// Renders `now`. Empty if the format is invalid (checked by [`FtpPersona::validate`]).
+    pub fn render(&self, now: SystemTime) -> String {
+        let secs = match now.duration_since(UNIX_EPOCH) {
+            Ok(d) => i64::try_from(d.as_secs()).unwrap_or(0),
+            Err(_) => 0,
+        };
+        format_unix(&self.format, secs, self.utc_offset_minutes).unwrap_or_default()
+    }
+}
+
+pub(crate) fn offset(minutes: i16) -> Option<time::UtcOffset> {
+    time::UtcOffset::from_whole_seconds(i32::from(minutes) * 60).ok()
+}
+
+pub(crate) fn check_time_format(f: &str) -> Result<(), String> {
+    let items = time::format_description::parse_borrowed::<1>(f)
+        .map_err(|e| format!("bad time format {f:?}: {e}"))?;
+    time::OffsetDateTime::UNIX_EPOCH
+        .format(&items)
+        .map_err(|e| format!("time format {f:?} cannot be rendered: {e}"))?;
+    Ok(())
+}
+
+/// Formats Unix seconds with a `time` format description in the given offset.
+pub(crate) fn format_unix(format: &str, secs: i64, offset_minutes: i16) -> Option<String> {
+    let items = time::format_description::parse_borrowed::<1>(format).ok()?;
+    let dt = time::OffsetDateTime::from_unix_timestamp(secs)
+        .ok()?
+        .to_offset(offset(offset_minutes)?);
+    dt.format(&items).ok()
+}
+
+/// Line endings accepted on command lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineEnding {
+    /// Only CR LF ends a line; a bare LF is part of the line.
+    CrlfOnly,
+    /// LF ends a line, with or without a preceding CR.
+    LfAccepted,
+}
+
+/// Treatment of Telnet sequences (`IAC ...`) on the control connection (RFC 959 §4.1.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelnetHandling {
+    /// Bytes are taken literally; `IAC` is an ordinary byte of the command line.
+    Literal,
+    /// `IAC IAC` becomes one 0xFF byte, other sequences are removed silently.
+    Strip,
+    /// As `Strip`, and `WILL`/`DO` offers are refused with `DONT`/`WONT`.
+    StripAndRefuse,
+}
+
+/// What happens to input that arrives while a command is being processed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtraInput {
+    /// Pipelined commands are processed in order.
+    Process,
+    /// Input already received behind a command is discarded after the command is processed
+    /// (servers that read one command per receive call).
+    Discard,
+}
+
+/// When replies are written to the socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlushPolicy {
+    /// Each reply is written as soon as it is produced.
+    EachReply,
+    /// Replies are held while pipelined input remains and written together.
+    WhenInputDrained,
+}
+
+/// Pipelining behaviour.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipeliningRules {
+    /// Input queued behind a command.
+    pub extra_input: ExtraInput,
+    /// Reply flushing.
+    pub flush: FlushPolicy,
+}
+
+/// Control-connection syntax.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireRules {
+    /// Verbs are matched case-insensitively (`user` = `USER`). If false, only upper case.
+    pub verbs_case_insensitive: bool,
+    /// Line endings accepted.
+    pub line_ending: LineEnding,
+    /// Line ending of replies and of control-channel listings.
+    pub reply_line_ending: ReplyLineEnding,
+    /// Telnet sequences on the control connection.
+    pub telnet: TelnetHandling,
+    /// Several spaces between verb and argument are skipped. If false, the argument starts
+    /// after the first space and keeps the others.
+    pub skip_extra_spaces: bool,
+    /// Trailing spaces and tabs are removed from the argument.
+    pub trim_trailing_whitespace: bool,
+    /// Pipelining.
+    pub pipelining: PipeliningRules,
+}
+
+/// The connection banner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Greeting {
+    /// The 220 banner (single or multi-line).
+    pub reply: Reply,
+    /// Time before the banner, in milliseconds.
+    #[serde(default)]
+    pub delay_ms: u64,
+}
+
+/// Behaviour for a command line longer than the limit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OverLongLine {
+    /// Read and discard the rest of the line, then send `reply`.
+    Reply {
+        /// The reply sent.
+        reply: Reply,
+    },
+    /// Keep the first `line_max` bytes, discard the rest, and process what was kept.
+    Truncate,
+    /// Send `reply` if any, then close.
+    Disconnect {
+        /// The reply sent before closing.
+        #[serde(default)]
+        reply: Option<Reply>,
+    },
+}
+
+/// Limits. All are enforced in bounded memory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// Longest command line, terminator excluded.
+    pub line_max: usize,
+    /// Behaviour for an over-long line.
+    pub over_long_line: OverLongLine,
+    /// Arguments longer than this are reported as an anomaly (and still processed).
+    pub argument_anomaly_len: usize,
+    /// Failed logins allowed on one connection. Absent: no limit.
+    #[serde(default)]
+    pub max_failed_logins: Option<u32>,
+    /// Bytes read from the control connection before it is dropped (operational bound).
+    pub max_session_input_bytes: u64,
+    /// Total connection time in seconds.
+    pub max_session_secs: u64,
+    /// Seconds a write may take before the connection is dropped.
+    pub write_timeout_secs: u64,
+    /// Bytes of one upload handed to the upload sink and the filesystem.
+    pub max_upload_bytes: u64,
+    /// Directory entries read for one listing.
+    pub max_listing_entries: usize,
+    /// Size of one data-connection read or write.
+    pub data_chunk_bytes: usize,
+    /// Longest path argument kept; longer paths fail like a missing file.
+    pub max_path_bytes: usize,
+}
+
+/// Timeouts, in seconds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timeouts {
+    /// Waiting for a command (reply: `replies.idle_timeout`).
+    pub idle_secs: u64,
+    /// Time allowed to complete login, from connection start (reply:
+    /// `replies.login_timeout`). Absent: only the idle timeout applies.
+    #[serde(default)]
+    pub login_secs: Option<u64>,
+    /// Waiting for the data connection to be established.
+    pub data_connect_secs: u64,
+    /// A transfer with no progress for this long is aborted.
+    pub data_stall_secs: u64,
+    /// TLS handshake on the control or data connection.
+    pub tls_handshake_secs: u64,
+}
+
+/// Replies not tied to one command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneralReplies {
+    /// A verb the product does not know.
+    pub unknown_command: Reply,
+    /// A standard verb the product does not implement (its block is absent).
+    pub not_implemented: Reply,
+    /// Malformed argument.
+    pub syntax_error: Reply,
+    /// Path command without argument. Absent: the empty path follows `paths.empty_argument`.
+    #[serde(default)]
+    pub missing_argument: Option<Reply>,
+    /// Empty command line. Absent: ignored silently.
+    #[serde(default)]
+    pub empty_line: Option<Reply>,
+    /// Operation refused for the principal.
+    pub permission_denied: Reply,
+    /// Idle timeout. Absent: silent close.
+    #[serde(default)]
+    pub idle_timeout: Option<Reply>,
+    /// Login time exceeded. Absent: silent close.
+    #[serde(default)]
+    pub login_timeout: Option<Reply>,
+    /// Session time limit. Absent: silent close.
+    #[serde(default)]
+    pub session_limit: Option<Reply>,
+    /// The caller asked the engine to stop. Absent: silent close.
+    #[serde(default)]
+    pub shutdown: Option<Reply>,
+}
+
+/// What may be done before login.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreLogin {
+    /// Verbs processed normally before login (`USER` and `PASS` always are).
+    pub allowed: Vec<String>,
+    /// Reply to any other known verb.
+    pub reply: Reply,
+    /// Reply to unknown verbs before login. Absent: `replies.unknown_command`.
+    #[serde(default)]
+    pub unknown: Option<Reply>,
+}
+
+/// A random delay range in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelayRange {
+    /// Shortest delay.
+    pub min_ms: u64,
+    /// Longest delay.
+    pub max_ms: u64,
+}
+
+impl DelayRange {
+    pub(crate) fn pick(&self, env: &dyn rsh_base::Env) -> Duration {
+        let span = self.max_ms.saturating_sub(self.min_ms);
+        let r = u64::from_le_bytes(rsh_base::random_array::<8>(env));
+        let extra = if span == 0 {
+            0
+        } else {
+            r % span.saturating_add(1)
+        };
+        Duration::from_millis(self.min_ms.saturating_add(extra))
+    }
+}
+
+/// USER / PASS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginRules {
+    /// Reply to USER (331).
+    pub user_ok: Reply,
+    /// Reply to a successful PASS (230).
+    pub logged_in: Reply,
+    /// Reply to a failed PASS (530); its `delay_ms` models failed-login slowness.
+    pub failed: Reply,
+    /// PASS without a preceding USER.
+    pub pass_without_user: Reply,
+    /// PASS once logged in.
+    pub already_logged_in: Reply,
+    /// USER once logged in. Absent: USER starts a new login.
+    #[serde(default)]
+    pub user_after_login: Option<Reply>,
+    /// Time spent checking a password, before the verdict.
+    pub check_delay: DelayRange,
+    /// Reply sent after the failure that reaches `limits.max_failed_logins`, then the
+    /// connection closes. Absent: close after the failure reply.
+    #[serde(default)]
+    pub limit_reply: Option<Reply>,
+    /// Home directory of authenticated users, e.g. `/` or `/home/{user}`.
+    pub home: Template,
+    /// Authenticated users are jailed in their home (it becomes `/`).
+    pub chroot: bool,
+    /// Reply when the home does not exist (usually closing). Absent: `/` is used.
+    #[serde(default)]
+    pub missing_home: Option<Reply>,
+    /// Authenticated users may change the filesystem (in their private overlay).
+    pub writable: bool,
+}
+
+/// Password rule for anonymous login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnonymousPassword {
+    /// Anything, including an empty password.
+    Any,
+    /// Anything not empty.
+    NonEmpty,
+    /// Must contain `@`.
+    EmailLike,
+}
+
+/// Anonymous login.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnonymousRules {
+    /// User names that mean anonymous, compared case-insensitively.
+    pub usernames: Vec<String>,
+    /// Reply to USER with an anonymous name.
+    pub user_ok: Reply,
+    /// Password rule.
+    pub password: AnonymousPassword,
+    /// Reply when the password breaks the rule.
+    pub bad_password: Reply,
+    /// Reply to a successful anonymous login.
+    pub logged_in: Reply,
+    /// Principal reported for anonymous sessions.
+    pub principal: String,
+    /// Directory the anonymous user is jailed in (it becomes `/`).
+    pub root: String,
+    /// Directories (as seen by the anonymous user) where STOR is allowed.
+    #[serde(default)]
+    pub upload_dirs: Vec<String>,
+    /// The anonymous user may also create, delete and rename.
+    pub writable: bool,
+}
+
+/// What happens to plain-text bytes pipelined after `AUTH TLS`, before the handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterAuthInput {
+    /// Discard them (correct behaviour).
+    Discard,
+    /// Process them after the handshake as if received over TLS (command injection class).
+    Process,
+}
+
+/// Explicit TLS (RFC 4217).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsRules {
+    /// Accepted `AUTH` arguments, upper case (`TLS`, `TLS-C`, `SSL`, `TLS-P`).
+    pub mechanisms: Vec<String>,
+    /// `AUTH` accepted (234), sent before the handshake.
+    pub auth_ok: Reply,
+    /// Unknown `AUTH` argument.
+    pub auth_unknown: Reply,
+    /// `AUTH` when TLS is already active.
+    pub already_active: Reply,
+    /// `AUTH` when the caller provides no TLS upgrader.
+    pub unavailable: Reply,
+    /// `PBSZ` accepted.
+    pub pbsz_ok: Reply,
+    /// `PBSZ` before TLS.
+    pub pbsz_before_auth: Reply,
+    /// `PROT C` accepted.
+    pub prot_clear: Reply,
+    /// `PROT P` accepted.
+    pub prot_private: Reply,
+    /// `PROT S` or `PROT E`.
+    pub prot_unsupported: Reply,
+    /// Any other `PROT` argument.
+    pub prot_unknown: Reply,
+    /// `PROT` before `PBSZ` (or before TLS).
+    pub prot_before_pbsz: Reply,
+    /// Non-anonymous USER/PASS require TLS first.
+    pub require_before_login: bool,
+    /// Anonymous logins are exempt from `require_before_login`.
+    pub anonymous_exempt: bool,
+    /// Reply to USER when TLS is required and not active.
+    pub login_requires_tls: Reply,
+    /// Data connections require `PROT P`.
+    pub require_private_data: bool,
+    /// Reply to a transfer when `PROT P` is required and not set.
+    pub data_requires_private: Reply,
+    /// Reply when the data-connection handshake fails.
+    pub data_tls_failed: Reply,
+    /// `CCC`. Absent: not implemented. The engine never downgrades the stream.
+    #[serde(default)]
+    pub ccc: Option<Reply>,
+    /// Plain-text bytes pipelined after `AUTH`.
+    pub pipelined_after_auth: AfterAuthInput,
+    /// A connection that is TLS from the start (implicit FTPS) starts with `PROT P`.
+    pub implicit_private: bool,
+    /// `AUTH SSL` implies `PROT P` (some legacy products).
+    pub ssl_implies_private: bool,
+}
+
+/// How an empty path argument is understood.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmptyArgument {
+    /// The current directory.
+    CurrentDirectory,
+    /// No such file.
+    Invalid,
+}
+
+/// What `..` above the root does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DotDotAboveRoot {
+    /// Stays at the root (most servers).
+    Clamp,
+    /// The path does not exist.
+    Fail,
+}
+
+/// Path syntax.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathRules {
+    /// `\` separates components as well as `/`.
+    pub backslash_separator: bool,
+    /// Empty path argument.
+    pub empty_argument: EmptyArgument,
+    /// `..` above the root.
+    pub dotdot_above_root: DotDotAboveRoot,
+}
+
+/// Sort order of listings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortOrder {
+    /// By name, byte order.
+    Name,
+    /// By name, ASCII case ignored.
+    NameCaseInsensitive,
+    /// Directories first, then by name.
+    DirsFirst,
+    /// As the filesystem returns them.
+    Stored,
+}
+
+/// When hidden (dot) files are listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HiddenFiles {
+    /// Never.
+    Never,
+    /// With `-a` (or `-A`).
+    WithAllFlag,
+    /// Always.
+    Always,
+}
+
+/// How `LIST -la`-style arguments are understood.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListFlags {
+    /// Leading `-xyz` words are options (`a`, `A`, `d` understood, others ignored).
+    Honour,
+    /// Leading `-xyz` words are removed and ignored.
+    Ignore,
+    /// The whole argument is a path.
+    AsPath,
+}
+
+/// Long-listing layout (`LIST`, `STAT <path>`) and `NLST`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingRules {
+    /// Layout of one long-listing line, e.g.
+    /// `{mode} {nlink:>4} {owner:<8} {group:<8} {size:>8} {mtime} {name}{link}`.
+    pub line: LineFormat,
+    /// `{mtime}` for recent files (`time` format description).
+    pub recent_date: String,
+    /// `{mtime}` for old files.
+    pub old_date: String,
+    /// A file is recent when modified less than this long ago...
+    pub recent_window_secs: u64,
+    /// ...and not more than this far in the future.
+    pub future_tolerance_secs: u64,
+    /// Offset of the host's clock for listing dates, in minutes.
+    pub utc_offset_minutes: i16,
+    /// Line ending of listing lines on the data connection.
+    pub line_ending: ReplyLineEnding,
+    /// Sort order.
+    pub sort: SortOrder,
+    /// Dot files.
+    pub hidden: HiddenFiles,
+    /// With `-a`, `.` and `..` are listed first.
+    pub dot_entries: bool,
+    /// Option words.
+    pub flags: ListFlags,
+    /// First line of a directory listing, e.g. `total {size}` where `{size}` is the sum of
+    /// entry sizes in 1024-byte blocks. Absent: none.
+    #[serde(default)]
+    pub total_line: Option<Template>,
+    /// `{size_or_dir}` for a directory (e.g. `<DIR>`).
+    pub dir_size_text: String,
+    /// Separator between a link's name and its target in `{link}`, e.g. ` -> `.
+    pub link_arrow: String,
+    /// Reply to `LIST`/`NLST` of a missing path. Absent: an empty listing.
+    #[serde(default)]
+    pub missing: Option<Reply>,
+    /// `NLST dir` prefixes names with the argument (`dir/name`).
+    pub nlst_prefix: bool,
+}
+
+/// An MLST fact the engine can produce (RFC 3659 §7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Fact {
+    /// `type`.
+    #[serde(rename = "type")]
+    Type,
+    /// `size`.
+    #[serde(rename = "size")]
+    Size,
+    /// `modify`.
+    #[serde(rename = "modify")]
+    Modify,
+    /// `perm`.
+    #[serde(rename = "perm")]
+    Perm,
+    /// `unique`.
+    #[serde(rename = "unique")]
+    Unique,
+    /// `UNIX.mode`.
+    #[serde(rename = "unix.mode")]
+    UnixMode,
+    /// `UNIX.owner`.
+    #[serde(rename = "unix.owner")]
+    UnixOwner,
+    /// `UNIX.group`.
+    #[serde(rename = "unix.group")]
+    UnixGroup,
+    /// `UNIX.uid`.
+    #[serde(rename = "unix.uid")]
+    UnixUid,
+    /// `UNIX.gid`.
+    #[serde(rename = "unix.gid")]
+    UnixGid,
+}
+
+/// One fact, its spelling and whether it is on by default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FactSpec {
+    /// Which fact.
+    pub fact: Fact,
+    /// Name as written by the product (`type`, `Type`, `UNIX.mode`).
+    pub name: String,
+    /// Enabled before any `OPTS MLST`.
+    pub default: bool,
+}
+
+/// Values of the `type` fact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypeValues {
+    /// Regular file.
+    pub file: String,
+    /// Directory.
+    pub dir: String,
+    /// The listed directory itself.
+    pub cdir: String,
+    /// Its parent.
+    pub pdir: String,
+    /// Symbolic link.
+    pub link: String,
+}
+
+/// Values of the `perm` fact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermValues {
+    /// File, read-only session.
+    pub file: String,
+    /// File, writable session.
+    pub file_writable: String,
+    /// Directory, read-only session.
+    pub dir: String,
+    /// Directory, writable session.
+    pub dir_writable: String,
+}
+
+/// Path shown by MLST.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MlstPath {
+    /// The resolved absolute path.
+    Absolute,
+    /// The argument as given (the current directory's path when absent).
+    AsGiven,
+}
+
+/// `MLST` and `MLSD` (RFC 3659).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MlstRules {
+    /// Available facts, in output order.
+    pub facts: Vec<FactSpec>,
+    /// `type` values.
+    pub type_values: TypeValues,
+    /// `modify` format (`time` format description, UTC).
+    pub modify_format: String,
+    /// `perm` values.
+    pub perm: PermValues,
+    /// `MLSD` lists the directory itself first (`type=cdir`).
+    pub mlsd_cdir: bool,
+    /// `MLSD` lists the parent (`type=pdir`).
+    pub mlsd_pdir: bool,
+    /// Code of the `MLST` reply (250).
+    pub mlst_code: u16,
+    /// Text of its first line.
+    pub mlst_first: Template,
+    /// Text of its last line.
+    pub mlst_last: Template,
+    /// Path shown on the fact line.
+    pub mlst_path: MlstPath,
+    /// `MLST`/`MLSD` of a missing path.
+    pub not_found: Reply,
+    /// `MLSD` of a file.
+    pub mlsd_not_dir: Reply,
+    /// `MLSD` transfer replies.
+    pub mlsd: TransferReplies,
+    /// `OPTS MLST` accepted (`{facts}`).
+    pub opts_ok: Reply,
+}
+
+/// Address announced in passive replies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Announce {
+    /// The decoy address the client connected to.
+    ControlLocal,
+    /// The address the caller's listener reports.
+    Listener,
+    /// A fixed address (NAT setups, misconfigured devices that leak an internal address).
+    Fixed {
+        /// The address.
+        address: IpAddr,
+    },
+}
+
+/// Port range a passive listener should use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortRange {
+    /// Lowest port.
+    pub min: u16,
+    /// Highest port.
+    pub max: u16,
+}
+
+/// `PASV` and `EPSV` (RFC 959, RFC 2428).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PassiveRules {
+    /// `PASV` reply (`{pasv}`). Absent: not implemented.
+    #[serde(default)]
+    pub pasv: Option<Reply>,
+    /// `EPSV` reply (`{port}`). Absent: not implemented.
+    #[serde(default)]
+    pub epsv: Option<Reply>,
+    /// Announced address.
+    pub announce: Announce,
+    /// Port range passed to the caller's provider. Absent: any port.
+    #[serde(default)]
+    pub port_range: Option<PortRange>,
+    /// `PASV` on an IPv6 control connection.
+    pub pasv_on_ipv6: Reply,
+    /// `EPSV`/`EPRT` with a protocol the connection does not use.
+    pub epsv_bad_protocol: Reply,
+    /// `EPSV ALL` accepted.
+    pub epsv_all: Reply,
+    /// `PORT`, `PASV` or `EPRT` after `EPSV ALL`.
+    pub after_epsv_all: Reply,
+    /// The provider could not open a listener.
+    pub unavailable: Reply,
+    /// Data connections must come from the control connection's peer address.
+    pub check_peer: bool,
+    /// Reply when another address connected (the transfer fails).
+    pub bad_peer: Reply,
+}
+
+/// `PORT` and `EPRT`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveRules {
+    /// `PORT` accepted. Absent: not implemented.
+    #[serde(default)]
+    pub port: Option<Reply>,
+    /// `EPRT` accepted. Absent: not implemented.
+    #[serde(default)]
+    pub eprt: Option<Reply>,
+    /// Malformed `PORT`/`EPRT` argument.
+    pub bad_syntax: Reply,
+    /// `EPRT` with an unsupported protocol number.
+    pub eprt_bad_protocol: Reply,
+    /// Reply when the target address is not the client's own (bounce protection at command
+    /// time). Absent: the command is accepted (the provider still decides at transfer time).
+    #[serde(default)]
+    pub refuse_foreign: Option<Reply>,
+    /// Reply when the target port is below 1024. Absent: accepted.
+    #[serde(default)]
+    pub refuse_privileged: Option<Reply>,
+}
+
+/// Replies around one kind of transfer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferReplies {
+    /// Preliminary reply in TYPE A (150).
+    pub opening_ascii: Reply,
+    /// Preliminary reply in TYPE I (150).
+    pub opening_binary: Reply,
+    /// Completion (226).
+    pub complete: Reply,
+    /// Preliminary reply used instead of the opening reply when the data connection is
+    /// established before the preliminary reply (`transfer.mark_before_connect: false`),
+    /// e.g. a 125. Absent: the opening reply.
+    #[serde(default)]
+    pub already_open: Option<Reply>,
+}
+
+/// What happens to an upload above `limits.max_upload_bytes`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OverCap {
+    /// Keep reading (and discarding) to the end, then complete normally.
+    Truncate,
+    /// Stop the transfer and send `reply`.
+    Abort {
+        /// The reply sent.
+        reply: Reply,
+    },
+}
+
+/// ASCII-mode conversion of downloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsciiDownload {
+    /// Every LF not preceded by CR is sent as CR LF.
+    LfToCrlf,
+    /// Bytes are sent unchanged.
+    None,
+}
+
+/// ASCII-mode conversion of uploads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsciiUpload {
+    /// CR LF is stored as LF.
+    CrlfToLf,
+    /// Bytes are stored unchanged.
+    None,
+}
+
+/// Data transfers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferRules {
+    /// `LIST`.
+    pub list: TransferReplies,
+    /// `NLST`. Absent: same replies as `LIST`.
+    #[serde(default)]
+    pub nlst: Option<TransferReplies>,
+    /// `RETR`.
+    pub retr: TransferReplies,
+    /// `STOR`.
+    pub stor: TransferReplies,
+    /// `APPE`. Absent: not implemented.
+    #[serde(default)]
+    pub appe: Option<TransferReplies>,
+    /// `STOU`. Absent: not implemented.
+    #[serde(default)]
+    pub stou: Option<TransferReplies>,
+    /// Name given to a `STOU` file.
+    pub stou_name: Template,
+    /// The preliminary reply is sent before the data connection is accepted or opened.
+    pub mark_before_connect: bool,
+    /// Transfer without `PORT`/`PASV` first.
+    pub no_data_connection: Reply,
+    /// The data connection could not be established.
+    pub cant_open: Reply,
+    /// The data connection broke during the transfer.
+    pub aborted: Reply,
+    /// `RETR` of a missing file.
+    pub not_found: Reply,
+    /// `RETR` of a directory. Absent: `not_found`.
+    #[serde(default)]
+    pub is_directory: Option<Reply>,
+    /// Upload refused (permission or filesystem error).
+    pub upload_denied: Reply,
+    /// Upload above the cap.
+    pub over_cap: OverCap,
+    /// ASCII downloads.
+    pub ascii_download: AsciiDownload,
+    /// ASCII uploads.
+    pub ascii_upload: AsciiUpload,
+}
+
+/// `FEAT`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatReplies {
+    /// Before TLS.
+    pub plain: Reply,
+    /// After TLS. Absent: `plain`.
+    #[serde(default)]
+    pub tls: Option<Reply>,
+}
+
+/// `HELP`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelpReplies {
+    /// `HELP` without argument.
+    pub general: Reply,
+    /// `HELP <verb>` (`{command}`). Absent: `general`.
+    #[serde(default)]
+    pub command: Option<Reply>,
+}
+
+/// `STAT`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatReplies {
+    /// `STAT` without argument.
+    pub general: Reply,
+    /// Code of `STAT <path>` (211 or 213).
+    pub path_code: u16,
+    /// First line text of `STAT <path>`.
+    pub path_first: Template,
+    /// Last line text.
+    pub path_last: Template,
+    /// Prefix of each listing line inside the reply.
+    pub path_line_prefix: String,
+    /// `STAT` of a missing path. Absent: first and last lines only.
+    #[serde(default)]
+    pub not_found: Option<Reply>,
+}
+
+/// `SITE`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteReplies {
+    /// Sub-commands (upper case) and their fixed replies.
+    pub commands: BTreeMap<String, Reply>,
+    /// Unknown sub-command.
+    pub unknown: Reply,
+    /// `SITE` without argument.
+    pub missing_arg: Reply,
+}
+
+/// A command that succeeds or fails.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OkFail {
+    /// Success.
+    pub ok: Reply,
+    /// Failure.
+    pub fail: Reply,
+}
+
+/// `RNTO`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RntoReplies {
+    /// Success.
+    pub ok: Reply,
+    /// Failure.
+    pub fail: Reply,
+    /// No `RNFR` before.
+    pub without_rnfr: Reply,
+}
+
+/// `SIZE`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizeReplies {
+    /// Success (`{size}`).
+    pub ok: Reply,
+    /// Missing file or a directory.
+    pub fail: Reply,
+    /// Refusal in TYPE A. Absent: allowed.
+    #[serde(default)]
+    pub ascii_refused: Option<Reply>,
+}
+
+/// `MDTM`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MdtmReplies {
+    /// Success (`{mtime}`).
+    pub ok: Reply,
+    /// Failure.
+    pub fail: Reply,
+    /// `{mtime}` format (`time` format description).
+    pub format: String,
+    /// Offset applied to `{mtime}`, in minutes (0 = UTC as RFC 3659 asks).
+    pub utc_offset_minutes: i16,
+}
+
+/// `REST`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestReplies {
+    /// Accepted (`{offset}`).
+    pub ok: Reply,
+    /// Not a non-negative number.
+    pub bad: Reply,
+}
+
+/// `TYPE`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypeReplies {
+    /// `TYPE A` (and `A N`).
+    pub ascii: Reply,
+    /// `TYPE I`.
+    pub image: Reply,
+    /// `TYPE L 8` (treated as binary). Absent: `unknown`.
+    #[serde(default)]
+    pub local8: Option<Reply>,
+    /// Anything else.
+    pub unknown: Reply,
+}
+
+/// `MODE` / `STRU`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParamReplies {
+    /// `MODE S` / `STRU F`.
+    pub accepted: Reply,
+    /// Anything else.
+    pub other: Reply,
+}
+
+/// `ABOR`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AborReplies {
+    /// No transfer in progress.
+    pub idle: Reply,
+    /// First reply when a transfer was aborted (426).
+    pub aborted: Reply,
+    /// Second reply when a transfer was aborted (226).
+    pub success: Reply,
+}
+
+/// `OPTS`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptsReplies {
+    /// `OPTS UTF8 ON`.
+    pub utf8_on: Reply,
+    /// `OPTS UTF8 OFF`. Absent: `unknown`.
+    #[serde(default)]
+    pub utf8_off: Option<Reply>,
+    /// Anything else (and `OPTS MLST` when MLST is absent).
+    pub unknown: Reply,
+}
+
+/// Per-command replies. An absent block means "not implemented".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandReplies {
+    /// `SYST`.
+    #[serde(default)]
+    pub syst: Option<Reply>,
+    /// `FEAT`.
+    #[serde(default)]
+    pub feat: Option<FeatReplies>,
+    /// `HELP`.
+    #[serde(default)]
+    pub help: Option<HelpReplies>,
+    /// `NOOP`.
+    #[serde(default)]
+    pub noop: Option<Reply>,
+    /// `QUIT` (the connection closes after it).
+    pub quit: Reply,
+    /// `STAT`.
+    #[serde(default)]
+    pub stat: Option<StatReplies>,
+    /// `SITE`.
+    #[serde(default)]
+    pub site: Option<SiteReplies>,
+    /// `PWD` (`{cwd}`, `{cwd_quoted}`).
+    #[serde(default)]
+    pub pwd: Option<Reply>,
+    /// `CWD`.
+    #[serde(default)]
+    pub cwd: Option<OkFail>,
+    /// `CDUP`.
+    #[serde(default)]
+    pub cdup: Option<OkFail>,
+    /// `MKD` (`{path_quoted}`).
+    #[serde(default)]
+    pub mkd: Option<OkFail>,
+    /// `RMD`.
+    #[serde(default)]
+    pub rmd: Option<OkFail>,
+    /// `DELE`.
+    #[serde(default)]
+    pub dele: Option<OkFail>,
+    /// `RNFR`.
+    #[serde(default)]
+    pub rnfr: Option<OkFail>,
+    /// `RNTO`.
+    #[serde(default)]
+    pub rnto: Option<RntoReplies>,
+    /// `SIZE`.
+    #[serde(default)]
+    pub size: Option<SizeReplies>,
+    /// `MDTM`.
+    #[serde(default)]
+    pub mdtm: Option<MdtmReplies>,
+    /// `REST`.
+    #[serde(default)]
+    pub rest: Option<RestReplies>,
+    /// `TYPE`.
+    #[serde(rename = "type")]
+    pub type_: TypeReplies,
+    /// `MODE`.
+    #[serde(default)]
+    pub mode: Option<ParamReplies>,
+    /// `STRU`.
+    #[serde(default)]
+    pub stru: Option<ParamReplies>,
+    /// `ALLO`.
+    #[serde(default)]
+    pub allo: Option<Reply>,
+    /// `ACCT`.
+    #[serde(default)]
+    pub acct: Option<Reply>,
+    /// `REIN` (resets the session).
+    #[serde(default)]
+    pub rein: Option<Reply>,
+    /// `SMNT`.
+    #[serde(default)]
+    pub smnt: Option<Reply>,
+    /// `ABOR`.
+    #[serde(default)]
+    pub abor: Option<AborReplies>,
+    /// `OPTS`.
+    #[serde(default)]
+    pub opts: Option<OptsReplies>,
+    /// `HOST` (RFC 7151, fixed reply).
+    #[serde(default)]
+    pub host: Option<Reply>,
+}
+
+impl FtpPersona {
+    /// Whether the product implements a known verb (after alias resolution).
+    pub fn implements(&self, verb: &str) -> bool {
+        let c = &self.commands;
+        match verb {
+            "USER" | "PASS" | "QUIT" | "TYPE" | "LIST" | "RETR" | "STOR" => true,
+            "NLST" => true,
+            "ACCT" => c.acct.is_some(),
+            "CWD" => c.cwd.is_some(),
+            "CDUP" => c.cdup.is_some(),
+            "SMNT" => c.smnt.is_some(),
+            "REIN" => c.rein.is_some(),
+            "PORT" => self.active.port.is_some(),
+            "EPRT" => self.active.eprt.is_some(),
+            "PASV" => self.passive.pasv.is_some(),
+            "EPSV" => self.passive.epsv.is_some(),
+            "STRU" => c.stru.is_some(),
+            "MODE" => c.mode.is_some(),
+            "STOU" => self.transfer.stou.is_some(),
+            "APPE" => self.transfer.appe.is_some(),
+            "ALLO" => c.allo.is_some(),
+            "REST" => c.rest.is_some(),
+            "RNFR" => c.rnfr.is_some(),
+            "RNTO" => c.rnto.is_some(),
+            "ABOR" => c.abor.is_some(),
+            "DELE" => c.dele.is_some(),
+            "RMD" => c.rmd.is_some(),
+            "MKD" => c.mkd.is_some(),
+            "PWD" => c.pwd.is_some(),
+            "SITE" => c.site.is_some(),
+            "SYST" => c.syst.is_some(),
+            "STAT" => c.stat.is_some(),
+            "HELP" => c.help.is_some(),
+            "NOOP" => c.noop.is_some(),
+            "FEAT" => c.feat.is_some(),
+            "OPTS" => c.opts.is_some(),
+            "SIZE" => c.size.is_some(),
+            "MDTM" => c.mdtm.is_some(),
+            "MLST" | "MLSD" => self.mlst.is_some(),
+            "AUTH" | "PBSZ" | "PROT" => self.tls.is_some(),
+            "CCC" => self.tls.as_ref().is_some_and(|t| t.ccc.is_some()),
+            "HOST" => c.host.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Checks the persona for consistency. Called by `serve_connection`; call it at load
+    /// time too.
+    pub fn validate(&self) -> Result<(), PersonaError> {
+        let h = &self.identity.hostname;
+        if h.is_empty() || h.chars().any(char::is_control) {
+            return Err(perr(
+                "identity.hostname",
+                "empty or contains control characters",
+            ));
+        }
+        if let Some(df) = &self.date_format {
+            df.check().map_err(|e| perr("date_format", e))?;
+        }
+        let mut result = Ok(());
+        self.visit_replies(&mut |path, r| {
+            if result.is_ok()
+                && let Err(e) = r.check()
+            {
+                result = Err(perr(path, e));
+            }
+        });
+        result?;
+
+        let l = &self.limits;
+        check_range("limits.line_max", l.line_max as u64, 16, 1 << 20)?;
+        check_range(
+            "limits.argument_anomaly_len",
+            l.argument_anomaly_len as u64,
+            1,
+            1 << 20,
+        )?;
+        check_range(
+            "limits.max_session_input_bytes",
+            l.max_session_input_bytes,
+            1,
+            u64::MAX,
+        )?;
+        check_range("limits.max_session_secs", l.max_session_secs, 1, 7 * 86_400)?;
+        check_range("limits.write_timeout_secs", l.write_timeout_secs, 1, 86_400)?;
+        check_range("limits.max_upload_bytes", l.max_upload_bytes, 1, u64::MAX)?;
+        check_range(
+            "limits.max_listing_entries",
+            l.max_listing_entries as u64,
+            1,
+            1 << 20,
+        )?;
+        check_range(
+            "limits.data_chunk_bytes",
+            l.data_chunk_bytes as u64,
+            512,
+            1 << 20,
+        )?;
+        check_range(
+            "limits.max_path_bytes",
+            l.max_path_bytes as u64,
+            16,
+            1 << 16,
+        )?;
+        if let Some(m) = l.max_failed_logins {
+            check_range("limits.max_failed_logins", u64::from(m), 1, 1 << 16)?;
+        }
+        let t = &self.timeouts;
+        for (p, v) in [
+            ("timeouts.idle_secs", t.idle_secs),
+            ("timeouts.data_connect_secs", t.data_connect_secs),
+            ("timeouts.data_stall_secs", t.data_stall_secs),
+            ("timeouts.tls_handshake_secs", t.tls_handshake_secs),
+        ] {
+            check_range(p, v, 1, 86_400)?;
+        }
+        if let Some(v) = t.login_secs {
+            check_range("timeouts.login_secs", v, 1, 86_400)?;
+        }
+        check_range("greeting.delay_ms", self.greeting.delay_ms, 0, 600_000)?;
+        let d = &self.login.check_delay;
+        if d.min_ms > d.max_ms || d.max_ms > 600_000 {
+            return Err(perr(
+                "login.check_delay",
+                "min_ms must not exceed max_ms, max_ms at most 600000",
+            ));
+        }
+
+        for (i, v) in self.pre_login.allowed.iter().enumerate() {
+            check_verb(&format!("pre_login.allowed[{i}]"), v)?;
+        }
+        for (alias, target) in &self.aliases {
+            check_verb(&format!("aliases.{alias}"), alias)?;
+            if !KNOWN_VERBS.contains(&target.as_str()) {
+                return Err(perr(
+                    format!("aliases.{alias}"),
+                    format!("{target:?} is not a known verb"),
+                ));
+            }
+        }
+        for verb in self.custom_commands.keys() {
+            check_verb(&format!("custom_commands.{verb}"), verb)?;
+        }
+        if let Some(site) = &self.commands.site {
+            for verb in site.commands.keys() {
+                check_verb(&format!("commands.site.commands.{verb}"), verb)?;
+            }
+        }
+        if let Some(tls) = &self.tls {
+            if tls.mechanisms.is_empty() {
+                return Err(perr("tls.mechanisms", "at least one mechanism"));
+            }
+            for m in &tls.mechanisms {
+                check_verb("tls.mechanisms", m)?;
+            }
+        }
+        if let Some(a) = &self.anonymous {
+            if a.usernames.is_empty() || a.usernames.iter().any(String::is_empty) {
+                return Err(perr("anonymous.usernames", "at least one non-empty name"));
+            }
+            if !a.root.starts_with('/') {
+                return Err(perr("anonymous.root", "must be an absolute path"));
+            }
+            if a.principal.is_empty() {
+                return Err(perr("anonymous.principal", "empty"));
+            }
+        }
+        if let Some(r) = &self.passive.port_range
+            && (r.min == 0 || r.min > r.max)
+        {
+            return Err(perr(
+                "passive.port_range",
+                "min must be at least 1 and not above max",
+            ));
+        }
+
+        let li = &self.listing;
+        check_time_format(&li.recent_date).map_err(|e| perr("listing.recent_date", e))?;
+        check_time_format(&li.old_date).map_err(|e| perr("listing.old_date", e))?;
+        offset(li.utc_offset_minutes)
+            .ok_or_else(|| perr("listing.utc_offset_minutes", "out of range"))?;
+        if li.dir_size_text.contains(['\r', '\n']) || li.link_arrow.contains(['\r', '\n']) {
+            return Err(perr("listing", "texts must not contain CR or LF"));
+        }
+        if let Some(stat) = &self.commands.stat {
+            check_range(
+                "commands.stat.path_code",
+                u64::from(stat.path_code),
+                100,
+                599,
+            )?;
+            if stat.path_line_prefix.contains(['\r', '\n']) {
+                return Err(perr("commands.stat.path_line_prefix", "contains CR or LF"));
+            }
+        }
+        if let Some(m) = &self.commands.mdtm {
+            check_time_format(&m.format).map_err(|e| perr("commands.mdtm.format", e))?;
+            offset(m.utc_offset_minutes)
+                .ok_or_else(|| perr("commands.mdtm.utc_offset_minutes", "out of range"))?;
+        }
+        if let Some(m) = &self.mlst {
+            check_time_format(&m.modify_format).map_err(|e| perr("mlst.modify_format", e))?;
+            check_range("mlst.mlst_code", u64::from(m.mlst_code), 100, 599)?;
+            let mut seen = BTreeSet::new();
+            for f in &m.facts {
+                if !seen.insert(f.fact) {
+                    return Err(perr("mlst.facts", format!("{:?} listed twice", f.fact)));
+                }
+                if f.name.is_empty() || f.name.contains([';', '=', ' ', '\r', '\n']) {
+                    return Err(perr("mlst.facts", format!("bad fact name {:?}", f.name)));
+                }
+            }
+        }
+        self.check_feat()?;
+        Ok(())
+    }
+
+    /// Every feature line of FEAT naming a command must name an implemented one.
+    fn check_feat(&self) -> Result<(), PersonaError> {
+        let Some(feat) = &self.commands.feat else {
+            return Ok(());
+        };
+        for (path, reply) in [
+            ("commands.feat.plain", Some(&feat.plain)),
+            ("commands.feat.tls", feat.tls.as_ref()),
+        ] {
+            let Some(reply) = reply else { continue };
+            let n = reply.text.len();
+            for t in reply.text.iter().skip(1).take(n.saturating_sub(2)) {
+                let Some(word) = t.source().split_whitespace().next() else {
+                    continue;
+                };
+                let word = word.to_ascii_uppercase();
+                let needs = match word.as_str() {
+                    "UTF8" => Some("OPTS"),
+                    "TVFS" | "LANG" => None,
+                    v if KNOWN_VERBS.contains(&v) => Some(v),
+                    _ => None,
+                };
+                if let Some(verb) = needs
+                    && !self.implements(verb)
+                {
+                    return Err(perr(
+                        path,
+                        format!("advertises {word} but {verb} is not implemented"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Calls `f` with every reply in the persona and its dotted path.
+    pub(crate) fn visit_replies(&self, f: &mut dyn FnMut(&str, &Reply)) {
+        fn opt(f: &mut dyn FnMut(&str, &Reply), p: &str, r: &Option<Reply>) {
+            if let Some(r) = r {
+                f(p, r);
+            }
+        }
+        fn tr(f: &mut dyn FnMut(&str, &Reply), p: &str, t: &TransferReplies) {
+            f(&format!("{p}.opening_ascii"), &t.opening_ascii);
+            f(&format!("{p}.opening_binary"), &t.opening_binary);
+            f(&format!("{p}.complete"), &t.complete);
+            opt(f, &format!("{p}.already_open"), &t.already_open);
+        }
+        fn okfail(f: &mut dyn FnMut(&str, &Reply), p: &str, o: &Option<OkFail>) {
+            if let Some(o) = o {
+                f(&format!("{p}.ok"), &o.ok);
+                f(&format!("{p}.fail"), &o.fail);
+            }
+        }
+        f("greeting.reply", &self.greeting.reply);
+        match &self.limits.over_long_line {
+            OverLongLine::Reply { reply } => f("limits.over_long_line.reply", reply),
+            OverLongLine::Disconnect { reply } => {
+                opt(f, "limits.over_long_line.reply", reply);
+            }
+            OverLongLine::Truncate => {}
+        }
+        let r = &self.replies;
+        f("replies.unknown_command", &r.unknown_command);
+        f("replies.not_implemented", &r.not_implemented);
+        f("replies.syntax_error", &r.syntax_error);
+        opt(f, "replies.missing_argument", &r.missing_argument);
+        opt(f, "replies.empty_line", &r.empty_line);
+        f("replies.permission_denied", &r.permission_denied);
+        opt(f, "replies.idle_timeout", &r.idle_timeout);
+        opt(f, "replies.login_timeout", &r.login_timeout);
+        opt(f, "replies.session_limit", &r.session_limit);
+        opt(f, "replies.shutdown", &r.shutdown);
+        f("pre_login.reply", &self.pre_login.reply);
+        opt(f, "pre_login.unknown", &self.pre_login.unknown);
+        let l = &self.login;
+        f("login.user_ok", &l.user_ok);
+        f("login.logged_in", &l.logged_in);
+        f("login.failed", &l.failed);
+        f("login.pass_without_user", &l.pass_without_user);
+        f("login.already_logged_in", &l.already_logged_in);
+        opt(f, "login.user_after_login", &l.user_after_login);
+        opt(f, "login.limit_reply", &l.limit_reply);
+        opt(f, "login.missing_home", &l.missing_home);
+        if let Some(a) = &self.anonymous {
+            f("anonymous.user_ok", &a.user_ok);
+            f("anonymous.bad_password", &a.bad_password);
+            f("anonymous.logged_in", &a.logged_in);
+        }
+        if let Some(t) = &self.tls {
+            for (p, r) in [
+                ("auth_ok", &t.auth_ok),
+                ("auth_unknown", &t.auth_unknown),
+                ("already_active", &t.already_active),
+                ("unavailable", &t.unavailable),
+                ("pbsz_ok", &t.pbsz_ok),
+                ("pbsz_before_auth", &t.pbsz_before_auth),
+                ("prot_clear", &t.prot_clear),
+                ("prot_private", &t.prot_private),
+                ("prot_unsupported", &t.prot_unsupported),
+                ("prot_unknown", &t.prot_unknown),
+                ("prot_before_pbsz", &t.prot_before_pbsz),
+                ("login_requires_tls", &t.login_requires_tls),
+                ("data_requires_private", &t.data_requires_private),
+                ("data_tls_failed", &t.data_tls_failed),
+            ] {
+                f(&format!("tls.{p}"), r);
+            }
+            opt(f, "tls.ccc", &t.ccc);
+        }
+        opt(f, "listing.missing", &self.listing.missing);
+        if let Some(m) = &self.mlst {
+            f("mlst.not_found", &m.not_found);
+            f("mlst.mlsd_not_dir", &m.mlsd_not_dir);
+            f("mlst.opts_ok", &m.opts_ok);
+            tr(f, "mlst.mlsd", &m.mlsd);
+        }
+        let p = &self.passive;
+        opt(f, "passive.pasv", &p.pasv);
+        opt(f, "passive.epsv", &p.epsv);
+        f("passive.pasv_on_ipv6", &p.pasv_on_ipv6);
+        f("passive.epsv_bad_protocol", &p.epsv_bad_protocol);
+        f("passive.epsv_all", &p.epsv_all);
+        f("passive.after_epsv_all", &p.after_epsv_all);
+        f("passive.unavailable", &p.unavailable);
+        f("passive.bad_peer", &p.bad_peer);
+        let a = &self.active;
+        opt(f, "active.port", &a.port);
+        opt(f, "active.eprt", &a.eprt);
+        f("active.bad_syntax", &a.bad_syntax);
+        f("active.eprt_bad_protocol", &a.eprt_bad_protocol);
+        opt(f, "active.refuse_foreign", &a.refuse_foreign);
+        opt(f, "active.refuse_privileged", &a.refuse_privileged);
+        let t = &self.transfer;
+        tr(f, "transfer.list", &t.list);
+        if let Some(n) = &t.nlst {
+            tr(f, "transfer.nlst", n);
+        }
+        tr(f, "transfer.retr", &t.retr);
+        tr(f, "transfer.stor", &t.stor);
+        if let Some(x) = &t.appe {
+            tr(f, "transfer.appe", x);
+        }
+        if let Some(x) = &t.stou {
+            tr(f, "transfer.stou", x);
+        }
+        f("transfer.no_data_connection", &t.no_data_connection);
+        f("transfer.cant_open", &t.cant_open);
+        f("transfer.aborted", &t.aborted);
+        f("transfer.not_found", &t.not_found);
+        opt(f, "transfer.is_directory", &t.is_directory);
+        f("transfer.upload_denied", &t.upload_denied);
+        if let OverCap::Abort { reply } = &t.over_cap {
+            f("transfer.over_cap.reply", reply);
+        }
+        let c = &self.commands;
+        opt(f, "commands.syst", &c.syst);
+        if let Some(x) = &c.feat {
+            f("commands.feat.plain", &x.plain);
+            opt(f, "commands.feat.tls", &x.tls);
+        }
+        if let Some(x) = &c.help {
+            f("commands.help.general", &x.general);
+            opt(f, "commands.help.command", &x.command);
+        }
+        opt(f, "commands.noop", &c.noop);
+        f("commands.quit", &c.quit);
+        if let Some(x) = &c.stat {
+            f("commands.stat.general", &x.general);
+            opt(f, "commands.stat.not_found", &x.not_found);
+        }
+        if let Some(x) = &c.site {
+            for (k, r) in &x.commands {
+                f(&format!("commands.site.commands.{k}"), r);
+            }
+            f("commands.site.unknown", &x.unknown);
+            f("commands.site.missing_arg", &x.missing_arg);
+        }
+        opt(f, "commands.pwd", &c.pwd);
+        okfail(f, "commands.cwd", &c.cwd);
+        okfail(f, "commands.cdup", &c.cdup);
+        okfail(f, "commands.mkd", &c.mkd);
+        okfail(f, "commands.rmd", &c.rmd);
+        okfail(f, "commands.dele", &c.dele);
+        okfail(f, "commands.rnfr", &c.rnfr);
+        if let Some(x) = &c.rnto {
+            f("commands.rnto.ok", &x.ok);
+            f("commands.rnto.fail", &x.fail);
+            f("commands.rnto.without_rnfr", &x.without_rnfr);
+        }
+        if let Some(x) = &c.size {
+            f("commands.size.ok", &x.ok);
+            f("commands.size.fail", &x.fail);
+            opt(f, "commands.size.ascii_refused", &x.ascii_refused);
+        }
+        if let Some(x) = &c.mdtm {
+            f("commands.mdtm.ok", &x.ok);
+            f("commands.mdtm.fail", &x.fail);
+        }
+        if let Some(x) = &c.rest {
+            f("commands.rest.ok", &x.ok);
+            f("commands.rest.bad", &x.bad);
+        }
+        f("commands.type.ascii", &c.type_.ascii);
+        f("commands.type.image", &c.type_.image);
+        opt(f, "commands.type.local8", &c.type_.local8);
+        f("commands.type.unknown", &c.type_.unknown);
+        for (p, x) in [("commands.mode", &c.mode), ("commands.stru", &c.stru)] {
+            if let Some(x) = x {
+                f(&format!("{p}.accepted"), &x.accepted);
+                f(&format!("{p}.other"), &x.other);
+            }
+        }
+        opt(f, "commands.allo", &c.allo);
+        opt(f, "commands.acct", &c.acct);
+        opt(f, "commands.rein", &c.rein);
+        opt(f, "commands.smnt", &c.smnt);
+        if let Some(x) = &c.abor {
+            f("commands.abor.idle", &x.idle);
+            f("commands.abor.aborted", &x.aborted);
+            f("commands.abor.success", &x.success);
+        }
+        if let Some(x) = &c.opts {
+            f("commands.opts.utf8_on", &x.utf8_on);
+            opt(f, "commands.opts.utf8_off", &x.utf8_off);
+            f("commands.opts.unknown", &x.unknown);
+        }
+        opt(f, "commands.host", &c.host);
+        for (k, r) in &self.custom_commands {
+            f(&format!("custom_commands.{k}"), r);
+        }
+    }
+}
+
+fn check_range(path: &str, v: u64, min: u64, max: u64) -> Result<(), PersonaError> {
+    if v < min || v > max {
+        return Err(perr(path, format!("{v} is outside {min}..={max}")));
+    }
+    Ok(())
+}
+
+fn check_verb(path: &str, v: &str) -> Result<(), PersonaError> {
+    if v.is_empty()
+        || v.len() > 32
+        || !v
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(perr(
+            path,
+            format!("{v:?}: verbs must be upper-case ASCII letters, digits, '-' or '_'"),
+        ));
+    }
+    Ok(())
+}

@@ -1,0 +1,287 @@
+# UNVERIFIED — not captured from a reference system
+#
+# "Kestrel FTPd" is an invented product. Every text, code choice and limit below was made up
+# to exercise the engine (Unix-like listings, explicit TLS, anonymous access, EPSV/EPRT,
+# chrooted users). It describes no real server and must not be deployed as a decoy profile.
+identity:
+  hostname: kestrel-01.example.test
+date_format:
+  format: "[weekday repr:short] [month repr:short] [day padding:space] [hour]:[minute]:[second] [year]"
+  utc_offset_minutes: 0
+wire:
+  verbs_case_insensitive: true
+  line_ending: lf_accepted
+  reply_line_ending: crlf
+  telnet: strip
+  skip_extra_spaces: false
+  trim_trailing_whitespace: false
+  pipelining:
+    extra_input: process
+    flush: each_reply
+greeting:
+  reply: { code: 220, text: "Kestrel FTPd 2.4 at {hostname} - hello {client_ip}" }
+limits:
+  line_max: 512
+  over_long_line: { action: reply, reply: { code: 500, text: "Kestrel: input line too long" } }
+  argument_anomaly_len: 256
+  max_failed_logins: 3
+  max_session_input_bytes: 1048576
+  max_session_secs: 3600
+  write_timeout_secs: 30
+  max_upload_bytes: 65536
+  max_listing_entries: 1000
+  data_chunk_bytes: 4096
+  max_path_bytes: 1024
+timeouts:
+  idle_secs: 300
+  login_secs: 120
+  data_connect_secs: 20
+  data_stall_secs: 60
+  tls_handshake_secs: 10
+replies:
+  unknown_command: { code: 500, text: "Kestrel: what is {command}?" }
+  not_implemented: { code: 502, text: "Kestrel: {command} is not available" }
+  syntax_error: { code: 501, text: "Kestrel: bad arguments" }
+  permission_denied: { code: 550, text: "Kestrel: not allowed" }
+  idle_timeout: { code: 421, text: "Kestrel: idle too long, bye" }
+  login_timeout: { code: 421, text: "Kestrel: login took too long" }
+  session_limit: { code: 421, text: "Kestrel: session time is up" }
+  shutdown: { code: 421, text: "Kestrel: going down" }
+pre_login:
+  allowed: [AUTH, PBSZ, PROT, FEAT, SYST, HELP, NOOP, QUIT, OPTS]
+  reply: { code: 530, text: "Kestrel: log in first" }
+login:
+  user_ok: { code: 331, text: "Kestrel: password for {user} please" }
+  logged_in: { code: 230, text: "Kestrel: welcome {user}" }
+  failed: { code: 530, text: "Kestrel: access denied", delay_ms: 1500 }
+  pass_without_user: { code: 503, text: "Kestrel: USER comes first" }
+  already_logged_in: { code: 503, text: "Kestrel: you are already in" }
+  check_delay: { min_ms: 0, max_ms: 0 }
+  limit_reply: { code: 421, text: "Kestrel: too many failures" }
+  home: "/home/{user}"
+  chroot: true
+  writable: true
+anonymous:
+  usernames: [anonymous, ftp]
+  user_ok: { code: 331, text: "Kestrel: guest login, any password" }
+  password: any
+  bad_password: { code: 530, text: "Kestrel: guest password refused" }
+  logged_in: { code: 230, text: "Kestrel: guest access granted" }
+  principal: anonymous
+  root: /srv/ftp
+  upload_dirs: [/incoming]
+  writable: false
+tls:
+  mechanisms: [TLS, TLS-C, SSL]
+  auth_ok: { code: 234, text: "Kestrel: starting {arg}" }
+  auth_unknown: { code: 504, text: "Kestrel: {arg} unknown" }
+  already_active: { code: 503, text: "Kestrel: TLS is already on" }
+  unavailable: { code: 431, text: "Kestrel: TLS is not configured" }
+  pbsz_ok: { code: 200, text: "PBSZ=0" }
+  pbsz_before_auth: { code: 503, text: "Kestrel: PBSZ needs TLS" }
+  prot_clear: { code: 200, text: "Kestrel: data in clear" }
+  prot_private: { code: 200, text: "Kestrel: data protected" }
+  prot_unsupported: { code: 536, text: "Kestrel: level not offered" }
+  prot_unknown: { code: 504, text: "Kestrel: level unknown" }
+  prot_before_pbsz: { code: 503, text: "Kestrel: PBSZ first" }
+  require_before_login: false
+  anonymous_exempt: true
+  login_requires_tls: { code: 530, text: "Kestrel: TLS first" }
+  require_private_data: false
+  data_requires_private: { code: 521, text: "Kestrel: protect the data channel" }
+  data_tls_failed: { code: 425, text: "Kestrel: data TLS failed" }
+  ccc: { code: 534, text: "Kestrel: CCC refused" }
+  pipelined_after_auth: discard
+  implicit_private: true
+  ssl_implies_private: false
+paths:
+  backslash_separator: false
+  empty_argument: current_directory
+  dotdot_above_root: clamp
+listing:
+  line: "{mode} {nlink:>3} {owner:<8} {group:<8} {size:>8} {mtime} {name}{link}"
+  recent_date: "[month repr:short] [day padding:space] [hour]:[minute]"
+  old_date: "[month repr:short] [day padding:space]  [year]"
+  recent_window_secs: 15552000
+  future_tolerance_secs: 3600
+  utc_offset_minutes: 0
+  line_ending: crlf
+  sort: name
+  hidden: with_all_flag
+  dot_entries: true
+  flags: honour
+  total_line: "total {size}"
+  dir_size_text: "<DIR>"
+  link_arrow: " -> "
+  nlst_prefix: true
+passive:
+  pasv: { code: 227, text: "Kestrel passive ({pasv})" }
+  epsv: { code: 229, text: "Kestrel extended passive (|||{port}|)" }
+  announce: { kind: control_local }
+  pasv_on_ipv6: { code: 425, text: "Kestrel: use EPSV on IPv6" }
+  epsv_bad_protocol: { code: 522, text: "Kestrel: protocol unsupported (1,2)" }
+  epsv_all: { code: 200, text: "Kestrel: EPSV only from now" }
+  after_epsv_all: { code: 503, text: "Kestrel: EPSV ALL is in force" }
+  unavailable: { code: 425, text: "Kestrel: no passive port" }
+  check_peer: true
+  bad_peer: { code: 425, text: "Kestrel: data connection from wrong host" }
+active:
+  port: { code: 200, text: "Kestrel: PORT ok" }
+  eprt: { code: 200, text: "Kestrel: EPRT ok" }
+  bad_syntax: { code: 501, text: "Kestrel: bad address" }
+  eprt_bad_protocol: { code: 522, text: "Kestrel: protocol unsupported (1,2)" }
+  refuse_foreign: { code: 500, text: "Kestrel: third-party address refused" }
+transfer:
+  list:
+    opening_ascii: { code: 150, text: "Kestrel: listing follows" }
+    opening_binary: { code: 150, text: "Kestrel: listing follows" }
+    complete: { code: 226, text: "Kestrel: listing done" }
+  retr:
+    opening_ascii: { code: 150, text: "Kestrel: sending {name} as text ({size} bytes)" }
+    opening_binary: { code: 150, text: "Kestrel: sending {name} ({size} bytes)" }
+    complete: { code: 226, text: "Kestrel: sent {bytes} bytes" }
+  stor:
+    opening_ascii: { code: 150, text: "Kestrel: go ahead" }
+    opening_binary: { code: 150, text: "Kestrel: go ahead" }
+    complete: { code: 226, text: "Kestrel: stored {bytes} bytes" }
+  appe:
+    opening_ascii: { code: 150, text: "Kestrel: appending" }
+    opening_binary: { code: 150, text: "Kestrel: appending" }
+    complete: { code: 226, text: "Kestrel: appended {bytes} bytes" }
+  stou:
+    opening_ascii: { code: 150, text: "FILE: {name}" }
+    opening_binary: { code: 150, text: "FILE: {name}" }
+    complete: { code: 226, text: "Kestrel: stored as {name}" }
+  stou_name: "kst{rand_digits:6}"
+  mark_before_connect: false
+  no_data_connection: { code: 425, text: "Kestrel: PASV or PORT first" }
+  cant_open: { code: 425, text: "Kestrel: cannot open data connection" }
+  aborted: { code: 426, text: "Kestrel: transfer broken" }
+  not_found: { code: 550, text: "Kestrel: no such file" }
+  upload_denied: { code: 553, text: "Kestrel: cannot store there" }
+  over_cap: { action: abort, reply: { code: 552, text: "Kestrel: upload too large" } }
+  ascii_download: lf_to_crlf
+  ascii_upload: crlf_to_lf
+commands:
+  syst: { code: 215, text: "UNIX Type: L8" }
+  feat:
+    plain:
+      code: 211
+      continuation: bare
+      text:
+        - "Kestrel extensions:"
+        - " AUTH TLS"
+        - " EPRT"
+        - " EPSV"
+        - " MDTM"
+        - " PASV"
+        - " PBSZ"
+        - " PROT"
+        - " REST STREAM"
+        - " SIZE"
+        - " UTF8"
+        - "End"
+    tls:
+      code: 211
+      continuation: bare
+      text:
+        - "Kestrel extensions:"
+        - " EPRT"
+        - " EPSV"
+        - " MDTM"
+        - " PASV"
+        - " PBSZ"
+        - " PROT"
+        - " REST STREAM"
+        - " SIZE"
+        - " UTF8"
+        - "End"
+  help:
+    general:
+      code: 214
+      continuation: bare
+      text:
+        - "Kestrel knows:"
+        - " USER PASS QUIT CWD CDUP PWD LIST NLST RETR STOR APPE STOU"
+        - " PASV EPSV PORT EPRT TYPE REST SIZE MDTM MKD RMD DELE RNFR RNTO"
+        - "End of help"
+    command: { code: 214, text: "Kestrel: no details for {command}" }
+  noop: { code: 200, text: "Kestrel: still here" }
+  quit: { code: 221, text: "Kestrel: see you" }
+  stat:
+    general:
+      code: 211
+      continuation: bare
+      text:
+        - "Kestrel status:"
+        - "   peer {client_ip}"
+        - "   user {user}"
+        - "End of status"
+    path_code: 213
+    path_first: "Kestrel listing of {path}:"
+    path_last: "End of listing"
+    path_line_prefix: ""
+  site:
+    commands:
+      CHMOD: { code: 200, text: "Kestrel: mode noted" }
+      UMASK: { code: 200, text: "Kestrel: umask is 027" }
+    unknown: { code: 500, text: "Kestrel: SITE {command} unknown" }
+    missing_arg: { code: 501, text: "Kestrel: SITE what?" }
+  pwd: { code: 257, text: "\"{cwd_quoted}\" is where you are" }
+  cwd:
+    ok: { code: 250, text: "Kestrel: now in {path}" }
+    fail: { code: 550, text: "Kestrel: cannot enter that" }
+  cdup:
+    ok: { code: 250, text: "Kestrel: now in {path}" }
+    fail: { code: 550, text: "Kestrel: cannot go up" }
+  mkd:
+    ok: { code: 257, text: "\"{path_quoted}\" made" }
+    fail: { code: 550, text: "Kestrel: cannot make that" }
+  rmd:
+    ok: { code: 250, text: "Kestrel: directory removed" }
+    fail: { code: 550, text: "Kestrel: cannot remove that" }
+  dele:
+    ok: { code: 250, text: "Kestrel: file deleted" }
+    fail: { code: 550, text: "Kestrel: cannot delete that" }
+  rnfr:
+    ok: { code: 350, text: "Kestrel: new name?" }
+    fail: { code: 550, text: "Kestrel: nothing to rename" }
+  rnto:
+    ok: { code: 250, text: "Kestrel: renamed" }
+    fail: { code: 550, text: "Kestrel: rename failed" }
+    without_rnfr: { code: 503, text: "Kestrel: RNFR first" }
+  size:
+    ok: { code: 213, text: "{size}" }
+    fail: { code: 550, text: "Kestrel: no size for that" }
+  mdtm:
+    ok: { code: 213, text: "{mtime}" }
+    fail: { code: 550, text: "Kestrel: no time for that" }
+    format: "[year][month][day][hour][minute][second]"
+    utc_offset_minutes: 0
+  rest:
+    ok: { code: 350, text: "Kestrel: restarting at {offset}" }
+    bad: { code: 501, text: "Kestrel: bad offset" }
+  type:
+    ascii: { code: 200, text: "Kestrel: type A" }
+    image: { code: 200, text: "Kestrel: type I" }
+    unknown: { code: 504, text: "Kestrel: type unknown" }
+  mode:
+    accepted: { code: 200, text: "Kestrel: mode S" }
+    other: { code: 504, text: "Kestrel: stream mode only" }
+  stru:
+    accepted: { code: 200, text: "Kestrel: structure F" }
+    other: { code: 504, text: "Kestrel: file structure only" }
+  allo: { code: 202, text: "Kestrel: no need to ALLO" }
+  abor:
+    idle: { code: 225, text: "Kestrel: nothing to abort" }
+    aborted: { code: 426, text: "Kestrel: transfer aborted" }
+    success: { code: 226, text: "Kestrel: abort done" }
+  opts:
+    utf8_on: { code: 200, text: "Kestrel: UTF-8 always on" }
+    unknown: { code: 501, text: "Kestrel: option unknown" }
+aliases:
+  XPWD: PWD
+  XCWD: CWD
+  XCUP: CDUP
+  XMKD: MKD
+  XRMD: RMD
