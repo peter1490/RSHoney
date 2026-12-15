@@ -7,6 +7,16 @@
 //! * **Named grants** open a ○ permission of the matrix to one person, with a reason and an
 //!   expiry. Nobody grants themselves.
 //! * **The audit log** is read with `audit.read`; every read is itself audited.
+//! * **Integrations** ([`integrations`]) keep their secrets write-only, sealed with `SecretBox`.
+//! * **Retention and single sign-on** ([`settings`]) — lowering retention below the documented
+//!   floor, any single sign-on change and turning off audit forwarding take two people
+//!   ([`changes`]).
+//! * **Backups and the licence register** ([`backups`]).
+
+pub mod backups;
+pub mod changes;
+pub mod integrations;
+pub mod settings;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock};
@@ -18,7 +28,7 @@ use rsh_base::BoxFuture;
 use rsh_core::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, Registrar, tagged};
 use crate::audit::{AuditEvent, AuditLog, AuditRecord, audit_fields};
@@ -29,20 +39,22 @@ use crate::authz::{Access, Mode, Permission, Role, best_mode, mode_of, needs_gra
 use crate::contract::{ModuleInfo, ModuleStatus, Op};
 use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
-use crate::ids::{ApiKeyId, AuditRecordId, GrantId};
+use crate::ids::{ApiKeyId, ApprovalId, AuditRecordId, BackupId, GrantId, IntegrationId};
 use crate::list::export::ListSource;
 use crate::list::{ExportFormat, FieldSet, ListQuery, ListSpec, NoParams, PageOut};
 use crate::modules::shared::repo_source;
-use crate::store::{Repository, Versioned};
+use crate::store::{MemoryRepository, Repository, Versioned};
+use rsh_core::ports::SecretBox;
+use rsh_core::ports::memory::MemorySecretBox;
 
 /// Module description.
 pub const MODULE: ModuleInfo = ModuleInfo {
     name: "admin",
     title: "Administration",
-    description: "API keys, named grants, the audit log; integrations, retention, licence \
-                  register and backups (contract only). Users and roles come from single \
-                  sign-on.",
-    status: ModuleStatus::Partial,
+    description: "API keys, named grants, the audit log; integrations with write-only secrets, \
+                  retention, single sign-on settings, two-person administrative changes, \
+                  licence register and backups. Users and roles come from single sign-on.",
+    status: ModuleStatus::Complete,
 };
 
 const MANAGE: Access = Access::Permission(Permission::AdminManage);
@@ -57,32 +69,327 @@ pub fn register(r: &mut Registrar) {
     api_key_routes(r);
     grant_routes(r);
     audit_routes(r);
-    for (path, id, summary) in [
-        ("/api/v1/admin/integrations", "listIntegrations", "List integrations (SIEM, SOAR, EDR, firewall, CTI)"),
-        ("/api/v1/admin/retention", "getRetention", "Retention and privacy settings"),
-        ("/api/v1/admin/licences", "listLicences", "Licence register of product images"),
-        ("/api/v1/admin/backups", "listBackups", "Backups"),
-        ("/api/v1/admin/sso", "getSsoSettings", "Single sign-on settings (read-only view of the configuration)"),
-    ] {
-        r.stub(Op::get(path, id, MANAGE).summary(summary).ok::<Value>(200, "The settings or items."));
-    }
-    r.stub(
+    integration_routes(r);
+    settings_routes(r);
+    change_routes(r);
+    backup_routes(r);
+}
+
+fn integration_routes(r: &mut Registrar) {
+    use integrations as i;
+    let env = r.env();
+    r.port(|| {
+        Arc::new(MemoryRepository::<i::IntegrationRecord>::new(1_000))
+            as Arc<dyn Repository<i::IntegrationRecord>>
+    });
+    r.port(|| {
+        Arc::new(MemorySecretBox::new(
+            rsh_base::random_array(env.as_ref()),
+            "memory",
+            env.clone(),
+        )) as Arc<dyn SecretBox>
+    });
+    let iid = "Integration identifier.";
+    r.add(
+        Op::get("/api/v1/admin/integrations", "listIntegrations", MANAGE)
+            .summary("List integrations (SIEM, SOAR, EDR, firewall, CTI, chat, e-mail, ticketing)")
+            .describe(
+                "Secrets are never returned: `secrets` shows which are set, when and by whom.",
+            )
+            .list::<i::IntegrationView, NoParams>(ListSpec {
+                fields: i::integration_fields,
+                default_sort: "name",
+            }),
+        i::list,
+    );
+    r.add(
         Op::post("/api/v1/admin/integrations", "createIntegration", MANAGE)
             .summary("Add an integration")
-            .body::<Value>()
-            .ok::<Value>(201, "Created."),
+            .describe(
+                "`secrets` are write-only: sealed at once, never returned, logged or audited. \
+                 The endpoint never carries credentials (no user information or query string); \
+                 setting names that name a secret are refused.",
+            )
+            .body::<i::IntegrationSpec>()
+            .body_example(json!({
+                "name": "SOC SIEM",
+                "kind": "siem",
+                "endpoint": "https://siem.example.org:8088/services/collector",
+                "forward_audit": true,
+                "settings": {"index": "rshoney"},
+                "secrets": {"hec_token": "<token>"}
+            }))
+            .ok::<i::IntegrationView>(201, "The integration (without secrets).")
+            .etag(),
+        i::create,
     );
-    r.stub(
+    r.add(
+        Op::get("/api/v1/admin/integrations/{id}", "getIntegration", MANAGE)
+            .summary("Get an integration (without secrets)")
+            .path_param::<IntegrationId>("id", iid)
+            .ok::<i::IntegrationView>(200, "The integration.")
+            .etag(),
+        i::get,
+    );
+    r.add(
+        Op::put(
+            "/api/v1/admin/integrations/{id}",
+            "replaceIntegration",
+            MANAGE,
+        )
+        .summary("Replace an integration")
+        .describe(
+            "Secrets: a value sets, `null` removes, an omitted name keeps. On an integration \
+                 that forwards the audit log, turning forwarding off, disabling it or changing \
+                 its endpoint answers `approval_required` (see `requestAdminChange`).",
+        )
+        .path_param::<IntegrationId>("id", iid)
+        .if_match()
+        .body::<i::IntegrationSpec>()
+        .ok::<i::IntegrationView>(200, "The integration.")
+        .etag()
+        .error(ErrorCode::ApprovalRequired),
+        i::replace,
+    );
+    r.add(
+        Op::delete(
+            "/api/v1/admin/integrations/{id}",
+            "deleteIntegration",
+            MANAGE,
+        )
+        .summary("Delete an integration")
+        .describe(
+            "An integration that forwards the audit log is deleted through `requestAdminChange`.",
+        )
+        .path_param::<IntegrationId>("id", iid)
+        .if_match()
+        .no_content("Deleted.")
+        .error(ErrorCode::ApprovalRequired),
+        i::delete,
+    );
+}
+
+fn settings_routes(r: &mut Registrar) {
+    use settings as s;
+    r.port(|| {
+        Arc::new(MemoryRepository::<s::RetentionRecord>::new(1))
+            as Arc<dyn Repository<s::RetentionRecord>>
+    });
+    r.port(|| {
+        Arc::new(MemoryRepository::<s::SsoRecord>::new(1)) as Arc<dyn Repository<s::SsoRecord>>
+    });
+    r.port(|| Arc::new(s::MemoryRetentionApplier::default()) as Arc<dyn s::RetentionApplier>);
+    r.port(|| Arc::new(s::MemorySsoApplier::default()) as Arc<dyn s::SsoApplier>);
+    r.add(
+        Op::get("/api/v1/admin/retention", "getRetention", MANAGE)
+            .summary("Retention settings in force, with the floors")
+            .ok::<s::RetentionView>(200, "The settings.")
+            .etag(),
+        s::get_retention,
+    );
+    r.add(
         Op::put("/api/v1/admin/retention", "replaceRetention", MANAGE)
-            .summary("Change retention and privacy settings")
-            .body::<Value>()
+            .summary("Change retention settings")
+            .describe(
+                "A period below its floor (events 90 days hot, 395 in all; captures 30; \
+                 credentials 90) answers `approval_required`: request it with \
+                 `requestAdminChange` (kind `retention`). The audit log is kept at least 395 \
+                 days, always. Revision 0 (`If-Match` of the defaults) until first changed.",
+            )
             .if_match()
-            .ok::<Value>(200, "The settings."),
+            .body::<s::RetentionSettings>()
+            .ok::<s::RetentionView>(200, "The settings.")
+            .etag()
+            .error(ErrorCode::ApprovalRequired),
+        s::replace_retention,
     );
-    r.stub(
+    r.add(
+        Op::get("/api/v1/admin/sso", "getSsoSettings", MANAGE)
+            .summary("Single sign-on settings")
+            .describe("Changed only through `requestAdminChange` (kind `sso_settings`), approved by a second person.")
+            .ok::<s::SsoView>(200, "The settings.")
+            .etag(),
+        s::get_sso,
+    );
+}
+
+fn change_routes(r: &mut Registrar) {
+    use changes as c;
+    r.port(|| {
+        Arc::new(MemoryRepository::<c::AdminChangeRecord>::new(10_000))
+            as Arc<dyn Repository<c::AdminChangeRecord>>
+    });
+    let aid = "Change request identifier.";
+    r.add(
+        Op::get("/api/v1/admin/changes", "listAdminChanges", MANAGE)
+            .summary("List two-person administrative changes")
+            .list::<c::AdminChangeView, NoParams>(ListSpec {
+                fields: c::change_fields,
+                default_sort: "-requested_at",
+            }),
+        c::list,
+    );
+    r.add(
+        Op::post("/api/v1/admin/changes", "requestAdminChange", MANAGE)
+            .summary("Request a change that takes two people")
+            .describe(
+                "Kinds: `sso_settings`, `retention`, `audit_forwarding`. People only. The change \
+                 is validated now and bound to the object's current revision; another person \
+                 approves it, then someone executes it once.",
+            )
+            .body::<c::NewAdminChange>()
+            .body_example(json!({
+                "change": {"kind": "audit_forwarding", "integration": "int_01kdvdna00erasy2sdkcqxvy45", "operation": "disable_forwarding"},
+                "reason": "CHG-118: SIEM migration, new forwarder already active"
+            }))
+            .ok::<c::AdminChangeView>(201, "The request.")
+            .etag()
+            .error(ErrorCode::HumanRequired),
+        c::request,
+    );
+    r.add(
+        Op::get("/api/v1/admin/changes/{id}", "getAdminChange", MANAGE)
+            .summary("Get a change request")
+            .path_param::<ApprovalId>("id", aid)
+            .ok::<c::AdminChangeView>(200, "The request.")
+            .etag(),
+        c::get,
+    );
+    let decision_errors = [
+        ErrorCode::HumanRequired,
+        ErrorCode::SelfApprovalForbidden,
+        ErrorCode::ApprovalNotPending,
+        ErrorCode::ApprovalExpired,
+        ErrorCode::Conflict,
+    ];
+    r.add(
+        Op::post(
+            "/api/v1/admin/changes/{id}/approve",
+            "approveAdminChange",
+            MANAGE,
+        )
+        .summary("Approve a change (a second person)")
+        .describe("Never the requester; people only.")
+        .path_param::<ApprovalId>("id", aid)
+        .body::<c::ChangeDecision>()
+        .ok::<c::AdminChangeView>(200, "The request.")
+        .etag()
+        .errors(&decision_errors),
+        c::approve,
+    );
+    r.add(
+        Op::post(
+            "/api/v1/admin/changes/{id}/reject",
+            "rejectAdminChange",
+            MANAGE,
+        )
+        .summary("Reject a change (a second person)")
+        .describe("Never the requester, who cancels instead; people only.")
+        .path_param::<ApprovalId>("id", aid)
+        .body::<c::ChangeDecision>()
+        .ok::<c::AdminChangeView>(200, "The request.")
+        .etag()
+        .errors(&decision_errors),
+        c::reject,
+    );
+    r.add(
+        Op::post(
+            "/api/v1/admin/changes/{id}/cancel",
+            "cancelAdminChange",
+            MANAGE,
+        )
+        .summary("Withdraw a change request (the requester)")
+        .path_param::<ApprovalId>("id", aid)
+        .ok::<c::AdminChangeView>(200, "The request.")
+        .etag()
+        .errors(&[
+            ErrorCode::NotOwner,
+            ErrorCode::ApprovalNotPending,
+            ErrorCode::Conflict,
+        ]),
+        c::cancel,
+    );
+    r.add(
+        Op::post(
+            "/api/v1/admin/changes/{id}/execute",
+            "executeAdminChange",
+            MANAGE,
+        )
+        .summary("Execute an approved change, once")
+        .describe(
+            "People only. `approval_stale` when the object changed since the request (the \
+                 request then fails; request again).",
+        )
+        .path_param::<ApprovalId>("id", aid)
+        .ok::<c::AdminChangeView>(200, "The executed request.")
+        .etag()
+        .errors(&[
+            ErrorCode::HumanRequired,
+            ErrorCode::ApprovalNotApproved,
+            ErrorCode::ApprovalExpired,
+            ErrorCode::ApprovalAlreadyExecuted,
+            ErrorCode::ApprovalStale,
+            ErrorCode::Conflict,
+        ]),
+        c::execute,
+    );
+}
+
+fn backup_routes(r: &mut Registrar) {
+    use backups as b;
+    r.port(|| {
+        Arc::new(MemoryRepository::<b::BackupRecord>::new(10_000))
+            as Arc<dyn Repository<b::BackupRecord>>
+    });
+    r.port(|| Arc::new(b::MemoryBackupRunner::default()) as Arc<dyn b::BackupRunner>);
+    r.port(|| crate::modules::shared::memory_repo::<b::Licence>(10_000));
+    r.add(
+        Op::get("/api/v1/admin/backups", "listBackups", MANAGE)
+            .summary("List backups")
+            .list::<b::BackupView, NoParams>(ListSpec {
+                fields: b::backup_fields,
+                default_sort: "-requested_at",
+            }),
+        b::list,
+    );
+    r.add(
         Op::post("/api/v1/admin/backups", "startBackup", MANAGE)
-            .summary("Start a backup")
-            .ok::<Value>(202, "Started."),
+            .summary("Start a backup (one at a time)")
+            .body::<b::NewBackup>()
+            .ok::<b::BackupView>(202, "Started.")
+            .etag()
+            .error(ErrorCode::Conflict),
+        b::start,
+    );
+    r.add(
+        Op::get("/api/v1/admin/backups/{id}", "getBackup", MANAGE)
+            .summary("Get a backup and its progress")
+            .path_param::<BackupId>("id", "Backup identifier.")
+            .ok::<b::BackupView>(200, "The backup.")
+            .etag(),
+        b::get,
+    );
+    crate::modules::shared::crud::<b::Licence, b::Licence>(
+        r,
+        "/api/v1/admin/licences",
+        "/api/v1/admin/licences/{id}",
+        [
+            "listLicences",
+            "addLicence",
+            "getLicence",
+            "replaceLicence",
+            "deleteLicence",
+        ],
+        [
+            "Licence register of product images",
+            "Register a licence (never a key)",
+            "Get a licence",
+            "Replace a licence",
+            "Delete a licence",
+        ],
+        Permission::AdminManage,
+        Permission::AdminManage,
+        "vendor",
     );
 }
 
@@ -97,16 +404,26 @@ fn text_ok(field: &str, s: &str, min: usize, max: usize) -> Result<(), ApiError>
     Ok(())
 }
 
-fn expiry(ctx: &Ctx, field: &str, at: Option<Timestamp>, max: std::time::Duration) -> Result<Timestamp, ApiError> {
+fn expiry(
+    ctx: &Ctx,
+    field: &str,
+    at: Option<Timestamp>,
+    max: std::time::Duration,
+) -> Result<Timestamp, ApiError> {
     let now = ctx.now();
     let limit = now.checked_add(max).ok_or_else(ApiError::internal)?;
     let at = at.unwrap_or(limit);
     if at <= now || at > limit {
-        return Err(ApiError::new(ErrorCode::PolicyViolation).field(crate::error::FieldProblem::new(
-            crate::error::Location::Body,
-            field,
-            format!("must be in the future and at most {} days ahead", max.as_secs() / 86_400),
-        )));
+        return Err(ApiError::new(ErrorCode::PolicyViolation).field(
+            crate::error::FieldProblem::new(
+                crate::error::Location::Body,
+                field,
+                format!(
+                    "must be in the future and at most {} days ahead",
+                    max.as_secs() / 86_400
+                ),
+            ),
+        ));
     }
     Ok(at)
 }
@@ -352,10 +669,17 @@ async fn create_key(ctx: Ctx, ApiJson(body): ApiJson<NewApiKey>) -> Result<Respo
     let over = escalations(&ctx.principal().roles, &body.roles);
     if !over.is_empty() {
         let names: Vec<&str> = over.iter().map(|p| p.as_str()).collect();
-        return Err(ApiError::new(ErrorCode::PolicyViolation)
-            .detail(format!("the roles would give permissions you do not hold: {}", names.join(", "))));
+        return Err(ApiError::new(ErrorCode::PolicyViolation).detail(format!(
+            "the roles would give permissions you do not hold: {}",
+            names.join(", ")
+        )));
     }
-    let expires_at = expiry(&ctx, "expires_at", body.expires_at, ctx.config().api_key_max_lifetime)?;
+    let expires_at = expiry(
+        &ctx,
+        "expires_at",
+        body.expires_at,
+        ctx.config().api_key_max_lifetime,
+    )?;
     let id = ApiKeyId::generate(ctx.env());
     let secret = new_secret(ctx.env());
     let rec = ApiKeyRecord {
@@ -379,11 +703,15 @@ async fn create_key(ctx: Ctx, ApiJson(body): ApiJson<NewApiKey>) -> Result<Respo
         },
         ctx.now(),
     );
-    ctx.audit(AuditEvent::object("api_key", id).after(&view).detail(json!({
-        "name": view.name,
-        "roles": view.roles,
-        "expires_at": view.expires_at,
-    })))
+    ctx.audit(
+        AuditEvent::object("api_key", id)
+            .after(&view)
+            .detail(json!({
+                "name": view.name,
+                "roles": view.roles,
+                "expires_at": view.expires_at,
+            })),
+    )
     .await?;
     let stored = keys(&ctx)?.insert(&id.to_string(), rec).await?;
     let mut key = view;
@@ -406,10 +734,17 @@ async fn get_key(ctx: Ctx, ApiPath(id): ApiPath<ApiKeyId>) -> Result<Response, A
     Ok(tagged(StatusCode::OK, &view.etag.clone(), &view))
 }
 
-async fn revoke_key(ctx: Ctx, if_match: IfMatch, ApiPath(id): ApiPath<ApiKeyId>) -> Result<Response, ApiError> {
+async fn revoke_key(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(id): ApiPath<ApiKeyId>,
+) -> Result<Response, ApiError> {
     let repo = keys(&ctx)?;
     let key = id.to_string();
-    let cur = repo.get(&key).await?.ok_or_else(|| ApiError::not_found("API key"))?;
+    let cur = repo
+        .get(&key)
+        .await?
+        .ok_or_else(|| ApiError::not_found("API key"))?;
     if_match.check(&etag("api_key", &key, cur.revision))?;
     if cur.value.revoked_at.is_some() {
         ctx.audit(AuditEvent::object("api_key", id).detail(json!({"already_revoked": true})))
@@ -506,7 +841,11 @@ fn grant_routes(r: &mut Registrar) {
             }))
             .ok::<GrantView>(201, "The grant.")
             .etag()
-            .errors(&[ErrorCode::HumanRequired, ErrorCode::PolicyViolation, ErrorCode::SelfApprovalForbidden]),
+            .errors(&[
+                ErrorCode::HumanRequired,
+                ErrorCode::PolicyViolation,
+                ErrorCode::SelfApprovalForbidden,
+            ]),
         create_grant,
     );
     r.add(
@@ -546,10 +885,15 @@ fn principal_ok(p: &str) -> bool {
 async fn create_grant(ctx: Ctx, ApiJson(body): ApiJson<NewGrant>) -> Result<Response, ApiError> {
     require_human(&ctx, "create a named grant")?;
     if !principal_ok(&body.principal) {
-        return Err(ApiError::invalid_field("principal", "`user:<subject>`, 1–255 visible characters"));
+        return Err(ApiError::invalid_field(
+            "principal",
+            "`user:<subject>`, 1–255 visible characters",
+        ));
     }
     if body.principal == ctx.principal().id {
-        return Err(ApiError::new(ErrorCode::SelfApprovalForbidden).detail("nobody grants themselves"));
+        return Err(
+            ApiError::new(ErrorCode::SelfApprovalForbidden).detail("nobody grants themselves")
+        );
     }
     if !needs_grant_somewhere(body.permission) {
         return Err(ApiError::new(ErrorCode::PolicyViolation).detail(format!(
@@ -558,7 +902,12 @@ async fn create_grant(ctx: Ctx, ApiJson(body): ApiJson<NewGrant>) -> Result<Resp
         )));
     }
     text_ok("reason", &body.reason, 3, MAX_TEXT)?;
-    let expires_at = expiry(&ctx, "expires_at", body.expires_at, ctx.config().grant_max_lifetime)?;
+    let expires_at = expiry(
+        &ctx,
+        "expires_at",
+        body.expires_at,
+        ctx.config().grant_max_lifetime,
+    )?;
     let id = GrantId::generate(ctx.env());
     let grant = Grant {
         id,
@@ -591,10 +940,17 @@ async fn get_grant(ctx: Ctx, ApiPath(id): ApiPath<GrantId>) -> Result<Response, 
     Ok(tagged(StatusCode::OK, &view.etag.clone(), &view))
 }
 
-async fn revoke_grant(ctx: Ctx, if_match: IfMatch, ApiPath(id): ApiPath<GrantId>) -> Result<Response, ApiError> {
+async fn revoke_grant(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(id): ApiPath<GrantId>,
+) -> Result<Response, ApiError> {
     let repo = grants(&ctx)?;
     let key = id.to_string();
-    let cur = repo.get(&key).await?.ok_or_else(|| ApiError::not_found("grant"))?;
+    let cur = repo
+        .get(&key)
+        .await?
+        .ok_or_else(|| ApiError::not_found("grant"))?;
     if_match.check(&etag("grant", &key, cur.revision))?;
     if cur.value.revoked_at.is_some() {
         ctx.audit(AuditEvent::object("grant", id).detail(json!({"already_revoked": true})))
@@ -604,7 +960,12 @@ async fn revoke_grant(ctx: Ctx, if_match: IfMatch, ApiPath(id): ApiPath<GrantId>
     let mut next = cur.value.clone();
     next.revoked_at = Some(ctx.now());
     next.revoked_by = Some(ctx.principal().id.clone());
-    ctx.audit(AuditEvent::object("grant", id).before(&cur.value).after(&next)).await?;
+    ctx.audit(
+        AuditEvent::object("grant", id)
+            .before(&cur.value)
+            .after(&next),
+    )
+    .await?;
     repo.update(&key, cur.revision, next).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -661,7 +1022,10 @@ async fn list_audit(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiErro
     ctx.list(req, source).await
 }
 
-async fn get_audit(ctx: Ctx, ApiPath(id): ApiPath<AuditRecordId>) -> Result<Json<AuditRecord>, ApiError> {
+async fn get_audit(
+    ctx: Ctx,
+    ApiPath(id): ApiPath<AuditRecordId>,
+) -> Result<Json<AuditRecord>, ApiError> {
     ctx.audit(AuditEvent::object("audit_record", id)).await?;
     let log: &Arc<dyn AuditLog> = ctx.state.audit_log();
     log.get(&id.to_string())
@@ -681,7 +1045,10 @@ mod tests {
         let analyst: BTreeSet<Role> = [Role::Analyst].into();
         assert!(escalations(&admin, &[Role::Viewer, Role::Analyst].into()).is_empty());
         assert!(escalations(&admin, &[Role::Admin].into()).is_empty());
-        assert_eq!(escalations(&analyst, &[Role::Auditor].into()), vec![Permission::AuditRead]);
+        assert_eq!(
+            escalations(&analyst, &[Role::Auditor].into()),
+            vec![Permission::AuditRead]
+        );
         assert!(!escalations(&analyst, &[Role::Admin].into()).is_empty());
         assert!(escalations(&analyst, &[Role::Viewer].into()).is_empty());
     }

@@ -138,9 +138,19 @@ pub fn alert_fields() -> &'static FieldSet {
         FieldSet::builder("/id")
             .keyword("id", "/id", "Alert identifier.")
             .text("title", "/title", "Title.")
-            .enumeration("severity", "/severity", "Severity.", crate::enum_values!(Severity))
+            .enumeration(
+                "severity",
+                "/severity",
+                "Severity.",
+                crate::enum_values!(Severity),
+            )
             .sortable()
-            .enumeration("status", "/status", "Triage state.", crate::enum_values!(AlertStatus))
+            .enumeration(
+                "status",
+                "/status",
+                "Triage state.",
+                crate::enum_values!(AlertStatus),
+            )
             .sortable()
             .keyword("rule", "/rule", "Rule.")
             .sortable()
@@ -154,7 +164,12 @@ pub fn alert_fields() -> &'static FieldSet {
             .keyword("assignee", "/assignee", "Assignee.")
             .sortable()
             .keyword("case", "/case_id", "Linked case.")
-            .enumeration("close_reason", "/close_reason", "Close reason.", crate::enum_values!(CloseReason))
+            .enumeration(
+                "close_reason",
+                "/close_reason",
+                "Close reason.",
+                crate::enum_values!(CloseReason),
+            )
             .free_text("/title")
             .build()
     });
@@ -202,15 +217,26 @@ async fn change(
     )
     .await?;
     let v = AlertView::of(repo(ctx)?.update(&key, cur.revision, next).await?);
-    super::webhooks::notify_alert(&ctx.state, super::webhooks::WebhookEvent::AlertUpdated, &v.alert).await;
+    super::webhooks::notify_alert(
+        &ctx.state,
+        super::webhooks::WebhookEvent::AlertUpdated,
+        &v.alert,
+    )
+    .await;
     Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
 }
 
-pub(super) async fn ack(ctx: Ctx, if_match: IfMatch, ApiPath(id): ApiPath<AlertId>) -> Result<Response, ApiError> {
+pub(super) async fn ack(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(id): ApiPath<AlertId>,
+) -> Result<Response, ApiError> {
     let (me, now) = (ctx.principal().id.clone(), ctx.now());
     change(&ctx, id, &if_match, "detection.alert.ack", |a| {
         if a.status != AlertStatus::Open {
-            return Err(ApiError::new(ErrorCode::Conflict).detail("only open alerts can be acknowledged"));
+            return Err(
+                ApiError::new(ErrorCode::Conflict).detail("only open alerts can be acknowledged")
+            );
         }
         a.status = AlertStatus::Acknowledged;
         a.acknowledged_by = Some(me);
@@ -237,7 +263,10 @@ pub(super) async fn assign(
     if let Some(a) = &body.assignee
         && (!a.starts_with("user:") || a.len() > 300 || a.chars().any(char::is_control))
     {
-        return Err(ApiError::invalid_field("assignee", "a principal identifier `user:<subject>`"));
+        return Err(ApiError::invalid_field(
+            "assignee",
+            "a principal identifier `user:<subject>`",
+        ));
     }
     change(&ctx, id, &if_match, "detection.alert.assign", |a| {
         if a.status == AlertStatus::Closed {
@@ -266,8 +295,15 @@ pub(super) async fn close(
     ApiPath(id): ApiPath<AlertId>,
     ApiJson(body): ApiJson<Close>,
 ) -> Result<Response, ApiError> {
-    if body.comment.as_ref().is_some_and(|c| c.chars().count() > 2000) {
-        return Err(ApiError::invalid_field("comment", "at most 2000 characters"));
+    if body
+        .comment
+        .as_ref()
+        .is_some_and(|c| c.chars().count() > 2000)
+    {
+        return Err(ApiError::invalid_field(
+            "comment",
+            "at most 2000 characters",
+        ));
     }
     let (me, now) = (ctx.principal().id.clone(), ctx.now());
     change(&ctx, id, &if_match, "detection.alert.close", |a| {
@@ -299,7 +335,11 @@ pub(super) async fn link_case(
     ApiJson(body): ApiJson<LinkCase>,
 ) -> Result<Response, ApiError> {
     let cases = ctx.port::<dyn CaseDirectory>()?;
-    if !cases.exists(body.case_id).await.map_err(|_| ApiError::unavailable())? {
+    if !cases
+        .exists(body.case_id)
+        .await
+        .map_err(|_| ApiError::unavailable())?
+    {
         return Err(ApiError::invalid_field("case_id", "no such case"));
     }
     change(&ctx, id, &if_match, "detection.alert.link_case", |a| {
@@ -356,7 +396,12 @@ impl Resource for Suppression {
                 .keyword("id", "/spec/id", "Identifier.")
                 .text("name", "/spec/name", "Name.")
                 .sortable()
-                .enumeration("kind", "/spec/kind", "Kind.", crate::enum_values!(SuppressionKind))
+                .enumeration(
+                    "kind",
+                    "/spec/kind",
+                    "Kind.",
+                    crate::enum_values!(SuppressionKind),
+                )
                 .date("expires_at", "/spec/expires_at", "Expiry.")
                 .sortable()
                 .boolean("enabled", "/spec/enabled", "Enabled.")
@@ -397,7 +442,10 @@ impl Resource for Suppression {
         }
         match crate::list::filter::parse(&self.filter, alert_fields(), ctx.config().list.filter) {
             Ok(Some(_)) => Ok(()),
-            Ok(None) => Err(ApiError::invalid_field("filter", "an empty filter would match every alert")),
+            Ok(None) => Err(ApiError::invalid_field(
+                "filter",
+                "an empty filter would match every alert",
+            )),
             Err(p) => Err(crate::list::filter::body_problems_to_error("filter", p)),
         }
     }

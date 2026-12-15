@@ -1,8 +1,14 @@
 //! Detection and alerting (docs/05 §2.12): alerts and their triage, suppression and mute rules,
-//! webhook subscriptions with signed deliveries; rules, routing, maintenance windows, known
-//! scanners and the detection-content factory are described by the contract only.
+//! webhook subscriptions with signed deliveries, alert rules in the `rsh-alert` format with
+//! back-tests, notification routes, maintenance windows, known scanners, and the
+//! detection-content factory (Sigma, Suricata and YARA drafts, tested, then exported).
 
 pub mod alerts;
+pub mod drafts;
+pub mod jobs;
+pub mod render;
+pub mod routing;
+pub mod rules;
 pub mod webhooks;
 
 use std::sync::Arc;
@@ -17,12 +23,15 @@ use crate::authz::{Access, Permission};
 use crate::contract::openapi::WebhookSpec as HookDoc;
 use crate::contract::{ModuleInfo, ModuleStatus, Op, schema_of};
 use crate::error::ErrorCode;
-use crate::ids::WebhookId;
+use crate::ids::{ContentJobId, RuleDraftId, WebhookId};
 use crate::list::{ListSpec, NoParams};
 use crate::modules::shared::crud;
 use crate::store::{MemoryRepository, Repository};
 use alerts::{Alert, AlertView, Assign, Close, LinkCase, Suppression, alert_fields};
-use webhooks::{AlertEventPayload, MemorySender, WebhookRecord, WebhookSender, WebhookView, WebhookWithSecret, webhook_fields};
+use webhooks::{
+    AlertEventPayload, MemorySender, WebhookRecord, WebhookSender, WebhookView, WebhookWithSecret,
+    webhook_fields,
+};
 
 /// Module description.
 pub const MODULE: ModuleInfo = ModuleInfo {
@@ -31,7 +40,7 @@ pub const MODULE: ModuleInfo = ModuleInfo {
     description: "Alerts and triage, suppression and mute rules, webhook subscriptions with \
                   signed deliveries; alert rules, routing, maintenance windows, known scanners \
                   and the detection-content factory.",
-    status: ModuleStatus::Partial,
+    status: ModuleStatus::Complete,
 };
 
 const READ: Access = Access::Permission(Permission::Read);
@@ -43,11 +52,17 @@ const ADMIN: Access = Access::Permission(Permission::AdminManage);
 pub fn register(r: &mut Registrar) {
     let env = r.env();
     r.port(|| Arc::new(MemoryRepository::<Alert>::new(1_000_000)) as Arc<dyn Repository<Alert>>);
-    r.port(|| Arc::new(MemoryRepository::<WebhookRecord>::new(1_000)) as Arc<dyn Repository<WebhookRecord>>);
+    r.port(|| {
+        Arc::new(MemoryRepository::<WebhookRecord>::new(1_000))
+            as Arc<dyn Repository<WebhookRecord>>
+    });
     r.port(|| Arc::new(MemorySender::default()) as Arc<dyn WebhookSender>);
     r.port(|| {
-        Arc::new(MemorySecretBox::new(rsh_base::random_array(env.as_ref()), "memory", env.clone()))
-            as Arc<dyn SecretBox>
+        Arc::new(MemorySecretBox::new(
+            rsh_base::random_array(env.as_ref()),
+            "memory",
+            env.clone(),
+        )) as Arc<dyn SecretBox>
     });
     r.port(|| crate::modules::shared::memory_repo::<Suppression>(10_000));
 
@@ -55,7 +70,10 @@ pub fn register(r: &mut Registrar) {
     r.add(
         Op::get("/api/v1/alerts", "listAlerts", READ)
             .summary("List alerts")
-            .list::<AlertView, NoParams>(ListSpec { fields: alert_fields, default_sort: "-raised_at" }),
+            .list::<AlertView, NoParams>(ListSpec {
+                fields: alert_fields,
+                default_sort: "-raised_at",
+            }),
         alerts::list,
     );
     r.add(
@@ -93,7 +111,9 @@ pub fn register(r: &mut Registrar) {
             .path_param::<AlertId>("id", id)
             .if_match()
             .body::<Close>()
-            .body_example(json!({"reason": "authorised", "comment": "Quarterly pentest, ticket SEC-881"}))
+            .body_example(
+                json!({"reason": "authorised", "comment": "Quarterly pentest, ticket SEC-881"}),
+            )
             .ok::<AlertView>(200, "The alert.")
             .etag()
             .error(ErrorCode::Conflict),
@@ -113,8 +133,20 @@ pub fn register(r: &mut Registrar) {
         r,
         "/api/v1/suppressions",
         "/api/v1/suppressions/{id}",
-        ["listSuppressions", "createSuppression", "getSuppression", "replaceSuppression", "deleteSuppression"],
-        ["List suppression and mute rules", "Create a suppression or mute rule (expiry mandatory)", "Get a suppression rule", "Replace a suppression rule", "Delete a suppression rule"],
+        [
+            "listSuppressions",
+            "createSuppression",
+            "getSuppression",
+            "replaceSuppression",
+            "deleteSuppression",
+        ],
+        [
+            "List suppression and mute rules",
+            "Create a suppression or mute rule (expiry mandatory)",
+            "Get a suppression rule",
+            "Replace a suppression rule",
+            "Delete a suppression rule",
+        ],
         Permission::Read,
         Permission::DetectionWrite,
         "-created_at",
@@ -123,7 +155,10 @@ pub fn register(r: &mut Registrar) {
     r.add(
         Op::get("/api/v1/webhooks", "listWebhooks", ADMIN)
             .summary("List webhook subscriptions")
-            .list::<WebhookView, NoParams>(ListSpec { fields: webhook_fields, default_sort: "-created_at" }),
+            .list::<WebhookView, NoParams>(ListSpec {
+                fields: webhook_fields,
+                default_sort: "-created_at",
+            }),
         webhooks::list,
     );
     r.add(
@@ -162,12 +197,16 @@ pub fn register(r: &mut Registrar) {
         webhooks::delete,
     );
     r.add(
-        Op::post("/api/v1/webhooks/{id}/rotate-secret", "rotateWebhookSecret", ADMIN)
-            .summary("Replace the signing secret (shown once)")
-            .path_param::<WebhookId>("id", wid)
-            .if_match()
-            .ok::<WebhookWithSecret>(200, "The subscription and its new secret.")
-            .etag(),
+        Op::post(
+            "/api/v1/webhooks/{id}/rotate-secret",
+            "rotateWebhookSecret",
+            ADMIN,
+        )
+        .summary("Replace the signing secret (shown once)")
+        .path_param::<WebhookId>("id", wid)
+        .if_match()
+        .ok::<WebhookWithSecret>(200, "The subscription and its new secret.")
+        .etag(),
         webhooks::rotate,
     );
     r.add(
@@ -213,34 +252,223 @@ pub fn register(r: &mut Registrar) {
         example: None,
     });
 
-    for (path, opid, summary) in [
-        ("/api/v1/detection/rules", "listAlertRules", "List alert rules"),
-        ("/api/v1/detection/routes", "listNotificationRoutes", "List notification routes (SIEM, chat, e-mail, paging)"),
-        ("/api/v1/detection/maintenance-windows", "listMaintenanceWindows", "List maintenance windows"),
-        ("/api/v1/detection/known-scanners", "listKnownScanners", "List known research scanners"),
-        ("/api/v1/detection/drafts", "listRuleDrafts", "List drafted Sigma, Suricata and YARA rules"),
-    ] {
-        r.stub(Op::get(path, opid, READ).summary(summary).ok::<Vec<Value>>(200, "Items."));
-    }
-    for (path, opid, summary) in [
-        ("/api/v1/detection/rules", "createAlertRule", "Create an alert rule"),
-        ("/api/v1/detection/routes", "createNotificationRoute", "Create a notification route"),
-        ("/api/v1/detection/maintenance-windows", "createMaintenanceWindow", "Create a maintenance window"),
-        ("/api/v1/detection/known-scanners", "addKnownScanner", "Add a known scanner"),
-        ("/api/v1/detection/drafts", "draftRule", "Draft a rule from a session or a payload cluster"),
-    ] {
-        r.stub(Op::post(path, opid, RULES).summary(summary).body::<Value>().ok::<Value>(201, "Created."));
-    }
-    r.stub(
+    register_content(r);
+}
+
+/// Alert rules, routes, maintenance windows, known scanners, drafts and jobs.
+fn register_content(r: &mut Registrar) {
+    let sessions = r.port(|| {
+        Arc::new(crate::modules::sessions::model::MemorySessionStore::default())
+            as Arc<dyn crate::modules::sessions::model::SessionStore>
+    });
+    r.port(|| Arc::new(rules::StructuralRuleValidator) as Arc<dyn rules::RuleValidator>);
+    r.port(|| Arc::new(jobs::MemoryRuleTester::new(sessions)) as Arc<dyn jobs::RuleTester>);
+    r.port(|| Arc::new(jobs::MemoryRuleRepository::default()) as Arc<dyn jobs::RuleRepository>);
+    r.port(|| {
+        Arc::new(MemoryRepository::<jobs::DetectionJob>::new(100_000))
+            as Arc<dyn Repository<jobs::DetectionJob>>
+    });
+    r.port(|| {
+        Arc::new(MemoryRepository::<drafts::DraftRecord>::new(100_000))
+            as Arc<dyn Repository<drafts::DraftRecord>>
+    });
+    r.port(|| crate::modules::shared::memory_repo::<rules::AlertRule>(10_000));
+    r.port(|| crate::modules::shared::memory_repo::<routing::NotificationRoute>(1_000));
+    r.port(|| crate::modules::shared::memory_repo::<routing::MaintenanceWindow>(10_000));
+    r.port(|| crate::modules::shared::memory_repo::<routing::KnownScanner>(10_000));
+
+    crud::<rules::AlertRule, rules::AlertRule>(
+        r,
+        "/api/v1/detection/rules",
+        "/api/v1/detection/rules/{id}",
+        [
+            "listAlertRules",
+            "createAlertRule",
+            "getAlertRule",
+            "replaceAlertRule",
+            "deleteAlertRule",
+        ],
+        [
+            "List alert rules",
+            "Create an alert rule (rsh-alert rule format)",
+            "Get an alert rule",
+            "Replace an alert rule (the version increases when the logic changes)",
+            "Delete an alert rule",
+        ],
+        Permission::Read,
+        Permission::DetectionWrite,
+        "id",
+    );
+    r.add(
+        Op::post(
+            "/api/v1/detection/rules/{id}/backtest",
+            "backtestAlertRule",
+            RULES,
+        )
+        .summary("Back-test an alert rule over recorded events")
+        .describe(
+            "Runs through the rule tester port and answers with a job. `from`/`to` default \
+                 to the last seven days; at most 31 days.",
+        )
+        .path_param::<String>("id", "Rule id.")
+        .body::<rules::BacktestWindow>()
+        .ok::<jobs::JobView>(202, "The back-test job."),
+        rules::backtest,
+    );
+    crud::<routing::NotificationRoute, routing::NotificationRoute>(
+        r,
+        "/api/v1/detection/routes",
+        "/api/v1/detection/routes/{id}",
+        [
+            "listNotificationRoutes",
+            "createNotificationRoute",
+            "getNotificationRoute",
+            "replaceNotificationRoute",
+            "deleteNotificationRoute",
+        ],
+        [
+            "List notification routes (SIEM, chat, e-mail, paging)",
+            "Create a notification route",
+            "Get a notification route",
+            "Replace a notification route",
+            "Delete a notification route",
+        ],
+        Permission::Read,
+        Permission::DetectionWrite,
+        "name",
+    );
+    crud::<routing::MaintenanceWindow, routing::MaintenanceWindow>(
+        r,
+        "/api/v1/detection/maintenance-windows",
+        "/api/v1/detection/maintenance-windows/{id}",
+        [
+            "listMaintenanceWindows",
+            "createMaintenanceWindow",
+            "getMaintenanceWindow",
+            "replaceMaintenanceWindow",
+            "deleteMaintenanceWindow",
+        ],
+        [
+            "List maintenance windows",
+            "Create a maintenance window",
+            "Get a maintenance window",
+            "Replace a maintenance window",
+            "Delete a maintenance window",
+        ],
+        Permission::Read,
+        Permission::DetectionWrite,
+        "-start",
+    );
+    crud::<routing::KnownScanner, routing::KnownScanner>(
+        r,
+        "/api/v1/detection/known-scanners",
+        "/api/v1/detection/known-scanners/{id}",
+        [
+            "listKnownScanners",
+            "addKnownScanner",
+            "getKnownScanner",
+            "replaceKnownScanner",
+            "deleteKnownScanner",
+        ],
+        [
+            "List known research scanners",
+            "Add a known scanner",
+            "Get a known scanner",
+            "Replace a known scanner",
+            "Delete a known scanner",
+        ],
+        Permission::Read,
+        Permission::DetectionWrite,
+        "name",
+    );
+
+    let did = "Draft identifier.";
+    r.add(
+        Op::get("/api/v1/detection/drafts", "listRuleDrafts", READ)
+            .summary("List drafted Sigma, Suricata and YARA rules")
+            .list::<drafts::DraftView, NoParams>(ListSpec {
+                fields: drafts::draft_fields,
+                default_sort: "-created_at",
+            }),
+        drafts::list,
+    );
+    r.add(
+        Op::post("/api/v1/detection/drafts", "draftRule", RULES)
+            .summary("Draft a rule from a session or a payload cluster")
+            .describe(
+                "Conditions are structured fields; the rule text is generated with strict \
+                 escaping (`rendered`). With no conditions and a `source.session`, they are \
+                 derived from that session.",
+            )
+            .body::<drafts::DraftSpec>()
+            .body_example(json!({
+                "name": "Path traversal on the VPN portal",
+                "format": "suricata",
+                "severity": "high",
+                "conditions": [{"field": "http.uri", "op": "contains", "value": "/../../"}],
+                "attack": ["T1190"]
+            }))
+            .ok::<drafts::DraftView>(201, "The draft.")
+            .etag(),
+        drafts::create,
+    );
+    r.add(
+        Op::get("/api/v1/detection/drafts/{id}", "getRuleDraft", READ)
+            .summary("Get a drafted rule with its generated text")
+            .path_param::<RuleDraftId>("id", did)
+            .ok::<drafts::DraftView>(200, "The draft.")
+            .etag(),
+        drafts::get,
+    );
+    r.add(
+        Op::put("/api/v1/detection/drafts/{id}", "replaceRuleDraft", RULES)
+            .summary("Replace a drafted rule (a changed definition must be tested again)")
+            .path_param::<RuleDraftId>("id", did)
+            .if_match()
+            .body::<drafts::DraftSpec>()
+            .ok::<drafts::DraftView>(200, "The draft.")
+            .etag(),
+        drafts::replace,
+    );
+    r.add(
+        Op::delete("/api/v1/detection/drafts/{id}", "deleteRuleDraft", RULES)
+            .summary("Delete a drafted rule")
+            .path_param::<RuleDraftId>("id", did)
+            .if_match()
+            .no_content("Deleted."),
+        drafts::delete,
+    );
+    r.add(
         Op::post("/api/v1/detection/drafts/{id}/test", "testRuleDraft", RULES)
             .summary("Test a drafted rule against stored traffic")
-            .path_param::<crate::ids::RuleDraftId>("id", "Draft identifier.")
-            .ok::<Value>(202, "The test job."),
+            .describe(
+                "True positives on the source session and cluster, false positives on everything \
+                 else. Runs through the rule tester port and answers with a job.",
+            )
+            .path_param::<RuleDraftId>("id", did)
+            .if_match()
+            .ok::<jobs::JobView>(202, "The test job."),
+        drafts::test,
     );
-    r.stub(
-        Op::post("/api/v1/detection/drafts/{id}/export", "exportRuleDraft", RULES)
-            .summary("Export a tested rule to the rule repository")
-            .path_param::<crate::ids::RuleDraftId>("id", "Draft identifier.")
-            .ok::<Value>(202, "The export job."),
+    r.add(
+        Op::post(
+            "/api/v1/detection/drafts/{id}/export",
+            "exportRuleDraft",
+            RULES,
+        )
+        .summary("Export a tested rule to the rule repository")
+        .describe("Refused (409) until the current definition has passed a test.")
+        .path_param::<RuleDraftId>("id", did)
+        .if_match()
+        .ok::<jobs::JobView>(202, "The export job.")
+        .error(ErrorCode::Conflict),
+        drafts::export,
+    );
+    r.add(
+        Op::get("/api/v1/detection/jobs/{id}", "getDetectionJob", READ)
+            .summary("Get a detection job (draft test, export or back-test)")
+            .path_param::<ContentJobId>("id", "Job identifier.")
+            .ok::<jobs::JobView>(200, "The job."),
+        jobs::get_job,
     );
 }

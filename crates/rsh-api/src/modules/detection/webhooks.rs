@@ -14,10 +14,10 @@ use hmac::{Hmac, KeyInit, Mac};
 use http::StatusCode;
 use parking_lot::Mutex;
 use rsh_base::BoxFuture;
-use rsh_core::ports::SecretBox;
-use rsh_core::vocab::Severity;
 use rsh_core::Timestamp;
 use rsh_core::event::SealedSecret;
+use rsh_core::ports::SecretBox;
+use rsh_core::vocab::Severity;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -218,7 +218,12 @@ pub fn webhook_fields() -> &'static FieldSet {
             .text("name", "/name", "Name.")
             .sortable()
             .keyword("url", "/url", "Receiver URL.")
-            .enumeration("event", "/events", "Event.", crate::enum_values!(WebhookEvent))
+            .enumeration(
+                "event",
+                "/events",
+                "Event.",
+                crate::enum_values!(WebhookEvent),
+            )
             .boolean("enabled", "/enabled", "Enabled.")
             .date("created_at", "/created_at", "Creation time.")
             .sortable()
@@ -233,9 +238,17 @@ fn check_spec(spec: &WebhookSpec) -> Result<(), ApiError> {
     if spec.name.trim().is_empty() || spec.name.chars().count() > 200 {
         return Err(ApiError::invalid_field("name", "1 to 200 characters"));
     }
-    let url = reqwest::Url::parse(&spec.url).map_err(|_| ApiError::invalid_field("url", "not a URL"))?;
-    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() || spec.url.len() > 2048 {
-        return Err(ApiError::invalid_field("url", "an https URL without credentials, at most 2048 bytes"));
+    let url =
+        reqwest::Url::parse(&spec.url).map_err(|_| ApiError::invalid_field("url", "not a URL"))?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || spec.url.len() > 2048
+    {
+        return Err(ApiError::invalid_field(
+            "url",
+            "an https URL without credentials, at most 2048 bytes",
+        ));
     }
     if spec.events.is_empty() || spec.events.len() > 16 {
         return Err(ApiError::invalid_field("events", "1 to 16 events"));
@@ -266,7 +279,10 @@ pub(super) async fn list(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, Ap
     ctx.list(req, source).await
 }
 
-pub(super) async fn create(ctx: Ctx, ApiJson(spec): ApiJson<WebhookSpec>) -> Result<Response, ApiError> {
+pub(super) async fn create(
+    ctx: Ctx,
+    ApiJson(spec): ApiJson<WebhookSpec>,
+) -> Result<Response, ApiError> {
     check_spec(&spec)?;
     let id = WebhookId::generate(ctx.env());
     let secret = new_secret(ctx.env());
@@ -284,7 +300,8 @@ pub(super) async fn create(ctx: Ctx, ApiJson(spec): ApiJson<WebhookSpec>) -> Res
         secret: seal(&ctx, &secret).await?,
         hook: hook.clone(),
     };
-    ctx.audit(AuditEvent::object("webhook", id).after(&hook)).await?;
+    ctx.audit(AuditEvent::object("webhook", id).after(&hook))
+        .await?;
     let v = repo(&ctx)?.insert(&id.to_string(), record).await?;
     let out = WebhookWithSecret {
         etag: etag("webhook", &id.to_string(), v.revision),
@@ -321,22 +338,37 @@ pub(super) async fn replace(
     next.hook.events = spec.events;
     next.hook.min_severity = spec.min_severity;
     next.hook.enabled = spec.enabled.unwrap_or(cur.value.hook.enabled);
-    ctx.audit(AuditEvent::object("webhook", id).before(&cur.value.hook).after(&next.hook))
+    ctx.audit(
+        AuditEvent::object("webhook", id)
+            .before(&cur.value.hook)
+            .after(&next.hook),
+    )
+    .await?;
+    let v = repo(&ctx)?
+        .update(&id.to_string(), cur.revision, next)
         .await?;
-    let v = repo(&ctx)?.update(&id.to_string(), cur.revision, next).await?;
     let out = view(&v);
     Ok(tagged(StatusCode::OK, &out.etag.clone(), &out))
 }
 
-pub(super) async fn delete(ctx: Ctx, if_match: IfMatch, ApiPath(id): ApiPath<WebhookId>) -> Result<Response, ApiError> {
+pub(super) async fn delete(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(id): ApiPath<WebhookId>,
+) -> Result<Response, ApiError> {
     let cur = load(&ctx, id).await?;
     if_match.check(&etag("webhook", &id.to_string(), cur.revision))?;
-    ctx.audit(AuditEvent::object("webhook", id).before(&cur.value.hook)).await?;
+    ctx.audit(AuditEvent::object("webhook", id).before(&cur.value.hook))
+        .await?;
     repo(&ctx)?.delete(&id.to_string(), cur.revision).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-pub(super) async fn rotate(ctx: Ctx, if_match: IfMatch, ApiPath(id): ApiPath<WebhookId>) -> Result<Response, ApiError> {
+pub(super) async fn rotate(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(id): ApiPath<WebhookId>,
+) -> Result<Response, ApiError> {
     let cur = load(&ctx, id).await?;
     if_match.check(&etag("webhook", &id.to_string(), cur.revision))?;
     let secret = new_secret(ctx.env());
@@ -344,7 +376,9 @@ pub(super) async fn rotate(ctx: Ctx, if_match: IfMatch, ApiPath(id): ApiPath<Web
     next.secret = seal(&ctx, &secret).await?;
     ctx.audit(AuditEvent::object("webhook", id).action("detection.webhook.rotate_secret"))
         .await?;
-    let v = repo(&ctx)?.update(&id.to_string(), cur.revision, next).await?;
+    let v = repo(&ctx)?
+        .update(&id.to_string(), cur.revision, next)
+        .await?;
     let out = WebhookWithSecret {
         etag: etag("webhook", &id.to_string(), v.revision),
         hook: v.value.hook,
@@ -376,8 +410,12 @@ pub(super) async fn test(ctx: Ctx, ApiPath(id): ApiPath<WebhookId>) -> Result<Re
         now,
         &json!({"event": "ping", "webhook": id, "at": now}),
     );
-    ctx.audit(AuditEvent::object("webhook", id).action("detection.webhook.test").detail(json!({"delivery": delivery.id})))
-        .await?;
+    ctx.audit(
+        AuditEvent::object("webhook", id)
+            .action("detection.webhook.test")
+            .detail(json!({"delivery": delivery.id})),
+    )
+    .await?;
     ctx.port::<dyn WebhookSender>()?
         .enqueue(delivery.clone())
         .await
@@ -404,7 +442,11 @@ const MAX_HOOKS: usize = 1000;
 /// whose secret cannot be opened, or a full queue, is logged rather than failing the request.
 /// Returns the number of deliveries queued. The detection pipeline calls this with
 /// [`WebhookEvent::AlertRaised`] when it stores a new alert.
-pub async fn notify_alert(state: &crate::app::AppState, event: WebhookEvent, alert: &super::alerts::Alert) -> usize {
+pub async fn notify_alert(
+    state: &crate::app::AppState,
+    event: WebhookEvent,
+    alert: &super::alerts::Alert,
+) -> usize {
     let (Some(repo), Some(secrets), Some(sender)) = (
         state.port::<dyn Repository<WebhookRecord>>(),
         state.port::<dyn SecretBox>(),
@@ -445,7 +487,14 @@ pub async fn notify_alert(state: &crate::app::AppState, event: WebhookEvent, ale
                 continue;
             }
         };
-        let d = sign_delivery(DeliveryId::generate(state.env().as_ref()), hook, &secret, event, now, &payload);
+        let d = sign_delivery(
+            DeliveryId::generate(state.env().as_ref()),
+            hook,
+            &secret,
+            event,
+            now,
+            &payload,
+        );
         match sender.enqueue(d).await {
             Ok(()) => queued += 1,
             Err(e) => tracing::warn!(error = %e, webhook = %hook.id, "webhook delivery not queued"),

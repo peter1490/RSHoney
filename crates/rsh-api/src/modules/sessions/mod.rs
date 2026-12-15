@@ -1,31 +1,34 @@
 //! Sessions (docs/05 §2.3): search with the filter grammar over every field of the event
 //! schema, saved searches, export, session detail with transactions, capture and body download
-//! by hash through the object store.
+//! by hash through the object store, session actions ([`actions`]) and replay ([`replay`]).
 
+pub mod actions;
 pub mod model;
+pub mod objects;
+pub mod replay;
 
 use std::sync::{Arc, LazyLock};
 
 use axum::Json;
-use axum::response::{IntoResponse, Response};
-use http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
 use rsh_core::ports::ObjectStore;
 use rsh_core::ports::memory::{MemoryObjectStore, ObjectStoreLimits};
 use rsh_core::{SessionId, Sha256Digest};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::app::{ApiPath, Ctx, ListReq, Registrar};
-use crate::audit::AuditEvent;
 use crate::authz::{Access, Permission};
 use crate::contract::{ModuleInfo, ModuleStatus, Op};
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorCode};
 use crate::ids::SavedSearchId;
 use crate::list::export::ListSource;
 use crate::list::{FieldSet, ListQuery, ListSpec, NoParams, PageOut};
 use crate::modules::shared::{Resource, crud, memory_repo};
-use model::{MemorySessionStore, SessionRecord, SessionStore, SessionSummary, TransactionRecord, session_fields};
+use model::{
+    MemorySessionStore, SessionRecord, SessionStore, SessionSummary, TransactionRecord,
+    session_fields,
+};
 
 /// Module description.
 pub const MODULE: ModuleInfo = ModuleInfo {
@@ -33,7 +36,7 @@ pub const MODULE: ModuleInfo = ModuleInfo {
     title: "Sessions",
     description: "Search sessions over every field of the event schema, saved searches, export, \
                   session detail with transactions, and evidence download by hash.",
-    status: ModuleStatus::Partial,
+    status: ModuleStatus::Complete,
 };
 
 const READ: Access = Access::Permission(Permission::Read);
@@ -43,8 +46,13 @@ pub const MAX_DETAIL_TRANSACTIONS: usize = 1000;
 
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
-    r.port(|| Arc::new(MemorySessionStore::default()) as Arc<dyn SessionStore>);
-    r.port(|| Arc::new(MemoryObjectStore::new(ObjectStoreLimits::default())) as Arc<dyn ObjectStore>);
+    let sessions = r.port(|| Arc::new(MemorySessionStore::default()) as Arc<dyn SessionStore>);
+    r.port(|| {
+        Arc::new(MemoryObjectStore::new(ObjectStoreLimits::default())) as Arc<dyn ObjectStore>
+    });
+    r.port(move || {
+        Arc::new(objects::SessionObjectCatalog::new(sessions)) as Arc<dyn objects::ObjectCatalog>
+    });
     r.port(|| memory_repo::<SavedSearch>(10_000));
     r.add(
         Op::get("/api/v1/sessions", "searchSessions", READ)
@@ -72,54 +80,165 @@ pub fn register(r: &mut Registrar) {
         detail,
     );
     r.add(
-        Op::get("/api/v1/objects/{sha256}", "downloadObject", Access::Permission(Permission::Download))
-            .summary("Download a capture or a raw body by SHA-256")
-            .describe("Every download is audited. The bytes are checked against the digest before they are sent.")
-            .path_param::<Sha256Digest>("sha256", "SHA-256 of the object.")
-            .ok_media(200, "application/octet-stream", None, "The bytes.")
-            .response_header("Digest", "`sha-256=` and the base64 digest of the body.")
-            .audit_read(),
-        download,
+        Op::get(
+            "/api/v1/objects/{sha256}",
+            "downloadObject",
+            Access::Permission(Permission::Download),
+        )
+        .summary("Download a recording or a package by SHA-256")
+        .describe(
+            "Every download is audited and checked against the digest; it is served as \
+                 `application/octet-stream`, as an attachment named `<sha256>.bin`, with \
+                 `nosniff`, a Content-Security-Policy under which nothing loads or runs, and \
+                 `no-store`. Captured content (bodies and files an attacker sent, samples the \
+                 artifacts module catalogues) is never served raw (`policy_violation`): read it \
+                 as data in the session replay, or request an encrypted archive from the \
+                 artifacts module. Objects of unknown origin that look runnable or renderable \
+                 (executables, scripts, HTML, SVG, XML, PDF, WebAssembly) are refused the same \
+                 way.",
+        )
+        .path_param::<Sha256Digest>("sha256", "SHA-256 of the object.")
+        .ok_media(200, "application/octet-stream", None, "The bytes.")
+        .response_header("Digest", "`sha-256=` and the base64 digest of the body.")
+        .response_header(
+            "Content-Disposition",
+            "`attachment; filename=\"<sha256>.bin\"`.",
+        )
+        .response_header(
+            "Content-Security-Policy",
+            "Starts with `default-src 'none'`: nothing loads or runs.",
+        )
+        .error(ErrorCode::PolicyViolation)
+        .audit_read(),
+        objects::download,
     );
-    r.stub(
-        Op::post("/api/v1/sessions/{id}/actions/{action}", "runSessionAction", Access::Permission(Permission::CasesWrite))
-            .summary("Act on a session: replay in the lab, draft a detection rule, open a case, block the source, watch")
-            .path_param::<SessionId>("id", "Session identifier.")
-            .path_param::<SessionAction>("action", "Action.")
-            .ok::<serde_json::Value>(202, "Accepted."),
-    );
-    r.stub(
-        Op::get("/api/v1/sessions/{id}/replay", "getSessionReplay", READ)
-            .summary("Replay data: HTTP exchanges or the terminal stream")
-            .path_param::<SessionId>("id", "Session identifier.")
-            .ok::<serde_json::Value>(200, "Replay frames."),
-    );
+    register_actions(r);
     crud::<SavedSearch, SavedSearch>(
         r,
         "/api/v1/saved-searches",
         "/api/v1/saved-searches/{id}",
-        ["listSavedSearches", "createSavedSearch", "getSavedSearch", "replaceSavedSearch", "deleteSavedSearch"],
-        ["List saved searches", "Save a search", "Get a saved search", "Replace a saved search", "Delete a saved search"],
+        [
+            "listSavedSearches",
+            "createSavedSearch",
+            "getSavedSearch",
+            "replaceSavedSearch",
+            "deleteSavedSearch",
+        ],
+        [
+            "List saved searches",
+            "Save a search",
+            "Get a saved search",
+            "Replace a saved search",
+            "Delete a saved search",
+        ],
         Permission::Read,
         Permission::Read,
         "name",
     );
 }
 
-/// Session actions.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionAction {
-    /// Replay in the lab against the reference system.
-    ReplayInLab,
-    /// Draft a detection rule.
-    DraftRule,
-    /// Open a case.
-    OpenCase,
-    /// Block the source through the blocking feed.
-    BlockSource,
-    /// Add to a watchlist.
-    Watch,
+crate::macros::api_enum! {
+    /// Session actions.
+    pub enum SessionAction {
+        /// Replay in the lab against the reference system (`deception.manage` or `cases.write`).
+        ReplayInLab => "replay_in_lab",
+        /// Draft a detection rule from the session (`detection.write`).
+        DraftRule => "draft_rule",
+        /// Open a case with the session as evidence (`cases.write`).
+        OpenCase => "open_case",
+        /// Block the source through the blocking feed, within the guard rails (`feeds.publish`).
+        BlockSource => "block_source",
+        /// Be notified of further activity: a pin (`data.read`).
+        Watch => "watch",
+        /// End the running session (`killswitch.trigger`).
+        EndSession => "end_session",
+        /// Hand the session over to a high-interaction twin, as the decoy's twin policy allows
+        /// (`deception.manage`).
+        HandOverToTwin => "hand_over_to_twin",
+    }
+}
+
+/// Permissions that open the action route; each action then checks its own.
+const ACTION_ACCESS: Access = Access::AnyOf(&[
+    Permission::CasesWrite,
+    Permission::FeedsPublish,
+    Permission::DetectionWrite,
+    Permission::DeceptionManage,
+    Permission::KillSwitch,
+    Permission::Read,
+]);
+
+fn register_actions(r: &mut Registrar) {
+    use crate::modules::detection::routing::KnownScanner;
+    let scanners = r.port(|| memory_repo::<KnownScanner>(10_000));
+    r.port(|| memory_repo::<rsh_core::fleet::Decoy>(100_000));
+    r.port(|| memory_repo::<crate::modules::live::pins::Pin>(100_000));
+    r.port(move || {
+        Arc::new(actions::MemoryAllowList::new(scanners)) as Arc<dyn actions::AllowList>
+    });
+    r.port(|| {
+        Arc::new(actions::MemoryLabReplayQueue::default()) as Arc<dyn actions::LabReplayQueue>
+    });
+    r.port(|| Arc::new(actions::MemoryCaseOpener::default()) as Arc<dyn actions::CaseOpener>);
+    r.port(|| Arc::new(actions::MemoryBlockingFeed::default()) as Arc<dyn actions::BlockingFeed>);
+    r.port(|| {
+        Arc::new(actions::MemorySessionControl::default()) as Arc<dyn actions::SessionControl>
+    });
+    let objects = r.port(|| {
+        Arc::new(MemoryObjectStore::new(ObjectStoreLimits::default())) as Arc<dyn ObjectStore>
+    });
+    r.port(move || {
+        Arc::new(replay::MemoryReplaySource::new(objects)) as Arc<dyn replay::ReplaySource>
+    });
+    r.add(
+        Op::post(
+            "/api/v1/sessions/{id}/actions/{action}",
+            "runSessionAction",
+            ACTION_ACCESS,
+        )
+        .summary(
+            "Act on a session: lab replay, rule draft, case, block, watch, end, twin hand-over",
+        )
+        .describe(
+            "Each action needs its own permission: `replay_in_lab` deception.manage or \
+                 cases.write; `draft_rule` detection.write; `open_case` cases.write; \
+                 `block_source` feeds.publish; `watch` data.read; `end_session` killswitch.trigger; \
+                 `hand_over_to_twin` deception.manage and an enabled twin policy on the decoy. \
+                 `block_source` never blocks protected ranges, the platform's own addresses or \
+                 allow-listed sources (`policy_violation`, the detail starts with the guard-rail \
+                 code); entries are single addresses, need a reason and always expire. Each \
+                 action accepts only its own options.",
+        )
+        .path_param::<SessionId>("id", "Session identifier.")
+        .path_param::<SessionAction>("action", "Action.")
+        .body::<actions::SessionActionBody>()
+        .body_example(
+            serde_json::json!({"reason": "exploit of a known flaw", "ttl_seconds": 604800}),
+        )
+        .ok::<actions::SessionActionResult>(202, "Accepted.")
+        .errors(&[ErrorCode::PolicyViolation, ErrorCode::Conflict]),
+        actions::run,
+    );
+    r.add(
+        Op::get("/api/v1/sessions/{id}/replay", "getSessionReplay", READ)
+            .summary("Replay data: HTTP exchanges or the terminal stream")
+            .describe(
+                "Frames in order, paged with `from` and `limit`. Attacker bytes are only ever \
+                 served base64-encoded (`data_b64`, media type `application/octet-stream`), cut \
+                 at 64 KiB per frame and 4 MiB per page; the console must decode them as data and \
+                 never render them as HTML. Every read is audited.",
+            )
+            .path_param::<SessionId>("id", "Session identifier.")
+            .query::<replay::ReplayParams>()
+            .ok::<replay::SessionReplay>(200, "Replay frames.")
+            .response_header(
+                "Content-Disposition",
+                "`attachment`: never displayed inline.",
+            )
+            .response_header("Cache-Control", "`no-store`.")
+            .audit_read(),
+        replay::get,
+    );
 }
 
 /// A session with its transactions.
@@ -146,7 +265,8 @@ pub struct EvidenceLink {
     pub transaction: Option<rsh_core::TransactionId>,
     /// Digest.
     pub sha256: Sha256Digest,
-    /// Download path.
+    /// Where to read it: the recording downloads through `downloadObject`; request and
+    /// response bodies are captured content, read as data in the session replay.
     pub href: String,
 }
 
@@ -169,34 +289,49 @@ async fn search(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {
     ctx.list(req, source).await
 }
 
-fn link(kind: &str, transaction: Option<rsh_core::TransactionId>, sha: Sha256Digest) -> EvidenceLink {
+fn link(
+    kind: &str,
+    transaction: Option<rsh_core::TransactionId>,
+    sha: Sha256Digest,
+    href: String,
+) -> EvidenceLink {
     EvidenceLink {
         kind: kind.into(),
         transaction,
-        href: format!("/api/v1/objects/{}", sha.to_hex()),
+        href,
         sha256: sha,
     }
 }
 
-async fn detail(ctx: Ctx, ApiPath(id): ApiPath<SessionId>) -> Result<Json<SessionDetail>, ApiError> {
+async fn detail(
+    ctx: Ctx,
+    ApiPath(id): ApiPath<SessionId>,
+) -> Result<Json<SessionDetail>, ApiError> {
     let (record, truncated): (SessionRecord, bool) = store(&ctx)?
         .get(id, MAX_DETAIL_TRANSACTIONS)
         .await?
         .ok_or_else(|| ApiError::not_found("session"))?;
     let mut links = Vec::new();
     if let Some(c) = record.summary.capture_sha256 {
-        links.push(link("capture", None, c));
+        links.push(link(
+            "capture",
+            None,
+            c,
+            format!("/api/v1/objects/{}", c.to_hex()),
+        ));
     }
+    // Bodies are attacker bytes: never a raw download, only data in the replay.
+    let replay = format!("/api/v1/sessions/{id}/replay?kind=http");
     let transactions = record
         .transactions
         .into_iter()
         .map(|mut t| {
             t.event = t.event.redacted();
             if let Some(h) = t.request_sha256 {
-                links.push(link("request", Some(t.id), h));
+                links.push(link("request", Some(t.id), h, replay.clone()));
             }
             if let Some(h) = t.response_sha256 {
-                links.push(link("response", Some(t.id), h));
+                links.push(link("response", Some(t.id), h, replay.clone()));
             }
             t
         })
@@ -207,36 +342,6 @@ async fn detail(ctx: Ctx, ApiPath(id): ApiPath<SessionId>) -> Result<Json<Sessio
         transactions_truncated: truncated,
         links,
     }))
-}
-
-async fn download(ctx: Ctx, ApiPath(sha): ApiPath<Sha256Digest>) -> Result<Response, ApiError> {
-    let objects = ctx.port::<dyn ObjectStore>()?;
-    if !objects.exists(&sha).await.map_err(|_| ApiError::unavailable())? {
-        return Err(ApiError::not_found("object"));
-    }
-    ctx.audit(AuditEvent::object("object", sha.to_hex()).detail(json!({"sha256": sha.to_hex()})))
-        .await?;
-    let bytes = objects
-        .get(&sha)
-        .await
-        .map_err(|_| ApiError::unavailable())?
-        .ok_or_else(|| ApiError::not_found("object"))?;
-    if Sha256Digest::of(&bytes) != sha {
-        tracing::error!(sha256 = %sha, "object store returned bytes that do not match the digest");
-        return Err(ApiError::internal());
-    }
-    let mut resp = bytes.into_response();
-    let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
-    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}.bin\"", sha.to_hex())) {
-        h.insert(header::CONTENT_DISPOSITION, v);
-    }
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(sha.0);
-    if let Ok(v) = HeaderValue::from_str(&format!("sha-256={b64}")) {
-        h.insert("digest", v);
-    }
-    Ok((StatusCode::OK, resp).into_response())
 }
 
 /// A saved search (owned by its creator; visible to its owner, or to everyone when shared).
@@ -317,7 +422,10 @@ impl Resource for SavedSearch {
     fn check_change(&self, _old: &Self, _ctx: &Ctx) -> Result<(), ApiError> {
         Ok(())
     }
-    fn before_delete<'a>(_ctx: &'a Ctx, _key: &'a str) -> rsh_base::BoxFuture<'a, Result<(), ApiError>> {
+    fn before_delete<'a>(
+        _ctx: &'a Ctx,
+        _key: &'a str,
+    ) -> rsh_base::BoxFuture<'a, Result<(), ApiError>> {
         Box::pin(async { Ok(()) })
     }
 }

@@ -5,6 +5,10 @@
 //! buffer is full, events for it are dropped and counted, and it receives a `lagged` event with
 //! the count before the next event. Subscribers are capped in total and per principal, and a
 //! stream ends when the caller's credential expires.
+//!
+//! Pins ([`pins`]) let a person ask to be told when a session or an actor shows activity again.
+
+pub mod pins;
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -35,7 +39,7 @@ pub const MODULE: ModuleInfo = ModuleInfo {
     title: "Live feed",
     description: "Sessions as they happen, as server-sent events, filtered with the session \
                   filter grammar; pins for notification.",
-    status: ModuleStatus::Partial,
+    status: ModuleStatus::Complete,
 };
 
 /// What happened.
@@ -129,7 +133,10 @@ impl LiveHub {
         let mut subs = self.subs.lock();
         subs.retain(|s| !s.tx.is_closed());
         for s in subs.iter() {
-            if s.filter.as_ref().is_some_and(|f| !matches(f, session_fields(), &json)) {
+            if s.filter
+                .as_ref()
+                .is_some_and(|f| !matches(f, session_fields(), &json))
+            {
                 continue;
             }
             match s.tx.try_send(event.clone()) {
@@ -144,7 +151,11 @@ impl LiveHub {
     }
 
     /// Subscribes `principal`.
-    pub fn subscribe(self: &Arc<Self>, principal: &str, filter: Option<Filter>) -> Result<Subscription, ApiError> {
+    pub fn subscribe(
+        self: &Arc<Self>,
+        principal: &str,
+        filter: Option<Filter>,
+    ) -> Result<Subscription, ApiError> {
         let mut subs = self.subs.lock();
         subs.retain(|s| !s.tx.is_closed());
         let mine = subs.iter().filter(|s| s.principal == principal).count();
@@ -185,35 +196,68 @@ pub fn register(r: &mut Registrar) {
     let limits = r.config().stream;
     r.port(|| Arc::new(LiveHub::new(limits)));
     r.add(
-        Op::get("/api/v1/live/sessions", "streamSessions", Access::Permission(Permission::Read))
-            .summary("Live sessions (server-sent events)")
-            .describe(
-                "`text/event-stream`. Events: `session` (a `LiveEvent`), `lagged` (a `Lagged`: \
+        Op::get(
+            "/api/v1/live/sessions",
+            "streamSessions",
+            Access::Permission(Permission::Read),
+        )
+        .summary("Live sessions (server-sent events)")
+        .describe(
+            "`text/event-stream`. Events: `session` (a `LiveEvent`), `lagged` (a `Lagged`: \
                  events dropped because the client read too slowly). Comments keep the \
                  connection alive. The stream ends when the credential expires.",
-            )
-            .query::<LiveParams>()
-            .ok_media(200, "text/event-stream", Some(crate::contract::schema_of::<LiveEvent>), "The stream.")
-            .error(ErrorCode::InvalidFilter)
-            .stream(),
+        )
+        .query::<LiveParams>()
+        .ok_media(
+            200,
+            "text/event-stream",
+            Some(crate::contract::schema_of::<LiveEvent>),
+            "The stream.",
+        )
+        .error(ErrorCode::InvalidFilter)
+        .stream(),
         stream,
     );
-    r.stub(
-        Op::post("/api/v1/live/pins", "pinForNotification", Access::Permission(Permission::Read))
-            .summary("Pin a session or an actor for notification")
-            .body::<Value>()
-            .ok::<Value>(201, "The pin."),
+    r.port(|| crate::modules::shared::memory_repo::<pins::Pin>(100_000));
+    r.port(|| Arc::new(pins::MemoryPinNotifier::default()) as Arc<dyn pins::PinNotifier>);
+    crate::modules::shared::crud::<pins::Pin, pins::Pin>(
+        r,
+        "/api/v1/live/pins",
+        "/api/v1/live/pins/{id}",
+        [
+            "listPins",
+            "pinForNotification",
+            "getPin",
+            "replacePin",
+            "deletePin",
+        ],
+        [
+            "List my pins",
+            "Pin a session or an actor for notification",
+            "Get one of my pins",
+            "Replace one of my pins",
+            "Delete one of my pins",
+        ],
+        Permission::Read,
+        Permission::Read,
+        "-created_at",
     );
 }
 
-fn events(mut sub: Subscription, ends_in: Option<std::time::Duration>) -> impl Stream<Item = Result<SseEvent, Infallible>> {
+fn events(
+    mut sub: Subscription,
+    ends_in: Option<std::time::Duration>,
+) -> impl Stream<Item = Result<SseEvent, Infallible>> {
     async_stream(move |yielder| async move {
         let deadline = ends_in.map(|d| tokio::time::Instant::now() + d);
         loop {
             let lost = sub.dropped.swap(0, Ordering::Relaxed);
             if lost > 0 {
                 let data = serde_json::to_string(&Lagged { dropped: lost }).unwrap_or_default();
-                if !yielder.send(SseEvent::default().event("lagged").data(data)).await {
+                if !yielder
+                    .send(SseEvent::default().event("lagged").data(data))
+                    .await
+                {
                     return;
                 }
             }
@@ -235,7 +279,10 @@ fn events(mut sub: Subscription, ends_in: Option<std::time::Duration>) -> impl S
             };
             let Some(ev) = next else { return };
             let data = serde_json::to_string(&*ev).unwrap_or_default();
-            if !yielder.send(SseEvent::default().event("session").data(data)).await {
+            if !yielder
+                .send(SseEvent::default().event("session").data(data))
+                .await
+            {
                 return;
             }
         }
@@ -251,7 +298,10 @@ where
 {
     let (tx, rx) = mpsc::channel::<SseEvent>(1);
     tokio::spawn(f(Yielder(tx)));
-    futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (Ok(e), rx)) })
+    futures::stream::unfold(
+        rx,
+        |mut rx| async move { rx.recv().await.map(|e| (Ok(e), rx)) },
+    )
 }
 
 struct Yielder(mpsc::Sender<SseEvent>);

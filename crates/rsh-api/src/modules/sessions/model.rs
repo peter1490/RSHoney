@@ -105,7 +105,10 @@ pub type SessionStoreError = StoreError;
 /// Read side of the events store.
 pub trait SessionStore: Send + Sync + 'static {
     /// Sessions matching `query` (fields of [`session_fields`]).
-    fn search<'a>(&'a self, query: &'a ListQuery) -> BoxFuture<'a, Result<PageOut<SessionSummary>, StoreError>>;
+    fn search<'a>(
+        &'a self,
+        query: &'a ListQuery,
+    ) -> BoxFuture<'a, Result<PageOut<SessionSummary>, StoreError>>;
     /// One session with at most `max_transactions` transactions (and whether more exist).
     fn get<'a>(
         &'a self,
@@ -138,7 +141,8 @@ impl MemorySessionStore {
     /// Adds or replaces a session.
     pub fn insert(&self, record: SessionRecord) -> Result<(), StoreError> {
         let id = record.summary.id.to_string();
-        let json = serde_json::to_value(&record).map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        let json =
+            serde_json::to_value(&record).map_err(|e| StoreError::Unavailable(e.to_string()))?;
         let mut rows = self.rows.write();
         if let Some(r) = rows.iter_mut().find(|r| r.0 == id) {
             *r = (id, record, json);
@@ -153,7 +157,10 @@ impl MemorySessionStore {
 }
 
 impl SessionStore for MemorySessionStore {
-    fn search<'a>(&'a self, query: &'a ListQuery) -> BoxFuture<'a, Result<PageOut<SessionSummary>, StoreError>> {
+    fn search<'a>(
+        &'a self,
+        query: &'a ListQuery,
+    ) -> BoxFuture<'a, Result<PageOut<SessionSummary>, StoreError>> {
         Box::pin(async move {
             let rows = self.rows.read();
             let sel = select(rows.iter().map(|(id, _, j)| (id.as_str(), j)), query);
@@ -178,12 +185,17 @@ impl SessionStore for MemorySessionStore {
     ) -> BoxFuture<'a, Result<Option<(SessionRecord, bool)>, StoreError>> {
         Box::pin(async move {
             let key = id.to_string();
-            Ok(self.rows.read().iter().find(|r| r.0 == key).map(|(_, r, _)| {
-                let mut r = r.clone();
-                let more = r.transactions.len() > max_transactions;
-                r.transactions.truncate(max_transactions);
-                (r, more)
-            }))
+            Ok(self
+                .rows
+                .read()
+                .iter()
+                .find(|r| r.0 == key)
+                .map(|(_, r, _)| {
+                    let mut r = r.clone();
+                    let more = r.transactions.len() > max_transactions;
+                    r.transactions.truncate(max_transactions);
+                    (r, more)
+                }))
         })
     }
 }
@@ -197,7 +209,10 @@ fn parse<T: serde::de::DeserializeOwned>(v: &Value, p: &str) -> Option<T> {
 }
 
 /// Builds a record from events (ordered by time); fields come from the first event that has them.
-pub fn record_from_events(id: SessionId, events: Vec<(TransactionId, Event)>) -> Option<SessionRecord> {
+pub fn record_from_events(
+    id: SessionId,
+    events: Vec<(TransactionId, Event)>,
+) -> Option<SessionRecord> {
     let first = events.first()?;
     let mut summary = SessionSummary {
         id,
@@ -223,15 +238,33 @@ pub fn record_from_events(id: SessionId, events: Vec<(TransactionId, Event)>) ->
     let mut vulns = BTreeSet::new();
     for (_, e) in &events {
         let v = serde_json::to_value(e).unwrap_or(Value::Null);
-        summary.decoy_id = summary.decoy_id.take().or_else(|| s(&v, "/rshoney/decoy/id"));
-        summary.sensor_id = summary.sensor_id.take().or_else(|| s(&v, "/rshoney/sensor/id"));
+        summary.decoy_id = summary
+            .decoy_id
+            .take()
+            .or_else(|| s(&v, "/rshoney/decoy/id"));
+        summary.sensor_id = summary
+            .sensor_id
+            .take()
+            .or_else(|| s(&v, "/rshoney/sensor/id"));
         summary.source_ip = summary.source_ip.or_else(|| parse(&v, "/source/ip"));
-        summary.destination_port = summary.destination_port.or_else(|| parse(&v, "/destination/port"));
-        summary.protocol = summary.protocol.take().or_else(|| s(&v, "/network/protocol"));
-        summary.profile = summary.profile.take().or_else(|| s(&v, "/rshoney/decoy/profile"));
+        summary.destination_port = summary
+            .destination_port
+            .or_else(|| parse(&v, "/destination/port"));
+        summary.protocol = summary
+            .protocol
+            .take()
+            .or_else(|| s(&v, "/network/protocol"));
+        summary.profile = summary
+            .profile
+            .take()
+            .or_else(|| s(&v, "/rshoney/decoy/profile"));
         summary.actor_id = summary.actor_id.or_else(|| parse(&v, "/rshoney/actor/id"));
-        summary.source_class = summary.source_class.or_else(|| parse(&v, "/rshoney/attribution/source_class"));
-        summary.capture_sha256 = summary.capture_sha256.or_else(|| parse(&v, "/rshoney/capture/pcap"));
+        summary.source_class = summary
+            .source_class
+            .or_else(|| parse(&v, "/rshoney/attribution/source_class"));
+        summary.capture_sha256 = summary
+            .capture_sha256
+            .or_else(|| parse(&v, "/rshoney/capture/pcap"));
         if let Some(src) = parse::<ResponseSource>(&v, "/rshoney/response/source") {
             sources.insert(src);
         }
@@ -241,7 +274,9 @@ pub fn record_from_events(id: SessionId, events: Vec<(TransactionId, Event)>) ->
         if let Some(list) = parse::<Vec<String>>(&v, "/rshoney/attribution/vuln") {
             vulns.extend(list);
         }
-        if v.pointer("/rshoney/credential").is_some_and(|c| !c.is_null()) {
+        if v.pointer("/rshoney/credential")
+            .is_some_and(|c| !c.is_null())
+        {
             summary.credential_count = summary.credential_count.saturating_add(1);
         }
     }
@@ -257,7 +292,10 @@ pub fn record_from_events(id: SessionId, events: Vec<(TransactionId, Event)>) ->
             response_sha256: None,
         })
         .collect();
-    Some(SessionRecord { summary, transactions })
+    Some(SessionRecord {
+        summary,
+        transactions,
+    })
 }
 
 fn column_type(ty: rsh_core::event::ColumnType) -> FieldType {
@@ -292,15 +330,39 @@ pub fn session_fields() -> &'static FieldSet {
             .keyword("protocol", "/protocol", "Application protocol.")
             .sortable()
             .keyword("profile", "/profile", "Profile `name@version`.")
-            .number("transactions", "/transaction_count", "Transactions in the session.")
+            .number(
+                "transactions",
+                "/transaction_count",
+                "Transactions in the session.",
+            )
             .sortable()
-            .enumeration("response_source", "/response_sources", "Source that answered.", crate::enum_values!(ResponseSource))
-            .enumeration("stage", "/max_stage", "Furthest attack stage.", crate::enum_values!(AttackStage))
+            .enumeration(
+                "response_source",
+                "/response_sources",
+                "Source that answered.",
+                crate::enum_values!(ResponseSource),
+            )
+            .enumeration(
+                "stage",
+                "/max_stage",
+                "Furthest attack stage.",
+                crate::enum_values!(AttackStage),
+            )
             .sortable()
             .keyword("vuln", "/vulns", "Attributed vulnerability.")
-            .enumeration("source_class", "/source_class", "Source class.", crate::enum_values!(SourceClass))
+            .enumeration(
+                "source_class",
+                "/source_class",
+                "Source class.",
+                crate::enum_values!(SourceClass),
+            )
             .keyword("actor", "/actor_id", "Actor cluster.")
-            .enumeration("severity", "/severity", "Severity.", crate::enum_values!(Severity))
+            .enumeration(
+                "severity",
+                "/severity",
+                "Severity.",
+                crate::enum_values!(Severity),
+            )
             .sortable()
             .number("credentials", "/credential_count", "Credential attempts.")
             .free_text("/transactions/*/event/url/original")
@@ -310,7 +372,9 @@ pub fn session_fields() -> &'static FieldSet {
         for c in rsh_core::event::columns() {
             let name = format!("event.{}", c.source.trim_start_matches('@'));
             let pointer = format!("/transactions/*/event/{}", c.source.replace('.', "/"));
-            b = b.field(&name, column_type(c.ty), &pointer, c.description).not_exported();
+            b = b
+                .field(&name, column_type(c.ty), &pointer, c.description)
+                .not_exported();
         }
         b.build()
     });
