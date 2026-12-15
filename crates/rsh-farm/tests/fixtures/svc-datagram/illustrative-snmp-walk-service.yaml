@@ -1,0 +1,5 @@
+# UNVERIFIED — not captured from a reference system
+# Illustrative `snmp` service descriptor whose object tree is imported from a numeric walk.
+persona: illustrative-farm-router
+walk: illustrative-walk
+community_accounts: [snmp-ro]

@@ -1,0 +1,9 @@
+# UNVERIFIED — not captured from a reference system
+# Illustrative `ike` service descriptor for the farm's datagram tests.
+persona: illustrative-farm-gateway
+vendor_ids: illustrative-vendor-ids
+nat_t_ports: [4500]
+basis: synthetic
+node:
+  max_fold_delay_ms: 500
+  events: { window_ms: 1000, max_sources: 64, max_kinds_per_source: 32, max_credentials_per_source: 16, max_samples: 4, burst: 400, per_sec: 50 }
