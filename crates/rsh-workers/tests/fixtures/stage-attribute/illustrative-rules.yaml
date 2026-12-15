@@ -1,0 +1,71 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative attribution rules for the attribute stage's tests: a fictional product
+# ("ExampleGate"), fictional flaws (CVE-2099-*) and a fictional tool. They describe no real
+# vulnerability, exploit or tool and are not product content. Real rules come from lab runs
+# against reference systems (docs/06 §4, rsh-attrib SIGNATURES.md).
+version: 1
+signatures:
+  - id: illustrative-stage-hostcheck
+    title: ExampleGate host check request
+    protocol: http
+    when:
+      all:
+        - field: http.method
+          equals: POST
+        - field: http.path
+          transforms: [url_decode_all, lowercase, normalize_path]
+          equals: "/remote/hostcheck_validate"
+    yields:
+      vulns: [CVE-2099-0101]
+      product: ExampleGate
+      stage: trigger
+      techniques: [T1190]
+      confidence: 0.9
+      references: ["lab:illustrative/hostcheck"]
+
+  - id: illustrative-stage-upload-run
+    title: ExampleGate upload followed by a request to the uploaded file
+    protocol: http
+    sequence:
+      ordered: true
+      within_ms: 600000
+      steps:
+        - id: upload
+          when:
+            field: http.path
+            transforms: [url_decode_all, lowercase, normalize_path]
+            equals: "/eg-api/upload"
+        - id: run
+          when:
+            field: http.path
+            transforms: [url_decode_all, lowercase, normalize_path]
+            prefix: "/eg-uploads/"
+    yields:
+      vulns: [CVE-2099-0102]
+      product: ExampleGate
+      stage: execution
+      techniques: [T1505.003]
+      confidence: 0.9
+
+  - id: illustrative-stage-shell-command
+    title: Command typed in an interactive shell
+    protocol: ssh
+    when:
+      field: command
+      prefix: "uname"
+    yields:
+      stage: interactive
+      techniques: [T1082]
+      confidence: 0.7
+
+tools:
+  - id: illustrative-http-client
+    name: Illustrative HTTP client
+    kind: library
+    indicators:
+      - id: user-agent
+        weight: 0.6
+        when:
+          field: http.header.user-agent
+          prefix: "python-requests/"

@@ -1,0 +1,640 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative marker descriptor for the novelty stage's tests: a copy of rsh-novelty's
+# starter heuristics (descriptors/starter-heuristics.json), written as JSON, which YAML reads.
+# It is not product content; real descriptors are tuned on lab replays and analyst feedback.
+{
+ "format": "rsh-novelty/markers",
+ "version": 1,
+ "provenance": "Illustrative copy of rsh-novelty's starter heuristics, for the novelty stage's tests only. Generic attack-shape markers, NOT product facts and NOT captured from a reference system.",
+ "limits": {
+  "max_field_scan": 65536,
+  "max_total_scan": 1048576,
+  "max_decode_layers": 4,
+  "max_wrap_depth": 3,
+  "max_blob_runs": 16,
+  "max_blob_decode": 4096,
+  "max_blob_budget": 262144,
+  "min_b64_run": 16,
+  "min_hex_run": 16,
+  "max_evidence": 8,
+  "max_fields": 512
+ },
+ "traversal": {
+  "patterns": [
+   {
+    "id": "dot-dot-separator",
+    "label": "dot-dot followed by a separator",
+    "regex": "\\.\\.[/\\\\]"
+   },
+   {
+    "id": "dot-dot-parameter",
+    "label": "dot-dot with a path parameter",
+    "regex": "\\.\\.;[^/\\\\]{0,32}[/\\\\]"
+   },
+   {
+    "id": "dot-run",
+    "label": "run of three or more dots (filter bypass)",
+    "regex": "\\.{3,}[/\\\\]{1,2}"
+   },
+   {
+    "id": "trailing-dot-dot",
+    "label": "trailing dot-dot segment",
+    "regex": "[/\\\\]\\.\\.$"
+   }
+  ],
+  "strength": {
+   "base": 0.35,
+   "per_step": 0.08,
+   "step_cap": 4,
+   "encoded": 0.1,
+   "double_encoded": 0.2,
+   "overlong": 0.25,
+   "unicode": 0.2,
+   "mixed_separators": 0.1,
+   "nul_byte": 0.15
+  }
+ },
+ "serialisation": [
+  {
+   "id": "java-native",
+   "label": "Java native serialisation stream",
+   "magic_hex": [
+    "aced0005"
+   ],
+   "text": [],
+   "strength": 0.9
+  },
+  {
+   "id": "dotnet-binary",
+   "label": ".NET binary formatter stream",
+   "magic_hex": [
+    "0001000000ffffffff"
+   ],
+   "text": [],
+   "strength": 0.9
+  },
+  {
+   "id": "python-pickle-binary",
+   "label": "Python pickle (binary protocol)",
+   "magic_hex": [
+    "8002",
+    "8003",
+    "8004",
+    "8005"
+   ],
+   "text": [],
+   "strength": 0.5
+  },
+  {
+   "id": "python-pickle-text",
+   "label": "Python pickle (text protocol global)",
+   "magic_hex": [],
+   "text": [
+    "\\bc(?:os|posix|nt|subprocess|builtins|__builtin__)\\n\\w+"
+   ],
+   "strength": 0.8
+  },
+  {
+   "id": "php-serialized",
+   "label": "PHP serialised object or array",
+   "magic_hex": [],
+   "text": [
+    "\\bO:\\d{1,4}:\"[a-z_\\\\][\\w\\\\]{0,127}\":\\d{1,4}:\\{",
+    "\\ba:\\d{1,4}:\\{[is]:\\d"
+   ],
+   "strength": 0.8
+  },
+  {
+   "id": "ruby-marshal",
+   "label": "Ruby marshal stream",
+   "magic_hex": [
+    "04086f3a",
+    "04085b"
+   ],
+   "text": [],
+   "strength": 0.6
+  },
+  {
+   "id": "yaml-language-tag",
+   "label": "YAML language-specific object tag",
+   "magic_hex": [],
+   "text": [
+    "!!(?:python|ruby|java|javax|com|org|net)[/.:]",
+    "!ruby/(?:object|hash|struct)"
+   ],
+   "strength": 0.8
+  },
+  {
+   "id": "json-type-hint",
+   "label": "JSON polymorphic type hint",
+   "magic_hex": [],
+   "text": [
+    "\"(?:@type|\\$type|@class)\"\\s*:"
+   ],
+   "strength": 0.7
+  },
+  {
+   "id": "xml-object-graph",
+   "label": "XML object-graph serialisation",
+   "magic_hex": [],
+   "text": [
+    "<java\\s+version\\s*=",
+    "<object\\s+class\\s*=",
+    "<void\\s+(?:method|property)\\s*="
+   ],
+   "strength": 0.8
+  },
+  {
+   "id": "php-phar",
+   "label": "PHP archive stub",
+   "magic_hex": [],
+   "text": [
+    "__HALT_COMPILER\\s*\\(\\s*\\)"
+   ],
+   "strength": 0.7
+  },
+  {
+   "id": "gzip-blob",
+   "label": "gzip-compressed blob",
+   "magic_hex": [
+    "1f8b08"
+   ],
+   "text": [],
+   "strength": 0.3
+  },
+  {
+   "id": "zip-blob",
+   "label": "zip archive blob",
+   "magic_hex": [
+    "504b0304"
+   ],
+   "text": [],
+   "strength": 0.3
+  }
+ ],
+ "injection": [
+  {
+   "id": "shell-chain-noarg",
+   "label": "command chained after a shell separator",
+   "family": "shell",
+   "regex": "[;&|\\x60]\\s*(?:id|whoami|uname|ifconfig|hostname|pwd)(?:\\s|$|[;&|\\x60#])",
+   "strength": 0.7
+  },
+  {
+   "id": "shell-chain-arg",
+   "label": "command with arguments after a shell separator",
+   "family": "shell",
+   "regex": "(?:[;&|\\x60]|\\$\\()\\s*(?:curl|wget|sh|bash|nc|ncat|ping|sleep|busybox|chmod|python[0-9.]*|perl|powershell|cmd(?:\\.exe)?|nslookup|tftp|echo|cat|rm|base64)\\s+[^\\s=]",
+   "strength": 0.8
+  },
+  {
+   "id": "shell-pipe",
+   "label": "pipe into a shell",
+   "family": "shell",
+   "regex": "\\|\\s*(?:ba)?sh(?:\\s|$|;)",
+   "strength": 0.8
+  },
+  {
+   "id": "shell-substitution",
+   "label": "command substitution",
+   "family": "shell",
+   "regex": "\\$\\(\\s*[a-z]{2,16}(?:\\s|\\))",
+   "strength": 0.6
+  },
+  {
+   "id": "shell-backtick",
+   "label": "backtick command substitution",
+   "family": "shell",
+   "regex": "\\x60\\s*[a-z]{2,16}(?:\\s[^\\x60]{0,64})?\\x60",
+   "strength": 0.6
+  },
+  {
+   "id": "shell-ifs",
+   "label": "IFS whitespace evasion",
+   "family": "shell",
+   "regex": "\\$\\{?IFS\\}?",
+   "strength": 0.8
+  },
+  {
+   "id": "shell-redirect",
+   "label": "redirection into a writable directory",
+   "family": "shell",
+   "regex": ">\\s*/(?:tmp|dev/shm|var/tmp|var/www)/",
+   "strength": 0.6
+  },
+  {
+   "id": "template-expression",
+   "label": "template expression with operators",
+   "family": "template",
+   "regex": "\\{\\{[^}]{0,64}[.(*|\\[+][^}]{0,64}\\}\\}",
+   "strength": 0.5
+  },
+  {
+   "id": "template-statement",
+   "label": "template statement block",
+   "family": "template",
+   "regex": "\\{%[^%]{1,64}%\\}",
+   "strength": 0.5
+  },
+  {
+   "id": "template-scriptlet",
+   "label": "server-side scriptlet",
+   "family": "template",
+   "regex": "<%[=@!]?[^%]{1,64}%>",
+   "strength": 0.5
+  },
+  {
+   "id": "template-selection",
+   "label": "selection or deferred expression",
+   "family": "template",
+   "regex": "[#*]\\{[^}]{1,64}\\}",
+   "strength": 0.4
+  },
+  {
+   "id": "expression-naming-lookup",
+   "label": "naming-service lookup expression",
+   "family": "expression",
+   "regex": "\\$\\{\\s*jndi\\s*:",
+   "strength": 0.9
+  },
+  {
+   "id": "expression-nested",
+   "label": "nested lookup expression",
+   "family": "expression",
+   "regex": "\\$\\{[^}]{0,32}\\$\\{",
+   "strength": 0.7
+  },
+  {
+   "id": "expression-placeholder",
+   "label": "expression-language placeholder",
+   "family": "expression",
+   "regex": "\\$\\{[^}]{1,128}\\}",
+   "strength": 0.4
+  },
+  {
+   "id": "expression-ognl",
+   "label": "object-graph expression opener",
+   "family": "expression",
+   "regex": "%\\{\\s*\\(?\\s*#",
+   "strength": 0.8
+  },
+  {
+   "id": "expression-class-access",
+   "label": "static class access in an expression",
+   "family": "expression",
+   "regex": "#_memberAccess|@java\\.lang\\.(?:Runtime|ProcessBuilder|System)@|T\\(\\s*java\\.lang\\.",
+   "strength": 0.9
+  },
+  {
+   "id": "expression-reflection",
+   "label": "reflection or process call",
+   "family": "expression",
+   "regex": "\\.getClass\\(\\)|\\.forName\\(|class\\.module\\.classLoader|\\.getRuntime\\(\\)|\\.exec\\(",
+   "strength": 0.7
+  },
+  {
+   "id": "sql-tautology",
+   "label": "SQL tautology after a quote",
+   "family": "sql",
+   "regex": "['\"]\\s*(?:or|and)\\s+['\"]?\\w{1,16}['\"]?\\s*=\\s*['\"]?\\w{1,16}",
+   "strength": 0.6
+  },
+  {
+   "id": "sql-union",
+   "label": "UNION SELECT",
+   "family": "sql",
+   "regex": "\\bunion\\b[\\s/*()]+(?:all[\\s/*()]+)?select\\b",
+   "strength": 0.7
+  },
+  {
+   "id": "sql-time",
+   "label": "SQL time delay",
+   "family": "sql",
+   "regex": "\\b(?:sleep|pg_sleep|benchmark)\\s*\\(\\s*\\d|waitfor\\s+delay\\s+'",
+   "strength": 0.7
+  },
+  {
+   "id": "sql-comment",
+   "label": "quote closed then comment",
+   "family": "sql",
+   "regex": "'\\s*\\)?\\s*(?:--(?:\\s|$)|#|/\\*)",
+   "strength": 0.4
+  },
+  {
+   "id": "sql-stacked",
+   "label": "stacked SQL statement",
+   "family": "sql",
+   "regex": ";\\s*(?:drop\\s+table|insert\\s+into|delete\\s+from|exec(?:ute)?\\s|declare\\s+@|create\\s+(?:table|user|procedure))",
+   "strength": 0.7
+  },
+  {
+   "id": "xxe-external-entity",
+   "label": "external XML entity",
+   "family": "xxe",
+   "regex": "<!ENTITY\\s+%?\\s*[\\w.-]+\\s+(?:SYSTEM|PUBLIC)",
+   "strength": 0.8
+  },
+  {
+   "id": "xxe-internal-subset",
+   "label": "DOCTYPE with internal subset",
+   "family": "xxe",
+   "regex": "<!DOCTYPE[^>\\[]{0,128}\\[",
+   "strength": 0.4
+  },
+  {
+   "id": "ssrf-scheme",
+   "label": "unusual URL scheme",
+   "family": "ssrf",
+   "regex": "\\b(?:gopher|dict|file|jar|netdoc|phar|expect|ldap|rmi|php)://",
+   "strength": 0.6
+  },
+  {
+   "id": "ssrf-metadata",
+   "label": "cloud metadata address",
+   "family": "ssrf",
+   "regex": "169\\.254\\.169\\.254|metadata\\.google\\.internal|100\\.100\\.100\\.200",
+   "strength": 0.7
+  },
+  {
+   "id": "ssrf-loopback",
+   "label": "loopback reference",
+   "family": "ssrf",
+   "regex": "(?:^|[=/@:])(?:127\\.0\\.0\\.1|localhost|0\\.0\\.0\\.0|\\[::1?\\])(?::\\d{1,5})?(?:/|$)",
+   "strength": 0.3
+  },
+  {
+   "id": "script-markup",
+   "label": "script markup or event handler",
+   "family": "script",
+   "regex": "<script\\b|\\bon(?:error|load|mouseover|focus)\\s*=|javascript:",
+   "strength": 0.3
+  },
+  {
+   "id": "file-target-unix",
+   "label": "sensitive Unix file target",
+   "family": "file_target",
+   "regex": "(?:^|[/\\\\])etc[/\\\\](?:passwd|shadow|group|hosts)\\b|/proc/self/(?:environ|cmdline|maps|fd)",
+   "strength": 0.6
+  },
+  {
+   "id": "file-target-windows",
+   "label": "sensitive Windows file target",
+   "family": "file_target",
+   "regex": "(?:^|[/\\\\])(?:windows[/\\\\]win\\.ini|boot\\.ini|windows[/\\\\]system32[/\\\\])",
+   "strength": 0.6
+  },
+  {
+   "id": "crlf-header",
+   "label": "line break followed by a header (CRLF injection)",
+   "family": "crlf",
+   "regex": "\\r?\\n[a-z0-9-]{2,32}\\s*:",
+   "strength": 0.6
+  }
+ ],
+ "encoding": {
+  "unreserved_min": 3,
+  "html_entity_min": 3,
+  "escape_min": 4,
+  "patterns": [
+   {
+    "id": "utf7-markup",
+    "label": "UTF-7 encoded markup",
+    "regex": "\\+AD[wx4]-|\\+ACI-|\\+ACc-"
+   }
+  ],
+  "strength": {
+   "double_encoded": 0.45,
+   "deep_encoded": 0.25,
+   "overlong_utf8": 0.5,
+   "u_escape": 0.35,
+   "unicode_lookalike": 0.35,
+   "needless_percent": 0.25,
+   "invalid_percent": 0.15,
+   "html_entities": 0.2,
+   "escape_sequences": 0.2,
+   "wrapped_blob": 0.2,
+   "pattern": 0.3
+  }
+ },
+ "headers": {
+  "hop_by_hop": [
+   "connection",
+   "keep-alive",
+   "proxy-authenticate",
+   "proxy-authorization",
+   "te",
+   "trailer",
+   "transfer-encoding",
+   "upgrade",
+   "proxy-connection",
+   "close"
+  ],
+  "sensitive_end_to_end": [
+   "authorization",
+   "cookie",
+   "host",
+   "content-length",
+   "x-forwarded-for",
+   "x-forwarded-host",
+   "x-real-ip",
+   "x-forwarded-proto"
+  ],
+  "singleton": [
+   "host",
+   "content-length",
+   "transfer-encoding",
+   "content-type",
+   "authorization",
+   "connection"
+  ],
+  "content_length": "content-length",
+  "transfer_encoding": "transfer-encoding",
+  "chunked": "chunked",
+  "max_count": 100,
+  "strength": {
+   "duplicate_singleton": 0.4,
+   "conflicting_content_length": 0.8,
+   "content_length_and_transfer_encoding": 0.7,
+   "obfuscated_transfer_encoding": 0.8,
+   "non_numeric_content_length": 0.5,
+   "connection_lists_sensitive": 0.6,
+   "connection_lists_unknown": 0.2,
+   "too_many_headers": 0.3,
+   "illegal_header_name_char": 0.5,
+   "control_char_in_header_value": 0.5,
+   "whitespace_before_colon": 0.6,
+   "obs_fold": 0.5,
+   "malformed_header_line": 0.4,
+   "empty_header_name": 0.4
+  }
+ },
+ "lengths": {
+  "request_line": 8192,
+  "path": 2048,
+  "path_segment": 255,
+  "query_value": 2048,
+  "header_value": 4096,
+  "body": 1048576,
+  "raw": 65536,
+  "z_threshold": 4.0,
+  "min_samples": 30,
+  "min_outlier_len": 64
+ },
+ "binary": {
+  "min_len": 16,
+  "control_share": 0.05,
+  "high_share": 0.3,
+  "entropy_bits": 7.0,
+  "text_protocols": [
+   "http",
+   "smtp",
+   "lmtp",
+   "ftp",
+   "pop3",
+   "imap",
+   "sip",
+   "irc",
+   "redis",
+   "memcached"
+  ]
+ },
+ "protocol": {
+  "known_methods": [
+   "GET",
+   "HEAD",
+   "POST",
+   "PUT",
+   "DELETE",
+   "OPTIONS",
+   "PATCH",
+   "TRACE",
+   "CONNECT",
+   "PROPFIND",
+   "PROPPATCH",
+   "MKCOL",
+   "COPY",
+   "MOVE",
+   "LOCK",
+   "UNLOCK",
+   "REPORT",
+   "SEARCH"
+  ],
+  "anomaly_strength": {
+   "leading_empty_lines": 0.2,
+   "bare_lf": 0.3,
+   "bare_cr": 0.5,
+   "no_line_terminator": 0.3,
+   "unterminated_headers": 0.2,
+   "extra_request_line_tokens": 0.5,
+   "tab_in_request_line": 0.4,
+   "missing_version": 0.4,
+   "unusual_version": 0.4,
+   "unusual_method": 0.4,
+   "empty_target": 0.3,
+   "relative_target": 0.4,
+   "absolute_form_target": 0.2,
+   "fragment_in_target": 0.3,
+   "nul_byte": 0.6,
+   "headers_truncated": 0.4,
+   "query_truncated": 0.3
+  },
+  "unknown_method": 0.3,
+  "trailing_request": 0.6,
+  "max_text_line": 4096,
+  "long_text_line": 0.4,
+  "nul_in_text": 0.5
+ },
+ "follow_up": {
+  "file_extensions": [
+   "php",
+   "phtml",
+   "php5",
+   "jsp",
+   "jspx",
+   "asp",
+   "aspx",
+   "ashx",
+   "asmx",
+   "cfm",
+   "cgi",
+   "pl",
+   "py",
+   "sh",
+   "war",
+   "jar",
+   "txt",
+   "html",
+   "htm",
+   "js",
+   "xml",
+   "conf",
+   "cfg",
+   "log",
+   "bin",
+   "elf",
+   "exe",
+   "dll",
+   "so",
+   "ps1",
+   "bat"
+  ],
+  "account_params": [
+   "user",
+   "username",
+   "user_name",
+   "login",
+   "name",
+   "account",
+   "uid",
+   "email",
+   "newuser",
+   "new_user"
+  ],
+  "account_commands": [
+   "(?:useradd|adduser)\\s+(?:-[a-z]+\\s+\\S+\\s+)*([a-z_][a-z0-9_.-]{2,31})",
+   "net\\s+user\\s+([a-z0-9_.-]{3,32})\\s+\\S+\\s+/add"
+  ],
+  "common_tokens": [
+   "index.php",
+   "index.html",
+   "index.htm",
+   "index.jsp",
+   "default.aspx",
+   "login",
+   "logout",
+   "admin",
+   "api",
+   "static",
+   "assets",
+   "images",
+   "img",
+   "css",
+   "js",
+   "favicon.ico",
+   "robots.txt",
+   "sitemap.xml",
+   "home",
+   "main",
+   "user",
+   "users",
+   "test",
+   "null",
+   "true",
+   "false",
+   "http",
+   "https",
+   "www",
+   "html",
+   "json",
+   "data",
+   "config",
+   "root",
+   "guest",
+   "default",
+   "localhost"
+  ],
+  "min_token_len": 4,
+  "max_tokens_per_request": 16
+ }
+}

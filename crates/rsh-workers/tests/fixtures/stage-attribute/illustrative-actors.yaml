@@ -1,0 +1,12 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative known actors for the attribute stage's tests: generated identifiers and
+# documentation networks (RFC 5737). They name no real actor.
+version: 1
+actors:
+  - id: act_01m9s8qrs0e4hs4d2pf2dbsqqg
+    confidence: 0.6
+    cidrs: ["203.0.113.0/24"]
+  - id: act_01m9s8qrs0e2nrzvebn63pags1
+    confidence: 0.9
+    cidrs: ["203.0.113.77"]

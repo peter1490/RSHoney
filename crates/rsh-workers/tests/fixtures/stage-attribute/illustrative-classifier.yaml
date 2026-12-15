@@ -1,0 +1,12 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative source-classifier lists and thresholds for the attribute stage's tests. The
+# networks are documentation ranges (RFC 5737); the thresholds are not calibrated.
+research_scanners:
+  cidrs: ["192.0.2.0/24"]
+own_tooling:
+  cidrs: ["198.51.100.250/32"]
+high_volume_requests: 50
+many_targets: 5
+few_targets: 1
+interactive_min_commands: 2
