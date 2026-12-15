@@ -1,0 +1,15 @@
+# Persona B. Fictional organisation used for variant "b" of the web references
+# (nginx, Apache httpd, WordPress). Differs from persona A in every identity fact
+# and in the length of most of them, so length-dependent fields show up too.
+persona: kestrel
+organisation: Kestrel Analytics SAS
+short_name: Kestrel Analytics
+domain: kestrel.test
+web_host: portal.kestrel.test
+admin_email: it-ops@kestrel.test
+city: Lyon
+country: FR
+phone: "+33 4 72 00 18 64"
+content_mtime_utc: "2025-11-02T17:05:41Z"   # lab_stamp_tree 202511021705.41
+certificates:
+  www: { cn: portal.kestrel.test, san: [portal.kestrel.test, www.kestrel.test] }

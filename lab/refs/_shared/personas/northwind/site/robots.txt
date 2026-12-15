@@ -1,0 +1,3 @@
+User-agent: *
+Disallow: /downloads/
+Sitemap: https://www.northwind-trading.example/sitemap.xml

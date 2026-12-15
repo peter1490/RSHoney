@@ -1,0 +1,48 @@
+# Lab target (openldap-2.6.10, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh openldap-2.6.10; see lab/refs/openldap-2.6.10/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: openldap-2.6.10
+variant: A
+description: "openldap 2.6.10, persona northwind (ldap.northwind-trading.example)"
+product:
+  name: openldap
+  version: "2.6.10"
+  package: "slapd 2.6.10+dfsg-1, ldap-utils 2.6.10+dfsg-1"
+  image: "rshlab/openldap:2.6.10-dfsg-1 (local build, lab/refs/openldap-2.6.10/Dockerfile)"
+  base_image: debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  apt_snapshot: "snapshot.debian.org 20261123T000000Z"
+  os: "Debian GNU/Linux 13.8 (trixie), container"
+  tls_library: "OpenSSL (libssl.so.3, libssl3t64 3.5.9-1~deb13u1)"
+  config: "Debian postinst cn=config (mdb, ACL: userPassword auth only, rest readable anonymously) + TLS cert paths"
+  deployment:
+    compose: lab/refs/openldap-2.6.10/compose.yaml
+    service: ldap
+    network: rshlab-openldap-2-6-10_lab
+    published_via: "socat gateway; the server sees every client as the gateway address"
+    internal_ldap: ldap:389
+    internal_ldaps: ldap:636
+    certificate_file: lab/out/certs/northwind/ldap/cert.pem
+host: ldap.northwind-trading.example
+services:
+  ldap: { host: "127.0.0.1", port: 18180, sni: ldap.northwind-trading.example }
+  ldaps: { host: "127.0.0.1", port: 18181, sni: ldap.northwind-trading.example }
+facts:
+  hostname: nwt-ldap01
+  fqdn: nwt-ldap01.northwind-trading.example
+  domain: northwind-trading.example
+  service_name: ldap.northwind-trading.example
+  organisation: "Northwind Trading Ltd"
+  base_dn: "dc=northwind-trading,dc=example"
+  root_dn: "cn=admin,dc=northwind-trading,dc=example"
+  domain_components: [northwind-trading, example]
+  users: [jsmith, mlopez, dpatel, svc-backup]
+  user_names: ["John Smith", "Maria Lopez", "Dev Patel"]
+  user_mails:
+    - john.smith@northwind-trading.example
+    - maria.lopez@northwind-trading.example
+    - dev.patel@northwind-trading.example
+  groups: [staff, it-admins]
+  ous: [people, groups, services]
+  tls: { cn: ldap.northwind-trading.example, o: "Northwind Trading Ltd", l: London, c: GB }
+  addresses: { server: "10.231.13.10", client_seen_by_server: "10.231.13.2" }

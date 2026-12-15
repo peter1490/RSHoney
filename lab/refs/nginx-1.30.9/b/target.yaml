@@ -1,0 +1,55 @@
+# Lab target (nginx-1.30.9, variant B) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh nginx-1.30.9; see lab/refs/nginx-1.30.9/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: nginx-1.30.9
+variant: B
+description: "nginx 1.30.9, persona kestrel (portal.kestrel.test)"
+product:
+  name: nginx
+  version: "1.30.9"
+  server_header: nginx/1.30.9
+  image: nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+  os: "Alpine Linux 3.24.4, container"
+  tls_library: "OpenSSL 3.5.10 (nginx built with 3.5.9)"
+  config: "image nginx.conf + lab/refs/nginx-1.30.9/conf/default.conf.template (server_tokens on, http2 on 443, autoindex on /downloads/)"
+  alpn: [h2, http/1.1]
+  deployment:
+    compose: lab/refs/nginx-1.30.9/compose.yaml
+    service: web-b
+    network: rshlab-nginx-1-30-9_lab
+    internal_http: web-b:80
+    internal_https: web-b:443
+    certificate_file: lab/out/certs/kestrel/www/cert.pem
+    content_dir: lab/refs/_shared/personas/kestrel/site
+    published_via: "socat gateway; the server sees every client as the gateway address"
+host: portal.kestrel.test
+services:
+  http: { host: "127.0.0.1", port: 18010 }
+  https: { host: "127.0.0.1", port: 18011, sni: portal.kestrel.test }
+facts:
+  hostname: lnx-prod-web-7
+  fqdn: lnx-prod-web-7.kestrel.test
+  domain: kestrel.test
+  server_names: [portal.kestrel.test, www.kestrel.test]
+  site_title: "Kestrel Analytics"
+  tagline: "Customer portal for logistics telemetry and reporting"
+  organisation: "Kestrel Analytics SAS"
+  admin_email: it-ops@kestrel.test
+  phone: "+33 4 72 00 18 64"
+  city: Lyon
+  addresses: { server: "10.231.1.11", client_seen_by_server: "10.231.1.2" }
+  tls:
+    cn: portal.kestrel.test
+    san: [portal.kestrel.test, www.kestrel.test]
+    o: "Kestrel Analytics SAS"
+    l: Lyon
+    c: FR
+  content_mtime:
+    iso: "2025-11-02T17:05:41Z"
+    http_date: "Sun, 02 Nov 2025 17:05:41 GMT"
+    epoch: "1762103141"
+    epoch_hex: "69078f65"
+    epoch_us_hex: "6429f9bc6e340"
+    nginx_autoindex: "02-Nov-2025 17:05"
+    apache_autoindex: "2025-11-02 17:05"

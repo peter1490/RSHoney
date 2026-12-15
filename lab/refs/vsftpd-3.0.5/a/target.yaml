@@ -1,0 +1,45 @@
+# Lab target (vsftpd-3.0.5, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh vsftpd-3.0.5; see lab/refs/vsftpd-3.0.5/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: vsftpd-3.0.5
+variant: A
+description: "vsftpd 3.0.5, persona northwind (ftp.northwind-trading.example)"
+product:
+  name: vsftpd
+  version: "3.0.5"
+  package: "vsftpd 3.0.5-0.2, ssl-cert 1.1.3"
+  banner: "220 (vsFTPd 3.0.5)"
+  image: "rshlab/vsftpd:3.0.5-0.2 (local build, lab/refs/vsftpd-3.0.5/Dockerfile)"
+  base_image: debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  apt_snapshot: "snapshot.debian.org 20261123T000000Z"
+  os: "Debian GNU/Linux 13.8 (trixie), container"
+  tls_library: "OpenSSL 3.5.9 (libssl3t64 3.5.9-1~deb13u1)"
+  config: "Debian stock vsftpd.conf + listen=YES, listen_ipv6=NO, ssl_enable=YES, pasv 18141-18144 with pasv_address=127.0.0.1, isolate/seccomp off"
+  deployment:
+    compose: lab/refs/vsftpd-3.0.5/compose.yaml
+    service: ftp
+    network: rshlab-vsftpd-3-0-5_lab
+    published_via: "socat gateway; the server sees every client as the gateway address"
+    internal_ftp: ftp:21
+    note: "PASV inside the lab network points at 127.0.0.1; use EPSV there"
+    certificate_file: lab/out/certs/northwind/ftp/cert.pem
+host: ftp.northwind-trading.example
+services:
+  ftp: { host: "127.0.0.1", port: 18140, sni: ftp.northwind-trading.example }
+  ftp-data-1: { host: "127.0.0.1", port: 18141 }
+  ftp-data-2: { host: "127.0.0.1", port: 18142 }
+  ftp-data-3: { host: "127.0.0.1", port: 18143 }
+  ftp-data-4: { host: "127.0.0.1", port: 18144 }
+facts:
+  hostname: nwt-ftp01
+  fqdn: nwt-ftp01.northwind-trading.example
+  domain: northwind-trading.example
+  service_name: ftp.northwind-trading.example
+  organisation: "Northwind Trading Ltd"
+  users: [jsmith, upload]
+  files: [reports, stock-2026-02.csv, README.txt, incoming]
+  files_mtime: { iso: "2026-02-27T16:42:10Z", ls: "Feb 27  2026", mdtm: "20260227164210" }
+  pasv_reply_address: "127,0,0,1"
+  tls: { cn: ftp.northwind-trading.example, o: "Northwind Trading Ltd", l: London, c: GB }
+  addresses: { server: "10.231.9.10", client_seen_by_server: "10.231.9.2" }

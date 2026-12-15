@@ -1,0 +1,32 @@
+# Lab target (postgres-18.7, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh postgres-18.7; see lab/refs/postgres-18.7/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: postgres-18.7
+variant: A
+description: "postgresql 18.7, persona northwind (db02.northwind-trading.example)"
+product:
+  name: postgresql
+  version: "18.7"
+  image: postgres:18.7-alpine3.25@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+  os: "Alpine Linux 3.25, container"
+  config: "image defaults: listen_addresses '*', pg_hba 'host all all all scram-sha-256', ssl off"
+  deployment:
+    compose: lab/refs/postgres-18.7/compose.yaml
+    service: db
+    network: rshlab-postgres-18-7_lab
+    published_via: "socat gateway; the server sees every client as the gateway address"
+    internal_postgres: db:5432
+    init_sql: lab/refs/postgres-18.7/initdb/10-northwind.sql
+host: db02.northwind-trading.example
+services:
+  postgres: { host: "127.0.0.1", port: 18160 }
+facts:
+  hostname: nwt-db02
+  fqdn: nwt-db02.northwind-trading.example
+  domain: northwind-trading.example
+  service_name: db02.northwind-trading.example
+  organisation: "Northwind Trading Ltd"
+  databases: [northwind, postgres]
+  roles: [postgres, reporting]
+  addresses: { server: "10.231.11.10", client_seen_by_server: "10.231.11.2" }

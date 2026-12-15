@@ -1,0 +1,19 @@
+# Persona A. Fictional organisation used for variant "a" of every reference and
+# for the single-instance references. Instance-level facts (host names, ports,
+# product versions) live in each lab/refs/<ref>/<variant>/target.yaml.
+persona: northwind
+organisation: Northwind Trading Ltd
+short_name: Northwind Trading
+domain: northwind-trading.example
+web_host: www.northwind-trading.example
+admin_email: webmaster@northwind-trading.example
+city: London
+country: GB
+phone: "+44 20 7946 0321"
+content_mtime_utc: "2026-03-14T09:26:53Z"   # lab_stamp_tree 202603140926.53
+certificates:            # lab/out/certs/northwind/<name>/ (generated once, kept)
+  www: { cn: www.northwind-trading.example, san: [www.northwind-trading.example, northwind-trading.example] }
+  mail: { cn: mail.northwind-trading.example, san: [mail.northwind-trading.example, smtp.northwind-trading.example] }
+  ftp: { cn: ftp.northwind-trading.example, san: [ftp.northwind-trading.example] }
+  ldap: { cn: ldap.northwind-trading.example, san: [ldap.northwind-trading.example] }
+  db: { cn: db.northwind-trading.example, san: [db.northwind-trading.example] }

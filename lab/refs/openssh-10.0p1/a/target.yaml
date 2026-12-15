@@ -1,0 +1,37 @@
+# Lab target (openssh-10.0p1, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh openssh-10.0p1; see lab/refs/openssh-10.0p1/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: openssh-10.0p1
+variant: A
+description: "openssh 10.0p1, persona northwind (bastion.northwind-trading.example)"
+product:
+  name: openssh
+  version: "10.0p1"
+  package: "openssh-server 1:10.0p1-7+deb13u4"
+  banner: "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4"
+  image: "rshlab/openssh:10.0p1-7-deb13u4 (local build, lab/refs/openssh-10.0p1/Dockerfile)"
+  base_image: debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  apt_snapshot: "snapshot.debian.org 20261123T000000Z"
+  os: "Debian GNU/Linux 13.8 (trixie), container"
+  crypto_library: "OpenSSL 3.5.9 (libssl3t64 3.5.9-1~deb13u1)"
+  config: "Debian stock sshd_config (UsePAM yes, KbdInteractiveAuthentication no, password and publickey auth)"
+  deployment:
+    compose: lab/refs/openssh-10.0p1/compose.yaml
+    service: ssh
+    network: rshlab-openssh-10-0p1_lab
+    published_via: "socat gateway; the server sees every client as the gateway address"
+    internal_ssh: ssh:22
+    host_keys: "lab/out/keys/northwind/ssh/ (generated once, kept; fingerprints.txt)"
+host: bastion.northwind-trading.example
+services:
+  ssh: { host: "127.0.0.1", port: 18120 }
+facts:
+  hostname: nwt-bastion01
+  fqdn: nwt-bastion01.northwind-trading.example
+  domain: northwind-trading.example
+  service_name: bastion.northwind-trading.example
+  organisation: "Northwind Trading Ltd"
+  users: [jsmith, mlopez, deploy]
+  user_gecos: ["John Smith", "Maria Lopez", Deployment]
+  addresses: { server: "10.231.7.10", client_seen_by_server: "10.231.7.2" }

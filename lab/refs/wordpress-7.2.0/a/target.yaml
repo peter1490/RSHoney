@@ -1,0 +1,93 @@
+# Lab target (wordpress-7.2.0, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh wordpress-7.2.0; see lab/refs/wordpress-7.2.0/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: wordpress-7.2.0
+variant: A
+description: "WordPress 7.2.0 on Debian 13 Apache/mod_php/MariaDB, persona northwind (https://www.northwind-trading.example)"
+product:
+  name: wordpress
+  version: "7.2.0"
+  core_archive: "wordpress-7.2.tar.gz (sha256 in lab/refs/_shared/wordpress/artifacts.lock)"
+  stack: "Apache 2.4.71 (Debian) + mod_php 8.4.28 + MariaDB 11.8.9, Debian 13"
+  server_header: "Apache/2.4.71 (Debian)"
+  image: "rshlab/wordpress-lamp:deb13-apache2.4.71-php8.4.28-mariadb11.8.9 (local build, lab/refs/_shared/wordpress/Dockerfile)"
+  base_image: debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  apt_snapshot: "snapshot.debian.org 20261123T000000Z"
+  theme: "astra 4.14.4 (active); twenty* themes bundled with core"
+  plugins_active: ["contact-form-7 6.2.6", "wordpress-seo (Yoast SEO) 29.1", "classic-editor 1.7.0"]
+  plugins_inactive: ["akismet (bundled)", "hello-dolly (bundled)"]
+  permalinks: "/%year%/%monthnum%/%postname%/"
+  deployment:
+    compose: lab/refs/wordpress-7.2.0/compose.yaml
+    service: wp-a
+    network: rshlab-wordpress-7-2-0_lab
+    internal_http: wp-a:80
+    internal_https: wp-a:443
+    certificate_file: lab/out/certs/northwind/www/cert.pem
+    persona_file: lab/refs/_shared/wordpress/personas/northwind.sh
+    published_via: "socat gateway; the server sees every client as the gateway address"
+host: www.northwind-trading.example
+services:
+  http: { host: "127.0.0.1", port: 18080 }
+  https: { host: "127.0.0.1", port: 18081, sni: www.northwind-trading.example }
+facts:
+  hostname: nwt-wp01
+  fqdn: nwt-wp01.northwind-trading.example
+  domain: northwind-trading.example
+  server_name: www.northwind-trading.example
+  site_url: https://www.northwind-trading.example
+  site_title: "Northwind Trading"
+  tagline: "Wholesale coffee, tea and dry goods since 1998"
+  organisation: "Northwind Trading Ltd"
+  admin_email: webmaster@northwind-trading.example
+  admin_login: nwt_admin
+  admin_display_name: "Northwind Web Team"
+  timezone: Europe/London
+  addresses: { server: "10.231.5.10", client_seen_by_server: "10.231.5.2" }
+  tls:
+    cn: www.northwind-trading.example
+    san: [www.northwind-trading.example, northwind-trading.example]
+    o: "Northwind Trading Ltd"
+    l: London
+    c: GB
+  users:
+    logins: [jsmith, mlopez, dpatel, ewright, newsletter]
+    display_names: ["John Smith", "Maria Lopez", "Dev Patel", "Emma Wright", Newsletter]
+    emails:
+      - john.smith@northwind-trading.example
+      - maria.lopez@northwind-trading.example
+      - dev.patel@northwind-trading.example
+      - emma.wright@northwind-trading.example
+      - newsletter@northwind-trading.example
+  categories: [News, Coffee, Tea, Logistics]
+  category_slugs: [news, coffee, tea, logistics]
+  post_titles:
+    - "Welcome to our new website"
+    - "Brazilian harvest update"
+    - "First flush teas now in stock"
+    - "Our new warehouse in Tilbury"
+    - "Spring price list"
+    - "Meet us at the London Coffee Festival"
+    - "Next-day delivery across the UK"
+    - "Sencha from Shizuoka"
+  post_slugs:
+    - welcome-to-our-new-website
+    - brazilian-harvest-update
+    - first-flush-teas-now-in-stock
+    - our-new-warehouse-in-tilbury
+    - spring-price-list
+    - meet-us-at-the-london-coffee-festival
+    - next-day-delivery-across-the-uk
+    - sencha-from-shizuoka
+  post_dates:
+    - "2019-04-02 10:15:00"
+    - "2020-11-17 14:40:00"
+    - "2021-06-08 09:05:00"
+    - "2022-09-21 16:20:00"
+    - "2023-03-14 08:50:00"
+    - "2024-01-30 12:00:00"
+    - "2025-07-07 07:45:00"
+    - "2026-02-24 11:30:00"
+  page_titles: ["About us", Contact]
+  page_slugs: [about, contact]

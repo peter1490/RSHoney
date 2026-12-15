@@ -1,0 +1,46 @@
+# Lab target (postfix-3.10.13, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh postfix-3.10.13; see lab/refs/postfix-3.10.13/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: postfix-3.10.13
+variant: A
+description: "postfix 3.10.13, persona northwind (mail.northwind-trading.example)"
+product:
+  name: postfix
+  version: "3.10.13"
+  package: "postfix 3.10.13-0+deb13u1, ssl-cert 1.1.3"
+  banner: "220 mail.northwind-trading.example ESMTP Postfix (Debian)"
+  image: "rshlab/postfix:3.10.13-0-deb13u1 (local build, lab/refs/postfix-3.10.13/Dockerfile)"
+  base_image: debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  apt_snapshot: "snapshot.debian.org 20261123T000000Z"
+  os: "Debian GNU/Linux 13.8 (trixie), container"
+  tls_library: "OpenSSL 3.5.9 (libssl3t64 3.5.9-1~deb13u1)"
+  config: "Debian postinst main.cf (Internet Site, compatibility_level 3.9) + myhostname, mydestination, TLS cert paths, inet_protocols=ipv4; no SASL"
+  deployment:
+    compose: lab/refs/postfix-3.10.13/compose.yaml
+    service: mail
+    network: rshlab-postfix-3-10-13_lab
+    published_via: "socat gateway; the server sees every client as the gateway address"
+    internal_smtp: mail:25
+    certificate_file: lab/out/certs/northwind/mail/cert.pem
+host: mail.northwind-trading.example
+services:
+  smtp: { host: "127.0.0.1", port: 18130, sni: mail.northwind-trading.example }
+facts:
+  hostname: mail
+  fqdn: mail.northwind-trading.example
+  domain: northwind-trading.example
+  service_name: mail.northwind-trading.example
+  organisation: "Northwind Trading Ltd"
+  myhostname: mail.northwind-trading.example
+  mail_domain: northwind-trading.example
+  local_users: [jsmith, mlopez]
+  aliases: [postmaster, root, info, sales, abuse]
+  client_name_seen_by_server: rshlab-postfix-3-10-13-gateway-1.rshlab-postfix-3-10-13_lab
+  tls:
+    cn: mail.northwind-trading.example
+    san: [mail.northwind-trading.example, smtp.northwind-trading.example]
+    o: "Northwind Trading Ltd"
+    l: London
+    c: GB
+  addresses: { server: "10.231.8.10", client_seen_by_server: "10.231.8.2" }

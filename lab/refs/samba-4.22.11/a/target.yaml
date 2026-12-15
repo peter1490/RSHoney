@@ -1,0 +1,43 @@
+# Lab target (samba-4.22.11, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh samba-4.22.11; see lab/refs/samba-4.22.11/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: samba-4.22.11
+variant: A
+description: "samba 4.22.11, persona northwind (fs01.northwind-trading.example)"
+product:
+  name: samba
+  version: "4.22.11"
+  package: "samba 2:4.22.11+dfsg-0+deb13u1"
+  version_string: "4.22.11-Debian-4.22.11+dfsg-0+deb13u1"
+  image: "rshlab/samba:4.22.11-dfsg-0-deb13u1 (local build, lab/refs/samba-4.22.11/Dockerfile)"
+  base_image: debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  apt_snapshot: "snapshot.debian.org 20261123T000000Z"
+  os: "Debian GNU/Linux 13.8 (trixie), container"
+  config: "Debian stock smb.conf (standalone server, map to guest = bad user) + workgroup, netbios name, [public] and [finance]; smbd only"
+  server_guid: "random, created at first start of each bring-up"
+  deployment:
+    compose: lab/refs/samba-4.22.11/compose.yaml
+    service: smb
+    network: rshlab-samba-4-22-11_lab
+    published_via: "socat gateway; the server sees every client as the gateway address"
+    internal_smb: smb:445
+    internal_netbios_ssn: smb:139
+host: fs01.northwind-trading.example
+services:
+  smb: { host: "127.0.0.1", port: 18190 }
+  netbios-ssn: { host: "127.0.0.1", port: 18191 }
+facts:
+  hostname: nwt-fs01
+  fqdn: nwt-fs01.northwind-trading.example
+  domain: northwind-trading.example
+  service_name: fs01.northwind-trading.example
+  organisation: "Northwind Trading Ltd"
+  netbios_name: NWT-FS01
+  workgroup: NORTHWIND
+  server_string: "Samba 4.22.11-Debian-4.22.11+dfsg-0+deb13u1"
+  shares: [public, finance, homes, "print$"]
+  share_comments: ["Public documents", "Finance department"]
+  users: [jsmith, mlopez]
+  files_mtime: "2026-03-02T08:15:00Z"
+  addresses: { server: "10.231.14.10", client_seen_by_server: "10.231.14.2" }

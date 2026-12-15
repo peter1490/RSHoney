@@ -1,0 +1,73 @@
+# Lab reference: Redis 8.12.2, official image redis:8.12.2-alpine, started with
+# the image's default command (no configuration file, no password; the
+# official image builds with protected mode off), as typically exposed.
+# A one-shot "seed" container writes a few keys of the persona.
+#
+# Instance a (persona northwind): cache  10.231.12.10
+# Published on 127.0.0.1 only, through the gateway:
+#   18170 -> cache:6379   redis (RESP)
+# Network "lab" is internal (no egress). Start with lab/up.sh redis-8.12.2.
+name: rshlab-redis-8-12-2
+
+x-redis-image: &redis-image redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+
+services:
+  cache:
+    image: *redis-image
+    restart: "no"
+    hostname: nwt-cache01
+    domainname: northwind-trading.example
+    networks:
+      lab:
+        ipv4_address: 10.231.12.10
+        aliases: [cache01.northwind-trading.example]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s
+
+  seed:
+    image: *redis-image
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        redis-cli -h cache <<'CMDS'
+        SET session:3f9c2b1e7d4a "uid=1004;role=sales;exp=1781395200"
+        SET config:maintenance "off"
+        HSET user:1001 name "John Smith" email "john.smith@northwind-trading.example" dept "purchasing"
+        HSET user:1002 name "Maria Lopez" email "maria.lopez@northwind-trading.example" dept "sales"
+        LPUSH queue:invoices "INV-2026-0312" "INV-2026-0313"
+        SADD feature:flags "new-checkout" "uk-next-day"
+        CMDS
+    networks: [lab]
+    depends_on:
+      cache: { condition: service_healthy }
+
+  gateway:
+    image: alpine/socat:1.8.1.3@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
+    entrypoint: ["/bin/sh", "/forward.sh"]
+    restart: "no"
+    environment:
+      FORWARDS: "18170=cache:6379"
+    volumes:
+      - ../_shared/gateway/forward.sh:/forward.sh:ro
+    ports:
+      - "127.0.0.1:18170:18170"
+    networks:
+      lab:
+        ipv4_address: 10.231.12.2
+      edge: {}
+    depends_on:
+      cache: { condition: service_healthy }
+      seed: { condition: service_completed_successfully }
+
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{ subnet: 10.231.12.0/24 }]
+  edge: {}

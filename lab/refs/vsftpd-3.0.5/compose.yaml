@@ -1,0 +1,56 @@
+# Lab reference: vsftpd 3.0.5 as packaged by Debian 13 (vsftpd 3.0.5-0.2), built
+# locally from a digest-pinned debian:trixie-slim and the Debian snapshot archive
+# of 2026-11-23 (see Dockerfile).
+#
+# Instance a (persona northwind): ftp  10.231.9.10
+# Published on 127.0.0.1 only, through the gateway:
+#   18140       -> ftp:21            control (AUTH TLS offered)
+#   18141-18144 -> ftp:18141-18144   passive data (PASV answers 127,0,0,1)
+# Network "lab" is internal (no egress). Start with lab/up.sh vsftpd-3.0.5.
+name: rshlab-vsftpd-3-0-5
+
+services:
+  ftp:
+    build: .
+    image: rshlab/vsftpd:3.0.5-0.2
+    restart: "no"
+    init: true            # vsftpd segfaulted as PID 1 after an FTPS session; a real host runs it under init
+    hostname: nwt-ftp01
+    domainname: northwind-trading.example
+    volumes:
+      - ../../out/certs/northwind/ftp:/etc/vsftpd/tls:ro
+    networks:
+      lab:
+        ipv4_address: 10.231.9.10
+        aliases: [ftp.northwind-trading.example]
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/21 && read -t 5 l <&3 && [[ $$l == 220* ]] && printf 'QUIT\\r\\n' >&3"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+
+  gateway:
+    image: alpine/socat:1.8.1.3@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
+    entrypoint: ["/bin/sh", "/forward.sh"]
+    restart: "no"
+    environment:
+      FORWARDS: "18140=ftp:21 18141=ftp:18141 18142=ftp:18142 18143=ftp:18143 18144=ftp:18144"
+    volumes:
+      - ../_shared/gateway/forward.sh:/forward.sh:ro
+    ports:
+      - "127.0.0.1:18140-18144:18140-18144"
+    networks:
+      lab:
+        ipv4_address: 10.231.9.2
+      edge: {}
+    depends_on:
+      ftp: { condition: service_healthy }
+
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{ subnet: 10.231.9.0/24 }]
+  edge: {}

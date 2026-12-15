@@ -1,0 +1,8 @@
+# TLS for ldaps:// and StartTLS; files are mounted at run time from lab/out/certs.
+dn: cn=config
+changetype: modify
+replace: olcTLSCertificateFile
+olcTLSCertificateFile: /etc/ldap/tls/cert.pem
+-
+replace: olcTLSCertificateKeyFile
+olcTLSCertificateKeyFile: /etc/ldap/tls/key.pem

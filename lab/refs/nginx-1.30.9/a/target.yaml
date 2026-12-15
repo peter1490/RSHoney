@@ -1,0 +1,55 @@
+# Lab target (nginx-1.30.9, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh nginx-1.30.9; see lab/refs/nginx-1.30.9/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: nginx-1.30.9
+variant: A
+description: "nginx 1.30.9, persona northwind (www.northwind-trading.example)"
+product:
+  name: nginx
+  version: "1.30.9"
+  server_header: nginx/1.30.9
+  image: nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+  os: "Alpine Linux 3.24.4, container"
+  tls_library: "OpenSSL 3.5.10 (nginx built with 3.5.9)"
+  config: "image nginx.conf + lab/refs/nginx-1.30.9/conf/default.conf.template (server_tokens on, http2 on 443, autoindex on /downloads/)"
+  alpn: [h2, http/1.1]
+  deployment:
+    compose: lab/refs/nginx-1.30.9/compose.yaml
+    service: web-a
+    network: rshlab-nginx-1-30-9_lab
+    internal_http: web-a:80
+    internal_https: web-a:443
+    certificate_file: lab/out/certs/northwind/www/cert.pem
+    content_dir: lab/refs/_shared/personas/northwind/site
+    published_via: "socat gateway; the server sees every client as the gateway address"
+host: www.northwind-trading.example
+services:
+  http: { host: "127.0.0.1", port: 18000 }
+  https: { host: "127.0.0.1", port: 18001, sni: www.northwind-trading.example }
+facts:
+  hostname: nwt-web01
+  fqdn: nwt-web01.northwind-trading.example
+  domain: northwind-trading.example
+  server_names: [www.northwind-trading.example, northwind-trading.example]
+  site_title: "Northwind Trading"
+  tagline: "Wholesale coffee, tea and dry goods since 1998"
+  organisation: "Northwind Trading Ltd"
+  admin_email: webmaster@northwind-trading.example
+  phone: "+44 20 7946 0321"
+  city: London
+  addresses: { server: "10.231.1.10", client_seen_by_server: "10.231.1.2" }
+  tls:
+    cn: www.northwind-trading.example
+    san: [www.northwind-trading.example, northwind-trading.example]
+    o: "Northwind Trading Ltd"
+    l: London
+    c: GB
+  content_mtime:
+    iso: "2026-03-14T09:26:53Z"
+    http_date: "Sat, 14 Mar 2026 09:26:53 GMT"
+    epoch: "1773480413"
+    epoch_hex: "69b529dd"
+    epoch_us_hex: "64cf896087140"
+    nginx_autoindex: "14-Mar-2026 09:26"
+    apache_autoindex: "2026-03-14 09:26"
