@@ -1,13 +1,59 @@
 [package]
 name = "rsh-edge"
-description = "RSHoney: rsh-edge"
+description = "RSHoney: edge sensor (layer-3 WireGuard forwarder for decoy addresses) and farm-side tunnel hub"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "rsh-edge"
+path = "src/main.rs"
+
+[features]
+default = ["control-pull"]
+## Pull of a signed desired-state document over HTTPS (reqwest + rustls with the ring provider).
+control-pull = ["dep:reqwest", "dep:rustls", "dep:webpki-roots"]
+## Extra subcommands used only by the Docker integration test (crafting client, echo hub,
+## supervisor, nftables audit). Never enable in a production build.
+test-tools = []
+
 [dependencies]
+rsh-base = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+# Crate-specific. Pure Rust (ring aside, which boringtun requires), permissive licences.
+# WireGuard: Cloudflare's boringtun, BSD-3-Clause, driven sans-IO through `noise::Tunn`.
+boringtun = { version = "0.7.1", default-features = false }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }
+ipnet = { version = "2.12", features = ["serde"] }
+zeroize = "1.9"
+reqwest = { workspace = true, optional = true, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = { version = "1.0", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+caps = "0.5.6"
+libc = "0.2.191"
+nix = { version = "0.32", features = ["socket", "net", "user", "process", "signal", "fs", "uio"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }
 
 [lints]
 workspace = true
