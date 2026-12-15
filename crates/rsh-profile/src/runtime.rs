@@ -279,6 +279,22 @@ impl Runtime {
         let mut exact: HashMap<(usize, Vec<u8>, Vec<u8>), Vec<usize>> = HashMap::new();
         let mut parametric = vec![Vec::new(); c.layers.len()];
         let mut class = vec![Vec::new(); c.layers.len()];
+        // Targets rendered from facts (`exact_rendered`): no request, no state.
+        let ids = ScopeIds {
+            decoy: config.decoy_id.clone(),
+            profile: bundle.id().to_owned(),
+            ..ScopeIds::default()
+        };
+        let render_env = RenderEnv {
+            env: deps.env.as_ref(),
+            facts: &config.facts,
+            vars: &c.vars,
+            encoders: &c.encoders,
+            honeytokens: &c.honeytokens,
+            honeytoken_source: None,
+            limits: &c.limits,
+        };
+        let mut unrendered = Vec::new();
         for i in order {
             let r = &c.routes[i];
             match &r.key {
@@ -286,6 +302,18 @@ impl Runtime {
                     .entry((r.layer, method.clone(), target.clone()))
                     .or_default()
                     .push(i),
+                RouteKey::ExactRendered { method, target } => {
+                    match RenderCtx::new(render_env, &ids).render(target) {
+                        Ok(t) => exact
+                            .entry((r.layer, method.clone(), t))
+                            .or_default()
+                            .push(i),
+                        Err(e) => unrendered.push((
+                            format!("target of route `{}` ({e})", r.id),
+                            crate::error::Location::default(),
+                        )),
+                    }
+                }
                 RouteKey::Parametric { .. } => {
                     if let Some(v) = parametric.get_mut(r.layer) {
                         v.push(i);
@@ -297,6 +325,9 @@ impl Runtime {
                     }
                 }
             }
+        }
+        if !unrendered.is_empty() {
+            return Err(InstantiateError::MissingFacts(unrendered));
         }
         Ok(Runtime {
             decoy_id: config.decoy_id,

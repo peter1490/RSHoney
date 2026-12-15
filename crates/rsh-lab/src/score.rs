@@ -253,9 +253,14 @@ mod tests {
                 candidate_median_us: 1,
                 ks_d: Some(0.1),
                 p_value: Some(0.9),
+                test: "ks-exact".into(),
+                p_adjusted: Some(0.9),
+                min_p: None,
+                critical_d: None,
                 passed: timing,
             }],
             timing_passed: timing,
+            timing_procedure: None,
         }
     }
 

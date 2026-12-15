@@ -292,3 +292,104 @@ fn report_roundtrips_as_json() {
     assert_eq!(back, r);
     assert_eq!(back.schema, DIFF_SCHEMA);
 }
+
+fn spread(base: u64, n: usize) -> Vec<u64> {
+    (0..n as u64).map(|i| base + i * 7).collect()
+}
+
+#[test]
+fn timing_family_is_trimmed_by_sample_size() {
+    let opts = DiffOptions::default();
+    let mut r = BTreeMap::new();
+    let mut c = BTreeMap::new();
+    // 3 vs 3: smallest p 0.1, can never reach the class level — omnibus only.
+    r.insert("small".to_owned(), spread(100, 3));
+    c.insert("small".to_owned(), spread(10_000, 3));
+    // 10 vs 10, same distribution: tested, passes.
+    r.insert("same".to_owned(), spread(500, 10));
+    c.insert("same".to_owned(), spread(500, 10));
+    let (classes, passed, proc_) = timing_family(&r, &c, &opts);
+    let proc_ = proc_.unwrap();
+    assert_eq!(proc_.method, "holm");
+    assert_eq!(proc_.classes_tested, 1);
+    assert_eq!(proc_.classes_untested, 1);
+    // One class plus the omnibus test.
+    assert_eq!(proc_.family, 2);
+    let small = classes.iter().find(|t| t.class == "small").unwrap();
+    assert_eq!(small.passed, None);
+    assert!(small.test.contains("not in the family"), "{}", small.test);
+    let same = classes.iter().find(|t| t.class == "same").unwrap();
+    assert_eq!(same.passed, Some(true));
+    assert_eq!(same.test, "ks-exact");
+    assert!(same.critical_d.is_some());
+    // The 3-vs-3 stratum is fully separated, but alone it cannot carry the omnibus test
+    // against an identical 10-vs-10 stratum.
+    assert_eq!(passed, Some(true), "{proc_:#?}");
+}
+
+#[test]
+fn timing_family_fails_a_shifted_class_and_a_diffuse_shift() {
+    let opts = DiffOptions::default();
+    // One clearly shifted 10-vs-10 class among identical ones fails alone.
+    let mut r = BTreeMap::new();
+    let mut c = BTreeMap::new();
+    for i in 0..20u64 {
+        r.insert(format!("k{i:02}"), spread(1000 + i, 10));
+        c.insert(format!("k{i:02}"), spread(1000 + i, 10));
+    }
+    c.insert("k07".to_owned(), spread(5000, 10));
+    let (classes, passed, _) = timing_family(&r, &c, &opts);
+    assert_eq!(passed, Some(false));
+    let k7 = classes.iter().find(|t| t.class == "k07").unwrap();
+    assert_eq!(k7.passed, Some(false));
+    assert!(k7.p_adjusted.unwrap() <= opts.timing_alpha);
+    assert_eq!(
+        classes.iter().filter(|t| t.passed == Some(false)).count(),
+        1
+    );
+    // A small shift in every 5-vs-5 class: no class can fail alone, the omnibus test does.
+    let mut r = BTreeMap::new();
+    let mut c = BTreeMap::new();
+    for i in 0..60u64 {
+        r.insert(format!("s{i:02}"), vec![100, 110, 120, 130, 140]);
+        c.insert(format!("s{i:02}"), vec![112, 122, 132, 142, 152]);
+    }
+    let (classes, passed, proc_) = timing_family(&r, &c, &opts);
+    let proc_ = proc_.unwrap();
+    assert_eq!(proc_.classes_tested, 0);
+    assert!(classes.iter().all(|t| t.passed.is_none()));
+    let om = proc_.omnibus.unwrap();
+    assert!(!om.passed, "{om:#?}");
+    assert!(om.superiority > 0.5);
+    assert_eq!(passed, Some(false));
+}
+
+#[test]
+fn timing_family_holds_its_level_on_identical_distributions() {
+    // Many identically distributed classes drawn from one deterministic generator: the
+    // family-wise procedure must not fail any of them.
+    let opts = DiffOptions::default();
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut draw = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        800 + state % 400
+    };
+    let mut r = BTreeMap::new();
+    let mut c = BTreeMap::new();
+    for i in 0..100 {
+        r.insert(
+            format!("c{i:03}"),
+            (0..10).map(|_| draw()).collect::<Vec<_>>(),
+        );
+        c.insert(
+            format!("c{i:03}"),
+            (0..10).map(|_| draw()).collect::<Vec<_>>(),
+        );
+    }
+    let (_, passed, proc_) = timing_family(&r, &c, &opts);
+    let proc_ = proc_.unwrap();
+    assert_eq!(proc_.family, 101);
+    assert_eq!(passed, Some(true), "{:#?}", proc_.omnibus);
+}

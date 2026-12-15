@@ -1270,6 +1270,11 @@ pub fn route_key(r: &RouteSpec) -> String {
             String::from_utf8_lossy(e.method.as_bytes()),
             String::from_utf8_lossy(e.target.as_bytes())
         ),
+        MatchSpec::ExactRendered(e) => format!(
+            "{} {}",
+            String::from_utf8_lossy(e.method.as_bytes()),
+            yaml(&e.target).trim()
+        ),
         MatchSpec::Parametric(p) => format!(
             "{:?} {}",
             p.method

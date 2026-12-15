@@ -679,8 +679,9 @@ pub(crate) async fn generalise(
                 })
                 .collect();
             let method = match &cands[g[0].1].key {
-                KeyPlan::Exact { method, .. } => method.clone(),
-                KeyPlan::Param { method, .. } => method.clone(),
+                KeyPlan::Exact { method, .. }
+                | KeyPlan::Rendered { method, .. }
+                | KeyPlan::Param { method, .. } => method.clone(),
             };
             let p0 = &probes[g[0].0];
             let rid = ident(&format!("param.{}.{}", p0.set, pattern.replace('/', "_")));

@@ -1123,3 +1123,75 @@ fn respond_future_is_send_and_runtime_is_sync() {
     let text = h.runtime.render_text("motd", &text_req);
     assert_send(&text);
 }
+
+// --- Targets rendered from persona facts ---------------------------------------------------------
+
+const RENDERED_ROUTE: &str = r#"
+  - id: absolute-root
+    layer: webserver
+    match: { exact_rendered: { method: GET, target: "http://${fact.host.name}/" } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Length, "0"]
+"#;
+
+fn with_rendered_route(route: &str) -> String {
+    let routes = std::fs::read_to_string(fixture_dir().join("routes/webserver.yaml"))
+        .expect("fixture readable");
+    format!("{}\n{route}", routes.trim_end())
+}
+
+#[tokio::test]
+async fn exact_rendered_targets_are_built_from_facts() {
+    let routes = with_rendered_route(RENDERED_ROUTE);
+    let bundle = load_edited(&[("routes/webserver.yaml", Some(&routes))]);
+    let h = Harness::build(bundle, &[], 7);
+    // The fact `host.name` is `gw-edge-01`: the target is indexed as rendered.
+    let p = h.answer(&get("http://gw-edge-01/")).await;
+    assert_eq!(p.annotations.route_id, "absolute-root");
+    assert_eq!(p.annotations.tier, MatchTier::Exact);
+    // Any other authority is not this route.
+    match h.send(&get("http://gw-edge-02/")).await {
+        Outcome::Answer(p) => assert_ne!(p.annotations.route_id, "absolute-root"),
+        Outcome::Miss(_) => {}
+    }
+    // The literal template is never a target.
+    match h.send(&get("http://${fact.host.name}/")).await {
+        Outcome::Answer(p) => assert_ne!(p.annotations.route_id, "absolute-root"),
+        Outcome::Miss(_) => {}
+    }
+}
+
+#[tokio::test]
+async fn exact_rendered_targets_read_facts_only() {
+    for (target, needle) in [
+        ("http://${server_name}/", "exact_rendered.target"),
+        ("http://${req.header.host}/", "exact_rendered.target"),
+    ] {
+        let route = RENDERED_ROUTE.replace("http://${fact.host.name}/", target);
+        let routes = with_rendered_route(&route);
+        let err = load_error(&[("routes/webserver.yaml", Some(&routes))]);
+        assert!(err.to_string().contains(needle), "{target}: {err}");
+    }
+    // A fact the decoy lacks is refused at instantiation.
+    let routes = with_rendered_route(&RENDERED_ROUTE.replace("host.name", "host.fqdn"));
+    let bundle = load_edited(&[("routes/webserver.yaml", Some(&routes))]);
+    let env: Arc<dyn Env> = Arc::new(TestEnv::new(T0, 1));
+    let deps = RuntimeDeps::new(env.clone(), Arc::new(MemoryStateStore::new(env, 100)));
+    let cfg = DecoyConfig {
+        decoy_id: "d".into(),
+        facts: facts(),
+        enabled_packs: vec![],
+        state_ttls: Default::default(),
+    };
+    match Runtime::new(bundle, cfg, deps) {
+        Err(InstantiateError::MissingFacts(list)) => {
+            assert!(
+                list.iter().any(|(p, _)| p.contains("host.fqdn")),
+                "{list:?}"
+            );
+        }
+        other => panic!("expected missing facts, got {other:?}"),
+    }
+}

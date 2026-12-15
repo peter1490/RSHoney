@@ -6,16 +6,19 @@ use std::ops::Range;
 use indexmap::IndexMap;
 use rsh_http::ConnPolicy;
 use rsh_profile::ByteLit;
+use rsh_profile::TemplateSource;
 use rsh_profile::spec::{
-    BytesMatchSpec, ConditionSpec, ConnectionSpec, ExactMatchSpec, FieldCondSpec, FieldFromSpec,
-    MatchSpec, ParametricMatchSpec, VariableSpec,
+    BytesMatchSpec, ConditionSpec, ConnectionSpec, ExactMatchSpec, ExactRenderedMatchSpec,
+    FieldCondSpec, FieldFromSpec, MatchSpec, ParametricMatchSpec, VariableSpec,
 };
 
 use crate::analysis::model::{Analysis, FieldClass, IssueKind, ProbeModel, StateSource};
 use crate::capture::model::{Dir, ExpansionRecord, OutcomeKind, Party, ProbeRun};
 use crate::capture::view::{CaptureMeta, Captures, RunView};
 use crate::compiler::emit::{Emitted, FieldExpr, emit};
-use crate::compiler::generate::{FactNeed, GenInput, Generated, Namer, Place, RunReq, generate};
+use crate::compiler::generate::{
+    CANONICAL_HOST_FACT, FactNeed, GenInput, Generated, Namer, Place, RunReq, generate,
+};
 use crate::compiler::ir::{MsgIr, instantiate};
 use crate::compiler::request::{ExchangeView, send_bounds, split_exchanges};
 use crate::corpus::TransportKind;
@@ -66,6 +69,15 @@ pub enum KeyPlan {
         method: Vec<u8>,
         target: Vec<u8>,
     },
+    /// The request-target held `{{target.host}}` (absolute-form or authority-form): an exact
+    /// key whose target is rendered from the `canonical_host` fact when the profile is
+    /// instantiated. `parts` are literal bytes (`Some`) and host positions (`None`); `host` is
+    /// the reference's value (illustrative persona).
+    Rendered {
+        method: Vec<u8>,
+        parts: Vec<Option<Vec<u8>>>,
+        host: String,
+    },
     /// The request-target held placeholders: a parametric route constrained to the
     /// placeholders' alphabets and lengths.
     Param {
@@ -83,6 +95,15 @@ impl KeyPlan {
             KeyPlan::Exact { method, target } => {
                 format!("exact {} {}", hex::encode(method), hex::encode(target))
             }
+            KeyPlan::Rendered { method, parts, .. } => format!(
+                "rendered {} {}",
+                hex::encode(method),
+                parts
+                    .iter()
+                    .map(|p| p.as_ref().map_or_else(|| "{host}".to_owned(), hex::encode))
+                    .collect::<Vec<_>>()
+                    .join(".")
+            ),
             KeyPlan::Param {
                 method,
                 path,
@@ -102,8 +123,20 @@ impl KeyPlan {
     /// `exact` or `parametric`.
     pub fn tier(&self) -> &'static str {
         match self {
-            KeyPlan::Exact { .. } => "exact",
+            KeyPlan::Exact { .. } | KeyPlan::Rendered { .. } => "exact",
             KeyPlan::Param { .. } => "parametric",
+        }
+    }
+
+    /// Persona facts the key reads, with the reference's value.
+    pub fn facts(&self) -> Vec<FactNeed> {
+        match self {
+            KeyPlan::Rendered { host, .. } => vec![FactNeed {
+                path: CANONICAL_HOST_FACT.into(),
+                value: serde_json::Value::from(host.clone()),
+                note: "host name the reference names without reading it from the request".into(),
+            }],
+            _ => Vec::new(),
         }
     }
 
@@ -114,6 +147,13 @@ impl KeyPlan {
                 MatchSpec::Exact(ExactMatchSpec {
                     method: ByteLit(method.clone()),
                     target: ByteLit(target.clone()),
+                }),
+                Vec::new(),
+            ),
+            KeyPlan::Rendered { method, parts, .. } => (
+                MatchSpec::ExactRendered(ExactRenderedMatchSpec {
+                    method: ByteLit(method.clone()),
+                    target: rendered_target(parts),
                 }),
                 Vec::new(),
             ),
@@ -283,6 +323,76 @@ fn target_expansions<'r>(
     Ok(out)
 }
 
+/// Template of a rendered target: literal parts as bytes (no interpolation), host positions as
+/// `${fact.canonical_host}`.
+pub fn rendered_target(parts: &[Option<Vec<u8>>]) -> TemplateSource {
+    TemplateSource::Parts(
+        parts
+            .iter()
+            .map(|p| match p {
+                Some(b) => TemplateSource::Bytes(b.clone()),
+                None => TemplateSource::Text(format!("${{fact.{CANONICAL_HOST_FACT}}}")),
+            })
+            .collect(),
+    )
+}
+
+/// The rendered key of a target whose only placeholders are `{{target.host}}`, or `None` when
+/// it holds another placeholder.
+fn rendered_key(
+    runs: &[&RunView],
+    exchanges: &[Vec<ExchangeView>],
+    k: usize,
+    exps0: &[(Range<usize>, &ExpansionRecord)],
+    target0: &[u8],
+    method: &[u8],
+) -> Result<Option<KeyPlan>, String> {
+    if exps0.iter().any(|(_, x)| x.expr != "target.host") {
+        return Ok(None);
+    }
+    let mut parts: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut pos = 0usize;
+    let mut host: Option<Vec<u8>> = None;
+    for (r, _) in exps0 {
+        if r.start > pos {
+            parts.push(Some(target0.get(pos..r.start).unwrap_or(&[]).to_vec()));
+        }
+        parts.push(None);
+        let v = target0.get(r.clone()).unwrap_or(&[]).to_vec();
+        if host.as_ref().is_some_and(|h| *h != v) {
+            return Err("{{target.host}} has two values in one request-target".into());
+        }
+        host = Some(v);
+        pos = r.end;
+    }
+    if pos < target0.len() {
+        parts.push(Some(target0.get(pos..).unwrap_or(&[]).to_vec()));
+    }
+    let Some(host) = host else { return Ok(None) };
+    // Every run sends the same method and the same target around the same host.
+    for (r, ex) in runs.iter().zip(exchanges) {
+        let Some(e) = ex.get(k) else {
+            return Err(format!("run {} has fewer requests", r.run.run));
+        };
+        let mut rebuilt = Vec::new();
+        for p in &parts {
+            rebuilt.extend_from_slice(p.as_deref().unwrap_or(&host));
+        }
+        if e.view.method.as_ref() != method || e.view.target.as_ref() != rebuilt.as_slice() {
+            return Err(format!(
+                "request {k} differs between runs around {{{{target.host}}}} (run {})",
+                r.run.run
+            ));
+        }
+    }
+    let host = String::from_utf8(host).map_err(|_| "target host value is not text".to_owned())?;
+    Ok(Some(KeyPlan::Rendered {
+        method: method.to_vec(),
+        parts,
+        host,
+    }))
+}
+
 fn build_key(
     runs: &[&RunView],
     exchanges: &[Vec<ExchangeView>],
@@ -294,6 +404,9 @@ fn build_key(
     let exps0 = target_expansions(r0, e0)?;
     let method = e0.view.method.to_vec();
     let target0 = e0.view.target.to_vec();
+    if let Some(key) = rendered_key(runs, exchanges, k, &exps0, &target0, &method)? {
+        return Ok(key);
+    }
     if exps0.is_empty() {
         for (r, ex) in runs.iter().zip(exchanges) {
             let Some(e) = ex.get(k) else {
@@ -791,7 +904,7 @@ pub async fn cands_of(
                     .iter()
                     .filter_map(|pp| pp.values.get(ri).map(|v| (pp.name.clone(), v.clone())))
                     .collect(),
-                KeyPlan::Exact { .. } => Vec::new(),
+                KeyPlan::Exact { .. } | KeyPlan::Rendered { .. } => Vec::new(),
             })
             .collect();
         let reqs: Vec<RunReq<'_>> = p
@@ -811,7 +924,7 @@ pub async fn cands_of(
         let mut exprs: HashMap<String, FieldExpr> = HashMap::new();
         let mut vars = IndexMap::new();
         let mut profile_vars = Vec::new();
-        let mut facts = Vec::new();
+        let mut facts = key.facts();
         let mut ok = true;
         if let Some(m) = msg {
             for part in m.parts() {

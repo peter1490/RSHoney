@@ -968,6 +968,10 @@ pub struct RouteFileSpec {
 pub enum MatchSpec {
     /// Raw method and raw request-target, byte for byte.
     Exact(ExactMatchSpec),
+    /// Raw method and a request-target rendered once per decoy from persona facts
+    /// (`${fact.*}` with filters, nothing request-dependent), then matched byte for byte like
+    /// `exact`. For targets that hold the decoy's own name (`http://<host>/`, `<host>:80`).
+    ExactRendered(ExactRenderedMatchSpec),
     /// Path pattern with `{name}` segments and an optional trailing `{name*}`.
     Parametric(ParametricMatchSpec),
     /// A rule over a family of requests, selected by `when`.
@@ -980,6 +984,15 @@ pub enum MatchSpec {
 pub struct ExactMatchSpec {
     pub method: ByteLit,
     pub target: ByteLit,
+}
+
+/// Exact key whose target is rendered from persona facts when the profile is instantiated.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExactRenderedMatchSpec {
+    pub method: ByteLit,
+    /// Template of the request-target: literals and `${fact.<path>}` expressions only.
+    pub target: TemplateSource,
 }
 
 /// Parametric key.

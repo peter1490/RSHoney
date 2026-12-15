@@ -215,30 +215,7 @@ pub fn diff_markdown(d: &DiffReport) -> String {
             o.push('\n');
         }
     }
-    let _ = writeln!(o, "## Timing per route class (two-sample KS)\n");
-    let _ = writeln!(
-        o,
-        "| Class | n ref | n cand | median ref µs | median cand µs | D | p | Result |"
-    );
-    let _ = writeln!(o, "|---|---|---|---|---|---|---|---|");
-    for t in &d.timing {
-        let _ = writeln!(
-            o,
-            "| {} | {} | {} | {} | {} | {} | {} | {} |",
-            md(&t.class),
-            t.reference_n,
-            t.candidate_n,
-            t.reference_median_us,
-            t.candidate_median_us,
-            t.ks_d.map_or_else(|| "–".into(), |x| format!("{x:.3}")),
-            t.p_value.map_or_else(|| "–".into(), |x| format!("{x:.4}")),
-            match t.passed {
-                Some(true) => "pass",
-                Some(false) => "FAIL",
-                None => "not enough samples",
-            }
-        );
-    }
+    timing_markdown(&mut o, d);
     let _ = writeln!(o, "\n## All probes\n");
     for p in &d.probes {
         let _ = writeln!(
@@ -251,6 +228,81 @@ pub fn diff_markdown(d: &DiffReport) -> String {
         );
     }
     o
+}
+
+/// The timing section of a diff report: the procedure, the omnibus test, then one row per
+/// route class with what was tested and with how many samples.
+fn timing_markdown(o: &mut String, d: &DiffReport) {
+    let _ = writeln!(o, "## Timing per route class\n");
+    if let Some(tp) = &d.timing_procedure {
+        let _ = writeln!(
+            o,
+            "Procedure: {} step-down over a family of {} tests ({} classes tested alone; {} \
+             covered by the omnibus test only, having fewer than {} samples on a side or a \
+             smallest attainable p above Tarone's level {:.2e}{}), family-wise false-alarm \
+             rate at most {}.\n",
+            tp.method,
+            tp.family,
+            tp.classes_tested,
+            tp.classes_untested,
+            tp.min_samples,
+            tp.class_level,
+            if tp.omnibus.is_some() {
+                ", plus one stratified omnibus test"
+            } else {
+                ""
+            },
+            tp.alpha
+        );
+        if let Some(om) = &tp.omnibus {
+            let _ = writeln!(
+                o,
+                "Omnibus ({}, {} strata): z = {:.3}, p = {:.4}, Holm-adjusted p = {:.4}, \
+                 P(candidate slower) = {:.3}; detects |P − ½| ≥ {:.3} with 80 % power — {}\n",
+                om.test,
+                om.strata,
+                om.z,
+                om.p_value,
+                om.p_adjusted,
+                om.superiority,
+                om.detectable_shift,
+                if om.passed { "pass" } else { "FAIL" }
+            );
+        }
+    }
+    let _ = writeln!(
+        o,
+        "| Class | n ref | n cand | median ref µs | median cand µs | test | D | critical D | p | Holm p | Result |"
+    );
+    let _ = writeln!(o, "|---|---|---|---|---|---|---|---|---|---|---|");
+    let num =
+        |x: Option<f64>, prec: usize| x.map_or_else(|| "–".to_owned(), |v| format!("{v:.prec$}"));
+    let pval = |x: Option<f64>| x.map_or_else(|| "–".to_owned(), |v| format!("{v:.3e}"));
+    for t in &d.timing {
+        let _ = writeln!(
+            o,
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            md(&t.class),
+            t.reference_n,
+            t.candidate_n,
+            t.reference_median_us,
+            t.candidate_median_us,
+            if t.test.is_empty() {
+                "–"
+            } else {
+                t.test.as_str()
+            },
+            num(t.ks_d, 3),
+            num(t.critical_d, 3),
+            pval(t.p_value),
+            pval(t.p_adjusted),
+            match t.passed {
+                Some(true) => "pass",
+                Some(false) => "FAIL",
+                None => "omnibus only",
+            }
+        );
+    }
 }
 
 /// Tool-parity report.

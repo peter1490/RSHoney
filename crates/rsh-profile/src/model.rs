@@ -112,6 +112,11 @@ pub(crate) enum RouteKey {
         method: Vec<u8>,
         target: Vec<u8>,
     },
+    /// Exact key whose target is rendered from the decoy's facts at instantiation.
+    ExactRendered {
+        method: Vec<u8>,
+        target: Template,
+    },
     Parametric {
         method: Option<BytesMatcher>,
         pattern: PathPattern,
