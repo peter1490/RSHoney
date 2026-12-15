@@ -1,33 +1,412 @@
-//! The `ssh` service. Placeholder: it claims no protocol until the service is written, so
-//! `ssh` surfaces stay closed (see `SERVICES.md`).
+//! The `ssh` service: the rsh-proto-ssh engine attached to the farm node.
+//!
+//! A decoy surface with protocol `ssh` serves full sessions: the persona's identification
+//! and key exchange, password and keyboard-interactive login against the persona's honey
+//! accounts, then shell, exec and (refused) subsystem channels run by the command line of
+//! [`shell`] over the actor's filesystem of [`actorfs`]. Everything the service loads is
+//! named by its descriptor (`ssh/<profile name>`, see [`descriptor`]); host keys are
+//! generated once per decoy and kept in the node's state directory ([`hostkeys`]).
+//! Telemetry goes through [`telemetry`]. The `telnet` service shares the command line,
+//! filesystem and telemetry modules from here. See `README.md` in this directory.
+
+pub(crate) mod actorfs;
+pub(crate) mod descriptor;
+pub(crate) mod hostkeys;
+pub(crate) mod shell;
+pub(crate) mod telemetry;
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use rsh_base::Transport;
+use rsh_base::{AuthPolicy, BoxFuture, ConnInfo, Transport};
+use rsh_clishell::event::TermSize;
+use rsh_proto_ssh::backend::{
+    BackendRefusal, ExitStatus, SessionBackend, SessionIo, SessionKind, SessionRequest,
+    SessionSignal,
+};
+use rsh_proto_ssh::{EndReason, HostKeySet, SshEvent, SshHandler, SshPersona};
+use tokio::sync::watch;
 
-use crate::services::{DecoyContext, Service, ServiceInstance};
+use self::descriptor::{CaptureSpec, KIND_SSH_PERSONA, ServiceDescriptor};
+use self::shell::{CommandLine, ConnRuntime, RunEnd, on_own_task};
+use self::telemetry::{Note, Pump, PumpConfig, Telemetry};
+use crate::services::{BoxedIo, DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
+use crate::shared::auth::HoneyAuth;
 
-struct Unattached;
+/// Descriptor kind of the service descriptor (`ssh/<profile name>`).
+pub const KIND: &str = "ssh";
 
-impl Service for Unattached {
+struct SshService;
+
+impl Service for SshService {
     fn name(&self) -> &'static str {
         "ssh"
     }
 
     fn protocols(&self) -> &'static [&'static str] {
-        &[]
+        &["ssh"]
     }
 
     fn transports(&self) -> &'static [Transport] {
-        &[]
+        &[Transport::Tcp]
     }
 
-    fn build(&self, _ctx: &DecoyContext<'_>) -> Result<Arc<dyn ServiceInstance>, String> {
-        Err("the ssh service is not attached yet".to_owned())
+    fn build(&self, ctx: &DecoyContext<'_>) -> Result<Arc<dyn ServiceInstance>, String> {
+        Ok(Arc::new(SshInstance::build(ctx)?))
     }
 }
 
 /// The service, for the registry.
 pub fn service() -> Arc<dyn Service> {
-    Arc::new(Unattached)
+    Arc::new(SshService)
+}
+
+/// Loads the service descriptor of `kind` for the surface's profile.
+pub(crate) fn load_descriptor(
+    kind: &str,
+    ctx: &DecoyContext<'_>,
+) -> Result<ServiceDescriptor, String> {
+    let name = ctx.binding.profile.name();
+    let text = ctx
+        .catalog
+        .descriptor(kind, name)
+        .map_err(|e| format!("{kind} service descriptor {kind}/{name}: {e}"))?;
+    ServiceDescriptor::from_yaml(&text)
+        .map_err(|e| format!("{kind} service descriptor {kind}/{name}: {e}"))
+}
+
+/// Warnings shared by both services.
+pub(crate) fn account_warnings(service: &str, ctx: &DecoyContext<'_>) -> Vec<String> {
+    let persona = &ctx.persona.persona;
+    let mut out = Vec::new();
+    let accounts: Vec<_> = persona.accounts_for(service).collect();
+    if accounts.is_empty() {
+        out.push(format!(
+            "no persona account accepts `{service}`: every login is refused"
+        ));
+    } else if !accounts.iter().any(|a| a.honey) {
+        out.push(format!(
+            "no honey account accepts `{service}`: logins succeed but are not flagged honey"
+        ));
+    }
+    out
+}
+
+/// One built `ssh` surface.
+pub struct SshInstance {
+    profile: String,
+    persona: Arc<SshPersona>,
+    keys: Arc<HostKeySet>,
+    cmd: Arc<CommandLine>,
+    auth: Arc<HoneyAuth>,
+    capture: CaptureSpec,
+    grace: Duration,
+    warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for SshInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshInstance")
+            .field("profile", &self.profile)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SshInstance {
+    /// Builds the instance: descriptor, engine persona, host keys, command line.
+    pub fn build(ctx: &DecoyContext<'_>) -> Result<Self, String> {
+        let desc = load_descriptor(KIND, ctx)?;
+        let text = ctx
+            .catalog
+            .descriptor(KIND_SSH_PERSONA, &desc.persona)
+            .map_err(|e| format!("ssh persona: {e}"))?;
+        let persona: SshPersona = serde_yaml_ng::from_str(&text)
+            .map_err(|e| format!("ssh persona {}: {e}", desc.persona))?;
+        let decoy = ctx.decoy.id.to_string();
+        let keys = hostkeys::load(
+            &desc.host_keys,
+            &decoy,
+            ctx.catalog,
+            ctx.shared.env.as_ref(),
+        )?;
+        rsh_proto_ssh::check_configuration(&persona, &keys)
+            .map_err(|e| format!("ssh persona {}: {e}", desc.persona))?;
+        let mut warnings = account_warnings("ssh", ctx);
+        let offered = &persona.kexinit.server_host_key_algorithms;
+        for k in keys.keys() {
+            let t = k.key_type();
+            if !offered
+                .iter()
+                .any(|a| keys.for_algorithm(a).is_some_and(|x| x.key_type() == t))
+            {
+                warnings.push(format!(
+                    "host key {t} is not used by any algorithm the persona offers"
+                ));
+            }
+        }
+        let cmd = CommandLine::build(&desc, ctx)?;
+        warnings.extend(cmd.warnings().iter().cloned());
+        Ok(Self {
+            profile: ctx.binding.profile.to_string(),
+            persona: Arc::new(persona),
+            keys: Arc::new(keys),
+            cmd: Arc::new(cmd),
+            auth: Arc::new(ctx.auth.clone()),
+            capture: desc.capture.clone(),
+            grace: Duration::from_millis(desc.cancel_grace_ms),
+            warnings,
+        })
+    }
+
+    async fn run(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
+        let (telemetry, rx) = Telemetry::new(self.capture.queue, self.capture.max_queued_bytes);
+        let pump = Pump::new(
+            ctx.clone(),
+            PumpConfig {
+                protocol: "ssh",
+                auth: self.auth.clone(),
+                server_version: Some(self.persona.identification.version.clone()),
+                capture: self.capture.clone(),
+                honeytokens: self.cmd.honeytoken_paths(),
+                tokens: self.cmd.tokens(),
+            },
+        );
+        let rt = Arc::new(ConnRuntime::new(
+            self.cmd.clone(),
+            telemetry.clone(),
+            ctx.conn.clone(),
+            ctx.env.clone(),
+            ctx.cancel.clone(),
+            ctx.actor.as_deref(),
+        ));
+        let handler = Arc::new(Handler {
+            keys: self.keys.clone(),
+            auth: self.auth.clone(),
+            backend: Backend { rt: rt.clone() },
+            telemetry: telemetry.clone(),
+        });
+        let driver = async {
+            let mut engine = Box::pin(rsh_proto_ssh::serve_connection(
+                io,
+                ctx.conn.clone(),
+                self.persona.clone(),
+                handler,
+                ctx.env.clone(),
+            ));
+            let end = tokio::select! {
+                r = &mut engine => match r {
+                    Ok(summary) => close_reason(summary.end.as_ref()),
+                    Err(e) => {
+                        tracing::debug!(error = %e, "ssh session failed");
+                        "error".to_owned()
+                    }
+                },
+                () = ctx.cancel.cancelled() => {
+                    // Let running command lines stop and their channels close, then drop
+                    // the connection.
+                    let active = rt.active();
+                    let _ = tokio::time::timeout(self.grace, async {
+                        tokio::select! {
+                            _ = &mut engine => {}
+                            () = active.idle() => {}
+                        }
+                    })
+                    .await;
+                    "cancelled".to_owned()
+                }
+            };
+            drop(engine);
+            rt.finish().await;
+            rt.telemetry().close().await;
+            end
+        };
+        let (end, ()) = tokio::join!(Box::pin(driver), Box::pin(pump.run(rx, telemetry)));
+        SessionEnd::reason(end)
+    }
+}
+
+fn close_reason(end: Option<&EndReason>) -> String {
+    match end {
+        Some(EndReason::ClientDisconnect { .. }) => "client_disconnect",
+        Some(EndReason::ClientClosed) => "client_closed",
+        Some(EndReason::ServerDisconnect { .. }) => "server_disconnect",
+        Some(EndReason::ServerClosed { .. }) => "server_closed",
+        Some(EndReason::Io { .. }) => "io_error",
+        None => "closed",
+    }
+    .to_owned()
+}
+
+impl ServiceInstance for SshInstance {
+    fn profile(&self) -> Option<String> {
+        Some(self.profile.clone())
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        self.warnings.clone()
+    }
+
+    fn serve(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> BoxFuture<'static, SessionEnd> {
+        Box::pin(self.run(io, ctx))
+    }
+}
+
+/// The engine's view of the farm for one connection.
+struct Handler {
+    keys: Arc<HostKeySet>,
+    auth: Arc<HoneyAuth>,
+    backend: Backend,
+    telemetry: Telemetry,
+}
+
+impl SshHandler for Handler {
+    fn host_keys(&self) -> &HostKeySet {
+        &self.keys
+    }
+
+    fn auth_policy(&self) -> &dyn AuthPolicy {
+        self.auth.as_ref()
+    }
+
+    fn backend(&self) -> &dyn SessionBackend {
+        &self.backend
+    }
+
+    fn event(&self, _conn: &ConnInfo, event: SshEvent) {
+        // Channel data is in the recorded stream and the command events; window changes and
+        // key-exchange completion carry nothing the events need.
+        if matches!(
+            event,
+            SshEvent::ChannelData { .. }
+                | SshEvent::WindowChange { .. }
+                | SshEvent::KexComplete { .. }
+        ) {
+            return;
+        }
+        self.telemetry.send(Note::Ssh(Box::new(event)));
+    }
+}
+
+/// Runs the channels of one connection.
+struct Backend {
+    rt: Arc<ConnRuntime>,
+}
+
+fn clamp16(v: u32) -> u16 {
+    u16::try_from(v).unwrap_or(u16::MAX)
+}
+
+/// The account name of a principal (`DOMAIN\user` → `user`).
+fn account(principal: &str, username: &str) -> String {
+    let p = principal.rsplit('\\').next().unwrap_or(principal);
+    if p.is_empty() {
+        username.to_owned()
+    } else {
+        p.to_owned()
+    }
+}
+
+fn exit_status(end: Result<RunEnd, String>, rt: &ConnRuntime) -> ExitStatus {
+    match end {
+        Ok(RunEnd::Done(code)) => ExitStatus::Code {
+            code: u32::try_from(code.unwrap_or(0).clamp(0, 255)).unwrap_or(0),
+        },
+        Ok(RunEnd::Cancelled) => ExitStatus::None,
+        Err(e) => {
+            rt.telemetry().send(Note::Anomaly {
+                protocol: "service",
+                code: "command_line_unavailable".into(),
+                detail: e,
+            });
+            ExitStatus::Code { code: 1 }
+        }
+    }
+}
+
+impl SessionBackend for Backend {
+    fn start(
+        &self,
+        request: SessionRequest,
+        io: SessionIo,
+    ) -> Result<BoxFuture<'static, ExitStatus>, BackendRefusal> {
+        let rt = self.rt.clone();
+        let user = account(&request.principal, &request.username);
+        let channel = request.channel;
+        match request.kind {
+            SessionKind::Subsystem { name } => {
+                Err(BackendRefusal(format!("subsystem {name:?} is not served")))
+            }
+            SessionKind::Exec { command } => Ok(Box::pin(async move {
+                let task_rt = rt.clone();
+                let end = on_own_task(async move {
+                    let SessionIo {
+                        mut stdout,
+                        mut stderr,
+                        ..
+                    } = io;
+                    task_rt
+                        .exec(channel, &user, &command, &mut stdout, &mut stderr)
+                        .await
+                })
+                .await;
+                exit_status(end.and_then(|r| r), &rt)
+            })),
+            SessionKind::Shell => Ok(Box::pin(async move {
+                let task_rt = rt.clone();
+                let end = on_own_task(async move {
+                    let pty = request.pty.as_ref().map(|p| TermSize {
+                        cols: clamp16(p.cols),
+                        rows: clamp16(p.rows),
+                    });
+                    let SessionIo {
+                        stdin,
+                        stdout,
+                        mut signals,
+                        ..
+                    } = io;
+                    let (wtx, wrx) =
+                        watch::channel(pty.unwrap_or(TermSize { cols: 80, rows: 24 }));
+                    let window = pty.map(|_| wrx);
+                    let follow = async move {
+                        while let Some(s) = signals.recv().await {
+                            if let SessionSignal::WindowChange { cols, rows, .. } = s {
+                                let _ = wtx.send(TermSize {
+                                    cols: clamp16(cols),
+                                    rows: clamp16(rows),
+                                });
+                            }
+                        }
+                        std::future::pending::<()>().await;
+                    };
+                    tokio::select! {
+                        end = task_rt.interactive(channel, &user, pty, window, stdin, stdout) => end,
+                        () = follow => Ok(RunEnd::Done(None)),
+                    }
+                })
+                .await;
+                exit_status(end.and_then(|r| r), &rt)
+            })),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn principals_map_to_account_names() {
+        assert_eq!(account("admin", "Admin"), "admin");
+        assert_eq!(account("CORP\\admin", "admin"), "admin");
+        assert_eq!(account("", "root"), "root");
+    }
+
+    #[test]
+    fn close_reasons() {
+        assert_eq!(close_reason(None), "closed");
+        assert_eq!(
+            close_reason(Some(&EndReason::ClientClosed)),
+            "client_closed"
+        );
+    }
 }

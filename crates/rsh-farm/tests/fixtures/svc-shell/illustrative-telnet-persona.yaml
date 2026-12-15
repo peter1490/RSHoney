@@ -1,0 +1,81 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Telnet persona `telnet-persona/illustrative-shell` for the shell-service tests: an invented
+# embedded host with raw input (the command line edits and echoes) and short waits so tests
+# run quickly. Every text, ordering, timing and limit is made up.
+identity:
+  hostname: gw-edge-01
+negotiation:
+  opening:
+    - send:
+        - do: ttype
+        - do: naws
+    - await_replies: { quiet_ms: 50, max_ms: 300 }
+    - send:
+        - will: sga
+        - will: echo
+  options:
+    echo: { local: accept, remote: refuse }
+    sga: { local: accept, remote: accept }
+    ttype:
+      remote: accept
+      on_remote_enabled:
+        - sb: { option: ttype, hex: "01" }
+    naws: { remote: accept }
+  unlisted: { local: refuse, remote: refuse }
+  ttype_requests: 1
+input:
+  line_endings: [cr, lf]
+  erase: [0x08, 0x7f]
+  erase_echo: "08 20 08"
+  kill: [0x15]
+  non_printable: keep
+  echo_newline: "0d 0a"
+output:
+  bare_lf: crlf
+  bare_cr: as_is
+banner: "\r\nIllustrative Gateway OS 4.2.1\r\n\r\n"
+login:
+  steps:
+    - prompt: "{hostname} login: "
+      field: username
+      echo: chars
+    - prompt: "Password: "
+      field: password
+      echo: none
+  success: "\r\n"
+  failure: "\r\nLogin incorrect\r\n"
+  failure_delay_ms: 0
+  max_attempts: 3
+  restart_from: 0
+  username_from_environ: false
+  empty_username: reprompt
+  echo_requires_will_echo: false
+session:
+  input_mode: raw
+  echo: none
+  exit_text: ""
+commands:
+  interrupt_at_login: restart
+  erase_commands: true
+limits:
+  line_max: 512
+  over_long: { action: truncate }
+  subneg_max: 512
+  negotiations_per_option: 16
+  negotiations_total: 512
+  max_input_bytes: 1048576
+  session_secs: 600
+  write_timeout_secs: 10
+  backend_queue: 64
+  backend_chunk: 1024
+  max_keystroke_gaps: 256
+  max_line_events: 1000
+  max_anomaly_events: 64
+  held_input_max: 8192
+timeouts:
+  login_secs: 30
+  login_text: "\r\nLogin timed out\r\n"
+  idle_secs: 30
+  session_idle_secs: 300
+  session_idle_text: "\r\nidle session closed\r\n"

@@ -1,0 +1,9 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Special files `shell-fs/illustrative-special` (rsh-clishell FsSpec) laid under the manifest:
+# device nodes rsh-vfs does not model. Invented for the shell-service tests.
+default_mtime: 1767225600
+entries:
+  - { path: /dev, mode: "0755" }
+  - { path: /dev/null, kind: char_device, rdev: [1, 3], mode: "0666" }
+  - { path: /dev/zero, kind: char_device, rdev: [1, 5], mode: "0666" }

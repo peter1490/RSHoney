@@ -1,0 +1,595 @@
+#![cfg(feature = "svc-shell")]
+//! The `ssh` and `telnet` services end to end: a node on ephemeral ports serving a decoy with
+//! both surfaces, driven by the system OpenSSH client (skipped when absent) and a minimal
+//! Telnet client over the in-memory frontend.
+
+mod common;
+mod svc_shell_support;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use common::*;
+use proptest::prelude::*;
+use proptest::test_runner::{Config, TestCaseError, TestRunner};
+use rsh_farm::NodeConfig;
+use rsh_farm::frontend::Endpoint;
+use rsh_farm::frontend::channel::ChannelFrontend;
+use sha2::{Digest, Sha256};
+use svc_shell_support::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn telnet_ep() -> Endpoint {
+    Endpoint::tcp(decoy_addr(DECOY_IP, TELNET_PORT))
+}
+
+fn ssh_ep() -> Endpoint {
+    Endpoint::tcp(decoy_addr(DECOY_IP, SSH_PORT))
+}
+
+async fn channel_farm(front: Arc<ChannelFrontend>) -> Farm {
+    Farm::start(FarmOpts {
+        frontend: Some(front),
+        configure: Some(Box::new(|c: &mut NodeConfig, _| shell_catalog(c))),
+        decoys_from: Some(Box::new(|f: &Fleet| vec![shell_decoy(f)])),
+        ..FarmOpts::default()
+    })
+    .await
+}
+
+async fn telnet(
+    front: &ChannelFrontend,
+    peer: SocketAddr,
+) -> TelnetClient<tokio::io::DuplexStream> {
+    let io = front
+        .connect(peer, telnet_ep(), 256 * 1024)
+        .await
+        .unwrap_or_else(|| panic!("telnet not served"));
+    TelnetClient::new(io)
+}
+
+fn peer(last: u8, port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, last)), port)
+}
+
+fn sha_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+fn close_reason(e: &serde_json::Value) -> Option<&str> {
+    str_at(e, "/rshoney/connection/close_reason")
+}
+
+fn dump(events: &[&serde_json::Value]) -> String {
+    events
+        .iter()
+        .map(|e| e.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn telnet_login_commands_files_and_per_actor_worlds() {
+    let front = Arc::new(ChannelFrontend::new(64));
+    let mut farm = channel_farm(front.clone()).await;
+
+    // A wrong password is refused.
+    let mut t = telnet(&front, peer(9, 40000)).await;
+    t.read_until("login: ")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    t.send(b"admin\r").await;
+    t.read_until("Password: ")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    t.send(b"not-the-password\r").await;
+    t.read_until("Login incorrect")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    drop(t);
+
+    // Actor A, first session: commands answered from the descriptor, a file written.
+    let mut t = telnet(&front, peer(7, 40001)).await;
+    let banner = t
+        .login(USER, PASSWORD)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(banner.ends_with(PROMPT), "{banner:?}");
+    assert_eq!(t.command("uname -r").await, "4.9.0-illustrative\r\n");
+    assert_eq!(t.command("echo alpha > /tmp/a.txt").await, "");
+    assert_eq!(t.command("cat /tmp/a.txt").await, "alpha\r\n");
+    assert_eq!(t.command("ls /dev").await.trim_end(), "null  zero");
+    t.send(b"exit\r").await;
+    assert!(t.wait_closed(10).await, "session 1 did not end");
+    farm.wait_summaries(2).await;
+
+    // Actor A again (same source address, another port): the file is still there.
+    let mut t = telnet(&front, peer(7, 40002)).await;
+    t.login(USER, PASSWORD)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(t.command("cat /tmp/a.txt").await, "alpha\r\n");
+    t.send(b"exit\r").await;
+    assert!(t.wait_closed(10).await);
+
+    // Actor B: its own world.
+    let mut t = telnet(&front, peer(8, 40003)).await;
+    t.login("operator", "battery-staple")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let out = t.command("cat /tmp/a.txt").await;
+    assert!(out.contains("No such file or directory"), "{out:?}");
+    t.send(b"exit\r").await;
+    assert!(t.wait_closed(10).await);
+
+    let events = farm.wait_summaries(4).await;
+    assert_events_valid(&events);
+    assert!(
+        summaries(&events).len() >= 4,
+        "{}",
+        dump(&summaries(&events))
+    );
+
+    // Credentials: the refused one and the accepted honey and non-honey ones.
+    let creds = of_dataset(&events, "rshoney.credential");
+    let results: Vec<_> = creds
+        .iter()
+        .map(|c| {
+            (
+                str_at(c, "/user/name").unwrap_or(""),
+                str_at(c, "/rshoney/credential/result").unwrap_or(""),
+                c.pointer("/rshoney/credential/honey_account")
+                    .and_then(serde_json::Value::as_bool),
+                str_at(c, "/rshoney/credential/service").unwrap_or(""),
+            )
+        })
+        .collect();
+    assert!(
+        results.contains(&("admin", "rejected", Some(true), "telnet")),
+        "{results:?}"
+    );
+    assert!(
+        results.contains(&("admin", "accepted", Some(true), "telnet")),
+        "{results:?}"
+    );
+    assert!(
+        results.contains(&("operator", "accepted", Some(false), "telnet")),
+        "{results:?}"
+    );
+
+    // Commands, with their output stored.
+    let commands = of_dataset(&events, "rshoney.command");
+    let uname = commands
+        .iter()
+        .find(|c| str_at(c, "/process/command_line") == Some("uname -r"))
+        .unwrap_or_else(|| panic!("no uname command event: {}", dump(&commands)));
+    let out = str_at(uname, "/rshoney/command/output/sha256")
+        .unwrap_or_else(|| panic!("no output object: {uname}"));
+    assert_eq!(
+        farm.object(out).as_deref(),
+        Some(&b"4.9.0-illustrative\n"[..])
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|c| { str_at(c, "/process/command_line") == Some("echo alpha > /tmp/a.txt") })
+    );
+
+    // The written file, with its content stored.
+    let files = of_dataset(&events, "rshoney.file");
+    let f = files
+        .iter()
+        .find(|f| str_at(f, "/file/path") == Some("/tmp/a.txt"))
+        .unwrap_or_else(|| panic!("no file event: {}", dump(&files)));
+    let digest = sha_hex(b"alpha\n");
+    assert_eq!(str_at(f, "/file/hash/sha256"), Some(digest.as_str()), "{f}");
+    assert_eq!(farm.object(&digest).as_deref(), Some(&b"alpha\n"[..]));
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openssh_login_exec_files_events_and_host_key_across_restart() {
+    let Some(ssh) = OpenSsh::find() else {
+        eprintln!("skipped: no OpenSSH client on PATH");
+        return;
+    };
+    let state = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let state_dir = state.path().to_path_buf();
+    let sd = state_dir.clone();
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(move |c: &mut NodeConfig, _| {
+            shell_catalog(c);
+            c.node.state_dir = Some(sd);
+        })),
+        decoys_from: Some(Box::new(|f: &Fleet| vec![shell_decoy(f)])),
+        ..FarmOpts::default()
+    })
+    .await;
+    let port = farm.addr(DECOY_IP, SSH_PORT).port();
+
+    // A wrong password is refused.
+    let r = ssh.exec(port, USER, "not-the-password", false, "id").await;
+    assert_eq!(r.status, Some(255), "{r:?}");
+    assert!(r.stderr.contains("Permission denied"), "{r:?}");
+
+    // Honey login, exec: output from the descriptor's facts and the actor's filesystem.
+    let r = ssh
+        .exec(
+            port,
+            USER,
+            PASSWORD,
+            false,
+            "uname -r; echo payload-1 > /tmp/dropped.sh; cat /tmp/dropped.sh",
+        )
+        .await;
+    assert_eq!(r.status, Some(0), "{r:?}");
+    assert_eq!(r.stdout, "4.9.0-illustrative\npayload-1\n", "{r:?}");
+
+    // Same actor, next session: the file persisted.
+    farm.wait_summaries(2).await;
+    let r = ssh
+        .exec(port, USER, PASSWORD, true, "cat /tmp/dropped.sh; id")
+        .await;
+    assert_eq!(r.status, Some(0), "{r:?}");
+    assert_eq!(r.stdout, "payload-1\nuid=0(root) gid=0(root)\n", "{r:?}");
+
+    let events = farm.wait_summaries(3).await;
+    assert_events_valid(&events);
+    let creds = of_dataset(&events, "rshoney.credential");
+    let ssh_creds: Vec<_> = creds
+        .iter()
+        .filter(|c| str_at(c, "/rshoney/credential/service") == Some("ssh"))
+        .collect();
+    assert!(
+        ssh_creds.iter().any(|c| {
+            str_at(c, "/rshoney/credential/result") == Some("rejected")
+                && c.pointer("/rshoney/credential/honey_account")
+                    == Some(&serde_json::Value::Bool(true))
+        }),
+        "{}",
+        dump(&ssh_creds.iter().map(|c| **c).collect::<Vec<_>>())
+    );
+    assert!(
+        ssh_creds
+            .iter()
+            .filter(|c| str_at(c, "/rshoney/credential/result") == Some("accepted"))
+            .count()
+            >= 2
+    );
+    // Client fingerprint material: identification string and key-exchange proposal.
+    let ssh_events = of_dataset(&events, "rshoney.ssh");
+    let ident = ssh_events
+        .iter()
+        .find_map(|e| str_at(e, "/rshoney/ssh/client_version"))
+        .unwrap_or_else(|| panic!("no client identification: {}", dump(&ssh_events)));
+    assert!(ident.starts_with("SSH-2.0-OpenSSH"), "{ident}");
+    let kex = ssh_events
+        .iter()
+        .find(|e| e.pointer("/rshoney/ssh/kex").is_some())
+        .unwrap_or_else(|| panic!("no kex proposal: {}", dump(&ssh_events)));
+    assert!(str_at(kex, "/rshoney/ssh/hassh").is_some_and(|h| h.len() == 32));
+    let raw = str_at(kex, "/rshoney/ssh/kex/raw/sha256")
+        .unwrap_or_else(|| panic!("kex proposal not stored: {kex}"));
+    assert!(farm.object(raw).is_some_and(|b| b.first() == Some(&20)));
+    // The command and the dropped file.
+    let commands = of_dataset(&events, "rshoney.command");
+    assert!(
+        commands.iter().any(|c| str_at(c, "/process/command_line")
+            == Some("uname -r; echo payload-1 > /tmp/dropped.sh; cat /tmp/dropped.sh")),
+        "{}",
+        dump(&commands)
+    );
+    let files = of_dataset(&events, "rshoney.file");
+    let digest = sha_hex(b"payload-1\n");
+    assert!(
+        files
+            .iter()
+            .any(|f| str_at(f, "/file/path") == Some("/tmp/dropped.sh")
+                && str_at(f, "/file/hash/sha256") == Some(digest.as_str())),
+        "{}",
+        dump(&files)
+    );
+    assert_eq!(farm.object(&digest).as_deref(), Some(&b"payload-1\n"[..]));
+    let ssh_summaries: Vec<_> = summaries(&events)
+        .into_iter()
+        .filter(|e| str_at(e, "/rshoney/connection/engine") == Some("ssh"))
+        .collect();
+    assert!(ssh_summaries.len() >= 3, "{}", dump(&summaries(&events)));
+
+    // Restart the node on the same state directory: same host keys, accepted strictly.
+    let kept = kept_host_keys(&state_dir);
+    assert_eq!(
+        kept.len(),
+        3,
+        "{:?}",
+        kept.iter().map(|k| &k.0).collect::<Vec<_>>()
+    );
+    let decoy = shell_decoy(&farm.fleet);
+    let persona = farm.fleet.persona.to_string();
+    farm.stop().await;
+    let sd = state_dir.clone();
+    let mut farm = Farm::start(FarmOpts {
+        decoys: Some(vec![decoy]),
+        configure: Some(Box::new(move |c: &mut NodeConfig, _| {
+            c.catalog
+                .personas
+                .insert(persona, fixtures().join("illustrative-persona-shell.yaml"));
+            shell_catalog(c);
+            c.node.state_dir = Some(sd);
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    let port = farm.addr(DECOY_IP, SSH_PORT).port();
+    let r = ssh.exec(port, USER, PASSWORD, true, "hostname").await;
+    eprintln!("openssh after restart (strict host key check): {r:?}");
+    assert_eq!(r.status, Some(0), "host key changed? {r:?}");
+    assert_eq!(r.stdout, "gw-edge-01\n");
+    assert_eq!(kept_host_keys(&state_dir), kept);
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_ends_open_sessions() {
+    let front = Arc::new(ChannelFrontend::new(64));
+    let mut farm = channel_farm(front.clone()).await;
+    let decoy = farm.fleet.decoy.to_string();
+
+    // A logged-in Telnet session and a Telnet session still at the login prompt.
+    let mut shell = telnet(&front, peer(20, 41000)).await;
+    shell
+        .login(USER, PASSWORD)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(shell.command("echo before").await, "before\r\n");
+    let mut waiting = telnet(&front, peer(21, 41001)).await;
+    waiting
+        .read_until("login: ")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    // An SSH connection that has sent nothing but its identification.
+    let mut raw_ssh = front
+        .connect(peer(22, 41002), ssh_ep(), 64 * 1024)
+        .await
+        .unwrap_or_else(|| panic!("ssh not served"));
+    raw_ssh
+        .write_all(b"SSH-2.0-OpenSSH_9.9\r\n")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The server's identification: the session is being served.
+    let mut seen = Vec::new();
+    let served = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut buf = [0u8; 1024];
+        while !seen.windows(4).any(|w| w == b"SSH-") {
+            match raw_ssh.read(&mut buf).await {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+        true
+    })
+    .await;
+    assert_eq!(served, Ok(true), "{:?}", String::from_utf8_lossy(&seen));
+
+    farm.node().safety().kill_decoy(&decoy, "test");
+    farm.node().sync_safety();
+    assert!(shell.wait_closed(10).await, "shell session survived");
+    assert!(waiting.wait_closed(10).await, "login session survived");
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut buf = [0u8; 4096];
+        loop {
+            match raw_ssh.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "ssh session survived");
+    let events = farm.wait_summaries(3).await;
+    let s = summaries(&events);
+    let cancelled = s
+        .iter()
+        .filter(|e| close_reason(e) == Some("cancelled"))
+        .count();
+    assert!(cancelled >= 3, "{}", dump(&s));
+    assert_events_valid(&events);
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openssh_interactive_session_ends_when_cancelled() {
+    let Some(ssh) = OpenSsh::find() else {
+        eprintln!("skipped: no OpenSSH client on PATH");
+        return;
+    };
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut NodeConfig, _| shell_catalog(c))),
+        decoys_from: Some(Box::new(|f: &Fleet| vec![shell_decoy(f)])),
+        ..FarmOpts::default()
+    })
+    .await;
+    let port = farm.addr(DECOY_IP, SSH_PORT).port();
+    let mut c = ssh.command(port, USER, PASSWORD, false, &["-tt"]);
+    c.stdin(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap_or_else(|e| panic!("ssh: {e}"));
+    let _stdin = child.stdin.take();
+    let mut stdout = child.stdout.take().unwrap_or_else(|| panic!("no stdout"));
+    // Wait for the prompt.
+    let mut seen = Vec::new();
+    let got_prompt = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut buf = [0u8; 1024];
+        loop {
+            match stdout.read(&mut buf).await {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => {
+                    seen.extend_from_slice(&buf[..n]);
+                    if seen.windows(PROMPT.len()).any(|w| w == PROMPT.as_bytes()) {
+                        return true;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    assert_eq!(got_prompt, Ok(true), "{:?}", String::from_utf8_lossy(&seen));
+    farm.node()
+        .safety()
+        .kill_decoy(farm.fleet.decoy.to_string(), "test");
+    farm.node().sync_safety();
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    assert!(
+        status.is_ok(),
+        "ssh client still connected after cancellation"
+    );
+    let events = farm.wait_summaries(1).await;
+    assert!(
+        summaries(&events)
+            .iter()
+            .any(|e| close_reason(e) == Some("cancelled")),
+        "{}",
+        dump(&summaries(&events))
+    );
+    farm.stop().await;
+}
+
+fn input() -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![
+        proptest::collection::vec(any::<u8>(), 0..2048),
+        // Plausible prefixes followed by noise.
+        proptest::collection::vec(any::<u8>(), 0..512).prop_map(|tail| [
+            b"SSH-2.0-x\r\n".to_vec(),
+            tail
+        ]
+        .concat()),
+        proptest::collection::vec(any::<u8>(), 0..512).prop_map(|tail| [
+            b"\xff\xfb\x18\xff\xfa\x18\x00".to_vec(),
+            tail
+        ]
+        .concat()),
+        proptest::collection::vec(any::<u8>(), 0..512).prop_map(|tail| [
+            b"admin\rcorrect-horse\r".to_vec(),
+            tail
+        ]
+        .concat()),
+    ]
+}
+
+#[test]
+fn arbitrary_bytes_never_panic_and_every_session_ends() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let front = Arc::new(ChannelFrontend::new(64));
+    let farm = rt.block_on(channel_farm(front.clone()));
+    let endpoints = [ssh_ep(), telnet_ep()];
+    let counter = AtomicU32::new(1);
+    let mut runner = TestRunner::new(Config {
+        cases: 48,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let result = runner.run(&(input(), 0..endpoints.len()), |(bytes, which)| {
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        let peer = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::from(0x0a10_0000 + n)),
+            u16::try_from(20_000 + n % 40_000).unwrap_or(20_000),
+        );
+        rt.block_on(async {
+            let mut io = front
+                .connect(peer, endpoints[which], 64 * 1024)
+                .await
+                .ok_or_else(|| TestCaseError::fail("endpoint not served"))?;
+            let _ = io.write_all(&bytes).await;
+            let _ = io.shutdown().await;
+            let ended = tokio::time::timeout(Duration::from_secs(20), async {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match io.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            })
+            .await;
+            prop_assert!(ended.is_ok(), "session did not end for {:?}", bytes);
+            let ip = peer.ip().to_string();
+            let mut found = false;
+            for _ in 0..400 {
+                let v = farm.event_values();
+                if summaries(&v)
+                    .iter()
+                    .any(|e| str_at(e, "/source/ip") == Some(ip.as_str()))
+                {
+                    found = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            prop_assert!(found, "no summary for {peer} after {:?}", bytes);
+            Ok(())
+        })
+    });
+    if let Err(e) = result {
+        panic!("{e}");
+    }
+
+    // Floods: far more input than any bound, without reading. Each session ends (bounded
+    // input) or keeps a bounded backlog, and the node stays healthy.
+    rt.block_on(async {
+        for (i, ep) in endpoints.iter().enumerate() {
+            let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1 + i as u8)), 30_000);
+            let mut io = front
+                .connect(peer, *ep, 64 * 1024)
+                .await
+                .unwrap_or_else(|| panic!("not served"));
+            let chunk = vec![b'A'; 64 * 1024];
+            let wrote = tokio::time::timeout(Duration::from_secs(30), async {
+                let mut total = 0usize;
+                while total < 8 * 1024 * 1024 {
+                    if io.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    total += chunk.len();
+                }
+                total
+            })
+            .await;
+            // Either the server stopped reading (bounded buffer, write blocked) or it closed.
+            let _ = wrote;
+            let _ = io.shutdown().await;
+            let ended = tokio::time::timeout(Duration::from_secs(30), async {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match io.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            })
+            .await;
+            assert!(ended.is_ok(), "flooded session on {ep:?} did not end");
+            let ip = peer.ip().to_string();
+            farm.wait_for("flood summary", |v| {
+                summaries(v)
+                    .iter()
+                    .any(|e| str_at(e, "/source/ip") == Some(ip.as_str()))
+            })
+            .await;
+        }
+    });
+
+    let events = farm.event_values();
+    assert_events_valid(&events);
+    let metrics = farm.node().metrics_text();
+    assert!(
+        metrics.contains("rsh_farm_sessions_panicked 0"),
+        "{metrics}"
+    );
+    let mut farm = farm;
+    rt.block_on(farm.stop());
+}

@@ -1,0 +1,776 @@
+//! The command line behind both shell services: an rsh-clishell session (Unix-like shell
+//! over the actor's filesystem, or a network-OS CLI over the actor's configuration model)
+//! wired to the farm's credentials, honeytokens and telemetry.
+//!
+//! [`CommandLine`] is built once per decoy version from the service descriptor;
+//! [`ConnRuntime`] is one connection's state (the actor's filesystem copy, the CLI
+//! configuration, the telemetry queue, the running sessions); [`ConnRuntime::interactive`]
+//! and [`ConnRuntime::exec`] run one channel.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use rsh_base::{ConnInfo, Env};
+use rsh_clishell::cli::{CliDialect, CliPersona, CompiledCli};
+use rsh_clishell::engine::Stream;
+use rsh_clishell::event::TermSize;
+use rsh_clishell::hooks::{DenyFetch, FetchOutcome, HoneytokenHook, NoHoneytokens, SecretRequest};
+use rsh_clishell::shell::{CompiledShell, ShellDialect, ShellPersona};
+use rsh_clishell::{
+    EventRecord, Hooks, Limits, SessionOptions, SessionParams, ShellEvent, ShellObserver,
+    ShellSession,
+};
+use rsh_profile::{ScopeKey, StateKey, StateStore};
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Notify, OnceCell, watch};
+use tokio_util::sync::CancellationToken;
+
+use super::actorfs::{SharedFs, Workspace, World};
+use super::descriptor::{
+    CaptureSpec, EngineChoice, KIND_CLI_CONFIG, KIND_CLI_DIALECT, KIND_SHELL_DIALECT,
+    KIND_SHELL_FS, KIND_VFS_MANIFEST, ServiceDescriptor, parse_octal,
+};
+use super::telemetry::{HoneytokenPaths, Note, Telemetry, TokenCtx};
+use crate::services::DecoyContext;
+use crate::shared::auth::HoneyAuth;
+use crate::shared::state::MAX_VALUE_BYTES;
+
+/// State-store profile the per-actor CLI configurations are kept under.
+const CLI_STATE_PROFILE: &str = "rsh-farm/cli";
+
+enum Prepared {
+    Shell {
+        dialect: Arc<CompiledShell>,
+        umask: u32,
+        cwd: Option<String>,
+        logins: BTreeMap<String, String>,
+        fallback: Option<String>,
+    },
+    Cli {
+        dialect: Arc<CompiledCli>,
+        name: String,
+        config: Value,
+        persist: bool,
+    },
+}
+
+/// The command line of one service instance.
+pub struct CommandLine {
+    engine: Prepared,
+    facts: Value,
+    limits: Limits,
+    download: FetchOutcome,
+    auth: Arc<HoneyAuth>,
+    world: Option<Arc<World>>,
+    tokens: Option<TokenCtx>,
+    state: Arc<dyn StateStore>,
+    decoy: String,
+    capture: CaptureSpec,
+    warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for CommandLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandLine")
+            .field("decoy", &self.decoy)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Merges `src` into `dst`, `src` winning on conflicts.
+fn merge(dst: &mut Value, src: &Value) {
+    match (dst, src) {
+        (Value::Object(d), Value::Object(s)) => {
+            for (k, v) in s {
+                match d.get_mut(k) {
+                    Some(existing) => merge(existing, v),
+                    None => {
+                        d.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (d, s) => *d = s.clone(),
+    }
+}
+
+impl CommandLine {
+    /// Loads the dialect, the filesystem or configuration model, and the settings the
+    /// descriptor names.
+    pub fn build(desc: &ServiceDescriptor, ctx: &DecoyContext<'_>) -> Result<Self, String> {
+        let spec = &desc.command_line;
+        let limits = spec.limits.clone().unwrap_or_default();
+        let decoy = ctx.decoy.id.to_string();
+        let mut warnings = Vec::new();
+
+        // Facts: the persona's runtime tree (without its accounts: secrets reach the command
+        // line only through the filesystem or honeytokens), `hostname` from the persona,
+        // then the descriptor's facts.
+        let mut facts = ctx.facts.clone();
+        if let Value::Object(m) = &mut facts {
+            m.remove("accounts");
+            if !m.contains_key("hostname")
+                && let Some(h) = m
+                    .get("host")
+                    .and_then(|h| h.get("hostname"))
+                    .and_then(Value::as_str)
+            {
+                let h = h.to_owned();
+                m.insert("hostname".into(), Value::String(h));
+            }
+        }
+        if !spec.facts.is_null() {
+            merge(&mut facts, &spec.facts);
+        }
+
+        let world = match &desc.filesystem {
+            Some(fs) => {
+                let manifest = ctx
+                    .catalog
+                    .descriptor(KIND_VFS_MANIFEST, &fs.manifest)
+                    .map_err(|e| format!("filesystem manifest: {e}"))?;
+                let special = match &fs.special {
+                    Some(name) => Some(
+                        ctx.catalog
+                            .descriptor(KIND_SHELL_FS, name)
+                            .map_err(|e| format!("special files: {e}"))?,
+                    ),
+                    None => None,
+                };
+                Some(Arc::new(World::build(
+                    fs,
+                    &manifest,
+                    special.as_deref(),
+                    &decoy,
+                    ctx.shared.state.clone(),
+                    ctx.shared.env.clone(),
+                )?))
+            }
+            None => None,
+        };
+
+        let engine = match spec.engine {
+            EngineChoice::Shell => {
+                let text = ctx
+                    .catalog
+                    .descriptor(KIND_SHELL_DIALECT, &spec.dialect)
+                    .map_err(|e| format!("shell dialect: {e}"))?;
+                let dialect = ShellDialect::from_yaml(&text)
+                    .map_err(|e| format!("shell dialect {}: {e}", spec.dialect))?
+                    .compile(limits.template_fuel)
+                    .map_err(|e| format!("shell dialect {}: {e}", spec.dialect))?;
+                if world.is_none() {
+                    return Err("the shell engine needs a `filesystem` section".into());
+                }
+                let umask = match &spec.umask {
+                    Some(u) => parse_octal(u).ok_or_else(|| format!("umask {u:?} is not octal"))?,
+                    None => return Err("the shell engine needs `command_line.umask`".into()),
+                };
+                if spec.config.is_some() || spec.persist_config {
+                    warnings.push("command_line.config is ignored by the shell engine".into());
+                }
+                Prepared::Shell {
+                    dialect,
+                    umask,
+                    cwd: spec.cwd.clone(),
+                    logins: spec.logins.clone(),
+                    fallback: spec.fallback_login.clone(),
+                }
+            }
+            EngineChoice::Cli => {
+                let text = ctx
+                    .catalog
+                    .descriptor(KIND_CLI_DIALECT, &spec.dialect)
+                    .map_err(|e| format!("cli dialect: {e}"))?;
+                let dialect = CliDialect::from_yaml(&text)
+                    .map_err(|e| format!("cli dialect {}: {e}", spec.dialect))?
+                    .compile(limits.template_fuel)
+                    .map_err(|e| format!("cli dialect {}: {e}", spec.dialect))?;
+                let config = match &spec.config {
+                    Some(name) => {
+                        let text = ctx
+                            .catalog
+                            .descriptor(KIND_CLI_CONFIG, name)
+                            .map_err(|e| format!("cli configuration: {e}"))?;
+                        serde_yaml_ng::from_str::<Value>(&text)
+                            .map_err(|e| format!("cli configuration {name}: {e}"))?
+                    }
+                    None => {
+                        warnings.push("the cli engine runs without a configuration model".into());
+                        Value::Object(serde_json::Map::new())
+                    }
+                };
+                if world.is_some() {
+                    warnings.push("the filesystem section is not used by the cli engine".into());
+                }
+                if spec.umask.is_some() || !spec.logins.is_empty() || spec.fallback_login.is_some()
+                {
+                    warnings.push("shell-only command_line settings are ignored by the cli".into());
+                }
+                Prepared::Cli {
+                    dialect,
+                    name: spec.dialect.clone(),
+                    config,
+                    persist: spec.persist_config,
+                }
+            }
+        };
+
+        let tokens = (!spec.honeytokens.is_empty()).then(|| TokenCtx {
+            source: ctx.shared.honeytokens.clone(),
+            decoy: decoy.clone(),
+            profile: ctx.binding.profile.to_string(),
+            kinds: Arc::new(spec.honeytokens.clone()),
+        });
+        if matches!(spec.download_outcome, FetchOutcome::Fetched { .. }) {
+            warnings.push(
+                "download_outcome `fetched` answers every download with the same body".into(),
+            );
+        }
+        Ok(Self {
+            engine,
+            facts,
+            limits,
+            download: spec.download_outcome.clone(),
+            auth: Arc::new(ctx.auth.clone()),
+            world,
+            tokens,
+            state: ctx.shared.state.clone(),
+            decoy,
+            capture: desc.capture.clone(),
+            warnings,
+        })
+    }
+
+    /// Problems that do not prevent serving.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Honeytoken files of the filesystem.
+    pub fn honeytoken_paths(&self) -> Arc<HoneytokenPaths> {
+        self.world
+            .as_ref()
+            .map(|w| w.honeytokens())
+            .unwrap_or_default()
+    }
+
+    /// Template honeytokens.
+    pub fn tokens(&self) -> Option<TokenCtx> {
+        self.tokens.clone()
+    }
+
+    /// Whether the dialect shows a prompt to a client without a terminal (line-mode Telnet).
+    pub fn prompts_without_pty(&self) -> bool {
+        match &self.engine {
+            Prepared::Shell { dialect, .. } => dialect.dialect.terminal.prompt_without_pty,
+            Prepared::Cli { dialect, .. } => dialect.dialect.terminal.prompt_without_pty,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hooks
+// ---------------------------------------------------------------------------------------------
+
+struct TokenHook(TokenCtx);
+
+impl HoneytokenHook for TokenHook {
+    fn secret(&self, req: &SecretRequest<'_>) -> Option<String> {
+        let r = self.0.token(req.placement)?;
+        self.0.source.value(&r)
+    }
+}
+
+/// Forwards command-line events to the telemetry queue; captures a written file's content
+/// before its event so the file event can reference the stored body.
+struct CaptureObserver {
+    channel: u32,
+    telemetry: Telemetry,
+    fs: Option<SharedFs>,
+    max_file: usize,
+}
+
+impl ShellObserver for CaptureObserver {
+    fn on_event(&self, record: &EventRecord) {
+        if let (ShellEvent::FileWritten { path, .. }, Some(fs)) = (&record.event, &self.fs)
+            && let Some((data, truncated)) = fs.content(path, self.max_file)
+        {
+            self.telemetry.send_written(path.clone(), data, truncated);
+        }
+        self.telemetry.send(Note::Shell {
+            channel: self.channel,
+            record: Box::new(record.clone()),
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// One connection
+// ---------------------------------------------------------------------------------------------
+
+/// Count of running command-line sessions, to let a cancelled connection save its state.
+#[derive(Debug, Default)]
+pub struct Active {
+    n: AtomicUsize,
+    idle: Notify,
+}
+
+/// Decrements [`Active`] on drop.
+pub struct ActiveGuard(Arc<Active>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.n.fetch_sub(1, Ordering::AcqRel);
+        self.0.idle.notify_waiters();
+    }
+}
+
+impl Active {
+    /// Registers a running session.
+    pub fn enter(self: &Arc<Self>) -> ActiveGuard {
+        self.n.fetch_add(1, Ordering::AcqRel);
+        ActiveGuard(self.clone())
+    }
+
+    /// Resolves when no session runs.
+    pub async fn idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            if self.n.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// How a channel's command line ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunEnd {
+    /// The session ended by itself (logout, end of input, limit); exit code when known.
+    Done(Option<i32>),
+    /// The connection was cancelled.
+    Cancelled,
+}
+
+/// One connection's command-line state.
+pub struct ConnRuntime {
+    cmd: Arc<CommandLine>,
+    workspace: Option<Workspace>,
+    telemetry: Telemetry,
+    conn: ConnInfo,
+    env: Arc<dyn Env>,
+    cancel: CancellationToken,
+    actor: String,
+    active: Arc<Active>,
+    cli_config: OnceCell<Value>,
+    final_config: Mutex<Option<Value>>,
+}
+
+impl std::fmt::Debug for ConnRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnRuntime")
+            .field("session", &self.conn.session_id)
+            .field("actor", &self.actor)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The actor key of a session: the attributed actor, or the session itself.
+pub fn actor_key(actor: Option<&str>, session: &str) -> String {
+    match actor {
+        Some(a) if !a.is_empty() => a.to_owned(),
+        _ => format!("session:{session}"),
+    }
+}
+
+impl ConnRuntime {
+    /// The state of one connection.
+    pub fn new(
+        cmd: Arc<CommandLine>,
+        telemetry: Telemetry,
+        conn: ConnInfo,
+        env: Arc<dyn Env>,
+        cancel: CancellationToken,
+        actor: Option<&str>,
+    ) -> Self {
+        let actor = actor_key(actor, &conn.session_id);
+        let workspace = cmd
+            .world
+            .as_ref()
+            .map(|w| Workspace::new(w.clone(), &actor, &conn.session_id));
+        Self {
+            cmd,
+            workspace,
+            telemetry,
+            conn,
+            env,
+            cancel,
+            actor,
+            active: Arc::new(Active::default()),
+            cli_config: OnceCell::new(),
+            final_config: Mutex::new(None),
+        }
+    }
+
+    /// The running-session counter.
+    pub fn active(&self) -> Arc<Active> {
+        self.active.clone()
+    }
+
+    /// The telemetry queue.
+    pub fn telemetry(&self) -> &Telemetry {
+        &self.telemetry
+    }
+
+    fn cli_key(&self, name: &str) -> StateKey {
+        StateKey {
+            decoy: self.cmd.decoy.clone(),
+            profile: CLI_STATE_PROFILE.to_owned(),
+            scope: ScopeKey::Actor(self.actor.clone()),
+            name: format!("config/{name}"),
+        }
+    }
+
+    async fn cli_config(&self, name: &str, base: &Value, persist: bool) -> Value {
+        self.cli_config
+            .get_or_init(|| async {
+                if persist
+                    && let Ok(Some(v)) = self.cmd.state.get(&self.cli_key(name)).await
+                    && v.is_object()
+                {
+                    return v;
+                }
+                base.clone()
+            })
+            .await
+            .clone()
+    }
+
+    fn hooks(&self, channel: u32, fs: Option<SharedFs>) -> Hooks {
+        Hooks {
+            fetch: Arc::new(DenyFetch(self.cmd.download.clone())),
+            honeytokens: match &self.cmd.tokens {
+                Some(t) => Arc::new(TokenHook(t.clone())),
+                None => Arc::new(NoHoneytokens),
+            },
+            auth: self.cmd.auth.clone(),
+            observer: Arc::new(CaptureObserver {
+                channel,
+                telemetry: self.telemetry.clone(),
+                fs,
+                max_file: self.cmd.capture.max_file_bytes,
+            }),
+            ..Hooks::default()
+        }
+    }
+
+    /// Opens a command-line session for `username` on `channel`.
+    async fn open(
+        &self,
+        channel: u32,
+        username: &str,
+        pty: Option<TermSize>,
+        window: Option<watch::Receiver<TermSize>>,
+    ) -> Result<ShellSession, String> {
+        let options = || SessionOptions {
+            pty,
+            skip_delays: false,
+            window: window.clone(),
+        };
+        match &self.cmd.engine {
+            Prepared::Shell {
+                dialect,
+                umask,
+                cwd,
+                logins,
+                fallback,
+            } => {
+                let ws = self
+                    .workspace
+                    .as_ref()
+                    .ok_or_else(|| "no filesystem".to_owned())?;
+                let fs = ws.fs().await?;
+                let report = ws.load_report();
+                if report.skipped > 0 && channel_is_first(channel) {
+                    self.telemetry.send(Note::Anomaly {
+                        protocol: "service",
+                        code: "world_partly_loaded".into(),
+                        detail: format!(
+                            "{} entries left out of the session's copy: {}",
+                            report.skipped,
+                            report.first_error.unwrap_or_default()
+                        ),
+                    });
+                }
+                let login = logins
+                    .get(username)
+                    .cloned()
+                    .unwrap_or_else(|| username.to_owned());
+                let mut candidates = vec![login];
+                if let Some(f) = fallback
+                    && !candidates.contains(f)
+                {
+                    candidates.push(f.clone());
+                }
+                let mut last = String::from("no login");
+                for login in candidates {
+                    let persona = ShellPersona {
+                        facts: self.cmd.facts.clone(),
+                        login,
+                        cwd: cwd.clone(),
+                        umask: *umask,
+                        pid: None,
+                    };
+                    let params = SessionParams {
+                        conn: self.conn.clone(),
+                        env: self.env.clone(),
+                        hooks: self.hooks(channel, Some(fs.clone())),
+                        limits: self.cmd.limits.clone(),
+                    };
+                    match ShellSession::shell(
+                        dialect.clone(),
+                        persona,
+                        Box::new(fs.clone()),
+                        params,
+                        options(),
+                    ) {
+                        Ok(s) => return Ok(s),
+                        Err(e) => last = e.to_string(),
+                    }
+                }
+                Err(last)
+            }
+            Prepared::Cli {
+                dialect,
+                name,
+                config,
+                persist,
+            } => {
+                let config = self.cli_config(name, config, *persist).await;
+                let persona = CliPersona {
+                    facts: self.cmd.facts.clone(),
+                    config,
+                };
+                let params = SessionParams {
+                    conn: self.conn.clone(),
+                    env: self.env.clone(),
+                    hooks: self.hooks(channel, None),
+                    limits: self.cmd.limits.clone(),
+                };
+                Ok(ShellSession::cli(
+                    dialect.clone(),
+                    persona,
+                    username,
+                    params,
+                    options(),
+                ))
+            }
+        }
+    }
+
+    fn keep_config(&self, session: &ShellSession) {
+        if let Some(c) = session.summary().final_config {
+            *self.final_config.lock() = Some(c);
+        }
+    }
+
+    /// Runs an interactive session over `input` and `output` until it ends or the
+    /// connection is cancelled.
+    pub async fn interactive<R, W>(
+        &self,
+        channel: u32,
+        username: &str,
+        pty: Option<TermSize>,
+        window: Option<watch::Receiver<TermSize>>,
+        input: R,
+        output: W,
+    ) -> Result<RunEnd, String>
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        if self.cancel.is_cancelled() {
+            return Ok(RunEnd::Cancelled);
+        }
+        let _guard = self.active.enter();
+        // The command line's futures are large: keep them on the heap.
+        let mut session = Box::pin(self.open(channel, username, pty, window)).await?;
+        let end = tokio::select! {
+            _ = Box::pin(session.run(input, output)) => RunEnd::Done(None),
+            () = self.cancel.cancelled() => RunEnd::Cancelled,
+        };
+        self.keep_config(&session);
+        self.telemetry.send(Note::Flush {
+            channel,
+            exit_code: None,
+        });
+        Ok(end)
+    }
+
+    /// Runs one command and writes its output (with the dialect's delays) to `stdout` and
+    /// `stderr`.
+    pub async fn exec<W1, W2>(
+        &self,
+        channel: u32,
+        username: &str,
+        command: &[u8],
+        stdout: &mut W1,
+        stderr: &mut W2,
+    ) -> Result<RunEnd, String>
+    where
+        W1: AsyncWrite + Unpin + Send,
+        W2: AsyncWrite + Unpin + Send,
+    {
+        if self.cancel.is_cancelled() {
+            return Ok(RunEnd::Cancelled);
+        }
+        let _guard = self.active.enter();
+        let mut session = Box::pin(self.open(channel, username, None, None)).await?;
+        let max_delay = self.cmd.limits.max_delay_ms;
+        let work = async {
+            let result = Box::pin(session.exec(command)).await;
+            for chunk in &result.chunks {
+                let delay = chunk.delay_ms.min(max_delay);
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                let w: &mut (dyn AsyncWrite + Unpin + Send) = match chunk.stream {
+                    Stream::Stdout => stdout,
+                    Stream::Stderr => stderr,
+                };
+                if w.write_all(&chunk.bytes).await.is_err() {
+                    break;
+                }
+            }
+            let _ = stdout.flush().await;
+            let _ = stderr.flush().await;
+            result.exit_status
+        };
+        let end = tokio::select! {
+            code = Box::pin(work) => RunEnd::Done(Some(code)),
+            () = self.cancel.cancelled() => RunEnd::Cancelled,
+        };
+        self.keep_config(&session);
+        self.telemetry.send(Note::Flush {
+            channel,
+            exit_code: match end {
+                RunEnd::Done(c) => c.map(i64::from),
+                RunEnd::Cancelled => None,
+            },
+        });
+        Ok(end)
+    }
+
+    /// Saves the actor's filesystem and configuration changes. Call once, after every
+    /// channel has ended.
+    pub async fn finish(&self) {
+        if let Some(ws) = &self.workspace
+            && let Some(report) = Box::pin(ws.persist()).await
+            && report.skipped > 0
+        {
+            self.telemetry.send(Note::Anomaly {
+                protocol: "service",
+                code: "world_partly_saved".into(),
+                detail: format!(
+                    "{} changes not saved: {}",
+                    report.skipped,
+                    report.first_error.unwrap_or_default()
+                ),
+            });
+        }
+        let config = self.final_config.lock().take();
+        if let (Prepared::Cli { name, persist, .. }, Some(config)) = (&self.cmd.engine, config)
+            && *persist
+        {
+            let size = serde_json::to_vec(&config)
+                .map(|v| v.len())
+                .unwrap_or(usize::MAX);
+            if size > MAX_VALUE_BYTES {
+                self.telemetry.send(Note::Anomaly {
+                    protocol: "service",
+                    code: "cli_config_not_saved".into(),
+                    detail: format!("configuration of {size} bytes exceeds the state bound"),
+                });
+            } else if let Err(e) = self.cmd.state.put(&self.cli_key(name), config, None).await {
+                self.telemetry.send(Note::Anomaly {
+                    protocol: "service",
+                    code: "cli_config_not_saved".into(),
+                    detail: e.to_string(),
+                });
+            }
+        }
+    }
+}
+
+/// Runs `fut` on its own task and waits for it; the task is aborted when the returned future
+/// is dropped (the channel or connection went away).
+///
+/// The command line runs at the bottom of a long chain of futures (session pipeline,
+/// protocol engine, channel, command line, templates); a task of its own starts that part of
+/// the work on a fresh stack.
+pub async fn on_own_task<T: Send + 'static>(
+    fut: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, String> {
+    struct Abort(tokio::task::AbortHandle);
+    impl Drop for Abort {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let handle = tokio::spawn(fut);
+    let _abort = Abort(handle.abort_handle());
+    handle.await.map_err(|e| {
+        if e.is_panic() {
+            "the command line panicked".to_owned()
+        } else {
+            "the command line was aborted".to_owned()
+        }
+    })
+}
+
+/// Load anomalies are reported once per connection: on the first channel (SSH channel
+/// numbers start at 0; Telnet uses 0).
+fn channel_is_first(channel: u32) -> bool {
+    channel == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facts_merge_with_the_descriptor_winning() {
+        let mut a = serde_json::json!({"a": 1, "b": {"c": 2, "d": 3}});
+        merge(&mut a, &serde_json::json!({"b": {"c": 9}, "e": 5}));
+        assert_eq!(
+            a,
+            serde_json::json!({"a": 1, "b": {"c": 9, "d": 3}, "e": 5})
+        );
+    }
+
+    #[test]
+    fn actor_keys_fall_back_to_the_session() {
+        assert_eq!(actor_key(Some("act_1"), "s"), "act_1");
+        assert_eq!(actor_key(None, "s1"), "session:s1");
+        assert_eq!(actor_key(Some(""), "s1"), "session:s1");
+    }
+
+    #[tokio::test]
+    async fn idle_resolves_when_sessions_end() {
+        let a = Arc::new(Active::default());
+        a.idle().await;
+        let g = a.enter();
+        let waiter = {
+            let a = a.clone();
+            async move { a.idle().await }
+        };
+        drop(g);
+        waiter.await;
+    }
+}
