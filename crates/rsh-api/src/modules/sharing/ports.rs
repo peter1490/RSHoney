@@ -1,0 +1,755 @@
+//! Ports of the sharing module and their in-memory implementations.
+//!
+//! | Port | In-memory | Production implementer |
+//! |---|---|---|
+//! | [`PublicationEngine`] | [`MemoryPublicationEngine`] (guard rails, merge, caps; sends nothing) | `rsh-publish` (`FeedCompiler`, formats, TAXII, `DeliveryEngine`) |
+//! | [`DisclosurePackager`] | [`MemoryDisclosurePackager`] (files, SHA-256 manifest, custody) | `rsh-publish` (`package::build_disclosure`) |
+//! | [`DisclosureChannel`] | [`HoldingDisclosureChannel`] (keeps the package inside) | `rsh-publish` sinks (e-mail or CERT portal adapter) |
+//! | [`OpsecInventory`](super::opsec::OpsecInventory) | [`FleetOpsecInventory`](super::opsec::FleetOpsecInventory) | state store behind the fleet module |
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::Duration;
+
+use parking_lot::RwLock;
+use rsh_base::BoxFuture;
+use rsh_core::Timestamp;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::guard::{Accepted, FeedRules, GuardPolicy, RejectionCode, check};
+use super::model::{
+    AcceptedEntry, AllowEntry, Candidate, DeliveryState, Disclosure, EntryWarning, Feed,
+    ManifestFile, PackageManifest, PublishedEntry, RejectedEntry, SubmitReport, entry_fields,
+};
+use super::opsec::{OpsecFilter, OpsecInventory};
+use crate::ids::FeedId;
+use crate::list::{Filter, ListQuery, PageOut};
+use crate::store::{MemoryRepository, Repository, StoreError};
+
+/// Delivery of an external feed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeliveryStatus {
+    /// Whether delivery to the external recipient is switched on.
+    pub enabled: bool,
+    /// Items actually sent outside so far.
+    pub sent: u64,
+    /// What the engine says about it.
+    pub detail: String,
+}
+
+/// The feed compiler and delivery engine (implemented by `rsh-publish`).
+///
+/// The engine applies the guard rails itself: whatever reaches it, it never stores or sends a
+/// protected or allow-listed value.
+pub trait PublicationEngine: Send + Sync + 'static {
+    /// Runs the guard rails over `candidates` without changing anything.
+    fn preview<'a>(
+        &'a self,
+        feed: &'a Feed,
+        candidates: &'a [Candidate],
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<SubmitReport, String>>;
+    /// Runs the guard rails again and merges the accepted candidates into the feed.
+    fn publish<'a>(
+        &'a self,
+        feed: &'a Feed,
+        candidates: &'a [Candidate],
+        by: &'a str,
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<SubmitReport, String>>;
+    /// One page of a feed's entries (fields of [`entry_fields`]).
+    fn entries<'a>(
+        &'a self,
+        feed: FeedId,
+        query: &'a ListQuery,
+    ) -> BoxFuture<'a, Result<PageOut<PublishedEntry>, String>>;
+    /// Number of entries of a feed.
+    fn count(&self, feed: FeedId) -> BoxFuture<'_, Result<u64, String>>;
+    /// Switches on delivery of an approved external feed to its recipient.
+    fn enable_external<'a>(
+        &'a self,
+        feed: &'a Feed,
+    ) -> BoxFuture<'a, Result<DeliveryStatus, String>>;
+    /// Delivery state of a feed.
+    fn delivery(&self, feed: FeedId) -> BoxFuture<'_, Result<DeliveryStatus, String>>;
+}
+
+/// Most allow-list entries read per evaluation.
+pub const MAX_ALLOW_ENTRIES: usize = 100_000;
+
+/// In-memory publication engine: the guard rails of [`super::guard`], merging by canonical
+/// key, caps by priority. It renders and sends nothing: no destination is configured.
+pub struct MemoryPublicationEngine {
+    allow: Arc<dyn Repository<AllowEntry>>,
+    inventory: Arc<dyn OpsecInventory>,
+    policy: GuardPolicy,
+    entries: MemoryRepository<PublishedEntry>,
+    external: RwLock<BTreeMap<FeedId, DeliveryStatus>>,
+    sent: AtomicU64,
+}
+
+impl MemoryPublicationEngine {
+    /// An engine reading the allow-list and the opsec inventory, holding at most `capacity`
+    /// entries over all feeds.
+    pub fn new(
+        allow: Arc<dyn Repository<AllowEntry>>,
+        inventory: Arc<dyn OpsecInventory>,
+        policy: GuardPolicy,
+        capacity: usize,
+    ) -> Self {
+        Self {
+            allow,
+            inventory,
+            policy,
+            entries: MemoryRepository::new(capacity),
+            external: RwLock::new(BTreeMap::new()),
+            sent: AtomicU64::new(0),
+        }
+    }
+
+    /// Items sent outside the organisation (always 0: this engine has no destination).
+    pub fn sent_count(&self) -> u64 {
+        self.sent.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Every stored entry of every feed (tests).
+    pub async fn all_entries(&self) -> Vec<PublishedEntry> {
+        self.entries
+            .scan(usize::MAX)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, v)| v.value)
+            .collect()
+    }
+
+    fn storage_key(feed: FeedId, key: &str) -> String {
+        format!("{feed}/{key}")
+    }
+
+    fn feed_query(feed: FeedId, limit: usize) -> ListQuery {
+        ListQuery::all(entry_fields(), limit).and(Filter::field_equals(
+            entry_fields(),
+            "feed",
+            &feed.to_string(),
+        ))
+    }
+
+    async fn plan(
+        &self,
+        feed: &Feed,
+        candidates: &[Candidate],
+        now: Timestamp,
+    ) -> Result<(SubmitReport, Vec<Planned>), String> {
+        let allow: Vec<AllowEntry> = self
+            .allow
+            .scan(MAX_ALLOW_ENTRIES)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|(_, v)| v.value)
+            .collect();
+        let opsec = OpsecFilter::new(&self.inventory.snapshot().await?);
+        let rules = FeedRules {
+            purpose: feed.purpose,
+            kinds: feed.kinds.clone(),
+            min_confidence: feed.min_confidence,
+            max_ttl: Duration::from_secs(feed.max_ttl_secs),
+        };
+        let mut rejected = Vec::new();
+        let mut warnings = Vec::new();
+        // Canonical key -> (indices, merged candidate).
+        let mut by_key: BTreeMap<String, (Vec<usize>, Accepted)> = BTreeMap::new();
+        for (index, c) in candidates.iter().enumerate() {
+            match check(c, &rules, &allow, &opsec, &self.policy, now) {
+                Ok(acc) => {
+                    warnings.extend(acc.warnings.iter().map(|w| EntryWarning {
+                        index,
+                        detail: w.clone(),
+                    }));
+                    let key = acc.canon.key();
+                    match by_key.get_mut(&key) {
+                        Some((idx, merged)) => {
+                            idx.push(index);
+                            merge(merged, &acc, &self.policy);
+                        }
+                        None => {
+                            by_key.insert(key, (vec![index], acc));
+                        }
+                    }
+                }
+                Err(r) => rejected.push(RejectedEntry {
+                    index,
+                    key: r.key,
+                    reason: r.code,
+                    detail: r.detail,
+                }),
+            }
+        }
+        let existing_count = self.count_of(feed.id).await?;
+        let mut planned = Vec::new();
+        let mut fresh = Vec::new();
+        for (key, (indices, acc)) in by_key {
+            let current = self
+                .entries
+                .get(&Self::storage_key(feed.id, &key))
+                .await
+                .map_err(|e| e.to_string())?;
+            let p = Planned {
+                key,
+                indices,
+                acc,
+                current: current.map(|v| (v.revision, v.value)),
+            };
+            if p.current.is_some() {
+                planned.push(p);
+            } else {
+                fresh.push(p);
+            }
+        }
+        let room = u64::from(feed.max_entries).saturating_sub(existing_count);
+        let room = usize::try_from(room).unwrap_or(usize::MAX);
+        fresh.sort_by(|a, b| priority(&a.acc, &b.acc).then_with(|| a.key.cmp(&b.key)));
+        for (i, p) in fresh.into_iter().enumerate() {
+            if i < room {
+                planned.push(p);
+            } else {
+                for index in &p.indices {
+                    rejected.push(RejectedEntry {
+                        index: *index,
+                        key: Some(p.key.clone()),
+                        reason: RejectionCode::CapExceeded,
+                        detail: format!(
+                            "the feed holds at most {} entries; higher-priority entries filled it",
+                            feed.max_entries
+                        ),
+                    });
+                }
+            }
+        }
+        let mut accepted: Vec<AcceptedEntry> = planned
+            .iter()
+            .flat_map(|p| {
+                p.indices
+                    .iter()
+                    .enumerate()
+                    .map(|(n, index)| AcceptedEntry {
+                        index: *index,
+                        key: p.key.clone(),
+                        merged: n > 0 || p.current.is_some(),
+                    })
+            })
+            .collect();
+        accepted.sort_by_key(|a| a.index);
+        rejected.sort_by_key(|r| r.index);
+        let added = planned.iter().filter(|p| p.current.is_none()).count();
+        let report = SubmitReport {
+            feed_id: feed.id,
+            accepted,
+            rejected,
+            warnings,
+            entry_count: existing_count.saturating_add(u64::try_from(added).unwrap_or(u64::MAX)),
+        };
+        Ok((report, planned))
+    }
+
+    async fn count_of(&self, feed: FeedId) -> Result<u64, String> {
+        let q = Self::feed_query(feed, 1);
+        let page = self.entries.list(&q).await.map_err(|e| e.to_string())?;
+        Ok(page.total.unwrap_or(0))
+    }
+}
+
+struct Planned {
+    key: String,
+    indices: Vec<usize>,
+    acc: Accepted,
+    current: Option<(u64, PublishedEntry)>,
+}
+
+/// Priority order of the caps (as `rsh_publish::compiler::priority_cmp`): higher confidence,
+/// further stage, honey credential, more sessions, more recent last sighting.
+fn priority(a: &Accepted, b: &Accepted) -> Ordering {
+    b.confidence
+        .cmp(&a.confidence)
+        .then_with(|| b.max_stage.cmp(&a.max_stage))
+        .then_with(|| b.honey_credential.cmp(&a.honey_credential))
+        .then_with(|| b.sessions.len().cmp(&a.sessions.len()))
+        .then_with(|| b.last_seen.cmp(&a.last_seen))
+}
+
+fn merge(into: &mut Accepted, other: &Accepted, policy: &GuardPolicy) {
+    into.confidence = into.confidence.max(other.confidence);
+    into.first_seen = into.first_seen.min(other.first_seen);
+    into.last_seen = into.last_seen.max(other.last_seen);
+    into.expires = into.expires.max(other.expires);
+    into.source_class = other.source_class;
+    into.max_stage = into.max_stage.max(other.max_stage);
+    into.honey_credential |= other.honey_credential;
+    for t in &other.tags {
+        if into.tags.len() < policy.max_tags {
+            into.tags.insert(t.clone());
+        }
+    }
+    into.vulns.extend(other.vulns.iter().take(64).cloned());
+    into.sessions.extend(other.sessions.iter().cloned());
+}
+
+fn to_entry(
+    feed: FeedId,
+    key: &str,
+    acc: &Accepted,
+    current: Option<&PublishedEntry>,
+    by: &str,
+    now: Timestamp,
+    policy: &GuardPolicy,
+) -> PublishedEntry {
+    let (algorithm, method) = match &acc.canon {
+        super::guard::Canon::FileHash(a, _) => (Some(*a), None),
+        super::guard::Canon::Fingerprint(m, _) => (None, Some(m.clone())),
+        _ => (None, None),
+    };
+    let mut sessions: std::collections::BTreeSet<String> = acc.sessions.clone();
+    let mut tags = acc.tags.clone();
+    let mut vulns = acc.vulns.clone();
+    let mut entry = PublishedEntry {
+        feed_id: feed,
+        key: key.to_owned(),
+        kind: acc.canon.kind(),
+        value: acc.canon.value(),
+        algorithm,
+        method,
+        confidence: acc.confidence,
+        first_seen: acc.first_seen,
+        last_seen: acc.last_seen,
+        expires: acc.expires,
+        source_class: acc.source_class,
+        max_stage: acc.max_stage,
+        honey_credential: acc.honey_credential,
+        tags: Default::default(),
+        vulns: Default::default(),
+        sessions: Vec::new(),
+        session_count: 0,
+        published_at: now,
+        published_by: by.to_owned(),
+        updated_at: now,
+    };
+    if let Some(cur) = current {
+        entry.confidence = entry.confidence.max(cur.confidence);
+        entry.first_seen = entry.first_seen.min(cur.first_seen);
+        entry.last_seen = entry.last_seen.max(cur.last_seen);
+        entry.expires = entry.expires.max(cur.expires);
+        entry.max_stage = entry.max_stage.max(cur.max_stage);
+        entry.honey_credential |= cur.honey_credential;
+        entry.published_at = cur.published_at;
+        entry.published_by = cur.published_by.clone();
+        for t in &cur.tags {
+            if tags.len() < policy.max_tags {
+                tags.insert(t.clone());
+            }
+        }
+        vulns.extend(cur.vulns.iter().cloned());
+        sessions.extend(cur.sessions.iter().cloned());
+    }
+    let prior = current.map_or(0, |c| c.session_count);
+    let added = u64::try_from(acc.sessions.len()).unwrap_or(u64::MAX);
+    entry.session_count = prior
+        .saturating_add(added)
+        .max(u64::try_from(sessions.len()).unwrap_or(0));
+    entry.tags = tags;
+    entry.vulns = vulns.into_iter().take(64).collect();
+    entry.sessions = sessions
+        .into_iter()
+        .take(policy.max_sessions_kept)
+        .collect();
+    entry
+}
+
+impl PublicationEngine for MemoryPublicationEngine {
+    fn preview<'a>(
+        &'a self,
+        feed: &'a Feed,
+        candidates: &'a [Candidate],
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<SubmitReport, String>> {
+        Box::pin(async move { self.plan(feed, candidates, now).await.map(|(r, _)| r) })
+    }
+
+    fn publish<'a>(
+        &'a self,
+        feed: &'a Feed,
+        candidates: &'a [Candidate],
+        by: &'a str,
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<SubmitReport, String>> {
+        Box::pin(async move {
+            // A concurrent publication to the same keys is retried from a fresh plan.
+            let mut attempts = 0u8;
+            'retry: loop {
+                attempts = attempts.saturating_add(1);
+                let (mut report, planned) = self.plan(feed, candidates, now).await?;
+                for p in &planned {
+                    let skey = Self::storage_key(feed.id, &p.key);
+                    let entry = to_entry(
+                        feed.id,
+                        &p.key,
+                        &p.acc,
+                        p.current.as_ref().map(|c| &c.1),
+                        by,
+                        now,
+                        &self.policy,
+                    );
+                    let written = match &p.current {
+                        Some((rev, _)) => self.entries.update(&skey, *rev, entry).await,
+                        None => self.entries.insert(&skey, entry).await,
+                    };
+                    match written {
+                        Ok(_) => {}
+                        Err(StoreError::Conflict { .. } | StoreError::AlreadyExists)
+                            if attempts < 3 =>
+                        {
+                            continue 'retry;
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                report.entry_count = self.count_of(feed.id).await?;
+                return Ok(report);
+            }
+        })
+    }
+
+    fn entries<'a>(
+        &'a self,
+        feed: FeedId,
+        query: &'a ListQuery,
+    ) -> BoxFuture<'a, Result<PageOut<PublishedEntry>, String>> {
+        Box::pin(async move {
+            let q = query.clone().and(Filter::field_equals(
+                query.fields,
+                "feed",
+                &feed.to_string(),
+            ));
+            let page = self.entries.list(&q).await.map_err(|e| e.to_string())?;
+            Ok(page.map(|(_, v)| v.value))
+        })
+    }
+
+    fn count(&self, feed: FeedId) -> BoxFuture<'_, Result<u64, String>> {
+        Box::pin(async move { self.count_of(feed).await })
+    }
+
+    fn enable_external<'a>(
+        &'a self,
+        feed: &'a Feed,
+    ) -> BoxFuture<'a, Result<DeliveryStatus, String>> {
+        Box::pin(async move {
+            let status = DeliveryStatus {
+                enabled: true,
+                sent: 0,
+                detail: "approved; no destination is configured in this engine, so nothing is \
+                         sent"
+                    .to_owned(),
+            };
+            self.external.write().insert(feed.id, status.clone());
+            Ok(status)
+        })
+    }
+
+    fn delivery(&self, feed: FeedId) -> BoxFuture<'_, Result<DeliveryStatus, String>> {
+        Box::pin(async move {
+            Ok(self
+                .external
+                .read()
+                .get(&feed)
+                .cloned()
+                .unwrap_or(DeliveryStatus {
+                    enabled: false,
+                    sent: 0,
+                    detail: "not delivered outside the organisation".to_owned(),
+                }))
+        })
+    }
+}
+
+/// The content of a disclosure package, validated.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DisclosureContent {
+    /// Reference (the disclosure identifier).
+    pub reference: String,
+    /// Title.
+    pub title: String,
+    /// Summary.
+    pub summary: String,
+    /// Product.
+    pub product: String,
+    /// Affected builds.
+    pub affected_builds: Vec<String>,
+    /// Unaffected builds.
+    pub unaffected_builds: Vec<String>,
+    /// Protocol.
+    pub protocol: String,
+    /// The request, raw.
+    pub request: Vec<u8>,
+    /// Lab result.
+    pub lab_result: String,
+    /// First sighting.
+    pub first_seen: Timestamp,
+    /// Distinct sources.
+    pub sources: u32,
+    /// Related identifiers.
+    pub related: Vec<String>,
+    /// Contact.
+    pub contact: String,
+}
+
+/// A built package.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuiltPackage {
+    /// Manifest.
+    pub manifest: PackageManifest,
+    /// Redactions applied.
+    pub redactions: u32,
+    /// Title as packaged.
+    pub title: String,
+    /// Product as packaged.
+    pub product: String,
+}
+
+/// Builds disclosure packages (implemented by `rsh-publish`, `package::build_disclosure`).
+pub trait DisclosurePackager: Send + Sync + 'static {
+    /// Builds the package; when `opsec` is given, every text is scrubbed with it.
+    fn build<'a>(
+        &'a self,
+        content: &'a DisclosureContent,
+        opsec: Option<&'a OpsecFilter>,
+        actor: &'a str,
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<BuiltPackage, String>>;
+    /// The bytes of one file of a built package.
+    fn file<'a>(
+        &'a self,
+        reference: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, String>>;
+}
+
+/// Format identifier of disclosure manifests (as `rsh_publish::package::FORMAT`).
+pub const PACKAGE_FORMAT: &str = "rshoney-evidence/1";
+
+/// Lossless text form of raw bytes: printable ASCII, tab and line feed kept, everything else
+/// as `\xNN`.
+pub fn lossless_text(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for b in bytes {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e | b'\n' | b'\t' => out.push(char::from(*b)),
+            _ => out.push_str(&format!("\\x{b:02x}")),
+        }
+    }
+    out
+}
+
+/// SHA-256 manifest over named files (canonical JSON of the manifest without its own digest).
+pub fn manifest_of(
+    reference: &str,
+    created: Timestamp,
+    created_by: &str,
+    files: &[(String, String, Vec<u8>, bool)],
+) -> PackageManifest {
+    let mut m = PackageManifest {
+        format: PACKAGE_FORMAT.to_owned(),
+        reference: reference.to_owned(),
+        created,
+        created_by: created_by.to_owned(),
+        files: files
+            .iter()
+            .map(|(name, media, bytes, redacted)| ManifestFile {
+                name: name.clone(),
+                media_type: media.clone(),
+                size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                sha256: hex::encode(Sha256::digest(bytes)),
+                redacted: *redacted,
+            })
+            .collect(),
+        manifest_sha256: String::new(),
+    };
+    let canonical = serde_json::to_vec(&m).unwrap_or_default();
+    m.manifest_sha256 = hex::encode(Sha256::digest(canonical));
+    m
+}
+
+/// Most packages kept by [`MemoryDisclosurePackager`].
+pub const MAX_PACKAGES: usize = 10_000;
+
+/// In-memory packager: `report.md`, `request.txt`, `details.json` and `custody.json`, with a
+/// SHA-256 manifest.
+#[derive(Default)]
+pub struct MemoryDisclosurePackager {
+    files: RwLock<HashMap<String, PackageFiles>>,
+}
+
+/// Named files of a package.
+type PackageFiles = Vec<(String, Vec<u8>)>;
+
+impl DisclosurePackager for MemoryDisclosurePackager {
+    fn build<'a>(
+        &'a self,
+        c: &'a DisclosureContent,
+        opsec: Option<&'a OpsecFilter>,
+        actor: &'a str,
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<BuiltPackage, String>> {
+        Box::pin(async move {
+            let mut redactions = 0u32;
+            let mut t = |s: &str| match opsec {
+                Some(f) => {
+                    let (out, n) = f.scrub(s);
+                    redactions = redactions.saturating_add(n);
+                    out
+                }
+                None => s.to_owned(),
+            };
+            let list = |v: &[String], t: &mut dyn FnMut(&str) -> String| {
+                if v.is_empty() {
+                    "- none listed\n".to_owned()
+                } else {
+                    v.iter().map(|b| format!("- {}\n", t(b))).collect()
+                }
+            };
+            let title = t(&c.title);
+            let product = t(&c.product);
+            let summary = t(&c.summary);
+            let lab = t(&c.lab_result);
+            let contact = t(&c.contact);
+            let affected = list(&c.affected_builds, &mut t);
+            let unaffected = list(&c.unaffected_builds, &mut t);
+            let related = list(&c.related, &mut t);
+            let report = format!(
+                "# {title}\n\nReference: {}\nProduct: {product}\nProtocol: {}\nFirst seen: {}\n\
+                 Distinct sources: {}\n\n## Summary\n\n{summary}\n\n## Affected builds\n\n\
+                 {affected}\n## Unaffected builds\n\n{unaffected}\n## Lab result\n\n{lab}\n\n\
+                 ## Related identifiers\n\n{related}\n## Contact\n\n{contact}\n",
+                c.reference, c.protocol, c.first_seen, c.sources,
+            );
+            let request_txt = t(&lossless_text(&c.request));
+            let details = serde_json::json!({
+                "reference": c.reference,
+                "product": product,
+                "protocol": c.protocol,
+                "affected_builds": c.affected_builds.iter().map(|b| t(b)).collect::<Vec<_>>(),
+                "unaffected_builds": c.unaffected_builds.iter().map(|b| t(b)).collect::<Vec<_>>(),
+                "first_seen": c.first_seen,
+                "sources": c.sources,
+                "related": c.related.iter().map(|b| t(b)).collect::<Vec<_>>(),
+                "request_sha256": hex::encode(Sha256::digest(&c.request)),
+                "request_bytes": c.request.len(),
+            });
+            let custody = serde_json::json!([
+                {"at": now, "actor": actor, "action": "packaged",
+                 "note": if opsec.is_some() { "operational-security filter applied" } else { "internals kept by request" }}
+            ]);
+            let redacted = opsec.is_some();
+            let files: Vec<(String, String, Vec<u8>, bool)> = vec![
+                (
+                    "report.md".into(),
+                    "text/markdown".into(),
+                    report.into_bytes(),
+                    redacted,
+                ),
+                (
+                    "request.txt".into(),
+                    "text/plain".into(),
+                    request_txt.into_bytes(),
+                    redacted,
+                ),
+                (
+                    "details.json".into(),
+                    "application/json".into(),
+                    serde_json::to_vec(&details).unwrap_or_default(),
+                    redacted,
+                ),
+                (
+                    "custody.json".into(),
+                    "application/json".into(),
+                    serde_json::to_vec(&custody).unwrap_or_default(),
+                    false,
+                ),
+            ];
+            let manifest = manifest_of(&c.reference, now, actor, &files);
+            let mut store = self.files.write();
+            if store.len() >= MAX_PACKAGES && !store.contains_key(&c.reference) {
+                return Err("package store at capacity".to_owned());
+            }
+            store.insert(
+                c.reference.clone(),
+                files.into_iter().map(|(n, _, b, _)| (n, b)).collect(),
+            );
+            Ok(BuiltPackage {
+                manifest,
+                redactions,
+                title,
+                product,
+            })
+        })
+    }
+
+    fn file<'a>(
+        &'a self,
+        reference: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, String>> {
+        Box::pin(async move {
+            Ok(self
+                .files
+                .read()
+                .get(reference)
+                .and_then(|fs| fs.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone())))
+        })
+    }
+}
+
+/// What a channel did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeliveryOutcome {
+    /// State.
+    pub state: DeliveryState,
+    /// Detail.
+    pub detail: String,
+}
+
+/// Hands an approved disclosure to its recipient (e-mail, CERT portal; implemented over
+/// `rsh-publish` sinks).
+pub trait DisclosureChannel: Send + Sync + 'static {
+    /// Delivers an approved disclosure.
+    fn deliver<'a>(&'a self, d: &'a Disclosure) -> BoxFuture<'a, Result<DeliveryOutcome, String>>;
+}
+
+/// The default channel: keeps every package inside the organisation and records it.
+#[derive(Default)]
+pub struct HoldingDisclosureChannel {
+    /// Packages handed over (references), in order.
+    pub held: RwLock<Vec<String>>,
+}
+
+impl DisclosureChannel for HoldingDisclosureChannel {
+    fn deliver<'a>(&'a self, d: &'a Disclosure) -> BoxFuture<'a, Result<DeliveryOutcome, String>> {
+        Box::pin(async move {
+            let mut held = self.held.write();
+            if held.len() < MAX_PACKAGES {
+                held.push(d.id.to_string());
+            }
+            Ok(DeliveryOutcome {
+                state: DeliveryState::Held,
+                detail: "no disclosure channel is configured: the package stays inside the \
+                         organisation"
+                    .to_owned(),
+            })
+        })
+    }
+}
