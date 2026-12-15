@@ -62,7 +62,8 @@ pub mod template;
 pub use candidate::{Candidate, CandidateState, QueueConfig};
 pub use descriptor::{MarkerDescriptor, STARTER_DESCRIPTOR_JSON};
 pub use engine::{
-    Analysis, CandidateUpdate, Engine, EngineConfig, EngineSnapshot, EngineStats, UpdateKind,
+    Analysis, CandidateUpdate, Engine, EngineConfig, EngineSnapshot, EngineStats, Observed,
+    UpdateKind,
 };
 pub use error::NoveltyError;
 pub use features::{FeatureKind, FeatureResult};

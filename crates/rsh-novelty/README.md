@@ -19,6 +19,8 @@ let mut engine = Engine::new(EngineConfig::default(), &markers)?;
 // or Engine::with_state(cfg, &markers, Box<dyn NoveltyState>)
 
 let updates: Vec<CandidateUpdate> = engine.observe(&observation);   // per request
+let o: Option<Observed> = engine.observe_scored(&observation);       // + the request's own score,
+                                                                     //   template, family, candidate
 let updates = engine.tick(Millis(now_ms));                           // periodic rescoring/expiry
 let queue: Vec<&Candidate> = engine.ranked();                        // active, best first
 let all = engine.ranked_all();
@@ -32,6 +34,11 @@ let lab: Option<ReplayRequest> = engine.replay_request("c1-…");
 
 let snap: EngineSnapshot = engine.snapshot();                        // serde
 let engine = Engine::restore(cfg, &markers, snap)?;
+let engine = Engine::restore_with_state(cfg, &markers, snap, |st| make_state(st))?;
+// Several engines over one compilation (patterns shared between clones):
+let compiled = markers.compile()?;
+let engine = Engine::with_compiled(cfg, compiled.clone(), state)?;
+let engine = Engine::restore_compiled(cfg, compiled, snap, |st| make_state(st))?;
 
 let report: Report = replay(labelled_stream, &proposed_cfg, &markers)?;
 let diff: ReportDiff = baseline_report.compare(&report);            // found / lost / ranks

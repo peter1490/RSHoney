@@ -168,6 +168,21 @@ pub struct CandidateUpdate {
     pub kind: UpdateKind,
 }
 
+/// What [`Engine::observe_scored`] learnt about one request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Observed {
+    /// The request's own score (before grouping; a candidate's score may differ).
+    pub score: NoveltyScore,
+    /// Its structural template id.
+    pub template: String,
+    /// Its template family id.
+    pub family: String,
+    /// The candidate it joined or created, if any.
+    pub candidate: Option<String>,
+    /// What changed in the candidate queue.
+    pub updates: Vec<CandidateUpdate>,
+}
+
 fn upd(c: &Candidate, at: Millis, kind: UpdateKind) -> CandidateUpdate {
     CandidateUpdate {
         candidate: c.id.clone(),
@@ -367,9 +382,19 @@ impl Engine {
         markers: &MarkerDescriptor,
         state: Box<dyn NoveltyState>,
     ) -> Result<Self, NoveltyError> {
-        cfg.validate()?;
         markers.validate()?;
-        let compiled = markers.compile()?;
+        Self::with_compiled(cfg, markers.compile()?, state)
+    }
+
+    /// An engine over a caller-supplied state, with markers compiled beforehand (by
+    /// [`MarkerDescriptor::compile`] on a validated descriptor). Compiled patterns are shared
+    /// between clones, so several engines can use one compilation.
+    pub fn with_compiled(
+        cfg: EngineConfig,
+        compiled: CompiledMarkers,
+        state: Box<dyn NoveltyState>,
+    ) -> Result<Self, NoveltyError> {
+        cfg.validate()?;
         Ok(Self {
             followups: FollowUpTracker::new(cfg.follow_up.clone()),
             queue: Queue::new(cfg.queue.clone()),
@@ -492,10 +517,19 @@ impl Engine {
 
     /// Observes one request. Returns what changed in the candidate queue.
     pub fn observe(&mut self, obs: &Observation) -> Vec<CandidateUpdate> {
+        self.observe_scored(obs)
+            .map(|o| o.updates)
+            .unwrap_or_default()
+    }
+
+    /// Observes one request like [`Self::observe`] and also returns the request's own score,
+    /// its template and the candidate it joined or created, so that a caller does not have to
+    /// analyse it a second time with [`Self::assess`]. `None` for an ignored duplicate id.
+    pub fn observe_scored(&mut self, obs: &Observation) -> Option<Observed> {
         if !obs.id.is_empty() {
             if self.recent_set.contains(&obs.id) {
                 self.counters.duplicates += 1;
-                return Vec::new();
+                return None;
             }
             self.recent.push_back(obs.id.clone());
             self.recent_set.insert(obs.id.clone());
@@ -559,7 +593,13 @@ impl Engine {
         for link in links {
             self.apply_follow_up(link, &mut promoted, &mut updates);
         }
-        updates
+        Some(Observed {
+            score: sc,
+            template: a.template.id,
+            family: a.template.family,
+            candidate: cand,
+            updates,
+        })
     }
 
     fn remember_seed(&mut self, obs: &Observation, a: &Analysis, sc: &NoveltyScore) {
@@ -1348,6 +1388,31 @@ impl Engine {
         markers: &MarkerDescriptor,
         s: EngineSnapshot,
     ) -> Result<Self, NoveltyError> {
+        Self::restore_with_state(cfg, markers, s, |st| {
+            Ok(Box::new(MemoryState::restore(st)?) as Box<dyn NoveltyState>)
+        })
+    }
+
+    /// Rebuilds an engine from a snapshot over a caller-supplied state: `make_state` receives
+    /// the snapshot's rarity state and returns the [`NoveltyState`] to use (for example one
+    /// that layers a shared baseline over a restored [`MemoryState`]).
+    pub fn restore_with_state(
+        cfg: EngineConfig,
+        markers: &MarkerDescriptor,
+        s: EngineSnapshot,
+        make_state: impl FnOnce(StateSnapshot) -> Result<Box<dyn NoveltyState>, NoveltyError>,
+    ) -> Result<Self, NoveltyError> {
+        markers.validate()?;
+        Self::restore_compiled(cfg, markers.compile()?, s, make_state)
+    }
+
+    /// [`Engine::restore_with_state`] with markers compiled beforehand.
+    pub fn restore_compiled(
+        cfg: EngineConfig,
+        compiled: CompiledMarkers,
+        s: EngineSnapshot,
+        make_state: impl FnOnce(StateSnapshot) -> Result<Box<dyn NoveltyState>, NoveltyError>,
+    ) -> Result<Self, NoveltyError> {
         if s.version != ENGINE_SNAPSHOT_VERSION {
             return Err(NoveltyError::Snapshot(format!(
                 "engine snapshot version {}",
@@ -1360,8 +1425,8 @@ impl Engine {
                 s.template_version
             )));
         }
-        let state = Box::new(MemoryState::restore(s.state)?);
-        let mut e = Self::with_state(cfg, markers, state)?;
+        let state = make_state(s.state)?;
+        let mut e = Self::with_compiled(cfg, compiled, state)?;
         e.followups = FollowUpTracker::restore(e.cfg.follow_up.clone(), s.follow_ups);
         e.queue = Queue::from_candidates(e.cfg.queue.clone(), s.candidates, s.queue_counters);
         e.feedback = s.feedback;
