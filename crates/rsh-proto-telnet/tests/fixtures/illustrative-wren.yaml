@@ -1,0 +1,78 @@
+# UNVERIFIED — not captured from a reference system
+#
+# "WREN-24G" is an invented managed switch. Every text, ordering, timing and limit below was
+# made up to exercise the engine; none describes a real product.
+identity:
+  hostname: WREN-24G
+negotiation:
+  opening:
+    - send:
+        - will: echo
+        - will: sga
+        - do: naws
+    - send:
+        - raw: { hex: "fff1" }
+  options:
+    echo: { local: accept, remote: refuse }
+    sga: { local: accept, remote: accept }
+    naws: { remote: accept }
+    ttype: { remote: refuse }
+  unlisted: { local: refuse, remote: refuse }
+  ttype_requests: 0
+input:
+  line_endings: [crlf, cr_nul]
+  erase: [0x08]
+  erase_echo: "08 20 08"
+  kill: []
+  non_printable: drop
+  echo_newline: "0d 0a"
+output:
+  bare_lf: crlf
+  bare_cr: cr_nul
+banner: "\r\n\r\n    {hostname} managed switch\r\n    authorised use only\r\n\r\n"
+login:
+  steps:
+    - prompt: "User Name: "
+      field: username
+      echo: chars
+    - prompt: "Password: "
+      field: password
+      echo: asterisks
+    - prompt: "\r\nPrivileged password: "
+      field: password
+      echo: none
+      mechanism: enable
+  success: "\r\n"
+  failure: "\r\n!! rejected, try again\r\n\r\n"
+  failure_delay_ms: 500
+  max_attempts: 3
+  at_limit: "!! too many failures, closing\r\n"
+  restart_from: 0
+  username_from_environ: false
+  empty_username: accept
+  echo_requires_will_echo: false
+session:
+  input_mode: line
+  echo: chars
+  exit_text: "\r\nbye\r\n"
+commands:
+  interrupt_at_login: disconnect
+  erase_commands: false
+limits:
+  line_max: 64
+  over_long: { action: disconnect, text: "\r\n!! input too long\r\n" }
+  subneg_max: 64
+  negotiations_per_option: 8
+  negotiations_total: 128
+  max_input_bytes: 65536
+  session_secs: 1800
+  write_timeout_secs: 20
+  backend_queue: 16
+  backend_chunk: 256
+  max_keystroke_gaps: 64
+  max_line_events: 200
+  max_anomaly_events: 32
+  held_input_max: 4096
+timeouts:
+  idle_secs: 45
+  idle_text: "\r\n!! idle, closing\r\n"

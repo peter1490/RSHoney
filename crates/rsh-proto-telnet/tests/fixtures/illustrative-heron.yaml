@@ -1,0 +1,106 @@
+# UNVERIFIED — not captured from a reference system
+#
+# "Heron" is an invented Unix-like host. Every text, ordering, timing and limit below was made
+# up to exercise the engine; none describes a real product.
+identity:
+  hostname: heron
+date_format:
+  format: "[weekday repr:short] [month repr:short] [day padding:space] [hour]:[minute]:[second] [year]"
+  utc_offset_minutes: 0
+negotiation:
+  opening:
+    - send:
+        - do: ttype
+        - do: tspeed
+        - do: xdisploc
+        - do: new_environ
+    - await_replies: { quiet_ms: 200, max_ms: 2000 }
+    - send:
+        - will: sga
+        - will: echo
+        - do: naws
+    - pause_ms: 50
+  options:
+    echo: { local: accept, remote: refuse }
+    sga: { local: accept, remote: accept }
+    ttype:
+      remote: accept
+      on_remote_enabled:
+        - sb: { option: ttype, hex: "01" }
+    tspeed:
+      remote: accept
+      on_remote_enabled:
+        - sb: { option: tspeed, hex: "01" }
+    xdisploc:
+      remote: accept
+      on_remote_enabled:
+        - sb: { option: xdisploc, hex: "01" }
+    new_environ:
+      remote: accept
+      on_remote_enabled:
+        - sb: { option: new_environ, hex: "01" }
+    environ:
+      remote: accept
+      on_remote_enabled:
+        - sb: { option: environ, hex: "01" }
+    naws: { remote: accept }
+    status: { local: ignore, remote: ignore }
+  unlisted: { local: refuse, remote: refuse }
+  ttype_requests: 3
+input:
+  line_endings: [cr, lf]
+  erase: [0x08, 0x7f]
+  erase_echo: "08 20 08"
+  kill: [0x15]
+  non_printable: keep
+  echo_newline: "0d 0a"
+output:
+  bare_lf: crlf
+  bare_cr: as_is
+banner: "\r\nHeronOS 3.2 ({hostname}) (vty0)\r\n\r\n"
+login:
+  steps:
+    - prompt: "{hostname} login: "
+      field: username
+      echo: chars
+    - prompt: "Password: "
+      field: password
+      echo: none
+  success: "\r\nLast seen: {date}\r\n"
+  failure: "\r\nAuthentication refused.\r\n"
+  failure_delay_ms: 2000
+  max_attempts: 3
+  restart_from: 0
+  username_from_environ: true
+  empty_username: reprompt
+  echo_requires_will_echo: true
+session:
+  input_mode: line
+  echo: chars
+  motd: "Welcome to HeronOS, {principal}.\r\n"
+  exit_text: "\r\nsigned off\r\n"
+commands:
+  ayt: "\r\n[heron: yes]\r\n"
+  interrupt_at_login: restart
+  erase_commands: true
+limits:
+  line_max: 512
+  over_long: { action: truncate }
+  subneg_max: 512
+  negotiations_per_option: 16
+  negotiations_total: 512
+  max_input_bytes: 1048576
+  session_secs: 3600
+  write_timeout_secs: 30
+  backend_queue: 64
+  backend_chunk: 1024
+  max_keystroke_gaps: 256
+  max_line_events: 1000
+  max_anomaly_events: 64
+  held_input_max: 8192
+timeouts:
+  login_secs: 60
+  login_text: "\r\nLogin window closed after 60 s.\r\n"
+  idle_secs: 30
+  session_idle_secs: 900
+  session_idle_text: "\r\nidle session closed\r\n"
