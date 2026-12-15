@@ -297,7 +297,9 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
   or absent, header value, header value pattern, body, header count; greedy, simplest first).
   The last route is the key's default and gets no condition. A header value that holds a
   placeholder expansion becomes a pattern of its literal bytes (`Host: {{target.host}}:abc`
-  → `(?-u)^.*\x3Aabc$`). Features whose value holds a reference-specific value are not used
+  → `(?-u)^.*\x3Aabc$`). Whether a header-value condition holds for a request of another
+  route is decided on that request's value, as the runtime decides it (a pattern holds for
+  values other than the one it was made from). Features whose value holds a reference-specific value are not used
   (a condition cannot compare with a fact). Routes no feature separates are told apart by the
   route that answered the previous request on the connection (a `session` flow state);
   failing that, the smallest of them is dropped and reported with the route it cannot be told

@@ -21,11 +21,86 @@ use crate::compiler::{FlowReport, RouteOut, flow_name};
 /// Most separating features combined for one member.
 const MAX_CONJUNCTION: usize = 8;
 
+/// Largest compiled pattern of a header-value condition (bytes of the regex program).
+const MAX_PATTERN_SIZE: usize = 1 << 20;
+
+/// How a header-value condition is evaluated on another request: on the value that request
+/// holds, as the runtime would, not by comparing features (a pattern holds for values other
+/// than the one it was made from).
+#[derive(Clone, Debug)]
+struct ValueTest {
+    /// Header name.
+    name: Vec<u8>,
+    equals: Option<Vec<u8>>,
+    regex: Option<regex::bytes::Regex>,
+}
+
+impl ValueTest {
+    /// The test of a header-value feature; `None` for other features. `Err` when its pattern
+    /// does not compile (the feature is then not used).
+    fn of(f: &Feature) -> Result<Option<ValueTest>, ()> {
+        let ConditionSpec::Header(h) = &f.cond else {
+            return Ok(None);
+        };
+        let Some(v) = &h.value else {
+            return Ok(None);
+        };
+        // The compiler's value features use `equals` or `regex` alone; anything else is
+        // compared as a feature.
+        let plain = !v.case_insensitive
+            && v.normalise.is_empty()
+            && v.one_of.is_none()
+            && v.prefix.is_none()
+            && v.suffix.is_none()
+            && v.contains.is_none()
+            && v.length.is_none();
+        if !plain
+            || h.occurrence != OccurrenceSpec::First
+            || h.count.is_some()
+            || h.present.is_some()
+            || h.name_case_sensitive
+        {
+            return Ok(None);
+        }
+        let regex = match &v.regex {
+            Some(re) => Some(
+                regex::bytes::RegexBuilder::new(re)
+                    .size_limit(MAX_PATTERN_SIZE)
+                    .build()
+                    .map_err(|_| ())?,
+            ),
+            None => None,
+        };
+        Ok(Some(ValueTest {
+            name: h.name.0.clone(),
+            equals: v.equals.as_ref().map(|e| e.0.clone()),
+            regex,
+        }))
+    }
+
+    /// Whether the first header of that name in `run` has a value the test accepts.
+    fn holds(&self, run: &[Feature]) -> bool {
+        let Some(value) = run.iter().find_map(|y| {
+            header_present_name(&y.cond)
+                .filter(|m| m.eq_ignore_ascii_case(&self.name))
+                .map(|_| y.header_value.as_deref())
+        }) else {
+            return false;
+        };
+        let Some(value) = value else {
+            // Value unknown: assume it may hold (the condition then does not separate).
+            return true;
+        };
+        self.equals.as_ref().is_none_or(|e| e == value)
+            && self.regex.as_ref().is_none_or(|r| r.is_match(value))
+    }
+}
+
 /// One way a member's requests differ from other requests.
 #[derive(Clone, Debug)]
 enum Sep {
-    /// A feature of every request of the member.
-    Has(Box<Feature>),
+    /// A feature of every request of the member (with its value test for a header value).
+    Has(Box<Feature>, Option<Box<ValueTest>>),
     /// A header (lower case) present in some other request and in no request of the member.
     Lacks(Vec<u8>),
 }
@@ -33,14 +108,15 @@ enum Sep {
 impl Sep {
     fn rank(&self) -> u8 {
         match self {
-            Sep::Has(f) => f.rank,
+            Sep::Has(f, _) => f.rank,
             Sep::Lacks(_) => 2,
         }
     }
 
     fn holds(&self, run: &[Feature]) -> bool {
         match self {
-            Sep::Has(f) => run.iter().any(|y| y.cond == f.cond),
+            Sep::Has(_, Some(t)) => t.holds(run),
+            Sep::Has(f, None) => run.iter().any(|y| y.cond == f.cond),
             Sep::Lacks(n) => !run
                 .iter()
                 .any(|y| header_present_name(&y.cond).is_some_and(|m| m.eq_ignore_ascii_case(n))),
@@ -49,7 +125,7 @@ impl Sep {
 
     fn cond(&self) -> ConditionSpec {
         match self {
-            Sep::Has(f) => f.cond.clone(),
+            Sep::Has(f, _) => f.cond.clone(),
             Sep::Lacks(n) => ConditionSpec::Not(Box::new(ConditionSpec::Header(HeaderCondSpec {
                 name: ByteLit(n.clone()),
                 name_case_sensitive: false,
@@ -120,7 +196,12 @@ fn separate(mine: &[Vec<Feature>], others: &[&Vec<Feature>]) -> Option<Vec<Sep>>
     let mut cands: Vec<Sep> = first
         .iter()
         .filter(|f| mine.iter().all(|r| r.iter().any(|y| y.cond == f.cond)))
-        .map(|f| Sep::Has(Box::new(f.clone())))
+        .filter_map(|f| {
+            let test = ValueTest::of(f).ok()?;
+            let sep = Sep::Has(Box::new(f.clone()), test.map(Box::new));
+            // A value test must accept every request of the member it is made from.
+            mine.iter().all(|r| sep.holds(r)).then_some(sep)
+        })
         .collect();
     let mut lacks: Vec<Vec<u8>> = Vec::new();
     for o in others {
@@ -393,6 +474,7 @@ mod tests {
             }),
             rank: 2,
             label: format!("header {name}"),
+            header_value: Some(Vec::new()),
         }
     }
 
@@ -404,6 +486,7 @@ mod tests {
             }),
             rank: 5,
             label: format!("{n} header lines"),
+            header_value: None,
         }
     }
 
@@ -416,6 +499,55 @@ mod tests {
         assert_eq!(seps.len(), 1);
         // Header presence (rank 2) beats header count (rank 5).
         assert!(matches!(&seps[0], Sep::Lacks(n) if n == b"if-modified-since"));
+    }
+
+    fn host(value: &[u8]) -> Feature {
+        Feature {
+            header_value: Some(value.to_vec()),
+            ..present("Host")
+        }
+    }
+
+    fn host_pattern(re: &str) -> Feature {
+        Feature {
+            cond: ConditionSpec::Header(HeaderCondSpec {
+                name: ByteLit(b"Host".to_vec()),
+                name_case_sensitive: false,
+                present: None,
+                value: Some(rsh_profile::spec::BytesMatchSpec {
+                    regex: Some(re.to_owned()),
+                    ..Default::default()
+                }),
+                occurrence: OccurrenceSpec::First,
+                count: None,
+            }),
+            rank: 3,
+            label: format!("header Host ~ {re}"),
+            header_value: None,
+        }
+    }
+
+    #[test]
+    fn a_pattern_is_evaluated_on_the_other_requests_value() {
+        // Mine: `Host: <addr>:<port>`, its pattern `^.*:.*$`. Other: `Host: <host>:abc`, whose
+        // own pattern differs but whose value the first pattern accepts: not separated by it.
+        let mine = vec![vec![
+            host(b"10.0.0.1:8080"),
+            host_pattern("(?-u)^.*\\x3A.*$"),
+            count(1),
+        ]];
+        let other = vec![
+            host(b"www.example.test:abc"),
+            host_pattern("(?-u)^.*\\x3Aabc$"),
+            count(1),
+        ];
+        assert!(separate(&mine, &[&other]).is_none());
+        // The other way round, the other's pattern rejects my value: it separates.
+        let seps = separate(std::slice::from_ref(&other), &[&mine[0]]).expect("separable");
+        assert!(matches!(&seps[0], Sep::Has(f, Some(_)) if f.label.contains("abc")));
+        // A value of another request without a Host header never satisfies a Host pattern.
+        let bare = vec![count(1)];
+        assert!(separate(&mine, &[&bare]).is_some());
     }
 
     #[test]
@@ -436,7 +568,7 @@ mod tests {
         let seps = separate(&mine, &[&other]).expect("separable");
         assert!(
             seps.iter()
-                .all(|s| !matches!(s, Sep::Has(f) if f.label == "header X-A"))
+                .all(|s| !matches!(s, Sep::Has(f, _) if f.label == "header X-A"))
         );
         assert!(seps.iter().all(|s| mine.iter().all(|r| s.holds(r))));
         assert!(!seps.iter().all(|s| s.holds(&other)));

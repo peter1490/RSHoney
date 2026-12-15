@@ -1186,6 +1186,9 @@ pub struct Feature {
     /// Sort rank (simpler first).
     pub rank: u8,
     pub label: String,
+    /// For a header-presence feature: the header's value as the request holds it, so that a
+    /// value condition of another route (a pattern in particular) can be evaluated on it.
+    pub header_value: Option<Vec<u8>>,
 }
 
 /// Request features usable to tell routes with the same key apart: version, anomalies,
@@ -1245,12 +1248,14 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
         }),
         rank: 0,
         label: format!("version {}", String::from_utf8_lossy(&e.view.version)),
+        header_value: None,
     });
     for a in &e.view.anomalies {
         out.push(Feature {
             cond: ConditionSpec::Anomaly(a.clone()),
             rank: 1,
             label: format!("anomaly {a}"),
+            header_value: None,
         });
     }
     let req = run.tx.get(e.tx.clone()).unwrap_or(&[]);
@@ -1266,6 +1271,7 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
             }),
             rank: 2,
             label: format!("header {}", String::from_utf8_lossy(n)),
+            header_value: Some(v.to_vec()),
         });
         // Value: only when no placeholder expansion falls inside the header line.
         let line_off = crate::util::find(req, n).map(|o| e.tx.start + o);
@@ -1291,6 +1297,7 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
                     String::from_utf8_lossy(n),
                     String::from_utf8_lossy(v)
                 ),
+                header_value: None,
             });
         } else if let Some(re) = line_off.and_then(|o| value_pattern(run, o + n.len(), v)) {
             out.push(Feature {
@@ -1307,6 +1314,7 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
                 }),
                 rank: 3,
                 label: format!("header {} ~ {re}", String::from_utf8_lossy(n)),
+                header_value: None,
             });
         }
     }
@@ -1322,6 +1330,7 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
             }),
             rank: 4,
             label: format!("body of {} bytes", e.view.body.len()),
+            header_value: None,
         });
     }
     out.push(Feature {
@@ -1331,6 +1340,7 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
         }),
         rank: 5,
         label: format!("{} header lines", e.view.headers.len()),
+        header_value: None,
     });
     out
 }
