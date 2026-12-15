@@ -1074,6 +1074,32 @@ pub struct RouteSpec {
     /// Capture reference this route was compiled from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
+    /// Answer as soon as the request head is complete, before its body is read (FORMAT.md
+    /// §4.6). Absent: the route answers complete requests only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_body: Option<BeforeBodySpec>,
+}
+
+/// An answer given before the request body is read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BeforeBodySpec {
+    /// What becomes of the unread body.
+    #[serde(default)]
+    pub body: BodyFate,
+}
+
+/// What becomes of a request body after an answer given before it was read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyFate {
+    /// Read by its framing and discarded; the route's connection disposition applies once
+    /// it is gone (a closing route closes after the body, or at the body timeout).
+    #[default]
+    Drain,
+    /// Not read: a closing route closes at once; on a kept-alive connection what follows the
+    /// head is parsed as the next request.
+    Ignore,
 }
 
 /// Response template.

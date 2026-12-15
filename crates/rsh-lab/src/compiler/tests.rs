@@ -85,6 +85,7 @@ fn route(id: &str, target: &str, status: &str) -> RouteSpec {
         stage: None,
         handoff: false,
         evidence: None,
+        before_body: None,
     }
 }
 

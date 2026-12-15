@@ -60,9 +60,10 @@ pub use hooks::{
 pub use lit::{ByteLit, TemplateSource};
 pub use model::Limits;
 pub use plan::{
-    Annotations, ChunkPlan, ConnectionDisposition, CredentialAttempt, Framing, HandoffDescriptor,
-    HoneytokenEmission, HttpMessage, LineEnding, MatchTier, Miss, MissReason, Outcome,
-    PlannedHeader, PlannedMessage, ResponsePlan, ResponseSource, StateChange, VulnAnnotation,
+    Annotations, ChunkPlan, ConnectionDisposition, CredentialAttempt, EarlyAnswer, Framing,
+    HandoffDescriptor, HoneytokenEmission, HttpMessage, LineEnding, MatchTier, Miss, MissReason,
+    Outcome, PlannedHeader, PlannedMessage, ResponsePlan, ResponseSource, StateChange,
+    VulnAnnotation,
 };
 pub use render::StateTtls;
 pub use request::HttpRequestView;

@@ -712,6 +712,7 @@ impl<'a> Analyzer<'a> {
         let datas: Vec<&[u8]> = runs.iter().map(|r| r.step_rx(step)).collect();
         let base_opts = |r: &RunView| SegmentOptions {
             datagrams: (transport == TransportKind::Udp).then(|| r.chunk_ranges(step)),
+            bodiless: crate::compiler::request::bodiless_in_step(r, step),
             ..SegmentOptions::default()
         };
         let mut segs: Vec<Segmented> = runs

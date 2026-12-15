@@ -1195,3 +1195,94 @@ async fn exact_rendered_targets_read_facts_only() {
         other => panic!("expected missing facts, got {other:?}"),
     }
 }
+
+// --- Answers before the body -------------------------------------------------------------------
+
+const EARLY_ROUTES: &str = r#"
+  - id: early-refusal
+    layer: webserver
+    match: { exact: { method: POST, target: /upload } }
+    before_body: {}
+    response:
+      status: HTTP/1.1 405 Not Allowed
+      headers:
+        - [Content-Length, "0"]
+      connection: close
+  - id: early-desync
+    layer: webserver
+    match: { exact: { method: PUT, target: /upload } }
+    before_body: { body: ignore }
+    response:
+      status: HTTP/1.1 400 Bad Request
+      headers:
+        - [Content-Length, "0"]
+"#;
+
+fn post(target: &str, body: &str) -> rsh_profile::HttpRequestView {
+    let mut v =
+        rsh_profile::HttpRequestView::new("POST", Bytes::copy_from_slice(target.as_bytes()))
+            .with_header("Host", "gw.example.test")
+            .with_header("Content-Length", body.len().to_string());
+    v.body = Bytes::copy_from_slice(body.as_bytes());
+    v.body_length = body.len() as u64;
+    v
+}
+
+#[tokio::test]
+async fn before_body_routes_answer_on_the_head() {
+    let routes = with_rendered_route(EARLY_ROUTES);
+    let bundle = load_edited(&[("routes/webserver.yaml", Some(&routes))]);
+    let h = Harness::build(bundle, &[], 7);
+    let ctx = rsh_profile::RequestContext {
+        conn: &h.conn,
+        actor: None,
+    };
+    let early = h
+        .runtime
+        .respond_before_body(&post("/upload", ""), &ctx)
+        .await
+        .expect("an early answer");
+    assert_eq!(early.plan.annotations.route_id, "early-refusal");
+    assert_eq!(early.body, rsh_profile::spec::BodyFate::Drain);
+    assert_eq!(early.plan.connection, ConnectionDisposition::Close);
+
+    let mut put = post("/upload", "");
+    put.method = Bytes::from_static(b"PUT");
+    let early = h.runtime.respond_before_body(&put, &ctx).await.unwrap();
+    assert_eq!(early.body, rsh_profile::spec::BodyFate::Ignore);
+
+    // Other routes wait for the body; the complete request is answered as usual.
+    assert!(
+        h.runtime
+            .respond_before_body(&post("/api/login", "a=b"), &ctx)
+            .await
+            .is_none()
+    );
+    // The same early route also answers a complete request.
+    assert_eq!(
+        h.answer(&post("/upload", "x=1")).await.annotations.route_id,
+        "early-refusal"
+    );
+}
+
+#[tokio::test]
+async fn bundles_without_before_body_never_answer_early() {
+    let h = Harness::new(&[]);
+    let ctx = rsh_profile::RequestContext {
+        conn: &h.conn,
+        actor: None,
+    };
+    assert!(
+        h.runtime
+            .respond_before_body(&post("/login.html", ""), &ctx)
+            .await
+            .is_none()
+    );
+}
+
+#[test]
+fn before_body_rejects_unknown_fates() {
+    let routes = with_rendered_route(&EARLY_ROUTES.replace("ignore", "maybe"));
+    let err = load_error(&[("routes/webserver.yaml", Some(&routes))]);
+    assert!(err.to_string().contains("before_body"), "{err}");
+}

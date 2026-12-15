@@ -8,8 +8,9 @@ use rsh_http::ConnPolicy;
 use rsh_profile::ByteLit;
 use rsh_profile::TemplateSource;
 use rsh_profile::spec::{
-    BytesMatchSpec, ConditionSpec, ConnectionSpec, ExactMatchSpec, ExactRenderedMatchSpec,
-    FieldCondSpec, FieldFromSpec, MatchSpec, ParametricMatchSpec, VariableSpec,
+    BodyFate, BytesMatchSpec, ConditionSpec, ConnectionSpec, ExactMatchSpec,
+    ExactRenderedMatchSpec, FieldCondSpec, FieldFromSpec, MatchSpec, ParametricMatchSpec,
+    VariableSpec,
 };
 
 use crate::analysis::model::{Analysis, FieldClass, IssueKind, ProbeModel, StateSource};
@@ -217,6 +218,9 @@ pub struct ProbeIr<'a> {
     pub idle_gap_us: Option<u64>,
     /// Exchanges the reference processed (later ones were never read).
     pub reachable: usize,
+    /// Exchanges the reference answered on the head, before the body arrived, with what
+    /// became of the body.
+    pub early: Vec<Option<BodyFate>>,
 }
 
 impl ProbeIr<'_> {
@@ -697,29 +701,39 @@ pub fn prepare<'a>(
             ),
         ));
     }
-    // The engine hands a request to the runtime once it is complete (body included); a
-    // reference that answers before the client has sent the rest has no runtime form.
+    // The engine hands a request to the runtime once it is complete, unless a route answers
+    // on the head (`before_body`): a reference that answers after the head and before the
+    // client has sent the body compiles to such a route. An answer before the head is
+    // complete has no runtime form.
+    let mut early = vec![false; n_ex];
     for (k, m) in msgs.iter().enumerate() {
-        let early = runs.iter().zip(&exchanges).any(|(r, ex)| {
-            let Some(e) = ex.get(k) else { return false };
-            let last = e.tx.end.saturating_sub(1);
-            r.run.steps.iter().any(|s| {
-                s.tx.is_some_and(|[a, b]| {
-                    let (a, b) = (
-                        usize::try_from(a).unwrap_or(usize::MAX),
-                        usize::try_from(b).unwrap_or(usize::MAX),
-                    );
-                    a <= last && last < b && s.index > m.step
-                })
-            })
-        });
-        if early {
-            errs.push(err(
+        let mut seen = [false; 2];
+        for (r, ex) in runs.iter().zip(&exchanges) {
+            let Some(e) = ex.get(k) else { continue };
+            match answered_early(r, e, m.step) {
+                Early::No => seen[0] = true,
+                Early::AfterHead => seen[1] = true,
+                Early::BeforeHead => {
+                    errs.push(err(
+                        None,
+                        format!(
+                            "request {k}: the reference answers before the request head is complete (no runtime form)"
+                        ),
+                    ));
+                    break;
+                }
+            }
+        }
+        match seen {
+            [true, true] => errs.push(err(
                 None,
-                format!(
-                    "request {k}: the reference answers before the request is complete (the engine waits for the whole request, body included)"
-                ),
-            ));
+                format!("request {k}: the reference answers before the body in some runs only"),
+            )),
+            [_, e] => {
+                if let Some(slot) = early.get_mut(k) {
+                    *slot = e;
+                }
+            }
         }
     }
     let mut keys = Vec::new();
@@ -780,6 +794,48 @@ pub fn prepare<'a>(
             "the probe sends no complete request".into(),
         )]);
     }
+    // What became of the body of an early answer: a server that closes after the exchange
+    // either closes before the client sends the rest (`ignore`) or once it has (`drain`).
+    let mut fates_of_body: Vec<Option<BodyFate>> = vec![None; n_ex];
+    for (k, slot) in fates_of_body.iter_mut().enumerate() {
+        if !early.get(k).copied().unwrap_or(false) {
+            continue;
+        }
+        if !matches!(
+            fates.get(k),
+            Some(ConnectionSpec::Close | ConnectionSpec::Reset)
+        ) {
+            *slot = Some(BodyFate::Drain);
+            continue;
+        }
+        let mut seen = [false; 2];
+        for (r, ex) in runs.iter().zip(&exchanges) {
+            let Some(sent) = ex.get(k).and_then(|e| rest_sent_at(r, e)) else {
+                continue;
+            };
+            seen[usize::from(r.run.outcome.t_us >= sent)] = true;
+        }
+        *slot = match seen {
+            [true, true] => {
+                return Err(vec![err(
+                    None,
+                    format!(
+                        "request {k}: the reference closes before the body arrives in some runs and after it in others"
+                    ),
+                )]);
+            }
+            [true, false] => Some(BodyFate::Ignore),
+            _ => Some(BodyFate::Drain),
+        };
+    }
+    // An early route is selected on the head: its request features are those of an empty body.
+    let mut exchanges = exchanges;
+    for ex in &mut exchanges {
+        for (e, _) in ex.iter_mut().zip(&early).filter(|(_, e)| **e) {
+            e.view.body = bytes::Bytes::new();
+            e.view.body_length = 0;
+        }
+    }
     Ok(ProbeIr {
         src,
         set,
@@ -792,7 +848,62 @@ pub fn prepare<'a>(
         fates,
         idle_gap_us: idle_gap,
         reachable,
+        early: fates_of_body,
     })
+}
+
+/// When the client started sending the last byte of request `e` (µs from connection start).
+fn rest_sent_at(r: &RunView, e: &ExchangeView) -> Option<u64> {
+    let last = e.tx.end.checked_sub(1)?;
+    r.run.steps.iter().find_map(|s| {
+        let [a, b] = s.tx?;
+        let (a, b) = (
+            usize::try_from(a).unwrap_or(usize::MAX),
+            usize::try_from(b).unwrap_or(usize::MAX),
+        );
+        (a <= last && last < b).then_some(s.t_start_us)
+    })
+}
+
+/// When the reference answered a request, relative to the client's sending of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Early {
+    /// After the whole request was sent (or in the same send burst).
+    No,
+    /// After the head was sent, before the rest of the body.
+    AfterHead,
+    /// Before the head was complete.
+    BeforeHead,
+}
+
+/// Classifies the answer received at step `answer_step` to the request `e` of run `r`.
+fn answered_early(r: &RunView, e: &ExchangeView, answer_step: usize) -> Early {
+    let step_of = |off: usize| {
+        r.run.steps.iter().find_map(|s| {
+            let [a, b] = s.tx?;
+            let (a, b) = (
+                usize::try_from(a).unwrap_or(usize::MAX),
+                usize::try_from(b).unwrap_or(usize::MAX),
+            );
+            (a <= off && off < b).then_some(s.index)
+        })
+    };
+    let last = e.tx.end.saturating_sub(1);
+    if step_of(last).is_none_or(|s| s < answer_step) {
+        return Early::No;
+    }
+    let bytes = r.tx.get(e.tx.clone()).unwrap_or(&[]);
+    let head_len = [&b"\r\n\r\n"[..], b"\n\n", b"\n\r\n"]
+        .iter()
+        .filter_map(|t| crate::util::find(bytes, t).map(|i| i.saturating_add(t.len())))
+        .min()
+        .unwrap_or(bytes.len());
+    let head_last = e.tx.start.saturating_add(head_len).saturating_sub(1);
+    if step_of(head_last).is_some_and(|s| s < answer_step) {
+        Early::AfterHead
+    } else {
+        Early::BeforeHead
+    }
 }
 
 /// A route before identifiers, conditions and generalisation.
@@ -810,6 +921,8 @@ pub struct Cand {
     pub sets: Vec<(String, String, String)>,
     pub emitted: Emitted,
     pub exprs: HashMap<String, FieldExpr>,
+    /// The reference answered on the head, before the body arrived (`before_body`).
+    pub before_body: Option<BodyFate>,
 }
 
 fn place_of(segment: &str) -> Place {
@@ -1053,6 +1166,7 @@ pub async fn cands_of(
                 sets: Vec::new(),
                 emitted,
                 exprs,
+                before_body: p.early.get(k).copied().flatten(),
             }),
             Err(e) => errs.push(err(None, format!("request {k}: {e}"))),
         }

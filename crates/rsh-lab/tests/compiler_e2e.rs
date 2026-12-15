@@ -794,3 +794,87 @@ async fn drift_detects_each_change_class() {
     let md = rsh_lab::compiler::drift::markdown(&behaviour);
     assert!(md.contains("behavioural-change"));
 }
+
+const EARLY: &str = r#"  - id: get-root
+    steps:
+      - send: 'GET / HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: post-withheld-body
+    steps:
+      - send: 'POST / HTTP/1.1\r\nHost: {{target.host}}\r\nContent-Length: 9\r\nExpect: 100-continue\r\n\r\n'
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000 }
+      - send: 'name=test'
+      - recv: { until: close, timeout_ms: 5000 }
+"#;
+
+/// A reference that answers before the body: the route answers on the head, and the body's
+/// fate (drained before the close, or the connection closed at once) comes from the captures.
+async fn early_answer_round_trip(drain: bool) {
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let env = ShiftEnv::new();
+    let corpus = common::write_set(root, "early", EARLY);
+    let s = common::start_early(env.clone(), drain).await;
+    let t = common::write_target(root, "early", "A", s.addr, "web-e01");
+    let dirs = vec![
+        cap(
+            root,
+            &corpus,
+            &t,
+            ConditionKind::Immediate,
+            "immediate",
+            5,
+            env.clone(),
+        )
+        .await,
+    ];
+    let an = analyze(&Captures::load(&dirs).unwrap(), &AnalyzeOptions::default()).unwrap();
+    assert!(an.verdict.ok, "{:#?}", an.issues);
+    let path = root.join("analysis.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&an).unwrap()).unwrap();
+    let src = Source::load(&path, &dirs).unwrap();
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let c = compile(std::slice::from_ref(&src), &config(), sys.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let routes: String = c
+        .files
+        .iter()
+        .filter(|(k, _)| k.starts_with("routes/"))
+        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+        .collect();
+    let fate = if drain { "drain" } else { "ignore" };
+    assert!(
+        routes.contains(&format!("before_body:\n    body: {fate}"))
+            || routes.contains(&format!("before_body: {{ body: {fate} }}")),
+        "{routes}"
+    );
+    assert_eq!(routes.matches("before_body").count(), 1, "{routes}");
+    let out = root.join("bundle");
+    write_bundle(&c, &out).unwrap();
+    let b = build(
+        &out,
+        std::slice::from_ref(&src),
+        &build_opts(&corpus, &root.join("replica")),
+        sys,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        b.report.verdict,
+        GateVerdict::Pass,
+        "{:#?}\n{:#?}",
+        b.report,
+        b.diffs.iter().map(|d| &d.probes).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_answer_with_drained_body() {
+    early_answer_round_trip(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_answer_with_ignored_body() {
+    early_answer_round_trip(false).await;
+}

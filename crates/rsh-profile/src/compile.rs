@@ -1931,6 +1931,7 @@ pub(crate) fn compile(
                 evidence: r.evidence.clone(),
                 order,
                 stateful_vars: Vec::new(),
+                before_body: r.before_body.map(|b| b.body),
             });
         }
     }

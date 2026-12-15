@@ -30,10 +30,10 @@ use bytes::Bytes;
 use indexmap::IndexMap;
 use rsh_base::Env;
 use rsh_profile::spec::{
-    ActionSpec, ConditionSpec, DistributionSpec, EventSpec, FidelityGateSpec, FlowScopeSpec,
-    FlowSpec, FlowStateSpec, FlowVarSpec, LatencySpec, LimitsSpec, MatchSpec, MissSpec,
-    PROFILE_FORMAT, ProductSpec, ProfileSpec, RouteFileSpec, RouteSpec, SetActionSpec, SourceSpec,
-    SurfaceSpec, TransitionSpec, TransportSpec, VariableSpec,
+    ActionSpec, BeforeBodySpec, ConditionSpec, DistributionSpec, EventSpec, FidelityGateSpec,
+    FlowScopeSpec, FlowSpec, FlowStateSpec, FlowVarSpec, LatencySpec, LimitsSpec, MatchSpec,
+    MissSpec, PROFILE_FORMAT, ProductSpec, ProfileSpec, RouteFileSpec, RouteSpec, SetActionSpec,
+    SourceSpec, SurfaceSpec, TransitionSpec, TransportSpec, VariableSpec,
 };
 use rsh_profile::{
     Bundle, ByteLit, DecoyConfig, LoadOptions, MemoryStateStore, Runtime, RuntimeDeps,
@@ -606,14 +606,16 @@ pub async fn compile(
                     p.runs.first().map_or("", |r| r.run.run.as_str()),
                     c.exchange
                 )),
+                before_body: c.before_body.map(|body| BeforeBodySpec { body }),
             };
             let sig = format!(
-                "{}\n{}\n{}\n{}\n{:?}",
+                "{}\n{}\n{}\n{}\n{:?}\n{}",
                 c.key.id(),
                 yaml(&spec.response),
                 yaml(&spec.vars),
                 yaml(&spec.when),
-                c.sets
+                c.sets,
+                yaml(&spec.before_body)
             );
             if let Some(&ri) = sigs.get(&sig) {
                 routes[ri].members.push((c.probe, c.exchange));

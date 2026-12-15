@@ -966,3 +966,77 @@ async fn basic_credentials_are_emitted() {
         }
     );
 }
+
+fn early_close_handler() -> std::sync::Arc<TestHandler> {
+    TestHandler::with_before_body(
+        |_| ok("late"),
+        |_, _, _| BodyAction::RespondThenDrain {
+            plan: ResponsePlan::raw("HTTP/1.1 405 Not Allowed\r\n\r\n").then(After::Close),
+        },
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn early_closing_answer_waits_for_the_body() {
+    let h = early_close_handler();
+    let (mut c, task) = start(ConnPolicy::default(), h.clone());
+    c.write_all(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        text(&read_n(&mut c, 28).await),
+        "HTTP/1.1 405 Not Allowed\r\n\r\n"
+    );
+    // The connection stays open while the body is pending.
+    let mut one = [0u8; 1];
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), c.read(&mut one))
+            .await
+            .is_err()
+    );
+    let sent = Instant::now();
+    c.write_all(b"hello").await.unwrap();
+    assert!(read_to_close(&mut c).await.is_empty());
+    assert!(sent.elapsed() < Duration::from_millis(50));
+    let summary = task.await.unwrap();
+    assert_eq!(
+        summary.end,
+        EndReason::Plan {
+            after: After::Close
+        }
+    );
+    let drained = h.events().into_iter().find_map(|e| match e {
+        HttpEvent::BodyDrained { raw, complete, .. } => Some((raw, complete)),
+        _ => None,
+    });
+    assert_eq!(drained, Some((RawBytes::from("hello"), true)));
+    // The early plan answered; the body was never handed to `respond`.
+    assert!(h.inputs().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn early_closing_answer_closes_at_the_body_timeout() {
+    let h = early_close_handler();
+    let mut policy = ConnPolicy::default();
+    policy.timeouts.body = Some(TimeoutRule::close_after(5_000));
+    let (mut c, task) = start(policy, h.clone());
+    let begin = Instant::now();
+    c.write_all(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhe")
+        .await
+        .unwrap();
+    assert_eq!(
+        text(&read_to_close(&mut c).await),
+        "HTTP/1.1 405 Not Allowed\r\n\r\n"
+    );
+    let waited = begin.elapsed();
+    assert!(
+        waited >= Duration::from_secs(5) && waited < Duration::from_secs(6),
+        "{waited:?}"
+    );
+    task.await.unwrap();
+    let drained = h.events().into_iter().find_map(|e| match e {
+        HttpEvent::BodyDrained { raw, complete, .. } => Some((raw, complete)),
+        _ => None,
+    });
+    assert_eq!(drained, Some((RawBytes::from("he"), false)));
+}

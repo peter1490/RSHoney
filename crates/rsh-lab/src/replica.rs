@@ -17,13 +17,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rsh_base::{ConnInfo, Env, Transport};
-use rsh_http::{After, ConnPolicy, ExchangeInput, HttpHandler, Payload, Segment, async_trait};
+use rsh_http::{
+    After, Anomaly, BodyAction, BodyInfo, ConnPolicy, ExchangeInput, HttpHandler, Payload,
+    RequestHead, Segment, async_trait,
+};
+use rsh_profile::spec::BodyFate;
 use rsh_profile::{ConnectionDisposition, RequestContext, Runtime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-use crate::compiler::request::view_of_exchange;
+use crate::compiler::request::{view_of_exchange, view_of_head};
 
 /// What the replica does on a miss without a degraded answer.
 pub const MISS_AFTER: After = After::Close;
@@ -148,6 +152,35 @@ impl HttpHandler for ReplicaHandler {
                 to_http_plan(plan)
             }
             None => rsh_http::ResponsePlan::silent(MISS_AFTER),
+        }
+    }
+
+    /// Routes compiled with `before_body` answer on the head; the body then meets its fate.
+    async fn before_body(
+        &self,
+        conn: &ConnInfo,
+        head: &RequestHead,
+        anomalies: &[Anomaly],
+        _info: &BodyInfo,
+    ) -> BodyAction {
+        if self.calibrating.load(Ordering::Relaxed) {
+            return BodyAction::read();
+        }
+        let start = Instant::now();
+        let view = view_of_head(head, anomalies);
+        let ctx = RequestContext { conn, actor: None };
+        let Some(early) = self.runtime.respond_before_body(&view, &ctx).await else {
+            return BodyAction::read();
+        };
+        self.answers.fetch_add(1, Ordering::Relaxed);
+        pad(start, early.plan.delay.saturating_sub(self.floor())).await;
+        let plan = to_http_plan(&early.plan);
+        match early.body {
+            BodyFate::Drain => BodyAction::RespondThenDrain { plan },
+            BodyFate::Ignore => BodyAction::Respond {
+                plan,
+                drain_body: false,
+            },
         }
     }
 }

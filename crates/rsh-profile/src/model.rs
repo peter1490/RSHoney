@@ -215,6 +215,8 @@ pub(crate) struct CompiledRoute {
     pub order: usize,
     /// Stateful variables to prefetch, dependencies first.
     pub stateful_vars: Vec<VarId>,
+    /// Answers before the body is read (`before_body`).
+    pub before_body: Option<crate::spec::BodyFate>,
 }
 
 /// A flow action.

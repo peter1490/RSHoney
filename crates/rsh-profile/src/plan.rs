@@ -336,6 +336,14 @@ impl ResponsePlan {
     }
 }
 
+/// An answer given before the request body is read ([`crate::Runtime::respond_before_body`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlyAnswer {
+    pub plan: ResponsePlan,
+    /// What becomes of the unread body.
+    pub body: crate::spec::BodyFate,
+}
+
 /// Why a request was a miss.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]

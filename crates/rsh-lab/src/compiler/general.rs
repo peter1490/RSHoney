@@ -10,7 +10,8 @@ use std::sync::Arc;
 use rsh_base::Env;
 use rsh_profile::ByteLit;
 use rsh_profile::spec::{
-    BytesMatchSpec, ClassMatchSpec, ConditionSpec, MatchSpec, ParametricMatchSpec, RouteSpec,
+    BeforeBodySpec, BytesMatchSpec, ClassMatchSpec, ConditionSpec, MatchSpec, ParametricMatchSpec,
+    RouteSpec,
 };
 use serde::{Deserialize, Serialize};
 
@@ -306,6 +307,17 @@ async fn try_family(
         return Ok(report);
     };
     let first = &members[t0];
+    // Members answered on the head and members answered after the body are not one class.
+    if let Some(m) = members
+        .iter()
+        .find(|m| cands[m.ci].before_body != cands[first.ci].before_body)
+    {
+        report.reason = format!(
+            "{} and {} differ in when they are answered (before or after the body)",
+            first.label, m.label
+        );
+        return Ok(report);
+    }
     let (sig0, em0) = match &first.form {
         Ok(f) => f.clone(),
         Err(e) => {
@@ -545,6 +557,7 @@ pub(crate) async fn generalise(
                 stage: None,
                 handoff: false,
                 evidence: Some(format!("class:{class}")),
+                before_body: c.before_body.map(|body| BeforeBodySpec { body }),
             };
             let r = try_family(
                 "class",
@@ -715,6 +728,7 @@ pub(crate) async fn generalise(
                 stage: None,
                 handoff: false,
                 evidence: Some(format!("parametric {pattern}")),
+                before_body: c.before_body.map(|body| BeforeBodySpec { body }),
             };
             let r = try_family(
                 "parametric",

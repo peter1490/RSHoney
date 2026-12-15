@@ -9,7 +9,7 @@ use rsh_lab::corpus::load_set_with_diagnostics;
 use rsh_lab::escape::{decode_b64, decode_escapes, decode_hex_loose};
 use rsh_lab::placeholder::{ExpandCtx, SendTemplate};
 use rsh_lab::recognise::{Structure, find_dates, shannon};
-use rsh_lab::segment::{SegmentOptions, segment};
+use rsh_lab::segment::{SegmentOptions, head_answers, segment};
 use rsh_lab::stats::ks_two_sample;
 use rsh_lab::target::TargetDef;
 use rsh_lab::template::{MPart, induce, match_parts};
@@ -65,13 +65,26 @@ proptest! {
 
     #[test]
     fn segmentation_stays_in_bounds(data in prop_oneof![http_like(), prop::collection::vec(any::<u8>(), 0..600)], window in prop::option::of(1usize..64), generic in any::<bool>()) {
-        let opts = SegmentOptions { window, datagrams: None, force_generic: generic };
+        let opts = SegmentOptions { window, datagrams: None, force_generic: generic, bodiless: Vec::new() };
         let seg = segment(&data, &opts);
         for r in seg.all_ranges() {
             prop_assert!(r.start <= r.end && r.end <= data.len());
         }
-        let dg = SegmentOptions { window, datagrams: Some(vec![0..data.len() / 2, data.len() / 2..data.len() + 9]), force_generic: generic };
+        let dg = SegmentOptions { window, datagrams: Some(vec![0..data.len() / 2, data.len() / 2..data.len() + 9]), force_generic: generic, bodiless: Vec::new() };
         for r in segment(&data, &dg).all_ranges() {
+            prop_assert!(r.start <= r.end && r.end <= data.len());
+        }
+    }
+
+    #[test]
+    fn head_answers_stay_in_bounds(data in prop_oneof![http_like(), prop::collection::vec(any::<u8>(), 0..600)], heads in prop::collection::vec(any::<bool>(), 0..8)) {
+        let methods: Vec<&[u8]> = heads.iter().map(|&h| if h { &b"HEAD"[..] } else { &b"GET"[..] }).collect();
+        let offsets = head_answers(&data, &methods);
+        for &o in &offsets {
+            prop_assert!(o < data.len());
+        }
+        let opts = SegmentOptions { bodiless: offsets, ..SegmentOptions::default() };
+        for r in segment(&data, &opts).all_ranges() {
             prop_assert!(r.start <= r.end && r.end <= data.len());
         }
     }

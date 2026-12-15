@@ -18,6 +18,7 @@ use crate::analysis::model::{
 };
 use crate::capture::model::CorpusRef;
 use crate::capture::view::{CaptureMeta, Captures, RunView};
+use crate::compiler::request::bodiless_in_step;
 use crate::corpus::TransportKind;
 use crate::recognise::{DateFormat, find_dates, shannon, year_of};
 use crate::segment::{Framing, Message, Protocol, SegmentOptions, Unit, UnitMeta, segment};
@@ -936,6 +937,7 @@ fn compare_response(
         window: resp.window,
         datagrams: (transport == TransportKind::Udp).then(|| rs.run.chunk_ranges(resp.step)),
         force_generic: resp.protocol == Protocol::Generic,
+        bodiless: bodiless_in_step(rs.run, resp.step),
     };
     let seg = segment(data, &opts);
     match resp.protocol {
