@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 
 /// Body or generic responses longer than this are not split into lines.
 pub const MAX_LINES: usize = 20_000;
-/// Most HTTP messages read from one response.
-pub const MAX_HTTP_MESSAGES: usize = 64;
+/// Most HTTP messages read from one response (as many as requests read from one run,
+/// [`crate::compiler::request::MAX_EXCHANGES`]); bytes after the last one form one trailing
+/// unit.
+pub const MAX_HTTP_MESSAGES: usize = 256;
 
 /// Segmentation family of a response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -446,6 +448,16 @@ pub fn segment(data: &[u8], opts: &SegmentOptions) -> Segmented {
             }
             p = next;
         }
+        if p < data.len() && messages.len() >= MAX_HTTP_MESSAGES {
+            // Over the message cap: the rest is kept, unparsed.
+            messages.push(Message {
+                status: None,
+                headers: Vec::new(),
+                eoh: None,
+                body: generic_units(data, p..data.len(), opts),
+                framing: Framing::None,
+            });
+        }
         return Segmented {
             protocol: Protocol::Http,
             messages,
@@ -535,6 +547,21 @@ mod tests {
         assert_eq!(m.body[0].meta, UnitMeta::ChunkSize { data_len: 5 });
         assert_eq!(text(d, &m.body[1]), b"hello");
         assert_eq!(s.messages[1].framing, Framing::NoBody);
+    }
+
+    #[test]
+    fn long_pipelines_are_segmented_whole() {
+        let one = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let data = one.repeat(120);
+        let s = segment(&data, &SegmentOptions::default());
+        assert_eq!(s.messages.len(), 120);
+        assert!(s.messages.iter().all(|m| m.framing == Framing::ContentLength));
+        // Over the cap, the rest is one trailing unit: no byte is dropped.
+        let data = one.repeat(MAX_HTTP_MESSAGES + 3);
+        let s = segment(&data, &SegmentOptions::default());
+        assert_eq!(s.messages.len(), MAX_HTTP_MESSAGES + 1);
+        let covered: usize = s.all_ranges().iter().map(|r| r.len()).sum();
+        assert_eq!(covered, data.len());
     }
 
     #[test]

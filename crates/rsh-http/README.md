@@ -25,7 +25,7 @@ pub trait HttpHandler: Send + Sync + 'static {
     async fn respond(&self, conn: &ConnInfo, input: &ExchangeInput) -> ResponsePlan;
     // Optional: before a declared body is read (Expect: 100-continue, early 413...).
     async fn before_body(&self, conn, head: &RequestHead, anomalies: &[Anomaly], info: &BodyInfo)
-        -> BodyAction;                       // Read { interim } | Respond { plan, drain_body }
+        -> BodyAction;   // Read { interim } | Respond { plan, drain_body } | RespondThenDrain { plan }
     // Optional: the raw stream after an After::TakeOver plan (101 upgrade, CONNECT).
     async fn take_over(&self, conn, input: &ExchangeInput, stream: TakenStream);
     // Optional: typed events as they happen.
@@ -116,7 +116,7 @@ times, completeness, plan source), `body_drained`, `linger_discarded`, `connecti
 Verified by tests in this crate: parser behaviour on every anomaly class, lossless
 reconstruction of every input, byte-exact plan serialisation, timing of delays and timeouts
 under tokio's paused clock, keep-alive, pipelining, each close mode (RST checked on a real TCP
-socket), take-over, `100-continue`, early response with body drain, and interoperability with
+socket), take-over, `100-continue`, early response with body drain (kept alive, or drained before a close and closed at the body timeout), and interoperability with
 `/usr/bin/curl` (keep-alive reuse, chunked upload with `100-continue`, chunked response with
 extensions and trailers).
 

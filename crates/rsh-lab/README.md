@@ -182,8 +182,12 @@ the compile with the field and the probe named (`--partial` drops such probes an
   normalisation: status line, header names, order, casing and values, body, framing, and
   connection outcome. Every generated value is validated against its class (date format and
   offset, alphabet and length, counter monotonicity, randomness across runs, computed lengths).
-- Per route class, response times are not distinguishable from the reference by a
-  two-sample Kolmogorov–Smirnov test at `--timing-alpha`.
+- Response times (first byte, per route class) pass one family of tests at a family-wise
+  false-alarm rate of `--timing-alpha` (FORMATS.md §3): an exact two-sample
+  Kolmogorov–Smirnov test per class that can reach the level with its sample sizes, plus a
+  van Elteren stratified rank-sum test over every class, with Holm's step-down adjustment.
+  The report states, per class, the test, the samples on each side, the adjusted p-value and
+  the smallest KS distance that would have failed it.
 - The bundle loads with `Bundle::load_dir` and has complete provenance and no leftover
   reference literal.
 
@@ -195,9 +199,12 @@ the compile with the field and the probe named (`--partial` drops such probes an
   consistency: reported `not measured` and waived for this gate.
 - Behaviour with the decoy's real persona: the replay uses the illustrative persona unless
   `--persona` is given.
-- Timing: one KS test per class without multiple-comparison correction, so with many classes
-  a false failure is likely at the default 0.05 (tests use 0.001). Latency was captured
-  client-side, so the lab's loopback round trip is part of the compiled distribution.
+- Timing equality. A passing timing family means no difference was detected at the sample
+  sizes used: with 10 runs per probe a single-probe class only catches a KS distance of about
+  0.9 on its own, and the omnibus test a consistent shift of about 0.05–0.1 in P(candidate
+  slower) across all classes; smaller or class-specific differences can pass. Latency was
+  captured client-side, so the lab's loopback round trip is part of the compiled
+  distribution.
 - Behaviour under load, after long uptime, or across connections beyond the proven flows.
 - Requests with a known key but unseen headers: they get the key's default route (the last of
   its decision list), which is the reference's answer to *some* request with that key.
@@ -245,11 +252,11 @@ the compile with the field and the probe named (`--partial` drops such probes an
   need a per-target rule.
 - Compiler: no layers (docs/03 §4.4 c); no generator for enumerated values, variable-length
   random values, binary random bytes, or history-conditioned values without a proven
-  setter; `{{target.host}}` in an absolute-form or authority-form target has no route form;
-  responses that depend on a request count (nginx `keepalive_requests`) or on a client half
-  close are not expressible; a HEAD answer inside a pipeline is not segmented as such; the
-  connection policy holds only the keep-alive idle timeout; latency includes the lab's
-  loopback round trip.
+  setter; responses that depend on a request count (nginx `keepalive_requests`) or on a
+  client half close are not expressible; early answers (`before_body`) are derived only when
+  the reference answers on the head and the body arrives in a later send burst; interim 1xx
+  responses have no runtime form; the connection policy holds only the keep-alive idle
+  timeout; latency includes the lab's loopback round trip.
 - Corpus format v1 limits the compiler: no variables captured from an earlier response, no
   persona-fact placeholders (probes that send the reference's own values cannot be
   discriminated without leaking them), no computed lengths, no marker for probes that need a

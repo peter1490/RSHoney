@@ -137,16 +137,43 @@ A matching issue gets `explained: <note>`; an unclassified field it covers becom
 
 ## 3. Diff — `rsh-lab/diff@1`
 
-`{schema, tool, corpus, reference: [capture ids], reference_ok, candidate: [{id, ref, variant, runs}], byte_parity: {passed, failed, total, ratio}, probes: [ProbeDiff], timing: [TimingClass], timing_passed}`
+`{schema, tool, corpus, reference: [capture ids], reference_ok, candidate: [{id, ref, variant, runs}], byte_parity: {passed, failed, total, ratio}, probes: [ProbeDiff], timing: [TimingClass], timing_passed, timing_procedure?}`
 
 `ProbeDiff` = `{probe, route_class, passed, runs, checks: {<check>: {passed, findings}}, findings: [Finding]}`
 with checks `structure`, `status-line`, `header-names`, `header-values`, `body`, `framing`,
 `outcome`, `variables`. `Finding` = `{check, step?, run?, segment?, field?, message, expected?, actual?}`;
 `expected`/`actual` are escaped excerpts from the first differing byte (`\r`, `\n`, `\xNN`).
 
-`TimingClass` = `{class, reference_n, candidate_n, reference_median_us, candidate_median_us, ks_d?, p_value?, passed?}`;
-`passed` is null when either side has fewer than `--timing-min-samples` (default 3) samples.
-`timing_passed` is null when no class had a verdict.
+`TimingClass` = `{class, reference_n, candidate_n, reference_median_us, candidate_median_us, ks_d?, p_value?, passed?, test, p_adjusted?, min_p?, critical_d?}`.
+
+**Timing procedure** (`timing_procedure` = `{method: "holm", alpha, family, classes_tested,
+classes_untested, min_samples, class_level, omnibus?}`). Response times (first byte) are
+grouped by route class; the gate is one family of tests with a family-wise false-alarm rate of
+at most `alpha` (`--timing-alpha`, default 0.05), whatever the dependence between tests:
+
+1. **Per class**: a two-sample Kolmogorov–Smirnov test, exact (lattice-path count, ties
+   handled by the step function; `test: ks-exact`) when `n·m ≤ 4·10⁶`, asymptotic otherwise
+   (`ks-asymptotic`). A class with fewer than `min_samples` (`--timing-min-samples`, default 3)
+   samples on a side is not tested alone.
+2. **Family** (Tarone's rule): the smallest attainable KS p-value depends only on `n` and `m`
+   (`min_p`; 5 vs 5: 7.9·10⁻³, 10 vs 10: 1.1·10⁻⁵). A class enters the family only when
+   `min_p ≤ class_level = alpha / K`, with `K` the smallest integer such that at most `K` tests
+   qualify. The family is fixed by sample sizes before any timing is looked at; classes left
+   out are reported (`test` says why) and covered by the omnibus test.
+3. **Omnibus** (`omnibus` = `{test: "van-elteren", strata, z, p_value, p_adjusted, superiority,
+   detectable_shift, passed}`): van Elteren's stratified Wilcoxon rank-sum test over every
+   class with samples on both sides (weights `1/(n+m+1)`, mid-ranks, tie-corrected variance).
+   It detects a consistent shift spread over many small classes that no class test can.
+   `superiority` is the pooled estimate of P(candidate slower than reference);
+   `detectable_shift` the `|P − ½|` it detects with 80 % power at `alpha / family`.
+4. **Holm–Bonferroni** step-down over the family (classes in it, plus the omnibus test):
+   `p_adjusted` per test; a test fails when `p_adjusted ≤ alpha`. `timing_passed` is true when
+   no test of the family fails, null when the family is empty.
+
+`critical_d` is the smallest KS distance that fails the class at the strictest Holm step
+(`alpha / family`): what the class can detect with its sample sizes. At 10 runs per probe (10
+vs 10 per single-probe class) and a family near 100, `critical_d` is 0.9: a class test only
+catches gross differences, and finer ones are the omnibus test's job.
 
 ## 4. Tool parity — `rsh-lab/tools@1`
 
@@ -243,8 +270,12 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
 ### What is compiled from what
 
 - **Probes compiled**: TCP probes that send at least one complete request and have a `recv`
-  step. A response that arrives before the client has sent the whole request (an early answer
-  to a withheld body) is an error: the engine hands complete requests to the runtime. Skipped (reported, not measured, not replayed by `build`): `tls` and `udp` probes,
+  step. A response that arrives after the request head and before the client has sent the
+  rest of the body (in every run) compiles to a `before_body` route (rsh-profile FORMAT.md
+  §7.7): its request features are those of an empty body, and the body's fate comes from the
+  server's close: a FIN before the client sends the rest is `ignore`, a FIN after it (or a
+  kept-alive connection) is `drain`. A response before the head is complete, or early in some
+  runs only, is an error. Skipped (reported, not measured, not replayed by `build`): `tls` and `udp` probes,
   raw TCP to a TLS service (the corpus uses `transport: tls` on it, or its target definition
   sets `sni`), and probes without a `recv` step (no response observed). Requests are parsed
   with only the bytes of their send burst (consecutive `send` steps), so `pipelined-data` is
@@ -252,7 +283,10 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
 - **Routes**: one per distinct (raw method, raw target, response, connection fate) of a probe
   exchange, keyed exactly. A target that holds a corpus placeholder (`{{rand.alnum:12}}`)
   compiles to a parametric route whose parameter is constrained to the placeholder's alphabet
-  and length; `{{target.host}}` in an absolute-form authority has no route form (error).
+  and length. A target whose only placeholders are `{{target.host}}` (absolute-form
+  `http://{{target.host}}/x`, authority-form `{{target.host}}:443`) compiles to an
+  `exact_rendered` route, its target rendered from the `canonical_host` fact; every run must
+  rebuild the same target and the host must be UTF-8.
 - **Routes sharing a key** form a decision list (route `priority`). The compiler repeatedly
   puts first a route whose every member has a conjunction of request features, held in every
   run of the member and in no run of the remaining routes (version, anomaly, header present
@@ -267,7 +301,11 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
 - **Responses**: status line, header lines in captured order and casing, body, and framing
   (`content-length`, `chunked` with captured chunk sizes, `close`, none). A complete head whose
   framing announces a body of which no byte arrives (the answer to `HEAD`) compiles with
-  `send_body: false`; a partly received body is an error. Constant segments become
+  `send_body: false`; a partly received body is an error. Responses are matched to the
+  requests of their connection in order (interim 1xx responses answer none), so an answer to
+  a `HEAD` inside a pipeline ends at its head and the next response starts after it
+  (`segment::head_answers`). Up to 256 messages per response are segmented; bytes beyond form
+  one trailing unit. Constant segments become
   literals; constant bodies above `inline_body_max` become blobs, deduplicated by SHA-256. A
   literal `Content-Length` equal to a body that holds generated fields becomes
   `${body.length}`.
@@ -279,7 +317,7 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
 | `time` | `clock` with the captured format (verified by re-rendering every example), zone and fraction digits; offset rounded to the format's resolution |
 | `epoch` | `clock` with a Unix format in the observed unit (s, ms, µs) |
 | `elapsed` | `uptime` since fact `instance.boot_unix`, in the observed unit (1, 100, 1000 or 10⁶ per second) |
-| `counter` | `counter` (decoy scope) starting at the exemplar value, observed step, base 10 or 16, width and case |
+| `counter` | `counter` (decoy scope) starting at the exemplar value, observed step, base 10 or 16, width and case (zero-padded decimal tokens of any width, such as a 20-digit multipart boundary, are read as numbers) |
 | `random` | `random` characters with the observed alphabet and length; GUIDs and padded base64 as such; fixed characters kept as literals; a variable length is an error |
 | `persona` | `fact: <path>` with the observed transform as a filter (`lower`, `upper`, hex, base64, URL encoding); first-label transforms read a derived `<fact>_first_label` fact; list facts read the matching index; the fact is listed under `required_facts` |
 | `client` | an expression on the request (`req.peer_ip`, `req.local_port`, the located header, target, path or query part) with its transform; a `target.host` that cannot be located in the request reads the `canonical_host` fact |

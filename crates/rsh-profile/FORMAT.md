@@ -118,6 +118,7 @@ routes:
     stage: detect|trigger|outcome  # vuln-pack routes only (required there)
     handoff: false                 # report the pack hand-off with this answer
     evidence: capture-1#3          # capture reference (reported, not interpreted)
+    before_body: { body: drain }   # optional: answer on the head, before the body (§7.7)
     response: ResponseSpec         # §4.3
 ```
 
@@ -126,6 +127,7 @@ routes:
 | key | form | semantics |
 |---|---|---|
 | `exact` | `{ method: ByteLit, target: ByteLit }` | raw method and raw request-target, byte for byte (no normalisation, query included) |
+| `exact_rendered` | `{ method: ByteLit, target: Template }` | as `exact`, with a target rendered once per decoy when the runtime is instantiated. The template may read persona facts only (`${fact.canonical_host}`); a fact the decoy lacks refuses instantiation. For absolute-form (`http://host/…`) and authority-form (`host:port`) targets that name the decoy's own host |
 | `parametric` | `{ method?: BytesMatch, path: Pattern, normalise?: [step], case_insensitive?: bool, query?: BytesMatch }` | the path (target before `?`, after the authority in absolute-form) matches the pattern after the normalisation steps; `query` matches the raw query (empty when absent) |
 | `class` | `{ validated: bool, validation?: string }` | selected by `when` (required). Only `validated: true` rules answer; others only ever provide a degraded answer to a miss |
 
@@ -313,8 +315,8 @@ For a request, the first layer whose `answers_when` holds is searched. If nothin
 
 ### 7.2 Order within a layer
 
-1. **Exact**: routes whose (method, target) equal the request's raw bytes; their `when` is
-   evaluated in order.
+1. **Exact**: routes whose (method, target) equal the request's raw bytes (`exact`, and
+   `exact_rendered` with its rendered target); their `when` is evaluated in order.
 2. **Parametric**: in order; key, then `when`.
 3. **Class**: in order; the first validated rule whose `when` holds answers. The first
    unvalidated rule whose `when` holds is remembered as the degraded answer.
@@ -371,6 +373,28 @@ latency:
 ```
 
 The plan carries `delay`, the target processing time; the caller pads its own time up to it.
+
+### 7.7 Answers before the body
+
+Some servers answer a request as soon as its head is complete, without waiting for its body
+(a refused method, an `Expect: 100-continue` that is not honoured). A route with
+`before_body` does so:
+
+```yaml
+before_body: { body: drain }   # drain (default) | ignore
+```
+
+- The caller asks `Runtime::respond_before_body` when a request head declaring a body (or
+  `Expect: 100-continue`) is complete. Routes are selected as in §7.2 with an empty body
+  (`body` conditions see length 0 and no content) and no credential (`auth` is `none`). When
+  the selected route has `before_body`, it answers (credentials are extracted then);
+  otherwise nothing happens and the complete request is answered later as usual. A
+  `before_body` route also answers complete requests the usual way.
+- `body: drain`: the body is read by its framing and discarded; the route's `connection`
+  applies once it is gone (a `close` route closes after the body, or when the body timeout of
+  the connection policy fires).
+- `body: ignore`: the body is not read; a `close` route closes at once, a `keep_alive` one
+  parses what follows the head as the next request.
 
 ## 8. Flows, packs, honeytokens
 
