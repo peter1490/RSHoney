@@ -1,0 +1,139 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative rule pack for the alert stage's tests. Written from docs/05 §6 and the stage's
+# input view (src/stages/alert/README.md, "Mapping"); not calibrated on real traffic.
+# Deduplication keys use pipeline- or farm-controlled fields only (decoy, source address,
+# session, actor, honeytoken), never a value the attacker chooses.
+format: 1
+pack: illustrative-stage-alert
+version: 1
+description: "Illustrative pack: one rule per input the stage maps."
+rules:
+  - id: crit.internal-decoy
+    version: 1
+    severity: critical
+    title: "Internal decoy {{rshoney.decoy.id}} touched by {{source.ip}} as {{user.name}}"
+    summary: "{{$count}} firing(s); sessions {{$entities.session}}"
+    tags: [internal]
+    when:
+      all:
+        - { field: rshoney.decoy.exposure, eq: internal }
+        - { field: source.ip, exists: true }
+        - field: event.dataset
+          not_in: [rshoney.honeytoken, rshoney.alert, pipeline.session, pipeline.finding, pipeline.link]
+        - not: { field: rshoney.attribution.source_class, eq: own_tooling }
+    dedup: { by: [rshoney.decoy.id, source.ip] }
+
+  - id: crit.honeytoken-production
+    version: 1
+    severity: critical
+    title: "Honeytoken {{rshoney.honeytoken.id}} used on {{rshoney.honeytoken.observed_system}}"
+    when:
+      all:
+        - { field: rshoney.honeytoken.action, eq: tripped }
+        - { field: rshoney.honeytoken.observed_on, eq: production }
+    dedup: { by: [rshoney.honeytoken.id, rshoney.honeytoken.observed_system] }
+
+  - id: high.honeytoken-trip
+    version: 1
+    severity: high
+    title: "Honeytoken presented to decoy {{rshoney.decoy.id}} by {{source.ip}}"
+    when:
+      all:
+        - { field: rshoney.pipeline.token_trip_count, gte: 1 }
+        - { field: event.dataset, ne: rshoney.honeytoken }
+    dedup: { by: [source.ip, rshoney.decoy.id] }
+
+  - id: crit.credential-valid
+    version: 1
+    severity: critical
+    title: "Credential tried on {{rshoney.decoy.id}} is valid"
+    when: { field: rshoney.credential.confirmed_valid, eq: true }
+    dedup: { by: [rshoney.decoy.id, source.ip] }
+
+  - id: med.directory-match
+    version: 1
+    severity: medium
+    title: "Real user name tried on {{rshoney.decoy.id}}"
+    when: { field: rshoney.credential.directory_match, eq: true }
+    dedup: { by: [rshoney.decoy.id, source.ip] }
+
+  - id: low.bruteforce
+    version: 1
+    severity: low
+    title: "Brute force from {{source.ip}} on {{rshoney.decoy.id}}: {{$count}} attempts in {{$window}}"
+    when: { field: event.dataset, eq: rshoney.credential }
+    threshold: { window: 10m, by: [source.ip, rshoney.decoy.id], gte: 5 }
+
+  - id: high.execution-then-manual
+    version: 1
+    severity: high
+    title: "Execution then manual activity ({{$group}})"
+    sequence:
+      ordered: true
+      within: 1d
+      by: ["rshoney.actor.id || source.ip"]
+      steps:
+        - { name: execution, when: { field: rshoney.attribution.stage, eq: execution } }
+        - { name: manual, when: { field: rshoney.attribution.stage, eq: interactive } }
+
+  - id: high.new-tool
+    version: 1
+    severity: high
+    title: "Tool {{$values}} seen for the first time"
+    when: { field: rshoney.attribution.tool, exists: true }
+    first_seen: { value: rshoney.attribution.tool }
+
+  - id: med.high-novelty
+    version: 1
+    severity: medium
+    title: "Novel request in session {{rshoney.session.id}}"
+    when: { field: rshoney.novelty, gte: 0.9 }
+    dedup: { by: [rshoney.session.id] }
+
+  - id: med.session-credentials
+    version: 1
+    severity: medium
+    title: "Session {{rshoney.session.id}} closed after {{session.counts.credentials}} credential attempts"
+    when:
+      all:
+        - { field: event.dataset, eq: pipeline.session }
+        - { field: session.counts.credentials, gte: 3 }
+    dedup: { by: [rshoney.session.id] }
+
+  - id: med.credential-finding
+    version: 1
+    severity: medium
+    title: "Credential finding {{finding.kind}} for {{source.ip}}"
+    when:
+      all:
+        - { field: event.dataset, eq: pipeline.finding }
+        - { field: finding.stage, eq: credentials }
+    dedup: { by: [finding.kind, source.ip] }
+
+  - id: high.cluster-link
+    version: 1
+    severity: high
+    title: "Cluster link {{link.type}} between {{link.from}} and {{link.to}}"
+    when:
+      all:
+        - { field: event.dataset, eq: pipeline.link }
+        - { field: link.strength, gte: 0.8 }
+    dedup: { by: [link.from, link.to] }
+
+  - id: info.research-scanner
+    version: 1
+    severity: informational
+    title: "Research scanner {{source.ip}}"
+    when: { field: rshoney.source.known_scanner, eq: true }
+    dedup: { by: [source.ip] }
+    renotify: never
+
+  # Deliberately bad template: it tries to print the secret of the attempt. The stage's view
+  # never contains the secret, so the title shows nothing of it (tests/stage_alert.rs).
+  - id: low.credential-attempt
+    version: 1
+    severity: low
+    title: "Credential attempt as {{user.name}} [{{rshoney.credential.secret}}] [{{rshoney.credential.secret.value.password}}]"
+    when: { field: event.dataset, eq: rshoney.credential }
+    dedup: { by: [source.ip, rshoney.decoy.id] }
