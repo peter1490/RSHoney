@@ -178,6 +178,24 @@ pub(crate) struct RouteOut {
     pub cand: usize,
     pub tier: String,
     pub key: String,
+    /// Everything that makes the route but its latency class: routes equal on this and
+    /// answered at different speeds are kept apart while request features can tell them apart.
+    pub answer_sig: String,
+}
+
+/// The latency class a route answering `answer` takes for a member of class `latency`: classes
+/// merged because no request feature separates them resolve to one of them. `alias` maps
+/// `"{answer}\n{class}"` to the class it was merged into; it has no cycle (a class is only ever
+/// merged into a class that is not merged itself), and the walk is bounded by its size anyway.
+fn merged_latency(alias: &HashMap<String, String>, answer: &str, latency: &str) -> String {
+    let mut cur = latency.to_owned();
+    for _ in 0..=alias.len() {
+        match alias.get(&format!("{answer}\n{cur}")) {
+            Some(next) if *next != cur => cur.clone_from(next),
+            _ => break,
+        }
+    }
+    cur
 }
 
 fn ident(s: &str) -> String {
@@ -563,6 +581,9 @@ pub async fn compile(
     let mut flow_report;
     let mut proposals;
     let mut attempt = 0;
+    // Latency classes of one answer that no request feature tells apart: each maps to the
+    // class it was merged into (see `merged_latency`).
+    let mut latency_alias: HashMap<String, String> = HashMap::new();
     loop {
         attempt += 1;
         let live: Vec<usize> = (0..cands.len())
@@ -584,7 +605,7 @@ pub async fn compile(
                     event: ev.clone(),
                 })
                 .collect();
-            let spec = RouteSpec {
+            let mut spec = RouteSpec {
                 id: ident(&format!("{}.{}.{}", p.set, p.model.probe, c.exchange)),
                 layer: None,
                 matcher,
@@ -608,7 +629,7 @@ pub async fn compile(
                 )),
                 before_body: c.before_body.map(|body| BeforeBodySpec { body }),
             };
-            let sig = format!(
+            let answer_sig = format!(
                 "{}\n{}\n{}\n{}\n{:?}\n{}",
                 c.key.id(),
                 yaml(&spec.response),
@@ -617,6 +638,11 @@ pub async fn compile(
                 c.sets,
                 yaml(&spec.before_body)
             );
+            // The reference's response time belongs to the request: the same answer given at
+            // different speeds is two routes, unless no request feature separates them.
+            let latency = merged_latency(&latency_alias, &answer_sig, &c.latency);
+            let sig = format!("{answer_sig}\n{latency}");
+            spec.latency = Some(latency);
             if let Some(&ri) = sigs.get(&sig) {
                 routes[ri].members.push((c.probe, c.exchange));
                 cand_route.insert((c.probe, c.exchange), ri);
@@ -630,6 +656,7 @@ pub async fn compile(
                 cand: ci,
                 tier: c.key.tier().into(),
                 key: c.key.id(),
+                answer_sig,
             });
         }
         // Unique identifiers.
@@ -654,9 +681,34 @@ pub async fn compile(
             &mut flow_states,
             &mut fr,
         );
+        // Routes that differ only by latency and that no request feature separates are one
+        // route after all: compile again with those two latency classes merged.
+        let mut merged = false;
+        for (ri, twin, _) in &conflicts {
+            let (Some(a), Some(b)) = (routes.get(*ri), twin.and_then(|t| routes.get(t))) else {
+                continue;
+            };
+            let (Some(la), Some(lb)) = (a.spec.latency.as_deref(), b.spec.latency.as_deref())
+            else {
+                continue;
+            };
+            if a.answer_sig != b.answer_sig {
+                continue;
+            }
+            let ra = merged_latency(&latency_alias, &a.answer_sig, la);
+            let rb = merged_latency(&latency_alias, &a.answer_sig, lb);
+            if ra != rb {
+                latency_alias.insert(format!("{}\n{ra}", a.answer_sig), rb);
+                merged = true;
+            }
+        }
+        if merged {
+            attempt -= 1;
+            continue;
+        }
         if !conflicts.is_empty() {
             let mut errs = Vec::new();
-            for (ri, msg) in &conflicts {
+            for (ri, _, msg) in &conflicts {
                 for &(pi, _) in &routes[*ri].members {
                     failed_probes.insert(pi);
                     if let Some(p) = probes.get(pi) {

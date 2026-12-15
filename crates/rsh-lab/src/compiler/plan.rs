@@ -815,18 +815,14 @@ pub fn prepare<'a>(
             };
             seen[usize::from(r.run.outcome.t_us >= sent)] = true;
         }
-        *slot = match seen {
-            [true, true] => {
-                return Err(vec![err(
-                    None,
-                    format!(
-                        "request {k}: the reference closes before the body arrives in some runs and after it in others"
-                    ),
-                )]);
-            }
-            [true, false] => Some(BodyFate::Ignore),
-            _ => Some(BodyFate::Drain),
-        };
+        // A server that waits for the body never closes before the body is sent: one run
+        // where it did proves `ignore`, and runs where its close came later only show a close
+        // delayed past the client's send (a loaded host), not a wait.
+        *slot = Some(if seen[0] {
+            BodyFate::Ignore
+        } else {
+            BodyFate::Drain
+        });
     }
     // An early route is selected on the head: its request features are those of an empty body.
     let mut exchanges = exchanges;

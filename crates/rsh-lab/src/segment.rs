@@ -555,7 +555,11 @@ mod tests {
         let data = one.repeat(120);
         let s = segment(&data, &SegmentOptions::default());
         assert_eq!(s.messages.len(), 120);
-        assert!(s.messages.iter().all(|m| m.framing == Framing::ContentLength));
+        assert!(
+            s.messages
+                .iter()
+                .all(|m| m.framing == Framing::ContentLength)
+        );
         // Over the cap, the rest is one trailing unit: no byte is dropped.
         let data = one.repeat(MAX_HTTP_MESSAGES + 3);
         let s = segment(&data, &SegmentOptions::default());

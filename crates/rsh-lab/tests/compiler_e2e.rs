@@ -878,3 +878,85 @@ async fn early_answer_with_drained_body() {
 async fn early_answer_with_ignored_body() {
     early_answer_round_trip(false).await;
 }
+
+const TIMED: &str = r#"  - id: plain
+    tags: ["class:fast"]
+    steps:
+      - send: 'GET / HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: plain-again
+    tags: ["class:fast-again"]
+    steps:
+      - send: 'GET / HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: flagged
+    tags: ["class:slow"]
+    steps:
+      - send: 'GET / HTTP/1.1\r\nHost: {{target.host}}\r\nX-Slow: 1\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+"#;
+
+/// The same answer given at two speeds to two kinds of request is two routes, each with its
+/// latency class; identical requests in two classes stay one route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answers_given_at_different_speeds_keep_their_latency() {
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let env = ShiftEnv::new();
+    let corpus = common::write_set(root, "timed", TIMED);
+    let s = common::start_timed(env.clone()).await;
+    let t = common::write_target(root, "timed", "A", s.addr, "web-t01");
+    let dirs = vec![
+        cap(
+            root,
+            &corpus,
+            &t,
+            ConditionKind::Immediate,
+            "immediate",
+            10,
+            env.clone(),
+        )
+        .await,
+    ];
+    let an = analyze(&Captures::load(&dirs).unwrap(), &AnalyzeOptions::default()).unwrap();
+    assert!(an.verdict.ok, "{:#?}", an.issues);
+    let path = root.join("analysis.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&an).unwrap()).unwrap();
+    let src = Source::load(&path, &dirs).unwrap();
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let c = compile(std::slice::from_ref(&src), &config(), sys.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let routes: String = c
+        .files
+        .iter()
+        .filter(|(k, _)| k.starts_with("routes/"))
+        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+        .collect();
+    assert_eq!(routes.matches("latency: slow").count(), 1, "{routes}");
+    assert_eq!(
+        routes.matches("latency: fast").count(),
+        1,
+        "identical requests stay one route: {routes}"
+    );
+    let out = root.join("bundle");
+    write_bundle(&c, &out).unwrap();
+    let b = build(
+        &out,
+        std::slice::from_ref(&src),
+        &build_opts(&corpus, &root.join("replica")),
+        sys,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        b.report.verdict,
+        GateVerdict::Pass,
+        "{:#?}\n{:#?}",
+        b.report,
+        b.diffs
+            .iter()
+            .map(|d| (&d.timing, &d.timing_procedure))
+            .collect::<Vec<_>>()
+    );
+}

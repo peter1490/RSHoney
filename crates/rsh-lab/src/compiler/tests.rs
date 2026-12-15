@@ -15,6 +15,21 @@ fn flow_names_have_no_dots_and_are_bounded() {
 }
 
 #[test]
+fn merged_latency_classes_resolve_per_answer() {
+    let mut alias = HashMap::new();
+    assert_eq!(merged_latency(&alias, "a", "fast-again"), "fast-again");
+    alias.insert("a\nfast-again".to_owned(), "fast".to_owned());
+    alias.insert("a\nfast".to_owned(), "quick".to_owned());
+    // Chains resolve to their end; other answers and other classes are untouched.
+    assert_eq!(merged_latency(&alias, "a", "fast-again"), "quick");
+    assert_eq!(merged_latency(&alias, "a", "slow"), "slow");
+    assert_eq!(merged_latency(&alias, "b", "fast-again"), "fast-again");
+    // A cycle (never built by the compiler) still ends.
+    alias.insert("a\nquick".to_owned(), "fast-again".to_owned());
+    let _ = merged_latency(&alias, "a", "fast");
+}
+
+#[test]
 fn route_ids_are_sanitised() {
     assert_eq!(ident("e2e-http.get-root.0"), "e2e-http.get-root.0");
     assert_eq!(ident("/odd id"), "r-odd-id");

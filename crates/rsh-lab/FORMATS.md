@@ -229,7 +229,7 @@ hidden sidecar `.lab/` that the runtime does not load:
 | `.lab/provenance.json` | `rsh-lab/provenance@1` | origin of every byte of every route and blob |
 | `.lab/compile.json` | `rsh-lab/compile@1` | per-probe tier, proposals, flows, required facts, errors |
 | `.lab/coverage.json` | `rsh-lab/coverage@1` | coverage report (also summarised in `coverage.yaml`) |
-| `.lab/sources.json` | `rsh-lab/sources@1` | analyses, capture directories and configuration used |
+| `.lab/sources.json` | `rsh-lab/sources@1` | analyses, capture directories and configuration used (paths under the working directory of the compile are recorded relative to it, so a bundle compiled at the checkout root names no machine path) |
 | `.lab/persona-illustrative.yaml` | — | the reference's own fact values, for lab replays only |
 
 An output directory is replaced only if it is empty or holds an earlier compiler output
@@ -273,15 +273,19 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
   step. A response that arrives after the request head and before the client has sent the
   rest of the body (in every run) compiles to a `before_body` route (rsh-profile FORMAT.md
   §7.7): its request features are those of an empty body, and the body's fate comes from the
-  server's close: a FIN before the client sends the rest is `ignore`, a FIN after it (or a
-  kept-alive connection) is `drain`. A response before the head is complete, or early in some
+  server's close: a FIN before the client sends the rest, in at least one run, is `ignore`
+  (a server that waits for the body cannot close before it is sent; a later FIN in other runs
+  is a delayed close); a FIN after it in every run (or a kept-alive connection) is `drain`. A response before the head is complete, or early in some
   runs only, is an error. Skipped (reported, not measured, not replayed by `build`): `tls` and `udp` probes,
   raw TCP to a TLS service (the corpus uses `transport: tls` on it, or its target definition
   sets `sni`), and probes without a `recv` step (no response observed). Requests are parsed
   with only the bytes of their send burst (consecutive `send` steps), so `pipelined-data` is
   flagged only when the engine would see it.
-- **Routes**: one per distinct (raw method, raw target, response, connection fate) of a probe
-  exchange, keyed exactly. A target that holds a corpus placeholder (`{{rand.alnum:12}}`)
+- **Routes**: one per distinct (raw method, raw target, response, connection fate, latency
+  class) of a probe exchange, keyed exactly. The latency class is part of the route: the same
+  answer given at different speeds to requests a feature can tell apart is two routes, each
+  timed like its own requests. When no request feature (nor the connection's history) tells
+  them apart, they are one route with the latency class of its first member. A target that holds a corpus placeholder (`{{rand.alnum:12}}`)
   compiles to a parametric route whose parameter is constrained to the placeholder's alphabet
   and length. A target whose only placeholders are `{{target.host}}` (absolute-form
   `http://{{target.host}}/x`, authority-form `{{target.host}}:443`) compiles to an

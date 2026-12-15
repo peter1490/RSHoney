@@ -243,7 +243,7 @@ fn history(
 }
 
 /// Orders and conditions the routes of each shared key. Returns the routes that cannot be
-/// told apart, with the reason.
+/// told apart (with the route they cannot be told from, when known) and the reason.
 pub(crate) fn discriminate(
     routes: &mut [RouteOut],
     probes: &[ProbeIr<'_>],
@@ -251,7 +251,7 @@ pub(crate) fn discriminate(
     ref_values: &[Vec<u8>],
     flow_states: &mut BTreeMap<String, Vec<String>>,
     report: &mut Vec<FlowReport>,
-) -> Vec<(usize, String)> {
+) -> Vec<(usize, Option<usize>, String)> {
     let mut conflicts = Vec::new();
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, r) in routes.iter().enumerate() {
@@ -323,6 +323,7 @@ pub(crate) fn discriminate(
             });
             conflicts.push((
                 idxs[victim],
+                twin.map(|o| idxs[o]),
                 format!("identical requests are answered differently{with} and neither a request feature nor the previous request of the connection explains it (request values that hold a reference-specific value are not usable: a condition cannot compare with a fact)"),
             ));
         }
