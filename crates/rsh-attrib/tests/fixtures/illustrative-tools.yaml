@@ -1,0 +1,41 @@
+# UNVERIFIED — not captured from a reference system
+#
+# An illustrative tool profile for a fictional scanner. It exercises every indicator kind and
+# describes no real tool. Real tool profiles are produced from lab runs.
+version: 1
+tools:
+  - id: illustrative-scanner
+    name: Illustrative Scanner
+    kind: scanner
+    version: "0.0"
+    indicators:
+      - id: default-user-agent
+        weight: 0.6
+        when:
+          field: http.header.user-agent
+          prefix: "IllustrativeScanner/"
+      - id: tls-fingerprint
+        weight: 0.5
+        when:
+          field: fingerprint.ja4
+          equals: "t00d0000illustrative_000000000000_000000000000"
+      - id: header-order
+        weight: 0.4
+        protocol: http
+        when:
+          field: http.header_order
+          equals: "Host,User-Agent,Accept"
+      - id: probe-order
+        weight: 0.4
+        sequence:
+          ordered: true
+          within_ms: 60000
+          steps:
+            - when: { field: http.path, equals: "/illustrative-probe-1" }
+            - when: { field: http.path, equals: "/illustrative-probe-2" }
+      - id: cadence
+        weight: 0.3
+        timing:
+          min_observations: 5
+          median_interval_ms: [50, 500]
+          max_cv: 0.2

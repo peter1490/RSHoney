@@ -1,6 +1,6 @@
 [package]
 name = "rsh-attrib"
-description = "RSHoney: rsh-attrib"
+description = "RSHoney: attribution of decoy observations to exploits, stages, tools, ATT&CK techniques and source classes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,22 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rsh-base = { workspace = true }
+aho-corasick = "1.1.5"
+base64 = { workspace = true }
+memchr = "2.8.4"
+regex = { workspace = true }
+regex-syntax = "0.8.12"
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+unicode-normalization = "0.1.26"
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true
