@@ -1,0 +1,111 @@
+# UNVERIFIED — not captured from a reference system
+# Invented persona whose encoding and edge behaviour differ from the edge-router fixture on
+# purpose (long-form lengths, fixed-width integers, raw echoes, error on unknown community),
+# so that tests can assert byte-exact differences. Not a model of any product.
+name: illustrative-printer
+facts:
+  sysName: prn-floor2
+  domain: branch.example
+  location: "Floor 2, copy room"
+  contact: ""
+  mgmt_ip: 198.51.100.77
+clocks:
+  system: { up_for_secs: 86400 }
+  agent: { up_for_secs: 86300 }
+series:
+  if1_in_octets: { initial: 1000, clock: agent, rate_per_sec: 10.0, jitter: 0.0 }
+  if1_out_octets: { initial: 2000, clock: agent, rate_per_sec: 5.0, jitter: 0.0 }
+versions: { v1: true, v2c: true, v3: false, unsupported: silence }
+communities:
+  - community: public
+    access: read_only
+    read_view: all
+    write_view: null
+    versions: [v1, v2c]
+    sources: []
+policy_access: { access: read_only, read_view: all, write_view: null }
+unknown_community: { respond: { error_status: 5, error_index: 0 } }
+views:
+  all:
+    families:
+      - { subtree: "1.3.6.1", mask: null, included: true }
+encoding:
+  lengths:
+    message: { at_least: 2 }
+    pdu: { at_least: 2 }
+    varbind_list: { always: 1 }
+    varbind: minimal
+    field: minimal
+    v3_global_data: minimal
+    v3_security_parameters: minimal
+    v3_scoped_pdu: minimal
+  integers:
+    version: minimal
+    request_id: { min_octets: 4 }
+    error_fields: minimal
+    v3_header: minimal
+    usm: minimal
+  values:
+    length: minimal
+    integer: { min_octets: 4 }
+    unsigned: { leading_zero: false, min_octets: 4 }
+    oid: { empty: zero_dot_zero, single_arc: times40 }
+  echo: { request_id: reencode, names: raw, values: raw, msg_id: raw }
+decoding:
+  non_minimal_length: accept
+  max_length_octets: 2
+  non_minimal_integer: accept
+  zero_length_integer: accept
+  integer_overflow: accept
+  negative_unsigned: accept
+  zero_length_oid: accept
+  non_minimal_subidentifier: accept
+  subidentifier_overflow: accept
+  null_with_content: accept
+  trailing_bytes: accept
+  inner_trailing_bytes: accept
+  max_oid_arcs: 128
+limits: { max_message_size: 484, max_request_size: 1500, max_varbinds: 32 }
+errors:
+  too_big: { v1: echo, v2: echo }
+  v1_counter64: send
+  malformed: gen_err
+  bulk_in_v1: gen_err
+  bulk:
+    max_repetitions_cap: 10
+    max_varbinds: 40
+    stop_when_all_end: false
+    truncate: repetition
+    negative: gen_err
+  missing: { infer_from_instances: false }
+  zero_request_id: silence
+writes:
+  mode: refuse
+  writable: []
+  denied: { v1: 4, v2: 6 }
+  refused: { v1: 4, v2: 17 }
+  no_such: { v1: 2, v2: 17 }
+  wrong_type: { v1: 3, v2: 7 }
+  wrong_length: { v1: 3, v2: 8 }
+  overlay_full: { v1: 5, v2: 5 }
+timing:
+  response: { uniform: { min_us: 2000, max_us: 4000 } }
+  per_varbind_us: 150
+  report: null
+  set: { empirical: { samples_us: [9000, 11000, 12500] } }
+notifications: { inform: acknowledge }
+v3: null
+stats_initial: {}
+safety:
+  amplification: { max_factor: 2.0, allowance_bytes: 484, allow_exceed: false }
+  rate:
+    per_source: { burst: 20, per_sec: 10.0 }
+    global: { burst: 100, per_sec: 50.0 }
+    over_budget: { delay: { max_delay_ms: 500 } }
+  max_sources: 256
+  source_idle_secs: 60
+  max_pending: 64
+  overlay: { max_sources: 1, max_entries_per_source: 1, max_value_len: 64, ttl_secs: 60 }
+  max_walk_samples: 16
+  max_scan_per_request: 1000
+  max_event_oids: 8
