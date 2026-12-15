@@ -133,7 +133,7 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
 
 ## Verified against a real system, and what is not
 
-Verified with the system OpenSSH client (OpenSSH_10.5p1, LibreSSL 3.3.6) in `tests/svc_shell.rs`:
+Verified with the system OpenSSH client (OpenSSH_10.5p1, LibreSSL 3.3.6) in `tests/it/svc_shell.rs`:
 
 - password login with a honey account, and a refused wrong password;
 - `exec` output that comes from the dialect;

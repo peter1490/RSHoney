@@ -145,7 +145,7 @@ amplification caps, cookie thresholds, maximum sources) come from the engine per
 
 ## Tests
 
-`tests/svc_datagram.rs` (feature `svc-datagram`), fixtures in
+`tests/it/svc_datagram.rs` (feature `svc-datagram`), fixtures in
 `tests/fixtures/svc-datagram/` (all `illustrative-*`, UNVERIFIED), helpers in
 `tests/svc_datagram_support/`, which includes the engines' own test clients in place
 (`rsh-proto-snmp/tests/common`, `rsh-proto-ike/tests/support`) and their fixtures (object

@@ -3,7 +3,7 @@
 //! and drain later, the spool-full policy is applied and counted, leftovers survive a
 //! restart, and the credentials appear nowhere.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -132,6 +132,11 @@ async fn objects_spool_while_the_store_is_down_and_drain_later() {
         in_store(&s, &b).await.as_deref(),
         Some(&b"second capture"[..])
     );
+    // The counter moves after the object left the spool: wait for it, then check it is exact.
+    eventually("uploads counted", || {
+        metrics.objects_uploaded.load(Ordering::SeqCst) >= 2
+    })
+    .await;
     assert_eq!(metrics.objects_uploaded.load(Ordering::SeqCst), 2);
     assert_eq!(metrics.objects_spooled.load(Ordering::SeqCst), 2);
     sink.shutdown(Duration::from_secs(1)).await;
@@ -296,7 +301,16 @@ async fn the_node_records_to_the_object_store_and_never_shows_the_credentials() 
     .await;
     let metrics = node.metrics_text();
     assert!(!metrics.contains(SECRET) && !metrics.contains(ACCESS));
-    // The manifest named by the close event is in the store.
+    // The manifest named by the close event is in the store. The summary is published by the
+    // session task, which may finish after the upload counter moved: wait for it.
+    eventually("summary published", || {
+        publisher.messages().iter().any(|m| {
+            serde_json::from_slice::<serde_json::Value>(&m.payload)
+                .ok()
+                .is_some_and(|e| e.pointer("/rshoney/capture/manifest_sha256").is_some())
+        })
+    })
+    .await;
     let summary = publisher
         .messages()
         .iter()

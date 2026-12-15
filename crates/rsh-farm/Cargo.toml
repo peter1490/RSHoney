@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+# One integration-test binary (tests/it/main.rs): see the note there.
+autotests = false
 
 [lib]
 path = "src/lib.rs"
@@ -13,6 +15,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "rsh-farm"
 path = "src/main.rs"
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
 
 [features]
 default = []
@@ -23,7 +29,12 @@ svc-mail = []       # smtp, imap, pop3
 svc-windows = []    # smb, rdp
 svc-directory = []  # ldap, cldap, kerberos
 svc-datagram = []   # snmp, ike
-svc-db = []         # postgres, tds (mssql), mysql, redis
+# The database services, one feature each, so two authors can build apart.
+svc-postgres = []
+svc-mysql = []
+svc-tds = []        # mssql
+svc-redis = []
+svc-db = ["svc-postgres", "svc-mysql", "svc-tds", "svc-redis"]
 all-services = ["svc-shell", "svc-ftp", "svc-mail", "svc-windows", "svc-directory", "svc-datagram", "svc-db"]
 
 [dependencies]
@@ -37,6 +48,9 @@ rsh-script = { workspace = true }
 rsh-recorder = { workspace = true }
 rsh-bus = { workspace = true }
 rsh-twin = { workspace = true }
+# The tunnel frontend: the hub end of the sensor tunnel and the userspace stack behind it.
+rsh-edge = { workspace = true }
+rsh-netstack = { workspace = true }
 rsh-fakenet = { workspace = true }
 rsh-fingerprint = { workspace = true }
 rsh-proto-ntlm = { workspace = true }

@@ -1,7 +1,7 @@
 //! End to end: a farm node started from a signed desired-state file, serving rsh-profile's
 //! illustrative bundle over clear HTTP/1, TLS + HTTP/1 and TLS + HTTP/2.
 
-mod common;
+use crate::common;
 
 use common::*;
 

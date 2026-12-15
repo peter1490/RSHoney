@@ -2,7 +2,7 @@
 //! from the configured file; a missing or refused token is a clear `--check` error (not a
 //! silent fall-back to the last good copy), and the token appears in no output.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

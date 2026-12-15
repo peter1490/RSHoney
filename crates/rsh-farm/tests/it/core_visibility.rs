@@ -2,7 +2,7 @@
 //! by a few `events_dropped` events, never one per drop) and sessions or datagrams refused by
 //! a budget (counted, reported once per source and window plus a summary).
 
-mod common;
+use crate::common;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;

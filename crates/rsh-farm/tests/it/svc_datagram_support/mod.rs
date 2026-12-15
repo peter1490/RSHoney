@@ -3,11 +3,11 @@
 #![allow(dead_code)]
 
 /// rsh-proto-snmp's request builders and SNMPv3 manager.
-#[path = "../../../rsh-proto-snmp/tests/common/mod.rs"]
+#[path = "../../../../rsh-proto-snmp/tests/common/mod.rs"]
 pub mod snmp_client;
 
 /// rsh-proto-ike's IKEv1 and IKEv2 initiators.
-#[path = "../../../rsh-proto-ike/tests/support/mod.rs"]
+#[path = "../../../../rsh-proto-ike/tests/support/mod.rs"]
 pub mod ike_client;
 
 use std::net::SocketAddr;

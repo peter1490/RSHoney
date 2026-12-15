@@ -2,8 +2,8 @@
 //! End-to-end tests of the SNMP and IKE services on a farm node: real UDP sockets for the
 //! protocol behaviour, the in-memory frontend for spoofed floods and arbitrary input.
 
-mod common;
-mod svc_datagram_support;
+use crate::common;
+use crate::svc_datagram_support;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};

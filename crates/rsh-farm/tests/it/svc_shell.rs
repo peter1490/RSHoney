@@ -3,8 +3,8 @@
 //! both surfaces, driven by the system OpenSSH client (skipped when absent) and a minimal
 //! Telnet client over the in-memory frontend.
 
-mod common;
-mod svc_shell_support;
+use crate::common;
+use crate::svc_shell_support;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;

@@ -1,7 +1,7 @@
 //! Bus outage and recovery: events are spooled while the bus is down and all of them are
 //! delivered, once, when it comes back; sessions never wait for the bus.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;

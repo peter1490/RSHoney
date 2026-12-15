@@ -19,15 +19,15 @@ pub mod imap;
 pub mod kerberos;
 #[cfg(feature = "svc-directory")]
 pub mod ldap;
-#[cfg(feature = "svc-db")]
+#[cfg(feature = "svc-mysql")]
 pub mod mysql;
 #[cfg(feature = "svc-mail")]
 pub mod pop3;
-#[cfg(feature = "svc-db")]
+#[cfg(feature = "svc-postgres")]
 pub mod postgres;
 #[cfg(feature = "svc-windows")]
 pub mod rdp;
-#[cfg(feature = "svc-db")]
+#[cfg(feature = "svc-redis")]
 pub mod redis;
 #[cfg(feature = "svc-windows")]
 pub mod smb;
@@ -37,7 +37,7 @@ pub mod smtp;
 pub mod snmp;
 #[cfg(feature = "svc-shell")]
 pub mod ssh;
-#[cfg(feature = "svc-db")]
+#[cfg(feature = "svc-tds")]
 pub mod tds;
 #[cfg(feature = "svc-shell")]
 pub mod telnet;

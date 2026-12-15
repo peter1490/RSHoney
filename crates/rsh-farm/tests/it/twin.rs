@@ -2,7 +2,7 @@
 //! fail-closed behaviour: a containment or recorder failure blocks twins while replica
 //! traffic continues.
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

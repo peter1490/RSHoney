@@ -2,7 +2,7 @@
 //! version rolled back; a document with a bad signature refused; a desired state that stops
 //! this node.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

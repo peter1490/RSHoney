@@ -1,0 +1,56 @@
+//! The one integration-test binary of `rsh-farm`.
+//!
+//! Every file of `tests/it/` is a module of this binary: a separate `tests/*.rs` file would be
+//! one more executable of about 100 MB, and the build directory is the tightest resource of
+//! this project. Add a test file as a module here; never add a file directly under `tests/`.
+//!
+//! Run one module with `cargo test --test it <module>::`, a service group with
+//! `cargo test --features svc-mail --test it svc_mail::`.
+
+mod common;
+
+mod bus;
+mod core_bus_contract;
+mod core_datagram;
+mod core_node_token;
+mod core_objects;
+mod core_reload;
+mod core_visibility;
+mod e2e_http;
+mod proptests;
+mod reconcile;
+mod safety;
+mod twin;
+
+// Service groups: each module starts with `#![cfg(feature = "svc-<group>")]`; its helpers are
+// declared here behind the same feature so the module can `use crate::svc_<group>_support;`.
+mod svc_datagram;
+#[cfg(feature = "svc-datagram")]
+mod svc_datagram_support;
+mod svc_directory;
+#[cfg(feature = "svc-directory")]
+mod svc_directory_support;
+mod svc_ftp;
+#[cfg(feature = "svc-ftp")]
+mod svc_ftp_support;
+mod svc_mail;
+#[cfg(feature = "svc-mail")]
+mod svc_mail_support;
+mod svc_mysql;
+#[cfg(feature = "svc-mysql")]
+mod svc_mysql_support;
+mod svc_postgres;
+#[cfg(feature = "svc-postgres")]
+mod svc_postgres_support;
+mod svc_redis;
+#[cfg(feature = "svc-redis")]
+mod svc_redis_support;
+mod svc_shell;
+#[cfg(feature = "svc-shell")]
+mod svc_shell_support;
+mod svc_tds;
+#[cfg(feature = "svc-tds")]
+mod svc_tds_support;
+mod svc_windows;
+#[cfg(feature = "svc-windows")]
+mod svc_windows_support;

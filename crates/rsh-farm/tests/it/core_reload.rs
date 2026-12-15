@@ -2,7 +2,7 @@
 //! decoy's input fingerprint, so editing one rebuilds that decoy (at the next poll, on
 //! `NodeHandle::reload` or `SIGHUP`) and editing anything else does not.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

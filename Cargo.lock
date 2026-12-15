@@ -3878,6 +3878,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pastey"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+
+[[package]]
 name = "pbkdf2"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4606,6 +4612,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmcp"
+version = "3.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bc956cc52c2f4e749a22e0f8f88749ced0622a9743ea897dedc1ecf182c5036"
+dependencies = [
+ "futures",
+ "indexmap",
+ "jiff",
+ "libc",
+ "pastey",
+ "percent-encoding",
+ "pin-project-lite",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "unicode-general-category",
+ "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
 name = "route_manager"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4673,6 +4704,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ipnet",
  "jsonschema",
  "oas3",
  "parking_lot 0.13.0",
@@ -4681,6 +4713,7 @@ dependencies = [
  "ring",
  "rsh-base",
  "rsh-core",
+ "rsh-store",
  "rustls",
  "rustls-platform-verifier",
  "schemars",
@@ -4692,10 +4725,12 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "toml",
  "tower",
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -4751,6 +4786,28 @@ dependencies = [
 [[package]]
 name = "rsh-cli"
 version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "clap",
+ "hex",
+ "proptest",
+ "regex",
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "zeroize",
+]
 
 [[package]]
 name = "rsh-clishell"
@@ -4945,11 +5002,13 @@ dependencies = [
  "rsh-bus",
  "rsh-clishell",
  "rsh-core",
+ "rsh-edge",
  "rsh-fakenet",
  "rsh-fingerprint",
  "rsh-honeytoken",
  "rsh-http",
  "rsh-http2",
+ "rsh-netstack",
  "rsh-profile",
  "rsh-proto-ftp",
  "rsh-proto-ike",
@@ -5152,6 +5211,29 @@ dependencies = [
 [[package]]
 name = "rsh-mcp"
 version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "hex",
+ "parking_lot 0.13.0",
+ "proptest",
+ "regex",
+ "reqwest",
+ "rmcp",
+ "rsh-base",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-general-category",
+]
 
 [[package]]
 name = "rsh-netstack"
@@ -5825,6 +5907,7 @@ dependencies = [
  "rsh-malware",
  "rsh-novelty",
  "rsh-publish",
+ "rsh-store",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -5836,6 +5919,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

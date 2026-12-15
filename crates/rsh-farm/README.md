@@ -174,7 +174,7 @@ starts from the current time in microseconds. Two nodes must not share a produce
 - Outbound connections, all to configured addresses only: the NATS bus, the control-plane
   URL, the object store (`recorder.sink` endpoint), twin endpoints taken from twin leases,
   and the fake-internet probe on its loopback listener. No outbound connection is derived from
-  request content; `tests/safety.rs` checks this at runtime (absolute URIs, CONNECT, Host,
+  request content; `tests/it/safety.rs` checks this at runtime (absolute URIs, CONNECT, Host,
   forwarding headers, HTTP/2 `:authority`) and statically (connect calls only in reviewed
   modules).
 
@@ -183,10 +183,10 @@ starts from the current time in microseconds. Two nodes must not share a produce
   allowance + ratio × bytes in, replies and timers together), bounded state (`max_peers`,
   `max_pairs_per_peer`, aggregation `max_sources`), separate queue and budgets per surface
   and source so that a datagram flood or half-open stream flood on one surface leaves the
-  decoy's other surfaces answering (`tests/core_datagram.rs`).
+  decoy's other surfaces answering (`tests/it/core_datagram.rs`).
 - Secrets (node token, object-store credentials, honey passwords, NATS password) never
   appear in logs, events, metrics, `--check` output or `Debug`; error messages name the file
-  or variable, never the value (`tests/core_objects.rs`, `tests/core_node_token.rs`,
+  or variable, never the value (`tests/it/core_objects.rs`, `tests/it/core_node_token.rs`,
   `shared::auth` unit tests).
 
 ## Tests

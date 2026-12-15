@@ -3,7 +3,7 @@
 //! dataset's subject, and every event carries `event.sequence`, strictly increasing per
 //! producer, continuous across a clean restart and never reused after a crash.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

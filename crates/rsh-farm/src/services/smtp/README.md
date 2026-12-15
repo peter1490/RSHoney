@@ -168,7 +168,7 @@ Errors and warnings:
 
 ## Verification
 
-**Verified against a real client.** System `curl` 8.7.1 (macOS, LibreSSL) was run in `tests/svc_mail.rs`:
+**Verified against a real client.** System `curl` 8.7.1 (macOS, LibreSSL) was run in `tests/it/svc_mail.rs`:
 
 - `smtp://` clear and STARTTLS (`--ssl-reqd`), and `smtps://`, with AUTH;
 - `imap://` clear and STARTTLS: LIST, UID FETCH, and a wrong password giving exit 67;

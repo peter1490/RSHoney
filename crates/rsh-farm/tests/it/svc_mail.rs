@@ -4,8 +4,8 @@
 //! per principal across sessions and protocols, cancellation, `--check`, the system `curl`,
 //! and arbitrary bytes on every surface.
 
-mod common;
-mod svc_mail_support;
+use crate::common;
+use crate::svc_mail_support;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;

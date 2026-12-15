@@ -56,6 +56,7 @@ rsh-core = { path = "crates/rsh-core" }
 rsh-tls = { path = "crates/rsh-tls" }
 rsh-http = { path = "crates/rsh-http" }
 rsh-http2 = { path = "crates/rsh-http2" }
+rsh-edge = { path = "crates/rsh-edge" }
 rsh-netstack = { path = "crates/rsh-netstack" }
 rsh-profile = { path = "crates/rsh-profile" }
 rsh-script = { path = "crates/rsh-script" }

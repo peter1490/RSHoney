@@ -20,7 +20,8 @@ or publish; the node does that around them.
    `SessionEnd { close_reason, tls_upgraded }`; the pipeline emits the summary, finishes
    the recording and isolates panics. Honour `ctx.cancel`.
 5. Timers and buffered state (datagram services): see "Timer and shutdown hooks".
-6. Add an end-to-end test under `tests/` (port 0, illustrative fixtures) and a line in
+6. Add an end-to-end test in the group's module under `tests/it/` (port 0, illustrative
+   fixtures) and a line in
    the table below.
 
 ## Service groups and build features
@@ -37,15 +38,20 @@ graph. A `svc-*` feature only selects which service modules are compiled:
 | `svc-windows` | `smb`, `rdp` |
 | `svc-directory` | `ldap` (LDAP and CLDAP), `kerberos` |
 | `svc-datagram` | `snmp`, `ike` |
-| `svc-db` | `postgres`, `tds` (mssql), `mysql`, `redis` |
+| `svc-postgres`, `svc-mysql`, `svc-tds`, `svc-redis` | the module of the same name (`tds` is mssql) |
+| `svc-db` | the four database features together |
 | `all-services` | all of the above |
 
 Each module exports `pub fn service() -> Arc<dyn Service>`; `registry.rs` and
 `services/mod.rs` already list every module behind its feature. While a group is being
 written, build and test it alone, so that another group's unfinished code cannot break the
-build: `cargo test --features svc-mail --lib` and `cargo test --features svc-mail --test
-svc_mail`. A group's tests live in `tests/svc_<group>*.rs`, start with
-`#![cfg(feature = "svc-<group>")]`, and keep fixtures under `tests/fixtures/svc-<group>/`.
+build: `cargo test --features svc-mail --lib` and `cargo test --features svc-mail --test it
+svc_mail::`. All integration tests are one binary, `tests/it/main.rs`: a group's tests are the
+module `tests/it/svc_<group>.rs` (it starts with `#![cfg(feature = "svc-<group>")]`), its
+helpers are `tests/it/svc_<group>_support/mod.rs` (declared in `main.rs` behind the same
+feature, used with `use crate::svc_<group>_support;`), and its fixtures stay under
+`tests/fixtures/svc-<group>/`. Never add a file directly under `tests/`: each one would be a
+separate executable of about 100 MB.
 
 **Database services (`svc-db`).** `postgres`, `tds`, `mysql` and `redis` are wired: the
 feature, the engine dependencies (`rsh-proto-postgres`, `rsh-proto-tds`, `rsh-proto-mysql`,

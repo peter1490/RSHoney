@@ -2,7 +2,7 @@
 //! in-memory frontend: nothing panics, every session ends, and every session has a summary
 //! event that validates.
 
-mod common;
+use crate::common;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;

@@ -2,7 +2,7 @@
 //! amplification), separate budgets per surface (a flood on one surface leaves the others
 //! answering), bounded memory, aggregation of the node's own events and the shutdown hook.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

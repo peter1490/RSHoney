@@ -1,7 +1,7 @@
 //! Kill switches, budgets and caps, panic isolation, drain, no outbound connection from
 //! attacker input, and `--check`.
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
