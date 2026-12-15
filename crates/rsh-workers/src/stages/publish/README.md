@@ -1,6 +1,6 @@
-# Stage `publish` (attached: rsh-publish)
+# Stage `publish` (rsh-publish)
 
-Built with the `stage-publish` feature. Decides what the platform may tell the outside world,
+Decides what the platform may tell the outside world,
 records each decision, and delivers accepted publications through rsh-publish's delivery engine.
 
 **Destinations come only from configuration.** Nothing in an event, a sample or a record can name
@@ -16,7 +16,7 @@ unchanged and records nothing. In that case one `warn` log is written at registr
 | Partition | `Single`: one lane holds the cursor, observations and rate windows |
 | Sees carriers | yes (malware findings and their indicators, session records closed on ticks) |
 | Consumes | `Indicator` and `Alert` records; `Session` records (observations, and the source address of closed sessions when `policy.session_addresses`); `Finding` records of `malware`/`malware_analysis` (verdicts); every event (observations, see below) |
-| Emits | `DerivedRecord::Custom { kind: "publication" }`, stored, one per decision |
+| Emits | `DerivedRecord::Publication(PublicationRecord)`, stored, one per decision (rsh-store: an indicator row in the destination's feed when delivered, and a `publication` document) |
 
 Decision records (keys are content keys, so a replay writes the same keys):
 
@@ -146,12 +146,20 @@ waits.
 - candidates waiting for a verdict.
 
 On restore, in-flight entries are submitted again unless the delivery ledger shows them
-delivered. The ledger is an `Arc<MemoryDeliveryLog>` in `Services`.
+delivered. Two ledgers exist, both found in `Services`:
+
+- `Arc<dyn DeliveryLedger>`: durable. The binary inserts a `StoreDeliveryLedger`, which writes
+  one keyed document per delivered publication id in rsh-store (namespace
+  `rsh-workers/delivery_ledger/…`, kept 30 days). A background writer takes the ids from the
+  delivery outcomes; on restore the stage looks the restored in-flight ids up (at most
+  100 000) and drops those already delivered before anything is sent. While the ledger cannot
+  be read, nothing restored is sent (no repeat, no loss: it retries on the next item or tick).
+- `Arc<MemoryDeliveryLog>`: rsh-publish's in-memory log, for tests and single-process runs.
 
 Delivery is at-least-once, never at-most-once:
 
 - With a ledger that survives the restart, a send completed after the last checkpoint is not
-  repeated (`tests/stage_publish.rs::a_restart_neither_loses_nor_repeats_a_publication`).
+  repeated (`tests/it/stage_publish.rs`, `a_restart_neither_loses_nor_repeats_a_publication`).
 - Without one, a send in flight at a crash is repeated once, with the same publication id
   (`…::without_a_ledger_a_send_in_flight_at_a_crash_is_repeated_with_the_same_id`).
 - At shutdown, queues get up to `drain_grace_ms` to drain, after the final checkpoint commits.
@@ -205,7 +213,7 @@ All metrics are counted under the stage:
 
 ## Verified and assumed
 
-**Verified by tests in this crate.** `tests/stage_publish.rs` runs against a local axum
+**Verified by tests in this crate.** `tests/it/stage_publish.rs` (run with `cargo test --test it stage_publish::`) runs against a local axum
 receiver on port 0 and covers:
 
 - the default configuration as a pass-through;
@@ -215,7 +223,7 @@ receiver on port 0 and covers:
 - exposure, TLP, confidence, age and feed guard rails;
 - the rate cap;
 - alert scrubbing, routing and deduplication;
-- digests and download URLs waiting for a malware verdict (with `stage-malware`);
+- digests and download URLs waiting for a malware verdict;
 - a destination down and then back;
 - restart with and without a ledger;
 - bus redelivery after kills giving the same decision keys;
@@ -240,12 +248,9 @@ Policy evaluation of arbitrary values is covered by a proptest in `policy.rs`.
   uses the item's own time. Some outcomes still depend on which session arrives first: the first
   acceptance for a value seen in several sessions, rate windows, and multi-session evidence. A
   bus redelivery in another order can attribute them differently.
-- **Commit detection.** The outbox detects a commit through `Metrics::checkpoints` and its own
-  marks. A commit-confirmation hook in the pipeline core would be cleaner.
-- **Ledger durability.** The delivery ledger is in memory and shared through `Services`. A
-  durable ledger is needed to close the at-least-once window across process restarts.
-- **Record type.** Publication decisions are `Custom` records. A typed record would let the
-  sinks index them.
+- **Ledger write window.** The store ledger is written asynchronously after each delivery
+  (bounded queue, drops counted in `LedgerStats::dropped`). A crash between a delivery and its
+  ledger write repeats that one delivery, with the same publication id.
 - **Bounded memory.** Memory is bounded everywhere, but `max_published` evicts the oldest cursor
   entries first. An evicted value may be published again before its expiry.
 - **Reputation feedback.** Nothing comes back from destinations. There is no false-positive

@@ -13,6 +13,8 @@
 //! * [`KvStateBackend`]: a bus key-value bucket (JetStream in production). Values are chunked to
 //!   fit the bucket's value limit; a head record naming the chunks and their SHA-256 is written
 //!   last, so a checkpoint is either complete or invisible.
+//! * [`StoreStateBackend`]: rsh-store's keyed-document table (PostgreSQL), chunked like the
+//!   bucket backend, the head written under compare-and-set.
 //! * [`FileStateBackend`]: one file, replaced atomically (development).
 
 use std::collections::BTreeMap;
@@ -420,6 +422,183 @@ impl StateBackend for KvStateBackend {
     }
 }
 
+/// Checkpoints in rsh-store's keyed-document table (PostgreSQL in production; the
+/// `actor_state` table behind [`rsh_store::actor_state::CasActorStateStore`]).
+///
+/// Namespace `rsh-workers/checkpoint/<name>`; keys `head` and `c<id>.<n>`. Chunks are written
+/// first, then the head under compare-and-set on the revision read at the start of the commit:
+/// a checkpoint is complete or invisible, and a second pipeline writing the same namespace is
+/// refused (its commit fails) instead of interleaving with the first.
+pub struct StoreStateBackend {
+    store: Arc<dyn rsh_store::actor_state::CasActorStateStore>,
+    namespace: String,
+    chunk_bytes: usize,
+}
+
+impl std::fmt::Debug for StoreStateBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreStateBackend")
+            .field("namespace", &self.namespace)
+            .field("chunk_bytes", &self.chunk_bytes)
+            .finish()
+    }
+}
+
+impl StoreStateBackend {
+    /// A backend writing checkpoints named `name` (`[A-Za-z0-9_-]{1,64}`) in chunks of at most
+    /// `chunk_bytes` (and at most the store's value limit).
+    pub fn new(
+        store: Arc<dyn rsh_store::actor_state::CasActorStateStore>,
+        name: &str,
+        chunk_bytes: usize,
+    ) -> Result<Self, StateError> {
+        let ok = !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !ok {
+            return Err(StateError::Backend(format!(
+                "invalid checkpoint name {name:?}"
+            )));
+        }
+        let max = store.limits().max_value_bytes;
+        Ok(Self {
+            store,
+            namespace: format!("rsh-workers/checkpoint/{name}"),
+            chunk_bytes: chunk_bytes.clamp(1024, max.max(1024)),
+        })
+    }
+
+    fn chunk_key(id: u64, n: u32) -> String {
+        format!("c{id}.{n}")
+    }
+
+    async fn head(&self) -> Result<Option<(KvHead, i64)>, StateError> {
+        let entry = self
+            .store
+            .get_entry(&self.namespace, "head")
+            .await
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        entry
+            .map(|e| {
+                serde_json::from_slice::<KvHead>(&e.value)
+                    .map(|h| (h, e.revision))
+                    .map_err(|e| StateError::Corrupt(format!("head: {e}")))
+            })
+            .transpose()
+    }
+}
+
+#[async_trait]
+impl StateBackend for StoreStateBackend {
+    fn describe(&self) -> String {
+        format!("store {}", self.namespace)
+    }
+
+    async fn commit(&self, checkpoint: &Checkpoint) -> Result<(), StateError> {
+        let backend = |e: rsh_core::ports::PortError| StateError::Backend(e.to_string());
+        let bytes = checkpoint.encode();
+        let previous = match self.head().await {
+            Ok(h) => h,
+            // A damaged head is replaced (its revision is needed for the write).
+            Err(StateError::Corrupt(_)) => self
+                .store
+                .get_entry(&self.namespace, "head")
+                .await
+                .map_err(|e| StateError::Backend(e.to_string()))?
+                .map(|e| {
+                    (
+                        KvHead {
+                            id: u64::MAX,
+                            chunks: 0,
+                            len: 0,
+                            sha256: String::new(),
+                        },
+                        e.revision,
+                    )
+                }),
+            Err(e) => return Err(e),
+        };
+        let chunks: Vec<&[u8]> = bytes.chunks(self.chunk_bytes).collect();
+        let count = u32::try_from(chunks.len())
+            .map_err(|_| StateError::Backend("checkpoint too large".into()))?;
+        for (n, c) in chunks.iter().enumerate() {
+            let n = u32::try_from(n).unwrap_or(u32::MAX);
+            self.store
+                .put(
+                    &self.namespace,
+                    &Self::chunk_key(checkpoint.id, n),
+                    Bytes::copy_from_slice(c),
+                    None,
+                )
+                .await
+                .map_err(backend)?;
+        }
+        let head = KvHead {
+            id: checkpoint.id,
+            chunks: count,
+            len: bytes.len() as u64,
+            sha256: hex::encode(sha256(&bytes)),
+        };
+        let head_bytes =
+            serde_json::to_vec(&head).map_err(|e| StateError::Backend(e.to_string()))?;
+        let outcome = self
+            .store
+            .compare_and_set(
+                &self.namespace,
+                "head",
+                previous.as_ref().map(|(_, rev)| *rev),
+                Bytes::from(head_bytes),
+                None,
+            )
+            .await
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        if !outcome.is_applied() {
+            return Err(StateError::Backend(format!(
+                "the checkpoint head of {} moved during the commit (another pipeline writes it?)",
+                self.namespace
+            )));
+        }
+        if let Some((prev, _)) = previous.filter(|(p, _)| p.id != checkpoint.id) {
+            for n in 0..prev.chunks {
+                let _ = self
+                    .store
+                    .delete(&self.namespace, &Self::chunk_key(prev.id, n))
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn load_latest(&self) -> Result<Option<Checkpoint>, StateError> {
+        let Some((head, _)) = self.head().await? else {
+            return Ok(None);
+        };
+        let len = usize::try_from(head.len).map_err(|_| StateError::Corrupt("length".into()))?;
+        if len > MAX_CHECKPOINT {
+            return Err(StateError::Corrupt("too large".into()));
+        }
+        let mut bytes = Vec::with_capacity(len);
+        for n in 0..head.chunks {
+            let value = self
+                .store
+                .get(&self.namespace, &Self::chunk_key(head.id, n))
+                .await
+                .map_err(|e| StateError::Backend(e.to_string()))?
+                .ok_or_else(|| StateError::Corrupt(format!("chunk {n} missing")))?;
+            if bytes.len().saturating_add(value.len()) > len {
+                return Err(StateError::Corrupt("chunks longer than head".into()));
+            }
+            bytes.extend_from_slice(&value);
+        }
+        if bytes.len() != len || hex::encode(sha256(&bytes)) != head.sha256 {
+            return Err(StateError::Corrupt("head digest mismatch".into()));
+        }
+        Checkpoint::decode(&bytes).map(Some)
+    }
+}
+
 /// Checkpoints in one file, replaced atomically (write to a temporary file, sync, rename).
 #[derive(Clone, Debug)]
 pub struct FileStateBackend {
@@ -584,5 +763,34 @@ mod tests {
         c.id = 8;
         b.commit(&c).await.ok();
         assert_eq!(b.load_latest().await.ok().flatten().map(|c| c.id), Some(8));
+    }
+
+    #[tokio::test]
+    async fn store_backend_chunks_and_fences() {
+        use rsh_base::{Env, TestEnv};
+        use rsh_store::actor_state::{CasActorStateStore, MemoryCasActorStateStore};
+        let env: Arc<dyn Env> = Arc::new(TestEnv::default());
+        let store: Arc<dyn CasActorStateStore> = Arc::new(MemoryCasActorStateStore::new(env));
+        assert!(StoreStateBackend::new(store.clone(), "a/b", 1024).is_err());
+        let b = StoreStateBackend::new(store.clone(), "main", 1024).unwrap();
+        assert!(b.load_latest().await.unwrap().is_none());
+        let mut c = sample();
+        b.commit(&c).await.unwrap();
+        assert_eq!(b.load_latest().await.unwrap(), Some(c.clone()));
+        let ns = "rsh-workers/checkpoint/main";
+        let chunks_7 = store.keys(ns, 100).await.unwrap().len();
+        assert!(chunks_7 > 2, "chunked: {chunks_7}");
+        c.id = 8;
+        b.commit(&c).await.unwrap();
+        assert_eq!(b.load_latest().await.unwrap().map(|c| c.id), Some(8));
+        // The chunks of checkpoint 7 are gone.
+        let keys = store.keys(ns, 100).await.unwrap();
+        assert!(keys.iter().all(|k| !k.starts_with("c7.")), "{keys:?}");
+        // A damaged chunk is detected.
+        store
+            .put(ns, "c8.0", Bytes::from_static(b"garbage"), None)
+            .await
+            .unwrap();
+        assert!(matches!(b.load_latest().await, Err(StateError::Corrupt(_))));
     }
 }

@@ -11,19 +11,24 @@ use rsh_bus::{Consumer, ConsumerSource, KvSource, Provisioner, Publisher, Teleme
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    BusConfig, BusKind, Override, PublishSinkConfig, StateConfig, StoreSinkConfig, WorkersConfig,
+    BusConfig, BusKind, Override, PublishSinkConfig, StateConfig, StoreKind, StoreSinkConfig,
+    WorkersConfig,
 };
 use crate::error::WorkerError;
 use crate::metrics::Metrics;
 use crate::pipeline::PipelineBuilder;
 use crate::registry::{Registry, StageSelection};
+use crate::sinks::store::{StoreBackends, StoreSinks};
 use crate::sinks::{
     BusDerivedPublisher, DerivedPublisher, DerivedStore, EventStore, JsonlDerivedStore,
     JsonlEventStore, MemoryDerivedStore, MemoryEventStore, MemoryPublisher, SinkPolicy, Sinks,
 };
 use crate::source::{BusSource, JsonlSource, MessageSource};
 use crate::stage::Services;
-use crate::state::{FileStateBackend, KvStateBackend, MemoryStateBackend, StateBackend};
+use crate::stages::publish::{DeliveryLedger, StoreDeliveryLedger};
+use crate::state::{
+    FileStateBackend, KvStateBackend, MemoryStateBackend, StateBackend, StoreStateBackend,
+};
 
 /// The bus, as the traits the pipeline uses.
 #[derive(Clone)]
@@ -150,8 +155,131 @@ fn policy_or(p: &Option<SinkPolicy>) -> SinkPolicy {
     p.unwrap_or_default()
 }
 
-fn store_event_sink(c: &StoreSinkConfig) -> Result<Option<Arc<dyn EventStore>>, WorkerError> {
+/// rsh-store, opened for the sinks, the checkpoints and the stages.
+#[derive(Clone, Debug)]
+pub struct StoreHandles {
+    /// The backends.
+    pub backends: StoreBackends,
+    /// The sinks over them.
+    pub sinks: StoreSinks,
+}
+
+/// Opens rsh-store when the configuration uses it (connections are lazy: nothing is contacted
+/// here). Must run on the tokio runtime (it starts the ingester).
+pub fn build_store(
+    cfg: &WorkersConfig,
+    env: Arc<dyn Env>,
+) -> Result<Option<StoreHandles>, WorkerError> {
+    if !cfg.uses_store() {
+        return Ok(None);
+    }
+    let backends = match cfg.store.kind {
+        StoreKind::Memory => StoreBackends::memory(env.clone()),
+        StoreKind::Remote => StoreBackends::connect(&cfg.store.connection, env.clone())
+            .map_err(|e| WorkerError::config(format!("store: {e}")))?,
+    };
+    let sinks = StoreSinks::build(&backends, env, &cfg.store.sinks)
+        .map_err(|e| WorkerError::config(format!("store.sinks: {e}")))?;
+    Ok(Some(StoreHandles { backends, sinks }))
+}
+
+/// Adds what the stages take from rsh-store to `services` (the object store for the malware
+/// stage, the delivery ledger for the publish stage), unless `services` already has them.
+pub fn store_services(
+    mut services: Services,
+    cfg: &WorkersConfig,
+    store: &StoreHandles,
+) -> Services {
+    if cfg.store.objects && services.object_store().is_none() {
+        services.insert(store.backends.objects.clone());
+    }
+    if cfg.store.delivery_ledger && services.get::<Arc<dyn DeliveryLedger>>().is_none() {
+        let ledger: Arc<dyn DeliveryLedger> =
+            StoreDeliveryLedger::spawn(store.sinks.docs.clone(), 4096);
+        services.insert(ledger);
+    }
+    services
+}
+
+/// Prometheus text of the store sinks' counters.
+pub fn render_store_metrics(sinks: &StoreSinks) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let d = sinks.derived.stats();
+    let e = sinks.events.stats();
+    let i = sinks.events.ingest_stats();
+    let mut o = String::new();
+    let mut c = |name: &str, help: &str, v: u64| {
+        o.push_str(&format!(
+            "# HELP rsh_workers_store_{name} {help}\n# TYPE rsh_workers_store_{name} counter\nrsh_workers_store_{name} {v}\n"
+        ));
+    };
+    c(
+        "events_written_total",
+        "Events confirmed written to the event store.",
+        e.written.load(Relaxed),
+    );
+    c(
+        "events_resubmitted_total",
+        "Events queued again after the event store stayed unavailable.",
+        e.resubmitted.load(Relaxed),
+    );
+    c(
+        "events_rejected_total",
+        "Events the event store refused (kept as documents).",
+        e.rejected.load(Relaxed),
+    );
+    c(
+        "ingest_inserts_total",
+        "Inserts sent to the event store (retries included).",
+        i.inserts,
+    );
+    c("ingest_retries_total", "Insert retries.", i.retries);
+    c(
+        "docs_written_total",
+        "Documents written (new or newer).",
+        d.docs_written.load(Relaxed),
+    );
+    c(
+        "docs_unchanged_total",
+        "Documents already stored.",
+        d.docs_unchanged.load(Relaxed),
+    );
+    c(
+        "rows_written_total",
+        "State-store rows created or changed.",
+        d.rows_written.load(Relaxed),
+    );
+    c(
+        "rows_unchanged_total",
+        "State-store rows already up to date.",
+        d.rows_unchanged.load(Relaxed),
+    );
+    c(
+        "rows_skipped_total",
+        "State-store rows skipped (reference unknown or deleted).",
+        d.rows_skipped.load(Relaxed),
+    );
+    c(
+        "rows_refused_total",
+        "State-store rows refused (kept as documents).",
+        d.rows_refused.load(Relaxed),
+    );
+    o
+}
+
+fn need_store<'a>(
+    store: Option<&'a StoreSinks>,
+    what: &str,
+) -> Result<&'a StoreSinks, WorkerError> {
+    store.ok_or_else(|| WorkerError::config(format!("{what}: kind store needs the store section")))
+}
+
+fn store_event_sink(
+    c: &StoreSinkConfig,
+    store: Option<&StoreSinks>,
+) -> Result<Option<Arc<dyn EventStore>>, WorkerError> {
     Ok(match c {
+        StoreSinkConfig::Store => Some(need_store(store, "sinks.events")?.events.clone()),
         StoreSinkConfig::None => None,
         StoreSinkConfig::Memory { capacity, policy } => {
             let mut s = MemoryEventStore::new(*capacity);
@@ -166,8 +294,12 @@ fn store_event_sink(c: &StoreSinkConfig) -> Result<Option<Arc<dyn EventStore>>, 
     })
 }
 
-fn store_derived_sink(c: &StoreSinkConfig) -> Result<Option<Arc<dyn DerivedStore>>, WorkerError> {
+fn store_derived_sink(
+    c: &StoreSinkConfig,
+    store: Option<&StoreSinks>,
+) -> Result<Option<Arc<dyn DerivedStore>>, WorkerError> {
     Ok(match c {
+        StoreSinkConfig::Store => Some(need_store(store, "sinks.derived")?.derived.clone()),
         StoreSinkConfig::None => None,
         StoreSinkConfig::Memory { capacity, policy } => {
             let mut s = MemoryDerivedStore::new(*capacity);
@@ -186,6 +318,7 @@ fn store_derived_sink(c: &StoreSinkConfig) -> Result<Option<Arc<dyn DerivedStore
 pub fn build_sinks(
     cfg: &crate::config::SinksConfig,
     bus: Option<&BusHandles>,
+    store: Option<&StoreSinks>,
 ) -> Result<Sinks, WorkerError> {
     let publisher: Option<Arc<dyn DerivedPublisher>> = match &cfg.publish {
         PublishSinkConfig::None => None,
@@ -210,8 +343,8 @@ pub fn build_sinks(
         }
     };
     Ok(Sinks {
-        events: store_event_sink(&cfg.events)?,
-        derived: store_derived_sink(&cfg.derived)?,
+        events: store_event_sink(&cfg.events, store)?,
+        derived: store_derived_sink(&cfg.derived, store)?,
         publisher,
     })
 }
@@ -220,8 +353,17 @@ pub fn build_sinks(
 pub async fn build_state(
     cfg: &StateConfig,
     bus: Option<&BusHandles>,
+    store: Option<&StoreBackends>,
 ) -> Result<Arc<dyn StateBackend>, WorkerError> {
     Ok(match cfg {
+        StateConfig::Store { name, chunk_bytes } => {
+            let s =
+                store.ok_or_else(|| WorkerError::config("state.store needs the store section"))?;
+            Arc::new(
+                StoreStateBackend::new(s.docs.clone(), name, *chunk_bytes)
+                    .map_err(|e| WorkerError::config(format!("state.store: {e}")))?,
+            )
+        }
         StateConfig::Memory => Arc::new(MemoryStateBackend::new()),
         StateConfig::File { path } => Arc::new(FileStateBackend::new(path.clone())),
         StateConfig::Kv {
@@ -277,6 +419,61 @@ pub fn check(
     })
 }
 
+/// One line of the reachability check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reach {
+    /// What was checked (`bus`, `clickhouse`, `postgres`, `s3`).
+    pub what: String,
+    /// Usable.
+    pub ok: bool,
+    /// Detail (latency, schema, error).
+    pub detail: String,
+}
+
+/// `--check`, second part: connects to the bus and to rsh-store and asks each for its health
+/// (reachability and schema version). Read-only: nothing is provisioned, migrated or written.
+pub async fn check_reachability(cfg: &WorkersConfig, env: Arc<dyn Env>) -> Vec<Reach> {
+    let mut out = Vec::new();
+    if cfg.bus.kind == BusKind::Nats {
+        match BusHandles::connect(&cfg.bus, env.clone()).await {
+            Ok(_) => out.push(Reach {
+                what: "bus".into(),
+                ok: true,
+                detail: "connected".into(),
+            }),
+            Err(e) => out.push(Reach {
+                what: "bus".into(),
+                ok: false,
+                detail: e.to_string(),
+            }),
+        }
+    }
+    if cfg.uses_store() && cfg.store.kind == StoreKind::Remote {
+        match StoreBackends::connect(&cfg.store.connection, env) {
+            Err(e) => out.push(Reach {
+                what: "store".into(),
+                ok: false,
+                detail: e.to_string(),
+            }),
+            Ok(b) => {
+                for r in b.health().await {
+                    let ok = r.reachable && r.schema_current;
+                    out.push(Reach {
+                        what: r.backend.to_owned(),
+                        ok,
+                        detail: format!(
+                            "{} ms{}",
+                            r.latency_ms,
+                            r.detail.map(|d| format!("; {d}")).unwrap_or_default()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 async fn bind_consumers(
     cfg: &WorkersConfig,
     bus: &BusHandles,
@@ -298,6 +495,7 @@ pub async fn run(
     drain_timeout: Duration,
 ) -> Result<(), WorkerError> {
     cfg.validate()?;
+    cfg.production_guard()?;
     let bus = BusHandles::connect(&cfg.bus, env.clone()).await?;
     if cfg.bus.provision
         && let Some(t) = &cfg.bus.topology
@@ -305,8 +503,13 @@ pub async fn run(
         let report = bus.provisioner.provision(t).await?;
         tracing::info!(?report, "topology provisioned");
     }
-    let state = build_state(&cfg.state, Some(&bus)).await?;
-    let sinks = build_sinks(&cfg.sinks, Some(&bus))?;
+    let store = build_store(&cfg, env.clone())?;
+    let services = match &store {
+        Some(s) => store_services(services, &cfg, s),
+        None => services,
+    };
+    let state = build_state(&cfg.state, Some(&bus), store.as_ref().map(|s| &s.backends)).await?;
+    let sinks = build_sinks(&cfg.sinks, Some(&bus), store.as_ref().map(|s| &s.sinks))?;
     let metrics = Arc::new(Metrics::default());
     let ops_cancel = shutdown.child_token();
     let ops_state = crate::ops::OpsState::new(metrics.clone());
@@ -316,6 +519,10 @@ pub async fn run(
         let listener = crate::ops::bind(&cfg.ops).await?;
         let b = bus.clone();
         ops_state.add_metrics(Arc::new(move || b.render_metrics()));
+        if let Some(s) = &store {
+            let sinks = s.sinks.clone();
+            ops_state.add_metrics(Arc::new(move || render_store_metrics(&sinks)));
+        }
         let (addr, h) = crate::ops::spawn(listener, ops_state.clone(), ops_cancel.clone())?;
         tracing::info!(%addr, "ops endpoint listening");
         Some(h)
@@ -448,7 +655,12 @@ pub async fn replay(
     } else {
         None
     };
-    let sinks = build_sinks(&cfg.sinks, bus.as_ref())?;
+    let store = build_store(&cfg, env.clone())?;
+    let services = match &store {
+        Some(s) => store_services(services, &cfg, s),
+        None => services,
+    };
+    let sinks = build_sinks(&cfg.sinks, bus.as_ref(), store.as_ref().map(|s| &s.sinks))?;
     let from = args.from.unwrap_or(SystemTime::UNIX_EPOCH);
     let to = args
         .to

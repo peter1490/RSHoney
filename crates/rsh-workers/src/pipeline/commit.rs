@@ -49,6 +49,8 @@ pub(crate) struct Committer {
     pub snapshots: mpsc::Receiver<SnapshotMsg>,
     pub total_lanes: usize,
     pub done_tx: mpsc::UnboundedSender<CommitDone>,
+    /// Announces committed checkpoints to the lanes (`Stage::on_checkpoint_committed`).
+    pub committed_tx: tokio::sync::watch::Sender<u64>,
     pub metrics: Arc<Metrics>,
     pub env: Arc<dyn Env>,
     pub plan: Vec<String>,
@@ -72,6 +74,7 @@ impl Committer {
         snapshots: mpsc::Receiver<SnapshotMsg>,
         total_lanes: usize,
         done_tx: mpsc::UnboundedSender<CommitDone>,
+        committed_tx: tokio::sync::watch::Sender<u64>,
         metrics: Arc<Metrics>,
         env: Arc<dyn Env>,
         plan: Vec<String>,
@@ -84,6 +87,7 @@ impl Committer {
             snapshots,
             total_lanes,
             done_tx,
+            committed_tx,
             metrics,
             env,
             plan,
@@ -488,6 +492,13 @@ impl Committer {
             }
         };
         if ok {
+            self.committed_tx.send_if_modified(|c| {
+                let newer = b.id > *c;
+                if newer {
+                    *c = b.id;
+                }
+                newer
+            });
             self.settle().await;
             self.metrics.checkpoints.fetch_add(1, Ordering::Relaxed);
             self.metrics.checkpoint_latency.observe(started.elapsed());

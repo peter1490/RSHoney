@@ -23,9 +23,17 @@ pub struct Cli {
     /// Configuration file (YAML or JSON). Without one, the defaults (in-process bus).
     #[arg(long, short, env = "RSH_WORKERS_CONFIG", global = true)]
     pub config: Option<PathBuf>,
-    /// Validate the configuration, the stage plan and every file the stages name, then exit.
+    /// Validate the configuration, the stage plan and every file the stages name, check that
+    /// the bus and the store answer (read-only), then exit. Writes nothing.
     #[arg(long)]
     pub check: bool,
+    /// With `--check`: do not contact the bus or the store.
+    #[arg(long)]
+    pub offline: bool,
+    /// Development run: allow in-memory sinks, checkpoints and store (same as
+    /// `development: true` or `RSH_WORKERS_DEV=1`).
+    #[arg(long)]
+    pub dev: bool,
     /// Seconds allowed to drain on shutdown.
     #[arg(long, default_value_t = 30)]
     pub drain_secs: u64,
@@ -93,10 +101,26 @@ fn parse_time(s: &Option<String>, what: &str) -> Result<Option<SystemTime>, Work
         .transpose()
 }
 
-fn init_logs(cfg: &WorkersConfig) {
+/// Log targets capped whatever the configured level: their trace output carries raw bus
+/// frames (the farm's payloads, attacker-controlled and holding clear secrets before the
+/// pipeline seals them). `async_nats` traces every received message with its payload.
+pub const CAPPED_LOG_TARGETS: &[(&str, &str)] = &[("async_nats", "info")];
+
+/// The log filter of the binary: `RUST_LOG`, else `level`, then the caps of
+/// [`CAPPED_LOG_TARGETS`] (which `RUST_LOG` cannot lift).
+pub fn log_filter(level: &str) -> tracing_subscriber::EnvFilter {
     use tracing_subscriber::EnvFilter;
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(cfg.log.level.clone()));
+    let mut filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
+    for (target, cap) in CAPPED_LOG_TARGETS {
+        if let Ok(d) = format!("{target}={cap}").parse() {
+            filter = filter.add_directive(d);
+        }
+    }
+    filter
+}
+
+fn init_logs(cfg: &WorkersConfig) {
+    let filter = log_filter(&cfg.log.level);
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr);
@@ -166,16 +190,45 @@ where
 }
 
 async fn run_cli(cli: Cli) -> Result<(), WorkerError> {
-    let (cfg, overrides) = load(&cli)?;
+    let (mut cfg, overrides) = load(&cli)?;
+    if cli.dev {
+        cfg.development = true;
+    }
     let env: Arc<dyn Env> = Arc::new(SystemEnv::default());
     let registry = Registry::builtin();
     let check = cli.check || matches!(cli.command, Some(Command::Check));
     if check {
-        let report = app::check(&cfg, env, registry, Services::new(), overrides)?;
+        let report = app::check(&cfg, env.clone(), registry, Services::new(), overrides)?;
         println!("configuration ok");
         println!("stages: {}", report.plan.join(" -> "));
         for o in report.overrides {
             println!("override: {} -> {}", o.var, o.field);
+        }
+        if cfg.uses_store() {
+            // Secrets print as [redacted].
+            println!("store: {:?}", cfg.store.connection);
+        }
+        if let Err(e) = cfg.production_guard() {
+            println!("note: {e}");
+        }
+        if !cli.offline {
+            let mut failed = 0usize;
+            for r in app::check_reachability(&cfg, env).await {
+                println!(
+                    "reach: {} {} ({})",
+                    r.what,
+                    if r.ok { "ok" } else { "FAILED" },
+                    r.detail
+                );
+                if !r.ok {
+                    failed += 1;
+                }
+            }
+            if failed > 0 {
+                return Err(WorkerError::config(format!(
+                    "{failed} backend(s) not usable"
+                )));
+            }
         }
         return Ok(());
     }
@@ -225,5 +278,46 @@ async fn run_cli(cli: Cli) -> Result<(), WorkerError> {
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if let Ok(mut g) = self.0.lock() {
+                g.extend_from_slice(b);
+            }
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_bus_client_never_logs_frames_even_at_trace() {
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_env_filter(log_filter("trace"))
+            .with_writer(move || w.clone())
+            .finish();
+        tracing::subscriber::with_default(sub, || {
+            tracing::trace!(target: "async_nats::connection", op = "MSG payload: hunter2", "read operation completed");
+            tracing::info!(target: "async_nats", "connected");
+            tracing::trace!(target: "rsh_workers::pipeline", "lane tick");
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains("connected"), "{text}");
+        assert!(text.contains("lane tick"), "{text}");
     }
 }

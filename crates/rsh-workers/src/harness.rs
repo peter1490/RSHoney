@@ -48,6 +48,7 @@ pub struct HarnessBuilder {
     events: MemoryEventStore,
     derived: MemoryDerivedStore,
     published: MemoryPublisher,
+    custom: Option<Sinks>,
     channel_capacity: usize,
 }
 
@@ -71,6 +72,7 @@ impl Default for HarnessBuilder {
             events: MemoryEventStore::new(1_000_000),
             derived: MemoryDerivedStore::new(1_000_000),
             published: MemoryPublisher::new(1_000_000),
+            custom: None,
             channel_capacity: 1024,
         }
     }
@@ -138,6 +140,13 @@ impl HarnessBuilder {
         self
     }
 
+    /// Other sinks (rsh-store's, for instance) in place of the in-memory ones; the harness's
+    /// own sinks then stay empty. A sink left `None` in `sinks` keeps the in-memory one.
+    pub fn custom_sinks(mut self, sinks: Sinks) -> Self {
+        self.custom = Some(sinks);
+        self
+    }
+
     /// Room in the channel feeding the pipeline.
     pub fn channel_capacity(mut self, n: usize) -> Self {
         self.channel_capacity = n;
@@ -153,10 +162,19 @@ impl HarnessBuilder {
             .services(self.services.clone())
             .config(self.config.clone())
             .state(Arc::new(self.state.clone()))
-            .sinks(Sinks {
-                events: Some(Arc::new(self.events.clone())),
-                derived: Some(Arc::new(self.derived.clone())),
-                publisher: Some(Arc::new(self.published.clone())),
+            .sinks({
+                let custom = self.custom.clone().unwrap_or_default();
+                Sinks {
+                    events: custom
+                        .events
+                        .or_else(|| Some(Arc::new(self.events.clone()))),
+                    derived: custom
+                        .derived
+                        .or_else(|| Some(Arc::new(self.derived.clone()))),
+                    publisher: custom
+                        .publisher
+                        .or_else(|| Some(Arc::new(self.published.clone()))),
+                }
             })
     }
 
@@ -331,11 +349,12 @@ impl Harness {
         Ok(log)
     }
 
-    /// Stops at once, as a crash would.
-    pub fn kill(mut self) {
+    /// Stops at once, as a crash would; returns once the pipeline's tasks (and its stage
+    /// instances) are gone.
+    pub async fn kill(mut self) {
         self.sender = None;
         if let Some(p) = self.pipeline.take() {
-            p.kill();
+            p.kill().await;
         }
     }
 }

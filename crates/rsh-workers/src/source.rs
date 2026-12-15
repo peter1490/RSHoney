@@ -468,7 +468,14 @@ pub struct ChannelSender {
     tx: mpsc::Sender<Incoming>,
     log: SettlementLog,
     next: Arc<Mutex<u64>>,
+    /// Identity of this channel: message identities are `(epoch << 32) + number`, so a channel
+    /// opened after a restart never reuses the identity of a message an earlier channel
+    /// committed (which the restored pipeline would take for a redelivery and skip).
+    epoch: u64,
 }
+
+/// Channels opened so far in this process (see [`ChannelSender`]).
+static CHANNEL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl ChannelSender {
     /// Sends `payload` from `producer`; returns its message number.
@@ -511,7 +518,7 @@ impl ChannelSender {
             producer: sanitize_producer(Some(producer)),
             id: Some(MessageId {
                 stream: "CHANNEL".to_owned(),
-                sequence: n,
+                sequence: (self.epoch << 32).wrapping_add(n),
             }),
             settle: Box::new(ChannelSettle {
                 n,
@@ -545,6 +552,9 @@ impl ChannelSource {
                 tx,
                 log: SettlementLog::default(),
                 next: Arc::new(Mutex::new(0)),
+                epoch: CHANNEL_EPOCH
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    .wrapping_add(1),
             },
             ChannelSource { rx },
         )

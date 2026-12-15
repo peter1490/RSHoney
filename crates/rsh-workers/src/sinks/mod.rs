@@ -11,12 +11,13 @@
 //! drops a record. Writes must be idempotent by key: after a crash, the records written since
 //! the last checkpoint are written again with the same keys.
 //!
-//! Implementations here: in-memory (tests), JSON lines (development), bus publisher. The
-//! storage crates attach their own implementations of the same traits.
+//! Implementations here: rsh-store ([`store`]: production), in-memory (tests), JSON lines
+//! (development), bus publisher.
 
 mod bus;
 mod jsonl;
 mod memory;
+pub mod store;
 
 use std::time::Duration;
 

@@ -1,0 +1,206 @@
+//! [`StoreEventSink`]: events into rsh-store's event store through its batching
+//! [`Ingester`].
+//!
+//! * `write` queues each event on the ingester (it waits while the ingester's bounded queue is
+//!   full: back-pressure) and keeps the event with its receipt.
+//! * `flush` (called at every checkpoint, before the checkpoint is written) asks the ingester
+//!   to write what it holds and waits for every receipt. An event the store could not take
+//!   because it stayed unavailable is queued again and the flush fails (the committer retries
+//!   it with backoff, and nothing is acknowledged meanwhile). An event the store refuses as
+//!   unacceptable is written as a `rejected_event` document instead, so it is never dropped.
+//! * Idempotency: the event store deduplicates on `event.id`; an event without one is stored
+//!   with the pipeline key (`evt:<id or ->:<digest of the bus payload>`) as its identifier, so
+//!   a redelivered or reprocessed message is recognised whatever the event's other contents.
+//! * Memory: at most `max_pending` events wait for their receipts; past that, `write` waits
+//!   for the outstanding receipts before queueing more.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use async_trait::async_trait;
+use rsh_store::events::{Ingester, Receipt};
+use serde_json::json;
+use tokio::sync::Mutex;
+
+use super::docs::{DocKind, DocMode, DocStore};
+use crate::sinks::{EventStore, SinkError, SinkPolicy, StoredEvent};
+
+/// Counters of the event sink.
+#[derive(Debug, Default)]
+pub struct EventSinkStats {
+    /// Events confirmed written.
+    pub written: AtomicU64,
+    /// Events queued again after the store stayed unavailable.
+    pub resubmitted: AtomicU64,
+    /// Events refused as unacceptable (kept as documents).
+    pub rejected: AtomicU64,
+}
+
+struct Pending {
+    event: StoredEvent,
+    receipt: Receipt,
+}
+
+#[derive(Default)]
+struct Inflight {
+    pending: Vec<Pending>,
+    keys: HashSet<String>,
+}
+
+/// Events into rsh-store.
+pub struct StoreEventSink {
+    name: String,
+    policy: SinkPolicy,
+    ingester: Ingester,
+    docs: DocStore,
+    max_pending: usize,
+    inflight: Mutex<Inflight>,
+    stats: Arc<EventSinkStats>,
+}
+
+impl std::fmt::Debug for StoreEventSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreEventSink")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The event as written: with an identifier (the pipeline key when it had none).
+fn prepared(e: &StoredEvent) -> rsh_core::Event {
+    let mut ev = e.event.clone();
+    if ev.event.id.as_deref().is_none_or(str::is_empty) {
+        ev.event.id = Some(e.key.clone());
+    }
+    ev
+}
+
+impl StoreEventSink {
+    /// Over a running ingester; refused events go to `docs`.
+    pub fn new(ingester: Ingester, docs: DocStore, max_pending: usize, policy: SinkPolicy) -> Self {
+        Self {
+            name: "store-events".into(),
+            policy,
+            ingester,
+            docs,
+            max_pending: max_pending.max(1),
+            inflight: Mutex::new(Inflight::default()),
+            stats: Arc::new(EventSinkStats::default()),
+        }
+    }
+
+    /// Counters.
+    pub fn stats(&self) -> Arc<EventSinkStats> {
+        self.stats.clone()
+    }
+
+    /// The ingester's counters.
+    pub fn ingest_stats(&self) -> rsh_store::events::IngestStats {
+        self.ingester.stats()
+    }
+
+    async fn submit(&self, infl: &mut Inflight, e: StoredEvent) -> Result<(), SinkError> {
+        let receipt = self
+            .ingester
+            .submit(prepared(&e))
+            .await
+            .map_err(|err| SinkError(format!("event store: {err}")))?;
+        infl.keys.insert(e.key.clone());
+        infl.pending.push(Pending { event: e, receipt });
+        Ok(())
+    }
+
+    /// Waits for every outstanding receipt. Retryable failures are queued again and reported.
+    async fn settle(&self, infl: &mut Inflight) -> Result<(), SinkError> {
+        let pending = std::mem::take(&mut infl.pending);
+        infl.keys.clear();
+        let mut again = Vec::new();
+        let mut failure: Option<String> = None;
+        for Pending { event, receipt } in pending {
+            match receipt.wait().await {
+                Ok(()) => {
+                    self.stats.written.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(f) if f.permanent => {
+                    let doc = json!({
+                        "key": event.key,
+                        "reason": super::mapping::bounded(&f.reason, 1024),
+                        "event": event.event,
+                    });
+                    match self
+                        .docs
+                        .put(
+                            DocKind::RejectedEvent,
+                            &event.key,
+                            &event.key,
+                            DocMode::Once,
+                            doc,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(key = %event.key, reason = %f.reason, "event refused by the event store; kept as a document");
+                        }
+                        Err(e) => {
+                            failure = Some(format!("rejected-event document: {e}"));
+                            again.push(event);
+                        }
+                    }
+                }
+                Err(f) => {
+                    failure = Some(f.reason);
+                    again.push(event);
+                }
+            }
+        }
+        for e in again {
+            self.stats.resubmitted.fetch_add(1, Ordering::Relaxed);
+            self.submit(infl, e).await?;
+        }
+        match failure {
+            None => Ok(()),
+            Some(f) => Err(SinkError(format!("event store: {f}"))),
+        }
+    }
+}
+
+#[async_trait]
+impl EventStore for StoreEventSink {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn policy(&self) -> SinkPolicy {
+        self.policy
+    }
+
+    async fn write(&self, batch: &[StoredEvent]) -> Result<(), SinkError> {
+        let mut infl = self.inflight.lock().await;
+        for e in batch {
+            // A batch retried after an error is not queued twice.
+            if infl.keys.contains(&e.key) {
+                continue;
+            }
+            if infl.pending.len() >= self.max_pending {
+                self.ingester
+                    .flush()
+                    .await
+                    .map_err(|err| SinkError(format!("event store: {err}")))?;
+                self.settle(&mut infl).await?;
+            }
+            self.submit(&mut infl, e.clone()).await?;
+        }
+        Ok(())
+    }
+
+    async fn flush(&self) -> Result<(), SinkError> {
+        let mut infl = self.inflight.lock().await;
+        self.ingester
+            .flush()
+            .await
+            .map_err(|err| SinkError(format!("event store: {err}")))?;
+        self.settle(&mut infl).await
+    }
+}

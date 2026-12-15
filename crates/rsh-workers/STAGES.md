@@ -1,8 +1,8 @@
 # Writing a stage
 
-How to attach a stage to the rsh-workers pipeline: attribution, novelty, clustering, alerting,
-malware and publishing are attached this way, each by its own owner. Read
-[README.md](README.md) first for the pipeline's shape and guarantees.
+How to add a stage to the rsh-workers pipeline. Every built-in stage is written this way,
+including the six analysis stages (attribution, novelty, clustering, alerting, malware,
+publishing). Read [README.md](README.md) first for the pipeline's shape and guarantees.
 
 ## 1. Where a stage lives
 
@@ -24,32 +24,21 @@ constraint between them. Outside this crate (tests, another binary), the same re
 be added without touching the registry file:
 `Registry::builtin().with(my_stage::registration())`.
 
-**The six attachable stages** (`attribute`, `novelty`, `cluster`, `alert`, `malware`,
-`publish`) already have their directory, spec and registry line, and each has a build feature
-`stage-<name>` (`all-stages` turns on the six). Their directory holds three files:
-
-| File | Compiled | Content |
-|---|---|---|
-| `mod.rs` | always | what the stage consumes and emits, and the switch between the two below |
-| `pending.rs` | feature off | the pass-through placeholder: the stage's place in the plan |
-| `attached.rs` | feature on | the stage itself: exports `SPEC` and `registration()` |
-
-The owner of a stage replaces `attached.rs` (or turns it into a directory `attached/`) and
-leaves the rest of the crate alone. Several stages are attached at the same time by different
-owners, so build and test with your own feature only: your unfinished code is then never
-compiled by anyone else, and theirs never by you.
+Every stage is always compiled and registered: there are no build features and no
+placeholders. A stage whose configuration section is absent must still start, change nothing
+an existing test asserts, and say so once: the analysis stages then run as a pass-through and
+log one `warn` each (`malware` keeps recording the digests an event names).
 
 ```sh
-cargo test   --features stage-attribute --test stage_attribute
-cargo test   --features stage-attribute            # the whole suite once, before you finish
-cargo clippy --features stage-attribute --all-targets -- -D warnings
-rustfmt --edition 2024 --check src/stages/attribute/*.rs tests/stage_attribute.rs
+cargo test --test it stage_attribute::            # one stage's tests (module of tests/it)
+cargo test                                         # unit tests and the whole suite
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
 ```
 
-A test file for an attached stage starts with `#![cfg(feature = "stage-<name>")]`, so the
-suite still runs without it. With no configuration section, an attached stage must start and
-change nothing an existing test asserts: the crate's suite has to pass with every combination
-of stage features.
+The integration tests are one binary (`tests/it/main.rs`): add a file `tests/it/<name>.rs`
+and a `mod <name>;` line there, never a new file directly under `tests/` (each would link a
+100 MB executable). Fixtures stay in `tests/fixtures/<stage>/`.
 
 The stage's library (`rsh-attrib`, `rsh-novelty`, `rsh-cluster`, `rsh-alert`, `rsh-malware`,
 `rsh-publish`) is already a dependency of this crate; the stage directory is the adapter
@@ -70,7 +59,7 @@ pub const SPEC: StageSpec = StageSpec {
     budget: Duration::from_millis(500),      // one `process` call; overrun = retryable failure
     on_failure: FailurePolicy::SKIP,         // or QUARANTINE, or your own
     sees_carriers: false,                    // also called for carriers (§4)
-    placeholder: false,
+    placeholder: false,                      // true only for a pass-through registration
 };
 ```
 
@@ -151,10 +140,35 @@ cx.emit(key, hints, vec![Derived::published(key2, record)]); // a carrier, for a
 ```
 
 `DerivedRecord` variants: `Session`, `Visit`, `Finding`, `TokenTrip`, `EnrichmentUpdate`,
-`Credential`, `Quarantine`, `Link`, `Alert`, `Indicator`, `Event` (a pipeline-made event,
-written to the event store), `Custom { kind, body }` (until a typed variant is added; ask the
-crate owner). Every record goes to the derived-records store; `publish: true` also sends it on
-the bus as `<prefix>.<kind>` (sessions: `session.opened|updated|closed`) for the live feed.
+`Credential`, `Quarantine`, `Link`, `Alert`, `Indicator`, `Publication`, `Event` (a
+pipeline-made event, written to the event store), `Custom { kind, body }` (until a typed
+variant is added). Every record goes to the derived-records store; `publish: true` also sends
+it on the bus as `<prefix>.<kind>` (sessions: `session.opened|updated|closed`) for the live
+feed.
+
+**Where a record lands in rsh-store** (`src/sinks/store/`, table in README.md, "Storage"):
+
+- Every record except `Event` is first written as a *document*: rsh-store's keyed-document
+  table, namespace `rsh-workers/<kind>/<shard>`, key the SHA-256 of the record's entity. The
+  document holds the tagged record JSON (only its digest and length above 1 MiB), so nothing
+  is lost when no typed table exists. `Session` and `Visit` documents are versioned (the
+  highest `version` wins, compare-and-set); every other record is written once under its
+  idempotency key.
+- Some records are also *projected* onto rsh-store's typed entities (alerts, actors,
+  campaigns, actor links, honeytoken trips, published indicators, objects), with idempotent
+  ids derived from the record's own keys and read-merge-write with optimistic concurrency.
+  A projection the store refuses (a constraint) is kept as a `projection_failure` document;
+  an unavailable store fails the batch, which is retried and blocks the acknowledgement.
+
+**Adding a record with its storage.** (1) Add the variant to `records.rs` (serde, bounded
+fields, no secret). (2) Add a `DocKind` in `sinks/store/docs.rs` (`doc_kinds!`) and its
+retention in `DocRetention::default`. (3) Map it in `sinks/store/mapping.rs`: `doc_of` (entity
+and mode: once, or versioned for records that are updated over time) and, if a typed rsh-store
+entity fits, a `Projection` built from validated, bounded fields (never let record content
+choose a table, a namespace or an id: ids come from `ids::derived_id` over the record key).
+(4) Write the row in `sinks/store/derived.rs` with a merge rule that is idempotent and keeps
+analyst edits. (5) Extend `tests/it/store_sinks.rs` (rows once, replay changes nothing,
+hostile records do not panic) and the README table.
 
 **Keys make outputs idempotent.** Writing a key twice has no further effect, so a key must be
 the same every time the same input is processed, and different for different records:
@@ -172,7 +186,7 @@ from the system clock directly.
 a late enrichment result, a finding from a periodic sweep. It follows the item (or tick) that
 created it through the remaining stages of the lane, then is routed by its `PartitionHints`
 like any item, so stages after yours see it in order. Set `sees_carriers: true` to receive
-them (cluster, alert and publish need closed session records; their placeholders already do).
+them (cluster, alert and publish do: they need closed session records).
 Inspect `item.derived` to find the records you care about.
 
 ## 5. Ordering and keys
@@ -208,9 +222,24 @@ fn restore(&mut self, snapshot: &[u8]) -> Result<(), StageError>; // before the 
 
 Checkpoints are aligned barriers: when `snapshot` runs, every item before the barrier has been
 processed by your instance and none after it. The bytes are stored per stage and lane through
-the configured `StateBackend` (memory, bus KV bucket in chunks, or file) together with the
-pipeline's own state, and the bus messages covered are acknowledged only after the commit. On
-restart, `restore` receives the bytes of the same lane. The lane count and hash seed are
+the configured `StateBackend` (memory, bus KV bucket in chunks, file, or rsh-store's keyed
+documents in chunks behind a compare-and-set head) together with the pipeline's own state,
+and the bus messages covered are acknowledged only after the commit. On restart, `restore`
+receives the bytes of the same lane.
+
+Two hooks frame a checkpoint:
+
+```rust
+fn before_snapshot(&mut self, checkpoint: u64) {}                // just before `snapshot`
+async fn on_checkpoint_committed(&mut self, checkpoint: u64) {}  // once it is durable
+```
+
+`on_checkpoint_committed` runs on your lane after the state backend has committed the
+checkpoint (and after the final one when draining, before `shutdown`), once per checkpoint, in
+increasing order; a panic in it is contained. Use the pair for effects that must not happen
+before the decision that caused them is durable: mark what a checkpoint covers in
+`before_snapshot`, release it in `on_checkpoint_committed` (the `publish` stage's outbox does
+this). Never block in the hook: submit to a bounded queue. The lane count and hash seed are
 recorded in the checkpoint and a start with a different layout is refused, so keys map to the
 same lanes as before. Use serde JSON or a versioned binary format
 you can read across releases; return `Ok(None)` for stateless stages.
@@ -267,29 +296,34 @@ async fn attribute_marks_exploit_attempts() {
 The harness uses `rsh_base::TestEnv` (start `TEST_START_UNIX_SECS`, advance with
 `env.advance`), the built-in registry, memory sinks and a memory state backend; `kill()` and a
 new harness on the same `state(..)` and sinks simulate a crash and restart. Sample events for
-every dataset are in rsh-core's test support (see `tests/support/mod.rs`). Test at least:
-your records' keys are stable across a kill/restart (copy the pattern of
-`tests/resilience.rs`), state survives `snapshot`/`restore`, arbitrary event content does not
-panic (proptest), and stored events still validate against the schema.
+every dataset are in rsh-core's test support (see `tests/it/support/mod.rs`, which also has
+the process-wide log capture `support::logs()` and the Docker helpers). Test at least: your
+records' keys are stable across a kill/restart (copy the pattern of `tests/it/resilience.rs`),
+state survives `snapshot`/`restore`, arbitrary event content does not panic (proptest), and
+stored events still validate against the schema. To run against rsh-store, build
+`StoreSinks` over `StoreBackends::memory(env)` and pass `HarnessBuilder::custom_sinks`
+(`tests/it/store_sinks.rs`).
 
 ## 9. Performance expectations
 
 One farm node sustains 2,000 requests per second (docs/01), and the workers serve several
-nodes. The built-in chain runs about 18,000 events per second on one machine in a debug build
-(`throughput_floor` test). Aim for well under 50 µs of CPU per item on average in `process`,
+nodes. The built-in chain runs about 17,000 events per second on one machine in a debug build
+with the in-memory sinks (`functional::throughput_floor`), and about 7,000 through the
+rsh-store sinks over the in-memory doubles (`store_sinks::throughput_through_the_store_doubles`),
+each run alone. Aim for well under 50 µs of CPU per item on average in `process`,
 no blocking I/O, and no `.await` on a network call inside `process`: a lookup that can be slow
 goes to a bounded side lane with a deadline, and its result comes back as a carrier record
 (see `stages/enrich`, full path). The time budget is a guard, not a target: an overrun counts
 as a failure. A stage that falls behind applies back-pressure to the whole pipeline, which
 stops reading the bus; it does not drop.
 
-## 10. Stages still to attach
+## 10. The analysis stages
 
-| Stage | Consumes | State | Emits |
-|---|---|---|---|
-| attribute | event, canonical forms, fingerprints, source, credential annotation | per session or source windows, in snapshots | `rshoney.attribution`, `rshoney.actor` on the event; `Finding` |
-| novelty | event, canonical forms, fingerprints, attribution | baselines in its own store (`Services`), recent windows in snapshots | `rshoney.novelty` on the event; `Finding` |
-| cluster | closed `Session` and `Visit` records (carriers), token trips, fingerprints, credential records | its own store; per-lane windows in snapshots | `Link`, `Finding` |
-| alert | event with attribution, findings on `item.derived`, token trips, session records | rule windows in snapshots | `Alert` (published) |
-| malware | `rshoney.file` events, artifact reference, object store from `Services` | queue of pending analyses (own store) | `Finding`, `Indicator` |
-| publish | `Indicator`, `Alert`, closed sessions; exposure class of the decoy | publication cursor | `Custom { kind: "publication" }` or a typed variant |
+| Stage | Consumes | State | Emits | README |
+|---|---|---|---|---|
+| attribute | event, canonical forms, fingerprints, source, credential annotation | per session or source windows, in snapshots | `rshoney.attribution`, `rshoney.actor` on the event; `Finding` | `src/stages/attribute/` |
+| novelty | event, canonical forms, fingerprints, attribution | baseline shared through `Services`, recent windows in snapshots | `rshoney.novelty` on the event; `Finding` | `src/stages/novelty/` |
+| cluster | closed `Session` and `Visit` records (carriers), token trips, fingerprints, credential records | graph in snapshots | `Link`, `Finding` (actor and campaign changes) | `src/stages/cluster/` |
+| malware | `rshoney.file` events, object store from `Services` | queue of pending analyses, in snapshots | `Finding`, `Indicator` | `src/stages/malware/` |
+| alert | event with attribution, findings on `item.derived`, token trips, session records | rule windows and open alerts, in snapshots | `Alert` (published) | `src/stages/alert/` |
+| publish | `Indicator`, `Alert`, closed sessions, malware verdicts; exposure class of the decoy | outbox and publication cursor, in snapshots; delivery ledger in rsh-store | `Publication` | `src/stages/publish/` |

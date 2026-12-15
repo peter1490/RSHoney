@@ -1,6 +1,6 @@
-# Stage `cluster` (attached: rsh-cluster)
+# Stage `cluster` (rsh-cluster)
 
-Built with the `stage-cluster` feature. Feeds rsh-cluster with what each session (or source
+Feeds rsh-cluster with what each session (or source
 address) showed, and turns its changes into link and finding records. Without
 `descriptor_file` the stage links nothing and changes nothing (one `warn` log at registration).
 
@@ -151,7 +151,7 @@ Metrics (`rsh_workers_stage_counter_total{stage="cluster",name=…}`): `observat
 
 ## Verified and assumed
 
-Verified by tests (`tests/stage_cluster.rs`, 9 tests): links between sessions sharing a
+Verified by tests (`tests/it/stage_cluster.rs`, run with `cargo test --test it stage_cluster::`, 9 tests): links between sessions sharing a
 honeytoken (emission or placement), a rare credential and two fingerprint kinds; no link on the
 address alone or on one fingerprint kind (rsh-cluster's caps); late events; findings with
 configured severities; windows and engine state across a restart; identical records after

@@ -359,6 +359,7 @@ impl PipelineBuilder {
         // Build segments back to front: each segment's lanes feed a merger whose downstream is
         // the next segment's router (or the commit task).
         let (final_tx, final_rx) = mpsc::channel(cfg.queue_capacity.max(1));
+        let (committed_tx, committed_rx) = tokio::sync::watch::channel(0u64);
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         let mut downstream = Downstream::Commit(final_tx);
         let mut first_router: Option<Router> = None;
@@ -402,6 +403,10 @@ impl PipelineBuilder {
                     stages: lane_stages,
                     env: self.env.clone(),
                     metrics: self.metrics.clone(),
+                    committed: committed_rx.clone(),
+                    announced: 0,
+                    last_barrier: 0,
+                    commit_open: true,
                 };
                 let snaps = snap_tx.clone();
                 spawn(
@@ -457,6 +462,7 @@ impl PipelineBuilder {
             snap_rx,
             total_lanes,
             done_tx,
+            committed_tx,
             self.metrics.clone(),
             self.env.clone(),
             plan_names.clone(),
@@ -759,14 +765,23 @@ impl Pipeline {
     }
 
     /// Stops everything at once, as a crash would: nothing more is written or acknowledged.
-    pub fn kill(mut self) {
+    /// Returns once every task has stopped, so the stage instances (and whatever they hold:
+    /// delivery engines, side lanes, shared engines) are dropped before a new pipeline starts
+    /// on the same state. A stage call that never yields delays the return until it does.
+    pub async fn kill(mut self) {
         self.cancel.cancel();
-        for (_, h) in self.tasks.drain(..) {
+        self.ready.store(false, Ordering::SeqCst);
+        let tasks: Vec<_> = self.tasks.drain(..).collect();
+        for (_, h) in &tasks {
             h.abort();
         }
         if let Some((h, stop)) = self.heartbeat.take() {
             stop.cancel();
             h.abort();
+            let _ = h.await;
+        }
+        for (_, h) in tasks {
+            let _ = h.await;
         }
     }
 }

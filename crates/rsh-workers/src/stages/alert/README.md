@@ -1,6 +1,6 @@
-# Stage `alert` (attached: rsh-alert)
+# Stage `alert` (rsh-alert)
 
-Built with the `stage-alert` feature. Runs rsh-alert's rule engine over what the pipeline knows
+Runs rsh-alert's rule engine over what the pipeline knows
 about each item and publishes the resulting alerts. Without `rules_file` the stage loads no rule
 and changes nothing (one `warn` log at registration).
 
@@ -42,7 +42,7 @@ single-lane segment), so a replay or a restart rebuilds the same state and the s
 `now - tick_lag_secs`. Alert identifiers come from the item's deterministic environment
 (`StageContext::item_env`; tick actions from an environment seeded by the tick number), so the
 same input gives the same `alr_…` ids and keys after a kill and a restart
-(`tests/stage_alert.rs::kill_and_restart_give_the_same_alert_ids_and_keys`).
+(`tests/it/stage_alert.rs`, `kill_and_restart_give_the_same_alert_ids_and_keys`).
 
 ## Configuration: `stages.alert`
 
@@ -182,7 +182,7 @@ Metrics (`rsh_workers_stage_counter_total{stage="alert",name=…}` and the stage
 
 ## Verified and assumed
 
-Verified by tests (`tests/stage_alert.rs`, 15 tests): publication and severities, deduplication,
+Verified by tests (`tests/it/stage_alert.rs`, run with `cargo test --test it stage_alert::`, 15 tests): publication and severities, deduplication,
 every document shape, suppression lists, producer claims ignored, windows across events and a
 session close, rate caps and priority release, crafted keys and values, no secret in alerts,
 logs, metrics or snapshots, bounded state, snapshot and restore across a restart, identical ids

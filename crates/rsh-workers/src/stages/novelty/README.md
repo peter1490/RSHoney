@@ -2,14 +2,14 @@
 
 Novelty detection (docs/06 §5): notice exploitation of a flaw nobody has published yet. It
 adapts work items to **rsh-novelty**: each request gets a score, and requests that score high
-enter the engine's candidate queue and raise a finding. Built attached with the feature
-`stage-novelty`; without it, `pending.rs` is a pass-through placeholder.
+enter the engine's candidate queue and raise a finding. Without `markers_file` it passes events
+through unscored (one `warn` log at registration).
 
 | | |
 |---|---|
 | Partition | `source` (the segment of `attribute`: no merge between them) |
 | Order | after `attribute`; before `sessionise` |
-| Needs | `event`, `credential_protected`, and `attribution` when `stage-attribute` is built attached (the placeholder produces nothing, and novelty works without it) |
+| Needs | `event`, `credential_protected`, `attribution` (the attribute stage; with no attribution configured the fields are empty and novelty still scores) |
 | Produces | `novelty` |
 | Budget, failure | 500 ms; `SKIP` |
 
@@ -115,7 +115,7 @@ observation id it has seen within `dedup_window` (the event keeps its incoming v
 
 ## Verified, assumed, gaps
 
-Verified by `tests/stage_novelty.rs` (fixture `tests/fixtures/stage-novelty/illustrative-markers.yaml`,
+Verified by `tests/it/stage_novelty.rs`, run with `cargo test --test it stage_novelty::` (fixture `tests/fixtures/stage-novelty/illustrative-markers.yaml`,
 an UNVERIFIED copy of rsh-novelty's starter heuristics): scores in [0, 1] on schema-valid events,
 a miss scoring above an answered request, candidate findings and keys, attribution lowering
 the score in one pipeline, the shared baseline lowering rarity, identical rescoring after

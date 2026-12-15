@@ -80,7 +80,8 @@ pub struct StageSpec {
     pub on_failure: FailurePolicy,
     /// Whether [`Stage::process`] is also called for carriers (items with no event).
     pub sees_carriers: bool,
-    /// A placeholder that passes items through until its owner implements it.
+    /// Marks a registration that passes items through without an implementation (see
+    /// [`placeholder`]). No built-in stage sets it; kept for third-party registrations.
     pub placeholder: bool,
 }
 
@@ -147,6 +148,19 @@ pub trait Stage: Send {
     fn restore(&mut self, _snapshot: &[u8]) -> Result<(), StageError> {
         Ok(())
     }
+
+    /// Called at checkpoint barrier `checkpoint`, just before [`Stage::snapshot`], with mutable
+    /// access: note what the coming snapshot covers (an outbox position, a journal offset) so
+    /// that [`Stage::on_checkpoint_committed`] can act on it.
+    fn before_snapshot(&mut self, _checkpoint: u64) {}
+
+    /// Called on the lane, between items, once checkpoint `checkpoint` is durably committed:
+    /// every snapshot this instance took at a barrier up to `checkpoint` is stored, and every
+    /// output of the items before that barrier is written. Checkpoints that fail are never
+    /// announced; a later announcement covers them. Several commits may be announced as one
+    /// (the latest). Use it to release what must wait for durability: send a publication,
+    /// compact a journal. Emitting records is not possible here.
+    async fn on_checkpoint_committed(&mut self, _checkpoint: u64) {}
 
     /// Called once when the pipeline drains (after the final checkpoint).
     async fn shutdown(&mut self) {}
@@ -380,7 +394,8 @@ pub fn valid_stage_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// A stage that does nothing: what placeholder stages run until their owner implements them.
+/// A stage that does nothing: what an analysis stage runs on a lane when its configuration
+/// section is absent, and what [`placeholder`] registers.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PassThrough;
 

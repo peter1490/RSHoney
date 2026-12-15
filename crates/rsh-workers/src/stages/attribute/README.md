@@ -2,8 +2,8 @@
 
 Attribution (docs/06 §4): which flaw an event exploits and how far it went, which technique
 and tool, what kind of source sent it, and which known actor. It adapts work items to
-**rsh-attrib**. Built attached with the feature `stage-attribute`; without it, `pending.rs` is a
-pass-through placeholder.
+**rsh-attrib**. Without a configuration section it passes events through unattributed (one
+`warn` log at registration).
 
 | | |
 |---|---|
@@ -132,7 +132,7 @@ expire on the lane clock, so they do not change what a replay produces.
 
 ## Verified, assumed, gaps
 
-Verified by `tests/stage_attribute.rs` (illustrative fixtures under
+Verified by `tests/it/stage_attribute.rs`, run with `cargo test --test it stage_attribute::` (illustrative fixtures under
 `tests/fixtures/stage-attribute/`, all marked UNVERIFIED): schema-valid events, merge with the
 producer's attribution, findings and their keys, once-per-session reporting, multi-step rules
 across a restart, kill/restart equality on the in-memory bus (with restarts from lane state),

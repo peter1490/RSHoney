@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<!--
+  Test-only override for rsh-workers' throw-away ClickHouse container (tests/e2e.rs), mounted
+  after deploy/dev/clickhouse/config.d/rsh-dev.xml. The container is capped by the docker
+  memory option; the page-cache share of its resident set is reclaimable, so a high ratio is
+  safe, and the caches are kept small for a few hundred rows.
+-->
+<clickhouse>
+    <max_server_memory_usage_to_ram_ratio>0.95</max_server_memory_usage_to_ram_ratio>
+    <mark_cache_size>33554432</mark_cache_size>
+    <index_mark_cache_size>8388608</index_mark_cache_size>
+</clickhouse>

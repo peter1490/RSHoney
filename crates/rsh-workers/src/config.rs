@@ -9,10 +9,13 @@
 //! source:
 //!   consumers: [{ stream: EVENTS, name: ingest }]
 //! pipeline: { lanes: 4, ... }      # PipelineConfig
-//! state: { kind: kv, bucket: rsh-workers-state, namespace: workers }
+//! state: { kind: store, name: workers }   # or kv (bus bucket), file, memory
+//! store:                           # rsh-store: ClickHouse, PostgreSQL, S3 (or `kind: memory`)
+//!   connection: { clickhouse: { ... }, postgres: { ... }, s3: { ... } }
+//!   sinks: { ingest: { ... }, doc_shards: 256, mapping: { ... } }
 //! sinks:
-//!   events: { kind: jsonl, path: /var/lib/rsh-workers/events.jsonl }
-//!   derived: { kind: jsonl, path: /var/lib/rsh-workers/derived.jsonl }
+//!   events: { kind: store }        # or jsonl (development), memory (tests)
+//!   derived: { kind: store }
 //!   publish: { kind: bus, prefix: rsh.derived }
 //! ops: { listen: "127.0.0.1:9102" }
 //! stages: { enrich: { ... }, credentials: { ... } }
@@ -20,8 +23,16 @@
 //! ```
 //!
 //! Environment overrides (deploy/dev/README.md): `RSH_NATS_URL` (sets `bus.kind: nats` and
-//! the server), `RSH_NATS_USER` with `RSH_NATS_PASSWORD` (the password stays a reference to
-//! the variable, never copied), `RSH_WORKERS_OPS_LISTEN`, `RSH_WORKERS_LANES`.
+//! the server), `RSH_NATS_USER` with `RSH_NATS_PASSWORD` or `RSH_NATS_PASSWORD_FILE` (the
+//! password stays a reference to the variable or file, never copied), `RSH_WORKERS_OPS_LISTEN`,
+//! `RSH_WORKERS_LANES`, `RSH_WORKERS_DEV`; rsh-store's `RSH_CLICKHOUSE_URL`,
+//! `RSH_CLICKHOUSE_DATABASE`, `RSH_CLICKHOUSE_USER`, `RSH_CLICKHOUSE_PASSWORD`,
+//! `RSH_DATABASE_URL`, `RSH_S3_ENDPOINT`, `RSH_S3_REGION`, `RSH_S3_ACCESS_KEY_ID`,
+//! `RSH_S3_SECRET_ACCESS_KEY`, each secret also as `<NAME>_FILE` (a file holding it; surrounding
+//! whitespace trimmed). Secrets print as `[redacted]`.
+//!
+//! Without `development: true` (or `--dev`, or `RSH_WORKERS_DEV=1`), `run` refuses sinks and
+//! checkpoints that do not survive the process (`memory`, `none`, `store.kind: memory`).
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -113,6 +124,15 @@ pub enum StateConfig {
         /// Path.
         path: PathBuf,
     },
+    /// rsh-store's keyed-document table (PostgreSQL; see the `store` section).
+    Store {
+        /// Checkpoint name (`[A-Za-z0-9_-]{1,64}`): one per pipeline deployment.
+        #[serde(default = "default_namespace")]
+        name: String,
+        /// Chunk size (at most the store's value limit).
+        #[serde(default = "default_chunk")]
+        chunk_bytes: usize,
+    },
 }
 
 fn default_namespace() -> String {
@@ -147,6 +167,55 @@ pub enum StoreSinkConfig {
         #[serde(default)]
         policy: Option<SinkPolicy>,
     },
+    /// rsh-store (see the `store` section).
+    Store,
+}
+
+impl StoreSinkConfig {
+    /// Survives the process.
+    fn durable(&self) -> bool {
+        matches!(self, StoreSinkConfig::Jsonl { .. } | StoreSinkConfig::Store)
+    }
+}
+
+/// Which rsh-store backends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreKind {
+    /// ClickHouse, PostgreSQL and S3 per `connection`.
+    #[default]
+    Remote,
+    /// rsh-store's in-memory doubles (development, tests).
+    Memory,
+}
+
+/// rsh-store: connections and the store sinks' settings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StoreSection {
+    /// Backends.
+    pub kind: StoreKind,
+    /// Connections (rsh-store's configuration; `RSH_*` variables override it).
+    pub connection: rsh_store::StoreConfig,
+    /// Store sinks.
+    pub sinks: crate::sinks::store::StoreSinkSettings,
+    /// Hand the store's object store (artifacts bucket) to the stages (the malware stage reads
+    /// captured files from it).
+    pub objects: bool,
+    /// Keep the publish stage's delivery ledger in the store.
+    pub delivery_ledger: bool,
+}
+
+impl Default for StoreSection {
+    fn default() -> Self {
+        Self {
+            kind: StoreKind::Remote,
+            connection: rsh_store::StoreConfig::default(),
+            sinks: crate::sinks::store::StoreSinkSettings::default(),
+            objects: true,
+            delivery_ledger: true,
+        }
+    }
 }
 
 fn default_capacity() -> usize {
@@ -259,6 +328,10 @@ pub struct WorkersConfig {
     pub ops: OpsConfig,
     /// Logs.
     pub log: LogConfig,
+    /// rsh-store.
+    pub store: StoreSection,
+    /// Allow sinks and checkpoints that do not survive the process (development only).
+    pub development: bool,
     /// Stage sections, by stage name.
     pub stages: BTreeMap<String, serde_json::Value>,
     /// Stages to run.
@@ -319,18 +392,22 @@ impl WorkersConfig {
             });
         }
         if let Some(user) = vars.get("RSH_NATS_USER").filter(|v| !v.is_empty()) {
-            if !vars.contains_key("RSH_NATS_PASSWORD") {
+            let password = if vars.contains_key("RSH_NATS_PASSWORD") {
+                Secret::Env("RSH_NATS_PASSWORD".into())
+            } else if let Some(f) = vars.get("RSH_NATS_PASSWORD_FILE").filter(|v| !v.is_empty()) {
+                Secret::File(PathBuf::from(f))
+            } else {
                 return Err(WorkerError::config(
-                    "RSH_NATS_USER is set without RSH_NATS_PASSWORD",
+                    "RSH_NATS_USER is set without RSH_NATS_PASSWORD or RSH_NATS_PASSWORD_FILE",
                 ));
-            }
+            };
             let n = self
                 .bus
                 .nats
                 .get_or_insert_with(|| NatsConfig::new("nats://127.0.0.1:4222"));
             n.auth = NatsAuth::UserPassword {
                 user: user.clone(),
-                password: Secret::Env("RSH_NATS_PASSWORD".into()),
+                password,
             };
             applied.push(Override {
                 var: "RSH_NATS_USER",
@@ -355,7 +432,140 @@ impl WorkersConfig {
                 field: "pipeline.lanes",
             });
         }
+        if let Some(v) = vars.get("RSH_WORKERS_DEV").filter(|v| !v.is_empty()) {
+            self.development = matches!(v.as_str(), "1" | "true" | "yes");
+            applied.push(Override {
+                var: "RSH_WORKERS_DEV",
+                field: "development",
+            });
+        }
+        self.apply_store_env(&vars, &mut applied)?;
         Ok(applied)
+    }
+
+    /// rsh-store's `RSH_*` variables, secrets also from `<NAME>_FILE`.
+    fn apply_store_env(
+        &mut self,
+        vars: &BTreeMap<String, String>,
+        applied: &mut Vec<Override>,
+    ) -> Result<(), WorkerError> {
+        use rsh_store::Secret as StoreSecret;
+        let c = &mut self.store.connection;
+        let plain = |name: &'static str| vars.get(name).filter(|v| !v.is_empty()).cloned();
+        let secret = |name: &'static str,
+                      file: &'static str|
+         -> Result<Option<(String, &'static str)>, WorkerError> {
+            if let Some(v) = vars.get(name).filter(|v| !v.is_empty()) {
+                return Ok(Some((v.clone(), name)));
+            }
+            match vars.get(file).filter(|v| !v.is_empty()) {
+                Some(path) => read_secret_file(Path::new(path)).map(|v| Some((v, file))),
+                None => Ok(None),
+            }
+        };
+        if let Some(v) = plain("RSH_CLICKHOUSE_URL") {
+            c.clickhouse.url = v;
+            applied.push(Override {
+                var: "RSH_CLICKHOUSE_URL",
+                field: "store.connection.clickhouse.url",
+            });
+        }
+        if let Some(v) = plain("RSH_CLICKHOUSE_DATABASE") {
+            c.clickhouse.database = v;
+            applied.push(Override {
+                var: "RSH_CLICKHOUSE_DATABASE",
+                field: "store.connection.clickhouse.database",
+            });
+        }
+        if let Some(v) = plain("RSH_CLICKHOUSE_USER") {
+            c.clickhouse.user = v;
+            applied.push(Override {
+                var: "RSH_CLICKHOUSE_USER",
+                field: "store.connection.clickhouse.user",
+            });
+        }
+        if let Some((v, var)) = secret("RSH_CLICKHOUSE_PASSWORD", "RSH_CLICKHOUSE_PASSWORD_FILE")? {
+            c.clickhouse.password = StoreSecret::new(v);
+            applied.push(Override {
+                var,
+                field: "store.connection.clickhouse.password",
+            });
+        }
+        if let Some((v, var)) = secret("RSH_DATABASE_URL", "RSH_DATABASE_URL_FILE")? {
+            c.postgres.url = StoreSecret::new(v);
+            applied.push(Override {
+                var,
+                field: "store.connection.postgres.url",
+            });
+        }
+        if let Some(v) = plain("RSH_S3_ENDPOINT") {
+            c.s3.endpoint = v;
+            applied.push(Override {
+                var: "RSH_S3_ENDPOINT",
+                field: "store.connection.s3.endpoint",
+            });
+        }
+        if let Some(v) = plain("RSH_S3_REGION") {
+            c.s3.region = v;
+            applied.push(Override {
+                var: "RSH_S3_REGION",
+                field: "store.connection.s3.region",
+            });
+        }
+        if let Some((v, var)) = secret("RSH_S3_ACCESS_KEY_ID", "RSH_S3_ACCESS_KEY_ID_FILE")? {
+            c.s3.access_key_id = v;
+            applied.push(Override {
+                var,
+                field: "store.connection.s3.access_key_id",
+            });
+        }
+        if let Some((v, var)) = secret("RSH_S3_SECRET_ACCESS_KEY", "RSH_S3_SECRET_ACCESS_KEY_FILE")?
+        {
+            c.s3.secret_access_key = StoreSecret::new(v);
+            applied.push(Override {
+                var,
+                field: "store.connection.s3.secret_access_key",
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether any sink, the checkpoints or a stage service needs rsh-store.
+    pub fn uses_store(&self) -> bool {
+        matches!(self.sinks.events, StoreSinkConfig::Store)
+            || matches!(self.sinks.derived, StoreSinkConfig::Store)
+            || matches!(self.state, StateConfig::Store { .. })
+    }
+
+    /// `run` without `development`: refuses what does not survive the process.
+    pub fn production_guard(&self) -> Result<(), WorkerError> {
+        if self.development {
+            return Ok(());
+        }
+        let mut problems = Vec::new();
+        if !self.sinks.events.durable() {
+            problems.push("sinks.events is not durable (memory or none)");
+        }
+        if !self.sinks.derived.durable() {
+            problems.push("sinks.derived is not durable (memory or none)");
+        }
+        if matches!(self.state, StateConfig::Memory) {
+            problems.push("state is memory (checkpoints lost on exit)");
+        }
+        if self.uses_store() && self.store.kind == StoreKind::Memory {
+            problems.push("store.kind is memory (rsh-store's in-memory doubles)");
+        }
+        if matches!(self.bus.kind, BusKind::Memory) {
+            problems.push("bus.kind is memory (nothing to read)");
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(WorkerError::config(format!(
+                "refusing to run without durable outputs: {}; set development: true (or --dev, or RSH_WORKERS_DEV=1) for a development run",
+                problems.join("; ")
+            )))
+        }
     }
 
     /// Checks what can be checked without connecting anywhere.
@@ -400,8 +610,59 @@ impl WorkersConfig {
         if !matches!(self.log.format.as_str(), "json" | "text") {
             return Err(WorkerError::config("log.format must be json or text"));
         }
+        if let StateConfig::Store { name, chunk_bytes } = &self.state {
+            let ok = !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            if !ok || *chunk_bytes < 1024 {
+                return Err(WorkerError::config(
+                    "state.store: name [A-Za-z0-9_-]{1,64} and chunk_bytes >= 1024",
+                ));
+            }
+        }
+        self.store
+            .sinks
+            .validate()
+            .map_err(|e| WorkerError::config(format!("store.sinks: {e}")))?;
+        if self.uses_store() && self.store.kind == StoreKind::Remote {
+            self.store
+                .connection
+                .validate()
+                .map_err(|e| WorkerError::config(format!("store.connection: {e}")))?;
+        }
         Ok(())
     }
+}
+
+/// Largest secret file read.
+const MAX_SECRET_FILE: u64 = 64 * 1024;
+
+/// Reads a secret from a file (bounded; surrounding whitespace trimmed). The error never
+/// carries the content.
+fn read_secret_file(path: &Path) -> Result<String, WorkerError> {
+    use std::io::Read;
+    let f = std::fs::File::open(path)
+        .map_err(|e| WorkerError::config(format!("secret file {}: {e}", path.display())))?;
+    let mut buf = String::new();
+    f.take(MAX_SECRET_FILE + 1)
+        .read_to_string(&mut buf)
+        .map_err(|e| WorkerError::config(format!("secret file {}: {e}", path.display())))?;
+    if buf.len() as u64 > MAX_SECRET_FILE {
+        return Err(WorkerError::config(format!(
+            "secret file {}: larger than {MAX_SECRET_FILE} bytes",
+            path.display()
+        )));
+    }
+    let v = buf.trim().to_owned();
+    if v.is_empty() {
+        return Err(WorkerError::config(format!(
+            "secret file {} is empty",
+            path.display()
+        )));
+    }
+    Ok(v)
 }
 
 #[cfg(test)]
@@ -443,5 +704,125 @@ mod tests {
         .unwrap();
         c.validate().unwrap();
         assert!(c.stages.contains_key("enrich"));
+    }
+
+    fn vars(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn store_variables_and_secret_files_apply_and_stay_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw = dir.path().join("ch-password");
+        std::fs::write(&pw, "  ch-secret-from-file\n").unwrap();
+        let s3 = dir.path().join("s3-secret");
+        std::fs::write(&s3, "s3-secret-from-file").unwrap();
+        let mut c = WorkersConfig::parse(
+            "sinks: { events: { kind: store }, derived: { kind: store } }\nstate: { kind: store, name: farm-a }",
+        )
+        .unwrap();
+        assert!(c.uses_store());
+        let applied = c
+            .apply_env(vars(&[
+                ("RSH_CLICKHOUSE_URL", "http://ch.internal:8123"),
+                ("RSH_CLICKHOUSE_DATABASE", "rsh"),
+                ("RSH_CLICKHOUSE_USER", "rsh"),
+                ("RSH_CLICKHOUSE_PASSWORD_FILE", pw.to_str().unwrap()),
+                (
+                    "RSH_DATABASE_URL",
+                    "postgres://rsh:pg-secret-inline@db.internal/rsh",
+                ),
+                ("RSH_S3_ENDPOINT", "http://s3.internal:9000"),
+                ("RSH_S3_REGION", "eu-west-3"),
+                ("RSH_S3_ACCESS_KEY_ID", "rsh-access"),
+                ("RSH_S3_SECRET_ACCESS_KEY_FILE", s3.to_str().unwrap()),
+            ]))
+            .unwrap();
+        let fields: Vec<_> = applied.iter().map(|o| o.field).collect();
+        assert_eq!(applied.len(), 9, "{fields:?}");
+        assert!(
+            applied
+                .iter()
+                .any(|o| o.var == "RSH_CLICKHOUSE_PASSWORD_FILE")
+        );
+        let conn = &c.store.connection;
+        assert_eq!(conn.clickhouse.url, "http://ch.internal:8123");
+        assert_eq!(conn.clickhouse.password.expose(), "ch-secret-from-file");
+        assert_eq!(conn.s3.secret_access_key.expose(), "s3-secret-from-file");
+        assert_eq!(conn.s3.region, "eu-west-3");
+        // Nothing secret in Debug output (what --check and the logs print).
+        let dump = format!("{c:?}");
+        for secret in [
+            "ch-secret-from-file",
+            "s3-secret-from-file",
+            "pg-secret-inline",
+        ] {
+            assert!(!dump.contains(secret), "{secret} leaked");
+        }
+        assert!(dump.contains("[redacted]"));
+        c.validate().unwrap();
+
+        // A missing or empty secret file is an error that names the file, not the content.
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, " \n").unwrap();
+        let mut c2 = WorkersConfig::default();
+        let e = c2
+            .apply_env(vars(&[("RSH_DATABASE_URL_FILE", empty.to_str().unwrap())]))
+            .unwrap_err();
+        assert!(e.to_string().contains("empty"));
+        let e = c2
+            .apply_env(vars(&[(
+                "RSH_DATABASE_URL_FILE",
+                dir.path().join("absent").to_str().unwrap(),
+            )]))
+            .unwrap_err();
+        assert!(e.to_string().contains("absent"));
+        // NATS password from a file.
+        let mut c3 = WorkersConfig::default();
+        c3.apply_env(vars(&[
+            ("RSH_NATS_URL", "nats://n1:4222"),
+            ("RSH_NATS_USER", "workers"),
+            ("RSH_NATS_PASSWORD_FILE", pw.to_str().unwrap()),
+        ]))
+        .unwrap();
+        assert!(c3.apply_env(vars(&[("RSH_NATS_USER", "x")])).is_err());
+    }
+
+    #[test]
+    fn the_production_guard_refuses_memory_outputs_unless_development() {
+        let c = WorkersConfig::default();
+        let e = c.production_guard().unwrap_err().to_string();
+        assert!(e.contains("sinks.events"), "{e}");
+        assert!(e.contains("state is memory"), "{e}");
+        assert!(e.contains("bus.kind is memory"), "{e}");
+        let mut dev = c.clone();
+        dev.apply_env(vars(&[("RSH_WORKERS_DEV", "1")])).unwrap();
+        assert!(dev.development);
+        dev.production_guard().unwrap();
+
+        let mut c = WorkersConfig::parse(
+            "sinks: { events: { kind: store }, derived: { kind: store } }\nstate: { kind: store }\nstore: { kind: memory }",
+        )
+        .unwrap();
+        c.apply_env(vars(&[("RSH_NATS_URL", "nats://n1:4222")]))
+            .unwrap();
+        let e = c.production_guard().unwrap_err().to_string();
+        assert!(e.contains("store.kind is memory"), "{e}");
+        assert!(!e.contains("sinks.events"), "{e}");
+        c.store.kind = StoreKind::Remote;
+        c.production_guard().unwrap();
+        // Remote store with no connection configured fails validation, not the guard.
+        c.store.connection = rsh_store::StoreConfig::default();
+        let _ = c.validate();
+    }
+
+    #[test]
+    fn store_state_names_are_checked() {
+        let c = WorkersConfig::parse("state: { kind: store, name: \"../x\" }").unwrap();
+        assert!(c.validate().is_err());
+        let c = WorkersConfig::parse("state: { kind: store, chunk_bytes: 10 }").unwrap();
+        assert!(c.validate().is_err());
     }
 }

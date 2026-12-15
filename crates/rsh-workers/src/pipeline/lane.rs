@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use futures::FutureExt;
 use rsh_base::Env;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::merge::{LaneOut, Msg};
 use crate::item::{ItemKind, WorkItem};
@@ -40,7 +40,19 @@ pub(crate) struct Lane {
     pub stages: Vec<LaneStage>,
     pub env: Arc<dyn Env>,
     pub metrics: Arc<Metrics>,
+    /// The latest committed checkpoint (0: none yet), announced by the commit task.
+    pub committed: watch::Receiver<u64>,
+    /// The latest checkpoint announced to the stages.
+    pub announced: u64,
+    /// The latest barrier snapshotted.
+    pub last_barrier: u64,
+    /// Whether the commit task can still announce.
+    pub commit_open: bool,
 }
+
+/// Longest wait, when the input ends, for the final checkpoint to be announced before the
+/// stages are shut down.
+const FINAL_COMMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = p.downcast_ref::<&str>() {
@@ -65,7 +77,29 @@ impl Lane {
         tx: mpsc::Sender<LaneOut>,
         snapshots: mpsc::Sender<SnapshotMsg>,
     ) -> Result<(), String> {
-        while let Some(msg) = rx.recv().await {
+        loop {
+            let msg = if self.commit_open {
+                tokio::select! {
+                    biased;
+                    changed = self.committed.changed() => {
+                        match changed {
+                            Ok(()) => self.announce().await,
+                            // The commit task is gone: no more announcements.
+                            Err(_) => self.commit_open = false,
+                        }
+                        continue;
+                    }
+                    m = rx.recv() => match m {
+                        Some(m) => m,
+                        None => break,
+                    },
+                }
+            } else {
+                match rx.recv().await {
+                    Some(m) => m,
+                    None => break,
+                }
+            };
             let out = match msg {
                 Msg::Item(item) => LaneOut::Items(self.process(*item).await),
                 Msg::Tick { seq } => LaneOut::Tick {
@@ -73,6 +107,8 @@ impl Lane {
                     items: self.tick(seq).await,
                 },
                 Msg::Barrier(b) => {
+                    self.before_snapshot(b.id);
+                    self.last_barrier = self.last_barrier.max(b.id);
                     let states = self.snapshot();
                     snapshots
                         .send(SnapshotMsg {
@@ -88,10 +124,48 @@ impl Lane {
                 break;
             }
         }
+        // Draining: the final checkpoint is announced before the stages shut down, so a stage
+        // can release what it committed (bounded; the commit task ending stops the wait).
+        let deadline = tokio::time::Instant::now() + FINAL_COMMIT_WAIT;
+        while *self.committed.borrow() < self.last_barrier {
+            match tokio::time::timeout_at(deadline, self.committed.changed()).await {
+                Ok(Ok(())) => {}
+                _ => break,
+            }
+        }
+        self.announce().await;
         for s in &mut self.stages {
             s.inst.shutdown().await;
         }
         Ok(())
+    }
+
+    /// Tells every stage about the latest committed checkpoint, once.
+    async fn announce(&mut self) {
+        let id = *self.committed.borrow_and_update();
+        if id <= self.announced {
+            return;
+        }
+        self.announced = id;
+        for st in &mut self.stages {
+            let res = AssertUnwindSafe(st.inst.on_checkpoint_committed(id))
+                .catch_unwind()
+                .await;
+            if let Err(p) = res {
+                st.stats.panics.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(stage = st.spec.name, lane = self.info.lane, panic = %crate::item::sanitize_detail(&panic_text(p.as_ref())), "checkpoint hook panicked");
+            }
+        }
+    }
+
+    fn before_snapshot(&mut self, id: u64) {
+        for st in &mut self.stages {
+            let r = std::panic::catch_unwind(AssertUnwindSafe(|| st.inst.before_snapshot(id)));
+            if let Err(p) = r {
+                st.stats.panics.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(stage = st.spec.name, lane = self.info.lane, panic = %crate::item::sanitize_detail(&panic_text(p.as_ref())), "before_snapshot panicked");
+            }
+        }
     }
 
     fn eligible(spec: &StageSpec, item: &WorkItem) -> bool {

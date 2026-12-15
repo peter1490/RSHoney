@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+# One integration-test binary (tests/it/main.rs): every file under tests/ linked once.
+autotests = false
 
 [lib]
 path = "src/lib.rs"
@@ -13,25 +15,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "rsh-workers"
 path = "src/main.rs"
-
-[features]
-default = []
-# One feature per attachable stage: on, `src/stages/<name>/` compiles its attached stage; off,
-# its pass-through placeholder.
-stage-attribute = []
-stage-novelty = []
-stage-cluster = []
-stage-alert = []
-stage-malware = []
-stage-publish = []
-all-stages = [
-    "stage-attribute",
-    "stage-novelty",
-    "stage-cluster",
-    "stage-alert",
-    "stage-malware",
-    "stage-publish",
-]
 
 [dependencies]
 rsh-base = { workspace = true }
@@ -41,9 +24,9 @@ rsh-enrich = { workspace = true }
 rsh-fingerprint = { workspace = true }
 rsh-credintel = { workspace = true }
 rsh-honeytoken = { workspace = true }
-# The analysis libraries behind the attachable stages. Always dependencies, so that every build
-# of this crate resolves one dependency graph; the `stage-*` features only select which stage
-# directories are compiled as the attached stage instead of the placeholder (STAGES.md §1).
+# Storage: events (ClickHouse), state (PostgreSQL), objects (S3), keyed documents.
+rsh-store = { workspace = true }
+# The analysis libraries behind the analysis stages (src/stages/<name>/ adapts each one).
 rsh-attrib = { workspace = true }
 rsh-novelty = { workspace = true }
 rsh-cluster = { workspace = true }
@@ -68,8 +51,13 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
 # Address prefixes in enrichment lists (same crate and version as rsh-enrich; MIT OR Apache-2.0).
 ipnet = { version = "2.12", features = ["serde"] }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
 
 [dev-dependencies]
 proptest = { workspace = true }

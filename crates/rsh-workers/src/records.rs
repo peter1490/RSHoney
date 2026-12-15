@@ -4,9 +4,9 @@
 //! [`DerivedRecord::Event`] to the event store, everything else to the derived-records store,
 //! and records marked `publish` also to the bus for live consumers (the console's live feed).
 //!
-//! The typed variants cover the built-in stages and what the stages still to be attached will
-//! emit (findings, links, alerts, indicators). A stage that needs a record shape not listed here
-//! uses [`DerivedRecord::Custom`] until a typed variant is added.
+//! The typed variants cover every stage of the plan. A stage that needs a record shape not
+//! listed here uses [`DerivedRecord::Custom`] until a typed variant is added (each variant has a
+//! storage mapping: `sinks::store`).
 
 use std::collections::BTreeMap;
 
@@ -74,6 +74,8 @@ pub enum DerivedRecord {
     /// An event produced by the pipeline (for example `rshoney.honeytoken` trips); written to
     /// the event store.
     Event(Box<Event>),
+    /// A publication decision or delivery outcome (publish stage).
+    Publication(PublicationRecord),
     /// Anything else.
     Custom(CustomRecord),
 }
@@ -93,6 +95,7 @@ impl DerivedRecord {
             DerivedRecord::Alert(_) => "alert",
             DerivedRecord::Indicator(_) => "indicator",
             DerivedRecord::Event(_) => "event",
+            DerivedRecord::Publication(_) => "publication",
             DerivedRecord::Custom(_) => "custom",
         }
     }
@@ -553,6 +556,223 @@ pub struct AlertRecord {
     pub actors: Vec<String>,
     /// Reasons, one per line.
     pub reasons: Vec<String>,
+    /// Alert identifier (`alr_…`), the same for every record of one alert (opened,
+    /// re-notified, updated, closed). `None` for a notice that is not an alert of its own
+    /// (rate-cap notice).
+    #[serde(default)]
+    pub alert_id: Option<String>,
+    /// The engine action this record reports.
+    #[serde(default)]
+    pub action: AlertAction,
+    /// The alert's state after the action.
+    #[serde(default)]
+    pub status: AlertState,
+    /// Firings folded into the alert so far.
+    #[serde(default)]
+    pub count: u64,
+    /// First occurrence (event time).
+    #[serde(default)]
+    pub first_seen: Option<Timestamp>,
+    /// Latest occurrence (event time).
+    #[serde(default)]
+    pub last_seen: Option<Timestamp>,
+    /// Source addresses (bounded).
+    #[serde(default)]
+    pub sources: Vec<String>,
+    /// One-line summary.
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+impl AlertRecord {
+    /// A record with the given rule, severity, title and deduplication key, no entity, and the
+    /// defaults for the rest (opened, open, no identifier).
+    pub fn new(
+        rule: impl Into<String>,
+        severity: Severity,
+        title: impl Into<String>,
+        dedup_key: impl Into<String>,
+    ) -> Self {
+        Self {
+            rule: rule.into(),
+            severity,
+            title: title.into(),
+            dedup_key: dedup_key.into(),
+            sessions: Vec::new(),
+            actors: Vec::new(),
+            reasons: Vec::new(),
+            alert_id: None,
+            action: AlertAction::default(),
+            status: AlertState::default(),
+            count: 0,
+            first_seen: None,
+            last_seen: None,
+            sources: Vec::new(),
+            summary: None,
+        }
+    }
+}
+
+/// What an alert record reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertAction {
+    /// A new alert.
+    #[default]
+    Opened,
+    /// Notified again (more firings).
+    Renotified,
+    /// Updated without a notification.
+    Updated,
+    /// Closed by the engine (auto-close).
+    Closed,
+    /// A notice about the alerting itself (rate cap reached).
+    Notice,
+}
+
+impl AlertAction {
+    /// Wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AlertAction::Opened => "opened",
+            AlertAction::Renotified => "renotified",
+            AlertAction::Updated => "updated",
+            AlertAction::Closed => "closed",
+            AlertAction::Notice => "notice",
+        }
+    }
+
+    /// The action named `s` (`opened`, `renotified`, `updated`, `closed`).
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "opened" => AlertAction::Opened,
+            "renotified" => AlertAction::Renotified,
+            "updated" => AlertAction::Updated,
+            "closed" => AlertAction::Closed,
+            "notice" => AlertAction::Notice,
+            _ => return None,
+        })
+    }
+}
+
+/// State of an alert as the pipeline knows it (analysts' states live in the state store).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertState {
+    /// Open.
+    #[default]
+    Open,
+    /// Closed by the engine.
+    Closed,
+}
+
+/// What a publication record reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationDecision {
+    /// Accepted for a destination (staged in the outbox).
+    Accepted,
+    /// Refused (the reason says why).
+    Refused,
+    /// Delivered to its destination.
+    Delivered,
+    /// Abandoned after the configured resubmissions.
+    Abandoned,
+}
+
+impl PublicationDecision {
+    /// Wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PublicationDecision::Accepted => "accepted",
+            PublicationDecision::Refused => "refused",
+            PublicationDecision::Delivered => "delivered",
+            PublicationDecision::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// An indicator as published.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedValue {
+    /// Indicator kind (`ipv4`, `sha256`, `url`…).
+    pub kind: String,
+    /// Canonical value.
+    pub value: String,
+}
+
+/// A publication decision or delivery outcome (publish stage, docs/06 §9). The key is a content
+/// key (`publication:pub-<24 hex>`, `…:refused`, `…:delivered`, `…:abandoned`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PublicationRecord {
+    /// Decision or outcome.
+    pub decision: PublicationDecision,
+    /// Publication identifier (`pub-…`; the downstream idempotency key). Absent on refusals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_id: Option<String>,
+    /// Destination name (absent: refused before any destination).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    /// What was proposed: `indicator` or `alert`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    /// Refusal reason code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// SHA-256 of the refused value (the value itself is never recorded for a refusal: it may
+    /// be our own estate, a honeytoken or credential material).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_sha256: Option<String>,
+    /// The published indicator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indicator: Option<PublishedValue>,
+    /// Observation basis (`attacker_source`, `received_sample`…).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<String>,
+    /// TLP marking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tlp: Option<String>,
+    /// Confidence (0–100, as the feed carries it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<u8>,
+    /// Sessions that justify it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
+    /// Expiry, milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<i64>,
+    /// Feed identifier of the destination's feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_id: Option<String>,
+    /// Alert rule (alert publications).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// Alert severity (alert publications).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<Severity>,
+}
+
+impl PublicationRecord {
+    /// A record of `decision` with every other field empty.
+    pub fn new(decision: PublicationDecision) -> Self {
+        Self {
+            decision,
+            publication_id: None,
+            destination: None,
+            item: None,
+            reason: None,
+            subject_sha256: None,
+            indicator: None,
+            basis: None,
+            tlp: None,
+            confidence: None,
+            sessions: Vec::new(),
+            expires_ms: None,
+            feed_id: None,
+            rule: None,
+            severity: None,
+        }
+    }
 }
 
 /// An indicator for feeds (docs/06 §9).
