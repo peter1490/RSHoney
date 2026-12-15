@@ -1,0 +1,276 @@
+# UNVERIFIED — not captured from a reference system
+# Illustrative persona "alpha": every text, value and number below is invented for tests.
+# RESP3-capable, password required, user names understood, verbatim INFO for RESP3 clients.
+server:
+  version: "0.9.1-alpha"
+  run_id: "a1f0c0ffee0ddba11a1f0c0ffee0ddba11a1f0c0"
+  port: 6379
+  databases: 4
+protocol:
+  max_proto: 3
+  hello:
+    - ["server", { bulk: "alpha-kv" }]
+    - ["version", { bulk: "{version}" }]
+    - ["proto", { int: "{proto}" }]
+    - ["id", { int: "{client_id}" }]
+    - ["mode", { bulk: "standalone" }]
+    - ["role", { bulk: "master" }]
+    - ["modules", { array: [] }]
+  noproto: { error: "NOPROTO alpha does not speak that protocol" }
+  inline: true
+  pubsub_allowed: [SUBSCRIBE, PSUBSCRIBE, SSUBSCRIBE, UNSUBSCRIBE, PUNSUBSCRIBE, SUNSUBSCRIBE, PING, QUIT, RESET]
+  close_commands: ["POST", "HOST:"]
+  verbatim_resp3: true
+auth:
+  required: true
+  users: true
+  default_user: default
+  allowed_unauthenticated: [AUTH, HELLO, QUIT, RESET]
+  noauth: { error: "NOAUTH alpha wants a password first" }
+  wrongpass: { error: "WRONGPASS alpha rejects that user or password" }
+  not_configured: { error: "ERR alpha has no password configured" }
+  ok: { simple: "OK" }
+  hello_noauth: { error: "NOAUTH alpha wants HELLO with AUTH" }
+  failure_delay: { min_ms: 250, max_ms: 250 }
+errors:
+  args_format: { item: "'{arg}' ", max_items: 4, max_len: 32 }
+  unknown_command: { error: "ERR alpha: no command '{command}' (args: {args})" }
+  wrong_arity: { error: "ERR alpha: bad argument count for '{command}'" }
+  unknown_subcommand: { error: "ERR alpha: no subcommand '{subcommand}' for '{command}'" }
+  wrong_type: { error: "WRONGTYPE alpha: key holds another kind of value" }
+  syntax: { error: "ERR alpha: syntax" }
+  not_integer: { error: "ERR alpha: not an integer" }
+  db_out_of_range: { error: "ERR alpha: no such database" }
+  pubsub_context: { error: "ERR alpha: '{command}' not allowed while subscribed" }
+  nested_multi: { error: "ERR alpha: MULTI already open" }
+  exec_without_multi: { error: "ERR alpha: EXEC without MULTI" }
+  discard_without_multi: { error: "ERR alpha: DISCARD without MULTI" }
+  exec_abort: { error: "EXECABORT alpha: transaction discarded" }
+  noscript: { error: "NOSCRIPT alpha: unknown script" }
+  oom: { error: "OOM alpha: out of room" }
+  no_such_key: { error: "ERR alpha: no such key" }
+  config_unknown: { error: "ERR alpha: unknown parameter '{param}'" }
+  config_immutable: { error: "ERR alpha: parameter '{param}' is read-only" }
+  config_bad_dir: { error: "ERR alpha: cannot use directory '{arg}'" }
+  invalid_expire: { error: "ERR alpha: bad expiry in '{command}'" }
+  invalid_cursor: { error: "ERR alpha: bad cursor" }
+  numkeys_negative: { error: "ERR alpha: negative key count" }
+  numkeys_too_large: { error: "ERR alpha: key count above argument count" }
+  client_name: { error: "ERR alpha: bad client name" }
+  protocol:
+    invalid_multibulk_length: { error: "ERR alpha protocol: bad array length" }
+    invalid_bulk_length: { error: "ERR alpha protocol: bad bulk length" }
+    expected_dollar: { error: "ERR alpha protocol: wanted '$', got '{arg}'" }
+    unbalanced_quotes: { error: "ERR alpha protocol: unbalanced quotes" }
+    inline_too_big: { error: "ERR alpha protocol: inline request too long" }
+    bad_terminator: { error: "ERR alpha protocol: missing CRLF" }
+commands:
+  - { name: get, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@string"] }
+  - { name: set, arity: -3, flags: [write, denyoom], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@string"] }
+  - { name: setnx, arity: 3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@string"] }
+  - { name: setex, arity: 4, flags: [write, denyoom], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@string"] }
+  - { name: psetex, arity: 4, flags: [write, denyoom], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@string"] }
+  - { name: getdel, arity: 2, flags: [write, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@string"] }
+  - { name: getset, arity: 3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@string"] }
+  - { name: mget, arity: -2, flags: [readonly, fast], first_key: 1, last_key: -1, step: 1, acl_categories: ["@read", "@string"] }
+  - { name: mset, arity: -3, flags: [write, denyoom], first_key: 1, last_key: -1, step: 2, acl_categories: ["@write", "@string"] }
+  - { name: strlen, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@string"] }
+  - { name: append, arity: 3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@string"] }
+  - { name: incr, arity: 2, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@string"] }
+  - { name: decr, arity: 2, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@string"] }
+  - { name: incrby, arity: 3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@string"] }
+  - { name: decrby, arity: 3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@string"] }
+  - { name: del, arity: -2, flags: [write], first_key: 1, last_key: -1, step: 1, acl_categories: ["@write", "@keyspace"] }
+  - { name: unlink, arity: -2, flags: [write, fast], first_key: 1, last_key: -1, step: 1, acl_categories: ["@write", "@keyspace"] }
+  - { name: exists, arity: -2, flags: [readonly, fast], first_key: 1, last_key: -1, step: 1, acl_categories: ["@read", "@keyspace"] }
+  - { name: type, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@keyspace"] }
+  - { name: keys, arity: 2, flags: [readonly], first_key: 0, last_key: 0, step: 0, acl_categories: ["@read", "@keyspace", "@dangerous"] }
+  - { name: scan, arity: -2, flags: [readonly], first_key: 0, last_key: 0, step: 0, acl_categories: ["@read", "@keyspace"] }
+  - { name: randomkey, arity: 1, flags: [readonly], first_key: 0, last_key: 0, step: 0, acl_categories: ["@read", "@keyspace"] }
+  - { name: dbsize, arity: 1, flags: [readonly, fast], first_key: 0, last_key: 0, step: 0, acl_categories: ["@read", "@keyspace"] }
+  - { name: select, arity: 2, flags: [loading, stale, fast], first_key: 0, last_key: 0, step: 0, acl_categories: ["@keyspace"] }
+  - { name: flushdb, arity: -1, flags: [write], first_key: 0, last_key: 0, step: 0, acl_categories: ["@write", "@keyspace", "@dangerous"] }
+  - { name: flushall, arity: -1, flags: [write], first_key: 0, last_key: 0, step: 0, acl_categories: ["@write", "@keyspace", "@dangerous"] }
+  - { name: rename, arity: 3, flags: [write], first_key: 1, last_key: 2, step: 1, acl_categories: ["@write", "@keyspace"] }
+  - { name: renamenx, arity: 3, flags: [write, fast], first_key: 1, last_key: 2, step: 1, acl_categories: ["@write", "@keyspace"] }
+  - { name: expire, arity: -3, flags: [write, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@keyspace"] }
+  - { name: pexpire, arity: -3, flags: [write, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@keyspace"] }
+  - { name: expireat, arity: -3, flags: [write, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@keyspace"] }
+  - { name: pexpireat, arity: -3, flags: [write, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@keyspace"] }
+  - { name: ttl, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@keyspace"] }
+  - { name: pttl, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@keyspace"] }
+  - { name: persist, arity: 2, flags: [write, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@keyspace"] }
+  - { name: hset, arity: -4, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@hash"] }
+  - { name: hmset, arity: -4, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@hash"] }
+  - { name: hsetnx, arity: 4, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@hash"] }
+  - { name: hget, arity: 3, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@hash"] }
+  - { name: hmget, arity: -3, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@hash"] }
+  - { name: hgetall, arity: 2, flags: [readonly], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@hash"] }
+  - { name: hdel, arity: -3, flags: [write, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@hash"] }
+  - { name: hexists, arity: 3, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@hash"] }
+  - { name: hkeys, arity: 2, flags: [readonly], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@hash"] }
+  - { name: hvals, arity: 2, flags: [readonly], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@hash"] }
+  - { name: hlen, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@hash"] }
+  - { name: hincrby, arity: 4, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@hash"] }
+  - { name: lpush, arity: -3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@list"] }
+  - { name: rpush, arity: -3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@list"] }
+  - { name: lpop, arity: -2, flags: [write, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@list"] }
+  - { name: rpop, arity: -2, flags: [write, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@list"] }
+  - { name: lrange, arity: 4, flags: [readonly], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@list"] }
+  - { name: llen, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@list"] }
+  - { name: lindex, arity: 3, flags: [readonly], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@list"] }
+  - { name: sadd, arity: -3, flags: [write, denyoom, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@set"] }
+  - { name: srem, arity: -3, flags: [write, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@write", "@set"] }
+  - { name: smembers, arity: 2, flags: [readonly], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@set"] }
+  - { name: sismember, arity: 3, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@set"] }
+  - { name: scard, arity: 2, flags: [readonly, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@read", "@set"] }
+  - { name: ping, arity: -1, flags: [fast, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@connection"] }
+  - { name: echo, arity: 2, flags: [fast], first_key: 0, last_key: 0, step: 0, acl_categories: ["@connection"] }
+  - { name: quit, arity: -1, flags: [fast, stale, loading], first_key: 0, last_key: 0, step: 0, acl_categories: ["@connection"] }
+  - { name: reset, arity: 1, flags: [noscript, loading, stale, fast], first_key: 0, last_key: 0, step: 0, acl_categories: ["@connection"] }
+  - { name: hello, arity: -1, flags: [noscript, loading, stale, fast], first_key: 0, last_key: 0, step: 0, acl_categories: ["@connection"] }
+  - { name: auth, arity: -2, flags: [noscript, loading, stale, fast], first_key: 0, last_key: 0, step: 0, acl_categories: ["@connection"] }
+  - { name: info, arity: -1, flags: [loading, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@slow", "@dangerous"] }
+  - { name: command, arity: -1, flags: [loading, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@slow", "@connection"], subcommands: [{ name: COUNT, arity: 2 }, { name: INFO, arity: -2 }, { name: LIST, arity: -2 }, { name: DOCS, arity: -2 }, { name: GETKEYS, arity: -3 }] }
+  - { name: config, arity: -2, flags: [admin, noscript, loading, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@slow", "@dangerous"], subcommands: [{ name: GET, arity: -3 }, { name: SET, arity: -4 }, { name: RESETSTAT, arity: 2 }, { name: REWRITE, arity: 2 }] }
+  - { name: client, arity: -2, flags: [admin, noscript, loading, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@slow", "@connection"], subcommands: [{ name: ID, arity: 2 }, { name: GETNAME, arity: 2 }, { name: SETNAME, arity: 3 }, { name: SETINFO, arity: 4 }, { name: INFO, arity: 2 }, { name: LIST, arity: -2 }, { name: KILL, arity: -3 }, { name: NO-EVICT, arity: 3 }, { name: REPLY, arity: 3 }] }
+  - { name: time, arity: 1, flags: [loading, stale, fast], first_key: 0, last_key: 0, step: 0, acl_categories: ["@fast"] }
+  - { name: lastsave, arity: 1, flags: [loading, stale, fast], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@fast", "@dangerous"] }
+  - { name: role, arity: 1, flags: [noscript, loading, stale, fast], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@fast", "@dangerous"] }
+  - { name: save, arity: 1, flags: [admin, noscript], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@slow", "@dangerous"] }
+  - { name: bgsave, arity: -1, flags: [admin, noscript], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@slow", "@dangerous"] }
+  - { name: bgrewriteaof, arity: 1, flags: [admin, noscript], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@slow", "@dangerous"] }
+  - { name: replicaof, arity: 3, flags: [admin, noscript, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@slow", "@dangerous"] }
+  - { name: slaveof, arity: 3, flags: [admin, noscript, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@slow", "@dangerous"] }
+  - { name: module, arity: -2, flags: [admin, noscript], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@slow", "@dangerous"], subcommands: [{ name: LOAD, arity: -3 }, { name: LOADEX, arity: -3 }, { name: LIST, arity: 2 }, { name: UNLOAD, arity: 3 }] }
+  - { name: eval, arity: -3, flags: [noscript, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@slow", "@scripting"] }
+  - { name: eval_ro, arity: -3, flags: [noscript, stale, readonly], first_key: 0, last_key: 0, step: 0, acl_categories: ["@slow", "@scripting"] }
+  - { name: evalsha, arity: -3, flags: [noscript, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@slow", "@scripting"] }
+  - { name: evalsha_ro, arity: -3, flags: [noscript, stale, readonly], first_key: 0, last_key: 0, step: 0, acl_categories: ["@slow", "@scripting"] }
+  - { name: fcall, arity: -3, flags: [noscript, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@slow", "@scripting"] }
+  - { name: fcall_ro, arity: -3, flags: [noscript, stale, readonly], first_key: 0, last_key: 0, step: 0, acl_categories: ["@slow", "@scripting"] }
+  - { name: script, arity: -2, flags: [noscript], first_key: 0, last_key: 0, step: 0, acl_categories: ["@slow", "@scripting"], subcommands: [{ name: LOAD, arity: 3 }, { name: EXISTS, arity: -3 }, { name: FLUSH, arity: -2 }, { name: KILL, arity: 2 }] }
+  - { name: function, arity: -2, flags: [noscript], first_key: 0, last_key: 0, step: 0, acl_categories: ["@slow", "@scripting"] }
+  - { name: debug, arity: -2, flags: [admin, noscript, loading, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@slow", "@dangerous"] }
+  - { name: monitor, arity: 1, flags: [admin, noscript, loading, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@slow", "@dangerous"] }
+  - { name: subscribe, arity: -2, flags: [pubsub, noscript, loading, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@pubsub", "@slow"] }
+  - { name: psubscribe, arity: -2, flags: [pubsub, noscript, loading, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@pubsub", "@slow"] }
+  - { name: ssubscribe, arity: -2, flags: [pubsub, noscript, loading, stale], first_key: 1, last_key: -1, step: 1, acl_categories: ["@pubsub", "@slow"] }
+  - { name: unsubscribe, arity: -1, flags: [pubsub, noscript, loading, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@pubsub", "@slow"] }
+  - { name: punsubscribe, arity: -1, flags: [pubsub, noscript, loading, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@pubsub", "@slow"] }
+  - { name: sunsubscribe, arity: -1, flags: [pubsub, noscript, loading, stale], first_key: 1, last_key: -1, step: 1, acl_categories: ["@pubsub", "@slow"] }
+  - { name: publish, arity: 3, flags: [pubsub, loading, stale, fast], first_key: 0, last_key: 0, step: 0, acl_categories: ["@pubsub", "@fast"] }
+  - { name: spublish, arity: 3, flags: [pubsub, loading, stale, fast], first_key: 1, last_key: 1, step: 1, acl_categories: ["@pubsub", "@fast"] }
+  - { name: multi, arity: 1, flags: [noscript, loading, stale, fast], first_key: 0, last_key: 0, step: 0, acl_categories: ["@fast", "@transaction"] }
+  - { name: exec, arity: 1, flags: [noscript, loading, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@slow", "@transaction"] }
+  - { name: discard, arity: 1, flags: [noscript, loading, stale, fast], first_key: 0, last_key: 0, step: 0, acl_categories: ["@fast", "@transaction"] }
+  - { name: watch, arity: -2, flags: [noscript, loading, stale, fast], first_key: 1, last_key: -1, step: 1, acl_categories: ["@fast", "@transaction"] }
+  - { name: unwatch, arity: 1, flags: [noscript, loading, stale, fast], first_key: 0, last_key: 0, step: 0, acl_categories: ["@fast", "@transaction"] }
+  - { name: shutdown, arity: -1, flags: [admin, noscript, loading, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@slow", "@dangerous"] }
+  - { name: migrate, arity: -6, flags: [write], first_key: 3, last_key: 3, step: 1, acl_categories: ["@write", "@keyspace", "@dangerous"] }
+  - { name: sync, arity: 1, flags: [admin, noscript], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@slow", "@dangerous"] }
+  - { name: psync, arity: -3, flags: [admin, noscript], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@slow", "@dangerous"] }
+  - { name: swapdb, arity: 3, flags: [write, fast], first_key: 0, last_key: 0, step: 0, acl_categories: ["@keyspace", "@write", "@fast", "@dangerous"] }
+  - { name: acl, arity: -2, flags: [noscript], first_key: 0, last_key: 0, step: 0, acl_categories: ["@slow"] }
+  - { name: object, arity: -2, flags: [readonly], first_key: 2, last_key: 2, step: 1, acl_categories: ["@keyspace", "@read"] }
+  - { name: slowlog, arity: -2, flags: [admin, loading, stale], first_key: 0, last_key: 0, step: 0, acl_categories: ["@admin", "@slow", "@dangerous"] }
+  - { name: wait, arity: 3, flags: [noscript], first_key: 0, last_key: 0, step: 0, acl_categories: ["@slow", "@connection"] }
+command_info: { acl_categories: true, extended: true }
+renamed: []
+config:
+  - { name: dir, value: /var/lib/alpha-kv, settable: true }
+  - { name: dbfilename, value: alpha.rdb, settable: true }
+  - { name: maxmemory, value: "0", settable: true }
+  - { name: appendonly, value: "no", settable: true }
+  - { name: save, value: "900 1", settable: true }
+  - { name: bind, value: "0.0.0.0", settable: false }
+  - { name: protected-mode, value: "no", settable: true }
+  - { name: databases, value: "4", settable: false }
+info:
+  header: "# {arg}"
+  default_sections: [Server, Clients, Memory, Stats, Replication, Keyspace]
+  sections:
+    - name: Server
+      lines:
+        - "alpha_version:{version}"
+        - "run_id:{run_id}"
+        - "tcp_port:{port}"
+        - "uptime_in_seconds:{uptime_in_seconds}"
+        - "uptime_in_days:{uptime_in_days}"
+    - name: Clients
+      lines: ["connected_clients:{connected_clients}"]
+    - name: Memory
+      lines: ["used_memory:{used_memory}", "used_memory_human:{used_memory_human}"]
+    - name: Stats
+      lines:
+        - "total_connections_received:{total_connections_received}"
+        - "total_commands_processed:{total_commands_processed}"
+        - "keyspace_hits:{keyspace_hits}"
+        - "keyspace_misses:{keyspace_misses}"
+    - name: Replication
+      lines: ["role:master", "connected_slaves:0"]
+    - name: Persistence
+      lines: ["rdb_last_save_time:1700000000"]
+    - name: Keyspace
+      keyspace: true
+  keyspace_line: "db{db}:keys={keys},expires={expires},avg_ttl=0"
+dynamics:
+  uptime_offset_secs: 86400
+  base_clients: 1
+  base_memory: 900000
+  memory_per_key: 64
+  base_commands: 1000
+  base_connections: 40
+replies:
+  pong: { simple: "PONG" }
+  pubsub_ping: { array: [{ bulk: "pong" }, { bulk: "{arg}" }] }
+  ok: { simple: "OK" }
+  queued: { simple: "QUEUED" }
+  reset: { simple: "RESET" }
+  save: { simple: "OK" }
+  bgsave: { simple: "alpha: background save started" }
+  bgrewriteaof: { simple: "alpha: background rewrite started" }
+  replicaof: { simple: "OK" }
+  replicaof_no_one: { simple: "OK" }
+  module_load: { error: "ERR alpha: module could not be loaded" }
+  module_list: { array: [] }
+  debug:
+    - ["SLEEP", { simple: "OK" }]
+  debug_default: { error: "ERR alpha: DEBUG '{subcommand}' unavailable" }
+  shutdown: ~
+  monitor: { simple: "OK" }
+  role: { array: [{ bulk: "master" }, { int: 0 }, { array: [] }] }
+  client_info: "id={client_id} addr={client_ip}:{client_port} laddr={local_ip}:{local_port} name={client_name} db={db} user={user}"
+  lastsave: 1700000000
+recorded:
+  - { command: OBJECT, args: [ENCODING, "user:1001"], reply: { bulk: "embstr" } }
+  - { command: SLOWLOG, args: [GET], reply: { array: [] } }
+  - { command: CLIENT, args: [NO-EVICT, "on"], reply: { simple: "OK" } }
+  - { command: EVAL, script_sha: "e0e1f9fabfc9d4800c877a703b823ac0578ff8db", reply: { int: 1 } }
+  - { command: DEBUG, args: [RAW], reply: { raw: "2b 72 61 77 0d 0a" } }
+miss: { error: "ERR alpha: '{command}' is not available here" }
+persistence:
+  rdb_version: "0010"
+  aux:
+    - ["alpha-ver", "{version}"]
+    - ["ctime", "{unix_time}"]
+  checksum: true
+  existing_dirs: ["/var/lib/alpha-kv", "/tmp", "/root/.ssh", "/var/spool/cron", "/var/spool/cron/crontabs"]
+limits:
+  max_bulk_len: 1048576
+  max_multibulk_len: 4096
+  max_inline_len: 65536
+  max_query_buffer: 2097152
+  max_output_buffer: 4194304
+  max_input_bytes: 67108864
+  max_commands: 100000
+  max_recorded_arg: 256
+  max_recorded_args: 32
+  max_multi_queue: 64
+  max_subscriptions: 64
+  max_persist_bytes: 1048576
+  max_scripts: 32
+timeouts: { idle_secs: 300, session_secs: 3600, write_secs: 10 }
+pacing:
+  command: { min_ms: 0, max_ms: 0 }
+  miss: { min_ms: 5, max_ms: 5 }

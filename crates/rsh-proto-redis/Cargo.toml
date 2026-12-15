@@ -1,6 +1,6 @@
 [package]
 name = "rsh-proto-redis"
-description = "RSHoney: rsh-proto-redis"
+description = "RSHoney: data-driven Redis server engine — RESP2/RESP3/inline codec, persona, bounded per-principal keyspace overlay, abuse-path capture"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,24 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes = { workspace = true }
+hex = { workspace = true }
+rsh-base = { workspace = true }
+serde = { workspace = true }
+serde_yaml_ng = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+# Interoperability with a maintained Rust Redis client.
+redis = { version = "1.8.5", default-features = false, features = ["tokio-comp", "script"] }
 
 [lints]
 workspace = true
