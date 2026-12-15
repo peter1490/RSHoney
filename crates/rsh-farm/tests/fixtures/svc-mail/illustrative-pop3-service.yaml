@@ -1,0 +1,16 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative POP3 service descriptor for the farm's mail tests: the engine persona, TLS and
+# the mailbox seed shared with IMAP. Nothing here was observed.
+persona: illustrative-pop3-a
+tls:
+  tls_persona: illustrative-modern
+  certificate: mail
+store: illustrative-mailbox
+store_limits:
+  max_principals: 64
+  append_bytes_per_principal: 4194304
+  folders_per_principal: 64
+  messages_per_folder: 512
+  keywords_per_folder: 32
+  flags_per_message: 16
+  folder_name_max: 255
