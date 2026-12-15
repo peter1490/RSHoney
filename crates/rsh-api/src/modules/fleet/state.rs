@@ -5,13 +5,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rsh_base::BoxFuture;
+use rsh_core::Timestamp;
 use rsh_core::fleet::signing::{DESIRED_STATE_KIND, SignedDocument};
 use rsh_core::fleet::{
     Approval, Decoy, DesiredState, EgressPolicy, FarmNode, LifecycleState, NodeState, Sensor,
     TwinPoolSpec, TwinQualificationPolicy,
 };
 use rsh_core::vocab::ExposureClass;
-use rsh_core::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -105,8 +105,18 @@ pub fn for_group(state: &DesiredState, group: &str) -> DesiredState {
     DesiredState {
         generation: state.generation,
         issued_at: state.issued_at,
-        decoys: state.decoys.iter().filter(|d| d.sensor_group == group).cloned().collect(),
-        sensors: state.sensors.iter().filter(|s| s.group == group).cloned().collect(),
+        decoys: state
+            .decoys
+            .iter()
+            .filter(|d| d.sensor_group == group)
+            .cloned()
+            .collect(),
+        sensors: state
+            .sensors
+            .iter()
+            .filter(|s| s.group == group)
+            .cloned()
+            .collect(),
         farm_nodes: state.farm_nodes.clone(),
         twin_pools: Vec::new(),
     }
@@ -158,7 +168,11 @@ pub async fn publish(ctx: &Ctx) -> Result<Published, ApiError> {
         return Err(ApiError::new(ErrorCode::PolicyViolation)
             .detail("the desired state does not validate; nothing was published")
             .fields(issues.into_iter().take(200).map(|i| {
-                FieldProblem::new(Location::Body, i.path, format!("{}: {}", i.code.as_str(), i.message))
+                FieldProblem::new(
+                    Location::Body,
+                    i.path,
+                    format!("{}: {}", i.code.as_str(), i.message),
+                )
             })));
     }
     let repo = published_repo(ctx)?;
@@ -169,7 +183,10 @@ pub async fn publish(ctx: &Ctx) -> Result<Published, ApiError> {
         .unwrap_or(1);
     state.issued_at = now;
     let mut documents = std::collections::BTreeMap::new();
-    documents.insert("farm".to_owned(), sign(ctx, DESIRED_STATE_KIND, &state).await?);
+    documents.insert(
+        "farm".to_owned(),
+        sign(ctx, DESIRED_STATE_KIND, &state).await?,
+    );
     let groups: BTreeSet<&str> = state.sensors.iter().map(|s| s.group.as_str()).collect();
     for g in groups {
         let doc = sign(ctx, DESIRED_STATE_KIND, &for_group(&state, g)).await?;
@@ -190,7 +207,10 @@ pub async fn publish(ctx: &Ctx) -> Result<Published, ApiError> {
     )
     .await?;
     match current {
-        Some(c) => repo.update(DESIRED_KEY, c.revision, published.clone()).await?,
+        Some(c) => {
+            repo.update(DESIRED_KEY, c.revision, published.clone())
+                .await?
+        }
         None => repo.insert(DESIRED_KEY, published.clone()).await?,
     };
     Ok(published)
@@ -241,7 +261,11 @@ pub async fn publish_kill_switches(ctx: &Ctx) -> Result<(), ApiError> {
 }
 
 /// The document a node pulls.
-pub async fn node_document(ctx: &Ctx, key: &str, audience: &str) -> Result<SignedDocument, ApiError> {
+pub async fn node_document(
+    ctx: &Ctx,
+    key: &str,
+    audience: &str,
+) -> Result<SignedDocument, ApiError> {
     let p = published_repo(ctx)?
         .get(key)
         .await?
@@ -262,7 +286,9 @@ pub async fn switch_covering(ctx: &Ctx, decoy: &Decoy) -> Result<Option<KillSwit
             && match k.scope {
                 KillSwitchScope::Global => true,
                 KillSwitchScope::Decoy => k.target.as_deref() == Some(id.as_str()),
-                KillSwitchScope::SensorGroup => k.target.as_deref() == Some(decoy.sensor_group.as_str()),
+                KillSwitchScope::SensorGroup => {
+                    k.target.as_deref() == Some(decoy.sensor_group.as_str())
+                }
                 _ => false,
             }
     }))
@@ -315,7 +341,10 @@ fn pause(d: &mut Decoy) -> bool {
 }
 
 fn down(state: &mut NodeState) -> bool {
-    if matches!(state, NodeState::Active | NodeState::Provisioning | NodeState::Draining) {
+    if matches!(
+        state,
+        NodeState::Active | NodeState::Provisioning | NodeState::Draining
+    ) {
         *state = NodeState::Down;
         true
     } else {
@@ -327,14 +356,28 @@ fn down(state: &mut NodeState) -> bool {
 pub async fn engage(ctx: &Ctx, body: EngageKillSwitch) -> Result<Versioned<KillSwitch>, ApiError> {
     let reason = body.reason.trim();
     if reason.is_empty() || reason.chars().count() > 1000 {
-        return Err(ApiError::invalid_field("reason", "give a reason of 1 to 1000 characters"));
+        return Err(ApiError::invalid_field(
+            "reason",
+            "give a reason of 1 to 1000 characters",
+        ));
     }
-    let needs_target = !matches!(body.scope, KillSwitchScope::TwinFarm | KillSwitchScope::Global);
-    let target = body.target.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let needs_target = !matches!(
+        body.scope,
+        KillSwitchScope::TwinFarm | KillSwitchScope::Global
+    );
+    let target = body
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
     if needs_target != target.is_some() {
         return Err(ApiError::invalid_field(
             "target",
-            if needs_target { "required for this scope" } else { "not allowed for this scope" },
+            if needs_target {
+                "required for this scope"
+            } else {
+                "not allowed for this scope"
+            },
         ));
     }
     if target.is_some_and(|t| t.len() > 128) {
@@ -443,7 +486,12 @@ async fn after_change(ctx: &Ctx, switch: &KillSwitch) {
 pub struct ReleaseExecutor;
 
 impl ApprovalExecutor for ReleaseExecutor {
-    fn prepare<'a>(&'a self, ctx: &'a Ctx, object_id: &'a str, _change: &'a Value) -> BoxFuture<'a, Result<Prepared, ApiError>> {
+    fn prepare<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        object_id: &'a str,
+        _change: &'a Value,
+    ) -> BoxFuture<'a, Result<Prepared, ApiError>> {
         Box::pin(async move {
             let v = ctx
                 .port::<dyn Repository<KillSwitch>>()?
@@ -451,7 +499,9 @@ impl ApprovalExecutor for ReleaseExecutor {
                 .await?
                 .ok_or_else(|| ApiError::not_found("kill switch"))?;
             if v.value.state != KillSwitchState::Engaged {
-                return Err(ApiError::new(ErrorCode::Conflict).detail("the kill switch is not engaged"));
+                return Err(
+                    ApiError::new(ErrorCode::Conflict).detail("the kill switch is not engaged")
+                );
             }
             if v.value.scope == KillSwitchScope::Session {
                 return Err(ApiError::new(ErrorCode::PolicyViolation)
@@ -460,12 +510,20 @@ impl ApprovalExecutor for ReleaseExecutor {
             Ok(Prepared {
                 object_revision: v.revision,
                 change: json!({}),
-                summary: format!("release kill switch {} ({})", v.value.id, v.value.scope.as_str()),
+                summary: format!(
+                    "release kill switch {} ({})",
+                    v.value.id,
+                    v.value.scope.as_str()
+                ),
             })
         })
     }
 
-    fn execute<'a>(&'a self, ctx: &'a Ctx, req: &'a ApprovalRequest) -> BoxFuture<'a, Result<Value, ApiError>> {
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        req: &'a ApprovalRequest,
+    ) -> BoxFuture<'a, Result<Value, ApiError>> {
         Box::pin(async move {
             let repo = ctx.port::<dyn Repository<KillSwitch>>()?;
             let cur = repo
@@ -518,12 +576,18 @@ struct TwinChange {
     twin_policy: TwinQualificationPolicy,
 }
 
-fn parse_change<T: serde::de::DeserializeOwned>(change: &Value, shape: &str) -> Result<T, ApiError> {
+fn parse_change<T: serde::de::DeserializeOwned>(
+    change: &Value,
+    shape: &str,
+) -> Result<T, ApiError> {
     T::deserialize(change).map_err(|e| {
         ApiError::new(ErrorCode::ValidationFailed).field(FieldProblem::new(
             Location::Body,
             "change",
-            format!("expected {shape}: {}", crate::error::clip(&e.to_string(), 160)),
+            format!(
+                "expected {shape}: {}",
+                crate::error::clip(&e.to_string(), 160)
+            ),
         ))
     })
 }
@@ -538,11 +602,13 @@ impl DecoyChangeExecutor {
             ApprovalKind::DecoyExposure => {
                 let c: ExposureChange = parse_change(change, "{\"exposure\": <exposure class>}")?;
                 if !c.exposure.is_internet_facing() {
-                    return Err(ApiError::new(ErrorCode::PolicyViolation)
-                        .detail("only internet-facing exposure needs approval; change it directly"));
+                    return Err(ApiError::new(ErrorCode::PolicyViolation).detail(
+                        "only internet-facing exposure needs approval; change it directly",
+                    ));
                 }
                 if c.exposure == d.exposure {
-                    return Err(ApiError::new(ErrorCode::PolicyViolation).detail("the decoy already has this exposure"));
+                    return Err(ApiError::new(ErrorCode::PolicyViolation)
+                        .detail("the decoy already has this exposure"));
                 }
                 d.exposure = c.exposure;
                 Ok(format!("expose decoy {} as {}", d.id, c.exposure.as_str()))
@@ -550,15 +616,22 @@ impl DecoyChangeExecutor {
             ApprovalKind::EgressPolicy => {
                 let c: EgressChange = parse_change(change, "{\"egress\": <egress policy>}")?;
                 if c.egress == d.egress {
-                    return Err(ApiError::new(ErrorCode::PolicyViolation).detail("the egress policy is unchanged"));
+                    return Err(ApiError::new(ErrorCode::PolicyViolation)
+                        .detail("the egress policy is unchanged"));
                 }
                 d.egress = c.egress;
-                Ok(format!("change egress policy of decoy {} to {}", d.id, d.egress.mode.as_str()))
+                Ok(format!(
+                    "change egress policy of decoy {} to {}",
+                    d.id,
+                    d.egress.mode.as_str()
+                ))
             }
             ApprovalKind::TwinPolicy => {
-                let c: TwinChange = parse_change(change, "{\"twin_policy\": <twin qualification policy>}")?;
+                let c: TwinChange =
+                    parse_change(change, "{\"twin_policy\": <twin qualification policy>}")?;
                 if c.twin_policy == d.twin_policy {
-                    return Err(ApiError::new(ErrorCode::PolicyViolation).detail("the twin policy is unchanged"));
+                    return Err(ApiError::new(ErrorCode::PolicyViolation)
+                        .detail("the twin policy is unchanged"));
                 }
                 d.twin_policy = c.twin_policy;
                 Ok(format!("change twin policy of decoy {}", d.id))
@@ -569,7 +642,12 @@ impl DecoyChangeExecutor {
 }
 
 impl ApprovalExecutor for DecoyChangeExecutor {
-    fn prepare<'a>(&'a self, ctx: &'a Ctx, object_id: &'a str, change: &'a Value) -> BoxFuture<'a, Result<Prepared, ApiError>> {
+    fn prepare<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        object_id: &'a str,
+        change: &'a Value,
+    ) -> BoxFuture<'a, Result<Prepared, ApiError>> {
         Box::pin(async move {
             let v = crate::modules::shared::load::<Decoy>(ctx, object_id).await?;
             let mut d = v.value.spec.clone();
@@ -582,7 +660,11 @@ impl ApprovalExecutor for DecoyChangeExecutor {
         })
     }
 
-    fn execute<'a>(&'a self, ctx: &'a Ctx, req: &'a ApprovalRequest) -> BoxFuture<'a, Result<Value, ApiError>> {
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        req: &'a ApprovalRequest,
+    ) -> BoxFuture<'a, Result<Value, ApiError>> {
         Box::pin(async move {
             let repo = repo_of::<Decoy>(ctx)?;
             let cur = repo

@@ -1,0 +1,698 @@
+//! Fleet health: burn status of exposed decoys and the state of sensors and farm nodes, from
+//! the fleet stores and a telemetry snapshot (port [`FleetTelemetry`], fed by the metrics
+//! pipeline, the burn monitor and node reports), judged by thresholds from [`HealthPolicy`].
+
+use std::collections::BTreeMap;
+
+use axum::Json;
+use parking_lot::RwLock;
+use rsh_base::BoxFuture;
+use rsh_core::fleet::{Decoy, FarmNode, LifecycleState, NodeState, Sensor};
+use rsh_core::vocab::ExposureClass;
+use rsh_core::{DecoyId, Timestamp};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::model::Published;
+use super::state;
+use crate::app::Ctx;
+use crate::error::ApiError;
+use crate::macros::api_enum;
+use crate::modules::shared::repo_of;
+use crate::store::Repository;
+
+const SCAN: usize = 100_000;
+/// Most decoys and most nodes listed.
+pub const MAX_ROWS: usize = 1000;
+
+/// What the telemetry knows of one decoy over the last 24 hours.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecoyTelemetry {
+    /// Last session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_session_at: Option<Timestamp>,
+    /// Sessions.
+    #[serde(default)]
+    pub sessions_24h: u64,
+    /// Sessions from known scanners.
+    #[serde(default)]
+    pub scanner_sessions_24h: u64,
+    /// Degraded answers (misses answered by a class rule).
+    #[serde(default)]
+    pub degraded_answers_24h: u64,
+    /// Public tags calling the address a honeypot (search engine, source).
+    #[serde(default)]
+    pub honeypot_tags: Vec<String>,
+}
+
+/// What the telemetry knows of one node.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeTelemetry {
+    /// Last report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_report_at: Option<Timestamp>,
+    /// Desired-state generation the node applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_generation: Option<u64>,
+    /// Sessions in progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sessions: Option<u64>,
+    /// Last error the node reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A telemetry snapshot. Decoys are keyed by identifier, sensors by identifier, farm nodes by
+/// name.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetrySnapshot {
+    /// When it was taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_at: Option<Timestamp>,
+    /// Per decoy.
+    #[serde(default)]
+    pub decoys: BTreeMap<String, DecoyTelemetry>,
+    /// Per node.
+    #[serde(default)]
+    pub nodes: BTreeMap<String, NodeTelemetry>,
+}
+
+/// Source of fleet telemetry.
+pub trait FleetTelemetry: Send + Sync + 'static {
+    /// The latest snapshot.
+    fn snapshot(&self) -> BoxFuture<'_, Result<TelemetrySnapshot, ApiError>>;
+}
+
+/// In-memory [`FleetTelemetry`] (tests and development).
+#[derive(Default)]
+pub struct MemoryTelemetry {
+    snap: RwLock<TelemetrySnapshot>,
+}
+
+impl MemoryTelemetry {
+    /// Records a decoy's telemetry.
+    pub fn set_decoy(&self, id: &str, t: DecoyTelemetry) {
+        let mut s = self.snap.write();
+        if s.decoys.len() < SCAN || s.decoys.contains_key(id) {
+            s.decoys.insert(id.to_owned(), t);
+        }
+    }
+    /// Records a node's telemetry.
+    pub fn set_node(&self, id: &str, t: NodeTelemetry) {
+        let mut s = self.snap.write();
+        if s.nodes.len() < SCAN || s.nodes.contains_key(id) {
+            s.nodes.insert(id.to_owned(), t);
+        }
+    }
+    /// Sets the snapshot time.
+    pub fn set_taken_at(&self, at: Timestamp) {
+        self.snap.write().taken_at = Some(at);
+    }
+}
+
+impl FleetTelemetry for MemoryTelemetry {
+    fn snapshot(&self) -> BoxFuture<'_, Result<TelemetrySnapshot, ApiError>> {
+        Box::pin(async move { Ok(self.snap.read().clone()) })
+    }
+}
+
+/// Thresholds of the health view (deployment configuration, not attacker-visible).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HealthPolicy {
+    /// An exposed decoy with no session for this long is `quiet`.
+    pub silent_after_hours: u64,
+    /// Share of scanner sessions (per mille) from which a decoy is `suspected`.
+    pub scanner_only_share_permille: u64,
+    /// Sessions needed before the scanner share counts.
+    pub min_sessions_for_share: u64,
+    /// A node with no report for this long is `stale`.
+    pub node_stale_after_minutes: u64,
+}
+
+impl Default for HealthPolicy {
+    fn default() -> Self {
+        Self {
+            silent_after_hours: 24,
+            scanner_only_share_permille: 950,
+            min_sessions_for_share: 20,
+            node_stale_after_minutes: 10,
+        }
+    }
+}
+
+api_enum! {
+    /// Burn status of a decoy.
+    pub enum BurnStatus {
+        /// Marked burned, or tagged as a honeypot in public.
+        Burned => "burned",
+        /// Traffic dropped to scanners only.
+        Suspected => "suspected",
+        /// No session for a while.
+        Quiet => "quiet",
+        /// Nothing unusual.
+        Ok => "ok",
+        /// Not exposed (draft, approved, paused, retiring, retired).
+        NotExposed => "not_exposed",
+    }
+}
+
+api_enum! {
+    /// Health of a node.
+    pub enum NodeHealthStatus {
+        /// Down, or reporting an error.
+        Down => "down",
+        /// No recent report.
+        Stale => "stale",
+        /// Behind the published desired state.
+        Lagging => "lagging",
+        /// No telemetry.
+        Unknown => "unknown",
+        /// Healthy.
+        Ok => "ok",
+    }
+}
+
+api_enum! {
+    /// Kind of node.
+    pub enum NodeKind {
+        /// Sensor.
+        Sensor => "sensor",
+        /// Farm node.
+        FarmNode => "farm_node",
+    }
+}
+
+/// Health of one decoy.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct DecoyBurnHealth {
+    /// Decoy.
+    pub id: DecoyId,
+    /// Name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Lifecycle state.
+    pub lifecycle: LifecycleState,
+    /// Sensor group.
+    pub sensor_group: String,
+    /// Exposure.
+    pub exposure: ExposureClass,
+    /// Burn status.
+    pub burn: BurnStatus,
+    /// Why.
+    pub reasons: Vec<String>,
+    /// Telemetry (absent when none was reported).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<DecoyTelemetry>,
+}
+
+/// Health of one node.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct NodeHealth {
+    /// Kind.
+    pub kind: NodeKind,
+    /// Sensor identifier or farm node name.
+    pub id: String,
+    /// Name.
+    pub name: String,
+    /// Sensor group (sensors).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Declared state.
+    pub state: NodeState,
+    /// Health.
+    pub status: NodeHealthStatus,
+    /// Why.
+    pub reasons: Vec<String>,
+    /// Telemetry (absent when none was reported).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<NodeTelemetry>,
+}
+
+/// Counts.
+#[derive(Clone, Debug, Default, Serialize, JsonSchema)]
+pub struct HealthTotals {
+    /// Decoys (not retired).
+    pub decoys: u64,
+    /// Exposed decoys.
+    pub exposed: u64,
+    /// Burned.
+    pub burned: u64,
+    /// Suspected.
+    pub suspected: u64,
+    /// Quiet.
+    pub quiet: u64,
+    /// Nodes (not retired).
+    pub nodes: u64,
+    /// Nodes not `ok`.
+    pub nodes_degraded: u64,
+}
+
+/// Health and burn status of the fleet.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct FleetHealth {
+    /// When computed.
+    pub generated_at: Timestamp,
+    /// Published desired-state generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_generation: Option<u64>,
+    /// When the telemetry snapshot was taken.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry_at: Option<Timestamp>,
+    /// Thresholds applied.
+    pub policy: HealthPolicy,
+    /// Counts (over everything, not only the rows listed).
+    pub totals: HealthTotals,
+    /// Decoys, worst first (at most 1000).
+    pub decoys: Vec<DecoyBurnHealth>,
+    /// Nodes, worst first (at most 1000).
+    pub nodes: Vec<NodeHealth>,
+    /// Rows were left out past the limits.
+    pub truncated: bool,
+}
+
+/// Burn status of `d`.
+pub fn burn_of(
+    d: &Decoy,
+    t: Option<&DecoyTelemetry>,
+    p: &HealthPolicy,
+    now: Timestamp,
+) -> (BurnStatus, Vec<String>) {
+    if !d.lifecycle.is_exposed() {
+        return (BurnStatus::NotExposed, Vec::new());
+    }
+    let mut reasons = Vec::new();
+    if d.lifecycle == LifecycleState::Burned {
+        reasons.push("marked burned".to_owned());
+    }
+    let tags = t.map(|t| t.honeypot_tags.as_slice()).unwrap_or_default();
+    if !tags.is_empty() {
+        let shown: Vec<String> = tags
+            .iter()
+            .take(5)
+            .map(|s| crate::error::clip(s, 80))
+            .collect();
+        reasons.push(format!("tagged as a honeypot: {}", shown.join(", ")));
+    }
+    if !reasons.is_empty() {
+        return (BurnStatus::Burned, reasons);
+    }
+    if let Some(t) = t
+        && t.sessions_24h >= p.min_sessions_for_share.max(1)
+    {
+        let share = t
+            .scanner_sessions_24h
+            .min(t.sessions_24h)
+            .saturating_mul(1000)
+            / t.sessions_24h;
+        if share >= p.scanner_only_share_permille {
+            let mut r = vec![format!(
+                "scanner traffic only ({share}‰ of {} sessions)",
+                t.sessions_24h
+            )];
+            if t.degraded_answers_24h > 0 {
+                r.push(format!("{} degraded answers", t.degraded_answers_24h));
+            }
+            return (BurnStatus::Suspected, r);
+        }
+    }
+    let silent = p.silent_after_hours.saturating_mul(3600);
+    let last = t.and_then(|t| t.last_session_at);
+    let quiet = match last {
+        None => true,
+        Some(l) => {
+            let age = now.unix_seconds().saturating_sub(l.unix_seconds());
+            u64::try_from(age.max(0)).unwrap_or(0) >= silent
+        }
+    };
+    if quiet {
+        return (
+            BurnStatus::Quiet,
+            vec![format!(
+                "no session for {} hours or more",
+                p.silent_after_hours
+            )],
+        );
+    }
+    (BurnStatus::Ok, Vec::new())
+}
+
+/// Health of a node.
+pub fn node_status(
+    state: NodeState,
+    t: Option<&NodeTelemetry>,
+    published: Option<u64>,
+    p: &HealthPolicy,
+    now: Timestamp,
+) -> (NodeHealthStatus, Vec<String>) {
+    if state == NodeState::Down {
+        return (NodeHealthStatus::Down, vec!["declared down".to_owned()]);
+    }
+    let Some(t) = t else {
+        return (NodeHealthStatus::Unknown, vec!["no telemetry".to_owned()]);
+    };
+    if let Some(e) = &t.error {
+        return (
+            NodeHealthStatus::Down,
+            vec![format!("error: {}", crate::error::clip(e, 200))],
+        );
+    }
+    let stale = match t.last_report_at {
+        None => true,
+        Some(l) => {
+            let age = now.unix_seconds().saturating_sub(l.unix_seconds());
+            u64::try_from(age.max(0)).unwrap_or(0) >= p.node_stale_after_minutes.saturating_mul(60)
+        }
+    };
+    if stale {
+        return (
+            NodeHealthStatus::Stale,
+            vec![format!(
+                "no report for {} minutes or more",
+                p.node_stale_after_minutes
+            )],
+        );
+    }
+    if let Some(g) = published
+        && t.applied_generation.is_none_or(|a| a < g)
+    {
+        return (
+            NodeHealthStatus::Lagging,
+            vec![format!(
+                "applied generation {} of {g}",
+                t.applied_generation
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| "none".into())
+            )],
+        );
+    }
+    (NodeHealthStatus::Ok, Vec::new())
+}
+
+fn burn_rank(b: BurnStatus) -> u8 {
+    match b {
+        BurnStatus::Burned => 0,
+        BurnStatus::Suspected => 1,
+        BurnStatus::Quiet => 2,
+        BurnStatus::Ok => 3,
+        BurnStatus::NotExposed => 4,
+    }
+}
+
+fn node_rank(s: NodeHealthStatus) -> u8 {
+    match s {
+        NodeHealthStatus::Down => 0,
+        NodeHealthStatus::Stale => 1,
+        NodeHealthStatus::Lagging => 2,
+        NodeHealthStatus::Unknown => 3,
+        NodeHealthStatus::Ok => 4,
+    }
+}
+
+/// `GET /api/v1/fleet/health`.
+pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
+    let now = ctx.now();
+    let policy = ctx.port::<HealthPolicy>()?.as_ref().clone();
+    let snap = ctx.port::<dyn FleetTelemetry>()?.snapshot().await?;
+    let published = ctx
+        .port::<dyn Repository<Published>>()?
+        .get(state::DESIRED_KEY)
+        .await?
+        .map(|p| p.value.generation);
+    let mut totals = HealthTotals::default();
+    let mut decoys = Vec::new();
+    for (_, v) in repo_of::<Decoy>(&ctx)?.scan(SCAN).await? {
+        let d = v.value.spec;
+        if d.lifecycle == LifecycleState::Retired {
+            continue;
+        }
+        let t = snap.decoys.get(&d.id.to_string());
+        let (burn, reasons) = burn_of(&d, t, &policy, now);
+        totals.decoys = totals.decoys.saturating_add(1);
+        if d.lifecycle.is_exposed() {
+            totals.exposed = totals.exposed.saturating_add(1);
+        }
+        match burn {
+            BurnStatus::Burned => totals.burned = totals.burned.saturating_add(1),
+            BurnStatus::Suspected => totals.suspected = totals.suspected.saturating_add(1),
+            BurnStatus::Quiet => totals.quiet = totals.quiet.saturating_add(1),
+            _ => {}
+        }
+        decoys.push(DecoyBurnHealth {
+            id: d.id,
+            name: d.name.clone(),
+            lifecycle: d.lifecycle,
+            sensor_group: d.sensor_group.clone(),
+            exposure: d.exposure,
+            burn,
+            reasons,
+            telemetry: t.cloned(),
+        });
+    }
+    let mut nodes = Vec::new();
+    for (_, v) in repo_of::<Sensor>(&ctx)?.scan(SCAN).await? {
+        let s = v.value.spec;
+        if s.state == NodeState::Retired {
+            continue;
+        }
+        let id = s.id.to_string();
+        let t = snap.nodes.get(&id);
+        let (status, reasons) = node_status(s.state, t, published, &policy, now);
+        nodes.push(NodeHealth {
+            kind: NodeKind::Sensor,
+            id,
+            name: s.name.clone(),
+            group: Some(s.group.clone()),
+            state: s.state,
+            status,
+            reasons,
+            telemetry: t.cloned(),
+        });
+    }
+    for (_, v) in repo_of::<FarmNode>(&ctx)?.scan(SCAN).await? {
+        let n = v.value.spec;
+        if n.state == NodeState::Retired {
+            continue;
+        }
+        let t = snap.nodes.get(&n.name);
+        let (status, reasons) = node_status(n.state, t, published, &policy, now);
+        nodes.push(NodeHealth {
+            kind: NodeKind::FarmNode,
+            id: n.name.clone(),
+            name: n.name.clone(),
+            group: None,
+            state: n.state,
+            status,
+            reasons,
+            telemetry: t.cloned(),
+        });
+    }
+    totals.nodes = u64::try_from(nodes.len()).unwrap_or(u64::MAX);
+    totals.nodes_degraded = u64::try_from(
+        nodes
+            .iter()
+            .filter(|n| n.status != NodeHealthStatus::Ok)
+            .count(),
+    )
+    .unwrap_or(u64::MAX);
+    decoys.sort_by(|a, b| {
+        burn_rank(a.burn)
+            .cmp(&burn_rank(b.burn))
+            .then_with(|| a.id.to_string().cmp(&b.id.to_string()))
+    });
+    nodes.sort_by(|a, b| {
+        node_rank(a.status)
+            .cmp(&node_rank(b.status))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let truncated = decoys.len() > MAX_ROWS || nodes.len() > MAX_ROWS;
+    decoys.truncate(MAX_ROWS);
+    nodes.truncate(MAX_ROWS);
+    Ok(Json(FleetHealth {
+        generated_at: now,
+        published_generation: published,
+        telemetry_at: snap.taken_at,
+        policy,
+        totals,
+        decoys,
+        nodes,
+        truncated,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsh_core::fleet::{EgressPolicy, TwinQualificationPolicy};
+
+    fn at(s: i64) -> Timestamp {
+        Timestamp::from_unix_seconds(s).unwrap()
+    }
+
+    fn decoy(l: LifecycleState) -> Decoy {
+        Decoy {
+            id: DecoyId::generate(&rsh_base::TestEnv::new(1_767_225_600, 1)),
+            name: None,
+            persona: rsh_core::PersonaId::generate(&rsh_base::TestEnv::new(1_767_225_600, 2)),
+            profiles: Vec::new(),
+            addresses: Vec::new(),
+            sensor_group: "eu".into(),
+            exposure: ExposureClass::Internal,
+            twin_policy: TwinQualificationPolicy::default(),
+            egress: EgressPolicy::default(),
+            lifecycle: l,
+            approvals: Vec::new(),
+            labels: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn burn_rules() {
+        let p = HealthPolicy::default();
+        let now = at(1_000_000);
+        let active = decoy(LifecycleState::Active);
+        assert_eq!(
+            burn_of(&decoy(LifecycleState::Draft), None, &p, now).0,
+            BurnStatus::NotExposed
+        );
+        assert_eq!(
+            burn_of(&decoy(LifecycleState::Burned), None, &p, now).0,
+            BurnStatus::Burned
+        );
+        assert_eq!(burn_of(&active, None, &p, now).0, BurnStatus::Quiet);
+        let t = |sessions, scanners, last: i64, tags: &[&str]| DecoyTelemetry {
+            last_session_at: Some(at(last)),
+            sessions_24h: sessions,
+            scanner_sessions_24h: scanners,
+            degraded_answers_24h: 0,
+            honeypot_tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        assert_eq!(
+            burn_of(&active, Some(&t(10, 0, 999_000, &["x"])), &p, now).0,
+            BurnStatus::Burned
+        );
+        assert_eq!(
+            burn_of(&active, Some(&t(100, 95, 999_000, &[])), &p, now).0,
+            BurnStatus::Suspected
+        );
+        assert_eq!(
+            burn_of(&active, Some(&t(100, 94, 999_000, &[])), &p, now).0,
+            BurnStatus::Ok
+        );
+        // Too few sessions for the share to count; scanner counts above sessions are clamped.
+        assert_eq!(
+            burn_of(&active, Some(&t(5, 500, 999_000, &[])), &p, now).0,
+            BurnStatus::Ok
+        );
+        assert_eq!(
+            burn_of(&active, Some(&t(100, u64::MAX, 999_000, &[])), &p, now).0,
+            BurnStatus::Suspected
+        );
+        assert_eq!(
+            burn_of(&active, Some(&t(100, 0, 1_000_000 - 86_400, &[])), &p, now).0,
+            BurnStatus::Quiet
+        );
+        // A session time in the future (clock skew) is not quiet.
+        assert_eq!(
+            burn_of(&active, Some(&t(100, 0, 2_000_000, &[])), &p, now).0,
+            BurnStatus::Ok
+        );
+        let zero = HealthPolicy {
+            min_sessions_for_share: 0,
+            ..HealthPolicy::default()
+        };
+        assert_eq!(
+            burn_of(&active, Some(&t(0, 0, 999_000, &[])), &zero, now).0,
+            BurnStatus::Ok
+        );
+    }
+
+    #[test]
+    fn node_rules() {
+        let p = HealthPolicy::default();
+        let now = at(1_000_000);
+        let t = |last: i64, applied: Option<u64>, error: Option<&str>| NodeTelemetry {
+            last_report_at: Some(at(last)),
+            applied_generation: applied,
+            active_sessions: None,
+            error: error.map(str::to_owned),
+        };
+        assert_eq!(
+            node_status(NodeState::Down, None, None, &p, now).0,
+            NodeHealthStatus::Down
+        );
+        assert_eq!(
+            node_status(NodeState::Active, None, None, &p, now).0,
+            NodeHealthStatus::Unknown
+        );
+        assert_eq!(
+            node_status(
+                NodeState::Active,
+                Some(&t(999_990, Some(3), Some("disk"))),
+                Some(3),
+                &p,
+                now
+            )
+            .0,
+            NodeHealthStatus::Down
+        );
+        assert_eq!(
+            node_status(
+                NodeState::Active,
+                Some(&t(999_000, Some(3), None)),
+                Some(3),
+                &p,
+                now
+            )
+            .0,
+            NodeHealthStatus::Stale
+        );
+        assert_eq!(
+            node_status(
+                NodeState::Active,
+                Some(&t(999_990, Some(2), None)),
+                Some(3),
+                &p,
+                now
+            )
+            .0,
+            NodeHealthStatus::Lagging
+        );
+        assert_eq!(
+            node_status(
+                NodeState::Active,
+                Some(&t(999_990, None, None)),
+                Some(3),
+                &p,
+                now
+            )
+            .0,
+            NodeHealthStatus::Lagging
+        );
+        assert_eq!(
+            node_status(
+                NodeState::Active,
+                Some(&t(999_990, None, None)),
+                None,
+                &p,
+                now
+            )
+            .0,
+            NodeHealthStatus::Ok
+        );
+        assert_eq!(
+            node_status(
+                NodeState::Active,
+                Some(&t(999_990, Some(3), None)),
+                Some(3),
+                &p,
+                now
+            )
+            .0,
+            NodeHealthStatus::Ok
+        );
+    }
+}

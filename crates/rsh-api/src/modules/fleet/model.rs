@@ -5,10 +5,12 @@ use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
 use rsh_base::{BoxFuture, Env};
-use rsh_core::fleet::signing::{SignedDocument, SigningError, generate_signing_key, key_id_for, sign};
+use rsh_core::fleet::signing::{
+    SignedDocument, SigningError, generate_signing_key, key_id_for, sign,
+};
 use rsh_core::fleet::{Decoy, FarmNode, LifecycleState, Sensor, TwinPoolSpec};
-use rsh_core::vocab::ExposureClass;
 use rsh_core::persona::Persona;
+use rsh_core::vocab::ExposureClass;
 use rsh_core::{PersonaId, ProfileRef, Sha256Digest, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -46,15 +48,37 @@ impl Resource for Decoy {
                     .text("name", "/spec/name", "Name.")
                     .sortable()
                     .keyword("persona", "/spec/persona", "Persona identifier.")
-                    .keyword("profile", "/spec/profiles/*/profile", "Bound profile `name@version`.")
-                    .keyword("protocol", "/spec/profiles/*/surfaces/*/protocol", "Protocol of a surface.")
-                    .number("port", "/spec/profiles/*/surfaces/*/port", "Port of a surface.")
+                    .keyword(
+                        "profile",
+                        "/spec/profiles/*/profile",
+                        "Bound profile `name@version`.",
+                    )
+                    .keyword(
+                        "protocol",
+                        "/spec/profiles/*/surfaces/*/protocol",
+                        "Protocol of a surface.",
+                    )
+                    .number(
+                        "port",
+                        "/spec/profiles/*/surfaces/*/port",
+                        "Port of a surface.",
+                    )
                     .ip("address", "/spec/addresses", "Address.")
                     .keyword("sensor_group", "/spec/sensor_group", "Sensor group.")
                     .sortable()
-                    .enumeration("exposure", "/spec/exposure", "Exposure class.", crate::enum_values!(ExposureClass))
+                    .enumeration(
+                        "exposure",
+                        "/spec/exposure",
+                        "Exposure class.",
+                        crate::enum_values!(ExposureClass),
+                    )
                     .sortable()
-                    .enumeration("lifecycle", "/spec/lifecycle", "Lifecycle state.", crate::enum_values!(LifecycleState))
+                    .enumeration(
+                        "lifecycle",
+                        "/spec/lifecycle",
+                        "Lifecycle state.",
+                        crate::enum_values!(LifecycleState),
+                    )
                     .sortable()
                     .keyword("label", "/spec/labels/*", "Label value."),
             )
@@ -68,13 +92,25 @@ impl Resource for Decoy {
     fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
         let mut problems = Vec::new();
         if self.name.as_ref().is_some_and(|n| n.chars().count() > 200) {
-            problems.push(FieldProblem::new(Location::Body, "name", "at most 200 characters"));
+            problems.push(FieldProblem::new(
+                Location::Body,
+                "name",
+                "at most 200 characters",
+            ));
         }
         if self.addresses.len() > 256 {
-            problems.push(FieldProblem::new(Location::Body, "addresses", "at most 256 addresses"));
+            problems.push(FieldProblem::new(
+                Location::Body,
+                "addresses",
+                "at most 256 addresses",
+            ));
         }
         if self.labels.len() > 64 {
-            problems.push(FieldProblem::new(Location::Body, "labels", "at most 64 labels"));
+            problems.push(FieldProblem::new(
+                Location::Body,
+                "labels",
+                "at most 64 labels",
+            ));
         }
         if problems.is_empty() {
             Ok(())
@@ -102,7 +138,12 @@ impl Resource for Sensor {
                     .keyword("provider", "/spec/provider", "Hosting provider.")
                     .keyword("region", "/spec/region", "Region.")
                     .ip("address", "/spec/addresses", "Owned address.")
-                    .enumeration("state", "/spec/state", "State.", crate::enum_values!(rsh_core::fleet::NodeState))
+                    .enumeration(
+                        "state",
+                        "/spec/state",
+                        "State.",
+                        crate::enum_values!(rsh_core::fleet::NodeState),
+                    )
                     .sortable(),
             )
             .free_text("/spec/name")
@@ -125,7 +166,12 @@ impl Resource for FarmNode {
                     .sortable()
                     .keyword("region", "/spec/region", "Region.")
                     .number("max_sessions", "/spec/max_sessions", "Concurrent sessions.")
-                    .enumeration("state", "/spec/state", "State.", crate::enum_values!(rsh_core::fleet::NodeState))
+                    .enumeration(
+                        "state",
+                        "/spec/state",
+                        "State.",
+                        crate::enum_values!(rsh_core::fleet::NodeState),
+                    )
                     .sortable(),
             )
             .free_text("/spec/name")
@@ -168,11 +214,16 @@ impl Resource for TwinPoolSpec {
 /// Names used as keys: 1–64 characters of `[A-Za-z0-9._-]`.
 pub fn name_ok(name: &str) -> Result<(), ApiError> {
     let ok = (1..=64).contains(&name.len())
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
     if ok {
         Ok(())
     } else {
-        Err(ApiError::invalid_field("name", "1–64 characters of letters, digits, `.`, `_`, `-`"))
+        Err(ApiError::invalid_field(
+            "name",
+            "1–64 characters of letters, digits, `.`, `_`, `-`",
+        ))
     }
 }
 
@@ -234,7 +285,10 @@ impl Resource for Persona {
     fn before_delete<'a>(ctx: &'a Ctx, key: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
         Box::pin(async move {
             let decoys = repo_of::<Decoy>(ctx)?.scan(100_000).await?;
-            if decoys.iter().any(|(_, d)| d.value.spec.persona.to_string() == key) {
+            if decoys
+                .iter()
+                .any(|(_, d)| d.value.spec.persona.to_string() == key)
+            {
                 return Err(ApiError::new(ErrorCode::InUse).detail("a decoy uses this persona"));
             }
             Ok(())
@@ -285,7 +339,12 @@ impl Resource for ProfileVersion {
                 FieldSet::builder("/spec/profile")
                     .keyword("profile", "/spec/profile", "`name@version`.")
                     .sortable()
-                    .enumeration("channel", "/spec/channel", "Release channel.", crate::enum_values!(ReleaseChannel))
+                    .enumeration(
+                        "channel",
+                        "/spec/channel",
+                        "Release channel.",
+                        crate::enum_values!(ReleaseChannel),
+                    )
                     .sortable()
                     .keyword("bundle_sha256", "/spec/bundle_sha256", "Bundle digest.")
                     .keyword("signed_by", "/spec/signed_by", "Signing key."),
@@ -296,7 +355,11 @@ impl Resource for ProfileVersion {
         &SET
     }
     fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
-        if self.notes.as_ref().is_some_and(|n| n.chars().count() > 2000) {
+        if self
+            .notes
+            .as_ref()
+            .is_some_and(|n| n.chars().count() > 2000)
+        {
             return Err(ApiError::invalid_field("notes", "at most 2000 characters"));
         }
         Ok(())
@@ -312,10 +375,16 @@ impl Resource for ProfileVersion {
         Box::pin(async move {
             let decoys = repo_of::<Decoy>(ctx)?.scan(100_000).await?;
             let used = decoys.iter().any(|(_, d)| {
-                d.value.spec.profiles.iter().any(|b| b.profile.to_string() == key)
+                d.value
+                    .spec
+                    .profiles
+                    .iter()
+                    .any(|b| b.profile.to_string() == key)
             });
             if used {
-                return Err(ApiError::new(ErrorCode::InUse).detail("a decoy uses this profile version"));
+                return Err(
+                    ApiError::new(ErrorCode::InUse).detail("a decoy uses this profile version")
+                );
             }
             Ok(())
         })
@@ -387,10 +456,20 @@ pub fn kill_switch_fields() -> &'static FieldSet {
     static SET: LazyLock<FieldSet> = LazyLock::new(|| {
         FieldSet::builder("/id")
             .keyword("id", "/id", "Identifier.")
-            .enumeration("scope", "/scope", "Scope.", crate::enum_values!(KillSwitchScope))
+            .enumeration(
+                "scope",
+                "/scope",
+                "Scope.",
+                crate::enum_values!(KillSwitchScope),
+            )
             .sortable()
             .keyword("target", "/target", "Target.")
-            .enumeration("state", "/state", "State.", crate::enum_values!(KillSwitchState))
+            .enumeration(
+                "state",
+                "/state",
+                "State.",
+                crate::enum_values!(KillSwitchState),
+            )
             .sortable()
             .keyword("engaged_by", "/engaged_by", "Who engaged it.")
             .date("engaged_at", "/engaged_at", "When.")
@@ -428,7 +507,11 @@ pub trait Signer: Send + Sync + 'static {
     /// Identifier of the signing key (nodes pin it).
     fn key_id(&self) -> String;
     /// Signs `payload` as a `kind` document.
-    fn sign<'a>(&'a self, kind: &'a str, payload: &'a Value) -> BoxFuture<'a, Result<SignedDocument, SignError>>;
+    fn sign<'a>(
+        &'a self,
+        kind: &'a str,
+        payload: &'a Value,
+    ) -> BoxFuture<'a, Result<SignedDocument, SignError>>;
 }
 
 /// [`Signer`] holding an Ed25519 key in memory (development and tests).
@@ -455,9 +538,14 @@ impl Signer for LocalSigner {
     fn key_id(&self) -> String {
         self.key_id.clone()
     }
-    fn sign<'a>(&'a self, kind: &'a str, payload: &'a Value) -> BoxFuture<'a, Result<SignedDocument, SignError>> {
+    fn sign<'a>(
+        &'a self,
+        kind: &'a str,
+        payload: &'a Value,
+    ) -> BoxFuture<'a, Result<SignedDocument, SignError>> {
         Box::pin(async move {
-            sign(payload, kind, &self.key, &self.key_id).map_err(|e: SigningError| SignError(e.to_string()))
+            sign(payload, kind, &self.key, &self.key_id)
+                .map_err(|e: SigningError| SignError(e.to_string()))
         })
     }
 }
