@@ -1,0 +1,165 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative recorded-exchange descriptor with invented values. It exercises every matching
+# rule kind, substitutions, multiple result sets, notices, recorded errors, COPY in both
+# directions, extended-query parameter conditions and fast-path function results.
+format: rsh-pg-exchanges/1
+default_param_type: 25
+max_rows: 1000
+
+session:
+  set_tag: SET
+  reset_tag: RESET
+  show: { type_oid: 25, type_size: -1, type_modifier: -1, tag: SHOW }
+  transactions:
+    - { words: [begin], kind: begin, tag: BEGIN }
+    - { words: [start, transaction], kind: begin, tag: START TRANSACTION }
+    - { words: [commit], kind: commit, tag: COMMIT }
+    - { words: [end], kind: commit, tag: COMMIT }
+    - { words: [rollback], kind: rollback, tag: ROLLBACK }
+    - { words: [abort], kind: rollback, tag: ROLLBACK }
+  commit_in_failed_tag: ROLLBACK
+  begin_in_block_notice:
+    fields: [[S, WARNING], [V, WARNING], [C, "25001"], [M, "example: already in a block"]]
+  no_transaction_notice:
+    fields: [[S, WARNING], [V, WARNING], [C, "25P01"], [M, "example: no block open"]]
+
+exchanges:
+  - id: version
+    match: { normalized: "select version()" }
+    results:
+      - columns: [{ name: version, type_oid: 25, type_size: -1 }]
+        rows: [[{ template: "ExampleSQL {fact.version} on {fact.platform}" }]]
+        tag: "SELECT {rows}"
+
+  - id: select-one-exact
+    match: { exact: "SELECT 1" }
+    results:
+      - columns: [{ name: "?column?", type_oid: 23, type_size: 4 }]
+        rows: [["1"]]
+        tag: SELECT 1
+
+  - id: whoami
+    match: { normalized_literals: "select current_user, ?" }
+    results:
+      - columns:
+          - { name: current_user, type_oid: 19, type_size: 64 }
+          - { name: "?column?", type_oid: 23, type_size: 4 }
+        rows: [[{ template: "{session.user}" }, "7"]]
+        tag: SELECT 1
+
+  - id: pid-and-time
+    match: { exact: "select pg_backend_pid(), now()" }
+    results:
+      - columns:
+          - { name: pg_backend_pid, type_oid: 23, type_size: 4 }
+          - { name: now, type_oid: 1184, type_size: 8 }
+        rows: [[{ template: "{conn.pid}" }, { template: "{now:[year]-[month]-[day] [hour]:[minute]:[second]}+00" }]]
+        tag: SELECT 1
+
+  - id: catalog-prefix
+    match: { prefix: "select datname from pg_database" }
+    results:
+      - columns: [{ name: datname, table_oid: 1262, column: 2, type_oid: 19, type_size: 64 }]
+        rows: [[postgres], [appdb], [null]]
+        tag: SELECT 3
+
+  - id: missing-table
+    match: { pattern: "^select \\* from (secrets|vault)$" }
+    results:
+      - error:
+          fields: [[S, ERROR], [V, ERROR], [C, "42P01"], [M, "example: no relation \"{match.1}\""], [P, "15"]]
+
+  - id: two-results
+    match: { exact: "select 1; select 2" }
+    results:
+      - columns: [{ name: a, type_oid: 23, type_size: 4 }]
+        rows: [["1"]]
+        tag: SELECT 1
+      - columns: [{ name: b, type_oid: 23, type_size: 4 }]
+        rows: [["2"]]
+        tag: SELECT 1
+
+  - id: noisy
+    match: { normalized: "vacuum" }
+    results:
+      - notices:
+          - fields: [[S, NOTICE], [V, NOTICE], [C, "00000"], [M, "example: nothing to do"]]
+        tag: VACUUM
+
+  - id: many-rows
+    match: { normalized: "select n from series" }
+    results:
+      - columns: [{ name: n, type_oid: 23, type_size: 4 }]
+        rows: [["1"], ["2"], ["3"], ["4"], ["5"]]
+        tag: SELECT 5
+
+  - id: lookup-alice
+    match: { normalized: "select id from accounts where name = $1" }
+    when: { params: ["alice"] }
+    param_types: [25]
+    results:
+      - columns: [{ name: id, type_oid: 23, type_size: 4 }]
+        rows: [["41"]]
+        tag: SELECT 1
+
+  - id: blob
+    match: { normalized: "select blob from files" }
+    results:
+      - columns: [{ name: blob, type_oid: 17, type_size: -1 }]
+        rows: [[{ text: "\\x0102", binary_hex: "0102" }]]
+        tag: SELECT 1
+
+  - id: unconvertible
+    match: { normalized: "select amount from ledger" }
+    results:
+      - columns: [{ name: amount, type_oid: 1700, type_size: -1 }]
+        rows: [["12.50"]]
+        tag: SELECT 1
+
+  - id: copy-in
+    match: { prefix: "copy loot from stdin" }
+    results:
+      - copy_in: { format: 0, columns: [0, 0], tag_prefix: "COPY " }
+
+  - id: copy-out
+    match: { normalized: "copy accounts to stdout" }
+    results:
+      - copy_out:
+          format: 0
+          columns: [0, 0]
+          data: ["1\talice\n", "2\tbob\n"]
+          tag: COPY 2
+
+  - id: create-table
+    match: { prefix: "create table" }
+    results:
+      - tag: CREATE TABLE
+
+  - id: drop-table
+    match: { prefix: "drop table" }
+    results:
+      - tag: DROP TABLE
+
+  - id: insert
+    match: { prefix: "insert into" }
+    results:
+      - tag: INSERT 0 1
+
+  - id: rollback-allowed-when-failed
+    match: { normalized: "select 'still here'" }
+    when: { transaction: [failed] }
+    results:
+      - columns: [{ name: "?column?", type_oid: 25, type_size: -1 }]
+        rows: [["still here"]]
+        tag: SELECT 1
+
+  - id: fatal-recorded
+    match: { normalized: "select pg_terminate_backend(pg_backend_pid())" }
+    results:
+      - error:
+          fields: [[S, FATAL], [V, FATAL], [C, "57P01"], [M, "example: terminated"]]
+
+functions:
+  - { oid: 1299, result: { template: "{now:[year]}" } }
+  - { oid: 952, result: { hex: "00000001" } }

@@ -1,0 +1,181 @@
+# HEURISTICS — statement classification hints for telemetry, not captured from a reference
+# system and not a product profile. A class is a hint for an analyst, never a verdict.
+# Format: rsh-sql-heuristics/1 (see src/classify.rs). Every matching rule adds its class.
+format: rsh-sql-heuristics/1
+dialect: postgres
+min_embedded_binary: 64
+decoders:
+  - { call: decode, encoding_arg: 2 }
+  - { call: convert_from, encoding: hex }
+rules:
+  # --- reconnaissance -----------------------------------------------------------------------
+  - id: version-function
+    class: version_read
+    when: { call: [version] }
+  - id: version-setting
+    class: version_read
+    when:
+      any:
+        - { word: [server_version, server_version_num] }
+        - { call: [pg_postmaster_start_time, inet_server_addr, inet_server_port] }
+  - id: catalog-schemas
+    class: catalog_read
+    when: { word: [pg_catalog, information_schema] }
+  - id: catalog-tables
+    class: catalog_read
+    when:
+      word: [pg_class, pg_namespace, pg_proc, pg_settings, pg_stat_activity, pg_extension,
+             pg_available_extensions, pg_file_settings, pg_hba_file_rules, pg_ls_dir]
+  - id: users
+    class: user_enumeration
+    when:
+      any:
+        - { word: [pg_shadow, pg_authid, pg_user, pg_roles, usename, rolname, pg_auth_members] }
+        - { call: [current_user, session_user] }
+        - { seq: [select, current_user] }
+        - { seq: [select, session_user] }
+        - { seq: [select, user] }
+  - id: password-hashes
+    class: user_enumeration
+    when: { word: [passwd, rolpassword] }
+  - id: privileges
+    class: privilege_enumeration
+    when:
+      any:
+        - { word: [rolsuper, usesuper, rolcreaterole, rolcreatedb, usecreatedb, table_privileges,
+                   role_table_grants, column_privileges, is_superuser] }
+        - { call: [has_table_privilege, has_database_privilege, has_schema_privilege,
+                   has_function_privilege, pg_has_role] }
+  - id: schemas
+    class: schema_enumeration
+    when:
+      any:
+        - { word: [pg_database, pg_tables, pg_views, schemata, tables, columns, datname, relname,
+                   pg_attribute, pg_namespace] }
+        - { call: [current_database, current_schema, current_schemas] }
+  # --- data ---------------------------------------------------------------------------------
+  - id: select-star-unrestricted
+    class: bulk_read
+    when:
+      all:
+        - { first: [select] }
+        - { seq: [select, "*", from] }
+        - { not: { word: [where, limit, fetch] } }
+  - id: copy-to-stdout
+    class: bulk_read
+    when: { seq: [copy, "...", to, stdout] }
+  - id: writes
+    class: data_write
+    when:
+      any:
+        - { first: [insert] }
+        - { first: [update] }
+        - { first: [merge] }
+  - id: drops
+    class: destructive
+    when:
+      any:
+        - { first: [drop] }
+        - { first: [truncate] }
+        - { all: [ { first: [delete] }, { not: { word: [where] } } ] }
+  # --- host interaction ---------------------------------------------------------------------
+  - id: read-file-functions
+    class: file_read
+    when:
+      call: [pg_read_file, pg_read_binary_file, pg_ls_dir, pg_stat_file, lo_import,
+             pg_ls_logdir, pg_ls_waldir, pg_ls_tmpdir, pg_ls_archive_statusdir]
+  - id: copy-from-file
+    class: file_read
+    when: { seq: [copy, "...", from, $string] }
+  - id: write-file-functions
+    class: file_write
+    when: { call: [lo_export, pg_file_write, pg_file_rename, pg_file_unlink] }
+  - id: copy-to-file
+    class: file_write
+    when: { seq: [copy, "...", to, $string] }
+  - id: copy-program
+    class: command_execution
+    when: { seq: [copy, "...", program, $string] }
+  - id: untrusted-languages
+    class: command_execution
+    when:
+      all:
+        - { seq: [create, "...", function] }
+        - { word: [plpython3u, plpythonu, plperlu, pltclu, plsh] }
+  - id: system-function
+    class: command_execution
+    when: { call: [system, sys_exec, sys_eval, pg_exec] }
+  - id: c-function
+    class: binary_function_creation
+    when:
+      all:
+        - { seq: [create, "...", function] }
+        - any:
+            - { seq: [language, c] }
+            - { seq: [as, $string, ",", $string] }
+  - id: large-object-binary
+    class: binary_function_creation
+    when: { call: [lo_from_bytea, lo_put, lowrite] }
+  - id: extensions
+    class: extension_creation
+    when:
+      any:
+        - { seq: [create, extension] }
+        - { seq: [create, or, replace, language] }
+        - { seq: [create, language] }
+        - { seq: [load, $string] }
+  - id: outbound
+    class: outbound_connection
+    when:
+      any:
+        - { call: [dblink, dblink_connect, dblink_exec, dblink_send_query] }
+        - { seq: [create, server] }
+        - { seq: [create, user, mapping] }
+        - { seq: [create, subscription] }
+  # --- persistence and destruction ----------------------------------------------------------
+  - id: credentials
+    class: credential_change
+    when:
+      any:
+        - { seq: [create, role] }
+        - { seq: [create, user] }
+        - { seq: [alter, role] }
+        - { seq: [alter, user] }
+        - { first: [grant] }
+  - id: configuration
+    class: configuration_change
+    when:
+      any:
+        - { seq: [alter, system] }
+        - { call: [pg_reload_conf, set_config] }
+  - id: timing
+    class: timing_probe
+    when: { call: [pg_sleep, pg_sleep_for, pg_sleep_until] }
+  - id: transactions
+    class: transaction_control
+    when:
+      any:
+        - { first: [begin] }
+        - { first: [start, transaction] }
+        - { first: [commit] }
+        - { first: [rollback] }
+        - { first: [end] }
+        - { first: [abort] }
+  - id: session-settings
+    class: session_control
+    when:
+      any:
+        - { first: [set] }
+        - { first: [reset] }
+        - { first: [show] }
+  - id: ransom-note
+    class: ransom_note
+    when:
+      all:
+        - { after: [destructive] }
+        - any:
+            - { first: [create, table] }
+            - { first: [insert] }
+        - any:
+            - { literal: "(?i)(bitcoin|\\bbtc\\b|monero|\\bxmr\\b|ransom|recover|restore|backup|decrypt|e-?mail|contact|pay|wallet|leaked|deleted)" }
+            - { word: [readme, warning, recover, recovery, readme_to_recover, how_to_restore] }
