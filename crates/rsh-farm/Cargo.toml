@@ -1,13 +1,66 @@
 [package]
 name = "rsh-farm"
-description = "RSHoney: rsh-farm"
+description = "RSHoney: the farm node, the process that is the decoys (desired state, listeners, session pipeline, services, twins, safety)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "rsh-farm"
+path = "src/main.rs"
+
 [dependencies]
+rsh-base = { workspace = true }
+rsh-core = { workspace = true }
+rsh-tls = { workspace = true }
+rsh-http = { workspace = true }
+rsh-http2 = { workspace = true }
+rsh-profile = { workspace = true }
+rsh-script = { workspace = true }
+rsh-recorder = { workspace = true }
+rsh-bus = { workspace = true }
+rsh-twin = { workspace = true }
+rsh-fakenet = { workspace = true }
+rsh-fingerprint = { workspace = true }
+rsh-proto-ntlm = { workspace = true }
+
+async-trait = { workspace = true }
+# Not `workspace = true`: a member cannot turn off default features the workspace entry leaves on.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = { workspace = true }
+bytes = { workspace = true }
+ed25519-dalek = "3.0.0"
+clap = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+# Control-plane pull: rustls with the ring provider (no OpenSSL, no aws-lc).
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1.0"
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+rcgen = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+h2 = "0.4"
+http = "1"
+jsonschema = { version = "0.66.1", default-features = false }
 
 [lints]
 workspace = true

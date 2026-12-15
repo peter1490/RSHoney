@@ -1,0 +1,1016 @@
+//! Node configuration: one YAML file plus `RSH_*` environment overrides.
+//!
+//! The configuration holds what is local to the node: where its trusted keys, descriptors,
+//! spool and recordings live, its limits and its outbound endpoints. What the node serves
+//! comes only from the signed desired state (the node never accepts pushed configuration).
+//!
+//! Every struct is `deny_unknown_fields`; durations are explicit-unit integers.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use rsh_bus::jetstream::{NatsAuth, NatsConfig, Secret};
+use rsh_bus::spool::{SpoolConfig, SpoolingConfig};
+use rsh_recorder::RecorderConfig;
+use serde::{Deserialize, Serialize};
+
+use crate::error::FarmError;
+
+/// Largest configuration file accepted.
+pub const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
+/// The whole node configuration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeConfig {
+    /// Identity and local state.
+    pub node: NodeSection,
+    /// Where the signed desired state comes from.
+    #[serde(default)]
+    pub desired_state: DesiredStateConfig,
+    /// Where personas, bundles and descriptors are found.
+    #[serde(default)]
+    pub catalog: CatalogConfig,
+    /// How connections reach the node.
+    #[serde(default)]
+    pub frontend: FrontendConfig,
+    /// Connection budgets and session limits.
+    #[serde(default)]
+    pub limits: LimitsConfig,
+    /// The event bus.
+    #[serde(default)]
+    pub bus: BusSection,
+    /// Session recording.
+    #[serde(default)]
+    pub recorder: RecorderSection,
+    /// Per-actor state.
+    #[serde(default)]
+    pub state: StateSection,
+    /// Twin pool, qualification and relay limits.
+    #[serde(default)]
+    pub twins: Option<TwinsSection>,
+    /// Fake internet for twins.
+    #[serde(default)]
+    pub fakenet: Option<FakeNetSection>,
+    /// Kill switches.
+    #[serde(default)]
+    pub safety: SafetySection,
+    /// Metrics, health and readiness.
+    #[serde(default)]
+    pub ops: OpsSection,
+    /// HTTP service settings.
+    #[serde(default)]
+    pub http: HttpSection,
+    /// Honeytoken values planted by vuln packs.
+    #[serde(default)]
+    pub honeytokens: HoneytokensSection,
+}
+
+/// Node identity.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeSection {
+    /// Node name: matches a `farm_nodes[].name` of the desired state and labels events.
+    pub name: String,
+    /// Directory for node state: last good desired state, generated certificates.
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
+    /// Which decoys of the desired state this node serves.
+    #[serde(default)]
+    pub assignment: Assignment,
+}
+
+/// Which decoys a node serves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Assignment {
+    /// Every exposed decoy, unless a decoy's `rsh.farm-node` label names another node.
+    #[default]
+    All,
+    /// Only decoys whose `rsh.farm-node` label names this node.
+    Labelled,
+}
+
+/// The label that pins a decoy to a farm node.
+pub const FARM_NODE_LABEL: &str = "rsh.farm-node";
+
+/// Where the desired state comes from.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesiredStateConfig {
+    /// A local signed document (`SignedDocument` JSON).
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    /// The control-plane URL (HTTPS only), polled every `poll_interval_ms`.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// CA certificates (PEM) for the control plane. Default: the Mozilla root set.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// Interval between pulls or file re-reads.
+    #[serde(default = "d_poll")]
+    pub poll_interval_ms: u64,
+    /// Timeout of one pull.
+    #[serde(default = "d_pull_timeout")]
+    pub timeout_ms: u64,
+    /// Largest document accepted.
+    #[serde(default = "d_max_doc")]
+    pub max_document_bytes: u64,
+    /// Pinned signing keys: key id → hex Ed25519 public key.
+    #[serde(default)]
+    pub trusted_keys: BTreeMap<String, String>,
+}
+
+impl Default for DesiredStateConfig {
+    fn default() -> Self {
+        Self {
+            file: None,
+            url: None,
+            ca_file: None,
+            poll_interval_ms: d_poll(),
+            timeout_ms: d_pull_timeout(),
+            max_document_bytes: d_max_doc(),
+            trusted_keys: BTreeMap::new(),
+        }
+    }
+}
+
+fn d_poll() -> u64 {
+    30_000
+}
+fn d_pull_timeout() -> u64 {
+    10_000
+}
+fn d_max_doc() -> u64 {
+    16 * 1024 * 1024
+}
+
+/// A bundle location, optionally pinned to a manifest digest.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BundleLocation {
+    /// A directory.
+    Path(PathBuf),
+    /// A directory and the expected SHA-256 of its `manifest.yaml`.
+    Pinned {
+        /// Bundle directory.
+        path: PathBuf,
+        /// Expected manifest digest (hex).
+        sha256: String,
+    },
+}
+
+impl BundleLocation {
+    /// The directory.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Path(p) | Self::Pinned { path: p, .. } => p,
+        }
+    }
+
+    /// The pinned digest, if any.
+    pub fn pin(&self) -> Option<&str> {
+        match self {
+            Self::Path(_) => None,
+            Self::Pinned { sha256, .. } => Some(sha256),
+        }
+    }
+}
+
+/// Local catalogue of documents the desired state refers to by name.
+///
+/// Each kind is looked up first in its explicit map, then as `<dir>/<name>.yaml` (bundles:
+/// `<dir>/<name>@<version>/`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogConfig {
+    /// Persona documents by persona id (`prs_…`).
+    #[serde(default)]
+    pub personas: BTreeMap<String, PathBuf>,
+    /// Directory of `<persona id>.yaml`.
+    #[serde(default)]
+    pub personas_dir: Option<PathBuf>,
+    /// Profile bundles by `name@version`.
+    #[serde(default)]
+    pub bundles: BTreeMap<String, BundleLocation>,
+    /// Directory of `<name>@<version>/` bundles.
+    #[serde(default)]
+    pub bundles_dir: Option<PathBuf>,
+    /// Keys allowed to sign bundles: key id → hex Ed25519 public key.
+    #[serde(default)]
+    pub bundle_keys: BTreeMap<String, String>,
+    /// Refuse bundles without a verified signature.
+    #[serde(default = "yes")]
+    pub require_bundle_signature: bool,
+    /// Refuse bundles whose fidelity gate did not pass.
+    #[serde(default)]
+    pub require_gate_pass: bool,
+    /// TLS personas (rsh-tls `TlsPersona` YAML) by name.
+    #[serde(default)]
+    pub tls_personas: BTreeMap<String, PathBuf>,
+    /// Directory of `<name>.yaml` TLS personas.
+    #[serde(default)]
+    pub tls_personas_dir: Option<PathBuf>,
+    /// Certificate chain templates (rsh-tls `ChainTemplate` YAML) or PEM files by name.
+    #[serde(default)]
+    pub certificates: BTreeMap<String, PathBuf>,
+    /// Directory of `<name>.yaml` chain templates or `<name>.pem` chains with key.
+    #[serde(default)]
+    pub certificates_dir: Option<PathBuf>,
+    /// HTTP/2 personas (rsh-http2 `H2Persona` YAML) by name.
+    #[serde(default)]
+    pub h2_personas: BTreeMap<String, PathBuf>,
+    /// Directory of `<name>.yaml` HTTP/2 personas.
+    #[serde(default)]
+    pub h2_personas_dir: Option<PathBuf>,
+    /// HTTP/2 persona per profile name, when the bundle does not name one.
+    #[serde(default)]
+    pub h2_by_profile: BTreeMap<String, String>,
+    /// NTLM personas (rsh-proto-ntlm `NtlmPersona` YAML) by name.
+    #[serde(default)]
+    pub ntlm_personas: BTreeMap<String, PathBuf>,
+    /// NTLM persona per profile name (enables NTLM/Negotiate on HTTP/1).
+    #[serde(default)]
+    pub ntlm_by_profile: BTreeMap<String, String>,
+}
+
+impl Default for CatalogConfig {
+    fn default() -> Self {
+        Self {
+            personas: BTreeMap::new(),
+            personas_dir: None,
+            bundles: BTreeMap::new(),
+            bundles_dir: None,
+            bundle_keys: BTreeMap::new(),
+            require_bundle_signature: true,
+            require_gate_pass: false,
+            tls_personas: BTreeMap::new(),
+            tls_personas_dir: None,
+            certificates: BTreeMap::new(),
+            certificates_dir: None,
+            h2_personas: BTreeMap::new(),
+            h2_personas_dir: None,
+            h2_by_profile: BTreeMap::new(),
+            ntlm_personas: BTreeMap::new(),
+            ntlm_by_profile: BTreeMap::new(),
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// How connections reach the node.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrontendConfig {
+    /// Frontend kind. Only `socket` exists today.
+    #[serde(default)]
+    pub kind: FrontendKind,
+    /// Decoy address → local address to bind instead (for example `0.0.0.0` behind a
+    /// tunnel, or `127.0.0.1` in tests). Unmapped decoy addresses are bound as-is.
+    #[serde(default)]
+    pub bind_map: BTreeMap<IpAddr, IpAddr>,
+    /// Bind port 0 instead of the decoy port (tests only: the real port is reported).
+    #[serde(default)]
+    pub ephemeral_ports: bool,
+    /// Accepted connections waiting for the node, per frontend.
+    #[serde(default = "d_accept_queue")]
+    pub accept_queue: usize,
+    /// Largest datagram read.
+    #[serde(default = "d_max_datagram")]
+    pub max_datagram_bytes: usize,
+}
+
+impl Default for FrontendConfig {
+    fn default() -> Self {
+        Self {
+            kind: FrontendKind::Socket,
+            bind_map: BTreeMap::new(),
+            ephemeral_ports: false,
+            accept_queue: d_accept_queue(),
+            max_datagram_bytes: d_max_datagram(),
+        }
+    }
+}
+
+fn d_accept_queue() -> usize {
+    128
+}
+fn d_max_datagram() -> usize {
+    65_535
+}
+
+/// Frontend kinds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontendKind {
+    /// Kernel sockets.
+    #[default]
+    Socket,
+}
+
+/// Budgets and session limits.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsConfig {
+    /// Concurrent sessions on the node (the desired state's `max_sessions` caps it further).
+    #[serde(default = "d_max_conn")]
+    pub max_sessions: usize,
+    /// Concurrent sessions from one source address.
+    #[serde(default = "d_per_source")]
+    pub max_sessions_per_source: usize,
+    /// Concurrent sessions on one decoy.
+    #[serde(default = "d_per_decoy")]
+    pub max_sessions_per_decoy: usize,
+    /// Longest session.
+    #[serde(default = "d_session_ms")]
+    pub max_session_ms: u64,
+    /// Time given to sessions to end on shutdown or decoy removal before they are aborted.
+    #[serde(default = "d_drain_ms")]
+    pub drain_deadline_ms: u64,
+    /// Over-budget connections: close them (`close`) or reset them (`reset`).
+    #[serde(default)]
+    pub over_budget: OverBudget,
+    /// Datagrams handled concurrently.
+    #[serde(default = "d_datagrams")]
+    pub max_datagrams_in_flight: usize,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_sessions: d_max_conn(),
+            max_sessions_per_source: d_per_source(),
+            max_sessions_per_decoy: d_per_decoy(),
+            max_session_ms: d_session_ms(),
+            drain_deadline_ms: d_drain_ms(),
+            over_budget: OverBudget::Reset,
+            max_datagrams_in_flight: d_datagrams(),
+        }
+    }
+}
+
+fn d_max_conn() -> usize {
+    2048
+}
+fn d_per_source() -> usize {
+    64
+}
+fn d_per_decoy() -> usize {
+    512
+}
+fn d_session_ms() -> u64 {
+    30 * 60 * 1000
+}
+fn d_drain_ms() -> u64 {
+    10_000
+}
+fn d_datagrams() -> usize {
+    256
+}
+
+/// What happens to a connection over budget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverBudget {
+    /// Close it (FIN).
+    Close,
+    /// Reset it (RST).
+    #[default]
+    Reset,
+}
+
+/// The event bus.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusSection {
+    /// Backend.
+    #[serde(default)]
+    pub kind: BusKind,
+    /// NATS connection (kind `nats`). The credential must be publish-only on `rsh.farm.>`.
+    #[serde(default)]
+    pub nats: Option<NatsConfig>,
+    /// Store-and-forward settings. `spooling.spool.dir` defaults to `<state_dir>/spool`.
+    #[serde(default)]
+    pub spooling: Option<SpoolingConfig>,
+    /// Subject prefix; the dataset suffix is appended (`rsh.farm.http`).
+    #[serde(default = "d_prefix")]
+    pub subject_prefix: String,
+    /// Replace clear secrets by `[redacted]` before publishing (default: publish them, the
+    /// ingest workers seal them; docs/06 D7).
+    #[serde(default)]
+    pub redact_secrets: bool,
+}
+
+impl Default for BusSection {
+    fn default() -> Self {
+        Self {
+            kind: BusKind::Memory,
+            nats: None,
+            spooling: None,
+            subject_prefix: d_prefix(),
+            redact_secrets: false,
+        }
+    }
+}
+
+fn d_prefix() -> String {
+    "rsh.farm".to_owned()
+}
+
+/// Bus backends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BusKind {
+    /// In-process bus (development and tests; events are kept in memory).
+    #[default]
+    Memory,
+    /// NATS JetStream.
+    Nats,
+}
+
+/// Session recording.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecorderSection {
+    /// Where captures, bodies and manifests are stored.
+    #[serde(default)]
+    pub sink: RecorderSink,
+    /// Limits and synthesis settings (the failure policy is forced to
+    /// `continue_unrecorded`: the node itself fails closed for twins).
+    #[serde(default)]
+    pub config: RecorderConfig,
+    /// File holding the hex seed of the manifest signing key. Default: a key generated at
+    /// start (and logged by public key).
+    #[serde(default)]
+    pub signing_key_file: Option<PathBuf>,
+    /// Key identifier written into manifests.
+    #[serde(default = "d_key_id")]
+    pub key_id: String,
+}
+
+fn d_key_id() -> String {
+    "farm-manifest".to_owned()
+}
+
+/// Recording storage.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RecorderSink {
+    /// In memory (development and tests).
+    #[default]
+    Memory,
+    /// A local directory (content-addressed), shipped to the object store by the host.
+    Dir {
+        /// Root directory.
+        path: PathBuf,
+        /// fsync every object.
+        #[serde(default)]
+        fsync: bool,
+    },
+}
+
+/// Per-actor state.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateSection {
+    /// Backend.
+    #[serde(default)]
+    pub kind: StateKind,
+    /// Most entries kept by the memory backend.
+    #[serde(default = "d_state_entries")]
+    pub max_entries: usize,
+    /// Bus key-value bucket (kind `bus_kv`).
+    #[serde(default)]
+    pub bucket: Option<String>,
+    /// How the actor of a session is identified.
+    #[serde(default)]
+    pub actor_key: ActorKey,
+}
+
+impl Default for StateSection {
+    fn default() -> Self {
+        Self {
+            kind: StateKind::Memory,
+            max_entries: d_state_entries(),
+            bucket: None,
+            actor_key: ActorKey::SourceAddress,
+        }
+    }
+}
+
+fn d_state_entries() -> usize {
+    100_000
+}
+
+/// State backends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateKind {
+    /// In process.
+    #[default]
+    Memory,
+    /// The bus key-value store (shared between nodes).
+    BusKv,
+}
+
+/// Actor identification before attribution exists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorKey {
+    /// One actor per source address.
+    #[default]
+    SourceAddress,
+    /// One actor per /24 (IPv4) or /64 (IPv6).
+    SourcePrefix,
+    /// No actor state (each session stands alone).
+    None,
+}
+
+/// Twin pool, qualification and relay.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TwinsSection {
+    /// Driver.
+    pub driver: TwinDriverConfig,
+    /// Pool configuration (kinds, warm counts, limits).
+    pub pool: rsh_twin::PoolConfig,
+    /// Desired-state pool name → twin kind (default: the same name).
+    #[serde(default)]
+    pub kind_by_pool: BTreeMap<String, String>,
+    /// Node rules evaluated before the decoy's policy (deny rules go here).
+    #[serde(default)]
+    pub node_rules: Vec<rsh_twin::Rule>,
+    /// Actors (by actor key) and source addresses on the watch list.
+    #[serde(default)]
+    pub watchlist: Vec<String>,
+    /// Limits of one request/response exchange with a twin.
+    #[serde(default = "d_exchange")]
+    pub exchange: rsh_twin::ExchangeLimits,
+    /// Earlier requests of the session replayed to a new twin for coherence.
+    #[serde(default = "d_replay")]
+    pub replay_max_requests: usize,
+    /// Byte budget of the replay.
+    #[serde(default = "d_replay_bytes")]
+    pub replay_max_bytes: usize,
+    /// Interval of pool maintenance and probe rounds.
+    #[serde(default = "d_maintain")]
+    pub maintain_interval_ms: u64,
+    /// Let the pool resume by itself after a containment failure clears (default: an
+    /// operator must unfreeze it).
+    #[serde(default)]
+    pub auto_rearm: bool,
+}
+
+fn d_exchange() -> rsh_twin::ExchangeLimits {
+    rsh_twin::ExchangeLimits {
+        max_request_bytes: 1024 * 1024,
+        max_response_bytes: 8 * 1024 * 1024,
+        connect_timeout_ms: 5_000,
+        write_timeout_ms: 10_000,
+        first_byte_timeout_ms: 30_000,
+        quiet_ms: 2_000,
+        total_timeout_ms: 60_000,
+        chunk_size: 16 * 1024,
+        half_close_after_request: false,
+    }
+}
+fn d_replay() -> usize {
+    16
+}
+fn d_replay_bytes() -> usize {
+    256 * 1024
+}
+fn d_maintain() -> u64 {
+    5_000
+}
+
+/// Twin drivers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TwinDriverConfig {
+    /// In memory: every twin service resolves to a fixed address (development and tests).
+    Memory {
+        /// Service name → address.
+        #[serde(default)]
+        targets: BTreeMap<String, SocketAddr>,
+    },
+    /// Docker (internal networks and a loopback forwarder per twin).
+    Docker {
+        /// Driver settings.
+        config: rsh_twin::driver::docker::DockerDriverConfig,
+    },
+}
+
+/// Fake internet for twins.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FakeNetSection {
+    /// rsh-fakenet configuration.
+    pub config: rsh_fakenet::FakeNetConfig,
+    /// Timeout of the containment probe (a TCP connect to a fake-internet listener).
+    #[serde(default = "d_probe_timeout")]
+    pub probe_timeout_ms: u64,
+}
+
+fn d_probe_timeout() -> u64 {
+    2_000
+}
+
+/// Kill switches.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SafetySection {
+    /// While this file exists the node serves nothing.
+    #[serde(default)]
+    pub kill_file: Option<PathBuf>,
+    /// Directory where a file named after a decoy id stops that decoy.
+    #[serde(default)]
+    pub decoy_kill_dir: Option<PathBuf>,
+    /// Interval of the kill-file check.
+    #[serde(default)]
+    pub check_interval_ms: Option<u64>,
+}
+
+/// Ops listener.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpsSection {
+    /// Address of the metrics, health and readiness listener (loopback by default).
+    #[serde(default = "d_ops")]
+    pub listen: Option<SocketAddr>,
+    /// Allow a non-loopback ops address.
+    #[serde(default)]
+    pub allow_non_loopback: bool,
+}
+
+impl Default for OpsSection {
+    fn default() -> Self {
+        Self {
+            listen: d_ops(),
+            allow_non_loopback: false,
+        }
+    }
+}
+
+fn d_ops() -> Option<SocketAddr> {
+    Some(SocketAddr::from(([127, 0, 0, 1], 9101)))
+}
+
+/// HTTP service settings.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpSection {
+    /// Connection policy when the bundle has none in rsh-http format.
+    #[serde(default)]
+    pub default_conn_policy: Option<rsh_http::ConnPolicy>,
+    /// Store request bodies of at least this many bytes through the recorder (0: all
+    /// non-empty bodies).
+    #[serde(default)]
+    pub store_bodies_from: usize,
+    /// Enable WASM handlers (rsh-script).
+    #[serde(default = "yes")]
+    pub handlers: bool,
+}
+
+/// Honeytoken values the profile runtime plants (seeded files, leaked secrets).
+///
+/// A token resolves to its fixed value when one is configured (`<pack>/<token>` first, then
+/// `<token>`), else to a value derived from the honeytoken key, the decoy, the profile, the
+/// pack and the token: stable across restarts and distinct per decoy. Nodes that must plant
+/// the same values (and hash them alike in events) share one key file.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoneytokensSection {
+    /// Fixed values, keyed `<pack>/<token>` or `<token>`.
+    #[serde(default)]
+    pub values: BTreeMap<String, String>,
+    /// Key file (32 raw bytes or 64 hex digits). Without one, a key is generated in
+    /// `node.state_dir` (`honeytoken.key`); without a state directory derived values are off
+    /// and tokens without a fixed value make their route miss.
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
+    /// Hexadecimal digits in a derived value (8 to 64).
+    #[serde(default = "d_token_hex")]
+    pub derived_hex_digits: usize,
+}
+
+fn d_token_hex() -> usize {
+    32
+}
+
+impl Default for HoneytokensSection {
+    fn default() -> Self {
+        Self {
+            values: BTreeMap::new(),
+            key_file: None,
+            derived_hex_digits: d_token_hex(),
+        }
+    }
+}
+
+impl NodeConfig {
+    /// A minimal configuration for `name` (memory bus, memory recorder, no listeners until a
+    /// desired state arrives).
+    pub fn minimal(name: &str) -> Self {
+        Self {
+            node: NodeSection {
+                name: name.to_owned(),
+                state_dir: None,
+                assignment: Assignment::All,
+            },
+            desired_state: DesiredStateConfig::default(),
+            catalog: CatalogConfig::default(),
+            frontend: FrontendConfig::default(),
+            limits: LimitsConfig::default(),
+            bus: BusSection::default(),
+            recorder: RecorderSection::default(),
+            state: StateSection::default(),
+            twins: None,
+            fakenet: None,
+            safety: SafetySection::default(),
+            ops: OpsSection::default(),
+            http: HttpSection {
+                handlers: true,
+                ..HttpSection::default()
+            },
+            honeytokens: HoneytokensSection::default(),
+        }
+    }
+
+    /// Parses YAML.
+    pub fn from_yaml_str(text: &str) -> Result<Self, FarmError> {
+        if text.len() > MAX_CONFIG_BYTES {
+            return Err(FarmError::Config(format!(
+                "configuration larger than {MAX_CONFIG_BYTES} bytes"
+            )));
+        }
+        serde_yaml_ng::from_str(text).map_err(|e| FarmError::Config(e.to_string()))
+    }
+
+    /// Reads and parses a file.
+    pub fn load(path: &Path) -> Result<Self, FarmError> {
+        let text = std::fs::read_to_string(path).map_err(|e| FarmError::io(path, e))?;
+        Self::from_yaml_str(&text)
+    }
+
+    /// Applies `RSH_*` overrides from `vars` (pass `std::env::vars()`); returns the names
+    /// applied and warnings for variables the node does not support.
+    pub fn apply_env<I>(&mut self, vars: I) -> Result<Vec<String>, FarmError>
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        let mut notes = Vec::new();
+        let mut nats_user = None;
+        let mut nats_password = false;
+        for (k, v) in vars {
+            let applied = match k.as_str() {
+                "RSH_NODE_NAME" => {
+                    self.node.name = v;
+                    true
+                }
+                "RSH_STATE_DIR" => {
+                    self.node.state_dir = Some(PathBuf::from(v));
+                    true
+                }
+                "RSH_DESIRED_STATE_FILE" => {
+                    self.desired_state.file = Some(PathBuf::from(v));
+                    true
+                }
+                "RSH_DESIRED_STATE_URL" => {
+                    self.desired_state.url = Some(v);
+                    true
+                }
+                "RSH_DESIRED_STATE_CA_FILE" => {
+                    self.desired_state.ca_file = Some(PathBuf::from(v));
+                    true
+                }
+                "RSH_METRICS_LISTEN" => {
+                    let addr: SocketAddr = v
+                        .parse()
+                        .map_err(|_| FarmError::Config("RSH_METRICS_LISTEN: bad address".into()))?;
+                    self.ops.listen = Some(addr);
+                    true
+                }
+                "RSH_NATS_URL" => {
+                    self.bus.kind = BusKind::Nats;
+                    let mut nats = self.bus.nats.take().unwrap_or_else(|| NatsConfig::new(&v));
+                    nats.servers = v
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    self.bus.nats = Some(nats);
+                    true
+                }
+                "RSH_NATS_USER" => {
+                    nats_user = Some(v);
+                    true
+                }
+                "RSH_NATS_PASSWORD" => {
+                    // The value is not copied: the bus reads the variable when it connects.
+                    nats_password = true;
+                    true
+                }
+                "RSH_S3_ENDPOINT"
+                | "RSH_S3_REGION"
+                | "RSH_S3_ACCESS_KEY_ID"
+                | "RSH_S3_SECRET_ACCESS_KEY" => {
+                    notes.push(format!(
+                        "{k} is set but the farm node has no object-store client yet; recordings go to recorder.sink"
+                    ));
+                    false
+                }
+                _ => false,
+            };
+            if applied {
+                notes.push(format!("{k} applied"));
+            }
+        }
+        if let Some(user) = nats_user {
+            let nats = self
+                .bus
+                .nats
+                .get_or_insert_with(|| NatsConfig::new("nats://127.0.0.1:4222"));
+            nats.auth = NatsAuth::UserPassword {
+                user,
+                password: Secret::Env("RSH_NATS_PASSWORD".to_owned()),
+            };
+        } else if nats_password {
+            notes.push("RSH_NATS_PASSWORD set without RSH_NATS_USER: ignored".to_owned());
+        }
+        Ok(notes)
+    }
+
+    /// Checks values that serde cannot.
+    pub fn validate(&self) -> Result<(), FarmError> {
+        let bad = |m: String| Err(FarmError::Config(m));
+        if self.node.name.is_empty()
+            || self.node.name.len() > 64
+            || !self
+                .node
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        {
+            return bad("node.name must be 1-64 characters [A-Za-z0-9._-]".into());
+        }
+        if !(8..=64).contains(&self.honeytokens.derived_hex_digits) {
+            return bad("honeytokens.derived_hex_digits must be 8-64".into());
+        }
+        if self.desired_state.file.is_none() && self.desired_state.url.is_none() {
+            return bad("desired_state: set `file` or `url`".into());
+        }
+        if let Some(url) = &self.desired_state.url
+            && !url.starts_with("https://")
+        {
+            return bad("desired_state.url must be https://".into());
+        }
+        if self.desired_state.trusted_keys.is_empty() {
+            return bad("desired_state.trusted_keys: at least one pinned key is required".into());
+        }
+        if self.desired_state.poll_interval_ms == 0 || self.desired_state.timeout_ms == 0 {
+            return bad("desired_state intervals must be positive".into());
+        }
+        let l = &self.limits;
+        if l.max_sessions == 0
+            || l.max_sessions_per_source == 0
+            || l.max_sessions_per_decoy == 0
+            || l.max_session_ms == 0
+            || l.max_datagrams_in_flight == 0
+        {
+            return bad("limits must be positive".into());
+        }
+        if self.frontend.accept_queue == 0 || self.frontend.max_datagram_bytes == 0 {
+            return bad("frontend queue sizes must be positive".into());
+        }
+        if self.bus.kind == BusKind::Nats && self.bus.nats.is_none() {
+            return bad("bus.kind is nats but bus.nats is missing".into());
+        }
+        if self.bus.subject_prefix.is_empty()
+            || self.bus.subject_prefix.split('.').any(str::is_empty)
+            || self
+                .bus
+                .subject_prefix
+                .bytes()
+                .any(|b| b == b'*' || b == b'>' || b.is_ascii_whitespace())
+        {
+            return bad("bus.subject_prefix must be a literal subject".into());
+        }
+        if self.bus.kind == BusKind::Nats
+            && self.bus.spooling.is_none()
+            && self.node.state_dir.is_none()
+        {
+            return bad(
+                "bus: the nats backend needs bus.spooling or node.state_dir for the spool".into(),
+            );
+        }
+        if let Some(addr) = self.ops.listen
+            && !addr.ip().is_loopback()
+            && !self.ops.allow_non_loopback
+        {
+            return bad("ops.listen must be loopback (set ops.allow_non_loopback)".into());
+        }
+        if self.state.kind == StateKind::BusKv && self.state.bucket.is_none() {
+            return bad("state.kind bus_kv needs state.bucket".into());
+        }
+        if let Some(t) = &self.twins {
+            t.pool
+                .validate()
+                .map_err(|e| FarmError::Config(format!("twins.pool: {e}")))?;
+            t.exchange
+                .validate()
+                .map_err(|e| FarmError::Config(format!("twins.exchange: {e}")))?;
+            if t.maintain_interval_ms == 0 {
+                return bad("twins.maintain_interval_ms must be positive".into());
+            }
+            if self.fakenet.is_none() && !t.pool.allow_without_probes {
+                // The recorder probe alone is accepted; the fake internet is optional.
+            }
+        }
+        if let Some(policy) = &self.http.default_conn_policy {
+            policy
+                .validate()
+                .map_err(|e| FarmError::Config(format!("http.default_conn_policy: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// The spooling configuration, with the spool under the state directory by default.
+    pub fn spooling(&self) -> Option<SpoolingConfig> {
+        if let Some(s) = &self.bus.spooling {
+            return Some(s.clone());
+        }
+        let dir = self.node.state_dir.as_ref()?.join("spool");
+        Some(SpoolingConfig::new(
+            self.node.name.clone(),
+            SpoolConfig::new(dir),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> NodeConfig {
+        let mut c = NodeConfig::minimal("farm-01");
+        c.desired_state.file = Some(PathBuf::from("/nonexistent"));
+        c.desired_state
+            .trusted_keys
+            .insert("k".into(), "00".repeat(32));
+        c
+    }
+
+    #[test]
+    fn minimal_validates_once_a_source_and_key_are_set() {
+        assert!(NodeConfig::minimal("farm-01").validate().is_err());
+        assert!(base().validate().is_ok());
+    }
+
+    #[test]
+    fn unknown_fields_are_refused() {
+        let y = "node: { name: farm-01, colour: blue }\n";
+        assert!(NodeConfig::from_yaml_str(y).is_err());
+    }
+
+    #[test]
+    fn ops_listener_is_loopback_by_default() {
+        let mut c = base();
+        c.ops.listen = Some("0.0.0.0:9101".parse().expect("addr"));
+        assert!(c.validate().is_err());
+        c.ops.allow_non_loopback = true;
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn env_overrides_apply_and_never_copy_the_password() {
+        let mut c = base();
+        let notes = c
+            .apply_env(vec![
+                ("RSH_NODE_NAME".into(), "farm-02".into()),
+                ("RSH_NATS_URL".into(), "nats://bus:4222".into()),
+                ("RSH_NATS_USER".into(), "rsh-farm".into()),
+                ("RSH_NATS_PASSWORD".into(), "s3cret".into()),
+                ("RSH_S3_ENDPOINT".into(), "http://minio:9000".into()),
+            ])
+            .expect("env");
+        assert_eq!(c.node.name, "farm-02");
+        assert_eq!(c.bus.kind, BusKind::Nats);
+        let nats = c.bus.nats.as_ref().expect("nats");
+        assert_eq!(nats.servers, vec!["nats://bus:4222".to_owned()]);
+        assert!(!format!("{nats:?}").contains("s3cret"));
+        assert!(notes.iter().any(|n| n.contains("RSH_S3_ENDPOINT")));
+    }
+
+    #[test]
+    fn http_url_is_refused() {
+        let mut c = base();
+        c.desired_state.url = Some("http://control/desired".into());
+        assert!(c.validate().is_err());
+    }
+}

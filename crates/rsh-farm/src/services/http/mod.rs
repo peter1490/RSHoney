@@ -1,0 +1,348 @@
+//! HTTP and HTTPS, backed by the profile runtime.
+//!
+//! One [`HttpInstance`] per surface of a decoy version:
+//!
+//! * clear (`http`) or TLS (`https`, or any surface with a `tls` block): the TLS persona and
+//!   the decoy's certificate come from the catalogue, the handshake goes through the
+//!   recorder (cleartext recorded as a child stream) and is reported as a TLS event with the
+//!   ClientHello stored as an artifact and its JA3/JA4;
+//! * ALPN `h2` selects rsh-http2 with the profile's HTTP/2 persona, anything else rsh-http;
+//! * every request becomes a lossless [`rsh_profile::HttpRequestView`]
+//!   ([`view`]), goes to [`rsh_profile::Runtime::respond`], and the answer is written back
+//!   with nothing lost ([`plan`]): exact bytes, delay, connection fate;
+//! * misses are answered degraded or handed to a twin ([`session`], [`relay`]).
+
+pub mod plan;
+pub mod relay;
+pub mod session;
+pub mod view;
+
+mod h1;
+mod h2;
+
+use std::sync::Arc;
+
+use rsh_base::{BoxFuture, BoxedIo, TlsUpgrader, Transport};
+use rsh_http::ConnPolicy;
+use rsh_http2::H2Persona;
+use rsh_profile::{Bundle, DecoyConfig, Runtime, RuntimeDeps, StateTtls};
+use rsh_recorder::{BodyMeta, BodyRole};
+use rsh_tls::{PersonaUpgrader, ServerIdentity, TlsPersona};
+use serde_json::Value;
+
+use crate::config::HttpSection;
+use crate::metrics::Metrics;
+use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
+use crate::shared::auth::HoneyAuth;
+use crate::shared::tls::{Captured, HandshakeCapture, tls_payload};
+use crate::twin::{DecoyTwin, TwinManager};
+
+/// Engine name in events and metrics.
+pub const ENGINE: &str = "http";
+
+/// The HTTP/HTTPS service.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HttpService;
+
+impl Service for HttpService {
+    fn name(&self) -> &'static str {
+        ENGINE
+    }
+
+    fn protocols(&self) -> &'static [&'static str] {
+        &["http", "https"]
+    }
+
+    fn transports(&self) -> &'static [Transport] {
+        &[Transport::Tcp]
+    }
+
+    fn build(&self, ctx: &DecoyContext<'_>) -> Result<Arc<dyn ServiceInstance>, String> {
+        HttpInstance::build(ctx).map(|i| Arc::new(i) as Arc<dyn ServiceInstance>)
+    }
+}
+
+/// TLS settings of a surface.
+pub struct TlsSetup {
+    /// Handshake behaviour.
+    pub persona: Arc<TlsPersona>,
+    /// Certificate chain and keys.
+    pub identity: Arc<ServerIdentity>,
+}
+
+/// One built HTTP surface.
+pub struct HttpInstance {
+    pub(crate) profile: String,
+    /// The bundle's id, as the runtime names it to the honeytoken source.
+    pub(crate) bundle_id: String,
+    pub(crate) runtime: Arc<Runtime>,
+    pub(crate) policy: Arc<ConnPolicy>,
+    pub(crate) tls: Option<TlsSetup>,
+    pub(crate) h2: Option<Arc<H2Persona>>,
+    pub(crate) ntlm: Option<Arc<dyn rsh_base::TokenExchangeFactory>>,
+    pub(crate) auth: Arc<HoneyAuth>,
+    pub(crate) twin: Option<Arc<DecoyTwin>>,
+    pub(crate) twins: Option<Arc<TwinManager>>,
+    pub(crate) http: HttpSection,
+    pub(crate) metrics: Arc<Metrics>,
+    pub(crate) honeytokens: Arc<crate::shared::honeytokens::NodeHoneytokens>,
+    /// Warnings found while building (reported by `--check`).
+    pub warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for HttpInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpInstance")
+            .field("profile", &self.profile)
+            .field("tls", &self.tls.is_some())
+            .field("h2", &self.h2.is_some())
+            .field("ntlm", &self.ntlm.is_some())
+            .field("twin", &self.twin.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The connection policy for a bundle: `connection_policy.http1` when it is an rsh-http
+/// policy, else the whole `connection_policy` when it is one, else the node default, else
+/// rsh-http's default (with a warning).
+pub fn conn_policy(
+    bundle_policy: &Value,
+    http: &HttpSection,
+    warnings: &mut Vec<String>,
+) -> Result<Arc<ConnPolicy>, String> {
+    let parsed = bundle_policy
+        .get("http1")
+        .and_then(|v| serde_json::from_value::<ConnPolicy>(v.clone()).ok())
+        .or_else(|| serde_json::from_value::<ConnPolicy>(bundle_policy.clone()).ok());
+    let policy = match parsed {
+        Some(p) => p,
+        None => match &http.default_conn_policy {
+            Some(p) => p.clone(),
+            None => {
+                warnings.push(
+                    "bundle has no rsh-http connection policy; rsh-http defaults apply".into(),
+                );
+                ConnPolicy::default()
+            }
+        },
+    };
+    policy
+        .validate()
+        .map_err(|e| format!("connection policy: {e}"))?;
+    Ok(Arc::new(policy))
+}
+
+fn h2_persona_name(bundle: &Bundle, ctx: &DecoyContext<'_>) -> Option<String> {
+    let profile = &ctx.binding.profile;
+    bundle
+        .connection_policy()
+        .get("http2")
+        .and_then(|v| v.get("persona"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            let by = &ctx.catalog.config().h2_by_profile;
+            by.get(&profile.to_string())
+                .or_else(|| by.get(profile.name()))
+                .cloned()
+        })
+}
+
+impl HttpInstance {
+    /// Builds the instance for one surface.
+    pub fn build(ctx: &DecoyContext<'_>) -> Result<Self, String> {
+        let shared = ctx.shared;
+        let profile = &ctx.binding.profile;
+        let mut warnings = Vec::new();
+        let bundle = ctx.catalog.bundle(profile).map_err(|e| e.to_string())?;
+        let auth = Arc::new(ctx.auth.clone());
+        let mut deps = RuntimeDeps::new(shared.env.clone(), shared.state.clone())
+            .with_auth(auth.clone() as Arc<dyn rsh_base::AuthPolicy>)
+            .with_honeytokens(shared.honeytokens.clone());
+        if shared.http.handlers
+            && let Some(h) = &shared.handlers
+        {
+            deps = deps.with_handlers(h.clone());
+        }
+        let runtime = Runtime::new(
+            bundle.clone(),
+            DecoyConfig {
+                decoy_id: ctx.decoy.id.to_string(),
+                facts: ctx.facts.clone(),
+                enabled_packs: ctx.binding.vuln_packs.clone(),
+                state_ttls: StateTtls::default(),
+            },
+            deps,
+        )
+        .map_err(|e| format!("profile {profile}: {e}"))?;
+        let policy = conn_policy(bundle.connection_policy(), &shared.http, &mut warnings)?;
+
+        let tls = match &ctx.surface.tls {
+            Some(t) => {
+                let persona = ctx
+                    .catalog
+                    .tls_persona(&t.tls_persona)
+                    .map_err(|e| e.to_string())?;
+                let identity = ctx
+                    .catalog
+                    .identity(&ctx.decoy.id, &ctx.persona.persona, &t.certificate)
+                    .map_err(|e| e.to_string())?;
+                Some(TlsSetup { persona, identity })
+            }
+            None if ctx.surface.protocol.eq_ignore_ascii_case("https") => {
+                return Err(format!(
+                    "https surface on port {} has no tls block",
+                    ctx.surface.port
+                ));
+            }
+            None => None,
+        };
+        let h2 = match h2_persona_name(&bundle, ctx) {
+            Some(name) => Some(ctx.catalog.h2_persona(&name).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        if let Some(t) = &tls
+            && t.persona.alpn.protocols.iter().any(|p| p == "h2")
+            && h2.is_none()
+        {
+            return Err(format!(
+                "TLS persona offers h2 but profile {profile} has no HTTP/2 persona"
+            ));
+        }
+        let ntlm = {
+            let by = &ctx.catalog.config().ntlm_by_profile;
+            match by
+                .get(&profile.to_string())
+                .or_else(|| by.get(profile.name()))
+            {
+                Some(name) => {
+                    let persona = ctx.catalog.ntlm_persona(name).map_err(|e| e.to_string())?;
+                    let factory = rsh_proto_ntlm::NtlmFactory::new(
+                        persona,
+                        auth.clone() as Arc<dyn rsh_base::AuthPolicy>,
+                        shared.env.clone(),
+                    )
+                    .map_err(|e| format!("NTLM persona {name}: {e}"))?;
+                    Some(Arc::new(factory) as Arc<dyn rsh_base::TokenExchangeFactory>)
+                }
+                None => None,
+            }
+        };
+        Ok(Self {
+            profile: profile.to_string(),
+            bundle_id: bundle.id().to_owned(),
+            honeytokens: shared.honeytokens.clone(),
+            runtime: Arc::new(runtime),
+            policy,
+            tls,
+            h2,
+            ntlm,
+            auth,
+            twin: ctx.twin.clone(),
+            twins: shared.twins.clone(),
+            http: shared.http.clone(),
+            metrics: shared.metrics.clone(),
+            warnings,
+        })
+    }
+
+    async fn handshake(
+        &self,
+        tls: &TlsSetup,
+        io: BoxedIo,
+        ctx: &SessionCtx,
+    ) -> Result<(BoxedIo, Option<String>), SessionEnd> {
+        let capture = HandshakeCapture::new();
+        let upgrader =
+            PersonaUpgrader::new(tls.persona.clone(), tls.identity.clone(), ctx.env.clone())
+                .with_observer(capture.clone());
+        let recording = ctx.recording_upgrader(Arc::new(upgrader));
+        let conn = ctx.emitter.conn();
+        let result = tokio::select! {
+            r = recording.upgrade(io, &conn) => Some(r),
+            () = ctx.cancel.cancelled() => None,
+        };
+        if let Some(captured) = capture.take() {
+            let raw = match &captured {
+                Captured::Completed(info) => Some(info.client_hello_raw.clone()),
+                Captured::Failed {
+                    client_hello_raw, ..
+                } => client_hello_raw.clone(),
+            };
+            let reference = match raw {
+                Some(raw) if !raw.is_empty() => {
+                    let mut meta = BodyMeta::new(BodyRole::Other);
+                    meta.label = Some("tls-client-hello".into());
+                    meta.media_type = Some("application/octet-stream".into());
+                    match ctx.recorder.store_body(meta, &raw).await {
+                        Ok(entry) => Some(rsh_core::event::ObjectRef {
+                            sha256: Some(entry.sha256.to_hex()),
+                            size: Some(entry.size),
+                            ..Default::default()
+                        }),
+                        Err(e) => {
+                            tracing::debug!(error = %e, "client hello not stored");
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let event = ctx.emitter.event(tls_payload(&captured, reference));
+            ctx.emitter.emit(event).await;
+        }
+        match result {
+            None => Err(SessionEnd::reason("cancelled")),
+            Some(Ok((io, summary))) => {
+                Metrics::inc(&self.metrics.tls_handshakes);
+                let alpn = summary.alpn.clone();
+                ctx.emitter.set_tls(summary);
+                Ok((io, alpn))
+            }
+            Some(Err(e)) => {
+                Metrics::inc(&self.metrics.tls_failures);
+                tracing::debug!(error = %e, "TLS handshake failed");
+                Err(SessionEnd::reason("tls_failed"))
+            }
+        }
+    }
+
+    async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
+        let mut tls_upgraded = false;
+        let (io, alpn) = match &self.tls {
+            None => (io, None),
+            Some(tls) => match self.handshake(tls, io, &ctx).await {
+                Ok(v) => {
+                    tls_upgraded = true;
+                    v
+                }
+                Err(end) => return end,
+            },
+        };
+        let session = Arc::new(session::HttpSession::new(self.clone(), ctx.clone()));
+        let conn = ctx.emitter.conn();
+        let mut end = match (alpn.as_deref(), &self.h2) {
+            (Some("h2"), Some(persona)) => {
+                h2::serve(io, conn, persona.clone(), session.clone(), &ctx).await
+            }
+            _ => h1::serve(io, conn, self.policy.clone(), session.clone(), &ctx).await,
+        };
+        session.finish().await;
+        end.tls_upgraded = tls_upgraded;
+        end
+    }
+}
+
+impl ServiceInstance for HttpInstance {
+    fn profile(&self) -> Option<String> {
+        Some(self.profile.clone())
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        self.warnings.clone()
+    }
+
+    fn serve(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> BoxFuture<'static, SessionEnd> {
+        Box::pin(self.serve_session(io, ctx))
+    }
+}

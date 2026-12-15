@@ -1,0 +1,360 @@
+//! Converging on the desired state, decoy by decoy.
+//!
+//! For each decoy assigned to this node, exposed by its lifecycle and free of blocking fleet
+//! issues, the reconciler keeps the running version when nothing it depends on changed,
+//! otherwise builds the new version. A version that fails to build is refused and the
+//! previous one keeps running (rollback); a decoy that is no longer wanted is stopped and its
+//! sessions cancelled. The routing table is then swapped in one step and the frontend's
+//! endpoints are updated to match.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use parking_lot::{Mutex, RwLock};
+use rsh_core::fleet::{Decoy, DesiredState, FleetIssue, FleetIssueCode, NodeState};
+use serde::Serialize;
+use tokio_util::sync::CancellationToken;
+
+use crate::catalog::Catalog;
+use crate::config::{Assignment, FARM_NODE_LABEL};
+use crate::decoy::{BuildInputs, BuiltDecoy, Route, build, input_fingerprint};
+use crate::frontend::{Endpoint, Frontend};
+use crate::metrics::Metrics;
+use crate::services::SharedDeps;
+use crate::services::registry::Registry;
+
+/// Endpoint → (decoy version, route index).
+#[derive(Debug, Default)]
+pub struct RoutingTable {
+    routes: HashMap<Endpoint, (Arc<BuiltDecoy>, usize)>,
+    decoys: BTreeMap<String, Arc<BuiltDecoy>>,
+}
+
+impl RoutingTable {
+    /// The decoy and route serving `endpoint`.
+    pub fn lookup(&self, endpoint: &Endpoint) -> Option<(&Arc<BuiltDecoy>, &Route)> {
+        let (d, i) = self.routes.get(endpoint)?;
+        Some((d, d.routes.get(*i)?))
+    }
+
+    /// The decoy and route index serving `endpoint`.
+    pub fn route_of(&self, endpoint: &Endpoint) -> Option<(Arc<BuiltDecoy>, usize)> {
+        self.routes.get(endpoint).map(|(d, i)| (d.clone(), *i))
+    }
+
+    /// Every routed endpoint.
+    pub fn endpoints(&self) -> Vec<Endpoint> {
+        let mut v: Vec<Endpoint> = self.routes.keys().copied().collect();
+        v.sort_by_key(|e| (e.addr, matches!(e.transport, rsh_base::Transport::Udp)));
+        v
+    }
+
+    /// Running decoy versions by id.
+    pub fn decoys(&self) -> &BTreeMap<String, Arc<BuiltDecoy>> {
+        &self.decoys
+    }
+}
+
+/// What a reconcile did.
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct ReconcileReport {
+    /// Desired-state generation.
+    pub generation: u64,
+    /// New decoys started.
+    pub added: Vec<String>,
+    /// Decoys reloaded with a new version.
+    pub changed: Vec<String>,
+    /// Decoys kept as they were.
+    pub unchanged: Vec<String>,
+    /// Decoys stopped.
+    pub removed: Vec<String>,
+    /// Decoys whose new version was refused while the previous one keeps running.
+    pub rolled_back: Vec<String>,
+    /// Decoys that could not be built (id, reason).
+    pub failed: Vec<(String, String)>,
+    /// Decoys not served here (id, reason).
+    pub skipped: Vec<(String, String)>,
+    /// Endpoints that could not be bound (endpoint, error).
+    pub unbound: Vec<(String, String)>,
+    /// Whether the node itself is stopped by the desired state.
+    pub node_stopped: bool,
+}
+
+/// Fleet issues that keep a decoy from being served.
+pub fn blocking(code: FleetIssueCode) -> bool {
+    matches!(
+        code,
+        FleetIssueCode::Duplicate
+            | FleetIssueCode::AddressConflict
+            | FleetIssueCode::AddressNotOwned
+            | FleetIssueCode::Empty
+            | FleetIssueCode::SurfaceConflict
+            | FleetIssueCode::ExposureNotApproved
+            | FleetIssueCode::CallbackNotApproved
+            | FleetIssueCode::CallbackOnInternalDecoy
+            | FleetIssueCode::CallbackExpired
+    )
+}
+
+fn issue_for(issues: &[FleetIssue], index: usize) -> Option<&FleetIssue> {
+    let prefix = format!("decoys.{index}");
+    issues.iter().find(|i| {
+        blocking(i.code)
+            && i.path.strip_prefix(&prefix).is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with('.') || rest.starts_with('[')
+            })
+    })
+}
+
+/// This node's entry in the desired state, if any.
+pub fn node_entry<'a>(
+    state: &'a DesiredState,
+    node: &str,
+) -> Option<&'a rsh_core::fleet::FarmNode> {
+    state.farm_nodes.iter().find(|n| n.name == node)
+}
+
+/// Whether the desired state stops this node (draining, down or retired).
+pub fn node_stopped(state: &DesiredState, node: &str) -> Option<String> {
+    node_entry(state, node).and_then(|n| match n.state {
+        NodeState::Draining | NodeState::Down | NodeState::Retired => {
+            Some(format!("node state {}", n.state.as_str()))
+        }
+        _ => None,
+    })
+}
+
+/// The decoys this node serves, and the others with the reason.
+pub fn select<'a>(
+    state: &'a DesiredState,
+    issues: &[FleetIssue],
+    node: &str,
+    assignment: Assignment,
+) -> (Vec<&'a Decoy>, Vec<(String, String)>) {
+    let mut served = Vec::new();
+    let mut skipped = Vec::new();
+    for (i, d) in state.decoys.iter().enumerate() {
+        let id = d.id.to_string();
+        if assignment == Assignment::Labelled
+            && d.labels.get(FARM_NODE_LABEL).map(String::as_str) != Some(node)
+        {
+            continue;
+        }
+        if !d.lifecycle.is_exposed() {
+            skipped.push((id, format!("lifecycle {}", d.lifecycle.as_str())));
+            continue;
+        }
+        if let Some(issue) = issue_for(issues, i) {
+            skipped.push((id, format!("{}: {}", issue.code.as_str(), issue.message)));
+            continue;
+        }
+        served.push(d);
+    }
+    (served, skipped)
+}
+
+/// Owns the running decoy versions and the routing table.
+pub struct Reconciler {
+    node: String,
+    assignment: Assignment,
+    catalog: Arc<Catalog>,
+    registry: Registry,
+    shared: SharedDeps,
+    frontend: Arc<dyn Frontend>,
+    parent: CancellationToken,
+    metrics: Arc<Metrics>,
+    running: tokio::sync::Mutex<BTreeMap<String, Arc<BuiltDecoy>>>,
+    table: RwLock<Arc<RoutingTable>>,
+    last: Mutex<Option<ReconcileReport>>,
+}
+
+impl std::fmt::Debug for Reconciler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reconciler")
+            .field("node", &self.node)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Reconciler {
+    /// A reconciler with nothing running.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        node: impl Into<String>,
+        assignment: Assignment,
+        catalog: Arc<Catalog>,
+        registry: Registry,
+        shared: SharedDeps,
+        frontend: Arc<dyn Frontend>,
+        parent: CancellationToken,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self {
+            node: node.into(),
+            assignment,
+            catalog,
+            registry,
+            shared,
+            frontend,
+            parent,
+            metrics,
+            running: tokio::sync::Mutex::new(BTreeMap::new()),
+            table: RwLock::new(Arc::new(RoutingTable::default())),
+            last: Mutex::new(None),
+        }
+    }
+
+    /// The current routing table.
+    pub fn table(&self) -> Arc<RoutingTable> {
+        self.table.read().clone()
+    }
+
+    /// The last report.
+    pub fn last_report(&self) -> Option<ReconcileReport> {
+        self.last.lock().clone()
+    }
+
+    /// The catalogue.
+    pub fn catalog(&self) -> &Arc<Catalog> {
+        &self.catalog
+    }
+
+    /// Converges on `state`.
+    pub async fn apply(&self, state: &DesiredState, issues: &[FleetIssue]) -> ReconcileReport {
+        Metrics::inc(&self.metrics.reconcile_runs);
+        let mut running = self.running.lock().await;
+        let mut report = ReconcileReport {
+            generation: state.generation,
+            ..ReconcileReport::default()
+        };
+        let stopped = node_stopped(state, &self.node);
+        report.node_stopped = stopped.is_some();
+        let (wanted, skipped) = if let Some(reason) = &stopped {
+            tracing::warn!(node = %self.node, %reason, "desired state stops this node");
+            (Vec::new(), Vec::new())
+        } else {
+            select(state, issues, &self.node, self.assignment)
+        };
+        report.skipped = skipped;
+        let inputs = BuildInputs {
+            catalog: &self.catalog,
+            registry: &self.registry,
+            shared: &self.shared,
+            parent: &self.parent,
+        };
+        let mut next: BTreeMap<String, Arc<BuiltDecoy>> = BTreeMap::new();
+        for decoy in wanted {
+            let id = decoy.id.to_string();
+            let old = running.get(&id).cloned();
+            let same = match (&old, input_fingerprint(decoy, &self.catalog)) {
+                (Some(o), Ok(fp)) => o.fingerprint == fp,
+                _ => false,
+            };
+            if same {
+                if let Some(o) = old {
+                    report.unchanged.push(id.clone());
+                    next.insert(id, o);
+                }
+                continue;
+            }
+            match build(decoy, &inputs) {
+                Ok(built) => {
+                    if old.is_some() {
+                        report.changed.push(id.clone());
+                    } else {
+                        report.added.push(id.clone());
+                    }
+                    next.insert(id, Arc::new(built));
+                }
+                Err(e) => {
+                    Metrics::inc(&self.metrics.reconcile_failures);
+                    tracing::warn!(decoy = %id, error = %e, "decoy version refused");
+                    report.failed.push((id.clone(), e.to_string()));
+                    if let Some(o) = old {
+                        report.rolled_back.push(id.clone());
+                        next.insert(id, o);
+                    }
+                }
+            }
+        }
+        // Routing table; a decoy whose endpoint is already taken is refused.
+        let mut table = RoutingTable::default();
+        let mut refused = Vec::new();
+        for (id, d) in &next {
+            let clash = d
+                .routes
+                .iter()
+                .find(|r| table.routes.contains_key(&r.endpoint));
+            if let Some(r) = clash {
+                refused.push((
+                    id.clone(),
+                    format!("endpoint {} already served", r.endpoint),
+                ));
+                continue;
+            }
+            for (i, r) in d.routes.iter().enumerate() {
+                table.routes.insert(r.endpoint, (d.clone(), i));
+            }
+            table.decoys.insert(id.clone(), d.clone());
+        }
+        for (id, reason) in refused {
+            next.remove(&id);
+            report.failed.push((id, reason));
+        }
+        // Stop what is gone (removed decoys and replaced versions' kill state carries over).
+        for (id, old) in running.iter() {
+            match next.get(id) {
+                None => {
+                    old.stop();
+                    report.removed.push(id.clone());
+                }
+                Some(new) if !Arc::ptr_eq(new, old) => {
+                    if let Some(reason) = old.killed() {
+                        new.set_killed(Some(reason));
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        let table = Arc::new(table);
+        let endpoints = table.endpoints();
+        *self.table.write() = table;
+        *running = next;
+        drop(running);
+        for status in self.frontend.set_endpoints(endpoints).await {
+            if let Err(e) = status.bound {
+                report.unbound.push((status.endpoint.to_string(), e));
+            }
+        }
+        for v in [
+            &mut report.added,
+            &mut report.changed,
+            &mut report.unchanged,
+            &mut report.removed,
+            &mut report.rolled_back,
+        ] {
+            v.sort();
+        }
+        tracing::info!(
+            generation = report.generation,
+            added = report.added.len(),
+            changed = report.changed.len(),
+            unchanged = report.unchanged.len(),
+            removed = report.removed.len(),
+            failed = report.failed.len(),
+            "reconciled"
+        );
+        *self.last.lock() = Some(report.clone());
+        report
+    }
+
+    /// Stops every decoy (shutdown).
+    pub async fn stop_all(&self) {
+        let mut running = self.running.lock().await;
+        for d in running.values() {
+            d.stop();
+        }
+        running.clear();
+        *self.table.write() = Arc::new(RoutingTable::default());
+    }
+}
