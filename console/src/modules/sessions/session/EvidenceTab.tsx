@@ -1,97 +1,88 @@
 import { Download } from 'lucide-react';
-import { useDownloadObject } from '@/api/queries';
-import type { SessionDetail } from '@/api/types';
+import type { EvidenceLink, SessionDetail } from '@/api/schemas';
 import { usePermission } from '@/auth';
-import { Button, Card, CopyButton, useToast } from '@/components';
-import { formatBytes } from '@/lib/bytes';
-import { formatTimestamp } from '@/lib/format';
+import { Button, Card, CopyButton, describeError, useToast } from '@/components';
+import { useEvidenceDownload } from '../data';
 import styles from './session.module.css';
 
-/** Packet capture with decryption keys, integrity hashes and the custody record. */
-export function EvidenceTab({ detail }: { detail: SessionDetail }) {
-  const ev = detail.evidence;
-  const download = useDownloadObject();
-  const decision = usePermission('download_evidence');
+const KIND_LABEL: Record<EvidenceLink['kind'], string> = {
+  capture: 'Packet capture',
+  request: 'Request body',
+  response: 'Response body',
+};
+
+/**
+ * The session's evidence links with their integrity hashes. The recording downloads through
+ * `downloadObject` (needs `evidence.download`); request and response bodies are captured
+ * content the API serves only as data, so they open in the timeline, never as a file.
+ */
+export function EvidenceTab({
+  detail,
+  onShowTransaction,
+}: {
+  detail: SessionDetail;
+  onShowTransaction: (id: string) => void;
+}) {
+  const download = useEvidenceDownload();
+  const decision = usePermission('evidence.download');
   const toast = useToast();
+  const capture = detail.links.find((l) => l.kind === 'capture');
   const fail = (err: unknown) =>
-    toast.show({
-      title: 'Download failed',
-      description: err instanceof Error ? err.message : String(err),
-      tone: 'danger',
-    });
+    toast.show({ title: 'Download failed', description: describeError(err), tone: 'danger' });
   return (
-    <div className={`${styles.panel} ${styles.split}`}>
-      <Card title="Capture">
-        <div className={styles.toolbar}>
-          <Button
-            size="sm"
-            variant="primary"
-            icon={<Download size={13} aria-hidden="true" />}
-            disabled={!decision.allowed}
-            title={decision.allowed ? undefined : decision.reason}
-            onClick={() =>
-              download(
-                ev.pcap.sha256,
-                `${detail.session.id}.pcap`,
-                'application/vnd.tcpdump.pcap',
-              ).catch(fail)
-            }
-          >
-            Packet capture ({formatBytes(ev.pcap.size)})
-          </Button>
-          {ev.tlsKeys && (
+    <div className={styles.panel}>
+      <Card title="Recording">
+        {capture ? (
+          <div className={styles.toolbar}>
             <Button
               size="sm"
+              variant="primary"
               icon={<Download size={13} aria-hidden="true" />}
               disabled={!decision.allowed}
-              title={decision.allowed ? 'NSS key log for Wireshark' : decision.reason}
-              onClick={() =>
-                ev.tlsKeys &&
-                download(ev.tlsKeys.sha256, `${detail.session.id}.keylog`, 'text/plain').catch(fail)
-              }
+              title={decision.allowed ? undefined : decision.reason}
+              onClick={() => download(capture.href, `${detail.id}.pcap`).catch(fail)}
             >
-              TLS key log
+              Packet capture
             </Button>
-          )}
-        </div>
-        <p className={styles.txMeta} style={{ marginTop: 'var(--space-4)' }}>
-          Stored at <span className="mono">{ev.pcap.uri}</span>
-        </p>
-        <h3 className={styles.txMeta} style={{ margin: 'var(--space-5) 0 var(--space-3)' }}>
-          Integrity
-        </h3>
+          </div>
+        ) : (
+          <p className={styles.txMeta}>No recording is stored for this session.</p>
+        )}
+      </Card>
+      <Card title="Integrity">
         <table className={styles.table} aria-label="Integrity hashes">
           <thead>
             <tr>
               <th scope="col">Object</th>
               <th scope="col">SHA-256</th>
               <th scope="col">
-                <span className="visually-hidden">Copy</span>
+                <span className="visually-hidden">Actions</span>
               </th>
             </tr>
           </thead>
           <tbody>
-            {ev.integrity.map((h) => (
-              <tr key={h.label}>
-                <td>{h.label}</td>
-                <td className={styles.mono}>{h.value}</td>
+            {detail.links.map((l) => (
+              <tr key={`${l.kind}-${l.sha256}-${l.transaction ?? ''}`}>
+                <td>{KIND_LABEL[l.kind]}</td>
+                <td className={styles.mono}>{l.sha256}</td>
                 <td>
-                  <CopyButton value={h.value} label={`Copy hash of ${h.label}`} />
+                  <span className={styles.chips}>
+                    <CopyButton value={l.sha256} label={`Copy hash of ${KIND_LABEL[l.kind]}`} />
+                    {l.kind !== 'capture' && l.transaction && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => l.transaction && onShowTransaction(l.transaction)}
+                      >
+                        Show in timeline
+                      </Button>
+                    )}
+                  </span>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
-      </Card>
-      <Card title="Custody record">
-        <ol className={styles.custody}>
-          {ev.custody.map((c, i) => (
-            <li key={i}>
-              <span className={styles.custodyTime}>{formatTimestamp(c.at, true)}</span>
-              {c.action} <span className={styles.txMeta}>by {c.by}</span>
-            </li>
-          ))}
-        </ol>
       </Card>
     </div>
   );

@@ -35,14 +35,13 @@ export function toJson(value: unknown): string {
   );
 }
 
-/** Triggers a browser download of text or bytes. */
-export function downloadFile(
-  fileName: string,
-  content: string | Uint8Array,
-  mimeType: string,
-): void {
-  const part: BlobPart = typeof content === 'string' ? content : new Uint8Array(content);
-  const blob = new Blob([part], { type: mimeType });
+/**
+ * Saves text the console produced itself (a table export of the rows on screen) as a file.
+ * Text only: captured bytes never reach the browser as a file except through the API's
+ * download operations (`useDownload`).
+ */
+export function downloadFile(fileName: string, content: string, mimeType: string): void {
+  const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

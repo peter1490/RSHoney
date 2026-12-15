@@ -1,29 +1,40 @@
 /**
- * THE SWAP POINT. The whole console talks to the backend through the `api` object exported here.
+ * The console's data layer. Pages and module `data.ts` files import from here:
  *
- * Today it is the in-memory mock (loaded on first use, in its own chunk). When the backend's
- * OpenAPI description lands, generate types, complete `http/httpApi.ts` against it, and change
- * the one expression below (or set VITE_RSH_API=http). Nothing else in the console imports the mock.
+ *   import { useApiQuery, useApiMutation, ApiError } from '@/api';
+ *   import type { SessionSummary } from '@/api/schemas';
  */
 
-import { config } from '@/app/config';
-import type { ApiClient } from './client';
-import { createHttpApi } from './http/httpApi';
-import { lazyClient } from './lazyClient';
-
-export const api: ApiClient =
-  config.api === 'http'
-    ? createHttpApi({ baseUrl: config.apiBase })
-    : lazyClient('mock', () =>
-        import('./mock').then((m) =>
-          m.createMockApi({
-            seed: config.mock.seed,
-            sessionCount: config.mock.sessions,
-            latencyMs: config.mock.latencyMs,
-          }),
-        ),
-      );
-
-export type { ApiClient } from './client';
-export { ApiError } from './client';
-export type * from './types';
+export { ApiError, isApiError, type ApiErrorCode } from './errors';
+export {
+  OPERATIONS,
+  operation,
+  resolveHref,
+  type ApiModule,
+  type ApiResult,
+  type CallArgs,
+  type ListItem,
+  type ListOperationId,
+  type OperationId,
+  type SuccessBody,
+} from './contract';
+export {
+  apiQueryKey,
+  etagOf,
+  invalidateModules,
+  isAccepted,
+  moduleQueryKey,
+  useApiInfiniteList,
+  useApiMutation,
+  useApiQuery,
+  useApiResource,
+  useInvalidateModules,
+  useSecretMutation,
+  type ApiMutationOptions,
+  type ApiQueryOptions,
+} from './hooks';
+export { useDownload, useDownloadHref, useExport } from './download';
+export { rangeParams, sortParam } from './params';
+export { SECRET_OPERATIONS, isSecretOperation, type SecretOperationId } from './secrets';
+export { TransportProvider, useTransport } from './TransportProvider';
+export type { FileResult, Transport } from './transport';

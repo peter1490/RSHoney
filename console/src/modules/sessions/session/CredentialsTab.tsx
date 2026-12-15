@@ -1,126 +1,111 @@
-import { Eye } from 'lucide-react';
-import type { CredentialAttempt, DirectoryMatch, SessionDetail } from '@/api/types';
+import { Link } from 'react-router';
+import type { SecretField } from '@/api/schemas';
 import { paths } from '@/app/paths';
-import { usePermission } from '@/auth';
-import { Badge, Button, EmptyState, useToast, type BadgeTone } from '@/components';
+import { Badge, EmptyState } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
 import { formatTimestamp, truncateMiddle } from '@/lib/format';
-import { Link } from 'react-router';
+import type { TxView } from './model';
 import styles from './session.module.css';
 
-const MATCH_TONE: Record<DirectoryMatch, BadgeTone> = {
-  none: 'neutral',
-  user: 'warning',
-  privileged: 'danger',
-  executive: 'danger',
-};
-const MATCH_LABEL: Record<DirectoryMatch, string> = {
-  none: 'no match',
-  user: 'real user',
-  privileged: 'privileged account',
-  executive: 'executive',
-};
+type CredentialRow = TxView & { credential: NonNullable<TxView['credential']> };
 
-const COLUMNS: readonly ColumnDef<CredentialAttempt>[] = [
+/** What the session view says about a secret. It never shows a value, even a clear one. */
+function secretState(secret: SecretField | null | undefined): string {
+  if (!secret) return '—';
+  if (!('state' in secret)) return 'sealed';
+  return secret.state === 'redacted' ? 'redacted' : 'held in clear (reveal in Credentials)';
+}
+
+const COLUMNS: readonly ColumnDef<CredentialRow>[] = [
   {
     id: 'time',
     header: 'Time (UTC)',
-    value: (c) => c.timestamp,
-    cell: (c) => <span className="num">{formatTimestamp(c.timestamp, true)}</span>,
+    value: (c) => c.at,
+    cell: (c) => <span className="num">{formatTimestamp(c.at, true)}</span>,
     width: 190,
   },
   {
-    id: 'user',
+    id: 'principal',
     header: 'User name',
-    value: (c) => c.username,
-    cell: (c) => <span className="mono">{c.username}</span>,
+    value: (c) => c.credential.principal ?? '',
+    cell: (c) => <span className="mono">{c.credential.principal ?? '—'}</span>,
     width: 200,
   },
   {
-    id: 'match',
-    header: 'Directory',
-    value: (c) => c.directoryMatch,
-    cell: (c) => <Badge tone={MATCH_TONE[c.directoryMatch]}>{MATCH_LABEL[c.directoryMatch]}</Badge>,
-    width: 160,
+    id: 'service',
+    header: 'Service',
+    value: (c) => c.credential.service ?? '',
+    width: 120,
+  },
+  {
+    id: 'mechanism',
+    header: 'Mechanism',
+    value: (c) => c.credential.mechanism ?? '',
+    width: 140,
+  },
+  {
+    id: 'honey',
+    header: 'Honey account',
+    value: (c) => (c.credential.honey_account ? 'yes' : 'no'),
+    cell: (c) =>
+      c.credential.honey_account ? <Badge tone="danger">honey account</Badge> : <span>—</span>,
+    width: 140,
   },
   {
     id: 'secret',
     header: 'Secret (keyed hash)',
-    value: (c) => c.secretHash,
-    cell: (c) => (
-      <span className="mono" title={c.secretHash}>
-        {truncateMiddle(c.secretHash, 28)}
-      </span>
-    ),
+    value: (c) => c.credential.secret_hash ?? '',
+    cell: (c) =>
+      c.credential.secret_hash ? (
+        <span className="mono" title={c.credential.secret_hash}>
+          {truncateMiddle(c.credential.secret_hash, 28)}
+        </span>
+      ) : (
+        <span>{secretState(c.credential.secret)}</span>
+      ),
     width: 260,
   },
-  { id: 'method', header: 'Method', value: (c) => c.method, width: 140 },
   {
     id: 'result',
     header: 'Result',
-    value: (c) => c.result,
-    cell: (c) => <Badge tone={c.result === 'accepted' ? 'danger' : 'neutral'}>{c.result}</Badge>,
-    width: 100,
-  },
-  {
-    id: 'token',
-    header: 'Honeytoken',
-    value: (c) => c.honeytokenId,
-    cell: (c) => (c.honeytokenId ? <Link to={paths.honeytokens}>{c.honeytokenId}</Link> : '—'),
-    width: 140,
+    value: (c) => c.credential.result ?? '',
+    cell: (c) => (
+      <Badge tone={c.credential.result === 'accepted' ? 'danger' : 'neutral'}>
+        {c.credential.result ?? 'unknown'}
+      </Badge>
+    ),
+    width: 110,
   },
 ];
 
 /**
- * Credential attempts of the session. Secrets are keyed hashes (docs/05 §2.6); clear text needs a
- * named grant and every reveal is audited, so the reveal control is gated on that grant.
+ * Credential attempts of the session, from its credential events. Secrets show as keyed hashes:
+ * a clear-text reveal is a named-grant operation of the Credentials module, audited, and never
+ * shown here.
  */
-export function CredentialsTab({ detail }: { detail: SessionDetail }) {
-  const reveal = usePermission('view_clear_passwords');
-  const toast = useToast();
-  const matches = detail.credentials.filter((c) => c.directoryMatch !== 'none').length;
-  if (detail.credentials.length === 0)
-    return <EmptyState title="No credential attempt in this session" />;
+export function CredentialsTab({ transactions }: { transactions: readonly TxView[] }) {
+  const rows = transactions.filter((t): t is CredentialRow => t.credential !== null);
+  if (rows.length === 0) return <EmptyState title="No credential attempt in this session" />;
+  const honey = rows.filter((c) => c.credential.honey_account).length;
   return (
     <div className={styles.panel}>
-      {matches > 0 && (
+      {honey > 0 && (
         <div className={`${styles.banner} ${styles.bannerDanger}`} role="note">
-          {matches} {matches === 1 ? 'attempt uses' : 'attempts use'} a real directory account name.
+          {honey} {honey === 1 ? 'attempt uses' : 'attempts use'} one of the persona&apos;s honey
+          accounts.
         </div>
       )}
       <DataTable
         label="Credential attempts"
-        rows={detail.credentials}
+        rows={rows}
         columns={COLUMNS}
         rowKey={(c) => c.id}
         stateKey="cr"
         defaultSort={{ id: 'time', desc: false }}
         height={360}
-        exportName={`${detail.session.id}-credentials`}
-        rowTone={(c) =>
-          c.directoryMatch === 'privileged' || c.directoryMatch === 'executive'
-            ? 'danger'
-            : c.directoryMatch === 'user'
-              ? 'warning'
-              : null
-        }
-        toolbar={
-          <Button
-            size="sm"
-            icon={<Eye size={14} aria-hidden="true" />}
-            disabled={!reveal.allowed}
-            title={reveal.allowed ? reveal.reason : reveal.reason}
-            onClick={() =>
-              toast.show({
-                title: 'Clear-text reveal requested',
-                description: 'This access is audited. Mock data holds no clear-text secrets.',
-                tone: 'info',
-              })
-            }
-          >
-            Reveal clear text
-          </Button>
-        }
+        exportMenu={null}
+        rowTone={(c) => (c.credential.honey_account ? 'danger' : null)}
+        toolbar={<Link to={paths.credentials}>Open the credentials module</Link>}
       />
     </div>
   );

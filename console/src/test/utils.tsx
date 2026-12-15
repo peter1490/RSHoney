@@ -2,21 +2,117 @@ import { QueryClient } from '@tanstack/react-query';
 import { render, type RenderResult } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { createMemoryRouter, RouterProvider, type RouteObject } from 'react-router';
-import type { ApiClient } from '@/api/client';
-import { createMockApi } from '@/api/mock';
+import { afterEach } from 'vitest';
+import {
+  createMockTransportFrom,
+  createWorld,
+  discoverModuleMocks,
+  type MockModule,
+  type MockTransport,
+  type World,
+} from '@/api/mock';
+import type { Permission, Role } from '@/api/schemas';
+import { createSessionSignal } from '@/api/session';
 import { AppProviders } from '@/app/AppProviders';
 import { buildRoutes } from '@/app/routes';
+import type { Runtime } from '@/app/runtime';
 import { TimeProvider } from '@/app/time';
-import { createDevAdapter, devUser, type AuthAdapter, type Capability, type Role } from '@/auth';
+import { createDevAdapter, type DevAdapter } from '@/auth/devAdapter';
 
 /** Fixed clock for tests: data and "now" agree, so relative ranges are deterministic. */
 export const TEST_NOW = Date.UTC(2026, 11, 14, 12, 0, 0);
+export const TEST_SEED = 7;
+export const TEST_SESSIONS = 3000;
 
-let sharedApi: ApiClient | null = null;
-/** One seeded mock API per test file (generation is the slow part). */
-export function testApi(): ApiClient {
-  sharedApi ??= createMockApi({ seed: 7, now: TEST_NOW, sessionCount: 3000, latencyMs: 0 });
-  return sharedApi;
+let sharedWorld: World | null = null;
+/** One seeded world per test file (generation is the slow part); transports are per test. */
+export function testWorld(): World {
+  sharedWorld ??= createWorld({ seed: TEST_SEED, now: TEST_NOW, sessions: TEST_SESSIONS });
+  return sharedWorld;
+}
+
+/**
+ * Contract violations the mock reported during the test (a response that does not match its
+ * schema, an undeclared status). Any of them fails the test that caused it.
+ */
+const violations: string[] = [];
+afterEach(() => {
+  const found = violations.splice(0);
+  if (found.length) throw new Error(`Mock contract violations:\n${found.join('\n')}`);
+});
+
+/** In-memory `Storage` (keeps tests off the real sessionStorage unless they look at it). */
+export function memoryStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    clear: () => map.clear(),
+    getItem: (k) => map.get(k) ?? null,
+    key: (i) => [...map.keys()][i] ?? null,
+    removeItem: (k) => void map.delete(k),
+    setItem: (k, v) => void map.set(k, String(v)),
+  };
+}
+
+export interface TestRuntime extends Runtime {
+  transport: MockTransport;
+  auth: DevAdapter;
+  /**
+   * The API revokes the session: the mock answers 401 to every call while the console still
+   * holds its sign-in, until the next sign-in.
+   */
+  revoke(): void;
+}
+
+export interface RuntimeOptions {
+  /** Roles of the signed-in test user; `null` starts signed out. */
+  roles?: Role[] | null;
+  grants?: Permission[];
+  name?: string;
+  /** Storage of the dev sign-in (default: a fresh in-memory one). */
+  storage?: Storage;
+  modules?: readonly MockModule[];
+  world?: World;
+}
+
+/** A mock runtime as the development build makes it, with a signed-in test user. */
+export function testRuntime({
+  roles = ['analyst'],
+  grants = [],
+  name = 'Test User',
+  storage = memoryStorage(),
+  modules,
+  world = testWorld(),
+}: RuntimeOptions = {}): TestRuntime {
+  const session = createSessionSignal();
+  const dev = createDevAdapter(storage);
+  if (roles !== null) void dev.signIn({ identity: { name, roles, grants } });
+  let revoked = false;
+  const auth: DevAdapter = {
+    ...dev,
+    async signIn(request) {
+      await dev.signIn(request);
+      revoked = false;
+    },
+  };
+  const transport = createMockTransportFrom({
+    world,
+    modules: modules ?? discoverModuleMocks(),
+    principal: () => (revoked ? null : auth.principal()),
+    latencyMs: 0,
+    onUnauthenticated: session.report,
+    report: (message) => violations.push(message),
+  });
+  return {
+    transport,
+    auth,
+    session,
+    revoke: () => {
+      revoked = true;
+    },
+  };
 }
 
 export function testQueryClient(): QueryClient {
@@ -28,53 +124,41 @@ export function testQueryClient(): QueryClient {
   });
 }
 
-export function signedInAdapter(
-  roles: Role[] = ['analyst'],
-  grants: Capability[] = [],
-): AuthAdapter {
-  const storage = window.sessionStorage;
-  const adapter = createDevAdapter(storage);
-  void adapter.signIn({ user: devUser('Test User', roles, grants) });
-  return adapter;
+export interface RenderOptions extends RuntimeOptions {
+  path?: string;
+  runtime?: TestRuntime;
+  routes?: RouteObject[];
+  queryClient?: QueryClient;
 }
 
-export interface RenderOptions {
-  path?: string;
-  roles?: Role[] | null;
-  grants?: Capability[];
-  api?: ApiClient;
-  routes?: RouteObject[];
-}
+export type AppRender = RenderResult & {
+  router: ReturnType<typeof createMemoryRouter>;
+  runtime: TestRuntime;
+  queryClient: QueryClient;
+};
 
 /** Renders the whole app (or given routes) at `path` with a signed-in dev user. */
 export function renderApp({
   path = '/',
-  roles = ['analyst'],
-  grants = [],
-  api = testApi(),
+  runtime,
   routes,
-}: RenderOptions = {}): RenderResult & { router: ReturnType<typeof createMemoryRouter> } {
-  const auth =
-    roles === null ? createDevAdapter(window.sessionStorage) : signedInAdapter(roles, grants);
+  queryClient = testQueryClient(),
+  ...runtimeOptions
+}: RenderOptions = {}): AppRender {
+  const rt = runtime ?? testRuntime(runtimeOptions);
   const router = createMemoryRouter(routes ?? buildRoutes(), { initialEntries: [path] });
   const result = render(
-    <AppProviders api={api} auth={auth} queryClient={testQueryClient()} clock={() => TEST_NOW}>
+    <AppProviders runtime={rt} queryClient={queryClient} clock={() => TEST_NOW}>
       <RouterProvider router={router} />
     </AppProviders>,
   );
-  return { ...result, router };
+  return { ...result, router, runtime: rt, queryClient };
 }
 
 /** Renders a component inside providers, a router and the time context (for component tests). */
-export function renderWithProviders(
-  ui: ReactElement,
-  { path = '/', roles = ['analyst'], grants = [], api = testApi() }: RenderOptions = {},
-) {
+export function renderWithProviders(ui: ReactElement, options: RenderOptions = {}): AppRender {
   return renderApp({
-    path,
-    roles,
-    grants,
-    api,
+    ...options,
     routes: [{ path: '*', element: <TimeProvider>{ui}</TimeProvider> }],
   });
 }

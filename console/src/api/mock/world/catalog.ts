@@ -351,7 +351,7 @@ export const ACTOR_NAMES = [
 export const ACTOR_CLASSES: readonly (readonly [SourceClass, number])[] = [
   ['exploit_sprayer', 7],
   ['commodity_bot', 5],
-  ['hands_on', 4],
+  ['hands_on_operator', 4],
   ['targeted', 2],
 ];
 
@@ -553,7 +553,7 @@ export const PRODUCTION_SYSTEMS = [
 export const STAGE_WEIGHTS: readonly (readonly [ExploitStage, number])[] = [
   ['check', 50],
   ['trigger', 30],
-  ['payload', 14],
+  ['payload_delivery', 14],
   ['execution', 6],
 ];
 

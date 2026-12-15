@@ -1,4 +1,4 @@
-import { Copy, Download } from 'lucide-react';
+import { Copy } from 'lucide-react';
 import {
   memo,
   useEffect,
@@ -19,7 +19,7 @@ import {
   toHex,
   toPrintableText,
 } from '@/lib/bytes';
-import { copyText, downloadFile } from '@/lib/export';
+import { copyText } from '@/lib/export';
 import { useVirtualRows } from '@/lib/hooks/useVirtualRows';
 import { displayGlyph, lineOf, textLineStarts, type ByteRange } from './glyphs';
 import styles from './RawBytesViewer.module.css';
@@ -43,8 +43,6 @@ export interface RawBytesViewerProps {
   onSelectionChange?: (selection: ByteSelection | null) => void;
   defaultMode?: 'hex' | 'text';
   height?: number;
-  /** File name for "Download". */
-  fileName?: string;
 }
 
 const BYTES_PER_ROW = 16;
@@ -144,7 +142,6 @@ export function RawBytesViewer({
   onSelectionChange,
   defaultMode = 'hex',
   height = 360,
-  fileName,
 }: RawBytesViewerProps) {
   const [mode, setMode] = useState<'hex' | 'text'>(defaultMode);
   const [anchor, setAnchor] = useState<number | null>(null);
@@ -421,15 +418,6 @@ export function RawBytesViewer({
           items={copyItems}
           align="end"
         />
-        {fileName && (
-          <Button
-            size="sm"
-            icon={<Download size={13} aria-hidden="true" />}
-            onClick={() => downloadFile(fileName, bytes, 'application/octet-stream')}
-          >
-            Download
-          </Button>
-        )}
       </div>
       {/* A focusable, keyboard-operable byte grid: arrows move, Shift extends, Ctrl/⌘+C copies. */}
       {/* eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}

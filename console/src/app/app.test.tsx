@@ -1,16 +1,25 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
+import { ROLE_MATRIX } from '@/api/generated/meta';
+import type { Permission, Role } from '@/api/schemas';
+import { moduleStatus } from '@/modules/discovery';
 import { MODULES, navigationFor } from '@/modules/registry';
-import { renderApp } from '@/test/utils';
+import { renderApp, testWorld } from '@/test/utils';
 import { withGlobalParams } from './navigation';
 import { sessionQueryFor } from './shell/GlobalSearch';
+
+/** Whether one of `roles` holds `permission` in any mode, per the contract's role matrix. */
+const holds =
+  (...roles: Role[]) =>
+  (permission: Permission) =>
+    ROLE_MATRIX.some((r) => r.permission === permission && roles.some((role) => r.roles[role]));
 
 describe('module registry', () => {
   it('has the sixteen modules of docs/05 §2 in five groups', () => {
     expect(MODULES).toHaveLength(16);
     expect(new Set(MODULES.map((m) => m.path)).size).toBe(16);
-    const admin = navigationFor(['admin']);
+    const admin = navigationFor(holds('admin'));
     expect(admin.map((g) => g.group)).toEqual([
       'operate',
       'investigate',
@@ -19,8 +28,8 @@ describe('module registry', () => {
       'administer',
     ]);
     expect(admin.flatMap((g) => g.modules)).toHaveLength(16);
-    expect(navigationFor(['viewer']).flatMap((g) => g.modules)).toHaveLength(15);
-    expect(navigationFor(['auditor']).some((g) => g.group === 'administer')).toBe(true);
+    expect(navigationFor(holds('viewer')).flatMap((g) => g.modules)).toHaveLength(15);
+    expect(navigationFor(holds('auditor')).some((g) => g.group === 'administer')).toBe(true);
   });
 });
 
@@ -36,7 +45,8 @@ describe('navigation helpers', () => {
 
   it('turns global search text into a session query', () => {
     expect(sessionQueryFor(' 203.0.113.9 ')).toBe('source.ip:203.0.113.9');
-    expect(sessionQueryFor('cve-2024-3400')).toBe('rshoney.attribution.vuln:CVE-2024-3400');
+    expect(sessionQueryFor('cve-2024-3400')).toBe('vuln:CVE-2024-3400');
+    expect(sessionQueryFor('a"b')).toBe('"a\\"b"');
     expect(sessionQueryFor('two words')).toBe('"two words"');
   });
 });
@@ -64,7 +74,7 @@ describe('shell', () => {
   });
 
   it('routes every module and entity link (no dead ends)', async () => {
-    for (const m of MODULES.filter((x) => x.status === 'placeholder')) {
+    for (const m of MODULES.filter((x) => moduleStatus(x.id) === 'placeholder')) {
       const { unmount } = renderApp({ path: m.path, roles: ['admin'] });
       expect(await screen.findByRole('heading', { level: 1, name: m.title })).toBeInTheDocument();
       unmount();
@@ -75,7 +85,7 @@ describe('shell', () => {
     ).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Search the sessions of this actor/ })).toHaveAttribute(
       'href',
-      '/sessions?q=rshoney.actor.id%3AACT-7',
+      '/sessions?q=actor%3AACT-7',
     );
     unmount();
     renderApp({ path: '/no/such/page', roles: ['analyst'] });
@@ -138,6 +148,21 @@ describe('shell', () => {
     await waitFor(() => expect(router.state.location.pathname).toBe('/sessions'));
     expect(new URLSearchParams(router.state.location.search).get('q')).toBe(
       'source.ip:198.51.100.23',
+    );
+  });
+
+  it('lists the API search hits and opens them as console pages', async () => {
+    const user = userEvent.setup();
+    const target = testWorld().sessions[3];
+    if (!target) throw new Error('no session in the test world');
+    const { router } = renderApp({ path: '/cases', roles: ['analyst'] });
+    await screen.findByRole('navigation', { name: 'Modules' });
+    await user.keyboard('{Control>}k{/Control}');
+    await user.type(screen.getByRole('combobox', { name: 'Search text' }), target.summary.id);
+    const hit = await screen.findByRole('option', { name: new RegExp(`Session$`) });
+    await user.click(hit);
+    await waitFor(() =>
+      expect(router.state.location.pathname).toBe(`/sessions/${target.summary.id}`),
     );
   });
 

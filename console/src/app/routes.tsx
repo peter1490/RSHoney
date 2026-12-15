@@ -1,24 +1,50 @@
-import { Navigate, type RouteObject } from 'react-router';
+import { Navigate, Outlet, type RouteObject } from 'react-router';
+import type { EntityKind } from '@/domain/vocab';
+import { MODULE_ROUTES } from '@/modules/discovery';
 import { PlaceholderPage } from '@/modules/PlaceholderPage';
+import { MODULES } from '@/modules/registry';
 import { RequireModule } from '@/modules/RequireModule';
-import type { ModuleId } from '@/modules/types';
+import type { ModuleDef, ModuleId } from '@/modules/types';
 import { NotFoundPage, RouteErrorPage } from './pages/StatusPages';
 import { SignInPage } from './pages/SignInPage';
 import { AppShell } from './shell';
 
-const gated = (id: ModuleId, element: React.ReactNode) => (
-  <RequireModule id={id}>{element}</RequireModule>
-);
-const placeholder = (id: ModuleId, path: string): RouteObject => ({
-  path,
-  element: gated(id, <PlaceholderPage moduleId={id} />),
-});
+/**
+ * Detail routes kept alive while their module is a placeholder, so entity links never dead-end.
+ * A live module provides its own detail routes in its `routes.tsx`.
+ */
+const PLACEHOLDER_DETAILS: readonly { module: ModuleId; path: string; entity: EntityKind }[] = [
+  { module: 'actors', path: ':id', entity: 'actor' },
+  { module: 'artifacts', path: ':id', entity: 'artifact' },
+  { module: 'exploits', path: ':id', entity: 'vulnerability' },
+  { module: 'fleet', path: 'decoys/:id', entity: 'decoy' },
+];
+
+function moduleRoute(m: ModuleDef): RouteObject {
+  const live = MODULE_ROUTES[m.id];
+  return {
+    path: m.path.replace(/^\//, ''),
+    element: (
+      <RequireModule id={m.id}>
+        <Outlet />
+      </RequireModule>
+    ),
+    children: live
+      ? live.routes
+      : [
+          { index: true, element: <PlaceholderPage moduleId={m.id} /> },
+          ...PLACEHOLDER_DETAILS.filter((d) => d.module === m.id).map((d) => ({
+            path: d.path,
+            element: <PlaceholderPage moduleId={m.id} entity={d.entity} />,
+          })),
+        ],
+  };
+}
 
 /**
- * The route table. Ready pages are lazy routes (own chunks: charts and investigation views stay
- * out of the first load); placeholders are tiny and eager. Every module of docs/05 §2 has a
- * route; entity detail routes exist for every
- * kind an EntityLink can point to, so no link dead-ends. Paths must match `paths` in paths.ts.
+ * The route table, built from the registry and the modules found in `src/modules/<id>/routes.tsx`
+ * (`discovery.ts`): no module is named here. Live module pages are lazy routes (own chunks);
+ * placeholders are tiny and eager. Paths must match `paths` in paths.ts.
  */
 export function buildRoutes(): RouteObject[] {
   return [
@@ -35,52 +61,7 @@ export function buildRoutes(): RouteObject[] {
           errorElement: <RouteErrorPage />,
           children: [
             { index: true, element: <Navigate to="/overview" replace /> },
-            {
-              path: 'overview',
-              lazy: async () => ({
-                Component: (await import('@/modules/overview/OverviewPage')).OverviewPage,
-              }),
-            },
-            placeholder('live', 'live'),
-            placeholder('alerting', 'alerting'),
-            {
-              path: 'sessions',
-              lazy: async () => ({
-                Component: (await import('@/modules/sessions/SessionsSearchPage'))
-                  .SessionsSearchPage,
-              }),
-            },
-            {
-              path: 'sessions/:id',
-              lazy: async () => ({
-                Component: (await import('@/modules/sessions/SessionPage')).SessionPage,
-              }),
-            },
-            placeholder('actors', 'actors'),
-            { path: 'actors/:id', element: <PlaceholderPage moduleId="actors" entity="actor" /> },
-            placeholder('artifacts', 'artifacts'),
-            {
-              path: 'artifacts/:id',
-              element: <PlaceholderPage moduleId="artifacts" entity="artifact" />,
-            },
-            placeholder('cases', 'cases'),
-            placeholder('exploits', 'exploits'),
-            {
-              path: 'exploits/:id',
-              element: <PlaceholderPage moduleId="exploits" entity="vulnerability" />,
-            },
-            placeholder('credentials', 'credentials'),
-            placeholder('sharing', 'sharing'),
-            placeholder('reports', 'reports'),
-            placeholder('honeytokens', 'honeytokens'),
-            placeholder('fleet', 'fleet'),
-            {
-              path: 'fleet/decoys/:id',
-              element: <PlaceholderPage moduleId="fleet" entity="decoy" />,
-            },
-            placeholder('world', 'world'),
-            placeholder('profiles', 'profiles'),
-            placeholder('admin', 'admin'),
+            ...MODULES.map(moduleRoute),
             { path: '*', element: <NotFoundPage /> },
           ],
         },

@@ -16,17 +16,19 @@ import {
   Share2,
   Users,
 } from 'lucide-react';
+import type { Permission } from '@/api/schemas';
 import { paths } from '@/app/paths';
-import type { Role } from '@/auth';
 import { MODULE_GROUPS, type ModuleDef, type ModuleGroup, type ModuleId } from './types';
 
 /**
- * The sixteen modules of docs/05 §2, in navigation order. Adding a module: add its entry here,
- * its folder under `src/modules/<id>/`, and its routes in `src/app/routes.tsx` (CONTRIBUTING.md).
+ * The sixteen modules of docs/05 §2, in navigation order: static metadata only. A module's pages,
+ * data and mock live in `src/modules/<id>/` and are discovered from there (`discovery.ts`);
+ * building or finishing a module never edits this file (CONTRIBUTING.md).
  */
 export const MODULES: readonly ModuleDef[] = [
   {
     id: 'overview',
+    apiModules: ['overview'],
     title: 'Overview',
     group: 'operate',
     path: paths.overview,
@@ -40,10 +42,10 @@ export const MODULES: readonly ModuleDef[] = [
       'Decoy health and fidelity status',
     ],
     docRef: 'docs/05 §2.1',
-    status: 'ready',
   },
   {
     id: 'live',
+    apiModules: ['live'],
     title: 'Live feed',
     group: 'operate',
     path: paths.live,
@@ -55,10 +57,10 @@ export const MODULES: readonly ModuleDef[] = [
       'Pin a session or an actor for notification',
     ],
     docRef: 'docs/05 §2.2',
-    status: 'placeholder',
   },
   {
     id: 'alerting',
+    apiModules: ['detection'],
     title: 'Detection & alerting',
     group: 'operate',
     path: paths.alerting,
@@ -71,10 +73,10 @@ export const MODULES: readonly ModuleDef[] = [
       'Draft, test and export Sigma, Suricata and YARA rules',
     ],
     docRef: 'docs/05 §2.12',
-    status: 'placeholder',
   },
   {
     id: 'sessions',
+    apiModules: ['sessions'],
     title: 'Sessions',
     group: 'investigate',
     path: paths.sessions,
@@ -89,10 +91,10 @@ export const MODULES: readonly ModuleDef[] = [
       'Actions: lab replay, detection rule, case, block, watchlist',
     ],
     docRef: 'docs/05 §2.3',
-    status: 'ready',
   },
   {
     id: 'actors',
+    apiModules: ['actors'],
     title: 'Actors & campaigns',
     group: 'investigate',
     path: paths.actors,
@@ -106,10 +108,10 @@ export const MODULES: readonly ModuleDef[] = [
       'Campaigns around an exploit or payload family',
     ],
     docRef: 'docs/05 §2.4',
-    status: 'placeholder',
   },
   {
     id: 'artifacts',
+    apiModules: ['artifacts'],
     title: 'Artifacts & malware',
     group: 'investigate',
     path: paths.artifacts,
@@ -122,10 +124,10 @@ export const MODULES: readonly ModuleDef[] = [
       'Safe download in an encrypted archive; push to CTI',
     ],
     docRef: 'docs/05 §2.7',
-    status: 'placeholder',
   },
   {
     id: 'cases',
+    apiModules: ['cases'],
     title: 'Cases',
     group: 'investigate',
     path: paths.cases,
@@ -137,10 +139,10 @@ export const MODULES: readonly ModuleDef[] = [
       'Evidence export with hashes and custody record',
     ],
     docRef: 'docs/05 §2.13',
-    status: 'placeholder',
   },
   {
     id: 'exploits',
+    apiModules: ['exploits'],
     title: 'Exploit intel',
     group: 'intelligence',
     path: paths.exploits,
@@ -153,10 +155,10 @@ export const MODULES: readonly ModuleDef[] = [
       'Novel candidates awaiting triage',
     ],
     docRef: 'docs/05 §2.5',
-    status: 'placeholder',
   },
   {
     id: 'credentials',
+    apiModules: ['credentials'],
     title: 'Credential intel',
     group: 'intelligence',
     path: paths.credentials,
@@ -169,10 +171,10 @@ export const MODULES: readonly ModuleDef[] = [
       'Keyed hashes by default; clear text by named grant, audited',
     ],
     docRef: 'docs/05 §2.6',
-    status: 'placeholder',
   },
   {
     id: 'sharing',
+    apiModules: ['sharing'],
     title: 'Intelligence sharing',
     group: 'intelligence',
     path: paths.sharing,
@@ -185,10 +187,10 @@ export const MODULES: readonly ModuleDef[] = [
       'Disclosure package builder',
     ],
     docRef: 'docs/05 §2.14',
-    status: 'placeholder',
   },
   {
     id: 'reports',
+    apiModules: ['reports'],
     title: 'Reports',
     group: 'intelligence',
     path: paths.reports,
@@ -200,10 +202,10 @@ export const MODULES: readonly ModuleDef[] = [
       'Scheduled or on demand, as a page or a file',
     ],
     docRef: 'docs/05 §2.15',
-    status: 'placeholder',
   },
   {
     id: 'honeytokens',
+    apiModules: ['honeytokens'],
     title: 'Honeytokens',
     group: 'deception',
     path: paths.honeytokens,
@@ -215,10 +217,10 @@ export const MODULES: readonly ModuleDef[] = [
       'Path graph from taking to use',
     ],
     docRef: 'docs/05 §2.8',
-    status: 'placeholder',
   },
   {
     id: 'fleet',
+    apiModules: ['fleet'],
     title: 'Fleet',
     group: 'deception',
     path: paths.fleet,
@@ -231,10 +233,10 @@ export const MODULES: readonly ModuleDef[] = [
       'Second approver for internet exposure',
     ],
     docRef: 'docs/05 §2.9',
-    status: 'placeholder',
   },
   {
     id: 'world',
+    apiModules: ['world'],
     title: 'World builder',
     group: 'deception',
     path: paths.world,
@@ -246,10 +248,10 @@ export const MODULES: readonly ModuleDef[] = [
       'Exportable fact sheet per persona',
     ],
     docRef: 'docs/05 §2.10',
-    status: 'placeholder',
   },
   {
     id: 'profiles',
+    apiModules: ['profiles'],
     title: 'Profile studio',
     group: 'deception',
     path: paths.profiles,
@@ -263,10 +265,10 @@ export const MODULES: readonly ModuleDef[] = [
       'Vuln-pack toggles; release pipeline and drift alerts',
     ],
     docRef: 'docs/05 §2.11',
-    status: 'placeholder',
   },
   {
     id: 'admin',
+    apiModules: ['admin', 'approvals'],
     title: 'Administration',
     group: 'administer',
     path: paths.admin,
@@ -280,8 +282,7 @@ export const MODULES: readonly ModuleDef[] = [
       'Licence register, backups',
     ],
     docRef: 'docs/05 §2.16',
-    roles: ['admin', 'auditor'],
-    status: 'placeholder',
+    permissions: ['admin.manage', 'audit.read'],
   },
 ];
 
@@ -289,17 +290,17 @@ export const MODULE_BY_ID: Record<ModuleId, ModuleDef> = Object.fromEntries(
   MODULES.map((m) => [m.id, m]),
 ) as Record<ModuleId, ModuleDef>;
 
-/** Whether a module appears in navigation for these roles. */
-export function moduleVisible(module: ModuleDef, roles: readonly Role[]): boolean {
-  return !module.roles || module.roles.some((r) => roles.includes(r));
+/** Whether a module appears for a caller; `holds` tells whether they hold a permission. */
+export function moduleVisible(module: ModuleDef, holds: (p: Permission) => boolean): boolean {
+  return !module.permissions || module.permissions.some(holds);
 }
 
-/** Navigation groups with the modules visible to these roles (empty groups omitted). */
+/** Navigation groups with the modules visible to the caller (empty groups omitted). */
 export function navigationFor(
-  roles: readonly Role[],
+  holds: (p: Permission) => boolean,
 ): { group: ModuleGroup; modules: ModuleDef[] }[] {
   return MODULE_GROUPS.map((group) => ({
     group,
-    modules: MODULES.filter((m) => m.group === group && moduleVisible(m, roles)),
+    modules: MODULES.filter((m) => m.group === group && moduleVisible(m, holds)),
   })).filter((g) => g.modules.length > 0);
 }

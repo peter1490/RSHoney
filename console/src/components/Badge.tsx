@@ -41,7 +41,7 @@ const SEVERITY_CLASS: Record<Severity, string | undefined> = {
   high: styles.high,
   medium: styles.medium,
   low: styles.low,
-  info: styles.sevinfo,
+  informational: styles.sevinfo,
 };
 
 /** Severity of docs/05 §6. Colour is always paired with the text label. */
@@ -58,7 +58,7 @@ export function SeverityBadge({
       title={`Severity: ${SEVERITY_LABEL[severity]}`}
       data-severity={severity}
     >
-      {short && severity === 'info' ? 'Info' : SEVERITY_LABEL[severity]}
+      {short && severity === 'informational' ? 'Info' : SEVERITY_LABEL[severity]}
     </span>
   );
 }
@@ -67,6 +67,8 @@ const SOURCE_COLOR: Record<ResponseSource, string> = {
   replica: 'var(--source-replica)',
   twin: 'var(--source-twin)',
   dressed_twin: 'var(--source-dressed-twin)',
+  degraded: 'var(--color-warning-fg)',
+  synthetic: 'var(--fidelity-synthetic)',
 };
 
 /** Which engine answered (Replica, Twin, Dressed twin). */
@@ -168,7 +170,7 @@ export function ConfidenceBadge({ value }: { value: number }) {
 
 export function SourceClassBadge({ value }: { value: SourceClass }) {
   const tone: BadgeTone =
-    value === 'targeted' || value === 'hands_on'
+    value === 'targeted' || value === 'hands_on_operator'
       ? 'danger'
       : value === 'exploit_sprayer'
         ? 'warning'

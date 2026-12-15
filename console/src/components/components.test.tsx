@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { MemoryRouter } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
-import { ApiError } from '@/api/client';
+import { ApiError } from '@/api/errors';
 import {
   Badge,
   Button,
@@ -245,7 +245,17 @@ describe('Card, StatTile, states, Skeleton', () => {
     render(
       <>
         <EmptyState title="No session matches" description="Widen the range." />
-        <ErrorState error={new ApiError(404, 'Session S-1 not found')} onRetry={retry} />
+        <ErrorState
+          error={
+            new ApiError({
+              status: 404,
+              code: 'not_found',
+              title: 'Not found',
+              detail: 'Session S-1 not found',
+            })
+          }
+          onRetry={retry}
+        />
       </>,
     );
     expect(screen.getByText('No session matches')).toBeInTheDocument();

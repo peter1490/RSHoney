@@ -44,6 +44,11 @@ export interface DataTableProps<Row> {
   rowHeight?: number;
   /** Base name of exported files. */
   exportName?: string;
+  /**
+   * Replaces the built-in export of the loaded rows, e.g. with the API's own export of every
+   * matching row (`useExport`); `null` removes the export menu.
+   */
+  exportMenu?: ReactNode | null;
   /** Extra controls at the start of the toolbar. */
   toolbar?: ReactNode;
   /** Text after the row count, e.g. "of 120,431 (first 10,000 shown)". */
@@ -105,6 +110,7 @@ export function DataTable<Row>({
   height = 520,
   rowHeight = 32,
   exportName = 'export',
+  exportMenu,
   toolbar,
   countSuffix,
   emptyState,
@@ -340,13 +346,17 @@ export function DataTable<Row>({
           items={columnItems}
           align="end"
         />
-        <MenuButton
-          label="Export"
-          icon={<Download size={14} aria-hidden="true" />}
-          size="sm"
-          items={exportItems}
-          align="end"
-        />
+        {exportMenu === undefined ? (
+          <MenuButton
+            label="Export"
+            icon={<Download size={14} aria-hidden="true" />}
+            size="sm"
+            items={exportItems}
+            align="end"
+          />
+        ) : (
+          exportMenu
+        )}
       </div>
       <div ref={viewportRef} className={styles.scroller} style={{ height }} onScroll={v.onScroll}>
         <table

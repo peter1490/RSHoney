@@ -10,9 +10,10 @@ import styles from './PlaceholderPage.module.css';
 
 /** Session-search field that finds the sessions of an entity shown on a placeholder detail page. */
 const ENTITY_QUERY_FIELD: Partial<Record<EntityKind, string>> = {
-  decoy: 'rshoney.decoy.id',
-  actor: 'rshoney.actor.id',
-  vulnerability: 'rshoney.attribution.vuln',
+  decoy: 'decoy',
+  actor: 'actor',
+  vulnerability: 'vuln',
+  artifact: 'event.file.hash.sha256',
 };
 
 export interface PlaceholderPageProps {
@@ -52,10 +53,6 @@ export function PlaceholderPage({ moduleId, entity }: PlaceholderPageProps) {
               field ? (
                 <Link to={paths.sessionsQuery(`${field}:${quoteValue(id)}`)}>
                   Search the sessions of this {ENTITY_KIND_LABEL[entity ?? 'decoy'].toLowerCase()}
-                </Link>
-              ) : entity === 'artifact' ? (
-                <Link to={paths.sessionsQuery(`rshoney.artifacts>0`)}>
-                  Search sessions that dropped files
                 </Link>
               ) : undefined
             }

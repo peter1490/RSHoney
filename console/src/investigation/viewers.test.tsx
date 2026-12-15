@@ -2,7 +2,6 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Transaction } from '@/api/types';
 import {
   AttackMatrix,
   BarList,
@@ -18,6 +17,7 @@ import {
   SessionTimeline,
   TerminalReplay,
   TimeSeriesChart,
+  type TimelineItem,
 } from '@/investigation';
 import { utf8 } from '@/lib/bytes';
 
@@ -178,32 +178,23 @@ describe('JsonTree', () => {
 function tx(
   i: number,
   t0: number,
-  overrides: Partial<Transaction['markers']> & {
+  overrides: Partial<TimelineItem['markers']> & {
     fidelity?: 'exact' | 'degraded' | 'synthetic';
     source?: 'replica' | 'twin' | 'dressed_twin';
   } = {},
-): Transaction {
+): TimelineItem {
   return {
     id: `tx${i}`,
     seq: i + 1,
-    timestamp: new Date(t0 + i * 1000).toISOString(),
+    at: new Date(t0 + i * 1000).toISOString(),
     summary: `GET /p${i} → 200`,
-    request: null,
-    response: null,
-    referenceResponse: null,
+    source: overrides.source ?? 'replica',
+    fidelity: overrides.fidelity ?? 'exact',
     markers: {
       credential: overrides.credential ?? false,
       file: overrides.file ?? false,
       stage: overrides.stage ?? null,
     },
-    event: {
-      rshoney: {
-        response: {
-          source: overrides.source ?? 'replica',
-          fidelity: overrides.fidelity ?? 'exact',
-        },
-      },
-    } as Transaction['event'],
   };
 }
 
@@ -216,7 +207,7 @@ describe('SessionTimeline', () => {
       tx(0, t0),
       tx(1, t0, { credential: true }),
       tx(2, t0, { stage: 'trigger', fidelity: 'degraded' }),
-      tx(3, t0, { file: true, stage: 'payload', source: 'twin' }),
+      tx(3, t0, { file: true, stage: 'payload_delivery', source: 'twin' }),
     ];
     render(<SessionTimeline transactions={list} selectedId="tx1" onSelect={onSelect} />);
     expect(screen.getByRole('button', { name: /^Credential: #2/ })).toBeInTheDocument();

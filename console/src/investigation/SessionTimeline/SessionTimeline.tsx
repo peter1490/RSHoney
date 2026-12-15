@@ -1,6 +1,5 @@
 import { FileDown, KeyRound } from 'lucide-react';
 import { memo, useEffect, useId, useMemo, type KeyboardEvent } from 'react';
-import type { Transaction } from '@/api/types';
 import {
   cx,
   FidelityBadge,
@@ -13,14 +12,30 @@ import {
   RESPONSE_SOURCES,
   RESPONSE_SOURCE_LABEL,
   stageRank,
+  type ExploitStage,
+  type Fidelity,
   type ResponseSource,
 } from '@/domain/vocab';
 import { formatDuration, formatTimestamp } from '@/lib/format';
 import { useVirtualRows } from '@/lib/hooks/useVirtualRows';
 import styles from './SessionTimeline.module.css';
 
+/** One transaction as the timeline shows it (pages map their API records to this). */
+export interface TimelineItem {
+  id: string;
+  /** Position in the session, from 1. */
+  seq: number;
+  /** RFC 3339 time. */
+  at: string;
+  /** One-line description, e.g. `POST /remote/logincheck → 200`. */
+  summary: string;
+  source: ResponseSource | null;
+  fidelity: Fidelity | null;
+  markers: { credential: boolean; file: boolean; stage: ExploitStage | null };
+}
+
 export interface SessionTimelineProps {
-  transactions: readonly Transaction[];
+  transactions: readonly TimelineItem[];
   /** Session start and end (ms since epoch). Defaults to the first and last transaction. */
   start?: number;
   end?: number;
@@ -36,7 +51,7 @@ const BUCKETS = 160;
 const ROW_HEIGHT = 34;
 
 interface Placed {
-  tx: Transaction;
+  tx: TimelineItem;
   ms: number;
   x: number;
 }
@@ -54,7 +69,7 @@ const TransactionOption = memo(function TransactionOption({
   setSize,
   onPick,
 }: {
-  tx: Transaction;
+  tx: TimelineItem;
   offsetMs: number;
   selected: boolean;
   optionId: string;
@@ -63,7 +78,6 @@ const TransactionOption = memo(function TransactionOption({
   setSize: number;
   onPick: (id: string) => void;
 }) {
-  const { response } = tx.event.rshoney;
   return (
     // Options of an aria-activedescendant listbox: the listbox owns focus and keyboard handling.
     // eslint-disable-next-line jsx-a11y/click-events-have-key-events
@@ -88,10 +102,10 @@ const TransactionOption = memo(function TransactionOption({
         )}
         {tx.markers.file && <FileDown size={14} aria-label="file" color="var(--color-info-fg)" />}
         {tx.markers.stage && <StageBadge stage={tx.markers.stage} />}
-        {(response.fidelity === 'degraded' || response.fidelity === 'synthetic') && (
-          <FidelityBadge fidelity={response.fidelity} />
+        {(tx.fidelity === 'degraded' || tx.fidelity === 'synthetic') && (
+          <FidelityBadge fidelity={tx.fidelity} />
         )}
-        <ResponseSourceBadge source={response.source} />
+        {tx.source && <ResponseSourceBadge source={tx.source} />}
       </span>
     </div>
   );
@@ -112,16 +126,15 @@ export function SessionTimeline({
   listHeight = 320,
 }: SessionTimelineProps) {
   const listId = useId();
-  const t0 = start ?? (transactions.length ? Date.parse(transactions[0]?.timestamp ?? '') : 0);
+  const t0 = start ?? (transactions.length ? Date.parse(transactions[0]?.at ?? '') : 0);
   const tEnd =
-    end ??
-    (transactions.length ? Date.parse(transactions[transactions.length - 1]?.timestamp ?? '') : 0);
+    end ?? (transactions.length ? Date.parse(transactions[transactions.length - 1]?.at ?? '') : 0);
   const span = Math.max(1, tEnd - t0);
 
   const placed: Placed[] = useMemo(
     () =>
       transactions.map((tx) => {
-        const ms = Date.parse(tx.timestamp);
+        const ms = Date.parse(tx.at);
         const safe = Number.isFinite(ms) ? ms : t0;
         return { tx, ms: safe, x: (safe - t0) / span };
       }),
@@ -149,14 +162,14 @@ export function SessionTimeline({
         bucket = {
           count: 0,
           first: p,
-          bySource: { replica: 0, twin: 0, dressed_twin: 0 },
+          bySource: { replica: 0, twin: 0, dressed_twin: 0, degraded: 0, synthetic: 0 },
           degraded: 0,
         };
         out[b] = bucket;
       }
       bucket.count++;
-      bucket.bySource[p.tx.event.rshoney.response.source]++;
-      if (p.tx.event.rshoney.response.fidelity === 'degraded') bucket.degraded++;
+      if (p.tx.source) bucket.bySource[p.tx.source]++;
+      if (p.tx.fidelity === 'degraded') bucket.degraded++;
     }
     return out;
   }, [placed]);
@@ -183,8 +196,7 @@ export function SessionTimeline({
     [placed],
   );
   const sourcesPresent = useMemo(
-    () =>
-      RESPONSE_SOURCES.filter((s) => placed.some((p) => p.tx.event.rshoney.response.source === s)),
+    () => RESPONSE_SOURCES.filter((s) => placed.some((p) => p.tx.source === s)),
     [placed],
   );
 
@@ -272,7 +284,7 @@ export function SessionTimeline({
                   );
                 })
               : placed.map((p) => {
-                  const r = p.tx.event.rshoney.response;
+                  const r = p.tx;
                   return (
                     <button
                       key={p.tx.id}
@@ -290,7 +302,7 @@ export function SessionTimeline({
                           r.fidelity === 'degraded' && styles.tickDegraded,
                           r.fidelity === 'synthetic' && styles.tickSynthetic,
                         )}
-                        style={{ background: responseSourceColor(r.source) }}
+                        style={{ background: r.source ? responseSourceColor(r.source) : undefined }}
                       />
                     </button>
                   );

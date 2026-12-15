@@ -1,6 +1,6 @@
 import { Check, LogOut, Monitor, Moon, Sun, UserRound } from 'lucide-react';
 import { useNavigate } from 'react-router';
-import { ROLE_LABEL, useAuth } from '@/auth';
+import { PERMISSION_LABEL, ROLE_LABEL, useAuth } from '@/auth';
 import { MenuButton, type MenuEntry } from '@/components';
 import { useTheme, type ThemePreference } from '@/design/ThemeProvider';
 import { paths } from '../paths';
@@ -13,22 +13,24 @@ const THEMES: { id: ThemePreference; label: string; icon: typeof Sun }[] = [
 
 /** Identity, roles, theme and sign-out. */
 export function UserMenu() {
-  const { user, signOut, adapter } = useAuth();
+  const { identity, signOut, adapter } = useAuth();
   const { preference, setPreference } = useTheme();
   const navigate = useNavigate();
-  if (!user) return null;
+  if (!identity) return null;
+  const name = identity.display_name || identity.email || identity.id;
+  const grants = identity.grants.filter((g) => !g.revoked_at);
   const items: MenuEntry[] = [
     {
       type: 'heading',
       id: 'who',
-      label: `${user.name} · ${user.roles.map((r) => ROLE_LABEL[r]).join(', ') || 'no role'}`,
+      label: `${name} · ${identity.roles.map((r) => ROLE_LABEL[r]).join(', ') || 'no role'}`,
     },
-    ...(user.grants.length
+    ...(grants.length
       ? [
           {
             type: 'heading' as const,
             id: 'grants',
-            label: `Named grants: ${user.grants.join(', ')}`,
+            label: `Named grants: ${grants.map((g) => PERMISSION_LABEL[g.permission]).join(', ')}`,
           },
         ]
       : []),
@@ -61,8 +63,8 @@ export function UserMenu() {
   ];
   return (
     <MenuButton
-      label={user.name}
-      ariaLabel={`User menu for ${user.name}`}
+      label={name}
+      ariaLabel={`User menu for ${name}`}
       icon={<UserRound size={14} aria-hidden="true" />}
       items={items}
       size="sm"

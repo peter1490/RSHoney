@@ -1,5 +1,7 @@
 import type { LucideIcon } from 'lucide-react';
-import type { Role } from '@/auth';
+import type { RouteObject } from 'react-router';
+import type { ApiModule } from '@/api/contract';
+import type { Permission } from '@/api/schemas';
 
 export const MODULE_GROUPS = [
   'operate',
@@ -50,7 +52,25 @@ export interface ModuleDef {
   features: string[];
   /** Section of docs/05 that specifies it. */
   docRef: string;
-  /** Roles that see it in navigation; omitted = every role. The backend enforces access. */
-  roles?: Role[];
-  status: 'ready' | 'placeholder';
+  /**
+   * API modules (contract tags) whose operations the module's `mock.ts` may answer and whose
+   * queries a mutation of the module invalidates by default.
+   */
+  apiModules: readonly ApiModule[];
+  /**
+   * Shown to callers holding any of these permissions (per `whoAmI`); omitted = everyone signed
+   * in. The API enforces access on every operation; this only avoids dead-end pages.
+   */
+  permissions?: readonly Permission[];
+}
+
+/** Derived: a module with a `routes.tsx` is live; the others are routed to a placeholder. */
+export type ModuleStatus = 'live' | 'placeholder';
+
+/**
+ * Default export of `src/modules/<id>/routes.tsx`. Routes are relative to the module's path
+ * (`index: true` is its landing page); pages should be `lazy` so each module is its own chunk.
+ */
+export interface ModuleRoutes {
+  routes: RouteObject[];
 }

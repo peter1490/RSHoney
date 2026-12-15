@@ -1,36 +1,39 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useState, type ReactNode } from 'react';
-import { ApiProvider } from '@/api/ApiProvider';
-import type { ApiClient } from '@/api/client';
-import { AuthProvider, type AuthAdapter } from '@/auth';
+import { queryRetryDelay, shouldRetryQuery } from '@/api/hooks';
+import { TransportProvider } from '@/api/TransportProvider';
+import { AuthProvider } from '@/auth';
 import { ToastProvider } from '@/components';
 import { ThemeProvider } from '@/design/ThemeProvider';
+import type { Runtime } from './runtime';
 import { ClockContext } from './time';
 
+/**
+ * The query client. Reads retry transient failures (network, 429 with its `Retry-After`, 502–504)
+ * at most twice; mutations are never retried (`useApiMutation` forces it).
+ */
 export function createQueryClient(): QueryClient {
   return new QueryClient({
     defaultOptions: {
       queries: {
         staleTime: 30_000,
         refetchOnWindowFocus: false,
-        retry: (count, err) =>
-          count < 2 &&
-          !(err instanceof Error && 'status' in err && (err as { status: number }).status < 500),
+        retry: shouldRetryQuery,
+        retryDelay: queryRetryDelay,
       },
+      mutations: { retry: false },
     },
   });
 }
 
-/** Everything outside the router: theme, toasts, data client, API client and authentication. */
+/** Everything outside the router: theme, toasts, data client, transport and sign-in. */
 export function AppProviders({
-  api,
-  auth,
+  runtime,
   queryClient,
   clock,
   children,
 }: {
-  api: ApiClient;
-  auth: AuthAdapter;
+  runtime: Runtime;
   queryClient?: QueryClient;
   clock?: () => number;
   children: ReactNode;
@@ -42,9 +45,11 @@ export function AppProviders({
       <ThemeProvider>
         <ToastProvider>
           <QueryClientProvider client={client}>
-            <ApiProvider client={api}>
-              <AuthProvider adapter={auth}>{children}</AuthProvider>
-            </ApiProvider>
+            <TransportProvider transport={runtime.transport}>
+              <AuthProvider adapter={runtime.auth} session={runtime.session}>
+                {children}
+              </AuthProvider>
+            </TransportProvider>
           </QueryClientProvider>
         </ToastProvider>
       </ThemeProvider>

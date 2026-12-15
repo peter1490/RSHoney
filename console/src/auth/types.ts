@@ -1,31 +1,36 @@
-import type { Capability, Role } from './permissions';
+import type { Permission, Role } from '@/api/schemas';
 
-export interface User {
-  id: string;
+/** A development identity: a name, roles and named grants. Holds no secret. */
+export interface DevIdentity {
   name: string;
-  email: string;
   roles: Role[];
-  /** Named grants (docs/05 §4 ○), e.g. clear-text passwords. */
-  grants: Capability[];
+  /** Permissions held through a named grant (only honoured where a role offers the grant). */
+  grants: Permission[];
 }
 
 export interface SignInRequest {
-  /** Dev adapter only: the identity to assume. */
-  user?: User;
-  /** Path to return to after sign-in. */
-  returnTo?: string;
+  /** Development adapter only: the identity to assume. */
+  identity?: DevIdentity;
 }
 
 /**
- * The authentication seam. The console talks to an adapter, never to an identity provider
- * directly: `dev` signs in locally with a chosen role set; `oidc` delegates to the backend's
- * single sign-on (backend-for-frontend), so no token is ever stored in the browser.
+ * The sign-in seam. The console never talks to an identity provider directly:
+ *
+ * - `oidc`: authorization code with PKCE against the provider `getAuthConfig` names, as a public
+ *   client; the access token lives in memory only and goes to the API as a bearer token.
+ * - `dev`: development and tests only, never in a production build; picks an identity that the
+ *   mock API serves as `whoAmI`.
+ *
+ * Who the caller is and what they may do always comes from the API (`whoAmI`), never from here.
  */
 export interface AuthAdapter {
   readonly kind: 'dev' | 'oidc';
-  /** The signed-in user, or null. */
-  currentUser(): Promise<User | null>;
-  /** Dev: resolves with the user. OIDC: navigates away to the identity provider. */
-  signIn(request: SignInRequest): Promise<User | null>;
+  /** Whether a sign-in is held (a chosen identity, or a token in memory). */
+  isSignedIn(): boolean;
+  /** The bearer token for API calls, refreshed when due (null for `dev`). */
+  getAccessToken(): Promise<string | null>;
+  signIn(request: SignInRequest): Promise<void>;
   signOut(): Promise<void>;
+  /** Drops the held sign-in after the API answered 401 (expired or revoked). */
+  expire(): void;
 }

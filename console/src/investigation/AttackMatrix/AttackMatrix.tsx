@@ -1,6 +1,13 @@
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import type { AttackMatrixData } from '@/api/types';
+/** Sessions per ATT&CK technique, grouped by tactic. */
+export interface AttackMatrixData {
+  tactics: {
+    id: string;
+    name: string;
+    techniques: { id: string; name: string; count: number }[];
+  }[];
+}
 import { Checkbox, cx } from '@/components';
 import { formatCompact, formatInt } from '@/lib/format';
 import styles from './AttackMatrix.module.css';

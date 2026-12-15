@@ -1,64 +1,92 @@
-import { CAPABILITIES, ROLES, type Capability, type Role } from './permissions';
-import type { AuthAdapter, User } from './types';
+/**
+ * Development sign-in: pick a name, roles and named grants; the mock API serves that identity as
+ * `whoAmI` and enforces the operations' declared access with it. No password and no token: the
+ * identity (roles only, no secret) is kept in this tab's sessionStorage so a reload stays signed in.
+ *
+ * Never part of a production build: the app imports this file only when `import.meta.env.PROD`
+ * is false, and `build/productionGuard.ts` fails a production build that contains the marker.
+ */
 
-const KEY = 'rsh.dev-user';
+import { PERMISSIONS, ROLES } from '@/api/generated/meta';
+import type { MockPrincipal } from '@/api/mock/kit';
+import type { AuthAdapter, DevIdentity } from './types';
 
-function isUser(value: unknown): value is User {
+/** Present in every bundle that contains the development sign-in. */
+export const DEV_SIGN_IN_MARKER = '__RSH_DEV_SIGN_IN_INCLUDED__';
+
+const KEY = 'rsh.dev-identity';
+
+function isIdentity(value: unknown): value is DevIdentity {
   if (typeof value !== 'object' || value === null) return false;
   const v = value as Record<string, unknown>;
   return (
-    typeof v.id === 'string' &&
     typeof v.name === 'string' &&
-    typeof v.email === 'string' &&
+    v.name.length <= 80 &&
     Array.isArray(v.roles) &&
     v.roles.every((r) => (ROLES as readonly unknown[]).includes(r)) &&
     Array.isArray(v.grants) &&
-    v.grants.every((g) => (CAPABILITIES as readonly unknown[]).includes(g))
+    v.grants.every((g) => (PERMISSIONS as readonly unknown[]).includes(g))
   );
 }
 
-/** A development user with the given roles. Names and domains are fictional. */
-export function devUser(name: string, roles: Role[], grants: Capability[] = []): User {
-  const slug =
+function slug(name: string): string {
+  return (
     name
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '.')
-      .replace(/^\.|\.$/g, '') || 'dev';
+      .replace(/^\.|\.$/g, '') || 'dev'
+  );
+}
+
+/** The mock's view of an identity (fictional names under `.example`). */
+export function principalOf(identity: DevIdentity): MockPrincipal {
+  const s = slug(identity.name);
   return {
-    id: `dev-${slug}`,
-    name: name.trim() || 'Dev user',
-    email: `${slug}@soc.example`,
-    roles,
-    grants,
+    id: `dev-${s}`,
+    displayName: identity.name.trim() || 'Dev user',
+    email: `${s}@soc.example`,
+    roles: identity.roles,
+    grants: identity.grants,
   };
 }
 
-/**
- * Local sign-in for development and demos: the identity lives in sessionStorage (per tab) and is
- * chosen on the sign-in page. Never enabled in production builds (see `src/auth/adapter.ts`).
- */
+export interface DevAdapter extends AuthAdapter {
+  readonly kind: 'dev';
+  readonly marker: string;
+  /** The identity the mock serves, or null when signed out or expired. */
+  principal(): MockPrincipal | null;
+}
+
 export function createDevAdapter(
   storage: Storage | null = typeof sessionStorage === 'undefined' ? null : sessionStorage,
-): AuthAdapter {
+): DevAdapter {
+  let current: DevIdentity | null = null;
+  try {
+    const raw = storage?.getItem(KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    current = isIdentity(parsed) ? parsed : null;
+  } catch {
+    current = null;
+  }
   return {
     kind: 'dev',
-    async currentUser() {
-      const raw = storage?.getItem(KEY);
-      if (!raw) return null;
-      try {
-        const parsed: unknown = JSON.parse(raw);
-        return isUser(parsed) ? parsed : null;
-      } catch {
-        return null;
-      }
-    },
-    async signIn({ user }) {
-      if (!user) return null;
-      storage?.setItem(KEY, JSON.stringify(user));
-      return user;
+    marker: DEV_SIGN_IN_MARKER,
+    isSignedIn: () => current !== null,
+    getAccessToken: async () => null,
+    principal: () => (current ? principalOf(current) : null),
+    async signIn({ identity }) {
+      if (!identity || !isIdentity(identity))
+        throw new Error('Choose a name and at least one role');
+      current = { name: identity.name, roles: [...identity.roles], grants: [...identity.grants] };
+      storage?.setItem(KEY, JSON.stringify(current));
     },
     async signOut() {
+      current = null;
+      storage?.removeItem(KEY);
+    },
+    expire() {
+      current = null;
       storage?.removeItem(KEY);
     },
   };

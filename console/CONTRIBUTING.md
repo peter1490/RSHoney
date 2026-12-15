@@ -4,66 +4,216 @@ How to turn a placeholder into a module page without stepping on other teams. Ov
 (`src/modules/overview/`) and Sessions (`src/modules/sessions/`) are the reference
 implementations. Copy their patterns.
 
-## Where your code goes
+## The files a team owns
 
-- Own one folder: `src/modules/<module>/`. Pages, module-specific components and CSS Modules go
-  there, with tests next to them (`*.test.tsx`).
-- Shared code lives in `src/components/` (design system), `src/investigation/` (investigation
-  views) and `src/lib/` (pure helpers). Use these instead of writing local copies. If something
-  is missing, propose it there with tests, as one small, reviewed change, so it does not fork
-  inside a module.
-- Do not edit another module's folder.
+A module team owns one folder, `src/modules/<module>/`, and nothing else:
+
+| File          | What                                                                           |
+| ------------- | ------------------------------------------------------------------------------ |
+| `routes.tsx`  | Default export `{ routes }`: React Router routes relative to the module's path |
+| `data.ts`     | Every API call the pages make, as hooks over the typed transport               |
+| `mock.ts`     | Default export `defineMock(ctx => …)`: handlers for the module's operations    |
+| `*Page.tsx` … | Pages, module components, CSS Modules                                          |
+| `*.test.tsx`  | Tests, next to what they test                                                  |
+
+Modules are discovered with `import.meta.glob`: a folder with a `routes.tsx` is **live**, the
+others are routed to a placeholder (the registry's status and the sidebar's "soon" tag are
+derived from that). The mock finds `mock.ts` the same way. Adding or finishing a module needs no
+edit outside its folder: no route table, no registry flag, no shared mock file.
+
+Shared code lives in `src/components/` (design system), `src/investigation/` (investigation
+views), `src/lib/` (pure helpers) and `src/api/` (contract, transport, hooks). Use it instead of
+local copies. If something is missing, propose it there with tests, as one small change. Do not
+edit another module's folder. The registry entry (`src/modules/registry.ts`: title, icon, group,
+`apiModules`, optional `permissions`) already exists for all sixteen modules.
 
 ## Adding a page
 
-1. **Registry.** The module is already listed in `src/modules/registry.ts`, with its group, icon,
-   roles and planned features. When the page is ready, set `status` there (it removes the "soon"
-   marker in the sidebar).
-2. **Route.** In `src/app/routes.tsx`, replace `placeholder('<id>', '<path>')` with a lazy route,
-   so the page gets its own chunk:
+1. **Routes.** Create `src/modules/<module>/routes.tsx`. Lazy routes give each page its own
+   chunk:
 
     ```tsx
-    {
-      path: 'honeytokens',
-      lazy: async () => ({
-        Component: (await import('@/modules/honeytokens/HoneytokensPage')).HoneytokensPage,
-      }),
-    },
+    import type { ModuleRoutes } from '../types';
+
+    const routes: ModuleRoutes = {
+        routes: [
+            {
+                index: true,
+                lazy: async () => ({
+                    Component: (await import('./HoneytokensPage')).HoneytokensPage,
+                }),
+            },
+            {
+                path: ':id',
+                lazy: async () => ({
+                    Component: (await import('./HoneytokenPage')).HoneytokenPage,
+                }),
+            },
+        ],
+    };
+    export default routes;
     ```
 
-    Wrap the element in `gated('<id>', …)` (or render `<RequireModule id>` inside the page) when
-    the module has `roles`. Detail routes (`actors/:id`, `fleet/decoys/:id`, …) already exist.
-    Replace their placeholder the same way.
+    The shell wraps them in `RequireModule`, which applies the registry's `permissions`.
 
-3. **Paths.** Build every link with `paths.*` / `entityPath()` from `src/app/paths.ts`. Never
-   write a literal URL. Use `withGlobalParams(to, location.search)` so links keep the time range.
-4. **Page skeleton.** Use `<Page>` and `<PageHeader title description actions breadcrumbs>`.
+2. **Paths.** Build every link with `paths.*` / `entityPath()` from `src/app/paths.ts`, never a
+   literal URL. Use `withGlobalParams(to, location.search)` so links keep the time range. API
+   `href`s (search hits, call-outs, evidence links) go through `consolePathOf()` from
+   `src/app/apiLinks.ts`: the console never navigates to an API URL.
+3. **Page skeleton.** Use `<Page>` and `<PageHeader title description actions breadcrumbs>`.
    Show `ErrorState` (with `onRetry`) on failure, `EmptyState` when there is nothing, and
-   `Skeleton` / `SkeletonText` with fixed heights while loading. Reserve the final size, so the
-   layout does not shift when data arrives.
+   `Skeleton` / `SkeletonText` with fixed heights while loading. `ErrorState` already renders an
+   operation the mock or the API does not offer yet as an explicit "Not available yet" state.
 
 ## Data
 
-- Pages call the hooks in `src/api/queries.ts`, never `api.*` directly. If you need a new call,
-  add these together:
-    1. a method on `ApiClient` (`client.ts`) with its types (`types.ts`);
-    2. the REST mapping in `http/httpApi.ts`;
-    3. the mock implementation in `mock/mockApi.ts`, plus generator code in `mock/dataset.ts` or
-       `mock/details.ts`;
-    4. a hook with a `queryKeys` entry.
+The contract is `../schemas/openapi.json`. `npm run gen:api` turns it into
+`src/api/generated/` (committed; a test fails when it is older than the schema): the types of
+every schema (`@/api/schemas`), every operation (`Operations`) and a runtime table
+(`OPERATIONS`: method, path, parameters, body, success statuses, error codes, ETag, paging,
+declared access). Never write an API type by hand: import it from `@/api/schemas`.
 
-    Every list endpoint takes the global `TimeWindow` when the data is time-based.
+### Calling an operation
 
-- **Mock data rules.**
-    - Use documentation address ranges only (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24,
-      2001:db8::/32) and `.example` names.
-    - Use no real product banners written from memory.
-    - Keep generated wire bytes marked as illustrative (see `mock/wire.ts`).
-    - Generate deterministically from the seed. Use `createRng(seed)` from `src/lib/random.ts`,
-      never `Math.random()`. Take time from the mock's `now` option, never `Date.now()`.
-- **Swapping mock for the real backend** is one file: `src/api/index.ts` (or set
-  `VITE_RSH_API=http` at build time). The mock is loaded lazily, so it does not ship in the
-  main chunk when unused.
+Pages never call the transport. They call the hooks of their `data.ts`, which wrap these:
+
+```ts
+// A read: cached under a stable key, refetched when its module changes.
+useApiQuery('getSession', { path: { id } });
+useApiQuery('getSession', id ? { path: { id } } : null); // null: do not run yet
+
+// A list paged by cursor: rows of every loaded page, the API's total, fetchNextPage().
+const r = useApiInfiniteList(
+    'searchSessions',
+    { query: { q, sort, ...rangeParams(range) } },
+    { limit: 100 },
+);
+
+// A change. Never retried. On success the operation's module is refetched (or `invalidates`).
+const m = useApiMutation('runSessionAction');
+await m.mutateAsync({ path: { id, action: 'watch' }, body: {} });
+```
+
+Arguments are `{ path, query, body, ifMatch, signal }`, typed per operation: a wrong field or a
+missing required parameter is a type error. Results are `{ status, body, etag }`. Failures are
+`ApiError` (`@/api`): `code` (the API's problem code), `status`, `detail`, `fieldErrors`,
+`retryAfterSeconds`, and getters such as `isNotFound`, `isForbidden`, `isPreconditionFailed`,
+`isRateLimited`, `isUnavailable`. Reads retry transient failures (network, 429 honouring
+`Retry-After`, 502–504) at most twice. Mutations are never retried: a destructive or
+outward-facing call happens once per user action.
+
+The one transport (`src/api/http/httpTransport.ts`) adds the same-origin base path from
+`VITE_RSH_API_BASE`, the bearer token held in memory by the sign-in adapter, `redirect: manual`,
+`no-referrer`, problem documents mapped to `ApiError`, ETags and abort signals. The API uses
+bearer tokens, not cookies, so there is no CSRF token to send.
+
+### ETags and If-Match
+
+Reads of revisioned objects carry an entity tag (`result.etag`, or `meta.etag` inside a row; use
+`etagOf(row)`). Pass it back on changes: `mutateAsync({ path, body, ifMatch: etag })`.
+
+- **412** (`isPreconditionFailed`): someone changed it since you read it. Refetch, show the new
+  version, let the user retry. Never resend blindly.
+- **428** (`isPreconditionRequired`): you sent no `If-Match`. A bug in the page.
+
+### 202 records
+
+Operations that start work answer **202** with a record of it (`isAccepted(result)`). Show what
+the record says (`done` or `queued`, and what was created) and refetch later; do not wait in the
+page. Session actions are the reference: `SessionActions.tsx`.
+
+### Approvals
+
+A permission held in `two_person` mode (exposure, egress or twin policy) is allowed by
+`usePermission` with the reason "A second person must approve". The API answers such a change
+with **409 `approval_required`** (`isApprovalRequired`): file the request with `createApproval`
+and show it as pending. Approvals are executed by the requester after a second person approves
+(`approveApproval`, then `executeApproval`); a stale object answers `approval_stale`.
+
+### Paging and exports
+
+List operations page by opaque cursor (`next_cursor`), `limit` up to 500. `useApiInfiniteList`
+handles it; show a "Load more" button, not page numbers. Exports of every matching row go
+through the API (`useExport(id, args, 'csv' | 'jsonl', baseName)`): they are audited and use the
+catalogue's exported fields. Pass `exportMenu` to `DataTable` to replace its export of the rows
+on screen.
+
+### Search fields
+
+The fields of a list operation come from the API (`getListFields`, see `useListFields` in
+`sessions/data.ts`), not from a list in the page. Build filters with `quoteValue()`, never by
+concatenating user or attacker text. The API refuses a bad filter with `invalid_filter` and field
+errors carrying positions: show them (see `SessionsSearchPage.tsx`).
+
+### Downloads and secrets
+
+- Files leave the API only through its download operations: `useDownload('downloadObject', …)`
+  or `useDownloadHref(href)` for an evidence link. They are saved as attachments
+  (`application/octet-stream`, sanitised name), never opened. Captured bytes a page holds (replay
+  frames) cannot be saved: show them with `RawBytesViewer` / `HttpExchangeView`.
+- Operations that return a secret (API keys, node credentials, webhook secrets, honeytoken
+  values, clear-text credentials; the list in `src/api/secrets.ts` is checked against the
+  contract) are called only with `useSecretMutation(id)`: the answer stays in the component's
+  memory, never in the query cache, and is dropped on navigation. Never store a token, cookie or
+  secret in `localStorage`, `sessionStorage`, the URL, a log or an error message.
+
+### Mock handlers
+
+`npm run dev` runs on the mock transport: the same `Transport` interface, keyed by operation id,
+with handlers contributed by each module's `mock.ts`. A module may only answer operations of
+its registry `apiModules`; two answers for one operation are an error at start-up.
+
+```ts
+import { defineMock, listPage, problem } from '@/api/mock/kit';
+
+export default defineMock((ctx) => {
+    const store = seedHoneytokens(ctx.world, ctx.seed); // deterministic, no clock
+    const spec = {
+        catalog: HONEYTOKEN_CATALOG, // the fields the API publishes for listHoneytokens
+        fields: { name: (t) => t.name, kind: (t) => t.kind },
+        freeText: (t) => [t.name],
+        id: (t) => t.id,
+    };
+    return {
+        handlers: {
+            getHoneytoken: (req) => {
+                const t = store.get(req.path.id);
+                if (!t) problem('not_found', 'no such honeytoken');
+                return { status: 200, body: t, etag: t.etag };
+            },
+            listHoneytokens: (req) => listPage(req, [...store.values()], spec),
+        },
+        catalogs: { listHoneytokens: HONEYTOKEN_CATALOG },
+    };
+});
+```
+
+Handlers of changes to revisioned objects call `checkIfMatch(req, current.etag)` (412 when
+stale) and return the new tag; actions that start work return `{ status: 202, body: record }`.
+Problems are thrown with `problem(code, detail, extra?)`, using the operation's declared codes.
+
+Before a handler runs, the mock does what the API does: 401 without a sign-in, 400
+`invalid_parameter` for parameters outside their schema (unknown ones included), 403 `forbidden`
+or `grant_required` from the operation's declared access and the caller's `whoAmI`, 428 without
+`If-Match`, 422 `validation_failed` for a body outside its schema. Every response is validated
+against its response schema (in tests a mismatch fails the test). An operation without a handler
+answers 501 `not_mocked`, which pages render as unavailable.
+
+Mock data rules:
+
+- Documentation address ranges only (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24,
+  2001:db8::/32) and `.example` names.
+- No product banner written from memory; generated wire bytes stay marked illustrative
+  (`X-Mock-Data: illustrative`).
+- Deterministic from the seed: use `ctx.world` and `createRng(seed)` from `src/lib/random.ts`,
+  never `Math.random()`. Time is `ctx.now`, never `Date.now()` (a test checks).
+- Put hostile strings in your fixtures: `HOSTILE` from `@/api/mock` (markup, `javascript:` URLs,
+  traversal, bidirectional file names, injection, terminal escapes). Your tests must show they
+  render as text.
+
+The mock and the development sign-in are never in a production build: `import.meta.env.PROD`
+selects the HTTP runtime, and `build/productionGuard.ts` fails `vite build` when a production
+build asks for the mock or contains either (tested).
 
 ## State in the URL
 
@@ -79,27 +229,30 @@ Every view and filter must have a URL (docs/05 §8). Use:
 
 ## Permissions
 
-- The role and capability matrix of docs/05 §4 is in `src/auth/permissions.ts`.
-- `usePermission(cap)` returns `{ allowed, mode, reason }`, and `useCan(cap)` returns a boolean.
+- Roles, permissions and their modes come from the API: `whoAmI` (the caller's permissions with
+  `direct`, `named_grant` or `two_person` mode, and active named grants) and each operation's
+  declared access in the contract. The console never grants what the API refuses.
+- `usePermission('evidence.download')` returns `{ allowed, mode, reason, needsGrant }`;
+  `useOperationAccess('downloadObject')` decides from the operation's declared access;
+  `useCan(p)` returns a boolean.
 - **Disable** controls the user cannot use, with the reason as a `title`. Do not hide them: an
-  analyst should learn that blocking exists and needs a role.
-- Hide whole modules only through the registry `roles`.
-- Destructive or outward-facing actions (blocking, publishing, exposure, kill switch) need a
-  confirmation `Dialog`.
-- The backend enforces all of this. The console only avoids dead ends.
+  analyst should learn that blocking exists and needs a role. Hide whole modules only through the
+  registry `permissions`.
+- Destructive or outward-facing actions (blocking, ending a session, publishing, exposure, kill
+  switch) need a confirmation `Dialog`, and a reason when the API asks for one.
+- The API enforces all of this. The console only avoids dead ends.
 
 ## Authentication
 
-- `src/auth/adapter.ts` picks the adapter. The **dev adapter** (sign-in page with role presets)
-  is for development and tests. It is refused in production builds.
-- The **OIDC adapter** is a backend-for-frontend seam. The browser never sees tokens. Endpoints
-  are relative to `VITE_RSH_API_BASE` (ASSUMED, to confirm with the API):
-    - `GET {base}/auth/me` returns 200 with the user, or 401 or 403 when signed out.
-    - `GET {base}/auth/login?return_to=<same-origin path>` starts the code flow.
-    - `POST {base}/auth/logout`.
-- `httpApi` sends the session cookie (`credentials: 'same-origin'`). A 401 or 403 surfaces as an
-  `ApiError` with that status.
-- Not done yet: sending the user back to sign-in when a session expires mid-use.
+- Production: single sign-on with the authorization code flow and PKCE (S256), as the public
+  client `getAuthConfig` names (`console_client_id`), in a pop-up window
+  (`public/oidc-callback.html`). Tokens live in memory only, so a reload asks to sign in again.
+  Who the caller is comes from `whoAmI`.
+- Development and tests: the development sign-in (`src/auth/devAdapter.ts`) picks roles and
+  named grants; the mock serves that identity as `whoAmI`. It keeps only the identity in
+  `sessionStorage`, never a secret.
+- A 401 during use drops the sign-in and redirects once to `/sign-in?next=<url>&reason=expired`;
+  signing in returns to the same URL.
 
 ## Query language
 
@@ -146,14 +299,26 @@ Use `TimeSeriesChart`, `BarList` and `AttackMatrix`. Do not add a chart library.
 
 ## Tests
 
-Before opening a change, run:
+Before opening a change, run from `console/`:
 
 ```sh
-npm run lint && npm run typecheck && npm test && npm run build && npm run format:check
+npm run gen:api && npm run typecheck && npm run lint && npm test && npm run format:check && npm run build
 ```
 
-- Test through roles and accessible names, as a user would. Use `renderApp({ path, roles,
-grants })` from `src/test/utils.tsx` for whole-app tests (fixed clock `TEST_NOW`, seeded mock
-  API).
-- Use `renderWithProviders(ui)` for a component that needs context.
+While working on one module, check only its folder (its tests, its lint, and the type errors
+located in it):
+
+```sh
+npm run check:module -- sessions
+npx vitest run src/modules/sessions          # tests only
+npx eslint src/modules/sessions              # lint only
+npx tsc -b --noEmit --pretty false | grep '^src/modules/sessions/'   # type errors only
+```
+
+- Test through roles and accessible names, as a user would. `renderApp({ path, roles, grants })`
+  from `src/test/utils.tsx` renders the whole app on the mock (fixed clock `TEST_NOW`, seeded
+  world `testWorld()`, a fresh mock transport per test). `testRuntime()` gives the transport
+  directly, for checks against the API's answers; `runtime.revoke()` simulates an expired
+  session.
+- `renderWithProviders(ui)` for a component that needs context.
 - Tests never need the network.

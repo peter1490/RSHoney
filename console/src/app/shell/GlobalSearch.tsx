@@ -1,22 +1,13 @@
-import {
-  Bug,
-  FileCode2,
-  Globe,
-  Network,
-  Search,
-  Server,
-  UserRound,
-  type LucideIcon,
-} from 'lucide-react';
+import { Bug, Layers, Network, Search, Sparkles, UserRound, type LucideIcon } from 'lucide-react';
 import { useEffect, useId, useMemo, useState, type KeyboardEvent } from 'react';
 import { useLocation, useNavigate } from 'react-router';
-import { useGlobalSearch } from '@/api/queries';
+import { useApiQuery } from '@/api';
+import type { HitKind } from '@/api/schemas';
 import { useAuth } from '@/auth';
 import { cx, Dialog, Spinner, TextInput } from '@/components';
-import { ENTITY_KIND_LABEL } from '@/domain/vocab';
-import { linkFor, type LinkableKind } from '@/investigation/EntityLink';
 import { parseIpv4, quoteValue } from '@/lib/query';
 import { MODULES, moduleVisible } from '@/modules/registry';
+import { consolePathOf } from '../apiLinks';
 import { paths } from '../paths';
 import { withGlobalParams } from '../navigation';
 import styles from './Shell.module.css';
@@ -31,14 +22,24 @@ interface Option {
   to: string;
 }
 
-const KIND_ICON: Record<LinkableKind, LucideIcon> = {
-  decoy: Server,
-  actor: UserRound,
+const HIT_ICON: Record<HitKind, LucideIcon> = {
   session: Network,
-  artifact: FileCode2,
-  vulnerability: Bug,
-  ip: Globe,
+  actor: UserRound,
+  campaign: Layers,
+  exploit: Bug,
+  novelty_candidate: Sparkles,
 };
+
+const HIT_LABEL: Record<HitKind, string> = {
+  session: 'Session',
+  actor: 'Actor',
+  campaign: 'Campaign',
+  exploit: 'Exploit',
+  novelty_candidate: 'Novelty',
+};
+
+/** Hits per kind asked of `globalSearch`. */
+const HITS_PER_KIND = 8;
 
 function isTypingTarget(el: EventTarget | null): boolean {
   if (!(el instanceof HTMLElement)) return false;
@@ -54,13 +55,14 @@ function isTypingTarget(el: EventTarget | null): boolean {
 export function sessionQueryFor(text: string): string {
   const t = text.trim();
   if (parseIpv4(t) !== null) return `source.ip:${t}`;
-  if (/^CVE-\d{4}-\d{4,}$/i.test(t)) return `rshoney.attribution.vuln:${t.toUpperCase()}`;
-  return /\s/.test(t) ? quoteValue(t) : t;
+  if (/^CVE-\d{4}-\d{4,}$/i.test(t)) return `vuln:${t.toUpperCase()}`;
+  return quoteValue(t);
 }
 
 /**
- * Global search (command palette): ⌘K / Ctrl+K or "/" opens it. Finds entities by id or name,
- * modules by title, and always offers a sessions search for the text.
+ * Global search (command palette): ⌘K / Ctrl+K or "/" opens it. Asks the API's `globalSearch`
+ * for sessions, actors, campaigns, exploits and novelty candidates, lists the modules by title,
+ * and always offers a sessions search for the text. Hits link to console pages only.
  */
 export function GlobalSearch() {
   const [open, setOpen] = useState(false);
@@ -68,9 +70,15 @@ export function GlobalSearch() {
   const [active, setActive] = useState(0);
   const navigate = useNavigate();
   const location = useLocation();
-  const { user } = useAuth();
+  const { decide } = useAuth();
   const listId = useId();
-  const results = useGlobalSearch(open ? text : '');
+  const term = text.trim();
+  const searchable = open && term.length >= 2 && term.length <= 256;
+  const results = useApiQuery(
+    'globalSearch',
+    searchable ? { query: { q: term, limit: HITS_PER_KIND } } : null,
+    { staleTime: 30_000 },
+  );
 
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
@@ -93,36 +101,37 @@ export function GlobalSearch() {
   }, []);
 
   const options = useMemo<Option[]>(() => {
-    const t = text.trim();
     const out: Option[] = [];
-    if (t) {
+    if (term) {
       out.push({
         id: 'search',
         section: 'Search',
-        label: `Search sessions for “${t}”`,
-        detail: sessionQueryFor(t),
+        label: `Search sessions for “${term}”`,
+        detail: sessionQueryFor(term),
         kind: 'Sessions',
         icon: Search,
-        to: withGlobalParams(paths.sessionsQuery(sessionQueryFor(t)), location.search),
+        to: withGlobalParams(paths.sessionsQuery(sessionQueryFor(term)), location.search),
       });
-      for (const hit of (t.length >= 2 ? results.data : undefined) ?? []) {
-        out.push({
-          id: `${hit.kind}:${hit.id}`,
-          section: 'Entities',
-          label: hit.label,
-          detail: hit.detail,
-          kind: hit.kind === 'ip' ? 'Address' : ENTITY_KIND_LABEL[hit.kind],
-          icon: KIND_ICON[hit.kind],
-          to:
-            hit.kind === 'ip'
-              ? withGlobalParams(linkFor('ip', hit.id), location.search)
-              : linkFor(hit.kind, hit.id),
-        });
+      for (const group of (searchable ? results.data?.groups : undefined) ?? []) {
+        for (const hit of group.hits) {
+          const to = consolePathOf(hit.href);
+          if (!to) continue;
+          out.push({
+            id: `${group.kind}:${hit.id}`,
+            section: 'Entities',
+            label: hit.title,
+            detail: hit.id,
+            kind: HIT_LABEL[group.kind],
+            icon: HIT_ICON[group.kind],
+            to,
+          });
+        }
       }
     }
-    const lower = t.toLowerCase();
+    const lower = term.toLowerCase();
+    const holds = (p: Parameters<typeof decide>[0]) => decide(p).allowed;
     for (const m of MODULES) {
-      if (!moduleVisible(m, user?.roles ?? [])) continue;
+      if (!moduleVisible(m, holds)) continue;
       if (
         lower &&
         !m.title.toLowerCase().includes(lower) &&
@@ -139,8 +148,8 @@ export function GlobalSearch() {
         to: withGlobalParams(m.path, location.search),
       });
     }
-    return out.slice(0, 40);
-  }, [text, results.data, location.search, user]);
+    return out.slice(0, 60);
+  }, [term, searchable, results.data, location.search, decide]);
 
   const close = () => {
     setOpen(false);
@@ -245,8 +254,16 @@ export function GlobalSearch() {
           <div className={styles.paletteHint} aria-live="polite">
             {results.isFetching ? (
               <Spinner label="Searching" />
+            ) : results.isError ? (
+              'Entity search failed; sessions search and modules still work.'
             ) : (
               `${options.length} results · ↑↓ to move · Enter to open · Esc to close`
+            )}
+            {results.data && results.data.unavailable.length > 0 && (
+              <span>
+                {' '}
+                · not searched: {results.data.unavailable.map((k) => HIT_LABEL[k]).join(', ')}
+              </span>
             )}
           </div>
         </div>

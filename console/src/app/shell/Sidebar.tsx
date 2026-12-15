@@ -1,6 +1,7 @@
 import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { Link, NavLink, useLocation } from 'react-router';
 import { useAuth } from '@/auth';
+import { moduleStatus } from '@/modules/discovery';
 import { MODULE_GROUP_LABEL } from '@/modules/types';
 import { navigationFor } from '@/modules/registry';
 import { paths } from '../paths';
@@ -16,11 +17,11 @@ export function BrandMark() {
   );
 }
 
-/** Module navigation, grouped as in docs/05 §2 and filtered by the user's roles. */
+/** Module navigation, grouped as in docs/05 §2 and filtered by the caller's permissions. */
 export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => void }) {
-  const { user } = useAuth();
+  const { decide } = useAuth();
   const location = useLocation();
-  const groups = navigationFor(user?.roles ?? []);
+  const groups = navigationFor((p) => decide(p).allowed);
   return (
     <aside className={styles.sidebar} aria-label="Sidebar">
       <Link
@@ -49,7 +50,9 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
                     >
                       <Icon size={16} className={styles.navIcon} aria-hidden="true" />
                       <span className={styles.navLabel}>{m.title}</span>
-                      {m.status === 'placeholder' && <span className={styles.soon}>soon</span>}
+                      {moduleStatus(m.id) === 'placeholder' && (
+                        <span className={styles.soon}>soon</span>
+                      )}
                     </NavLink>
                   </li>
                 );

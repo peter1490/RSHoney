@@ -24,8 +24,6 @@ export interface HttpExchangeViewProps {
   /** Extra content beside the response title (response source, fidelity badges). */
   responseMeta?: ReactNode;
   requestMeta?: ReactNode;
-  /** Prefix for downloaded file names. */
-  fileNamePrefix?: string;
 }
 
 /** Bodies above this size are not decoded as text or JSON; they open in the byte viewer. */
@@ -107,18 +105,10 @@ export interface HttpMessageViewProps {
   view: HttpView;
   onViewChange: (view: HttpView) => void;
   meta?: ReactNode;
-  fileName?: string;
 }
 
 /** One HTTP/1.x message: start line, headers in wire order with exact casing, anomalies and body. */
-export function HttpMessageView({
-  bytes,
-  title,
-  view,
-  onViewChange,
-  meta,
-  fileName,
-}: HttpMessageViewProps) {
+export function HttpMessageView({ bytes, title, view, onViewChange, meta }: HttpMessageViewProps) {
   const headingId = useId();
   const msg = useMemo(() => parseHttpMessage(bytes), [bytes]);
   const body = useMemo(() => decodeBody(bytes, msg), [bytes, msg]);
@@ -164,7 +154,6 @@ export function HttpMessageView({
             highlights={highlights}
             selection={selection}
             onSelectionChange={setSelection}
-            fileName={fileName}
             defaultMode="hex"
           />
         </>
@@ -263,7 +252,6 @@ export function HttpExchangeView({
   onViewChange,
   responseMeta,
   requestMeta,
-  fileNamePrefix = 'exchange',
 }: HttpExchangeViewProps) {
   const [local, setLocal] = useState<HttpView>('decoded');
   const view = controlled ?? local;
@@ -291,7 +279,6 @@ export function HttpExchangeView({
           view={view}
           onViewChange={setView}
           meta={requestMeta}
-          fileName={`${fileNamePrefix}-request.bin`}
         />
       ) : (
         <p className={styles.note}>No request captured.</p>
@@ -303,7 +290,6 @@ export function HttpExchangeView({
           view={view}
           onViewChange={setView}
           meta={responseMeta}
-          fileName={`${fileNamePrefix}-response.bin`}
         />
       ) : (
         <p className={styles.note}>No response sent (connection closed or timed out).</p>

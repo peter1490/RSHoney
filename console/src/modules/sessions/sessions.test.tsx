@@ -1,0 +1,274 @@
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { HOSTILE } from '@/api/mock';
+import type { MockSession } from '@/api/mock/world';
+import { renderApp, testRuntime, testWorld } from '@/test/utils';
+
+function pick(test: (s: MockSession) => boolean, label: string): MockSession {
+  const s = testWorld().sessions.find((x) => !x.hostile && test(x));
+  if (!s) throw new Error(`no mock session: ${label}`);
+  return s;
+}
+
+function hasCommands(s: MockSession): boolean {
+  return (
+    testWorld()
+      .material(s.summary.id)
+      ?.detail.transactions.some((t) => !!t.event.process?.command_line) ?? false
+  );
+}
+
+/** Nothing attacker-controlled became markup, a script, a link target or a download. */
+function expectInert() {
+  expect(document.querySelector('img')).toBeNull();
+  expect(document.querySelector('script')).toBeNull();
+  expect(document.querySelector('iframe, object, embed')).toBeNull();
+  expect(document.querySelector('[onerror], [onload], [onclick]')).toBeNull();
+  for (const a of document.querySelectorAll('a')) {
+    const href = a.getAttribute('href') ?? '';
+    expect(href).not.toMatch(/^\s*(javascript|data|vbscript):/i);
+    expect(href.startsWith('/') || href.startsWith('#'), href).toBe(true);
+    expect(a.hasAttribute('download')).toBe(false);
+  }
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('Sessions search', () => {
+  it('runs the query from the URL and opens a session, keeping the time range', async () => {
+    const user = userEvent.setup();
+    const { router } = renderApp({ path: '/sessions?range=90d&q=severity%3Acritical' });
+    const grid = await screen.findByRole('grid', { name: 'Sessions' });
+    await waitFor(() => expect(within(grid).getAllByRole('row').length).toBeGreaterThan(1));
+    const rows = within(grid).getAllByRole('row').slice(1);
+    for (const row of rows) expect(row).toHaveTextContent(/Critical/);
+    const first = rows[0];
+    if (!first) throw new Error('no row');
+    await user.click(within(first).getByText('Critical'));
+    await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/sessions\/ses_/));
+    expect(router.state.location.search).toBe('?range=90d');
+  });
+
+  it('shows the API’s filter errors without losing the page', async () => {
+    renderApp({ path: '/sessions?range=90d&q=nope%3A1' });
+    const errors = await screen.findByRole('alert', { name: 'Query errors' });
+    expect(errors).toHaveTextContent(/nope/);
+    expect(await screen.findByText('No session matches')).toBeInTheDocument();
+  });
+
+  it('pages by cursor', async () => {
+    const user = userEvent.setup();
+    renderApp({ path: '/sessions?range=30d' });
+    const grid = await screen.findByRole('grid', { name: 'Sessions' });
+    await waitFor(() => expect(grid).toHaveAttribute('aria-rowcount', '101'));
+    await user.click(screen.getByRole('button', { name: 'Load more sessions' }));
+    await waitFor(() => expect(grid).toHaveAttribute('aria-rowcount', '201'));
+  });
+
+  it('exports through the API, never from the rows on screen', async () => {
+    const user = userEvent.setup();
+    const runtime = testRuntime();
+    const fetchFile = vi.spyOn(runtime.transport, 'fetchFile');
+    const created: Blob[] = [];
+    vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => {
+      created.push(b as Blob);
+      return 'blob:mock';
+    });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    renderApp({ path: '/sessions?range=7d&q=protocol%3Assh', runtime });
+    await screen.findByRole('grid', { name: 'Sessions' });
+    await user.click(screen.getByRole('button', { name: 'Export' }));
+    await user.click(screen.getByRole('menuitem', { name: 'CSV' }));
+    await waitFor(() => expect(fetchFile).toHaveBeenCalledTimes(1));
+    expect(fetchFile.mock.calls[0]?.[0]).toBe('searchSessions');
+    expect(fetchFile.mock.calls[0]?.[2]).toBe('text/csv');
+    expect(created[0]?.type).toBe('application/octet-stream');
+  });
+});
+
+describe('Session view', () => {
+  it('shows the header, tabs and transaction detail; the tab and transaction are in the URL', async () => {
+    const user = userEvent.setup();
+    const s = pick(
+      (x) => x.summary.protocol === 'http' && x.summary.credential_count > 0,
+      'http+creds',
+    );
+    const { router } = renderApp({ path: `/sessions/${s.summary.id}` });
+    expect(
+      await screen.findByRole('heading', { level: 1, name: s.summary.id }),
+    ).toBeInTheDocument();
+    const tabs = screen.getByRole('tablist', { name: 'Session views' });
+    expect(within(tabs).getByRole('tab', { name: /Timeline/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    const list = await screen.findByRole('listbox', { name: 'Transactions' });
+    const options = within(list).getAllByRole('option');
+    const http = options.find((o) => /GET|POST|PUT|HEAD/.test(o.textContent ?? ''));
+    if (!http) throw new Error('no HTTP transaction');
+    await user.click(http);
+    await waitFor(() => expect(router.state.location.search).toMatch(/tx=txn_/));
+    expect(await screen.findByRole('heading', { name: 'Request' })).toBeInTheDocument();
+
+    await user.click(within(tabs).getByRole('tab', { name: /Credentials/ }));
+    expect(router.state.location.search).toMatch(/tab=credentials/);
+    expect(await screen.findByRole('grid', { name: 'Credential attempts' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Reveal/ })).not.toBeInTheDocument();
+  });
+
+  it('replays interactive sessions from the replay operation', async () => {
+    const s = pick((x) => x.summary.protocol === 'ssh' && hasCommands(x), 'ssh+commands');
+    renderApp({ path: `/sessions/${s.summary.id}?tab=terminal` });
+    expect(await screen.findByRole('slider', { name: 'Playback position' })).toBeInTheDocument();
+  });
+
+  it('shows a not-found state for an unknown session', async () => {
+    const id = 'ses_0000000000000000000000000z';
+    renderApp({ path: `/sessions/${id}` });
+    expect(
+      await screen.findByRole('heading', { level: 1, name: `Session ${id}` }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText('Not found')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Retry/ })).toBeInTheDocument();
+  });
+});
+
+describe('Session actions', () => {
+  it('gates each action by its permission', async () => {
+    const s = pick(() => true, 'any');
+    renderApp({ path: `/sessions/${s.summary.id}`, roles: ['viewer'] });
+    for (const name of [
+      'Open case',
+      'Block source',
+      'Draft detection rule',
+      'End session',
+      'Hand over to twin',
+      'Replay in lab',
+    ])
+      expect(await screen.findByRole('button', { name })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Watch' })).toBeEnabled();
+  });
+
+  it('asks a reason for outward-facing actions, sends it once and reports the 202 record', async () => {
+    const user = userEvent.setup();
+    const s = pick((x) => !!x.summary.source_ip, 'with a source');
+    const runtime = testRuntime({ roles: ['analyst'] });
+    const call = vi.spyOn(runtime.transport, 'call');
+    renderApp({ path: `/sessions/${s.summary.id}`, runtime });
+    const notifications = await screen.findByRole('region', { name: 'Notifications' });
+
+    await user.click(await screen.findByRole('button', { name: 'Open case' }));
+    expect(await within(notifications).findByText('Open case')).toBeInTheDocument();
+    expect(within(notifications).getByText(/^(Done|Queued)/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Block source' }));
+    const dialog = screen.getByRole('dialog', { name: 'Block the source address?' });
+    const publish = within(dialog).getByRole('button', { name: 'Publish block' });
+    expect(publish).toBeDisabled();
+    await user.type(within(dialog).getByRole('textbox', { name: /Reason/ }), 'Exploit attempt');
+    await user.click(publish);
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(await within(notifications).findByText('Block source')).toBeInTheDocument();
+    const blocks = call.mock.calls.filter(
+      ([id, args]) =>
+        id === 'runSessionAction' &&
+        (args as { path: { action: string } }).path.action === 'block_source',
+    );
+    expect(blocks).toHaveLength(1);
+    expect((blocks[0]?.[1] as { body: unknown }).body).toEqual({
+      reason: 'Exploit attempt',
+      ttl_seconds: 7 * 86_400,
+    });
+  });
+});
+
+describe('Evidence', () => {
+  it('downloads the recording through downloadObject only; bodies stay data', async () => {
+    const user = userEvent.setup();
+    const s = pick(
+      (x) =>
+        testWorld()
+          .material(x.summary.id)
+          ?.detail.links.some((l) => l.kind === 'request') === true &&
+        x.summary.capture_sha256 !== null &&
+        x.summary.capture_sha256 !== undefined,
+      'capture and bodies',
+    );
+    const runtime = testRuntime({ roles: ['analyst'] });
+    const fetchFile = vi.spyOn(runtime.transport, 'fetchFile');
+    const created: Blob[] = [];
+    vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => {
+      created.push(b as Blob);
+      return 'blob:mock';
+    });
+    const saved: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      saved.push(this.download);
+    });
+    renderApp({ path: `/sessions/${s.summary.id}?tab=evidence`, runtime });
+    await user.click(await screen.findByRole('button', { name: 'Packet capture' }));
+    await waitFor(() => expect(saved).toEqual([`${s.summary.id}.pcap`]));
+    expect(fetchFile).toHaveBeenCalledTimes(1);
+    expect(fetchFile.mock.calls[0]?.[0]).toBe('downloadObject');
+    expect(created).toHaveLength(1);
+    expect(created[0]?.type).toBe('application/octet-stream');
+    expect(screen.getAllByRole('button', { name: 'Show in timeline' }).length).toBeGreaterThan(0);
+    // Bodies have no download control: only their hashes and a link to the timeline.
+    expect(screen.queryAllByRole('button', { name: /download|save/i })).toHaveLength(0);
+  });
+
+  it('disables the download without evidence.download', async () => {
+    const s = pick((x) => !!x.summary.capture_sha256, 'capture');
+    renderApp({ path: `/sessions/${s.summary.id}?tab=evidence`, roles: ['viewer'] });
+    expect(await screen.findByRole('button', { name: 'Packet capture' })).toBeDisabled();
+  });
+
+  it('never turns captured bytes into a blob URL while viewing them', async () => {
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL');
+    const s = pick((x) => x.summary.protocol === 'http', 'http');
+    renderApp({ path: `/sessions/${s.summary.id}` });
+    expect(await screen.findByRole('heading', { name: 'Request' })).toBeInTheDocument();
+    expect(createObjectURL).not.toHaveBeenCalled();
+  });
+});
+
+describe('Hostile input', () => {
+  const [httpId = '', sshId = ''] = testWorld().hostileSessionIds;
+
+  it('renders a hostile HTTP session as text in every tab', async () => {
+    const user = userEvent.setup();
+    renderApp({ path: `/sessions/${httpId}` });
+    expect(await screen.findByRole('heading', { name: 'Request' })).toBeInTheDocument();
+    expect(document.body.textContent).toContain('<img src=x onerror=');
+    expectInert();
+    const tabs = screen.getByRole('tablist', { name: 'Session views' });
+    for (const tab of ['Credentials', 'Files', 'Attribution', 'Evidence', 'Raw event']) {
+      await user.click(within(tabs).getByRole('tab', { name: new RegExp(tab) }));
+      expectInert();
+    }
+    await user.click(within(tabs).getByRole('tab', { name: /Credentials/ }));
+    expect(await screen.findByText(HOSTILE.markup)).toBeInTheDocument();
+    await user.click(within(tabs).getByRole('tab', { name: /Files/ }));
+    expect(await screen.findByText(HOSTILE.bidiFileName)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /download/i })).toBeNull();
+    expectInert();
+  });
+
+  it('renders a hostile terminal session without executing it', async () => {
+    renderApp({ path: `/sessions/${sshId}?tab=terminal` });
+    expect(await screen.findByRole('slider', { name: 'Playback position' })).toBeInTheDocument();
+    expectInert();
+  });
+
+  it('lists hostile sessions in search results as text', async () => {
+    renderApp({ path: `/sessions?range=1d&q=id%3A${httpId}` });
+    const grid = await screen.findByRole('grid', { name: 'Sessions' });
+    await waitFor(() => expect(within(grid).getAllByRole('row').length).toBe(2));
+    expectInert();
+  });
+});
