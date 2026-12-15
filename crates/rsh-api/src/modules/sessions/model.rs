@@ -1,0 +1,321 @@
+//! Session records, the search catalog and the events-store port.
+
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::sync::{Arc, LazyLock};
+
+use parking_lot::RwLock;
+use rsh_base::BoxFuture;
+use rsh_core::event::Event;
+use rsh_core::vocab::{AttackStage, ResponseSource, Severity, SourceClass};
+use rsh_core::{ActorId, SessionId, Sha256Digest, Timestamp, TransactionId};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::list::eval::select;
+use crate::list::{FieldSet, FieldType, ListQuery, PageOut};
+use crate::store::StoreError;
+
+/// What a session list row holds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionSummary {
+    /// Identifier.
+    pub id: SessionId,
+    /// First event.
+    pub started_at: Timestamp,
+    /// Last event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<Timestamp>,
+    /// Decoy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoy_id: Option<String>,
+    /// Sensor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_id: Option<String>,
+    /// Source address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<IpAddr>,
+    /// Destination port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_port: Option<u16>,
+    /// Application protocol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// Profile `name@version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Transactions.
+    pub transaction_count: u64,
+    /// Which sources answered.
+    #[serde(default)]
+    pub response_sources: Vec<ResponseSource>,
+    /// Furthest attack stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_stage: Option<AttackStage>,
+    /// Vulnerabilities attributed.
+    #[serde(default)]
+    pub vulns: Vec<String>,
+    /// Source class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_class: Option<SourceClass>,
+    /// Actor cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<ActorId>,
+    /// Severity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<Severity>,
+    /// Credential attempts.
+    pub credential_count: u64,
+    /// Packet capture in the object store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_sha256: Option<Sha256Digest>,
+}
+
+/// One transaction of a session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TransactionRecord {
+    /// Identifier.
+    pub id: TransactionId,
+    /// Time.
+    pub at: Timestamp,
+    /// The event (secrets redacted when served).
+    pub event: Event,
+    /// Raw request bytes in the object store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_sha256: Option<Sha256Digest>,
+    /// Raw response bytes in the object store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_sha256: Option<Sha256Digest>,
+}
+
+/// A stored session: summary and transactions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    /// Summary.
+    #[serde(flatten)]
+    pub summary: SessionSummary,
+    /// Transactions, in order.
+    pub transactions: Vec<TransactionRecord>,
+}
+
+/// Why a session store call failed.
+pub type SessionStoreError = StoreError;
+
+/// Read side of the events store.
+pub trait SessionStore: Send + Sync + 'static {
+    /// Sessions matching `query` (fields of [`session_fields`]).
+    fn search<'a>(&'a self, query: &'a ListQuery) -> BoxFuture<'a, Result<PageOut<SessionSummary>, StoreError>>;
+    /// One session with at most `max_transactions` transactions (and whether more exist).
+    fn get<'a>(
+        &'a self,
+        id: SessionId,
+        max_transactions: usize,
+    ) -> BoxFuture<'a, Result<Option<(SessionRecord, bool)>, StoreError>>;
+}
+
+/// In-memory [`SessionStore`] (tests, development), bounded.
+pub struct MemorySessionStore {
+    rows: RwLock<Vec<(String, SessionRecord, Value)>>,
+    capacity: usize,
+}
+
+impl Default for MemorySessionStore {
+    fn default() -> Self {
+        Self::new(100_000)
+    }
+}
+
+impl MemorySessionStore {
+    /// A store holding at most `capacity` sessions.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            rows: RwLock::new(Vec::new()),
+            capacity,
+        }
+    }
+
+    /// Adds or replaces a session.
+    pub fn insert(&self, record: SessionRecord) -> Result<(), StoreError> {
+        let id = record.summary.id.to_string();
+        let json = serde_json::to_value(&record).map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        let mut rows = self.rows.write();
+        if let Some(r) = rows.iter_mut().find(|r| r.0 == id) {
+            *r = (id, record, json);
+            return Ok(());
+        }
+        if rows.len() >= self.capacity {
+            return Err(StoreError::Full);
+        }
+        rows.push((id, record, json));
+        Ok(())
+    }
+}
+
+impl SessionStore for MemorySessionStore {
+    fn search<'a>(&'a self, query: &'a ListQuery) -> BoxFuture<'a, Result<PageOut<SessionSummary>, StoreError>> {
+        Box::pin(async move {
+            let rows = self.rows.read();
+            let sel = select(rows.iter().map(|(id, _, j)| (id.as_str(), j)), query);
+            let index: std::collections::HashMap<&str, &SessionRecord> =
+                rows.iter().map(|(id, r, _)| (id.as_str(), r)).collect();
+            Ok(PageOut {
+                items: sel
+                    .ids
+                    .iter()
+                    .filter_map(|id| index.get(id.as_str()).map(|r| r.summary.clone()))
+                    .collect(),
+                next: sel.next,
+                total: Some(sel.total),
+            })
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        id: SessionId,
+        max_transactions: usize,
+    ) -> BoxFuture<'a, Result<Option<(SessionRecord, bool)>, StoreError>> {
+        Box::pin(async move {
+            let key = id.to_string();
+            Ok(self.rows.read().iter().find(|r| r.0 == key).map(|(_, r, _)| {
+                let mut r = r.clone();
+                let more = r.transactions.len() > max_transactions;
+                r.transactions.truncate(max_transactions);
+                (r, more)
+            }))
+        })
+    }
+}
+
+fn s(v: &Value, p: &str) -> Option<String> {
+    v.pointer(p).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn parse<T: serde::de::DeserializeOwned>(v: &Value, p: &str) -> Option<T> {
+    v.pointer(p).and_then(|x| T::deserialize(x).ok())
+}
+
+/// Builds a record from events (ordered by time); fields come from the first event that has them.
+pub fn record_from_events(id: SessionId, events: Vec<(TransactionId, Event)>) -> Option<SessionRecord> {
+    let first = events.first()?;
+    let mut summary = SessionSummary {
+        id,
+        started_at: first.1.timestamp,
+        ended_at: events.last().map(|e| e.1.timestamp),
+        decoy_id: None,
+        sensor_id: None,
+        source_ip: None,
+        destination_port: None,
+        protocol: None,
+        profile: None,
+        transaction_count: u64::try_from(events.len()).unwrap_or(u64::MAX),
+        response_sources: Vec::new(),
+        max_stage: None,
+        vulns: Vec::new(),
+        source_class: None,
+        actor_id: None,
+        severity: None,
+        credential_count: 0,
+        capture_sha256: None,
+    };
+    let mut sources = BTreeSet::new();
+    let mut vulns = BTreeSet::new();
+    for (_, e) in &events {
+        let v = serde_json::to_value(e).unwrap_or(Value::Null);
+        summary.decoy_id = summary.decoy_id.take().or_else(|| s(&v, "/rshoney/decoy/id"));
+        summary.sensor_id = summary.sensor_id.take().or_else(|| s(&v, "/rshoney/sensor/id"));
+        summary.source_ip = summary.source_ip.or_else(|| parse(&v, "/source/ip"));
+        summary.destination_port = summary.destination_port.or_else(|| parse(&v, "/destination/port"));
+        summary.protocol = summary.protocol.take().or_else(|| s(&v, "/network/protocol"));
+        summary.profile = summary.profile.take().or_else(|| s(&v, "/rshoney/decoy/profile"));
+        summary.actor_id = summary.actor_id.or_else(|| parse(&v, "/rshoney/actor/id"));
+        summary.source_class = summary.source_class.or_else(|| parse(&v, "/rshoney/attribution/source_class"));
+        summary.capture_sha256 = summary.capture_sha256.or_else(|| parse(&v, "/rshoney/capture/pcap"));
+        if let Some(src) = parse::<ResponseSource>(&v, "/rshoney/response/source") {
+            sources.insert(src);
+        }
+        if let Some(stage) = parse::<AttackStage>(&v, "/rshoney/attribution/stage") {
+            summary.max_stage = Some(summary.max_stage.map_or(stage, |m| m.max(stage)));
+        }
+        if let Some(list) = parse::<Vec<String>>(&v, "/rshoney/attribution/vuln") {
+            vulns.extend(list);
+        }
+        if v.pointer("/rshoney/credential").is_some_and(|c| !c.is_null()) {
+            summary.credential_count = summary.credential_count.saturating_add(1);
+        }
+    }
+    summary.response_sources = sources.into_iter().collect();
+    summary.vulns = vulns.into_iter().collect();
+    let transactions = events
+        .into_iter()
+        .map(|(tid, e)| TransactionRecord {
+            id: tid,
+            at: e.timestamp,
+            event: e,
+            request_sha256: None,
+            response_sha256: None,
+        })
+        .collect();
+    Some(SessionRecord { summary, transactions })
+}
+
+fn column_type(ty: rsh_core::event::ColumnType) -> FieldType {
+    use rsh_core::event::ColumnType as C;
+    match ty {
+        C::Ip => FieldType::Ip,
+        C::Timestamp => FieldType::Date,
+        C::Bool => FieldType::Boolean,
+        C::UInt16 | C::UInt32 | C::UInt64 | C::Int64 | C::Float64 => FieldType::Number,
+        _ => FieldType::Keyword,
+    }
+}
+
+/// The session search catalog: summary fields (sortable, exported) and every column of the
+/// event schema, matched against any transaction of the session.
+pub fn session_fields() -> &'static FieldSet {
+    static SET: LazyLock<FieldSet> = LazyLock::new(|| {
+        let mut b = FieldSet::builder("/id")
+            .keyword("id", "/id", "Session identifier.")
+            .date("started_at", "/started_at", "First event.")
+            .sortable()
+            .time()
+            .date("ended_at", "/ended_at", "Last event.")
+            .sortable()
+            .keyword("decoy", "/decoy_id", "Decoy identifier.")
+            .sortable()
+            .keyword("sensor", "/sensor_id", "Sensor identifier.")
+            .ip("source.ip", "/source_ip", "Source address.")
+            .sortable()
+            .number("destination.port", "/destination_port", "Destination port.")
+            .sortable()
+            .keyword("protocol", "/protocol", "Application protocol.")
+            .sortable()
+            .keyword("profile", "/profile", "Profile `name@version`.")
+            .number("transactions", "/transaction_count", "Transactions in the session.")
+            .sortable()
+            .enumeration("response_source", "/response_sources", "Source that answered.", crate::enum_values!(ResponseSource))
+            .enumeration("stage", "/max_stage", "Furthest attack stage.", crate::enum_values!(AttackStage))
+            .sortable()
+            .keyword("vuln", "/vulns", "Attributed vulnerability.")
+            .enumeration("source_class", "/source_class", "Source class.", crate::enum_values!(SourceClass))
+            .keyword("actor", "/actor_id", "Actor cluster.")
+            .enumeration("severity", "/severity", "Severity.", crate::enum_values!(Severity))
+            .sortable()
+            .number("credentials", "/credential_count", "Credential attempts.")
+            .free_text("/transactions/*/event/url/original")
+            .free_text("/transactions/*/event/user_agent/original")
+            .free_text("/transactions/*/event/rshoney/ssh/exec/command")
+            .free_text("/transactions/*/event/process/command_line");
+        for c in rsh_core::event::columns() {
+            let name = format!("event.{}", c.source.trim_start_matches('@'));
+            let pointer = format!("/transactions/*/event/{}", c.source.replace('.', "/"));
+            b = b.field(&name, column_type(c.ty), &pointer, c.description).not_exported();
+        }
+        b.build()
+    });
+    &SET
+}
+
+/// Shared handle on the store (the default is the in-memory one).
+pub type SessionStorePort = Arc<dyn SessionStore>;

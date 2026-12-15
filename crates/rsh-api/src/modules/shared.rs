@@ -1,0 +1,334 @@
+//! Shapes shared by modules: stored records with metadata, served views with revision and
+//! entity tag, and helpers to answer list requests from a repository.
+
+use std::sync::Arc;
+
+use axum::response::{IntoResponse, Response};
+use http::StatusCode;
+use rsh_base::BoxFuture;
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::app::{ApiJson, ApiPath, Ctx, ListReq, Registrar, tagged};
+use crate::audit::AuditEvent;
+use crate::authz::{Access, Permission};
+use crate::contract::Op;
+use crate::error::{ApiError, ErrorCode};
+use crate::etag::{IfMatch, RecordMeta, ViewMeta, etag};
+use crate::list::export::ListSource;
+use crate::list::{FieldSet, ListQuery, ListSpec, NoParams, PageOut};
+use crate::store::{MemoryRepository, Repository, Versioned};
+
+/// A stored resource: its specification and who created and changed it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stored<S> {
+    /// Specification.
+    pub spec: S,
+    /// Metadata.
+    pub meta: RecordMeta,
+}
+
+/// A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is
+/// also the stored shape, so filters and exports agree.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct View<S> {
+    /// Identifier.
+    pub id: String,
+    /// Specification.
+    pub spec: S,
+    /// Revision, entity tag, creation and change.
+    pub meta: ViewMeta,
+}
+
+impl<S: Clone> View<S> {
+    /// The view of a stored value.
+    pub fn of(kind: &str, id: &str, v: &Versioned<Stored<S>>) -> Self {
+        Self {
+            id: id.to_owned(),
+            spec: v.value.spec.clone(),
+            meta: ViewMeta::of(&v.value.meta, kind, id, v.revision),
+        }
+    }
+}
+
+/// A list source over a repository, mapping each stored value to its served form.
+pub fn repo_source<V, T>(
+    repo: Arc<dyn Repository<V>>,
+    map: impl Fn(String, Versioned<V>) -> T + Send + Sync + 'static,
+) -> Arc<dyn ListSource<T>>
+where
+    V: Send + Sync + 'static,
+    T: Send + 'static,
+{
+    let map = Arc::new(map);
+    Arc::new(
+        move |q: ListQuery| -> BoxFuture<'static, Result<PageOut<T>, ApiError>> {
+            let repo = repo.clone();
+            let map = map.clone();
+            Box::pin(async move {
+                let page = repo.list(&q).await?;
+                Ok(page.map(|(id, v)| map(id, v)))
+            })
+        },
+    )
+}
+
+/// A stored resource managed through the generic handlers below.
+pub trait Resource: Clone + Serialize + DeserializeOwned + Send + Sync + 'static {
+    /// Kind name (audit objects, entity tags).
+    const KIND: &'static str;
+    /// Whether some callers may see a value they may not change (`not_owner` is then declared).
+    const OWNER_SCOPED: bool = false;
+    /// Storage key.
+    fn key(&self) -> String;
+    /// Filterable fields (pointers into [`View`]).
+    fn fields() -> &'static FieldSet;
+    /// Fills server-assigned parts of a new resource (identifier).
+    fn prepare_new(&mut self, _ctx: &Ctx) {}
+    /// Checks a resource before it is written.
+    fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
+        Ok(())
+    }
+    /// Checks a change from `old` (fields that need another permission or an approval).
+    fn check_change(&self, _old: &Self, _ctx: &Ctx) -> Result<(), ApiError> {
+        Ok(())
+    }
+    /// Removes what the caller may not see.
+    fn redact(self, _ctx: &Ctx) -> Self {
+        self
+    }
+    /// Whether `principal` may see a stored value (owner-scoped resources override this).
+    fn visible_to(_stored: &Stored<Self>, _principal: &str) -> bool {
+        true
+    }
+    /// Whether `principal` may change or delete a stored value.
+    fn writable_by(_stored: &Stored<Self>, _principal: &str) -> bool {
+        true
+    }
+    /// Refuses deletion while referenced.
+    fn before_delete<'a>(_ctx: &'a Ctx, _key: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The repository port of `R`.
+pub fn repo_of<R: Resource>(ctx: &Ctx) -> Result<Arc<dyn Repository<Stored<R>>>, ApiError> {
+    ctx.port::<dyn Repository<Stored<R>>>()
+}
+
+/// The in-memory default repository of `R`.
+pub fn memory_repo<R: Resource>(capacity: usize) -> Arc<dyn Repository<Stored<R>>> {
+    Arc::new(MemoryRepository::<Stored<R>>::new(capacity))
+}
+
+fn view<R: Resource>(ctx: &Ctx, id: &str, v: &Versioned<Stored<R>>) -> View<R> {
+    let mut out = View::of(R::KIND, id, v);
+    out.spec = out.spec.redact(ctx);
+    out
+}
+
+/// Loads `key` or 404 (also when the caller may not see it).
+pub async fn load<R: Resource>(ctx: &Ctx, key: &str) -> Result<Versioned<Stored<R>>, ApiError> {
+    repo_of::<R>(ctx)?
+        .get(key)
+        .await?
+        .filter(|v| R::visible_to(&v.value, &ctx.principal().id))
+        .ok_or_else(|| ApiError::not_found(R::KIND))
+}
+
+/// Loads `key` for a change: 404 when invisible, 403 `not_owner` when read-only to the caller.
+pub async fn load_for_write<R: Resource>(
+    ctx: &Ctx,
+    key: &str,
+) -> Result<Versioned<Stored<R>>, ApiError> {
+    let v = load::<R>(ctx, key).await?;
+    if !R::writable_by(&v.value, &ctx.principal().id) {
+        return Err(ApiError::new(ErrorCode::NotOwner));
+    }
+    Ok(v)
+}
+
+/// `GET` collection.
+pub async fn list_resources<R: Resource>(
+    ctx: Ctx,
+    ListReq(req): ListReq,
+) -> Result<Response, ApiError> {
+    let c2 = ctx.clone();
+    let me = ctx.principal().id.clone();
+    let repo = repo_of::<R>(&ctx)?;
+    // Owner-scoped resources: rows the caller may not see are dropped from each page (pages
+    // can then be shorter than `limit`; the cursor stays valid).
+    let source: Arc<dyn ListSource<View<R>>> = Arc::new(
+        move |q: ListQuery| -> BoxFuture<'static, Result<PageOut<View<R>>, ApiError>> {
+            let repo = repo.clone();
+            let c3 = c2.clone();
+            let me = me.clone();
+            Box::pin(async move {
+                let page = repo.list(&q).await?;
+                Ok(PageOut {
+                    items: page
+                        .items
+                        .into_iter()
+                        .filter(|(_, v)| R::visible_to(&v.value, &me))
+                        .map(|(id, v)| view(&c3, &id, &v))
+                        .collect(),
+                    next: page.next,
+                    total: None,
+                })
+            })
+        },
+    );
+    ctx.list(req, source).await
+}
+
+/// `GET` one.
+pub async fn get_resource<R: Resource>(
+    ctx: Ctx,
+    ApiPath(key): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let v = load::<R>(&ctx, &key).await?;
+    let out = view(&ctx, &key, &v);
+    Ok(tagged(StatusCode::OK, &out.meta.etag.clone(), &out))
+}
+
+/// `POST` collection.
+pub async fn create_resource<R: Resource>(
+    ctx: Ctx,
+    ApiJson(mut spec): ApiJson<R>,
+) -> Result<Response, ApiError> {
+    spec.prepare_new(&ctx);
+    spec.validate(&ctx)?;
+    let key = spec.key();
+    let repo = repo_of::<R>(&ctx)?;
+    if repo.get(&key).await?.is_some() {
+        return Err(ApiError::new(ErrorCode::AlreadyExists));
+    }
+    let stored = Stored {
+        spec,
+        meta: RecordMeta::new(ctx.now(), &ctx.principal().id),
+    };
+    ctx.audit(AuditEvent::object(R::KIND, &key).after(&stored))
+        .await?;
+    let v = repo.insert(&key, stored).await?;
+    let out = view(&ctx, &key, &v);
+    Ok(tagged(StatusCode::CREATED, &out.meta.etag.clone(), &out))
+}
+
+/// `PUT` one (with `If-Match`).
+pub async fn replace_resource<R: Resource>(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(key): ApiPath<String>,
+    ApiJson(spec): ApiJson<R>,
+) -> Result<Response, ApiError> {
+    let current = load_for_write::<R>(&ctx, &key).await?;
+    if_match.check(&etag(R::KIND, &key, current.revision))?;
+    if spec.key() != key {
+        return Err(ApiError::invalid_field(
+            "id",
+            "the identifier cannot change",
+        ));
+    }
+    spec.check_change(&current.value.spec, &ctx)?;
+    spec.validate(&ctx)?;
+    let mut next = Stored {
+        spec,
+        meta: current.value.meta.clone(),
+    };
+    next.meta.touch(ctx.now(), &ctx.principal().id);
+    ctx.audit(
+        AuditEvent::object(R::KIND, &key)
+            .before(&current.value)
+            .after(&next),
+    )
+    .await?;
+    let v = repo_of::<R>(&ctx)?
+        .update(&key, current.revision, next)
+        .await?;
+    let out = view(&ctx, &key, &v);
+    Ok(tagged(StatusCode::OK, &out.meta.etag.clone(), &out))
+}
+
+/// `DELETE` one (with `If-Match`).
+pub async fn delete_resource<R: Resource>(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(key): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let current = load_for_write::<R>(&ctx, &key).await?;
+    if_match.check(&etag(R::KIND, &key, current.revision))?;
+    R::before_delete(&ctx, &key).await?;
+    ctx.audit(AuditEvent::object(R::KIND, &key).before(&current.value))
+        .await?;
+    repo_of::<R>(&ctx)?.delete(&key, current.revision).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Registers list, get, create, replace and delete for `R` under `base` and `item`.
+#[allow(clippy::too_many_arguments)]
+pub fn crud<R: Resource, M: JsonSchema>(
+    r: &mut Registrar,
+    base: &'static str,
+    item: &'static str,
+    ids: [&'static str; 5],
+    noun: [&'static str; 5],
+    read: Permission,
+    write: Permission,
+    default_sort: &'static str,
+) {
+    let spec = ListSpec {
+        fields: R::fields,
+        default_sort,
+    };
+    let owned: &[ErrorCode] = if R::OWNER_SCOPED {
+        &[ErrorCode::NotOwner]
+    } else {
+        &[]
+    };
+    r.add(
+        Op::get(base, ids[0], Access::Permission(read))
+            .summary(noun[0])
+            .list::<View<M>, NoParams>(spec),
+        list_resources::<R>,
+    );
+    r.add(
+        Op::post(base, ids[1], Access::Permission(write))
+            .summary(noun[1])
+            .body::<M>()
+            .ok::<View<M>>(201, "Created.")
+            .etag()
+            .errors(&[ErrorCode::AlreadyExists, ErrorCode::PolicyViolation]),
+        create_resource::<R>,
+    );
+    r.add(
+        Op::get(item, ids[2], Access::Permission(read))
+            .summary(noun[2])
+            .path_param::<String>("id", "Identifier.")
+            .ok::<View<M>>(200, "The resource.")
+            .etag(),
+        get_resource::<R>,
+    );
+    r.add(
+        Op::put(item, ids[3], Access::Permission(write))
+            .summary(noun[3])
+            .path_param::<String>("id", "Identifier.")
+            .if_match()
+            .body::<M>()
+            .ok::<View<M>>(200, "Replaced.")
+            .etag()
+            .errors(&[ErrorCode::PolicyViolation, ErrorCode::ApprovalRequired])
+            .errors(owned),
+        replace_resource::<R>,
+    );
+    r.add(
+        Op::delete(item, ids[4], Access::Permission(write))
+            .summary(noun[4])
+            .path_param::<String>("id", "Identifier.")
+            .if_match()
+            .no_content("Deleted.")
+            .error(ErrorCode::InUse)
+            .errors(owned),
+        delete_resource::<R>,
+    );
+}

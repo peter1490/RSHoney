@@ -1,0 +1,832 @@
+//! Fleet (docs/05 §2.9): decoys, sensors, farm nodes, twin pools, personas, profile versions,
+//! the signed desired state nodes pull, internet exposure through two-person approval, and kill
+//! switches.
+
+pub mod mirror;
+pub mod model;
+pub mod state;
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::response::{IntoResponse, Response};
+use http::{HeaderMap, HeaderValue, StatusCode, header};
+use rsh_core::fleet::{Decoy, EgressPolicy, FarmNode, LifecycleState, Sensor, TwinPoolSpec, TwinQualificationPolicy};
+use rsh_core::persona::Persona;
+use rsh_core::{Sha256Digest, Timestamp};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::app::{ApiJson, ApiPath, Ctx, ListReq, Registrar, tagged};
+use crate::audit::AuditEvent;
+use crate::auth::node::{NodeCredentialRecord, NodeRef};
+use crate::auth::secret::{NODE_TOKEN_PREFIX, format_token, hash_secret, new_secret};
+use crate::authz::approvals::ApprovalKind;
+use crate::authz::{Access, Permission};
+use crate::contract::{ModuleInfo, ModuleStatus, Op};
+use crate::error::{ApiError, ErrorCode};
+use crate::etag::{IfMatch, RecordMeta, etag};
+use crate::ids::{KillSwitchId, NodeCredentialId};
+use crate::list::{FieldSet, ListSpec, NoParams};
+use crate::modules::shared::{
+    Resource, Stored, View, crud, delete_resource, get_resource, list_resources, load, memory_repo,
+    repo_of, repo_source,
+};
+use crate::store::{MemoryRepository, Repository};
+use model::{
+    KillSwitch, KillSwitchNotifier, LocalSigner, MemoryNotifier, ProfileVersion, Published, Signer,
+    kill_switch_fields,
+};
+use state::{EngageKillSwitch, FleetFinding, PublicationSummary};
+
+/// Module description.
+pub const MODULE: ModuleInfo = ModuleInfo {
+    name: "fleet",
+    title: "Fleet",
+    description: "Decoys, sensors, farm nodes and the twin pool; personas and profile versions; \
+                  the signed desired state nodes pull; internet exposure with a second approver; \
+                  kill switches.",
+    status: ModuleStatus::Partial,
+};
+
+const READ: Access = Access::Permission(Permission::Read);
+const DEPLOY: Access = Access::Permission(Permission::DeployInternal);
+
+/// Registers the routes, ports and approval executors.
+pub fn register(r: &mut Registrar) {
+    r.port(|| memory_repo::<Decoy>(100_000));
+    r.port(|| memory_repo::<Sensor>(10_000));
+    r.port(|| memory_repo::<FarmNode>(10_000));
+    r.port(|| memory_repo::<TwinPoolSpec>(1_000));
+    r.port(|| memory_repo::<Persona>(100_000));
+    r.port(|| memory_repo::<ProfileVersion>(100_000));
+    r.port(|| Arc::new(MemoryRepository::<Published>::new(16)) as Arc<dyn Repository<Published>>);
+    r.port(|| Arc::new(MemoryRepository::<KillSwitch>::new(100_000)) as Arc<dyn Repository<KillSwitch>>);
+    let env = r.env();
+    r.port(|| Arc::new(LocalSigner::generate(env.as_ref())) as Arc<dyn Signer>);
+    r.port(|| Arc::new(MemoryNotifier::default()) as Arc<dyn KillSwitchNotifier>);
+    for kind in [ApprovalKind::DecoyExposure, ApprovalKind::EgressPolicy, ApprovalKind::TwinPolicy] {
+        r.approval_executor(kind, Arc::new(state::DecoyChangeExecutor(kind)));
+    }
+    r.approval_executor(ApprovalKind::KillSwitchRelease, Arc::new(state::ReleaseExecutor));
+
+    decoy_routes(r);
+    crud::<Sensor, mirror::Sensor>(
+        r,
+        "/api/v1/sensors",
+        "/api/v1/sensors/{id}",
+        ["listSensors", "createSensor", "getSensor", "replaceSensor", "deleteSensor"],
+        ["List sensors", "Register a sensor", "Get a sensor", "Replace a sensor", "Delete a sensor"],
+        Permission::Read,
+        Permission::DeployInternal,
+        "name",
+    );
+    crud::<FarmNode, mirror::FarmNode>(
+        r,
+        "/api/v1/farm-nodes",
+        "/api/v1/farm-nodes/{id}",
+        ["listFarmNodes", "createFarmNode", "getFarmNode", "replaceFarmNode", "deleteFarmNode"],
+        ["List farm nodes", "Register a farm node", "Get a farm node", "Replace a farm node", "Delete a farm node"],
+        Permission::Read,
+        Permission::DeployInternal,
+        "name",
+    );
+    crud::<TwinPoolSpec, mirror::TwinPoolSpec>(
+        r,
+        "/api/v1/twin-pools",
+        "/api/v1/twin-pools/{id}",
+        ["listTwinPools", "createTwinPool", "getTwinPool", "replaceTwinPool", "deleteTwinPool"],
+        ["List twin pools", "Create a twin pool", "Get a twin pool", "Replace a twin pool", "Delete a twin pool"],
+        Permission::Read,
+        Permission::DeployInternal,
+        "name",
+    );
+    crud::<Persona, Persona>(
+        r,
+        "/api/v1/personas",
+        "/api/v1/personas/{id}",
+        ["listPersonas", "createPersona", "getPersona", "replacePersona", "deletePersona"],
+        ["List personas", "Create a persona", "Get a persona", "Replace a persona", "Delete a persona"],
+        Permission::Read,
+        Permission::DeceptionManage,
+        "persona",
+    );
+    r.add(
+        Op::post("/api/v1/personas/{id}/check", "checkPersona", READ)
+            .summary("Run the persona consistency checker")
+            .path_param::<String>("id", "Persona identifier.")
+            .ok::<Vec<PersonaFinding>>(200, "Findings (empty when consistent).")
+            .no_audit(),
+        check_persona,
+    );
+    crud::<ProfileVersion, ProfileVersion>(
+        r,
+        "/api/v1/profile-versions",
+        "/api/v1/profile-versions/{id}",
+        [
+            "listProfileVersions",
+            "registerProfileVersion",
+            "getProfileVersion",
+            "replaceProfileVersion",
+            "deleteProfileVersion",
+        ],
+        [
+            "List profile versions",
+            "Register a profile version",
+            "Get a profile version (`name@version`)",
+            "Change a profile version's channel or notes",
+            "Delete an unused profile version",
+        ],
+        Permission::Read,
+        Permission::DeceptionManage,
+        "profile",
+    );
+    credential_routes(r);
+    desired_state_routes(r);
+    kill_switch_routes(r);
+    r.stub(
+        Op::get("/api/v1/fleet/templates", "listCampaignTemplates", READ)
+            .summary("List campaign templates")
+            .ok::<Vec<serde_json::Value>>(200, "Templates."),
+    );
+    r.stub(
+        Op::post("/api/v1/fleet/templates/{id}/apply", "applyCampaignTemplate", DEPLOY)
+            .summary("Instantiate a campaign template (decoys in draft)")
+            .path_param::<String>("id", "Template name.")
+            .ok::<Vec<String>>(201, "Identifiers of the decoys created."),
+    );
+    r.stub(
+        Op::get("/api/v1/fleet/health", "getFleetHealth", READ)
+            .summary("Health and burn status of decoys and nodes")
+            .ok::<serde_json::Value>(200, "Health."),
+    );
+    r.stub(
+        Op::post("/api/v1/decoys/{id}/rotate", "rotateDecoy", DEPLOY)
+            .summary("Rotate a burned decoy to new addresses")
+            .path_param::<rsh_core::DecoyId>("id", "Decoy identifier.")
+            .if_match()
+            .ok::<View<mirror::Decoy>>(200, "The rotating decoy."),
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Decoys
+
+fn decoy_spec() -> ListSpec {
+    ListSpec {
+        fields: <Decoy as Resource>::fields,
+        default_sort: "-updated_at",
+    }
+}
+
+fn decoy_routes(r: &mut Registrar) {
+    r.add(
+        Op::get("/api/v1/decoys", "listDecoys", READ)
+            .summary("List decoys")
+            .list::<View<mirror::Decoy>, NoParams>(decoy_spec()),
+        list_resources::<Decoy>,
+    );
+    r.add(
+        Op::post("/api/v1/decoys", "createDecoy", DEPLOY)
+            .summary("Create a decoy (draft, not internet-facing)")
+            .describe(
+                "A new decoy starts in `draft`, with an internal or lab exposure, deny-all egress \
+                 and twin promotion off. Internet exposure, egress and twin policy change through \
+                 a two-person request (`POST /api/v1/approvals`). The persona and every bound \
+                 profile version must exist.",
+            )
+            .body::<mirror::Decoy>()
+            .ok::<View<mirror::Decoy>>(201, "The decoy.")
+            .etag()
+            .errors(&[ErrorCode::AlreadyExists, ErrorCode::ApprovalRequired, ErrorCode::PolicyViolation]),
+        create_decoy,
+    );
+    r.add(
+        Op::get("/api/v1/decoys/{id}", "getDecoy", READ)
+            .summary("Get a decoy")
+            .path_param::<rsh_core::DecoyId>("id", "Decoy identifier.")
+            .ok::<View<mirror::Decoy>>(200, "The decoy.")
+            .etag(),
+        get_resource::<Decoy>,
+    );
+    r.add(
+        Op::put("/api/v1/decoys/{id}", "replaceDecoy", DEPLOY)
+            .summary("Replace a decoy")
+            .describe(
+                "Changes to internet exposure, egress policy, twin policy or recorded approvals \
+                 are refused with `approval_required`; lifecycle changes go through \
+                 `POST /api/v1/decoys/{id}/lifecycle`.",
+            )
+            .path_param::<rsh_core::DecoyId>("id", "Decoy identifier.")
+            .if_match()
+            .body::<mirror::Decoy>()
+            .ok::<View<mirror::Decoy>>(200, "The decoy.")
+            .etag()
+            .errors(&[ErrorCode::ApprovalRequired, ErrorCode::PolicyViolation]),
+        replace_decoy,
+    );
+    r.add(
+        Op::post("/api/v1/decoys/{id}/lifecycle", "setDecoyLifecycle", DEPLOY)
+            .summary("Deploy, pause, resume or retire a decoy")
+            .describe("Activation is refused while a kill switch covers the decoy.")
+            .path_param::<rsh_core::DecoyId>("id", "Decoy identifier.")
+            .if_match()
+            .body::<LifecycleChange>()
+            .ok::<View<mirror::Decoy>>(200, "The decoy.")
+            .etag()
+            .errors(&[ErrorCode::Conflict, ErrorCode::PolicyViolation]),
+        set_lifecycle,
+    );
+    r.add(
+        Op::delete("/api/v1/decoys/{id}", "deleteDecoy", DEPLOY)
+            .summary("Delete a draft or retired decoy")
+            .path_param::<rsh_core::DecoyId>("id", "Decoy identifier.")
+            .if_match()
+            .no_content("Deleted.")
+            .error(ErrorCode::Conflict),
+        delete_decoy,
+    );
+}
+
+/// Target lifecycle state.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleChange {
+    /// `active` (deploy or resume), `paused` or `retired`.
+    pub state: LifecycleState,
+}
+
+async fn check_references(ctx: &Ctx, d: &Decoy) -> Result<(), ApiError> {
+    if repo_of::<Persona>(ctx)?.get(&d.persona.to_string()).await?.is_none() {
+        return Err(ApiError::invalid_field("persona", "no such persona"));
+    }
+    let versions = repo_of::<ProfileVersion>(ctx)?;
+    for (i, b) in d.profiles.iter().enumerate() {
+        match versions.get(&b.profile.to_string()).await? {
+            Some(v) if v.value.spec.channel != model::ReleaseChannel::Withdrawn => {}
+            Some(_) => {
+                return Err(ApiError::invalid_field(format!("profiles.{i}.profile"), "this version is withdrawn"));
+            }
+            None => {
+                return Err(ApiError::invalid_field(format!("profiles.{i}.profile"), "no such profile version"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn approval_required(kind: ApprovalKind, what: &str) -> ApiError {
+    ApiError::new(ErrorCode::ApprovalRequired)
+        .detail(format!(
+            "{what} needs a second approver: POST /api/v1/approvals with kind `{}`",
+            kind.as_str()
+        ))
+        .permission(kind.permission())
+}
+
+async fn create_decoy(ctx: Ctx, ApiJson(d): ApiJson<Decoy>) -> Result<Response, ApiError> {
+    d.validate(&ctx)?;
+    if d.lifecycle != LifecycleState::Draft {
+        return Err(ApiError::invalid_field("lifecycle", "a new decoy starts in `draft`"));
+    }
+    if d.exposure.is_internet_facing() {
+        return Err(approval_required(ApprovalKind::DecoyExposure, "internet exposure"));
+    }
+    if d.egress != EgressPolicy::default() {
+        return Err(approval_required(ApprovalKind::EgressPolicy, "an egress policy other than deny-all"));
+    }
+    if d.twin_policy != TwinQualificationPolicy::default() {
+        return Err(approval_required(ApprovalKind::TwinPolicy, "twin promotion"));
+    }
+    if !d.approvals.is_empty() {
+        return Err(ApiError::invalid_field("approvals", "approvals are recorded by the approval flow"));
+    }
+    check_references(&ctx, &d).await?;
+    let key = d.key();
+    let repo = repo_of::<Decoy>(&ctx)?;
+    if repo.get(&key).await?.is_some() {
+        return Err(ApiError::new(ErrorCode::AlreadyExists));
+    }
+    let stored = Stored {
+        spec: d,
+        meta: RecordMeta::new(ctx.now(), &ctx.principal().id),
+    };
+    ctx.audit(AuditEvent::object("decoy", &key).after(&stored)).await?;
+    let v = repo.insert(&key, stored).await?;
+    let out = View::of("decoy", &key, &v);
+    Ok(tagged(StatusCode::CREATED, &out.meta.etag.clone(), &out))
+}
+
+async fn replace_decoy(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(key): ApiPath<String>,
+    ApiJson(d): ApiJson<Decoy>,
+) -> Result<Response, ApiError> {
+    let cur = load::<Decoy>(&ctx, &key).await?;
+    if_match.check(&etag("decoy", &key, cur.revision))?;
+    let old = &cur.value.spec;
+    if d.key() != key {
+        return Err(ApiError::invalid_field("id", "the identifier cannot change"));
+    }
+    d.validate(&ctx)?;
+    if d.exposure != old.exposure && d.exposure.is_internet_facing() {
+        return Err(approval_required(ApprovalKind::DecoyExposure, "internet exposure"));
+    }
+    if d.egress != old.egress {
+        return Err(approval_required(ApprovalKind::EgressPolicy, "an egress policy change"));
+    }
+    if d.twin_policy != old.twin_policy {
+        return Err(approval_required(ApprovalKind::TwinPolicy, "a twin policy change"));
+    }
+    if d.approvals != old.approvals {
+        return Err(ApiError::invalid_field("approvals", "approvals are recorded by the approval flow"));
+    }
+    if d.lifecycle != old.lifecycle {
+        return Err(ApiError::invalid_field("lifecycle", "use POST /api/v1/decoys/{id}/lifecycle"));
+    }
+    check_references(&ctx, &d).await?;
+    let mut next = Stored {
+        spec: d,
+        meta: cur.value.meta.clone(),
+    };
+    next.meta.touch(ctx.now(), &ctx.principal().id);
+    ctx.audit(AuditEvent::object("decoy", &key).before(&cur.value).after(&next)).await?;
+    let v = repo_of::<Decoy>(&ctx)?.update(&key, cur.revision, next).await?;
+    let out = View::of("decoy", &key, &v);
+    Ok(tagged(StatusCode::OK, &out.meta.etag.clone(), &out))
+}
+
+async fn set_lifecycle(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(key): ApiPath<String>,
+    ApiJson(change): ApiJson<LifecycleChange>,
+) -> Result<Response, ApiError> {
+    let cur = load::<Decoy>(&ctx, &key).await?;
+    if_match.check(&etag("decoy", &key, cur.revision))?;
+    let from = cur.value.spec.lifecycle;
+    let to = change.state;
+    let allowed = match to {
+        LifecycleState::Active => matches!(
+            from,
+            LifecycleState::Draft | LifecycleState::Approved | LifecycleState::Paused
+        ),
+        LifecycleState::Paused => from.is_exposed(),
+        LifecycleState::Retired => from != LifecycleState::Retired,
+        _ => false,
+    };
+    if !allowed {
+        return Err(ApiError::new(ErrorCode::PolicyViolation)
+            .detail(format!("cannot go from `{}` to `{}`", from.as_str(), to.as_str())));
+    }
+    if to == LifecycleState::Active
+        && let Some(k) = state::switch_covering(&ctx, &cur.value.spec).await?
+    {
+        return Err(ApiError::new(ErrorCode::Conflict)
+            .detail(format!("kill switch {} covers this decoy", k.id)));
+    }
+    let mut next = cur.value.clone();
+    next.spec.lifecycle = to;
+    next.meta.touch(ctx.now(), &ctx.principal().id);
+    ctx.audit(
+        AuditEvent::object("decoy", &key)
+            .before(&cur.value)
+            .after(&next)
+            .detail(json!({"from": from.as_str(), "to": to.as_str()})),
+    )
+    .await?;
+    let v = repo_of::<Decoy>(&ctx)?.update(&key, cur.revision, next).await?;
+    let out = View::of("decoy", &key, &v);
+    Ok(tagged(StatusCode::OK, &out.meta.etag.clone(), &out))
+}
+
+async fn delete_decoy(ctx: Ctx, if_match: IfMatch, path: ApiPath<String>) -> Result<Response, ApiError> {
+    let cur = load::<Decoy>(&ctx, &path.0).await?;
+    if !matches!(cur.value.spec.lifecycle, LifecycleState::Draft | LifecycleState::Retired) {
+        return Err(ApiError::new(ErrorCode::Conflict).detail("retire the decoy before deleting it"));
+    }
+    delete_resource::<Decoy>(ctx, if_match, path).await
+}
+
+/// A persona-checker finding.
+#[derive(Serialize, JsonSchema)]
+pub struct PersonaFinding {
+    /// Code.
+    pub code: String,
+    /// `error` or `warning`.
+    pub severity: String,
+    /// Dotted path.
+    pub path: String,
+    /// Message.
+    pub message: String,
+}
+
+async fn check_persona(ctx: Ctx, ApiPath(key): ApiPath<String>) -> Result<Json<Vec<PersonaFinding>>, ApiError> {
+    let p = load::<Persona>(&ctx, &key).await?;
+    let findings = rsh_core::persona::check(&p.value.spec, ctx.now());
+    let out = findings
+        .into_iter()
+        .map(|f| {
+            let v = serde_json::to_value(&f).unwrap_or_default();
+            let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
+            PersonaFinding {
+                code: s("code"),
+                severity: s("severity"),
+                path: s("path"),
+                message: s("message"),
+            }
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Node credentials
+
+/// Request for a node credential.
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub struct NewNodeCredential {
+    /// Lifetime in days (default and maximum from configuration).
+    #[serde(default)]
+    pub ttl_days: Option<u32>,
+}
+
+/// A node credential, shown once.
+#[derive(Serialize, JsonSchema)]
+pub struct IssuedNodeCredential {
+    /// Identifier.
+    pub id: NodeCredentialId,
+    /// Node.
+    pub node: NodeRef,
+    /// The bearer token. Shown once; store it on the node.
+    pub token: String,
+    /// Expiry.
+    pub expires_at: Timestamp,
+}
+
+/// A node credential as listed (never the secret).
+#[derive(Serialize, JsonSchema)]
+pub struct NodeCredentialView {
+    /// Identifier.
+    pub id: NodeCredentialId,
+    /// Node.
+    pub node: NodeRef,
+    /// Creation time.
+    pub created_at: Timestamp,
+    /// Creator.
+    pub created_by: String,
+    /// Expiry.
+    pub expires_at: Timestamp,
+    /// Last use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<Timestamp>,
+    /// Revocation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<Timestamp>,
+    /// Entity tag.
+    pub etag: String,
+}
+
+fn credential_fields() -> &'static FieldSet {
+    static SET: std::sync::LazyLock<FieldSet> = std::sync::LazyLock::new(|| {
+        FieldSet::builder("/id")
+            .keyword("id", "/id", "Identifier.")
+            .keyword("node_kind", "/node/kind", "`sensor` or `farm_node`.")
+            .keyword("sensor_id", "/node/sensor_id", "Sensor.")
+            .keyword("farm_node", "/node/name", "Farm node.")
+            .date("created_at", "/created_at", "Creation time.")
+            .sortable()
+            .time()
+            .date("expires_at", "/expires_at", "Expiry.")
+            .sortable()
+            .date("revoked_at", "/revoked_at", "Revocation.")
+            .build()
+    });
+    &SET
+}
+
+fn credential_routes(r: &mut Registrar) {
+    r.port(|| Arc::new(MemoryRepository::<NodeCredentialRecord>::new(10_000)) as Arc<dyn Repository<NodeCredentialRecord>>);
+    r.add(
+        Op::post("/api/v1/sensors/{id}/credentials", "issueSensorCredential", DEPLOY)
+            .summary("Issue a node credential for a sensor (shown once)")
+            .path_param::<rsh_core::SensorId>("id", "Sensor identifier.")
+            .body::<NewNodeCredential>()
+            .ok::<IssuedNodeCredential>(201, "The credential, with its token."),
+        issue_sensor_credential,
+    );
+    r.add(
+        Op::post("/api/v1/farm-nodes/{id}/credentials", "issueFarmNodeCredential", DEPLOY)
+            .summary("Issue a node credential for a farm node (shown once)")
+            .path_param::<String>("id", "Farm node name.")
+            .body::<NewNodeCredential>()
+            .ok::<IssuedNodeCredential>(201, "The credential, with its token."),
+        issue_farm_credential,
+    );
+    r.add(
+        Op::get("/api/v1/node-credentials", "listNodeCredentials", DEPLOY)
+            .summary("List node credentials (never their secrets)")
+            .list::<NodeCredentialView, NoParams>(ListSpec {
+                fields: credential_fields,
+                default_sort: "-created_at",
+            }),
+        list_credentials,
+    );
+    r.add(
+        Op::delete("/api/v1/node-credentials/{id}", "revokeNodeCredential", DEPLOY)
+            .summary("Revoke a node credential")
+            .path_param::<NodeCredentialId>("id", "Credential identifier.")
+            .if_match()
+            .no_content("Revoked."),
+        revoke_credential,
+    );
+}
+
+fn cred_view(id: &str, revision: u64, c: NodeCredentialRecord) -> NodeCredentialView {
+    NodeCredentialView {
+        etag: etag("node_credential", id, revision),
+        id: c.id,
+        node: c.node,
+        created_at: c.created_at,
+        created_by: c.created_by,
+        expires_at: c.expires_at,
+        last_used_at: c.last_used_at,
+        revoked_at: c.revoked_at,
+    }
+}
+
+async fn issue(ctx: &Ctx, node: NodeRef, body: NewNodeCredential) -> Result<Response, ApiError> {
+    let max = ctx.config().node_credential_max_lifetime;
+    let ttl = body
+        .ttl_days
+        .map(|d| std::time::Duration::from_secs(u64::from(d).saturating_mul(86_400)))
+        .unwrap_or(max);
+    if ttl.is_zero() || ttl > max {
+        return Err(ApiError::invalid_field("ttl_days", format!("1 to {} days", max.as_secs() / 86_400)));
+    }
+    let id = NodeCredentialId::generate(ctx.env());
+    let secret = new_secret(ctx.env());
+    let now = ctx.now();
+    let rec = NodeCredentialRecord {
+        id,
+        node: node.clone(),
+        secret_sha256: hash_secret(&secret),
+        created_at: now,
+        created_by: ctx.principal().id.clone(),
+        expires_at: now.checked_add(ttl).ok_or_else(ApiError::internal)?,
+        last_used_at: None,
+        revoked_at: None,
+    };
+    ctx.audit(
+        AuditEvent::object("node_credential", id)
+            .detail(json!({"node": node.label(), "expires_at": rec.expires_at})),
+    )
+    .await?;
+    let expires_at = rec.expires_at;
+    ctx.port::<dyn Repository<NodeCredentialRecord>>()?
+        .insert(&id.to_string(), rec)
+        .await?;
+    let out = IssuedNodeCredential {
+        id,
+        node,
+        token: format_token(NODE_TOKEN_PREFIX, &id.to_string(), &secret),
+        expires_at,
+    };
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+async fn issue_sensor_credential(
+    ctx: Ctx,
+    ApiPath(id): ApiPath<rsh_core::SensorId>,
+    ApiJson(body): ApiJson<NewNodeCredential>,
+) -> Result<Response, ApiError> {
+    load::<Sensor>(&ctx, &id.to_string()).await?;
+    issue(&ctx, NodeRef::Sensor { sensor_id: id }, body).await
+}
+
+async fn issue_farm_credential(
+    ctx: Ctx,
+    ApiPath(name): ApiPath<String>,
+    ApiJson(body): ApiJson<NewNodeCredential>,
+) -> Result<Response, ApiError> {
+    load::<FarmNode>(&ctx, &name).await?;
+    issue(&ctx, NodeRef::FarmNode { name }, body).await
+}
+
+async fn list_credentials(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {
+    let repo = ctx.port::<dyn Repository<NodeCredentialRecord>>()?;
+    let source = repo_source(repo, |id, v| cred_view(&id, v.revision, v.value));
+    ctx.list(req, source).await
+}
+
+async fn revoke_credential(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(id): ApiPath<NodeCredentialId>,
+) -> Result<Response, ApiError> {
+    let repo = ctx.port::<dyn Repository<NodeCredentialRecord>>()?;
+    let key = id.to_string();
+    let cur = repo.get(&key).await?.ok_or_else(|| ApiError::not_found("node credential"))?;
+    if_match.check(&etag("node_credential", &key, cur.revision))?;
+    if cur.value.revoked_at.is_some() {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let mut next = cur.value.clone();
+    next.revoked_at = Some(ctx.now());
+    ctx.audit(AuditEvent::object("node_credential", id).detail(json!({"node": next.node.label()})))
+        .await?;
+    repo.update(&key, cur.revision, next).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Desired state and node pull
+
+/// Preview of the desired state.
+#[derive(Serialize, JsonSchema)]
+pub struct DesiredStatePreview {
+    /// The state the stores describe now.
+    #[schemars(with = "mirror::DesiredState")]
+    pub state: rsh_core::fleet::DesiredState,
+    /// Validation findings (publication is refused while any remain).
+    pub findings: Vec<FleetFinding>,
+    /// Currently published generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_generation: Option<u64>,
+}
+
+fn desired_state_routes(r: &mut Registrar) {
+    r.add(
+        Op::get("/api/v1/desired-state/preview", "previewDesiredState", READ)
+            .summary("Assemble and validate the desired state without publishing")
+            .ok::<DesiredStatePreview>(200, "The state and its findings."),
+        preview,
+    );
+    r.add(
+        Op::get("/api/v1/desired-state", "getPublishedDesiredState", READ)
+            .summary("The currently published desired state")
+            .ok::<PublicationSummary>(200, "Generation, issuer, key and audiences.")
+            .error(ErrorCode::NotFound),
+        published,
+    );
+    r.add(
+        Op::post("/api/v1/desired-state/publish", "publishDesiredState", DEPLOY)
+            .summary("Validate, version, sign and publish the desired state")
+            .describe(
+                "Refused with `policy_violation` (each finding in `errors`) when the state does \
+                 not validate. Each sensor group receives a document with its own decoys and \
+                 sensors; farm nodes receive the complete state.",
+            )
+            .ok::<PublicationSummary>(201, "The new publication.")
+            .error(ErrorCode::PolicyViolation),
+        publish,
+    );
+    r.add(
+        Op::get("/api/v1/nodes/desired-state", "pullDesiredState", Access::Node)
+            .summary("Node pull: the signed desired state for the calling node")
+            .describe("Supports `If-None-Match` with the returned `ETag` (304 when unchanged).")
+            .header_param::<String>("If-None-Match", false, "ETag of the copy the node holds.")
+            .ok::<mirror::SignedDocument>(200, "The signed document (`rshoney.desired-state.v1`).")
+            .etag()
+            .empty(304, "Not modified: the node's copy is current.")
+            .error(ErrorCode::NotFound),
+        pull_desired,
+    );
+    r.add(
+        Op::get("/api/v1/nodes/kill-switches", "pullKillSwitches", Access::Node)
+            .summary("Node pull: the signed list of engaged kill switches")
+            .header_param::<String>("If-None-Match", false, "ETag of the copy the node holds.")
+            .ok::<mirror::SignedDocument>(200, "The signed document (`rshoney.kill-switches.v1`).")
+            .etag()
+            .empty(304, "Not modified: the node's copy is current.")
+            .error(ErrorCode::NotFound),
+        pull_kill,
+    );
+}
+
+async fn preview(ctx: Ctx) -> Result<Json<DesiredStatePreview>, ApiError> {
+    let s = state::assemble(&ctx).await?;
+    let findings = state::findings(&s, ctx.now());
+    let published_generation = ctx
+        .port::<dyn Repository<Published>>()?
+        .get(state::DESIRED_KEY)
+        .await?
+        .map(|p| p.value.generation);
+    Ok(Json(DesiredStatePreview {
+        state: s,
+        findings,
+        published_generation,
+    }))
+}
+
+async fn published(ctx: Ctx) -> Result<Json<PublicationSummary>, ApiError> {
+    let p = ctx
+        .port::<dyn Repository<Published>>()?
+        .get(state::DESIRED_KEY)
+        .await?
+        .ok_or_else(|| ApiError::not_found("published desired state"))?;
+    Ok(Json(PublicationSummary::of(&p.value)))
+}
+
+async fn publish(ctx: Ctx) -> Result<Response, ApiError> {
+    let p = state::publish(&ctx).await?;
+    Ok((StatusCode::CREATED, Json(PublicationSummary::of(&p))).into_response())
+}
+
+fn doc_response(headers: &HeaderMap, doc: &rsh_core::fleet::signing::SignedDocument) -> Response {
+    let tag = format!("\"{}\"", &Sha256Digest::of(doc.signature.as_bytes()).to_hex()[..32]);
+    let unchanged = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|t| t.trim() == tag));
+    let mut resp = if unchanged {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        Json(doc).into_response()
+    };
+    if let Ok(v) = HeaderValue::from_str(&tag) {
+        resp.headers_mut().insert(header::ETAG, v);
+    }
+    resp
+}
+
+async fn node_audience(ctx: &Ctx) -> Result<String, ApiError> {
+    match &ctx.principal().node {
+        Some(NodeRef::Sensor { sensor_id }) => {
+            let s = load::<Sensor>(ctx, &sensor_id.to_string())
+                .await
+                .map_err(|_| ApiError::not_found("sensor"))?;
+            Ok(format!("group:{}", s.value.spec.group))
+        }
+        Some(NodeRef::FarmNode { .. }) => Ok("farm".into()),
+        None => Err(ApiError::new(ErrorCode::Forbidden)),
+    }
+}
+
+async fn pull_desired(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
+    let audience = node_audience(&ctx).await?;
+    let doc = state::node_document(&ctx, state::DESIRED_KEY, &audience).await?;
+    Ok(doc_response(&headers, &doc))
+}
+
+async fn pull_kill(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
+    let doc = state::node_document(&ctx, state::KILL_KEY, "all").await?;
+    Ok(doc_response(&headers, &doc))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Kill switches
+
+fn kill_switch_routes(r: &mut Registrar) {
+    r.add(
+        Op::get("/api/v1/kill-switches", "listKillSwitches", READ)
+            .summary("List kill switches")
+            .list::<KillSwitch, NoParams>(ListSpec {
+                fields: kill_switch_fields,
+                default_sort: "-engaged_at",
+            }),
+        list_switches,
+    );
+    r.add(
+        Op::post("/api/v1/kill-switches", "engageKillSwitch", Access::Permission(Permission::KillSwitch))
+            .summary("Engage a kill switch")
+            .describe(
+                "Takes effect at once: decoys in scope are paused, sensors or farm nodes marked \
+                 down, the signed kill-switch list and the desired state republished, and the \
+                 notifier told. Releasing a switch needs a two-person request of kind \
+                 `killswitch.release`.",
+            )
+            .body::<EngageKillSwitch>()
+            .body_example(json!({"scope": "sensor_group", "target": "eu-west", "reason": "INC-2291 containment"}))
+            .ok::<KillSwitch>(201, "The engaged switch."),
+        engage,
+    );
+    r.add(
+        Op::get("/api/v1/kill-switches/{id}", "getKillSwitch", READ)
+            .summary("Get a kill switch")
+            .path_param::<KillSwitchId>("id", "Kill switch identifier.")
+            .ok::<KillSwitch>(200, "The switch."),
+        get_switch,
+    );
+}
+
+async fn list_switches(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {
+    let repo = ctx.port::<dyn Repository<KillSwitch>>()?;
+    ctx.list(req, repo_source(repo, |_, v| v.value)).await
+}
+
+async fn engage(ctx: Ctx, ApiJson(body): ApiJson<EngageKillSwitch>) -> Result<Response, ApiError> {
+    let v = state::engage(&ctx, body).await?;
+    Ok((StatusCode::CREATED, Json(v.value)).into_response())
+}
+
+async fn get_switch(ctx: Ctx, ApiPath(id): ApiPath<KillSwitchId>) -> Result<Json<KillSwitch>, ApiError> {
+    ctx.port::<dyn Repository<KillSwitch>>()?
+        .get(&id.to_string())
+        .await?
+        .map(|v| Json(v.value))
+        .ok_or_else(|| ApiError::not_found("kill switch"))
+}

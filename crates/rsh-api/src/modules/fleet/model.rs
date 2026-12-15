@@ -1,0 +1,500 @@
+//! Fleet resources, field catalogs, ports and their in-memory adapters.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock};
+
+use parking_lot::Mutex;
+use rsh_base::{BoxFuture, Env};
+use rsh_core::fleet::signing::{SignedDocument, SigningError, generate_signing_key, key_id_for, sign};
+use rsh_core::fleet::{Decoy, FarmNode, LifecycleState, Sensor, TwinPoolSpec};
+use rsh_core::vocab::ExposureClass;
+use rsh_core::persona::Persona;
+use rsh_core::{PersonaId, ProfileRef, Sha256Digest, Timestamp};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::app::Ctx;
+use crate::authz::Permission;
+use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
+use crate::ids::KillSwitchId;
+use crate::list::FieldSet;
+use crate::macros::api_enum;
+use crate::modules::shared::{Resource, Stored, repo_of};
+
+fn meta_fields(b: crate::list::fields::FieldSetBuilder) -> crate::list::fields::FieldSetBuilder {
+    b.date("created_at", "/meta/created_at", "Creation time.")
+        .sortable()
+        .keyword("created_by", "/meta/created_by", "Creator.")
+        .date("updated_at", "/meta/updated_at", "Last change.")
+        .sortable()
+        .time()
+        .keyword("updated_by", "/meta/updated_by", "Last changer.")
+}
+
+impl Resource for Decoy {
+    const KIND: &'static str = "decoy";
+    fn key(&self) -> String {
+        self.id.to_string()
+    }
+    fn fields() -> &'static FieldSet {
+        static SET: LazyLock<FieldSet> = LazyLock::new(|| {
+            meta_fields(
+                FieldSet::builder("/spec/id")
+                    .keyword("id", "/spec/id", "Decoy identifier.")
+                    .sortable()
+                    .text("name", "/spec/name", "Name.")
+                    .sortable()
+                    .keyword("persona", "/spec/persona", "Persona identifier.")
+                    .keyword("profile", "/spec/profiles/*/profile", "Bound profile `name@version`.")
+                    .keyword("protocol", "/spec/profiles/*/surfaces/*/protocol", "Protocol of a surface.")
+                    .number("port", "/spec/profiles/*/surfaces/*/port", "Port of a surface.")
+                    .ip("address", "/spec/addresses", "Address.")
+                    .keyword("sensor_group", "/spec/sensor_group", "Sensor group.")
+                    .sortable()
+                    .enumeration("exposure", "/spec/exposure", "Exposure class.", crate::enum_values!(ExposureClass))
+                    .sortable()
+                    .enumeration("lifecycle", "/spec/lifecycle", "Lifecycle state.", crate::enum_values!(LifecycleState))
+                    .sortable()
+                    .keyword("label", "/spec/labels/*", "Label value."),
+            )
+            .free_text("/spec/name")
+            .free_text("/spec/id")
+            .build()
+        });
+        &SET
+    }
+    fn prepare_new(&mut self, _ctx: &Ctx) {}
+    fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
+        let mut problems = Vec::new();
+        if self.name.as_ref().is_some_and(|n| n.chars().count() > 200) {
+            problems.push(FieldProblem::new(Location::Body, "name", "at most 200 characters"));
+        }
+        if self.addresses.len() > 256 {
+            problems.push(FieldProblem::new(Location::Body, "addresses", "at most 256 addresses"));
+        }
+        if self.labels.len() > 64 {
+            problems.push(FieldProblem::new(Location::Body, "labels", "at most 64 labels"));
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(ApiError::new(ErrorCode::ValidationFailed).fields(problems))
+        }
+    }
+}
+
+impl Resource for Sensor {
+    const KIND: &'static str = "sensor";
+    fn key(&self) -> String {
+        self.id.to_string()
+    }
+    fn fields() -> &'static FieldSet {
+        static SET: LazyLock<FieldSet> = LazyLock::new(|| {
+            meta_fields(
+                FieldSet::builder("/spec/id")
+                    .keyword("id", "/spec/id", "Sensor identifier.")
+                    .sortable()
+                    .text("name", "/spec/name", "Name.")
+                    .sortable()
+                    .keyword("group", "/spec/group", "Group.")
+                    .sortable()
+                    .keyword("provider", "/spec/provider", "Hosting provider.")
+                    .keyword("region", "/spec/region", "Region.")
+                    .ip("address", "/spec/addresses", "Owned address.")
+                    .enumeration("state", "/spec/state", "State.", crate::enum_values!(rsh_core::fleet::NodeState))
+                    .sortable(),
+            )
+            .free_text("/spec/name")
+            .build()
+        });
+        &SET
+    }
+}
+
+impl Resource for FarmNode {
+    const KIND: &'static str = "farm_node";
+    fn key(&self) -> String {
+        self.name.clone()
+    }
+    fn fields() -> &'static FieldSet {
+        static SET: LazyLock<FieldSet> = LazyLock::new(|| {
+            meta_fields(
+                FieldSet::builder("/spec/name")
+                    .keyword("name", "/spec/name", "Name.")
+                    .sortable()
+                    .keyword("region", "/spec/region", "Region.")
+                    .number("max_sessions", "/spec/max_sessions", "Concurrent sessions.")
+                    .enumeration("state", "/spec/state", "State.", crate::enum_values!(rsh_core::fleet::NodeState))
+                    .sortable(),
+            )
+            .free_text("/spec/name")
+            .build()
+        });
+        &SET
+    }
+    fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
+        name_ok(&self.name)
+    }
+}
+
+impl Resource for TwinPoolSpec {
+    const KIND: &'static str = "twin_pool";
+    fn key(&self) -> String {
+        self.name.clone()
+    }
+    fn fields() -> &'static FieldSet {
+        static SET: LazyLock<FieldSet> = LazyLock::new(|| {
+            meta_fields(
+                FieldSet::builder("/spec/name")
+                    .keyword("name", "/spec/name", "Name.")
+                    .sortable()
+                    .keyword("image", "/spec/image", "Image.")
+                    .keyword("hypervisor", "/spec/hypervisor", "Hypervisor.")
+                    .keyword("profile", "/spec/profile", "Profile.")
+                    .number("max_size", "/spec/max_size", "Largest size.")
+                    .boolean("dressed", "/spec/dressed", "Dressed with a persona."),
+            )
+            .free_text("/spec/name")
+            .build()
+        });
+        &SET
+    }
+    fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
+        name_ok(&self.name)
+    }
+}
+
+/// Names used as keys: 1–64 characters of `[A-Za-z0-9._-]`.
+pub fn name_ok(name: &str) -> Result<(), ApiError> {
+    let ok = (1..=64).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::invalid_field("name", "1–64 characters of letters, digits, `.`, `_`, `-`"))
+    }
+}
+
+impl Resource for Persona {
+    const KIND: &'static str = "persona";
+    fn key(&self) -> String {
+        self.id.map(|i| i.to_string()).unwrap_or_default()
+    }
+    fn fields() -> &'static FieldSet {
+        static SET: LazyLock<FieldSet> = LazyLock::new(|| {
+            meta_fields(
+                FieldSet::builder("/spec/id")
+                    .keyword("id", "/spec/id", "Persona identifier.")
+                    .sortable()
+                    .text("persona", "/spec/persona", "Persona name.")
+                    .sortable()
+                    .keyword("timezone", "/spec/timezone", "Time zone."),
+            )
+            .free_text("/spec/persona")
+            .build()
+        });
+        &SET
+    }
+    fn prepare_new(&mut self, ctx: &Ctx) {
+        if self.id.is_none() {
+            self.id = Some(PersonaId::generate(ctx.env()));
+        }
+    }
+    fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
+        if self.id.is_none() {
+            return Err(ApiError::invalid_field("id", "required"));
+        }
+        let errors = self.validate();
+        if errors.is_empty() {
+            return Ok(());
+        }
+        Err(ApiError::new(ErrorCode::ValidationFailed).fields(
+            errors
+                .into_iter()
+                .take(100)
+                .map(|e| FieldProblem::new(Location::Body, e.path, e.message)),
+        ))
+    }
+    fn redact(mut self, ctx: &Ctx) -> Self {
+        // Honey passwords are deception material: only deception managers see them.
+        if !ctx.holds(Permission::DeceptionManage) {
+            for a in &mut self.accounts {
+                if a.password.is_some() {
+                    a.password = Some("[redacted]".into());
+                }
+            }
+        }
+        self
+    }
+    fn check_change(&self, old: &Self, ctx: &Ctx) -> Result<(), ApiError> {
+        let _ = (old, ctx);
+        Ok(())
+    }
+    fn before_delete<'a>(ctx: &'a Ctx, key: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async move {
+            let decoys = repo_of::<Decoy>(ctx)?.scan(100_000).await?;
+            if decoys.iter().any(|(_, d)| d.value.spec.persona.to_string() == key) {
+                return Err(ApiError::new(ErrorCode::InUse).detail("a decoy uses this persona"));
+            }
+            Ok(())
+        })
+    }
+}
+
+api_enum! {
+    /// Release channel of a profile version.
+    pub enum ReleaseChannel {
+        /// In development.
+        Development => "development",
+        /// On canary decoys.
+        Canary => "canary",
+        /// Released to the fleet.
+        Fleet => "fleet",
+        /// Withdrawn.
+        Withdrawn => "withdrawn",
+    }
+}
+
+/// A registered profile version.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileVersion {
+    /// `name@version`.
+    pub profile: ProfileRef,
+    /// Digest of the signed profile bundle.
+    pub bundle_sha256: Sha256Digest,
+    /// Key that signed the bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_by: Option<String>,
+    /// Channel.
+    pub channel: ReleaseChannel,
+    /// Notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+impl Resource for ProfileVersion {
+    const KIND: &'static str = "profile_version";
+    fn key(&self) -> String {
+        self.profile.to_string()
+    }
+    fn fields() -> &'static FieldSet {
+        static SET: LazyLock<FieldSet> = LazyLock::new(|| {
+            meta_fields(
+                FieldSet::builder("/spec/profile")
+                    .keyword("profile", "/spec/profile", "`name@version`.")
+                    .sortable()
+                    .enumeration("channel", "/spec/channel", "Release channel.", crate::enum_values!(ReleaseChannel))
+                    .sortable()
+                    .keyword("bundle_sha256", "/spec/bundle_sha256", "Bundle digest.")
+                    .keyword("signed_by", "/spec/signed_by", "Signing key."),
+            )
+            .free_text("/spec/profile")
+            .build()
+        });
+        &SET
+    }
+    fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
+        if self.notes.as_ref().is_some_and(|n| n.chars().count() > 2000) {
+            return Err(ApiError::invalid_field("notes", "at most 2000 characters"));
+        }
+        Ok(())
+    }
+    fn check_change(&self, old: &Self, _ctx: &Ctx) -> Result<(), ApiError> {
+        if self.bundle_sha256 != old.bundle_sha256 {
+            return Err(ApiError::new(ErrorCode::PolicyViolation)
+                .detail("a registered version is immutable; register a new version"));
+        }
+        Ok(())
+    }
+    fn before_delete<'a>(ctx: &'a Ctx, key: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async move {
+            let decoys = repo_of::<Decoy>(ctx)?.scan(100_000).await?;
+            let used = decoys.iter().any(|(_, d)| {
+                d.value.spec.profiles.iter().any(|b| b.profile.to_string() == key)
+            });
+            if used {
+                return Err(ApiError::new(ErrorCode::InUse).detail("a decoy uses this profile version"));
+            }
+            Ok(())
+        })
+    }
+}
+
+api_enum! {
+    /// What a kill switch stops.
+    pub enum KillSwitchScope {
+        /// One session (one-shot: terminated, nothing to release).
+        Session => "session",
+        /// One decoy (paused).
+        Decoy => "decoy",
+        /// One sensor (marked down; its decoys stop answering).
+        Sensor => "sensor",
+        /// Every decoy of a sensor group (paused).
+        SensorGroup => "sensor_group",
+        /// The twin farm (farm nodes marked down).
+        TwinFarm => "twin_farm",
+        /// Everything (every decoy paused, every farm node down).
+        Global => "global",
+    }
+}
+
+api_enum! {
+    /// State of a kill switch.
+    pub enum KillSwitchState {
+        /// In force.
+        Engaged => "engaged",
+        /// Released (by a two-person approval).
+        Released => "released",
+    }
+}
+
+/// A kill switch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KillSwitch {
+    /// Identifier.
+    pub id: KillSwitchId,
+    /// Scope.
+    pub scope: KillSwitchScope,
+    /// Target (session, decoy or sensor identifier, sensor group; none for twin farm and global).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Why.
+    pub reason: String,
+    /// State.
+    pub state: KillSwitchState,
+    /// Who engaged it.
+    pub engaged_by: String,
+    /// When.
+    pub engaged_at: Timestamp,
+    /// Objects changed when it was engaged.
+    pub affected: Vec<String>,
+    /// Who released it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_by: Option<String>,
+    /// When.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_at: Option<Timestamp>,
+    /// Approval that released it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_approval: Option<crate::ids::ApprovalId>,
+}
+
+/// Filterable fields of kill switches.
+pub fn kill_switch_fields() -> &'static FieldSet {
+    static SET: LazyLock<FieldSet> = LazyLock::new(|| {
+        FieldSet::builder("/id")
+            .keyword("id", "/id", "Identifier.")
+            .enumeration("scope", "/scope", "Scope.", crate::enum_values!(KillSwitchScope))
+            .sortable()
+            .keyword("target", "/target", "Target.")
+            .enumeration("state", "/state", "State.", crate::enum_values!(KillSwitchState))
+            .sortable()
+            .keyword("engaged_by", "/engaged_by", "Who engaged it.")
+            .date("engaged_at", "/engaged_at", "When.")
+            .sortable()
+            .time()
+            .text("reason", "/reason", "Reason.")
+            .free_text("/reason")
+            .build()
+    });
+    &SET
+}
+
+/// A published, signed set of documents.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Published {
+    /// Generation.
+    pub generation: u64,
+    /// Issue time.
+    pub issued_at: Timestamp,
+    /// Who published.
+    pub issued_by: String,
+    /// Signing key.
+    pub key_id: String,
+    /// Documents by audience: `farm` (complete state), `group:<sensor group>` (sensors).
+    pub documents: BTreeMap<String, SignedDocument>,
+}
+
+/// Why signing failed.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("signing failed: {0}")]
+pub struct SignError(pub String);
+
+/// Signs documents for nodes (an HSM or KMS in production).
+pub trait Signer: Send + Sync + 'static {
+    /// Identifier of the signing key (nodes pin it).
+    fn key_id(&self) -> String;
+    /// Signs `payload` as a `kind` document.
+    fn sign<'a>(&'a self, kind: &'a str, payload: &'a Value) -> BoxFuture<'a, Result<SignedDocument, SignError>>;
+}
+
+/// [`Signer`] holding an Ed25519 key in memory (development and tests).
+pub struct LocalSigner {
+    key: rsh_core::fleet::signing::SigningKey,
+    key_id: String,
+}
+
+impl LocalSigner {
+    /// A signer with a fresh key from `env`.
+    pub fn generate(env: &dyn Env) -> Self {
+        let key = generate_signing_key(env);
+        let key_id = key_id_for(&key.verifying_key());
+        Self { key, key_id }
+    }
+
+    /// The verifying key (for tests and for configuring nodes).
+    pub fn verifying_key(&self) -> rsh_core::fleet::signing::VerifyingKey {
+        self.key.verifying_key()
+    }
+}
+
+impl Signer for LocalSigner {
+    fn key_id(&self) -> String {
+        self.key_id.clone()
+    }
+    fn sign<'a>(&'a self, kind: &'a str, payload: &'a Value) -> BoxFuture<'a, Result<SignedDocument, SignError>> {
+        Box::pin(async move {
+            sign(payload, kind, &self.key, &self.key_id).map_err(|e: SigningError| SignError(e.to_string()))
+        })
+    }
+}
+
+/// Told when a kill switch is engaged or released (paging, session termination on nodes).
+pub trait KillSwitchNotifier: Send + Sync + 'static {
+    /// Notifies; failures are logged, never block the switch.
+    fn notify<'a>(&'a self, switch: &'a KillSwitch) -> BoxFuture<'a, Result<(), String>>;
+}
+
+/// [`KillSwitchNotifier`] that records notifications (tests, development).
+#[derive(Default)]
+pub struct MemoryNotifier {
+    /// Notified switches.
+    pub sent: Mutex<Vec<KillSwitch>>,
+}
+
+impl KillSwitchNotifier for MemoryNotifier {
+    fn notify<'a>(&'a self, switch: &'a KillSwitch) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mut sent = self.sent.lock();
+            if sent.len() < 10_000 {
+                sent.push(switch.clone());
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Fleet ports in one place.
+#[derive(Clone)]
+pub struct FleetPorts {
+    /// Signer.
+    pub signer: Arc<dyn Signer>,
+    /// Notifier.
+    pub notifier: Arc<dyn KillSwitchNotifier>,
+}
+
+/// `Stored<Decoy>` as served, documented with the mirror schema.
+pub type DecoyStored = Stored<Decoy>;
