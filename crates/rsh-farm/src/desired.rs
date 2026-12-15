@@ -69,12 +69,53 @@ impl StateSource for FileSource {
     }
 }
 
-/// Pulls from the control plane over HTTPS (rustls, no redirects, no proxies).
-#[derive(Debug, Clone)]
+/// Largest node token accepted.
+pub const MAX_TOKEN_BYTES: u64 = 4096;
+
+/// Reads the node token from `path`: at most [`MAX_TOKEN_BYTES`], trimmed, non-empty, visible
+/// ASCII only (it goes into an HTTP header). Errors name the file, never its content.
+pub fn read_node_token(path: &Path) -> Result<String, FarmError> {
+    let bad = |why: &str| {
+        FarmError::NodeToken(format!(
+            "desired_state.token_file {}: {why}",
+            path.display()
+        ))
+    };
+    let meta = std::fs::metadata(path).map_err(|e| bad(&format!("not readable ({})", e.kind())))?;
+    if meta.len() > MAX_TOKEN_BYTES {
+        return Err(bad(&format!("larger than {MAX_TOKEN_BYTES} bytes")));
+    }
+    let bytes = std::fs::read(path).map_err(|e| bad(&format!("not readable ({})", e.kind())))?;
+    let token = std::str::from_utf8(&bytes)
+        .map_err(|_| bad("not text"))?
+        .trim()
+        .to_owned();
+    if token.is_empty() {
+        return Err(bad("empty"));
+    }
+    if !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(bad("holds characters a bearer token cannot hold"));
+    }
+    Ok(token)
+}
+
+/// Pulls from the control plane over HTTPS (rustls, no redirects, no proxies), presenting
+/// the node token as `Authorization: Bearer`.
+#[derive(Clone)]
 pub struct HttpsSource {
     client: reqwest::Client,
     url: String,
     max: usize,
+    token_file: PathBuf,
+}
+
+impl std::fmt::Debug for HttpsSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpsSource")
+            .field("url", &self.url)
+            .field("token_file", &self.token_file)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpsSource {
@@ -84,6 +125,11 @@ impl HttpsSource {
             .url
             .clone()
             .ok_or_else(|| FarmError::Config("desired_state.url is not set".into()))?;
+        let token_file = cfg.token_file.clone().ok_or_else(|| {
+            FarmError::Config("desired_state.url needs desired_state.token_file".into())
+        })?;
+        // Readable and well-formed now; re-read at each pull (rotation).
+        read_node_token(&token_file)?;
         let mut roots = rustls::RootCertStore::empty();
         match &cfg.ca_file {
             Some(path) => {
@@ -124,6 +170,7 @@ impl HttpsSource {
             client,
             url,
             max: usize::try_from(cfg.max_document_bytes).unwrap_or(usize::MAX),
+            token_file,
         })
     }
 }
@@ -135,12 +182,27 @@ impl StateSource for HttpsSource {
 
     fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, FarmError>> {
         Box::pin(async move {
+            let token = read_node_token(&self.token_file)?;
+            let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| FarmError::NodeToken("not a valid header value".into()))?;
+            auth.set_sensitive(true);
+            drop(token);
             let mut resp = self
                 .client
                 .get(&self.url)
+                .header(reqwest::header::AUTHORIZATION, auth)
                 .send()
                 .await
-                .map_err(|e| FarmError::DesiredState(format!("pull: {e}")))?;
+                .map_err(|e| FarmError::DesiredState(format!("pull: {}", e.without_url())))?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                return Err(FarmError::NodeToken(format!(
+                    "the control plane refused this node's token (HTTP {})",
+                    status.as_u16()
+                )));
+            }
             if !resp.status().is_success() {
                 return Err(FarmError::DesiredState(format!(
                     "pull: HTTP {}",
@@ -292,6 +354,12 @@ impl DesiredStateManager {
         let mut last_err = FarmError::DesiredState("no desired-state source configured".into());
         for s in &self.sources {
             match s.fetch().await {
+                // A refused or unusable node token is the operator's to fix: reported as
+                // such, not hidden behind another source.
+                Err(e @ FarmError::NodeToken(_)) => {
+                    tracing::error!(source = %s.describe(), error = %e, "desired state pull refused");
+                    return Err(e);
+                }
                 Ok(bytes) => match verify(&bytes, &self.keys, self.max) {
                     Ok(v) => return Ok(v),
                     Err(e) => {

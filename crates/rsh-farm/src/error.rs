@@ -11,6 +11,9 @@ pub enum FarmError {
     /// The desired state could not be obtained.
     #[error("desired state: {0}")]
     DesiredState(String),
+    /// The control plane refused this node's token (or the token is unusable).
+    #[error("node token: {0}")]
+    NodeToken(String),
     /// The desired state's signature does not verify against the pinned keys.
     #[error("desired state signature refused: {0}")]
     Signature(String),

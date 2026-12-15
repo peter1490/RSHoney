@@ -13,7 +13,7 @@ in clear text, with STARTTLS/STLS, and on implicit-TLS surfaces, with full telem
 Layout:
 
 - `smtp/common.rs` holds what all three share: descriptor loading, TLS (STARTTLS and implicit,
-  recorded and reported), `MailAuth`, NTLM, the event pump, message capture and event helpers.
+  recorded and reported), NTLM, the event pump, message capture and event helpers.
 - `imap/mailbox.rs` holds what IMAP, POP3 and SMTP delivery share: the mailbox descriptor, the
   per-decoy-version mail store, the engine handler and the instance.
 - `pop3/` imports `imap::mailbox`.
@@ -109,9 +109,8 @@ Errors and warnings:
 ## Behaviour
 
 **Credentials.**
-- Every attempt goes through `MailAuth`, which wraps the decoy's `HoneyAuth`.
-- Plaintext secrets are decided by `HoneyAuth`.
-- Challenge-response schemes (`cram-md5`, `apop`, `ntlmv2`, `ntlmv1`, `ntlmv1-ess`, `lm`) are accepted for an account that has a known password. The engine, or the NTLM exchange, then verifies the digest against that password.
+- Every attempt goes to the decoy's `HoneyAuth` (`crate::shared::auth`).
+- Plaintext secrets and challenge-response schemes (`cram-md5`, `apop`, `ntlmv2`, `ntlmv1`, `ntlmv1-ess`, `lm`) are verified by `HoneyAuth` itself against the account's password; the farm's mail code never reads the password. The engines still re-check CRAM-MD5 and APOP (and the NTLM exchange derives its session keys) through `AuthPolicy::known_password`, which rsh-base defines.
 - Every attempt becomes an `rshoney.credential` event with `honey_account`. Aborted AUTH exchanges that carry a user name are reported too.
 
 **TLS.**
@@ -196,7 +195,7 @@ curl chose SASL CRAM-MD5 on all three protocols, so the challenge-response path 
 ## Known gaps
 
 - rsh-core has no client-fingerprint payload. The client profile is an `rshoney.line` event with `state: client_profile`, and the per-command effects sit in `line` extras.
-- Events dropped by a full bridge queue are counted in `events_rejected`. There is no dedicated metric.
+- Events dropped by a full bridge queue go through `Emitter::event_dropped("mail-bridge")`: counted in `service_events_dropped` and reported by a few `events_dropped` anomaly events per session.
 - The store is in memory only: it does not survive a node restart, and a decoy version that is torn down and rebuilt starts again from its seed.
 - Delivery adds no `Received:` header of its own; use `prepend`, which has no `{date}` placeholder yet.
 - `rsh-world`-sourced mail content is not implemented; the seed is the only source.

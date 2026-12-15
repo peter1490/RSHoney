@@ -5,7 +5,7 @@
 //! desired-state entry, of its persona document or of a bundle's manifest gives a new
 //! [`BuiltDecoy::fingerprint`], and the reconciler swaps versions atomically.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ use rsh_core::fleet::Decoy;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::catalog::{Catalog, LoadedPersona, runtime_facts};
+use crate::catalog::{Catalog, DocRef, LoadedPersona, ReadScope, runtime_facts};
 use crate::error::FarmError;
 use crate::frontend::Endpoint;
 use crate::services::registry::Registry;
@@ -57,6 +57,9 @@ pub struct BuiltDecoy {
     pub exposure: ExposureClass,
     /// Digest of everything the build depended on.
     pub fingerprint: String,
+    /// Catalogue documents the services read while building (their digests are in
+    /// [`Self::fingerprint`]; editing one rebuilds the decoy at the next reconcile).
+    pub documents: Vec<DocRef>,
     /// Surfaces.
     pub routes: Vec<Route>,
     /// Surfaces no service serves (left closed), as `protocol/transport:port`.
@@ -109,8 +112,14 @@ impl BuiltDecoy {
     }
 }
 
-/// The digest of a decoy's inputs.
-pub fn fingerprint(decoy: &Decoy, persona: &LoadedPersona, bundles: &[String]) -> String {
+/// The digest of a decoy's inputs: the desired-state entry, the persona, the bundles and
+/// every catalogue document its services read (`documents`: document and SHA-256).
+pub fn fingerprint(
+    decoy: &Decoy,
+    persona: &LoadedPersona,
+    bundles: &[String],
+    documents: &BTreeMap<DocRef, String>,
+) -> String {
     let mut h = Sha256::new();
     h.update(serde_json::to_vec(decoy).unwrap_or_default());
     h.update([0]);
@@ -118,6 +127,12 @@ pub fn fingerprint(decoy: &Decoy, persona: &LoadedPersona, bundles: &[String]) -
     for b in bundles {
         h.update([0]);
         h.update(b.as_bytes());
+    }
+    for (doc, digest) in documents {
+        h.update([1]);
+        h.update(doc.to_string().as_bytes());
+        h.update(b"=");
+        h.update(digest.as_bytes());
     }
     hex::encode(h.finalize())
 }
@@ -134,16 +149,25 @@ pub struct BuildInputs<'a> {
     pub parent: &'a CancellationToken,
 }
 
-/// The persona and bundle digests of `decoy` (cheap with the catalogue's caches), used to
-/// decide whether a running version can be kept.
-pub fn input_fingerprint(decoy: &Decoy, catalog: &Catalog) -> Result<String, FarmError> {
+/// The fingerprint `decoy` would have now, given the catalogue documents its running
+/// version read (`documents`, re-digested as they are on disk): equal to that version's
+/// [`BuiltDecoy::fingerprint`] exactly when none of its inputs changed.
+pub fn input_fingerprint(
+    decoy: &Decoy,
+    catalog: &Catalog,
+    documents: &[DocRef],
+) -> Result<String, FarmError> {
     let persona = catalog.persona(&decoy.persona)?;
     let mut digests = Vec::new();
     for b in &decoy.profiles {
         let bundle = catalog.bundle(&b.profile)?;
         digests.push(format!("{}={}", b.profile, bundle.digest()));
     }
-    Ok(fingerprint(decoy, &persona, &digests))
+    let docs: BTreeMap<DocRef, String> = documents
+        .iter()
+        .map(|d| (d.clone(), catalog.document_digest(d)))
+        .collect();
+    Ok(fingerprint(decoy, &persona, &digests, &docs))
 }
 
 /// Builds a decoy version.
@@ -161,6 +185,7 @@ pub fn build(decoy: &Decoy, inputs: &BuildInputs<'_>) -> Result<BuiltDecoy, Farm
     let mut unsupported = Vec::new();
     let mut bundle_digests = Vec::new();
     let mut seen = HashSet::new();
+    let reads = ReadScope::begin();
     for binding in &decoy.profiles {
         let bundle = inputs.catalog.bundle(&binding.profile)?;
         bundle_digests.push(format!("{}={}", binding.profile, bundle.digest()));
@@ -214,7 +239,8 @@ pub fn build(decoy: &Decoy, inputs: &BuildInputs<'_>) -> Result<BuiltDecoy, Farm
     if !unsupported.is_empty() {
         tracing::warn!(decoy = %id, surfaces = ?unsupported, "surfaces without a service stay closed");
     }
-    let fingerprint = fingerprint(decoy, &persona, &bundle_digests);
+    let documents = reads.finish();
+    let fingerprint = fingerprint(decoy, &persona, &bundle_digests, &documents);
     let parent = inputs.parent.clone();
     let sessions = parent.child_token();
     Ok(BuiltDecoy {
@@ -223,6 +249,7 @@ pub fn build(decoy: &Decoy, inputs: &BuildInputs<'_>) -> Result<BuiltDecoy, Farm
         persona_slug: persona.persona.persona.clone(),
         exposure: decoy.exposure,
         fingerprint,
+        documents: documents.into_keys().collect(),
         routes,
         unsupported,
         session_cap: None,

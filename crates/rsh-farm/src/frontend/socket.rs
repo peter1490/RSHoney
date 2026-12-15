@@ -109,6 +109,8 @@ pub struct SocketFrontend {
     cfg: FrontendConfig,
     tx: mpsc::Sender<Inbound>,
     rx: Mutex<Option<mpsc::Receiver<Inbound>>>,
+    dtx: mpsc::Sender<Inbound>,
+    drx: Mutex<Option<mpsc::Receiver<Inbound>>>,
     running: tokio::sync::Mutex<HashMap<Endpoint, Running>>,
     bound: Mutex<Vec<(Endpoint, SocketAddr)>>,
     counters: Arc<Counters>,
@@ -127,10 +129,13 @@ impl SocketFrontend {
     /// A frontend with nothing bound yet.
     pub fn new(cfg: FrontendConfig) -> Self {
         let (tx, rx) = mpsc::channel(cfg.accept_queue.max(1));
+        let (dtx, drx) = mpsc::channel(cfg.datagram_queue.max(1));
         Self {
             cfg,
             tx,
             rx: Mutex::new(Some(rx)),
+            dtx,
+            drx: Mutex::new(Some(drx)),
             running: tokio::sync::Mutex::new(HashMap::new()),
             bound: Mutex::new(Vec::new()),
             counters: Arc::new(Counters::default()),
@@ -179,7 +184,7 @@ impl SocketFrontend {
                 tokio::spawn(udp_loop(
                     Arc::new(socket),
                     ep,
-                    self.tx.clone(),
+                    self.dtx.clone(),
                     cancel.clone(),
                     self.counters.clone(),
                     self.cfg.max_datagram_bytes,
@@ -328,6 +333,10 @@ impl Frontend for SocketFrontend {
 
     fn take_inbound(&self) -> Option<mpsc::Receiver<Inbound>> {
         self.rx.lock().take()
+    }
+
+    fn take_datagrams(&self) -> Option<mpsc::Receiver<Inbound>> {
+        self.drx.lock().take()
     }
 
     fn counters(&self) -> FrontendCounters {

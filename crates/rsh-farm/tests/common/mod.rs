@@ -689,3 +689,11 @@ pub async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
 pub fn btree<K: Ord, V>(items: Vec<(K, V)>) -> BTreeMap<K, V> {
     items.into_iter().collect()
 }
+
+/// A counter from the node's metrics page (`rsh_farm_<name>`), 0 when absent.
+pub fn metric_value(text: &str, name: &str) -> u64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(&format!("rsh_farm_{name} ")))
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .map_or(0, |v| v as u64)
+}

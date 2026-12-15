@@ -62,6 +62,13 @@ pub async fn check(config: &NodeConfig, env: Arc<dyn Env>) -> CheckReport {
         report.errors.push(e.to_string());
         return report;
     }
+    if let crate::config::RecorderSink::S3(s3) = &config.recorder.sink {
+        // Credentials readable and client buildable; errors never quote a credential.
+        let lookup = |k: &str| std::env::var(k).ok();
+        if let Err(e) = crate::objects::s3_store(s3, env.clone(), &lookup) {
+            report.errors.push(e.to_string());
+        }
+    }
     let mgr = match DesiredStateManager::new(
         &config.desired_state,
         config.node.state_dir.as_deref(),
@@ -75,6 +82,11 @@ pub async fn check(config: &NodeConfig, env: Arc<dyn Env>) -> CheckReport {
     };
     let verified = match mgr.fetch_verified().await {
         Ok(v) => v,
+        // A missing or refused node token is an error even when a last good copy exists.
+        Err(e @ crate::error::FarmError::NodeToken(_)) => {
+            report.errors.push(e.to_string());
+            return report;
+        }
         Err(e) => match mgr.load_last_good() {
             Ok(Some(v)) => {
                 report.warnings.push(format!(

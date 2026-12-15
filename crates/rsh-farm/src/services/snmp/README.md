@@ -102,26 +102,18 @@ for it up to `max_fold_delay_ms` (and the node's `max_session_ms`), firing timer
 returns the delayed answer as this datagram's reply. The engine's lock is never held across
 an await. Answers above `max_reply_bytes` are dropped.
 
-**What the node cannot do**: `ServiceInstance::datagram` can only reply to the datagram it
-was given, once. Engine sends to anyone else — IKEv1 retransmissions on the persona's
-schedule, answers delayed beyond the fold bound, an answer released after the waiting task
-gave up — are counted (`driver.unsolicited_dropped`, IKE `engine_retransmissions`) and never
-sent; `build()` warns when the persona retransmits or delays beyond the bound. Timers only
-run when a datagram arrives on that instance, so state (half-open exchanges, idle sources,
-open telemetry windows) expires on the next datagram, not on time.
-
-Smallest core change that fixes both (not made; `src/services/mod.rs` and `session.rs` are
-not ours):
-
-1. A periodic hook `fn tick(self: Arc<Self>, now: Duration) -> BoxFuture<'static,
-   Vec<(SocketAddr /*peer*/, SocketAddr /*decoy local*/, Bytes)>>` on `ServiceInstance`
-   (default: nothing), called by the node every `next_timeout` or at a fixed interval per
-   instance, whose sends go through the same recorder, byte counters and safety budget as
-   replies; or
-2. a sender handle in `SessionCtx` (`Arc<dyn DatagramReply>` plus the endpoint) the service
-   may keep and use later, with the node enforcing a per-instance send budget.
-
-Option 1 is enough for both services and keeps sending under the node's control.
+**Timers and unsolicited sends** (the node's timer hook, see `SERVICES.md`): both
+instances implement `wants_tick`, `tick` and `shutdown` through `datagram::tick` and
+`datagram::shutdown`. Every `limits.datagram.tick_interval_ms` the node fires the engine's due
+timers; what the engine sends to anyone but the peer of the datagram being handled — IKE
+retransmissions on the persona's schedule, answers delayed beyond the fold bound, an answer
+released after the waiting task gave up — is queued (`max_unsolicited`, default 256; beyond,
+counted in `driver.unsolicited_dropped`) and handed to the node at the next tick
+(`driver.unsolicited_handed`). The node sends it only to a peer that recently sent to that
+decoy address and within the amplification ratio (replies and timer sends together); the
+rest is refused and counted. Half-open exchanges, idle sources and telemetry windows expire on
+time, without traffic. `shutdown` flushes the open aggregation windows and SNMP walk
+summaries when the instance stops (node shutdown, decoy removal or replacement).
 
 ## Telemetry
 
@@ -169,11 +161,13 @@ tree, walk text, vendor-ID table).
   line verifies against the honey password; IKEv2 IKE_SA_INIT, IKE_AUTH with the honey key
   (accepted) and a guess (rejected); NAT-T float from 500 to 4500 with the marker; keepalive
   silence; offer fingerprints.
-* Expiry: an IKEv1 retransmission fires on a later datagram and is counted unsent; half-open
-  exchanges and idle SNMP sources expire.
+* Timers: an IKE retransmission leaves through the timer tick (same bytes as the first
+  answer, `unsolicited_handed` and the node's `unsolicited_sent` counted); half-open
+  exchanges and idle SNMP sources expire without traffic.
 * Safety: 600 spoofed get-bulk requests and 600 spoofed IKE_SA_INIT through the in-memory
   frontend: every SNMP reply within `max(allowance, factor × request)`, SNMP replies within
-  the persona's global rate, IKE replies within 6× the request, cookie demands past the
+  the persona's global rate, IKE replies (retransmissions included) within the node's
+  amplification ratio, cookie demands past the
   persona's threshold, tracked state within the limits, published events within the
   aggregators' budgets.
 * Property: 160 arbitrary or mutated datagrams (SNMP v2c/v3, IKEv1/v2, NAT-T framing) to the
@@ -189,14 +183,9 @@ tree, walk text, vendor-ID table).
 
 ## Known gaps
 
-* No unsolicited sends and no timer tick (see above): IKEv1 retransmissions — a fidelity
-  marker — are never sent; expiry and window summaries happen on the next datagram.
-* The node emits a connection open and close event for every datagram; they bypass this
-  aggregation (2 events per datagram under a flood). The node's per-decoy session cap
-  applies to datagrams too: an SNMP flood with persona delays can starve the decoy's other
-  UDP surfaces for the duration of the delays.
-* No shutdown hook: open windows and the engine's walk summaries are lost at shutdown or
-  when an instance is dropped.
+* The node's per-datagram connection events are aggregated by the node
+  (`limits.datagram.events`) independently of this service's own aggregation; under a flood
+  both summaries appear.
 * Aggregate summaries are carried in `extra.aggregate` of `SnmpDetail`/`IkeDetail` (no
   dedicated rsh-core field); the community list of walk summaries is reduced to a count.
 * Main-mode PSK: the responder selects the key by peer address, so honey accounts keyed by

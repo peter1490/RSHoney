@@ -19,10 +19,16 @@ pub mod imap;
 pub mod kerberos;
 #[cfg(feature = "svc-directory")]
 pub mod ldap;
+#[cfg(feature = "svc-db")]
+pub mod mysql;
 #[cfg(feature = "svc-mail")]
 pub mod pop3;
+#[cfg(feature = "svc-db")]
+pub mod postgres;
 #[cfg(feature = "svc-windows")]
 pub mod rdp;
+#[cfg(feature = "svc-db")]
+pub mod redis;
 #[cfg(feature = "svc-windows")]
 pub mod smb;
 #[cfg(feature = "svc-mail")]
@@ -31,9 +37,12 @@ pub mod smtp;
 pub mod snmp;
 #[cfg(feature = "svc-shell")]
 pub mod ssh;
+#[cfg(feature = "svc-db")]
+pub mod tds;
 #[cfg(feature = "svc-shell")]
 pub mod telnet;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use rsh_base::{BoxFuture, BoxedIo, ConnInfo, Env, TlsUpgrader, Transport};
@@ -165,11 +174,58 @@ impl SessionCtx {
     }
 }
 
-/// A datagram for a service, with its session context (one session per datagram).
+/// A datagram for a service, with its session context (a session of its own, or a share
+/// of its source's aggregate session under load; see `limits.datagram.events`).
 #[derive(Debug, Clone)]
 pub struct DatagramIn {
     /// Payload.
     pub payload: bytes::Bytes,
+}
+
+/// A datagram a service sends outside a reply: a retransmission, a delayed answer, an
+/// expiry notice. Returned by [`ServiceInstance::tick`].
+///
+/// The node sends it only if `peer` sent a datagram to `local` on this instance's decoy
+/// within `limits.datagram.peer_window_ms`, and only while the bytes sent to that source
+/// address (replies and timer sends together) stay within the amplification ratio. Refused
+/// sends are dropped and counted (`rsh_farm_unsolicited_refused`,
+/// `rsh_farm_datagram_amplification_refused`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatagramOut {
+    /// Destination: a peer that recently sent to `local`.
+    pub peer: SocketAddr,
+    /// Decoy address and port it leaves from: one of [`TickCtx::locals`].
+    pub local: SocketAddr,
+    /// Payload.
+    pub bytes: bytes::Bytes,
+}
+
+/// What a service sees on a timer tick and at shutdown.
+#[derive(Clone)]
+pub struct TickCtx {
+    /// The decoy.
+    pub decoy_id: String,
+    /// Decoy addresses the instance serves (where its sends may leave from).
+    pub locals: Vec<SocketAddr>,
+    /// Emitter for events not tied to one datagram. Its connection has an unspecified peer,
+    /// the first of `locals`, and a session id of its own; re-stamp events that belong to a
+    /// source (as `snmp::datagram::restamp` does).
+    pub emitter: Arc<Emitter>,
+    /// Cancelled on drain, decoy removal or kill switch.
+    pub cancel: CancellationToken,
+    /// Time and randomness.
+    pub env: Arc<dyn Env>,
+    /// Counters.
+    pub metrics: Arc<Metrics>,
+}
+
+impl std::fmt::Debug for TickCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TickCtx")
+            .field("decoy", &self.decoy_id)
+            .field("locals", &self.locals)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A protocol the node can serve.
@@ -203,5 +259,27 @@ pub trait ServiceInstance: Send + Sync + 'static {
         _ctx: SessionCtx,
     ) -> BoxFuture<'static, Vec<bytes::Bytes>> {
         Box::pin(async { Vec::new() })
+    }
+    /// Whether the node should call [`Self::tick`] (every `limits.datagram.tick_interval_ms`).
+    fn wants_tick(&self) -> bool {
+        false
+    }
+    /// Timer hook: fires the instance's due timers at monotonic time `now` and returns the
+    /// datagrams to send (see [`DatagramOut`] for what the node lets through). Never called
+    /// twice at once for one instance; a tick running longer than
+    /// `limits.datagram.tick_timeout_ms` is abandoned and counted.
+    fn tick(
+        self: Arc<Self>,
+        _now: std::time::Duration,
+        _ctx: TickCtx,
+    ) -> BoxFuture<'static, Vec<DatagramOut>> {
+        Box::pin(async { Vec::new() })
+    }
+    /// Shutdown hook: called once when the instance stops serving (node shutdown, after the
+    /// drain; or decoy removal or replacement, while sessions still draining may run), so the
+    /// service can publish what it holds (open aggregation windows, summaries). Bounded by
+    /// `limits.datagram.tick_timeout_ms`.
+    fn shutdown(self: Arc<Self>, _ctx: TickCtx) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
     }
 }

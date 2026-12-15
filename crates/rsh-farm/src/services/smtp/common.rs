@@ -26,6 +26,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::events::Emitter;
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::services::{DecoyContext, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
@@ -310,76 +311,6 @@ impl TlsUpgrader for StartTls {
 // Credentials
 // ---------------------------------------------------------------------------------------------
 
-/// Challenge–response schemes whose response the engine (or the NTLM exchange) verifies
-/// against [`AuthPolicy::known_password`] after the policy accepted the account.
-const VERIFIED_SCHEMES: &[&str] = &["cram-md5", "apop", "ntlmv2", "ntlmv1", "ntlmv1-ess", "lm"];
-
-/// The persona's account table as the mail engines need it: plain-text secrets are decided by
-/// [`HoneyAuth`]; a challenge–response of a verified scheme is accepted for an account that
-/// exists for the service, and the engine then checks the response against the known
-/// password (rejecting it when it does not verify).
-#[derive(Clone, Debug)]
-pub struct MailAuth {
-    inner: HoneyAuth,
-}
-
-impl MailAuth {
-    /// Over the decoy's honey accounts.
-    pub fn new(inner: HoneyAuth) -> Self {
-        Self { inner }
-    }
-
-    /// The account table.
-    pub fn honey(&self) -> &HoneyAuth {
-        &self.inner
-    }
-
-    /// The synchronous verdict.
-    pub fn decide(&self, service: &str, cred: &CapturedCredential) -> AuthDecision {
-        match &cred.secret {
-            CapturedSecret::ChallengeResponse { scheme, .. }
-                if VERIFIED_SCHEMES
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case(scheme)) =>
-            {
-                let Some(user) = cred.username.as_deref() else {
-                    return AuthDecision::Reject;
-                };
-                match self
-                    .inner
-                    .known_password(service, user, cred.domain.as_deref())
-                {
-                    Some(password) => {
-                        let probe = CapturedCredential {
-                            secret: CapturedSecret::Plaintext { password },
-                            ..cred.clone()
-                        };
-                        self.inner.decide(service, &probe)
-                    }
-                    None => AuthDecision::Reject,
-                }
-            }
-            _ => self.inner.decide(service, cred),
-        }
-    }
-}
-
-impl AuthPolicy for MailAuth {
-    fn check<'a>(
-        &'a self,
-        _conn: &'a ConnInfo,
-        service: &'a str,
-        credential: &'a CapturedCredential,
-    ) -> BoxFuture<'a, AuthDecision> {
-        let d = self.decide(service, credential);
-        Box::pin(async move { d })
-    }
-
-    fn known_password(&self, service: &str, user: &str, domain: Option<&str>) -> Option<String> {
-        self.inner.known_password(service, user, domain)
-    }
-}
-
 /// Whether some enabled account accepts `service` (else every login fails).
 pub fn any_account_for(ctx: &DecoyContext<'_>, service: &str) -> bool {
     ctx.persona.persona.accounts.iter().any(|a| {
@@ -396,7 +327,7 @@ pub fn ntlm_factory(
     ctx: &DecoyContext<'_>,
     name: Option<&str>,
     offered: &[String],
-    auth: Arc<MailAuth>,
+    auth: Arc<HoneyAuth>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Arc<dyn TokenExchangeFactory>>, String> {
     match name {
@@ -466,8 +397,11 @@ pub fn aborted_credential(mechanism: &str, username: &str) -> CapturedCredential
 /// The bounded queue between an engine (whose callbacks must not block) and the bus.
 pub struct EventPump {
     tx: Mutex<Option<mpsc::Sender<Event>>>,
-    metrics: Arc<Metrics>,
+    emitter: Arc<Emitter>,
 }
+
+/// Name of the bridge's event queue in `events_dropped` events.
+pub const EVENT_QUEUE: &str = "mail-bridge";
 
 impl std::fmt::Debug for EventPump {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -492,21 +426,21 @@ impl EventPump {
         (
             Arc::new(Self {
                 tx: Mutex::new(Some(tx)),
-                metrics: ctx.metrics.clone(),
+                emitter: ctx.emitter.clone(),
             }),
             PumpTask(task),
         )
     }
 
-    /// Queues `event` without waiting; a full queue drops it (counted as rejected).
+    /// Queues `event` without waiting; a full queue drops it, and the drop is counted and
+    /// reported by the node ([`Emitter::event_dropped`]).
     pub fn push(&self, event: Event) {
         let sent = match self.tx.lock().as_ref() {
             Some(tx) => tx.try_send(event).is_ok(),
             None => false,
         };
         if !sent {
-            Metrics::inc(&self.metrics.events_rejected);
-            tracing::warn!("mail event queue full or closed: event dropped");
+            self.emitter.event_dropped(EVENT_QUEUE);
         }
     }
 
@@ -516,10 +450,10 @@ impl EventPump {
         match tx {
             Some(tx) => {
                 if tx.send(event).await.is_err() {
-                    Metrics::inc(&self.metrics.events_rejected);
+                    self.emitter.event_dropped(EVENT_QUEUE);
                 }
             }
-            None => Metrics::inc(&self.metrics.events_rejected),
+            None => self.emitter.event_dropped(EVENT_QUEUE),
         }
     }
 

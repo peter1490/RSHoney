@@ -25,7 +25,6 @@ use rsh_base::{
     AuthDecision, AuthPolicy, BoxFuture, BoxedIo, CapturedCredential, CapturedSecret, ConnInfo,
     Env, Transport,
 };
-use rsh_proto_ike::persona::RetransmitSchedule;
 use rsh_proto_ike::responder::SERVICE;
 use rsh_proto_ike::{
     Action, IkeEvent, IkeObserver, IkePersona, Limits, Responder, ResponderConfig, VendorIdTable,
@@ -38,7 +37,10 @@ use crate::services::snmp::datagram::{
     Out, Step,
 };
 use crate::services::snmp::descriptor::{BasisName, load, parse_yaml};
-use crate::services::{DatagramIn, DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
+use crate::services::{
+    DatagramIn, DatagramOut, DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd,
+    TickCtx,
+};
 use crate::shared::auth::HoneyAuth;
 use telemetry::{IkeItem, Mapper};
 
@@ -89,7 +91,7 @@ impl IkeObserver for EventBuffer<IkeEvent> {
 ///
 /// A pre-shared-key proof is a challenge–response: it is accepted when the engine verified
 /// it against the key it holds for the identity (`matches_persona_key`) and that key is the
-/// password of a persona account for the identity, which [`HoneyAuth`] then accepts. The
+/// password of a persona account for the identity ([`HoneyAuth::accept_engine_verified`]). The
 /// engine asks [`AuthPolicy::known_password`] for that key first, so a honey account's
 /// password is the key the proof is checked against. Clear-text secrets go to [`HoneyAuth`].
 #[derive(Clone, Debug)]
@@ -117,19 +119,7 @@ impl IkeAuth {
                 if matches_persona_key != Some(true) {
                     return AuthDecision::Reject;
                 }
-                let Some(user) = credential.username.as_deref() else {
-                    return AuthDecision::Reject;
-                };
-                let Some(password) = self.auth.known_password(SERVICE, user, None) else {
-                    return AuthDecision::Reject;
-                };
-                self.auth.decide(
-                    SERVICE,
-                    &CapturedCredential {
-                        secret: CapturedSecret::Plaintext { password },
-                        ..credential.clone()
-                    },
-                )
+                self.auth.accept_engine_verified(SERVICE, credential)
             }
         }
     }
@@ -344,10 +334,6 @@ fn load_all(ctx: &DecoyContext<'_>) -> Result<Loaded, String> {
     })
 }
 
-fn schedule_set(s: &RetransmitSchedule) -> bool {
-    !matches!(s, RetransmitSchedule::None)
-}
-
 impl IkeInstance {
     fn build(ctx: &DecoyContext<'_>, loaded: Loaded) -> Result<Self, String> {
         let Loaded {
@@ -368,7 +354,7 @@ impl IkeInstance {
             .unwrap_or(0);
         if delay > desc.node.max_fold_delay_ms {
             warnings.push(format!(
-                "{what} delays answers up to {delay} ms, beyond node.max_fold_delay_ms ({} ms): later answers are never sent",
+                "{what} delays answers up to {delay} ms, beyond node.max_fold_delay_ms ({} ms): later answers leave with the next timer tick (another node session)",
                 desc.node.max_fold_delay_ms
             ));
         }
@@ -377,11 +363,6 @@ impl IkeInstance {
             warnings.push(format!(
                 "node.max_fold_delay_ms ({} ms) is not below limits.max_session_ms ({max_session} ms)",
                 desc.node.max_fold_delay_ms
-            ));
-        }
-        if schedule_set(&persona.retransmission.v1) || schedule_set(&persona.retransmission.v2) {
-            warnings.push(format!(
-                "{what} retransmits unanswered responses, but the node cannot send unsolicited datagrams: retransmissions are counted, never sent"
             ));
         }
         let served: Vec<u16> = ctx
@@ -471,7 +452,7 @@ impl IkeInstance {
             &self.env,
             &d.payload,
             &ctx,
-            |ev, ctx| self.mapper.items(ev, ctx),
+            |ev, emitter| self.mapper.items(ev, emitter),
             telemetry::summary_payload,
         )
         .await
@@ -493,6 +474,37 @@ impl ServiceInstance for IkeInstance {
 
     fn datagram(self: Arc<Self>, d: DatagramIn, ctx: SessionCtx) -> BoxFuture<'static, Vec<Bytes>> {
         Box::pin(self.handle(d, ctx))
+    }
+
+    fn wants_tick(&self) -> bool {
+        true
+    }
+
+    fn tick(self: Arc<Self>, now: Duration, ctx: TickCtx) -> BoxFuture<'static, Vec<DatagramOut>> {
+        Box::pin(async move {
+            datagram::tick(
+                &self.driver,
+                &self.telemetry,
+                now,
+                &ctx,
+                |ev, emitter| self.mapper.items(ev, emitter),
+                telemetry::summary_payload,
+            )
+            .await
+        })
+    }
+
+    fn shutdown(self: Arc<Self>, ctx: TickCtx) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            datagram::shutdown(
+                &self.driver,
+                &self.telemetry,
+                &ctx,
+                |ev, emitter| self.mapper.items(ev, emitter),
+                telemetry::summary_payload,
+            )
+            .await;
+        })
     }
 }
 

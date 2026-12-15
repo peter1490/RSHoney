@@ -496,7 +496,7 @@ impl SmtpSession {
                 );
                 self.pump.push(credential_event(
                     ctx,
-                    self.inst.auth.honey(),
+                    &self.inst.auth,
                     SERVICE,
                     credential,
                     Some(decision),
@@ -514,7 +514,7 @@ impl SmtpSession {
                 if let Some(u) = username {
                     self.pump.push(credential_event(
                         ctx,
-                        self.inst.auth.honey(),
+                        &self.inst.auth,
                         SERVICE,
                         &aborted_credential(mechanism, u),
                         None,

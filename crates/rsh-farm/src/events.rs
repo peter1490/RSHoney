@@ -13,14 +13,15 @@ use rsh_base::{BoxFuture, ConnInfo, Env};
 use rsh_bus::OutboundMessage;
 use rsh_bus::spool::SpoolingPublisher;
 use rsh_core::event::{
-    ActorBlock, ConnectionDetail, ConnectionEvent, ConnectionPhase, DecoyBlock, Event, Payload,
-    TransactionBlock,
+    ActorBlock, AnomalyDetail, ConnectionDetail, ConnectionEvent, ConnectionPhase, DecoyBlock,
+    Event, Payload, TransactionBlock,
 };
 use rsh_core::ids::TransactionId;
 use rsh_core::ports::{EventSink, PortError};
 use rsh_core::{ExposureClass, Fidelity, ResponseSource, Timestamp};
 
 use crate::metrics::Metrics;
+use crate::sequence::EventSequencer;
 
 /// Content type of event payloads.
 pub const CONTENT_TYPE: &str = "application/json";
@@ -35,11 +36,19 @@ pub fn subject_for(prefix: &str, event: &Event) -> String {
 }
 
 /// Publishes events through the store-and-forward publisher.
+///
+/// Every message carries the producer identity (`Rsh-Producer-Id`), the content type, the
+/// schema version and the event id as idempotency key; every event gets the next
+/// `event.sequence` number of this producer ([`EventSequencer`]), assigned under the same
+/// lock as the hand-over to the publisher so that the bus sees increasing numbers.
 pub struct BusEventSink {
     publisher: Arc<SpoolingPublisher>,
     prefix: String,
     redact: bool,
     metrics: Arc<Metrics>,
+    producer_id: String,
+    sequencer: Arc<EventSequencer>,
+    order: Mutex<()>,
 }
 
 impl std::fmt::Debug for BusEventSink {
@@ -52,19 +61,30 @@ impl std::fmt::Debug for BusEventSink {
 }
 
 impl BusEventSink {
-    /// A sink over `publisher`.
+    /// A sink over `publisher`, publishing as `producer_id`, numbering events with
+    /// `sequencer`.
     pub fn new(
         publisher: Arc<SpoolingPublisher>,
         prefix: impl Into<String>,
         redact: bool,
         metrics: Arc<Metrics>,
+        producer_id: impl Into<String>,
+        sequencer: Arc<EventSequencer>,
     ) -> Self {
         Self {
             publisher,
             prefix: prefix.into(),
             redact,
             metrics,
+            producer_id: producer_id.into(),
+            sequencer,
+            order: Mutex::new(()),
         }
+    }
+
+    /// The sequencer (shutdown writes its high-water mark).
+    pub fn sequencer(&self) -> &Arc<EventSequencer> {
+        &self.sequencer
     }
 
     /// The publisher (health, shutdown).
@@ -73,17 +93,18 @@ impl BusEventSink {
     }
 
     fn submit(&self, event: &Event) -> Result<(), PortError> {
-        let owned;
-        let event = if self.redact && event.has_clear_secret() {
-            owned = event.redacted();
-            &owned
+        let mut event = if self.redact && event.has_clear_secret() {
+            event.redacted()
         } else {
-            event
+            event.clone()
         };
+        let _order = self.order.lock();
+        event.event.sequence = self.sequencer.next();
         let payload = event.to_json_string();
-        let mut msg = OutboundMessage::new(subject_for(&self.prefix, event), payload)
+        let mut msg = OutboundMessage::new(subject_for(&self.prefix, &event), payload)
             .content_type(CONTENT_TYPE)
-            .schema_version(SCHEMA_VERSION);
+            .schema_version(SCHEMA_VERSION)
+            .producer_id(self.producer_id.clone());
         if let Some(id) = &event.event.id {
             msg = msg.idempotency_key(id.clone());
         }
@@ -185,7 +206,21 @@ pub struct Emitter {
     sequence: AtomicU64,
     metrics: Arc<Metrics>,
     emitted: AtomicU64,
+    drops: Mutex<Drops>,
 }
+
+/// Events a service dropped through this emitter, and what was reported of them.
+#[derive(Default)]
+struct Drops {
+    dropped: u64,
+    reported: u64,
+    queue: Option<String>,
+    last_report: Option<std::time::Duration>,
+}
+
+/// Minimum interval between two `events_dropped` events of one emitter (the count keeps
+/// accumulating in between; the last part is reported by [`Emitter::flush_dropped`]).
+pub const DROP_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl std::fmt::Debug for Emitter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -221,6 +256,81 @@ impl Emitter {
             sequence: AtomicU64::new(0),
             metrics,
             emitted: AtomicU64::new(0),
+            drops: Mutex::new(Drops::default()),
+        }
+    }
+
+    /// Notes that a service dropped one of its events, for example because its own event
+    /// queue was full. Never blocks and never allocates per drop: the node counts it
+    /// (`service_events_dropped`) and reports it as an `rshoney.anomaly` event with code
+    /// `events_dropped`, carrying the number dropped since the last report: at once with the
+    /// next event of this emitter, at most once per [`DROP_REPORT_INTERVAL`], and finally
+    /// when the session ends. `queue` names the queue (a short constant such as
+    /// `"mail-bridge"`).
+    pub fn event_dropped(&self, queue: &str) {
+        Metrics::inc(&self.metrics.service_events_dropped);
+        let mut d = self.drops.lock();
+        d.dropped = d.dropped.saturating_add(1);
+        if d.queue.is_none() {
+            d.queue = Some(queue.chars().take(64).collect());
+        }
+    }
+
+    /// Events dropped through [`Self::event_dropped`] so far.
+    pub fn dropped(&self) -> u64 {
+        self.drops.lock().dropped
+    }
+
+    /// The `events_dropped` event due now, if any (`force` ignores the interval).
+    fn drop_report(&self, force: bool) -> Option<Event> {
+        let now = self.env.monotonic();
+        let (count, total, queue) = {
+            let mut d = self.drops.lock();
+            if d.dropped <= d.reported {
+                return None;
+            }
+            if !force
+                && d.last_report
+                    .is_some_and(|t| now.saturating_sub(t) < DROP_REPORT_INTERVAL)
+            {
+                return None;
+            }
+            let count = d.dropped.saturating_sub(d.reported);
+            d.reported = d.dropped;
+            d.last_report = Some(now);
+            (count, d.dropped, d.queue.clone().unwrap_or_default())
+        };
+        let mut a = AnomalyDetail {
+            protocol: Some("farm".into()),
+            code: Some("events_dropped".into()),
+            detail: Some(format!(
+                "{count} events dropped by the service queue {queue}"
+            )),
+            ..AnomalyDetail::default()
+        };
+        a.extra
+            .insert("dropped".into(), serde_json::Value::from(count));
+        a.extra
+            .insert("dropped_total".into(), serde_json::Value::from(total));
+        a.extra
+            .insert("queue".into(), serde_json::Value::String(queue));
+        Some(self.event(Payload::Anomaly(a)))
+    }
+
+    /// Emits the `events_dropped` event for drops not reported yet, whatever the interval.
+    /// The node calls it when a session or timer call ends; a service holding an emitter of
+    /// its own calls it when done with it.
+    pub async fn flush_dropped(&self) {
+        if let Some(e) = self.drop_report(true) {
+            self.publish(Box::new(e)).await;
+        }
+    }
+
+    /// Emits the `events_dropped` event for drops not reported yet, unless one was emitted
+    /// less than [`DROP_REPORT_INTERVAL`] ago.
+    pub async fn report_dropped(&self) {
+        if let Some(e) = self.drop_report(false) {
+            self.publish(Box::new(e)).await;
         }
     }
 
@@ -287,7 +397,22 @@ impl Emitter {
     }
 
     /// Publishes `event`. Never blocks; a refusal is counted by the sink.
-    pub async fn emit(&self, event: Event) {
+    ///
+    /// Boxed: the event (large) lives on the heap, not in the frames of the caller's future.
+    pub fn emit(&self, event: Event) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(e) = self.drop_report(false) {
+                self.publish(Box::new(e)).await;
+            }
+            self.publish(Box::new(event)).await;
+        })
+    }
+
+    fn publish(&self, event: Box<Event>) -> BoxFuture<'_, ()> {
+        Box::pin(self.publish_inner(event))
+    }
+
+    async fn publish_inner(&self, event: Box<Event>) {
         if cfg!(debug_assertions) {
             let errors: Vec<_> = event
                 .validate()

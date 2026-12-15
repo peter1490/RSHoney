@@ -1,25 +1,29 @@
 //! Datagram plumbing shared by the `snmp` and `ike` services.
 //!
-//! The node hands a datagram service one datagram at a time, as its own short session, and
-//! sends back only what [`ServiceInstance::datagram`](crate::services::ServiceInstance::datagram)
-//! returns, to the sender. The engines are sans-IO state machines with timers of their own,
-//! so this module adds what the node does not give them:
+//! The node hands a datagram service one datagram at a time and sends back what
+//! [`ServiceInstance::datagram`](crate::services::ServiceInstance::datagram) returns, to the
+//! sender; it also calls the instance's timer hook
+//! ([`ServiceInstance::tick`](crate::services::ServiceInstance::tick)) and sends what it
+//! returns to peers that recently sent to the instance. The engines are sans-IO state
+//! machines with timers of their own; this module drives them:
 //!
 //! * [`Driver`] runs the engine under a lock that is never held across an await, fires the
-//!   engine's due timers on every datagram (idle state expires without a background task),
-//!   and folds short engine-requested delays into the reply: when handling a datagram makes
-//!   the engine schedule a delayed answer, the datagram's task waits, lock released, until the
-//!   engine releases it, for at most [`DatagramSettings::max_fold_delay_ms`];
+//!   engine's due timers on every datagram and every tick, and folds short engine-requested
+//!   delays into the reply: when handling a datagram makes the engine schedule a delayed
+//!   answer, the datagram's task waits, lock released, until the engine releases it, for at
+//!   most [`DatagramSettings::max_fold_delay_ms`];
 //! * due sends are routed to the sender of the datagram being handled, to another task
-//!   waiting for that peer ([`Outbox`]), or nowhere: retransmissions and other unsolicited
-//!   sends cannot be expressed by the core today, so they are dropped and counted;
+//!   waiting for that peer ([`Outbox`]), or to a bounded queue of unsolicited sends
+//!   (retransmissions, answers released after the fold bound) that the next tick hands to
+//!   the node ([`tick`]); the node checks each against its reflection and amplification
+//!   guard;
 //! * [`Aggregator`] turns the engines' one-event-per-datagram telemetry into a bounded stream:
 //!   per source and time window, the first event of each kind is published, repeats are
 //!   counted, and a summary closes the window; a global token bucket caps what is published,
-//!   and what does not fit is merged into one overflow summary.
+//!   and what does not fit is merged into one overflow summary. Windows close on time at
+//!   ticks, and all of them at shutdown ([`shutdown`]).
 //!
-//! Nothing here is visible on the wire except that a reply delayed beyond the fold bound is
-//! never sent; every bound is configurable in the service descriptor's `node` section.
+//! Every bound is configurable in the service descriptor's `node` section.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -67,6 +71,9 @@ pub struct DatagramSettings {
     pub max_reply_bytes: usize,
     /// Engine events kept between two drains (one engine call); beyond it they are counted.
     pub max_engine_events: usize,
+    /// Unsolicited sends (retransmissions, late answers) kept until the next tick; beyond
+    /// it they are dropped and counted.
+    pub max_unsolicited: usize,
     /// Telemetry aggregation.
     pub events: AggregationSettings,
 }
@@ -78,6 +85,7 @@ impl Default for DatagramSettings {
             max_outbox_per_peer: 8,
             max_reply_bytes: 65_507,
             max_engine_events: 4_096,
+            max_unsolicited: 256,
             events: AggregationSettings::default(),
         }
     }
@@ -86,10 +94,13 @@ impl Default for DatagramSettings {
 impl DatagramSettings {
     /// Refuses settings that cannot work.
     pub fn validate(&self) -> Result<(), String> {
-        if self.max_outbox_per_peer == 0 || self.max_reply_bytes == 0 || self.max_engine_events == 0
+        if self.max_outbox_per_peer == 0
+            || self.max_reply_bytes == 0
+            || self.max_engine_events == 0
+            || self.max_unsolicited == 0
         {
             return Err(
-                "node: max_outbox_per_peer, max_reply_bytes and max_engine_events must be positive"
+                "node: max_outbox_per_peer, max_reply_bytes, max_engine_events and max_unsolicited must be positive"
                     .into(),
             );
         }
@@ -203,6 +214,10 @@ pub trait Engine: Send + 'static {
     fn next_timeout(&mut self) -> Option<Duration>;
     /// Delayed sends waiting for their time.
     fn pending(&self) -> usize;
+    /// Publishes what the engine holds back (summaries it keeps open), at shutdown.
+    fn flush(&mut self) -> Vec<Self::Event> {
+        Vec::new()
+    }
 }
 
 /// Engine observer target: events land here during an engine call and are drained right
@@ -282,8 +297,8 @@ impl Outbox {
         *n = n.saturating_add(1);
     }
 
-    /// A task stops waiting; returns the sends discarded when nobody waits any more.
-    pub fn unregister(&mut self, key: PeerKey) -> usize {
+    /// A task stops waiting; returns the sends left over when nobody waits any more.
+    pub fn unregister(&mut self, key: PeerKey) -> Vec<Bytes> {
         let last = match self.waiters.get_mut(&key) {
             Some(n) => {
                 *n = n.saturating_sub(1);
@@ -293,9 +308,9 @@ impl Outbox {
         };
         if last {
             self.waiters.remove(&key);
-            self.queued.remove(&key).map_or(0, |q| q.len())
+            self.queued.remove(&key).unwrap_or_default()
         } else {
-            0
+            Vec::new()
         }
     }
 
@@ -335,6 +350,8 @@ pub struct DriverCounters {
     reply_bytes: AtomicU64,
     folded: AtomicU64,
     fold_expired: AtomicU64,
+    unsolicited_queued: AtomicU64,
+    unsolicited_handed: AtomicU64,
     unsolicited_dropped: AtomicU64,
     oversize_dropped: AtomicU64,
 }
@@ -352,7 +369,12 @@ pub struct DriverStats {
     pub folded: u64,
     /// Waits that ended before every delayed answer was released.
     pub fold_expired: u64,
-    /// Sends with nobody to carry them (retransmissions, late answers): never sent.
+    /// Sends with nobody waiting for them (retransmissions, late answers), queued for the
+    /// next tick.
+    pub unsolicited_queued: u64,
+    /// Queued sends handed to the node by a tick (the node's guard may still refuse them).
+    pub unsolicited_handed: u64,
+    /// Unsolicited sends dropped because the queue was full (or oversize).
     pub unsolicited_dropped: u64,
     /// Answers above `max_reply_bytes`: never sent.
     pub oversize_dropped: u64,
@@ -367,6 +389,8 @@ impl DriverCounters {
             reply_bytes: l(&self.reply_bytes),
             folded: l(&self.folded),
             fold_expired: l(&self.fold_expired),
+            unsolicited_queued: l(&self.unsolicited_queued),
+            unsolicited_handed: l(&self.unsolicited_handed),
             unsolicited_dropped: l(&self.unsolicited_dropped),
             oversize_dropped: l(&self.oversize_dropped),
         }
@@ -376,6 +400,7 @@ impl DriverCounters {
 struct DriverState<E> {
     engine: E,
     outbox: Outbox,
+    queue: VecDeque<Out>,
 }
 
 /// The result of one datagram.
@@ -410,6 +435,7 @@ impl<E: Engine> Driver<E> {
             state: Mutex::new(DriverState {
                 engine,
                 outbox: Outbox::new(settings.max_outbox_per_peer),
+                queue: VecDeque::new(),
             }),
             env,
             settings,
@@ -432,15 +458,54 @@ impl<E: Engine> Driver<E> {
         self.state.lock().outbox.waiting()
     }
 
-    fn route(&self, outbox: &mut Outbox, mine: PeerKey, outs: Vec<Out>, replies: &mut Vec<Bytes>) {
+    fn route(
+        &self,
+        outbox: &mut Outbox,
+        queue: &mut VecDeque<Out>,
+        mine: Option<PeerKey>,
+        outs: Vec<Out>,
+        replies: &mut Vec<Bytes>,
+    ) {
         for o in outs {
             let key = (o.peer, o.local);
-            if key == mine {
+            if Some(key) == mine {
                 replies.push(o.bytes);
-            } else if !outbox.offer(key, o.bytes) {
-                bump(&self.counters.unsolicited_dropped, 1);
+            } else if !outbox.offer(key, o.bytes.clone()) {
+                self.enqueue(queue, o);
             }
         }
+    }
+
+    fn enqueue(&self, queue: &mut VecDeque<Out>, o: Out) {
+        if queue.len() < self.settings.max_unsolicited.max(1)
+            && o.bytes.len() <= self.settings.max_reply_bytes
+        {
+            queue.push_back(o);
+            bump(&self.counters.unsolicited_queued, 1);
+        } else {
+            bump(&self.counters.unsolicited_dropped, 1);
+        }
+    }
+
+    /// Timer path: fires the engine's due timers at `now` and returns the sends nobody waits
+    /// for (queued since the last tick, and due now) with the telemetry produced.
+    pub fn tick(&self, now: Duration) -> Step<E::Event> {
+        let mut st = self.state.lock();
+        let st = &mut *st;
+        let due = st.engine.timeout(now);
+        let mut none = Vec::new();
+        self.route(&mut st.outbox, &mut st.queue, None, due.outs, &mut none);
+        let outs: Vec<Out> = st.queue.drain(..).collect();
+        bump(&self.counters.unsolicited_handed, as_u64(outs.len()));
+        Step {
+            outs,
+            events: due.events,
+        }
+    }
+
+    /// Shutdown path: what the engine holds back.
+    pub fn flush(&self) -> Vec<E::Event> {
+        self.state.lock().engine.flush()
     }
 
     /// Handles one datagram from `peer` to decoy address `local`: fires due timers, feeds
@@ -465,11 +530,23 @@ impl<E: Engine> Driver<E> {
             let st = &mut *st;
             let now = self.env.monotonic();
             let due = st.engine.timeout(now);
-            self.route(&mut st.outbox, mine, due.outs, &mut ran.replies);
+            self.route(
+                &mut st.outbox,
+                &mut st.queue,
+                Some(mine),
+                due.outs,
+                &mut ran.replies,
+            );
             ran.events.extend(due.events);
             let before = st.engine.pending();
             let step = st.engine.datagram(now, peer, local, payload);
-            self.route(&mut st.outbox, mine, step.outs, &mut ran.replies);
+            self.route(
+                &mut st.outbox,
+                &mut st.queue,
+                Some(mine),
+                step.outs,
+                &mut ran.replies,
+            );
             ran.events.extend(step.events);
             let scheduled = st.engine.pending().saturating_sub(before);
             if scheduled > 0 {
@@ -535,14 +612,29 @@ impl<E: Engine> Driver<E> {
             let st = &mut *st;
             let now = self.env.monotonic();
             let step = st.engine.timeout(now);
-            self.route(&mut st.outbox, mine, step.outs, &mut ran.replies);
+            self.route(
+                &mut st.outbox,
+                &mut st.queue,
+                Some(mine),
+                step.outs,
+                &mut ran.replies,
+            );
             ran.events.extend(step.events);
         }
         let mut st = self.state.lock();
+        let st = &mut *st;
         ran.replies.extend(st.outbox.take(mine));
-        let discarded = st.outbox.unregister(mine);
-        drop(st);
-        bump(&self.counters.unsolicited_dropped, as_u64(discarded));
+        // Answers that arrived for this peer after we stopped waiting leave with the next tick.
+        for bytes in st.outbox.unregister(mine) {
+            self.enqueue(
+                &mut st.queue,
+                Out {
+                    peer: mine.0,
+                    local: mine.1,
+                    bytes,
+                },
+            );
+        }
         let got = ran.replies.len().saturating_sub(first);
         bump(&self.counters.folded, as_u64(got));
         if got < scheduled {
@@ -1096,7 +1188,7 @@ pub async fn serve<E: Engine>(
     env: &Arc<dyn Env>,
     payload: &[u8],
     ctx: &crate::services::SessionCtx,
-    mut items: impl FnMut(E::Event, &crate::services::SessionCtx) -> Vec<Item>,
+    mut items: impl FnMut(E::Event, &Emitter) -> Vec<Item>,
     summary_payload: impl Fn(&Summary) -> Payload,
 ) -> Vec<Bytes> {
     let conn = &ctx.conn;
@@ -1115,7 +1207,7 @@ pub async fn serve<E: Engine>(
         );
         let mut out = Vec::new();
         for ev in ran.events {
-            for item in items(ev, ctx) {
+            for item in items(ev, &ctx.emitter) {
                 if let Some(e) = agg.offer(now, wall, item, conn) {
                     out.push(e);
                 }
@@ -1130,6 +1222,83 @@ pub async fn serve<E: Engine>(
         ctx.emitter.emit(e).await;
     }
     ran.replies
+}
+
+/// Serves one timer tick: fires the engine's due timers, hands the queued unsolicited sends
+/// to the node (counted as answers in their source's window), aggregates the timers'
+/// telemetry and publishes the windows that ended.
+pub async fn tick<E: Engine>(
+    driver: &Driver<E>,
+    telemetry: &Mutex<Aggregator>,
+    now: Duration,
+    ctx: &crate::services::TickCtx,
+    mut items: impl FnMut(E::Event, &Emitter) -> Vec<Item>,
+    summary_payload: impl Fn(&Summary) -> Payload,
+) -> Vec<crate::services::DatagramOut> {
+    let step = driver.tick(now);
+    let conn = ctx.emitter.conn();
+    let events = {
+        let wall = Timestamp::now(ctx.env.as_ref());
+        let mut agg = telemetry.lock();
+        for o in &step.outs {
+            agg.replied(o.peer.ip(), 1, o.bytes.len());
+        }
+        let mut out = Vec::new();
+        for ev in step.events {
+            for item in items(ev, &ctx.emitter) {
+                if let Some(e) = agg.offer(now, wall, item, &conn) {
+                    out.push(e);
+                }
+            }
+        }
+        for s in agg.close_due(now) {
+            out.push(summary_event(&ctx.emitter, summary_payload(&s), &s));
+        }
+        out
+    };
+    for e in events {
+        ctx.emitter.emit(e).await;
+    }
+    step.outs
+        .into_iter()
+        .map(|o| crate::services::DatagramOut {
+            peer: o.peer,
+            local: o.local,
+            bytes: o.bytes,
+        })
+        .collect()
+}
+
+/// Shutdown: publishes what the engine holds back and closes every window.
+pub async fn shutdown<E: Engine>(
+    driver: &Driver<E>,
+    telemetry: &Mutex<Aggregator>,
+    ctx: &crate::services::TickCtx,
+    mut items: impl FnMut(E::Event, &Emitter) -> Vec<Item>,
+    summary_payload: impl Fn(&Summary) -> Payload,
+) {
+    let flushed = driver.flush();
+    let conn = ctx.emitter.conn();
+    let events = {
+        let now = ctx.env.monotonic();
+        let wall = Timestamp::now(ctx.env.as_ref());
+        let mut agg = telemetry.lock();
+        let mut out = Vec::new();
+        for ev in flushed {
+            for item in items(ev, &ctx.emitter) {
+                if let Some(e) = agg.offer(now, wall, item, &conn) {
+                    out.push(e);
+                }
+            }
+        }
+        for s in agg.close_all(now) {
+            out.push(summary_event(&ctx.emitter, summary_payload(&s), &s));
+        }
+        out
+    };
+    for e in events {
+        ctx.emitter.emit(e).await;
+    }
 }
 
 /// The `aggregate` value of a summary.
@@ -1300,7 +1469,7 @@ mod tests {
         assert!(!o.offer(k, Bytes::from_static(b"c")));
         assert_eq!(o.take(k).len(), 2);
         assert!(o.offer(k, Bytes::from_static(b"d")));
-        assert_eq!(o.unregister(k), 1);
+        assert_eq!(o.unregister(k).len(), 1);
         assert_eq!(o.waiting(), 0);
     }
 

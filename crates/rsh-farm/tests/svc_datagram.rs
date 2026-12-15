@@ -651,18 +651,23 @@ async fn ike_first_exchanges_credentials_and_nat_t() {
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn state_expires_on_later_datagrams() {
+async fn timers_run_on_ticks_retransmit_and_expire_state() {
     let mut f = DatagramFarm::start(DatagramOpts::default()).await;
     let ike_to = f.udp_addr(IKE);
     let snmp_to = f.udp_addr(SNMP);
     let c = Udp::new().await;
     // An IKEv1 main-mode exchange (the persona retransmits IKEv1 answers) and an IKEv2 one.
     let v1 = V1Client::new(5, &[ike::V1_AES128_SHA1_PSK_G2]);
-    assert!(c.ask(ike_to, &v1.mm1()).await.is_some());
+    let first = c
+        .ask(ike_to, &v1.mm1())
+        .await
+        .unwrap_or_else(|| panic!("mm2"));
     let mut v2 = V2Client::new(5, ike::v2_sa(vec![ike::v2_cbc_proposal(19)]), 19);
-    assert!(c.ask(ike_to, &v2.sa_init()).await.is_some());
+    let v2c = Udp::new().await;
+    assert!(v2c.ask(ike_to, &v2.sa_init()).await.is_some());
+    let s = Udp::new().await;
     assert!(
-        c.ask(snmp_to, &snmp::get(1, "public", 1, &[SYS_DESCR]))
+        s.ask(snmp_to, &snmp::get(1, "public", 1, &[SYS_DESCR]))
             .await
             .is_some()
     );
@@ -673,25 +678,24 @@ async fn state_expires_on_later_datagrams() {
     assert!(before.timers >= 1, "{before:?}");
     assert_eq!(snmp_i.state().tracked_sources, 1);
 
-    // Timers run when the next datagram arrives (the node has no tick). The persona's first
-    // IKEv1 retransmission is due after 300 ms: a stray datagram at 450 ms fires it, and the
-    // node cannot send it (nobody waits for it), so it is counted.
-    let other = Udp::new().await;
-    tokio::time::sleep(Duration::from_millis(450)).await;
-    other.send(ike_to, &[0u8; 8]).await;
-    until("retransmission fired", 5, || {
+    // The node ticks the instance: the persona's first IKEv1 retransmission (due after
+    // 300 ms) reaches the initiator, the same bytes as the first answer, with no datagram
+    // needed to fire it; it went through the node's guard (the initiator sent recently).
+    let again = c
+        .recv(Duration::from_secs(3))
+        .await
+        .unwrap_or_else(|| panic!("no retransmission"));
+    assert_eq!(again, first, "a retransmission repeats the answer");
+    until("retransmission handed to the node", 5, || {
         let s = ike_i.state();
-        s.engine_retransmissions >= 1 && s.driver.unsolicited_dropped >= 1
+        s.engine_retransmissions >= 1 && s.driver.unsolicited_handed >= 1
     })
     .await;
-    assert_eq!(ike_i.state().half_open, 2);
+    assert!(metric_value(&f.farm.node().metrics_text(), "unsolicited_sent") >= 1);
 
-    // Half-open lifetime 1.5 s, source idling 1 s: the next stray datagrams expire both.
-    tokio::time::sleep(Duration::from_millis(1_350)).await;
-    other.send(ike_to, &[0u8; 8]).await;
-    other.send(snmp_to, b"\x30\x00").await;
-    until("expiry", 5, || {
-        ike_i.state().half_open == 0 && snmp_i.state().tracked_sources <= 1
+    // Half-open lifetime 1.5 s, source idling 1 s: both expire on time, without traffic.
+    until("expiry", 6, || {
+        ike_i.state().half_open == 0 && snmp_i.state().tracked_sources == 0
     })
     .await;
     let after = ike_i.state();
@@ -700,8 +704,8 @@ async fn state_expires_on_later_datagrams() {
     assert_eq!(after.timers, 0, "{after:?}");
     let ws = rsh_farm::services::ServiceInstance::warnings(ike_i.as_ref());
     assert!(
-        ws.iter().any(|w| w.contains("retransmi")),
-        "retransmission warning: {ws:?}"
+        !ws.iter().any(|w| w.contains("retransmi")),
+        "no retransmission warning any more: {ws:?}"
     );
     f.farm.stop().await;
 }
@@ -793,7 +797,27 @@ async fn spoofed_flood_stays_within_budgets() {
         "request {} bytes",
         init.len()
     );
-    assert!(ike_r.len() <= n as usize);
+    // One answer per request, plus the persona's IKEv2 retransmissions (2) for the
+    // exchanges it keeps (at most 64 half-open): timers now send them, through the node's
+    // guard, to sources that sent recently.
+    assert!(
+        ike_r.len() <= n as usize + 64 * 2,
+        "{} IKE datagrams",
+        ike_r.len()
+    );
+    // Per source, replies and retransmissions together stay within the node's
+    // amplification guard (defaults: 4096 bytes + 12 × bytes received).
+    let guard = rsh_farm::config::DatagramLimits::default();
+    let mut per_source: std::collections::HashMap<IpAddr, usize> = Default::default();
+    for (p, b) in &ike_r {
+        *per_source.entry(p.ip()).or_default() += b.len();
+    }
+    let ceiling =
+        guard.amplification_allowance_bytes as f64 + guard.amplification_ratio * init.len() as f64;
+    assert!(
+        per_source.values().all(|b| *b as f64 <= ceiling),
+        "a source got more than {ceiling} bytes"
+    );
     // Past the persona's threshold (64 half-open exchanges) the answer is a cookie demand:
     // no Diffie-Hellman work and no state for spoofed sources.
     let cookies = ike_r

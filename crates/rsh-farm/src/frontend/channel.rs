@@ -44,6 +44,8 @@ impl DatagramReply for CollectedReplies {
 pub struct ChannelFrontend {
     tx: mpsc::Sender<Inbound>,
     rx: Mutex<Option<mpsc::Receiver<Inbound>>>,
+    dtx: mpsc::Sender<Inbound>,
+    drx: Mutex<Option<mpsc::Receiver<Inbound>>>,
     served: Mutex<HashSet<Endpoint>>,
     accepted: AtomicU64,
     datagrams: AtomicU64,
@@ -60,9 +62,12 @@ impl ChannelFrontend {
     /// A frontend whose inbound queue holds `queue` items.
     pub fn new(queue: usize) -> Self {
         let (tx, rx) = mpsc::channel(queue.max(1));
+        let (dtx, drx) = mpsc::channel(queue.max(1));
         Self {
             tx,
             rx: Mutex::new(Some(rx)),
+            dtx,
+            drx: Mutex::new(Some(drx)),
             served: Mutex::new(HashSet::new()),
             accepted: AtomicU64::new(0),
             datagrams: AtomicU64::new(0),
@@ -102,7 +107,7 @@ impl ChannelFrontend {
             return false;
         }
         self.datagrams.fetch_add(1, Ordering::Relaxed);
-        self.tx
+        self.dtx
             .send(Inbound::Datagram(Datagram {
                 endpoint,
                 peer,
@@ -144,6 +149,10 @@ impl Frontend for ChannelFrontend {
 
     fn take_inbound(&self) -> Option<mpsc::Receiver<Inbound>> {
         self.rx.lock().take()
+    }
+
+    fn take_datagrams(&self) -> Option<mpsc::Receiver<Inbound>> {
+        self.drx.lock().take()
     }
 
     fn counters(&self) -> FrontendCounters {

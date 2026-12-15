@@ -41,6 +41,13 @@ pub fn builtin() -> Vec<Arc<dyn Service>> {
         services.push(super::snmp::service());
         services.push(super::ike::service());
     }
+    #[cfg(feature = "svc-db")]
+    {
+        services.push(super::postgres::service());
+        services.push(super::tds::service());
+        services.push(super::mysql::service());
+        services.push(super::redis::service());
+    }
     services
 }
 

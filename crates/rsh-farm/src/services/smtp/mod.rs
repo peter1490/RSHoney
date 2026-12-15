@@ -6,7 +6,7 @@
 //! certificate for STARTTLS and implicit TLS, the NTLM persona for AUTH NTLM/GSSAPI, and the
 //! mail store local deliveries go to.
 //!
-//! * credentials go to the decoy's honey accounts ([`common::MailAuth`]) and become
+//! * credentials go to the decoy's honey accounts ([`HoneyAuth`](crate::shared::auth::HoneyAuth)) and become
 //!   `rshoney.credential` events;
 //! * STARTTLS and implicit TLS go through the recorder (clear text recorded as a child
 //!   stream) with handshake capture and the TLS event;
@@ -28,12 +28,13 @@ use rsh_base::{BoxFuture, BoxedIo, TokenExchangeFactory, Transport};
 use rsh_proto_smtp::{MechanismKind, SmtpHandler, SmtpPersona};
 
 use self::common::{
-    BridgeLimits, EventPump, MailAuth, StartTls, SurfaceTls, any_account_for, close_reason,
+    BridgeLimits, EventPump, StartTls, SurfaceTls, any_account_for, close_reason,
     implicit_handshake, load_descriptor, ntlm_factory, resolve_tls,
 };
 use self::descriptor::{PERSONA_KIND, SmtpDescriptor};
 use self::session::{Delivery, SmtpSession};
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
+use crate::shared::auth::HoneyAuth;
 
 /// Engine name in events and metrics.
 pub const ENGINE: &str = "smtp";
@@ -75,7 +76,7 @@ pub struct SmtpInstance {
     persona: Arc<SmtpPersona>,
     tls: SurfaceTls,
     pub(crate) ntlm: Option<Arc<dyn TokenExchangeFactory>>,
-    pub(crate) auth: Arc<MailAuth>,
+    pub(crate) auth: Arc<HoneyAuth>,
     pub(crate) delivery: Option<Arc<Delivery>>,
     bridge: BridgeLimits,
     warnings: Vec<String>,
@@ -170,7 +171,7 @@ impl SmtpInstance {
             .filter(|(_, m)| matches!(m, MechanismKind::TokenExchange { .. }))
             .map(|(n, _)| n.clone())
             .collect();
-        let auth = Arc::new(MailAuth::new(ctx.auth.clone()));
+        let auth = Arc::new(ctx.auth.clone());
         let ntlm = ntlm_factory(
             ctx,
             desc.ntlm_persona.as_deref(),

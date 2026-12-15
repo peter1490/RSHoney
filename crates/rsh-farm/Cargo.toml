@@ -23,7 +23,8 @@ svc-mail = []       # smtp, imap, pop3
 svc-windows = []    # smb, rdp
 svc-directory = []  # ldap, cldap, kerberos
 svc-datagram = []   # snmp, ike
-all-services = ["svc-shell", "svc-ftp", "svc-mail", "svc-windows", "svc-directory", "svc-datagram"]
+svc-db = []         # postgres, tds (mssql), mysql, redis
+all-services = ["svc-shell", "svc-ftp", "svc-mail", "svc-windows", "svc-directory", "svc-datagram", "svc-db"]
 
 [dependencies]
 rsh-base = { workspace = true }
@@ -53,10 +54,16 @@ rsh-proto-ldap = { workspace = true }
 rsh-proto-kerberos = { workspace = true }
 rsh-proto-snmp = { workspace = true }
 rsh-proto-ike = { workspace = true }
+rsh-proto-postgres = { workspace = true }
+rsh-proto-tds = { workspace = true }
+rsh-proto-mysql = { workspace = true }
+rsh-proto-redis = { workspace = true }
 rsh-vfs = { workspace = true }
 rsh-clishell = { workspace = true }
 rsh-world = { workspace = true }
 rsh-honeytoken = { workspace = true }
+# Object store client (S3-compatible) for recordings and captured files.
+rsh-store = { workspace = true }
 
 async-trait = { workspace = true }
 # Not `workspace = true`: a member cannot turn off default features the workspace entry leaves on.
@@ -67,6 +74,9 @@ ed25519-dalek = "3.0.0"
 clap = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
+# Challenge-response verification in HoneyAuth (CRAM-MD5, APOP).
+hmac = { workspace = true }
+md-5 = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

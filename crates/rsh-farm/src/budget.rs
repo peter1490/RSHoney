@@ -1,12 +1,15 @@
-//! Connection budgets: global, per source address and per decoy.
+//! Connection budgets: global, per source address, per decoy and per surface.
 //!
 //! The global budget is a semaphore the dispatcher waits on *before* taking the next inbound
-//! item, which turns saturation into accept back-pressure. Per-source and per-decoy budgets
-//! are checked after; a connection over budget is refused (closed or reset per
-//! configuration) without becoming a session.
+//! item, which turns saturation into accept back-pressure. Per-source, per-decoy and
+//! per-surface budgets are checked after; a connection over budget is refused (closed or
+//! reset per configuration) without becoming a session. A surface (decoy address and port)
+//! may hold at most `max_sessions_per_surface` sessions and at most three quarters of its
+//! decoy's cap, so that connections that never finish on one surface leave room for the
+//! decoy's other surfaces. Datagrams have budgets of their own ([`crate::datagram`]).
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,6 +25,8 @@ pub enum Refusal {
     PerSource,
     /// Too many sessions on this decoy.
     PerDecoy,
+    /// Too many sessions on this surface (decoy address and port).
+    PerSurface,
 }
 
 /// Budgets shared by every frontend.
@@ -31,6 +36,7 @@ pub struct Budgets {
     global_max: usize,
     per_source_max: usize,
     per_decoy_default: usize,
+    per_surface_max: usize,
     counts: Mutex<Counts>,
     refused_source: AtomicU64,
     refused_decoy: AtomicU64,
@@ -40,6 +46,7 @@ pub struct Budgets {
 struct Counts {
     source: HashMap<IpAddr, usize>,
     decoy: HashMap<String, usize>,
+    surface: HashMap<(String, SocketAddr), usize>,
 }
 
 /// A held global slot (taken before the inbound item).
@@ -52,6 +59,7 @@ pub struct SessionPermit {
     budgets: Arc<Budgets>,
     source: IpAddr,
     decoy: String,
+    surface: SocketAddr,
     _global: GlobalSlot,
 }
 
@@ -70,6 +78,13 @@ impl Drop for SessionPermit {
                 c.decoy.remove(&self.decoy);
             }
         }
+        let key = (std::mem::take(&mut self.decoy), self.surface);
+        if let Some(n) = c.surface.get_mut(&key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                c.surface.remove(&key);
+            }
+        }
     }
 }
 
@@ -83,6 +98,7 @@ impl Budgets {
             global_max: global_max.max(1),
             per_source_max: limits.max_sessions_per_source.max(1),
             per_decoy_default: limits.max_sessions_per_decoy.max(1),
+            per_surface_max: limits.max_sessions_per_surface.max(1),
             counts: Mutex::new(Counts::default()),
             refused_source: AtomicU64::new(0),
             refused_decoy: AtomicU64::new(0),
@@ -104,13 +120,14 @@ impl Budgets {
         self.global.clone().try_acquire_owned().ok().map(GlobalSlot)
     }
 
-    /// Takes the per-source and per-decoy slots. `decoy_cap` overrides the default
-    /// per-decoy cap (the lower one wins).
+    /// Takes the per-source, per-decoy and per-surface slots. `decoy_cap` overrides the
+    /// default per-decoy cap (the lower one wins); `surface` is the decoy address and port.
     pub fn admit(
         self: &Arc<Self>,
         global: GlobalSlot,
         source: IpAddr,
         decoy: &str,
+        surface: SocketAddr,
         decoy_cap: Option<usize>,
     ) -> Result<SessionPermit, Refusal> {
         let cap = decoy_cap.map_or(self.per_decoy_default, |c| c.min(self.per_decoy_default));
@@ -125,13 +142,21 @@ impl Budgets {
             self.refused_decoy.fetch_add(1, Ordering::Relaxed);
             return Err(Refusal::PerDecoy);
         }
+        let surface_cap = self.per_surface_max.min(cap.saturating_sub(cap / 4).max(1));
+        let key = (decoy.to_owned(), surface);
+        if c.surface.get(&key).copied().unwrap_or(0) >= surface_cap {
+            self.refused_decoy.fetch_add(1, Ordering::Relaxed);
+            return Err(Refusal::PerSurface);
+        }
         // Bounded: one entry per live session at most.
         *c.source.entry(source).or_insert(0) += 1;
         *c.decoy.entry(decoy.to_owned()).or_insert(0) += 1;
+        *c.surface.entry(key).or_insert(0) += 1;
         Ok(SessionPermit {
             budgets: self.clone(),
             source,
             decoy: decoy.to_owned(),
+            surface,
             _global: global,
         })
     }
@@ -165,6 +190,9 @@ impl Budgets {
 mod tests {
     use super::*;
 
+    const SURFACE: SocketAddr =
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)), 80);
+
     fn limits(global: usize, source: usize, decoy: usize) -> LimitsConfig {
         LimitsConfig {
             max_sessions: global,
@@ -180,27 +208,27 @@ mod tests {
         let a: IpAddr = "198.51.100.1".parse().expect("ip");
         let c: IpAddr = "198.51.100.2".parse().expect("ip");
         let p1 = b
-            .admit(b.try_global_slot().expect("slot"), a, "d1", None)
+            .admit(b.try_global_slot().expect("slot"), a, "d1", SURFACE, None)
             .expect("1");
         let _p2 = b
-            .admit(b.try_global_slot().expect("slot"), a, "d1", None)
+            .admit(b.try_global_slot().expect("slot"), a, "d1", SURFACE, None)
             .expect("2");
         assert_eq!(
-            b.admit(b.try_global_slot().expect("slot"), a, "d1", None)
+            b.admit(b.try_global_slot().expect("slot"), a, "d1", SURFACE, None)
                 .err(),
             Some(Refusal::PerSource)
         );
         let _p3 = b
-            .admit(b.try_global_slot().expect("slot"), c, "d1", None)
+            .admit(b.try_global_slot().expect("slot"), c, "d1", SURFACE, None)
             .expect("3");
         assert_eq!(
-            b.admit(b.try_global_slot().expect("slot"), c, "d1", None)
+            b.admit(b.try_global_slot().expect("slot"), c, "d1", SURFACE, None)
                 .err(),
             Some(Refusal::PerDecoy)
         );
         drop(p1);
         assert!(
-            b.admit(b.try_global_slot().expect("slot"), c, "d1", None)
+            b.admit(b.try_global_slot().expect("slot"), c, "d1", SURFACE, None)
                 .is_ok()
         );
     }
@@ -212,11 +240,41 @@ mod tests {
         let s = b.try_global_slot().expect("one");
         assert!(b.try_global_slot().is_none());
         let p = b
-            .admit(s, "192.0.2.1".parse().expect("ip"), "d", None)
+            .admit(s, "192.0.2.1".parse().expect("ip"), "d", SURFACE, None)
             .expect("p");
         assert_eq!(b.in_use(), 1);
         drop(p);
         assert_eq!(b.in_use(), 0);
         assert!(b.try_global_slot().is_some());
+    }
+
+    #[tokio::test]
+    async fn one_surface_cannot_take_the_whole_decoy() {
+        let b = Budgets::new(
+            &LimitsConfig {
+                max_sessions_per_surface: 100,
+                ..limits(100, 100, 8)
+            },
+            None,
+        );
+        let other = SocketAddr::new(SURFACE.ip(), 443);
+        let mut held = Vec::new();
+        for i in 0..6u8 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, i));
+            held.push(
+                b.admit(b.try_global_slot().expect("slot"), ip, "d", SURFACE, None)
+                    .expect("admitted"),
+            );
+        }
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 99));
+        assert_eq!(
+            b.admit(b.try_global_slot().expect("slot"), ip, "d", SURFACE, None)
+                .err(),
+            Some(Refusal::PerSurface)
+        );
+        assert!(
+            b.admit(b.try_global_slot().expect("slot"), ip, "d", other, None)
+                .is_ok()
+        );
     }
 }

@@ -246,10 +246,10 @@ impl Reconciler {
         for decoy in wanted {
             let id = decoy.id.to_string();
             let old = running.get(&id).cloned();
-            let same = match (&old, input_fingerprint(decoy, &self.catalog)) {
-                (Some(o), Ok(fp)) => o.fingerprint == fp,
-                _ => false,
-            };
+            let same = old.as_ref().is_some_and(|o| {
+                input_fingerprint(decoy, &self.catalog, &o.documents)
+                    .is_ok_and(|fp| o.fingerprint == fp)
+            });
             if same {
                 if let Some(o) = old {
                     report.unchanged.push(id.clone());
@@ -346,6 +346,21 @@ impl Reconciler {
         );
         *self.last.lock() = Some(report.clone());
         report
+    }
+
+    /// Running decoys whose inputs changed since they were built: persona, bundles or a
+    /// catalogue document their services read (re-digested from disk; cheap). A reconcile of
+    /// the same desired state rebuilds exactly these.
+    pub async fn stale(&self) -> Vec<String> {
+        let running = self.running.lock().await;
+        running
+            .iter()
+            .filter(|(_, d)| {
+                !input_fingerprint(&d.decoy, &self.catalog, &d.documents)
+                    .is_ok_and(|fp| fp == d.fingerprint)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// Stops every decoy (shutdown).

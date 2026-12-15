@@ -31,13 +31,14 @@ use serde_json::{Value, json};
 
 use crate::services::smtp::check_hostname;
 use crate::services::smtp::common::{
-    BridgeLimits, CapturedMessage, EventPump, MailAuth, MessageCapture, ObjectSlot, StartTls,
+    BridgeLimits, CapturedMessage, EventPump, MessageCapture, ObjectSlot, StartTls,
     SurfaceOverride, SurfaceTls, TlsRef, aborted_credential, anomaly_event, any_account_for,
     close_reason, count_request, credential_event, descriptor_text, file_event, implicit_handshake,
     jsonify, label, line_event, load_descriptor, lossy_capped, ntlm_factory, parse_descriptor,
     resolve_tls, split_command,
 };
 use crate::services::{DecoyContext, SessionCtx, SessionEnd};
+use crate::shared::auth::HoneyAuth;
 
 /// Descriptor kind of mailbox seeds (`rsh_proto_mailbox::StoreSeed` documents).
 pub const SEED_KIND: &str = "mailbox-seed";
@@ -248,7 +249,7 @@ pub struct MailboxInstance {
     profile: String,
     tls: SurfaceTls,
     ntlm: Option<Arc<dyn TokenExchangeFactory>>,
-    auth: Arc<MailAuth>,
+    auth: Arc<HoneyAuth>,
     store: Arc<MemoryStore>,
     bridge: BridgeLimits,
     warnings: Vec<String>,
@@ -336,7 +337,7 @@ impl MailboxInstance {
                 service.to_ascii_uppercase()
             ));
         }
-        let auth = Arc::new(MailAuth::new(ctx.auth.clone()));
+        let auth = Arc::new(ctx.auth.clone());
         let ntlm = ntlm_factory(
             ctx,
             desc.ntlm_persona.as_deref(),
@@ -638,7 +639,7 @@ impl MailboxSession {
                 decision,
             } => self.pump.push(credential_event(
                 ctx,
-                self.inst.auth.honey(),
+                &self.inst.auth,
                 service,
                 credential,
                 Some(decision),
@@ -651,7 +652,7 @@ impl MailboxSession {
                 if let Some(u) = username {
                     self.pump.push(credential_event(
                         ctx,
-                        self.inst.auth.honey(),
+                        &self.inst.auth,
                         service,
                         &aborted_credential(mechanism, u),
                         None,

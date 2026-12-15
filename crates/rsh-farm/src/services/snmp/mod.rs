@@ -31,7 +31,10 @@ use rsh_proto_snmp::{
 };
 use serde::Serialize;
 
-use crate::services::{DatagramIn, DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
+use crate::services::{
+    DatagramIn, DatagramOut, DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd,
+    TickCtx,
+};
 use crate::shared::auth::HoneyAuth;
 use datagram::{Aggregator, AggregatorStats, Driver, DriverStats, Engine, EventBuffer, Out, Step};
 use descriptor::{SnmpServiceDescriptor, load, parse_yaml, resolve_facts};
@@ -165,6 +168,11 @@ impl Engine for SnmpEngine {
 
     fn pending(&self) -> usize {
         self.agent.pending_responses()
+    }
+
+    fn flush(&mut self) -> Vec<SnmpEvent> {
+        self.agent.flush_summaries();
+        self.events.drain()
     }
 }
 
@@ -315,7 +323,7 @@ impl SnmpInstance {
             ));
         }
         for a in &desc.community_accounts {
-            if ctx.auth.known_password(SERVICE, a, None).is_none() {
+            if !ctx.auth.has_password(SERVICE, a, None) {
                 warnings.push(format!(
                     "community account {a:?} has no password for service snmp in the persona"
                 ));
@@ -338,7 +346,7 @@ impl SnmpInstance {
                     .to_bytes()
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
                     .unwrap_or_default();
-                if ctx.auth.known_password(SERVICE, &user, None).is_none() {
+                if !ctx.auth.has_password(SERVICE, &user, None) {
                     warnings.push(format!(
                         "v3 user {user:?} takes its key from the persona accounts but none has a password for service snmp: it can never authenticate"
                     ));
@@ -348,7 +356,7 @@ impl SnmpInstance {
         let delay = persona_max_delay_ms(&persona);
         if delay > desc.node.max_fold_delay_ms {
             warnings.push(format!(
-                "{what} delays answers up to {delay} ms, beyond node.max_fold_delay_ms ({} ms): later answers are never sent",
+                "{what} delays answers up to {delay} ms, beyond node.max_fold_delay_ms ({} ms): later answers leave with the next timer tick (another node session)",
                 desc.node.max_fold_delay_ms
             ));
         }
@@ -443,7 +451,7 @@ impl SnmpInstance {
             &self.env,
             &d.payload,
             &ctx,
-            |ev, ctx| self.mapper.items(ev, ctx),
+            |ev, emitter| self.mapper.items(ev, emitter),
             telemetry::summary_payload,
         )
         .await
@@ -465,6 +473,37 @@ impl ServiceInstance for SnmpInstance {
 
     fn datagram(self: Arc<Self>, d: DatagramIn, ctx: SessionCtx) -> BoxFuture<'static, Vec<Bytes>> {
         Box::pin(self.handle(d, ctx))
+    }
+
+    fn wants_tick(&self) -> bool {
+        true
+    }
+
+    fn tick(self: Arc<Self>, now: Duration, ctx: TickCtx) -> BoxFuture<'static, Vec<DatagramOut>> {
+        Box::pin(async move {
+            datagram::tick(
+                &self.driver,
+                &self.telemetry,
+                now,
+                &ctx,
+                |ev, emitter| self.mapper.items(ev, emitter),
+                telemetry::summary_payload,
+            )
+            .await
+        })
+    }
+
+    fn shutdown(self: Arc<Self>, ctx: TickCtx) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            datagram::shutdown(
+                &self.driver,
+                &self.telemetry,
+                &ctx,
+                |ev, emitter| self.mapper.items(ev, emitter),
+                telemetry::summary_payload,
+            )
+            .await;
+        })
     }
 }
 

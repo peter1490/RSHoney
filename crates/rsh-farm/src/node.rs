@@ -7,6 +7,7 @@
 //! endpoint. [`NodeHandle::shutdown`] drains: it stops accepting, lets sessions finish until
 //! `limits.drain_deadline_ms`, cancels what is left, then flushes the bus.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,17 +38,22 @@ use tokio_util::task::TaskTracker;
 use crate::budget::{Budgets, Refusal as BudgetRefusal};
 use crate::catalog::Catalog;
 use crate::config::{BusKind, NodeConfig, OverBudget, RecorderSink, StateKind};
+use crate::datagram::{InFlight, InFlightRefusal};
+use crate::decoy::BuiltDecoy;
 use crate::desired::{DesiredStateManager, PollOutcome, StateSource, Verified, trusted_keys};
 use crate::error::FarmError;
 use crate::events::BusEventSink;
 use crate::frontend::socket::SocketFrontend;
 use crate::frontend::{Accepted, Datagram, Endpoint, Frontend, Inbound};
 use crate::metrics::{DecoyCounter, Metrics};
+use crate::objects::{ObjectUploader, SpoolingObjectSink, StoreUploader, s3_store};
 use crate::ops::{self, OpsSource};
 use crate::reconcile::{ReconcileReport, Reconciler, node_entry, node_stopped};
+use crate::refusals::{RefusalNotice, RefusalReporter, RefusedBy};
 use crate::safety::Safety;
+use crate::sequence::EventSequencer;
 use crate::services::registry::Registry;
-use crate::services::{Service, SharedDeps};
+use crate::services::{Service, ServiceInstance, SharedDeps, TickCtx};
 use crate::session::Pipeline;
 use crate::shared::handlers::ScriptHandlers;
 use crate::shared::honeytokens::NodeHoneytokens;
@@ -62,6 +68,8 @@ const SAFETY_INTERVAL: Duration = Duration::from_secs(1);
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// Time given to the bus publisher to flush at shutdown.
 const FLUSH_GRACE: Duration = Duration::from_secs(5);
+/// Time given to the shutdown hooks and the last aggregate sessions, beyond the tick timeout.
+const FINISH_GRACE: Duration = Duration::from_secs(30);
 
 /// Overrides for embedding and tests. Everything left `None` comes from the configuration.
 pub struct NodeOptions {
@@ -73,6 +81,9 @@ pub struct NodeOptions {
     pub kv: Option<Arc<dyn KvStore>>,
     /// Recorder object sink (instead of `recorder.sink`).
     pub object_sink: Option<Arc<dyn ObjectSink>>,
+    /// Uploader behind the spool of `recorder.sink.kind: s3` (instead of the S3 client built
+    /// from the configuration; tests use rsh-store's in-memory double).
+    pub object_uploader: Option<Arc<dyn ObjectUploader>>,
     /// Frontend (instead of plain sockets).
     pub frontend: Option<Arc<dyn Frontend>>,
     /// Desired-state sources (instead of `desired_state.file` / `url`).
@@ -97,6 +108,7 @@ impl NodeOptions {
             publisher: None,
             kv: None,
             object_sink: None,
+            object_uploader: None,
             frontend: None,
             sources: None,
             services: Vec::new(),
@@ -169,11 +181,14 @@ pub struct ShutdownReport {
 
 struct Inner {
     config: Arc<NodeConfig>,
+    env: Arc<dyn Env>,
     metrics: Arc<Metrics>,
     publisher: Arc<SpoolingPublisher>,
+    sequencer: Arc<EventSequencer>,
     memory_bus: Option<MemoryBus>,
     recorder: Arc<Recorder>,
     object_sink: Arc<dyn ObjectSink>,
+    spooling_objects: Option<Arc<SpoolingObjectSink>>,
     pipeline: Arc<Pipeline>,
     reconciler: Arc<Reconciler>,
     frontend: Arc<dyn Frontend>,
@@ -187,8 +202,20 @@ struct Inner {
     sessions: CancellationToken,
     tracker: TaskTracker,
     datagram_slots: Arc<Semaphore>,
+    inflight: Arc<InFlight>,
+    refusals: RefusalReporter,
+    stop_ticks: CancellationToken,
     applied: AtomicBool,
     state: Mutex<Option<Arc<DesiredState>>>,
+}
+
+/// An instance the tick loop knows: its decoy (latest version holding it), its routes and
+/// its timer context.
+struct Ticked {
+    instance: Arc<dyn ServiceInstance>,
+    decoy: Arc<BuiltDecoy>,
+    routes: Vec<usize>,
+    ctx: Option<TickCtx>,
 }
 
 /// The farm node.
@@ -199,6 +226,7 @@ pub struct Node;
 pub struct NodeHandle {
     inner: Arc<Inner>,
     tasks: Vec<JoinHandle<()>>,
+    ticks: Option<JoinHandle<()>>,
     ops_addr: Option<SocketAddr>,
 }
 
@@ -341,14 +369,22 @@ impl Node {
             .await
             .map_err(|e| FarmError::Bus(e.to_string()))?,
         );
+        let sequencer = Arc::new(EventSequencer::open(
+            config.node.state_dir.as_deref(),
+            env.as_ref(),
+            metrics.clone(),
+        ));
         let sink: Arc<dyn EventSink> = Arc::new(BusEventSink::new(
             publisher.clone(),
             config.bus.subject_prefix.clone(),
             config.bus.redact_secrets,
             metrics.clone(),
+            config.producer_id(),
+            sequencer.clone(),
         ));
 
         // Recording.
+        let mut spooling_objects = None;
         let object_sink: Arc<dyn ObjectSink> = match options.object_sink.clone() {
             Some(s) => s,
             None => match &config.recorder.sink {
@@ -358,6 +394,26 @@ impl Node {
                         .await
                         .map_err(|e| FarmError::Recorder(e.to_string()))?,
                 ),
+                RecorderSink::S3(s3) => {
+                    let uploader: Arc<dyn ObjectUploader> = match options.object_uploader.clone() {
+                        Some(u) => u,
+                        None => {
+                            let lookup = |k: &str| std::env::var(k).ok();
+                            Arc::new(StoreUploader::new(
+                                s3_store(s3, env.clone(), &lookup)?,
+                                s3.expirable,
+                            ))
+                        }
+                    };
+                    let sink = SpoolingObjectSink::open(
+                        s3.spool.clone(),
+                        uploader,
+                        metrics.clone(),
+                        env.clone(),
+                    )?;
+                    spooling_objects = Some(sink.clone());
+                    sink
+                }
             },
         };
         let gate = TwinGate::new();
@@ -478,12 +534,18 @@ impl Node {
         let inner = Arc::new(Inner {
             budgets: RwLock::new(Budgets::new(&config.limits, None)),
             datagram_slots: Arc::new(Semaphore::new(config.limits.max_datagrams_in_flight.max(1))),
+            inflight: InFlight::new(&config.limits.datagram),
+            refusals: RefusalReporter::new(config.limits.refusal_events.clone(), env.monotonic()),
+            stop_ticks: CancellationToken::new(),
             config: config.clone(),
+            env: env.clone(),
             metrics,
             publisher,
+            sequencer,
             memory_bus,
             recorder,
             object_sink,
+            spooling_objects,
             pipeline,
             reconciler,
             frontend: frontend.clone(),
@@ -521,6 +583,14 @@ impl Node {
             let i = inner.clone();
             tasks.push(tokio::spawn(async move { i.dispatch(rx).await }));
         }
+        if let Some(rx) = frontend.take_datagrams() {
+            let i = inner.clone();
+            tasks.push(tokio::spawn(async move { i.dispatch(rx).await }));
+        }
+        let ticks = {
+            let i = inner.clone();
+            Some(tokio::spawn(async move { i.tick_loop().await }))
+        };
         {
             let i = inner.clone();
             tasks.push(tokio::spawn(async move { i.poll_loop().await }));
@@ -550,6 +620,7 @@ impl Node {
         Ok(NodeHandle {
             inner,
             tasks,
+            ticks,
             ops_addr,
         })
     }
@@ -578,14 +649,32 @@ impl Inner {
         report
     }
 
+    /// Reconciles the current desired state again when a running decoy's inputs changed on
+    /// disk (persona, bundle, or a catalogue document its services read). Returns the report
+    /// when something was rebuilt.
+    async fn reload(&self) -> Option<ReconcileReport> {
+        let stale = self.reconciler.stale().await;
+        if stale.is_empty() {
+            return None;
+        }
+        let state = self.state.lock().clone()?;
+        tracing::info!(decoys = ?stale, "catalogue documents changed; rebuilding");
+        let issues = self.desired.lock().await.issues(&state);
+        let report = self.reconciler.apply(&state, &issues).await;
+        self.safety.sync(&self.reconciler.table());
+        Some(report)
+    }
+
     async fn poll(&self) -> Result<Option<ReconcileReport>, FarmError> {
         let outcome = { self.desired.lock().await.poll().await };
         match outcome {
             Ok(PollOutcome::New(v)) => Ok(Some(self.apply(&v).await)),
-            Ok(PollOutcome::Unchanged) => Ok(None),
+            Ok(PollOutcome::Unchanged) => Ok(self.reload().await),
             Err(e) => {
                 match &e {
-                    FarmError::Signature(_) | FarmError::DesiredState(_) => {
+                    FarmError::Signature(_)
+                    | FarmError::DesiredState(_)
+                    | FarmError::NodeToken(_) => {
                         Metrics::inc(&self.metrics.desired_state_refused);
                     }
                     _ => Metrics::inc(&self.metrics.desired_state_unreachable),
@@ -630,6 +719,9 @@ impl Inner {
         let Ok(mut usr1) = signal(SignalKind::user_defined1()) else {
             return;
         };
+        let Ok(mut hup) = signal(SignalKind::hangup()) else {
+            return;
+        };
         loop {
             tokio::select! {
                 s = usr1.recv() => {
@@ -637,6 +729,11 @@ impl Inner {
                     tracing::warn!("SIGUSR1: node kill switch engaged");
                     self.safety.kill_from_signal("SIGUSR1");
                     self.safety.sync(&self.reconciler.table());
+                }
+                s = hup.recv() => {
+                    if s.is_none() { return; }
+                    tracing::info!("SIGHUP: reloading changed catalogue documents");
+                    let _ = self.reload().await;
                 }
                 () = self.stop_loops.cancelled() => return,
             }
@@ -694,7 +791,13 @@ impl Inner {
             self.refuse(accepted);
             return;
         };
-        match budgets.admit(slot, accepted.peer.ip(), &decoy.id, decoy.session_cap) {
+        match budgets.admit(
+            slot,
+            accepted.peer.ip(),
+            &decoy.id,
+            accepted.endpoint.addr,
+            decoy.session_cap,
+        ) {
             Ok(permit) => {
                 let pipeline = self.pipeline.clone();
                 self.tracker.spawn(async move {
@@ -702,12 +805,24 @@ impl Inner {
                 });
             }
             Err(r) => {
-                match r {
-                    BudgetRefusal::PerSource => Metrics::inc(&self.metrics.refused_per_source),
-                    BudgetRefusal::PerDecoy => Metrics::inc(&self.metrics.refused_per_decoy),
-                }
+                let by = match r {
+                    BudgetRefusal::PerSource => {
+                        Metrics::inc(&self.metrics.refused_per_source);
+                        RefusedBy::StreamPerSource
+                    }
+                    BudgetRefusal::PerDecoy => {
+                        Metrics::inc(&self.metrics.refused_per_decoy);
+                        RefusedBy::StreamPerDecoy
+                    }
+                    BudgetRefusal::PerSurface => {
+                        Metrics::inc(&self.metrics.refused_per_surface);
+                        RefusedBy::StreamPerSurface
+                    }
+                };
                 self.metrics.decoy(&decoy.id, DecoyCounter::Refused);
+                let peer = accepted.peer;
                 self.refuse(accepted);
+                self.note_refusal(&decoy, index, peer, rsh_base::Transport::Tcp, by);
             }
         }
     }
@@ -722,15 +837,245 @@ impl Inner {
             Metrics::inc(&self.metrics.refused_killed);
             return;
         }
+        let udp = rsh_base::Transport::Udp;
         let Ok(slot) = self.datagram_slots.clone().try_acquire_owned() else {
-            Metrics::inc(&self.metrics.refused_per_decoy);
+            Metrics::inc(&self.metrics.refused_datagram_budget);
+            self.note_refusal(&decoy, index, datagram.peer, udp, RefusedBy::DatagramNode);
             return;
         };
+        let permit =
+            match self
+                .inflight
+                .admit(&decoy.id, datagram.endpoint.addr, datagram.peer.ip())
+            {
+                Ok(p) => p,
+                Err(InFlightRefusal::Surface) => {
+                    Metrics::inc(&self.metrics.refused_datagram_surface);
+                    self.note_refusal(
+                        &decoy,
+                        index,
+                        datagram.peer,
+                        udp,
+                        RefusedBy::DatagramSurface,
+                    );
+                    return;
+                }
+                Err(InFlightRefusal::Source) => {
+                    Metrics::inc(&self.metrics.refused_datagram_source);
+                    self.note_refusal(&decoy, index, datagram.peer, udp, RefusedBy::DatagramSource);
+                    return;
+                }
+            };
         let pipeline = self.pipeline.clone();
         self.tracker.spawn(async move {
             pipeline.run_datagram(datagram, decoy, index).await;
+            drop(permit);
             drop(slot);
         });
+    }
+
+    /// Notes a refusal by a budget; emits the events the reporter lets through (in the
+    /// background: the caller is on the accept or datagram path).
+    fn note_refusal(
+        self: &Arc<Self>,
+        decoy: &Arc<BuiltDecoy>,
+        route: usize,
+        peer: SocketAddr,
+        transport: rsh_base::Transport,
+        by: RefusedBy,
+    ) {
+        let notices =
+            self.refusals
+                .refused(self.env.monotonic(), decoy, route, peer, transport, by);
+        if notices.is_empty() {
+            return;
+        }
+        let this = self.clone();
+        self.tracker.spawn(async move {
+            for n in notices {
+                this.emit_refusal(&n).await;
+            }
+        });
+    }
+
+    async fn emit_refusal(&self, n: &RefusalNotice) {
+        if let Some((emitter, event)) = self.pipeline.refusal_event(n) {
+            emitter.emit(event).await;
+            Metrics::inc(&self.metrics.budget_refusal_events);
+        }
+    }
+
+    /// Emits the summaries of refusal windows that are over (all of them when `all`).
+    async fn report_refusals(&self, all: bool) {
+        for n in self.refusals.due(self.env.monotonic(), all) {
+            self.emit_refusal(&n).await;
+        }
+    }
+
+    /// The instances of the routing table, deduplicated, with their decoy and routes.
+    fn instances(&self) -> HashMap<usize, Ticked> {
+        let table = self.reconciler.table();
+        let mut out: HashMap<usize, Ticked> = HashMap::new();
+        for decoy in table.decoys().values() {
+            for (i, route) in decoy.routes.iter().enumerate() {
+                let key = Arc::as_ptr(&route.instance).cast::<()>() as usize;
+                out.entry(key)
+                    .or_insert_with(|| Ticked {
+                        instance: route.instance.clone(),
+                        decoy: decoy.clone(),
+                        routes: Vec::new(),
+                        ctx: None,
+                    })
+                    .routes
+                    .push(i);
+            }
+        }
+        out
+    }
+
+    fn tick_ctx(&self, t: &Ticked) -> Option<TickCtx> {
+        let first = *t.routes.first()?;
+        Some(TickCtx {
+            decoy_id: t.decoy.id.clone(),
+            locals: t
+                .routes
+                .iter()
+                .filter_map(|r| t.decoy.routes.get(*r).map(|r| r.endpoint.addr))
+                .collect(),
+            emitter: self.pipeline.timer_emitter(&t.decoy, first)?,
+            cancel: t.decoy.session_token(),
+            env: self.pipeline_env(),
+            metrics: self.metrics.clone(),
+        })
+    }
+
+    fn pipeline_env(&self) -> Arc<dyn Env> {
+        self.env.clone()
+    }
+
+    /// Calls the shutdown hook of `t`, bounded by the tick timeout, isolated from panics.
+    async fn shutdown_instance(&self, t: Ticked) {
+        let ctx = match t.ctx.clone() {
+            Some(c) => Some(c),
+            None => self.tick_ctx(&t),
+        };
+        let Some(ctx) = ctx else {
+            return;
+        };
+        let limit = Duration::from_millis(self.config.limits.datagram.tick_timeout_ms.max(1));
+        let emitter = ctx.emitter.clone();
+        let task = tokio::spawn(t.instance.shutdown(ctx));
+        match tokio::time::timeout(limit, task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if e.is_panic() {
+                    Metrics::inc(&self.metrics.tick_panics);
+                }
+            }
+            Err(_) => Metrics::inc(&self.metrics.tick_timeouts),
+        }
+        emitter.flush_dropped().await;
+    }
+
+    /// Drives the timer hooks: every `limits.datagram.tick_interval_ms`, ticks the instances
+    /// that ask for it (never two ticks of one instance at once), sends what they return
+    /// through the guard, calls the shutdown hook of instances that left the routing table,
+    /// and closes due aggregate sessions. On stop, calls every remaining shutdown hook and
+    /// closes every aggregate session.
+    async fn tick_loop(self: Arc<Self>) {
+        let limits = self.config.limits.datagram.clone();
+        let every = Duration::from_millis(limits.tick_interval_ms.max(1));
+        let limit = Duration::from_millis(limits.tick_timeout_ms.max(1));
+        let mut known: HashMap<usize, Ticked> = HashMap::new();
+        loop {
+            let stopped = tokio::select! {
+                () = tokio::time::sleep(every) => false,
+                () = self.stop_ticks.cancelled() => true,
+            };
+            let current = self.instances();
+            let gone: Vec<usize> = known
+                .keys()
+                .filter(|k| !current.contains_key(k))
+                .copied()
+                .collect();
+            for k in gone {
+                if let Some(t) = known.remove(&k) {
+                    self.shutdown_instance(t).await;
+                }
+            }
+            for (k, mut t) in current {
+                match known.get_mut(&k) {
+                    Some(old) => {
+                        old.decoy = t.decoy;
+                        old.routes = std::mem::take(&mut t.routes);
+                    }
+                    None => {
+                        t.ctx = self.tick_ctx(&t);
+                        known.insert(k, t);
+                    }
+                }
+            }
+            if stopped {
+                for (_, t) in known.drain() {
+                    self.shutdown_instance(t).await;
+                }
+                self.pipeline.datagram_housekeeping(true).await;
+                self.report_refusals(true).await;
+                return;
+            }
+            let now = self.env.monotonic();
+            let mut set = tokio::task::JoinSet::new();
+            for (k, t) in &known {
+                if !t.instance.wants_tick()
+                    || t.decoy.killed().is_some()
+                    || self.safety.decoy_killed(&t.decoy.id).is_some()
+                {
+                    continue;
+                }
+                let Some(ctx) = t.ctx.clone() else { continue };
+                let instance = t.instance.clone();
+                let key = *k;
+                set.spawn(async move { (key, instance.tick(now, ctx).await) });
+                Metrics::inc(&self.metrics.ticks);
+            }
+            let deadline = tokio::time::Instant::now() + limit;
+            loop {
+                let next = tokio::select! {
+                    r = set.join_next() => r,
+                    () = tokio::time::sleep_until(deadline) => {
+                        let left = u64::try_from(set.len()).unwrap_or(u64::MAX);
+                        self.metrics.tick_timeouts.fetch_add(left, Ordering::Relaxed);
+                        set.abort_all();
+                        break;
+                    }
+                };
+                match next {
+                    None => break,
+                    Some(Ok((key, outs))) => {
+                        if outs.is_empty() {
+                            continue;
+                        }
+                        if let Some(t) = known.get(&key) {
+                            self.pipeline
+                                .send_unsolicited(&t.decoy, &t.routes, outs)
+                                .await;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        if e.is_panic() {
+                            Metrics::inc(&self.metrics.tick_panics);
+                        }
+                    }
+                }
+            }
+            for t in known.values() {
+                if let Some(ctx) = &t.ctx {
+                    ctx.emitter.report_dropped().await;
+                }
+            }
+            self.pipeline.datagram_housekeeping(false).await;
+            self.report_refusals(false).await;
+        }
     }
 
     fn gauges(&self) -> Vec<(String, String, f64)> {
@@ -887,6 +1232,14 @@ impl NodeHandle {
         self.inner.poll().await
     }
 
+    /// Rebuilds the running decoys whose inputs changed on disk (persona, bundle, or a
+    /// catalogue document their services read), keeping the current desired state. Also done
+    /// at every desired-state poll that finds no new generation, and on `SIGHUP`. Returns the
+    /// report when something was rebuilt.
+    pub async fn reload(&self) -> Option<ReconcileReport> {
+        self.inner.reload().await
+    }
+
     /// Kill switches.
     pub fn safety(&self) -> &Arc<Safety> {
         &self.inner.safety
@@ -908,6 +1261,11 @@ impl NodeHandle {
         &self.inner.object_sink
     }
 
+    /// The object spool, when `recorder.sink.kind` is `s3`.
+    pub fn object_spool(&self) -> Option<&Arc<SpoolingObjectSink>> {
+        self.inner.spooling_objects.as_ref()
+    }
+
     /// The event publisher (health).
     pub fn publisher(&self) -> &Arc<SpoolingPublisher> {
         &self.inner.publisher
@@ -921,6 +1279,14 @@ impl NodeHandle {
     /// The twin manager, when twins are configured.
     pub fn twins(&self) -> Option<&Arc<TwinManager>> {
         self.inner.twins.as_ref()
+    }
+
+    /// The datagram guard's and aggregation's sizes (memory bounds).
+    pub fn datagram_state(&self) -> (crate::datagram::GuardStats, crate::datagram::TelemetryStats) {
+        (
+            self.inner.pipeline.guard().stats(),
+            self.inner.pipeline.datagram_telemetry(),
+        )
     }
 
     /// Sessions currently running.
@@ -951,6 +1317,15 @@ impl NodeHandle {
             let _ = tokio::time::timeout(CANCEL_GRACE, inner.tracker.wait()).await;
             left
         };
+        // Service shutdown hooks and the last aggregate sessions, before the decoys stop
+        // and the bus flushes.
+        inner.stop_ticks.cancel();
+        if let Some(t) = self.ticks {
+            let grace = Duration::from_millis(inner.config.limits.datagram.tick_timeout_ms)
+                .saturating_mul(2)
+                .saturating_add(FINISH_GRACE);
+            let _ = tokio::time::timeout(grace, t).await;
+        }
         inner.reconciler.stop_all().await;
         inner.stop_loops.cancel();
         for t in self.tasks {
@@ -959,6 +1334,11 @@ impl NodeHandle {
         if let Some(t) = &inner.twins {
             t.shutdown().await;
         }
+        if let Some(o) = &inner.spooling_objects {
+            o.shutdown(FLUSH_GRACE).await;
+        }
+        // Every event is numbered by now: a clean restart continues from here.
+        inner.sequencer.close();
         if let Err(e) = inner.publisher.shutdown(FLUSH_GRACE).await {
             tracing::warn!(error = %e, "event publisher did not flush");
         }

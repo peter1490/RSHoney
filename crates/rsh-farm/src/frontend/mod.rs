@@ -10,7 +10,9 @@
 //!
 //! Back-pressure: the inbound channel is bounded. When the node stops taking items (its
 //! global session budget is exhausted), stream frontends stop accepting and the kernel (or
-//! netstack) backlog absorbs the excess; datagrams are dropped and counted.
+//! netstack) backlog absorbs the excess. Datagrams travel on a channel of their own
+//! ([`Frontend::take_datagrams`]) that the node drains without waiting; what does not fit is
+//! dropped and counted.
 
 pub mod channel;
 pub mod socket;
@@ -158,6 +160,12 @@ pub trait Frontend: Send + Sync + 'static {
     fn bound(&self) -> Vec<(Endpoint, SocketAddr)>;
     /// The inbound channel (taken once, by the node).
     fn take_inbound(&self) -> Option<mpsc::Receiver<Inbound>>;
+    /// A separate channel for datagrams (taken once, by the node), so that stream
+    /// back-pressure (the node waiting for a session slot) never delays or drops datagrams.
+    /// Frontends without one deliver datagrams on the inbound channel.
+    fn take_datagrams(&self) -> Option<mpsc::Receiver<Inbound>> {
+        None
+    }
     /// Counters.
     fn counters(&self) -> FrontendCounters;
     /// Closes every endpoint.

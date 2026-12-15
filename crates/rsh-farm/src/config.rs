@@ -108,6 +108,11 @@ pub struct DesiredStateConfig {
     /// CA certificates (PEM) for the control plane. Default: the Mozilla root set.
     #[serde(default)]
     pub ca_file: Option<PathBuf>,
+    /// File holding this node's token for the control plane (required with `url`): sent as
+    /// `Authorization: Bearer <token>` on every pull, re-read at each pull so that it can be
+    /// rotated in place. Never logged, never in an event or in `--check` output.
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
     /// Interval between pulls or file re-reads.
     #[serde(default = "d_poll")]
     pub poll_interval_ms: u64,
@@ -128,6 +133,7 @@ impl Default for DesiredStateConfig {
             file: None,
             url: None,
             ca_file: None,
+            token_file: None,
             poll_interval_ms: d_poll(),
             timeout_ms: d_pull_timeout(),
             max_document_bytes: d_max_doc(),
@@ -291,6 +297,10 @@ pub struct FrontendConfig {
     /// Largest datagram read.
     #[serde(default = "d_max_datagram")]
     pub max_datagram_bytes: usize,
+    /// Datagrams waiting for the node, per frontend (a queue of their own, separate from
+    /// `accept_queue`); beyond, dropped and counted.
+    #[serde(default = "d_datagram_queue")]
+    pub datagram_queue: usize,
 }
 
 impl Default for FrontendConfig {
@@ -301,8 +311,13 @@ impl Default for FrontendConfig {
             ephemeral_ports: false,
             accept_queue: d_accept_queue(),
             max_datagram_bytes: d_max_datagram(),
+            datagram_queue: d_datagram_queue(),
         }
     }
+}
+
+fn d_datagram_queue() -> usize {
+    1024
 }
 
 fn d_accept_queue() -> usize {
@@ -343,9 +358,58 @@ pub struct LimitsConfig {
     /// Over-budget connections: close them (`close`) or reset them (`reset`).
     #[serde(default)]
     pub over_budget: OverBudget,
-    /// Datagrams handled concurrently.
+    /// Datagrams handled concurrently, all surfaces together. Datagrams have their own
+    /// budget: they never take a stream session slot, and streams never take theirs.
     #[serde(default = "d_datagrams")]
     pub max_datagrams_in_flight: usize,
+    /// Concurrent stream sessions on one surface (decoy address and port), so that a flood of
+    /// connections that never finish on one surface leaves room for the decoy's others.
+    #[serde(default = "d_per_surface")]
+    pub max_sessions_per_surface: usize,
+    /// The datagram path: per-surface and per-source budgets, service timers, the reflection
+    /// and amplification guard, and the aggregation of the node's own datagram events.
+    #[serde(default)]
+    pub datagram: DatagramLimits,
+    /// Events reporting sessions and datagrams refused by a budget: rate-limited per source.
+    #[serde(default)]
+    pub refusal_events: RefusalEventLimits,
+}
+
+/// How refusals by a budget are reported (`rshoney.anomaly`, code `budget_refused`). Every
+/// refusal is counted in the metrics; events are limited to the first refusal of a source in
+/// a window plus one summary of that window, and by a node-wide token bucket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RefusalEventLimits {
+    /// Window length in milliseconds, counted from a source's first refusal.
+    pub window_ms: u64,
+    /// Sources with an open window; beyond, refusals are only counted.
+    pub max_sources: usize,
+    /// Events at once (token bucket burst), all sources together.
+    pub burst: u32,
+    /// Sustained events per second, all sources together.
+    pub per_sec: u32,
+}
+
+impl Default for RefusalEventLimits {
+    fn default() -> Self {
+        Self {
+            window_ms: 60_000,
+            max_sources: 4_096,
+            burst: 20,
+            per_sec: 5,
+        }
+    }
+}
+
+impl RefusalEventLimits {
+    /// Refuses settings that cannot work.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.window_ms == 0 || self.max_sources == 0 {
+            return Err("limits.refusal_events: window_ms and max_sources must be positive".into());
+        }
+        Ok(())
+    }
 }
 
 impl Default for LimitsConfig {
@@ -358,6 +422,9 @@ impl Default for LimitsConfig {
             drain_deadline_ms: d_drain_ms(),
             over_budget: OverBudget::Reset,
             max_datagrams_in_flight: d_datagrams(),
+            max_sessions_per_surface: d_per_surface(),
+            datagram: DatagramLimits::default(),
+            refusal_events: RefusalEventLimits::default(),
         }
     }
 }
@@ -379,6 +446,125 @@ fn d_drain_ms() -> u64 {
 }
 fn d_datagrams() -> usize {
     256
+}
+fn d_per_surface() -> usize {
+    256
+}
+
+/// The datagram path (`limits.datagram`). Host protection bounds, not persona.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DatagramLimits {
+    /// Datagrams handled at once on one surface (decoy address and port).
+    pub max_in_flight_per_surface: usize,
+    /// Datagrams handled at once from one source address.
+    pub max_in_flight_per_source: usize,
+    /// Interval, in milliseconds, at which the node calls the timer hook
+    /// (`ServiceInstance::tick`) of instances that ask for it.
+    pub tick_interval_ms: u64,
+    /// Longest one instance's tick may run, in milliseconds; a slower tick is abandoned and
+    /// counted.
+    pub tick_timeout_ms: u64,
+    /// Datagrams one instance may send per tick; beyond, dropped and counted.
+    pub max_sends_per_tick: usize,
+    /// How long, in milliseconds, after its last datagram to an instance a peer may still
+    /// be sent unsolicited datagrams by that instance (and is remembered by the
+    /// amplification guard).
+    pub peer_window_ms: u64,
+    /// Source addresses the guard remembers; the one admitted longest ago is forgotten first.
+    pub max_peers: usize,
+    /// (decoy address, peer address and port) pairs remembered per source address.
+    pub max_pairs_per_peer: usize,
+    /// Bytes sent to a source address, replies and timer sends together, stay within
+    /// `amplification_allowance_bytes + amplification_ratio × bytes received from it` while
+    /// it is remembered. Sends over the line are dropped and counted.
+    pub amplification_ratio: f64,
+    /// See `amplification_ratio`.
+    pub amplification_allowance_bytes: u64,
+    /// The node's own per-datagram `connection` events.
+    pub events: DatagramEventLimits,
+}
+
+impl Default for DatagramLimits {
+    fn default() -> Self {
+        Self {
+            max_in_flight_per_surface: 128,
+            max_in_flight_per_source: 16,
+            tick_interval_ms: 100,
+            tick_timeout_ms: 1_000,
+            max_sends_per_tick: 256,
+            peer_window_ms: 120_000,
+            max_peers: 16_384,
+            max_pairs_per_peer: 8,
+            amplification_ratio: 12.0,
+            amplification_allowance_bytes: 4_096,
+            events: DatagramEventLimits::default(),
+        }
+    }
+}
+
+impl DatagramLimits {
+    /// Refuses settings that cannot work.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_in_flight_per_surface == 0
+            || self.max_in_flight_per_source == 0
+            || self.tick_interval_ms == 0
+            || self.tick_timeout_ms == 0
+            || self.peer_window_ms == 0
+            || self.max_peers == 0
+            || self.max_pairs_per_peer == 0
+        {
+            return Err("limits.datagram: in-flight caps, tick interval and timeout, peer window, max_peers and max_pairs_per_peer must be positive".into());
+        }
+        if !self.amplification_ratio.is_finite() || self.amplification_ratio < 0.0 {
+            return Err("limits.datagram.amplification_ratio must be a finite number >= 0".into());
+        }
+        self.events.validate()
+    }
+}
+
+/// Aggregation of the node's own datagram events (`limits.datagram.events`): each datagram
+/// used to be a session with an open and a close event of its own. Within a window, a
+/// source's first `full_per_source` datagrams still are (while the global budget allows);
+/// later ones join one aggregate session per source and surface, recorded together and
+/// closed by one summary; and when the budget is spent, one overflow session per surface.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DatagramEventLimits {
+    /// Window length in milliseconds, counted from a source's first datagram on a surface.
+    pub window_ms: u64,
+    /// Datagrams per source, surface and window that get a session and events of their own.
+    pub full_per_source: u32,
+    /// Sources with an open window; the oldest window is closed early to make room.
+    pub max_sources: usize,
+    /// Sessions opened at once (token bucket burst), all sources together.
+    pub burst: u32,
+    /// Sustained sessions per second, all sources together.
+    pub per_sec: u32,
+}
+
+impl Default for DatagramEventLimits {
+    fn default() -> Self {
+        Self {
+            window_ms: 60_000,
+            full_per_source: 16,
+            max_sources: 1_024,
+            burst: 200,
+            per_sec: 50,
+        }
+    }
+}
+
+impl DatagramEventLimits {
+    /// Refuses settings that cannot work.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.window_ms == 0 || self.max_sources == 0 || self.burst == 0 {
+            return Err(
+                "limits.datagram.events: window_ms, max_sources and burst must be positive".into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// What happens to a connection over budget.
@@ -480,6 +666,9 @@ pub enum RecorderSink {
         #[serde(default)]
         fsync: bool,
     },
+    /// An S3-compatible object store, behind a bounded local spool
+    /// ([`crate::objects::SpoolingObjectSink`]).
+    S3(Box<crate::objects::S3SinkConfig>),
 }
 
 /// Per-actor state.
@@ -797,6 +986,10 @@ impl NodeConfig {
                     self.desired_state.ca_file = Some(PathBuf::from(v));
                     true
                 }
+                "RSH_DESIRED_STATE_TOKEN_FILE" => {
+                    self.desired_state.token_file = Some(PathBuf::from(v));
+                    true
+                }
                 "RSH_METRICS_LISTEN" => {
                     let addr: SocketAddr = v
                         .parse()
@@ -825,13 +1018,29 @@ impl NodeConfig {
                     nats_password = true;
                     true
                 }
-                "RSH_S3_ENDPOINT"
-                | "RSH_S3_REGION"
-                | "RSH_S3_ACCESS_KEY_ID"
-                | "RSH_S3_SECRET_ACCESS_KEY" => {
-                    notes.push(format!(
-                        "{k} is set but the farm node has no object-store client yet; recordings go to recorder.sink"
-                    ));
+                "RSH_S3_ENDPOINT" | "RSH_S3_REGION" => match &mut self.recorder.sink {
+                    RecorderSink::S3(s3) => {
+                        if k == "RSH_S3_ENDPOINT" {
+                            s3.endpoint.clone_from(&v);
+                        } else {
+                            s3.region.clone_from(&v);
+                        }
+                        true
+                    }
+                    _ => {
+                        notes.push(format!(
+                            "{k} is set but recorder.sink is not s3; recordings go to recorder.sink"
+                        ));
+                        false
+                    }
+                },
+                "RSH_S3_ACCESS_KEY_ID" | "RSH_S3_SECRET_ACCESS_KEY" => {
+                    if !matches!(self.recorder.sink, RecorderSink::S3(_)) {
+                        notes.push(format!(
+                            "{k} is set but recorder.sink is not s3; recordings go to recorder.sink"
+                        ));
+                    }
+                    // Read at start by the s3 sink when no credential file is configured.
                     false
                 }
                 _ => false,
@@ -879,6 +1088,12 @@ impl NodeConfig {
         {
             return bad("desired_state.url must be https://".into());
         }
+        if self.desired_state.url.is_some() && self.desired_state.token_file.is_none() {
+            return bad(
+                "desired_state.url needs desired_state.token_file (this node's control-plane token)"
+                    .into(),
+            );
+        }
         if self.desired_state.trusted_keys.is_empty() {
             return bad("desired_state.trusted_keys: at least one pinned key is required".into());
         }
@@ -891,10 +1106,19 @@ impl NodeConfig {
             || l.max_sessions_per_decoy == 0
             || l.max_session_ms == 0
             || l.max_datagrams_in_flight == 0
+            || l.max_sessions_per_surface == 0
         {
             return bad("limits must be positive".into());
         }
-        if self.frontend.accept_queue == 0 || self.frontend.max_datagram_bytes == 0 {
+        l.datagram.validate().map_err(FarmError::Config)?;
+        l.refusal_events.validate().map_err(FarmError::Config)?;
+        if let RecorderSink::S3(s3) = &self.recorder.sink {
+            s3.validate().map_err(FarmError::Config)?;
+        }
+        if self.frontend.accept_queue == 0
+            || self.frontend.max_datagram_bytes == 0
+            || self.frontend.datagram_queue == 0
+        {
             return bad("frontend queue sizes must be positive".into());
         }
         if self.bus.kind == BusKind::Nats && self.bus.nats.is_none() {
@@ -956,9 +1180,29 @@ impl NodeConfig {
         }
         let dir = self.node.state_dir.as_ref()?.join("spool");
         Some(SpoolingConfig::new(
-            self.node.name.clone(),
+            self.producer_id(),
             SpoolConfig::new(dir),
         ))
+    }
+
+    /// The producer identity of this node on the bus (`Rsh-Producer-Id`): `bus.spooling`'s
+    /// `producer_id` when set, otherwise `node.name` with every character outside
+    /// `[A-Za-z0-9_-]` replaced by `_` (a bus name cannot hold a dot).
+    pub fn producer_id(&self) -> String {
+        if let Some(s) = &self.bus.spooling {
+            return s.producer_id.clone();
+        }
+        self.node
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
     }
 }
 
@@ -973,6 +1217,24 @@ mod tests {
             .trusted_keys
             .insert("k".into(), "00".repeat(32));
         c
+    }
+
+    #[test]
+    fn producer_id_is_a_valid_bus_name() {
+        let mut c = base();
+        c.node.name = "farm.lab-01".into();
+        assert!(c.validate().is_ok());
+        assert_eq!(c.producer_id(), "farm_lab-01");
+        assert_eq!(
+            c.spooling().map(|s| s.producer_id),
+            None,
+            "no state dir, no default spool"
+        );
+        c.node.state_dir = Some(PathBuf::from("/tmp/x"));
+        assert_eq!(
+            c.spooling().map(|s| s.producer_id),
+            Some("farm_lab-01".to_owned())
+        );
     }
 
     #[test]
@@ -1021,5 +1283,30 @@ mod tests {
         let mut c = base();
         c.desired_state.url = Some("http://control/desired".into());
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn a_control_plane_url_needs_a_token_file() {
+        let mut c = base();
+        c.desired_state.url = Some("https://control/desired".into());
+        let e = c
+            .validate()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(e.contains("token_file"), "{e}");
+        let notes = c
+            .apply_env([(
+                "RSH_DESIRED_STATE_TOKEN_FILE".to_owned(),
+                "/run/secrets/node-token".to_owned(),
+            )])
+            .unwrap_or_default();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("RSH_DESIRED_STATE_TOKEN_FILE")),
+            "{notes:?}"
+        );
+        assert!(c.validate().is_ok());
     }
 }

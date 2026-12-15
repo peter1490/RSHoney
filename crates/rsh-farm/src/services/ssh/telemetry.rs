@@ -330,6 +330,11 @@ impl Pump {
         self.unreferenced_bodies().await;
         let dropped = telemetry.dropped();
         if dropped > 0 {
+            // Node-wide count of dropped service events (the event below is the report).
+            self.ctx
+                .metrics
+                .service_events_dropped
+                .fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
             self.anomaly(
                 "service",
                 "telemetry_dropped",

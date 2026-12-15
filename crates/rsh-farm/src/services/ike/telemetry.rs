@@ -12,8 +12,8 @@ use rsh_proto_ike::event::{AnomalyDetail as IkeAnomaly, OfferedProposals};
 use rsh_proto_ike::responder::SERVICE;
 use serde_json::{Value, json};
 
+use crate::events::Emitter;
 use crate::events::{Basis, annotate_response};
-use crate::services::SessionCtx;
 use crate::services::snmp::datagram::{Item, Summary, summary_value, variant_name};
 use crate::shared::auth::HoneyAuth;
 
@@ -90,7 +90,7 @@ fn engine_exchange(d: &mut IkeDetail, conn: &ConnInfo) {
 
 impl Mapper {
     /// Items for one engine event.
-    pub fn items(&self, item: IkeItem, ctx: &SessionCtx) -> Vec<Item> {
+    pub fn items(&self, item: IkeItem, emitter: &Emitter) -> Vec<Item> {
         let IkeItem { event, decision } = item;
         let source = event.conn().peer.ip();
         let one = |category: String, dedup: String, e: Option<rsh_core::event::Event>| {
@@ -137,7 +137,7 @@ impl Mapper {
                     json!(x.responses.iter().map(|r| r.0.len()).sum::<usize>()),
                 );
                 engine_exchange(&mut d, &x.conn);
-                let mut ev = ctx.emitter.event(Payload::Ike(d));
+                let mut ev = emitter.event(Payload::Ike(d));
                 ev.event.action = Some("ike-exchange".into());
                 if answered {
                     annotate_response(&mut ev, self.basis, None);
@@ -186,7 +186,7 @@ impl Mapper {
                     ),
                 );
                 engine_exchange(&mut d, &o.conn);
-                let mut ev = ctx.emitter.event(Payload::Ike(d));
+                let mut ev = emitter.event(Payload::Ike(d));
                 ev.event.action = Some("ike-client-offer".into());
                 one(
                     "offer".into(),
@@ -205,7 +205,7 @@ impl Mapper {
                 d.extra
                     .insert("identity_raw".into(), json!(hex::encode(&i.raw)));
                 engine_exchange(&mut d, &i.conn);
-                let mut ev = ctx.emitter.event(Payload::Ike(d));
+                let mut ev = emitter.event(Payload::Ike(d));
                 ev.event.action = Some("ike-identity".into());
                 one(
                     format!("identity:{}", variant_name(&i.source)),
@@ -248,7 +248,7 @@ impl Mapper {
                     cred.username.as_deref().unwrap_or(""),
                     c.matches_persona_key
                 );
-                let mut ev = ctx.emitter.event(Payload::Credential(attempt));
+                let mut ev = emitter.event(Payload::Credential(attempt));
                 ev.event.action = Some("ike-credential".into());
                 one(
                     format!("credential:{}:{result}", cred.mechanism),
@@ -266,7 +266,7 @@ impl Mapper {
                     serde_json::to_value(&r.request).unwrap_or(Value::Null),
                 );
                 engine_exchange(&mut d, &r.conn);
-                let mut ev = ctx.emitter.event(Payload::Ike(d));
+                let mut ev = emitter.event(Payload::Ike(d));
                 ev.event.action = Some("ike-config-request".into());
                 one("config_request".into(), "config_request".into(), Some(ev))
             }
@@ -296,7 +296,7 @@ impl Mapper {
                 one(
                     category.clone(),
                     category,
-                    Some(ctx.emitter.event(Payload::Anomaly(d))),
+                    Some(emitter.event(Payload::Anomaly(d))),
                 )
             }
             IkeEvent::Scanner(s) => {
@@ -308,7 +308,7 @@ impl Mapper {
                     "scanner".into(),
                     json!({"behaviour": s.behaviour, "count": s.count}),
                 );
-                let mut ev = ctx.emitter.event(Payload::Ike(d));
+                let mut ev = emitter.event(Payload::Ike(d));
                 ev.event.action = Some("ike-scanner".into());
                 let category = format!("scanner:{}", variant_name(&s.behaviour));
                 one(category.clone(), category, Some(ev))
@@ -330,7 +330,7 @@ impl Mapper {
                 one(
                     "amplification:withheld".into(),
                     "amplification".into(),
-                    Some(ctx.emitter.event(Payload::Anomaly(d))),
+                    Some(emitter.event(Payload::Anomaly(d))),
                 )
             }
             // The node cannot send a retransmission (no unsolicited datagrams): counted only.

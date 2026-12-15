@@ -158,6 +158,4 @@ from a reference device.
 - A rename is saved as a delete followed by a create. Inode numbers are not kept across sessions.
 - A command event is emitted when the command completes, not when it starts.
 - Credential events carry the secret in clear, as rsh-core and the HTTP service do.
-- `decoy::input_fingerprint` covers only the persona and bundle digests. A change made only to a
-  service descriptor, dialect or manifest does not cause a running decoy version to be rebuilt.
 - `rsh-world` is not used at runtime. Facts come from the persona fact tree and the descriptor.
