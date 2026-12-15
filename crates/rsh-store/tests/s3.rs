@@ -1,0 +1,366 @@
+//! Object store against a real S3 service (the dev stack's RustFS image, in a throwaway
+//! container). Skips when Docker or the image is missing.
+
+mod common;
+#[path = "../../rsh-core/tests/common/mod.rs"]
+#[allow(dead_code, clippy::all)]
+mod core_samples;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures::StreamExt;
+use parking_lot::Mutex;
+use rsh_base::{Env, SystemEnv};
+use rsh_core::Sha256Digest;
+use rsh_core::ports::{ObjectStore, PortError};
+use rsh_store::config::{ObjectLockConfig, ObjectLockMode, S3Config};
+use rsh_store::conformance;
+use rsh_store::conformance::objects::ObjectCaps;
+use rsh_store::objects::{ObjectKind, ObjectStoreExt, PutOptions, S3ObjectStore};
+use rsh_store::observer::{Backend, StoreObserver};
+use rsh_store::retention::RetentionPolicy;
+use rsh_store::{Secret, StoreError};
+
+use common::docker::{self, Container, RUSTFS_IMAGE};
+
+const ACCESS: &str = "rsh-store-access";
+const SECRET: &str = "rsh-store-secret-key";
+
+type R<T> = Result<T, String>;
+
+fn err<E: std::fmt::Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
+    move |e| format!("{ctx}: {e}")
+}
+
+fn config(port: u16) -> S3Config {
+    S3Config {
+        endpoint: format!("http://127.0.0.1:{port}"),
+        access_key_id: ACCESS.into(),
+        secret_access_key: Secret::new(SECRET),
+        multipart_threshold: 6 << 20,
+        part_size: 5 << 20,
+        request_timeout_ms: 60_000,
+        ..S3Config::default()
+    }
+}
+
+fn env() -> Arc<dyn Env> {
+    // Signing needs the real clock.
+    Arc::new(SystemEnv::new())
+}
+
+fn store(cfg: &S3Config, kind: ObjectKind) -> R<S3ObjectStore> {
+    S3ObjectStore::new(cfg, kind, env()).map_err(err("store"))
+}
+
+#[derive(Default)]
+struct Ops(Mutex<Vec<&'static str>>);
+
+impl StoreObserver for Ops {
+    fn operation(&self, _: Backend, op: &'static str, _: Duration, _: bool) {
+        self.0.lock().push(op);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s3_backend() {
+    let container = match std::env::var("RSH_STORE_S3_CONTAINER") {
+        Ok(spec) => Container::existing(&spec).expect("RSH_STORE_S3_CONTAINER=<name>:<port>"),
+        Err(_) => match docker::start(
+            "s3",
+            RUSTFS_IMAGE,
+            &[
+                ("RUSTFS_ACCESS_KEY", ACCESS),
+                ("RUSTFS_SECRET_KEY", SECRET),
+                ("RUSTFS_REGION", "us-east-1"),
+                ("RUSTFS_VOLUMES", "/data"),
+                ("RUSTFS_ADDRESS", "0.0.0.0:9000"),
+                ("RUSTFS_CONSOLE_ENABLE", "false"),
+                ("RUSTFS_OBS_LOGGER_LEVEL", "warn"),
+            ],
+            &["--memory", "512m", "-v", "/data"],
+            9000,
+            &[],
+        ) {
+            Some(c) => c,
+            None => return,
+        },
+    };
+    let port = container.host_port;
+    let probe = store(&config(port), ObjectKind::Capture).expect("store");
+    let probe = &probe;
+    let ready = docker::wait_until(Duration::from_secs(60), || async move {
+        probe.health().await.reachable
+    })
+    .await;
+    assert!(ready, "rustfs did not start:\n{}", docker::logs(&container));
+
+    let steps = std::env::var("RSH_STORE_STEPS").ok();
+    let wanted = |name: &str| {
+        steps
+            .as_deref()
+            .is_none_or(|s| s.split(',').any(|x| x == name))
+    };
+    let mut failures = Vec::new();
+    macro_rules! step {
+        ($name:literal, $e:expr) => {{
+            if wanted($name) {
+                let t = Instant::now();
+                match $e.await {
+                    Ok(()) => eprintln!("ok   {} ({:?})", $name, t.elapsed()),
+                    Err(e) => {
+                        eprintln!("FAIL {}: {e}", $name);
+                        failures.push(format!("{}: {e}", $name));
+                    }
+                }
+            }
+        }};
+    }
+    step!("buckets_and_health", buckets(port));
+    step!("conformance", conformance_plain(port));
+    step!("conformance_object_lock", conformance_locked(port));
+    step!("multipart_used_for_large_objects", multipart(port));
+    step!("hash_mismatch_detected", hash_mismatch(port));
+    step!("lifecycle_from_retention", lifecycle(port));
+    step!("wrong_credentials", wrong_credentials(port));
+    drop(container);
+    assert!(
+        failures.is_empty(),
+        "{} step(s) failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+async fn buckets(port: u16) -> R<()> {
+    let cfg = config(port);
+    for kind in ObjectKind::ALL {
+        let s = store(&cfg, *kind)?;
+        let h = s.health().await;
+        if h.is_healthy() {
+            return Err(format!("{kind}: healthy before the bucket exists"));
+        }
+        if !s.ensure_bucket().await.map_err(err("create"))? {
+            return Err(format!("{kind}: bucket not reported as created"));
+        }
+        if s.ensure_bucket().await.map_err(err("create again"))? {
+            return Err(format!("{kind}: second create reported as created"));
+        }
+        let h = s.health().await;
+        if !h.is_healthy() {
+            return Err(format!("{kind}: unhealthy: {h:?}"));
+        }
+    }
+    Ok(())
+}
+
+async fn conformance_plain(port: u16) -> R<()> {
+    let s = store(&config(port), ObjectKind::Artifact)?;
+    s.ensure_bucket().await.map_err(err("bucket"))?;
+    conformance::objects::run(
+        &s,
+        &SystemEnv::new(),
+        ObjectCaps {
+            legal_hold: false,
+            large_object_bytes: 12 << 20,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+async fn conformance_locked(port: u16) -> R<()> {
+    let mut cfg = config(port);
+    cfg.buckets.samples = "rsh-store-locked".into();
+    cfg.object_lock = Some(ObjectLockConfig {
+        mode: ObjectLockMode::Governance,
+        retain_days: 1,
+    });
+    let s = store(&cfg, ObjectKind::Sample)?;
+    s.ensure_bucket().await.map_err(err("bucket"))?;
+    conformance::objects::run(
+        &s,
+        &SystemEnv::new(),
+        ObjectCaps {
+            legal_hold: true,
+            large_object_bytes: 7 << 20,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+async fn multipart(port: u16) -> R<()> {
+    let ops = Arc::new(Ops::default());
+    let s = store(&config(port), ObjectKind::Capture)?.with_observer(ops.clone());
+    s.ensure_bucket().await.map_err(err("bucket"))?;
+    let data: Bytes = (0..(13u32 << 20))
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect::<Vec<u8>>()
+        .into();
+    let stored = s.put(data.clone()).await.map_err(err("put"))?;
+    let parts = ops.0.lock().iter().filter(|o| **o == "upload_part").count();
+    if parts != 3 {
+        return Err(format!("{parts} parts for 13 MiB with 5 MiB parts"));
+    }
+    let back = s
+        .get(&stored.sha256)
+        .await
+        .map_err(err("get"))?
+        .ok_or("missing")?;
+    if back != data {
+        return Err("multipart object differs".into());
+    }
+    // Streamed without a digest: staging upload, copy, staging deleted.
+    ops.0.lock().clear();
+    let other: Bytes = data.iter().map(|b| b ^ 0x5a).collect::<Vec<u8>>().into();
+    let chunks: Vec<Result<Bytes, StoreError>> = other
+        .chunks(1 << 20)
+        .map(|c| Ok(Bytes::copy_from_slice(c)))
+        .collect();
+    let streamed = s
+        .put_stream(futures::stream::iter(chunks).boxed(), PutOptions::default())
+        .await
+        .map_err(err("put_stream"))?;
+    if streamed.sha256 != Sha256Digest::of(&other) {
+        return Err("streamed digest".into());
+    }
+    let seen = ops.0.lock().clone();
+    if !seen.contains(&"copy") || seen.iter().filter(|o| **o == "delete").count() != 1 {
+        return Err(format!("expected staging copy and delete, saw {seen:?}"));
+    }
+    let staging = raw_list(port, "rsh-captures", "staging/").await?;
+    if staging != 0 {
+        return Err(format!("{staging} staging objects left"));
+    }
+    Ok(())
+}
+
+/// Lists keys under `prefix` with a raw client (not through the store).
+async fn raw_list(port: u16, bucket: &str, prefix: &str) -> R<usize> {
+    let (client, bucket, creds) = raw(port, bucket)?;
+    let mut action = bucket.list_objects_v2(Some(&creds));
+    action.with_prefix(prefix);
+    let url = rusty_s3::S3Action::sign(&action, Duration::from_secs(60));
+    let text = client
+        .get(url)
+        .send()
+        .await
+        .map_err(err("list"))?
+        .text()
+        .await
+        .map_err(err("body"))?;
+    let parsed = rusty_s3::actions::ListObjectsV2::parse_response(&text).map_err(err("parse"))?;
+    Ok(parsed.contents.len())
+}
+
+fn raw(port: u16, bucket: &str) -> R<(reqwest::Client, rusty_s3::Bucket, rusty_s3::Credentials)> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::builder().build().map_err(err("client"))?;
+    let endpoint = url::Url::parse(&format!("http://127.0.0.1:{port}")).map_err(err("url"))?;
+    let bucket = rusty_s3::Bucket::new(
+        endpoint,
+        rusty_s3::UrlStyle::Path,
+        bucket.to_owned(),
+        "us-east-1".to_owned(),
+    )
+    .map_err(err("bucket"))?;
+    Ok((client, bucket, rusty_s3::Credentials::new(ACCESS, SECRET)))
+}
+
+async fn hash_mismatch(port: u16) -> R<()> {
+    let s = store(&config(port), ObjectKind::Capture)?;
+    s.ensure_bucket().await.map_err(err("bucket"))?;
+    for size in [64usize, 7 << 20] {
+        let data: Bytes = vec![0xA5; size].into();
+        let stored = s.put(data.clone()).await.map_err(err("put"))?;
+        // Overwrite the bytes under the same key, bypassing the store.
+        let (client, bucket, creds) = raw(port, s.bucket_name())?;
+        let key = s.key(&stored.sha256);
+        let url = rusty_s3::S3Action::sign(
+            &bucket.put_object(Some(&creds), &key),
+            Duration::from_secs(60),
+        );
+        let mut tampered = data.to_vec();
+        if let Some(b) = tampered.get_mut(size / 2) {
+            *b ^= 1;
+        }
+        let resp = client
+            .put(url)
+            .body(tampered)
+            .send()
+            .await
+            .map_err(err("raw put"))?;
+        if !resp.status().is_success() {
+            return Err(format!("raw put: {}", resp.status()));
+        }
+        match s.get(&stored.sha256).await {
+            Err(PortError::Integrity(_)) => {}
+            other => return Err(format!("get of tampered object ({size} B): {other:?}")),
+        }
+        let mut stream = s
+            .get_stream(&stored.sha256)
+            .await
+            .map_err(err("get_stream"))?
+            .ok_or("missing")?;
+        let mut last = None;
+        while let Some(item) = stream.next().await {
+            last = Some(item.map(|b| b.len()));
+        }
+        if !matches!(last, Some(Err(StoreError::Integrity(_)))) {
+            return Err(format!("stream of tampered object ended with {last:?}"));
+        }
+        // Rewriting through the store heals nothing silently: the size matches, so the
+        // object is considered present, and reads keep failing until it is deleted.
+        s.delete(&stored.sha256).await.map_err(err("delete"))?;
+        s.put(data.clone()).await.map_err(err("re-put"))?;
+        let back = s.get(&stored.sha256).await.map_err(err("get healed"))?;
+        if back.as_ref() != Some(&data) {
+            return Err("object not restored".into());
+        }
+    }
+    Ok(())
+}
+
+async fn lifecycle(port: u16) -> R<()> {
+    let s = store(&config(port), ObjectKind::Capture)?;
+    s.ensure_bucket().await.map_err(err("bucket"))?;
+    s.apply_lifecycle(&RetentionPolicy::default())
+        .await
+        .map_err(err("apply"))?;
+    let xml = s
+        .lifecycle_xml()
+        .await
+        .map_err(err("read"))?
+        .ok_or("no lifecycle configuration")?;
+    for id in [
+        "rsh-abort-multipart",
+        "rsh-staging",
+        "rsh-captures-expirable",
+    ] {
+        if !xml.contains(id) {
+            return Err(format!("rule {id} missing from {xml}"));
+        }
+    }
+    // Idempotent.
+    s.apply_lifecycle(&RetentionPolicy::default())
+        .await
+        .map_err(err("apply again"))?;
+    Ok(())
+}
+
+async fn wrong_credentials(port: u16) -> R<()> {
+    let mut cfg = config(port);
+    cfg.secret_access_key = Secret::new("not-the-secret");
+    let s = store(&cfg, ObjectKind::Capture)?;
+    match s
+        .put_with(Bytes::from_static(b"x"), PutOptions::default())
+        .await
+    {
+        Err(StoreError::Forbidden(_)) => Ok(()),
+        other => Err(format!("put with a wrong secret: {other:?}")),
+    }
+}

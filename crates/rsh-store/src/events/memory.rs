@@ -1,0 +1,738 @@
+//! In-memory events store with the observable behaviour of the ClickHouse backend:
+//! rows deduplicated on `(timestamp, key)` (the `ReplacingMergeTree` sorting key), batch tokens
+//! remembered over the same window as ClickHouse's insert deduplication, roll-ups accumulated
+//! per accepted batch (so a re-delivered event is counted twice until rebuilt, exactly as a
+//! materialised view does), two-valued filter semantics, the same orderings and tie-breaks.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::RwLock;
+use rsh_base::{BoxFuture, Env};
+use rsh_core::Timestamp;
+use rsh_core::event::{ColumnType, FlatRow, FlatValue};
+
+use crate::config::QueryLimits;
+use crate::error::{StoreError, StoreResult};
+use crate::events::columns::{ColumnRef, INSERTED_AT_COLUMN, KEY_COLUMN};
+use crate::events::query::{
+    self, AggregateQuery, AggregateResult, ExportQuery, HistogramBucket, Order, RAggregation,
+    RFilter, SearchPage, SearchQuery, StoredEvent, TailPage, TailQuery, TermBucket, TimeRange,
+    TypedValue, ip_of,
+};
+use crate::events::rollup::{
+    Acc, DimFilter, DimType, MetricValue, Rollup, RollupQuery, RollupRow, contributions, dim_cmp,
+    validate_rollup,
+};
+use crate::events::{
+    DeleteRequest, EventBatch, EventStore, EventStream, InsertReport, require_whole_days,
+};
+use crate::health::{HealthReport, SchemaVersion};
+use crate::observer::Backend;
+
+/// Batch tokens remembered (ClickHouse `non_replicated_deduplication_window`).
+const TOKEN_WINDOW: usize = 1000;
+
+#[derive(Clone, Debug)]
+struct Stored {
+    key: String,
+    timestamp: Timestamp,
+    inserted_at: Timestamp,
+    row: FlatRow,
+    text: String,
+}
+
+type RollupTable = BTreeMap<(i64, Vec<String>), Vec<Acc>>;
+
+#[derive(Default)]
+struct Inner {
+    rows: BTreeMap<(Timestamp, String), Stored>,
+    tokens: VecDeque<String>,
+    token_set: HashSet<String>,
+    rollups: HashMap<Rollup, RollupTable>,
+}
+
+/// The in-memory events store.
+pub struct MemoryEventStore {
+    env: Arc<dyn Env>,
+    limits: QueryLimits,
+    max_rows: usize,
+    inner: RwLock<Inner>,
+}
+
+impl std::fmt::Debug for MemoryEventStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryEventStore")
+            .field("rows", &self.inner.read().rows.len())
+            .field("max_rows", &self.max_rows)
+            .finish()
+    }
+}
+
+impl MemoryEventStore {
+    /// A store holding at most `max_rows` rows, with `limits` and `env`'s clock.
+    pub fn new(env: Arc<dyn Env>, limits: QueryLimits, max_rows: usize) -> Self {
+        Self {
+            env,
+            limits,
+            max_rows,
+            inner: RwLock::new(Inner::default()),
+        }
+    }
+
+    /// Number of stored rows.
+    pub fn len(&self) -> usize {
+        self.inner.read().rows.len()
+    }
+
+    /// Whether the store is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn accumulate(inner: &mut Inner, row: &FlatRow, ts: Timestamp) {
+        for r in Rollup::ALL {
+            let spec = r.spec();
+            let table = inner.rollups.entry(r).or_default();
+            for (bucket, dims, deltas) in contributions(spec, row, ts) {
+                let slot = table
+                    .entry((bucket, dims))
+                    .or_insert_with(|| spec.metrics.iter().map(|m| Acc::new(m.kind)).collect());
+                for (a, d) in slot.iter_mut().zip(deltas.iter()) {
+                    a.merge(d);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Value access and comparison
+// ---------------------------------------------------------------------------------------------
+
+fn value<'a>(s: &'a Stored, col: ColumnRef, tmp: &'a mut Option<FlatValue>) -> &'a FlatValue {
+    match col.name() {
+        KEY_COLUMN => tmp.insert(FlatValue::String(s.key.clone())),
+        INSERTED_AT_COLUMN => tmp.insert(FlatValue::Timestamp(s.inserted_at)),
+        name => s.row.get(name).unwrap_or(&FlatValue::Null),
+    }
+}
+
+fn cmp_typed(col: ColumnRef, v: &FlatValue, t: &TypedValue) -> Option<Ordering> {
+    match (v, t) {
+        (FlatValue::Null, _) => None,
+        (FlatValue::String(a), TypedValue::Str(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
+        (FlatValue::UInt(a), TypedValue::UInt(b)) => Some(a.cmp(b)),
+        (FlatValue::Int(a), TypedValue::Int(b)) => Some(a.cmp(b)),
+        (FlatValue::Float(a), TypedValue::Float(b)) => a.partial_cmp(b),
+        (FlatValue::Bool(a), TypedValue::Bool(b)) => Some(a.cmp(b)),
+        (FlatValue::Timestamp(a), TypedValue::Ts(b)) => Some(a.cmp(b)),
+        (v, TypedValue::Ip(b)) if col.ty() == ColumnType::Ip => {
+            ip_of(v).map(|a| a.octets().cmp(&b.octets()))
+        }
+        _ => None,
+    }
+}
+
+fn eval(f: &RFilter, s: &Stored) -> bool {
+    let mut tmp = None;
+    match f {
+        RFilter::True => true,
+        RFilter::And(v) => v.iter().all(|x| eval(x, s)),
+        RFilter::Or(v) => v.iter().any(|x| eval(x, s)),
+        RFilter::Not(x) => !eval(x, s),
+        RFilter::Cmp(c, op, t) => {
+            cmp_typed(*c, value(s, *c, &mut tmp), t).is_some_and(|o| op.holds(o))
+        }
+        RFilter::In(c, ts) => {
+            let v = value(s, *c, &mut tmp);
+            ts.iter()
+                .any(|t| cmp_typed(*c, v, t) == Some(Ordering::Equal))
+        }
+        RFilter::IsNull(c) => matches!(value(s, *c, &mut tmp), FlatValue::Null),
+        RFilter::NotNull(c) => !matches!(value(s, *c, &mut tmp), FlatValue::Null),
+        RFilter::Contains { col, needle, ci } => match value(s, *col, &mut tmp) {
+            FlatValue::String(h) => {
+                if *ci {
+                    h.to_ascii_lowercase()
+                        .contains(&needle.to_ascii_lowercase())
+                } else {
+                    h.contains(needle.as_str())
+                }
+            }
+            _ => false,
+        },
+        RFilter::Prefix(c, p) => {
+            matches!(value(s, *c, &mut tmp), FlatValue::String(h) if h.starts_with(p.as_str()))
+        }
+        RFilter::Has(c, e) => {
+            matches!(value(s, *c, &mut tmp), FlatValue::StringArray(a) if a.contains(e))
+        }
+        RFilter::HasAny(c, es) => matches!(
+            value(s, *c, &mut tmp),
+            FlatValue::StringArray(a) if a.iter().any(|x| es.contains(x))
+        ),
+        RFilter::IpRange(c, lo, hi) => ip_of(value(s, *c, &mut tmp))
+            .is_some_and(|ip| ip.octets() >= lo.octets() && ip.octets() <= hi.octets()),
+        RFilter::Text(n) => s.text.contains(n.as_str()),
+    }
+}
+
+/// Orders values as ClickHouse does for `ORDER BY … ASC` (null last).
+fn flat_cmp(ty: ColumnType, a: &FlatValue, b: &FlatValue) -> Ordering {
+    match (a, b) {
+        (FlatValue::Null, FlatValue::Null) => Ordering::Equal,
+        (FlatValue::Null, _) => Ordering::Greater,
+        (_, FlatValue::Null) => Ordering::Less,
+        (FlatValue::String(x), FlatValue::String(y)) if ty == ColumnType::Ip => ip_of(a)
+            .map(|v| v.octets())
+            .cmp(&ip_of(b).map(|v| v.octets()))
+            .then_with(|| x.as_bytes().cmp(y.as_bytes())),
+        (FlatValue::String(x), FlatValue::String(y)) => x.as_bytes().cmp(y.as_bytes()),
+        (FlatValue::UInt(x), FlatValue::UInt(y)) => x.cmp(y),
+        (FlatValue::Int(x), FlatValue::Int(y)) => x.cmp(y),
+        (FlatValue::Float(x), FlatValue::Float(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (FlatValue::Bool(x), FlatValue::Bool(y)) => x.cmp(y),
+        (FlatValue::Timestamp(x), FlatValue::Timestamp(y)) => x.cmp(y),
+        _ => Ordering::Equal,
+    }
+}
+
+/// Grouping identity of a value.
+fn group_key(v: &FlatValue) -> String {
+    match v {
+        FlatValue::Null => "\u{0}null".into(),
+        FlatValue::Bool(b) => format!("b{b}"),
+        FlatValue::UInt(u) => format!("u{u}"),
+        FlatValue::Int(i) => format!("i{i}"),
+        FlatValue::Float(f) => format!("f{}", f.to_bits()),
+        FlatValue::String(s) => format!("s{s}"),
+        FlatValue::Timestamp(t) => format!("t{}", t.unix_nanos()),
+        FlatValue::StringArray(a) => format!("a{}", a.join("\u{0}")),
+    }
+}
+
+/// The values a row contributes to a grouping on `col` (array elements, or the scalar).
+fn group_values(s: &Stored, col: ColumnRef) -> Vec<FlatValue> {
+    let mut tmp = None;
+    match value(s, col, &mut tmp) {
+        FlatValue::StringArray(a) => a.iter().cloned().map(FlatValue::String).collect(),
+        v => vec![v.clone()],
+    }
+}
+
+fn project(s: &Stored, cols: &[ColumnRef]) -> StoredEvent {
+    let row = cols
+        .iter()
+        .map(|c| {
+            let mut tmp = None;
+            (c.name(), value(s, *c, &mut tmp).clone())
+        })
+        .collect();
+    StoredEvent {
+        key: s.key.clone(),
+        inserted_at: s.inserted_at,
+        timestamp: s.timestamp,
+        row: FlatRow(row),
+    }
+}
+
+fn metric_cmp(a: &MetricValue, b: &MetricValue) -> Ordering {
+    // Descending, nulls last.
+    match (a, b) {
+        (MetricValue::Count(x), MetricValue::Count(y)) => y.cmp(x),
+        (MetricValue::Time(x), MetricValue::Time(y)) => match (x, y) {
+            (Some(x), Some(y)) => y.cmp(x),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        },
+        (MetricValue::Float(x), MetricValue::Float(y)) => match (x, y) {
+            (Some(x), Some(y)) => y.partial_cmp(x).unwrap_or(Ordering::Equal),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        },
+        _ => Ordering::Equal,
+    }
+}
+
+/// Keys of rows whose timestamp is in `[from, to)` (keys are never below the empty string).
+fn span(r: &TimeRange) -> std::ops::Range<(Timestamp, String)> {
+    (r.from, String::new())..(r.to, String::new())
+}
+
+// ---------------------------------------------------------------------------------------------
+// EventStore
+// ---------------------------------------------------------------------------------------------
+
+impl MemoryEventStore {
+    fn search_sync(&self, q: &SearchQuery) -> StoreResult<SearchPage> {
+        q.range.validate(self.limits.max_range_days)?;
+        if q.limit == 0 || u64::from(q.limit) > self.limits.max_result_rows {
+            return Err(StoreError::LimitExceeded {
+                what: "search page rows",
+                limit: self.limits.max_result_rows,
+            });
+        }
+        let filter = query::validate_filter(&q.filter, &self.limits)?;
+        let cols = query::resolve_columns(q.columns.as_ref())?;
+        let inner = self.inner.read();
+        let iter = inner.rows.range(span(&q.range)).map(|(_, s)| s);
+        let after = q.after.as_ref();
+        let keep = |s: &&Stored| -> bool {
+            let pos_ok = match (after, q.order) {
+                (None, _) => true,
+                (Some(c), Order::NewestFirst) => {
+                    (s.timestamp, s.key.as_bytes()) < (c.timestamp, c.key.as_bytes())
+                }
+                (Some(c), Order::OldestFirst) => {
+                    (s.timestamp, s.key.as_bytes()) > (c.timestamp, c.key.as_bytes())
+                }
+            };
+            pos_ok && eval(&filter, s)
+        };
+        let want = usize::try_from(q.limit)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        let mut rows: Vec<StoredEvent> = match q.order {
+            Order::NewestFirst => iter
+                .rev()
+                .filter(keep)
+                .take(want)
+                .map(|s| project(s, &cols))
+                .collect(),
+            Order::OldestFirst => iter
+                .filter(keep)
+                .take(want)
+                .map(|s| project(s, &cols))
+                .collect(),
+        };
+        let next = if rows.len() > usize::try_from(q.limit).unwrap_or(usize::MAX) {
+            rows.truncate(usize::try_from(q.limit).unwrap_or(usize::MAX));
+            rows.last().map(StoredEvent::cursor)
+        } else {
+            None
+        };
+        Ok(SearchPage { rows, next })
+    }
+
+    fn aggregate_sync(&self, q: &AggregateQuery) -> StoreResult<AggregateResult> {
+        q.range.validate(self.limits.max_range_days)?;
+        let filter = query::validate_filter(&q.filter, &self.limits)?;
+        let agg = query::validate_aggregation(q, &self.limits)?;
+        let inner = self.inner.read();
+        let matching = inner
+            .rows
+            .range(span(&q.range))
+            .map(|(_, s)| s)
+            .filter(|s| eval(&filter, s));
+        Ok(match agg {
+            RAggregation::Count => {
+                AggregateResult::Count(u64::try_from(matching.count()).unwrap_or(u64::MAX))
+            }
+            RAggregation::CountDistinct(c) => {
+                let mut set = BTreeSet::new();
+                for s in matching {
+                    for v in group_values(s, c) {
+                        if !matches!(v, FlatValue::Null) {
+                            set.insert(group_key(&v));
+                        }
+                    }
+                }
+                AggregateResult::Distinct(u64::try_from(set.len()).unwrap_or(u64::MAX))
+            }
+            RAggregation::TopN(c, limit) => {
+                let mut counts: HashMap<String, (FlatValue, u64)> = HashMap::new();
+                for s in matching {
+                    for v in group_values(s, c) {
+                        let e = counts.entry(group_key(&v)).or_insert((v, 0));
+                        e.1 += 1;
+                    }
+                }
+                let mut buckets: Vec<TermBucket> = counts
+                    .into_values()
+                    .map(|(key, count)| TermBucket { key, count })
+                    .collect();
+                buckets.sort_by(|a, b| {
+                    b.count
+                        .cmp(&a.count)
+                        .then_with(|| flat_cmp(c.ty(), &a.key, &b.key))
+                });
+                buckets.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+                AggregateResult::Terms(buckets)
+            }
+            RAggregation::Histogram { step_ms, split } => {
+                let mut counts: HashMap<(i64, String), (Option<FlatValue>, u64)> = HashMap::new();
+                for s in matching {
+                    let ms = s.timestamp.unix_millis();
+                    let bucket = ms.div_euclid(step_ms).saturating_mul(step_ms);
+                    match split {
+                        None => {
+                            counts.entry((bucket, String::new())).or_insert((None, 0)).1 += 1;
+                        }
+                        Some(c) => {
+                            for v in group_values(s, c) {
+                                let e = counts
+                                    .entry((bucket, group_key(&v)))
+                                    .or_insert((Some(v), 0));
+                                e.1 += 1;
+                            }
+                        }
+                    }
+                }
+                let ty = split.map_or(ColumnType::String, |c| c.ty());
+                let mut buckets: Vec<HistogramBucket> = counts
+                    .into_iter()
+                    .filter_map(|((b, _), (key, count))| {
+                        Timestamp::from_unix_millis(b).map(|start| HistogramBucket {
+                            start,
+                            key,
+                            count,
+                        })
+                    })
+                    .collect();
+                buckets.sort_by(|a, b| {
+                    a.start.cmp(&b.start).then_with(|| match (&a.key, &b.key) {
+                        (Some(x), Some(y)) => flat_cmp(ty, x, y),
+                        _ => Ordering::Equal,
+                    })
+                });
+                let max = usize::try_from(self.limits.max_buckets).unwrap_or(usize::MAX);
+                let truncated = buckets.len() > max;
+                buckets.truncate(max);
+                AggregateResult::Histogram { buckets, truncated }
+            }
+        })
+    }
+
+    fn tail_sync(&self, q: &TailQuery) -> StoreResult<TailPage> {
+        if q.limit == 0 || u64::from(q.limit) > self.limits.max_result_rows {
+            return Err(StoreError::LimitExceeded {
+                what: "tail rows",
+                limit: self.limits.max_result_rows,
+            });
+        }
+        let filter = query::validate_filter(&q.filter, &self.limits)?;
+        let cols = query::resolve_columns(q.columns.as_ref())?;
+        let now = Timestamp::now(&*self.env);
+        let since = now
+            .checked_sub(Duration::from_secs(q.window_seconds))
+            .unwrap_or(query::min_timestamp())
+            .max(query::min_timestamp());
+        let inner = self.inner.read();
+        let mut rows: Vec<&Stored> = inner
+            .rows
+            .range((since, String::new())..)
+            .map(|(_, s)| s)
+            .filter(|s| eval(&filter, s))
+            .filter(|s| match &q.after {
+                None => true,
+                Some(c) => (s.inserted_at, s.key.as_bytes()) > (c.inserted_at, c.key.as_bytes()),
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            (a.inserted_at, a.key.as_bytes()).cmp(&(b.inserted_at, b.key.as_bytes()))
+        });
+        let limit = usize::try_from(q.limit).unwrap_or(usize::MAX);
+        let selected: Vec<&Stored> = if q.after.is_some() {
+            rows.into_iter().take(limit).collect()
+        } else {
+            let skip = rows.len().saturating_sub(limit);
+            rows.into_iter().skip(skip).collect()
+        };
+        let rows: Vec<StoredEvent> = selected.into_iter().map(|s| project(s, &cols)).collect();
+        let cursor = rows
+            .last()
+            .map(StoredEvent::tail_cursor)
+            .or_else(|| q.after.clone());
+        Ok(TailPage { rows, cursor })
+    }
+
+    fn rollup_sync(&self, q: &RollupQuery) -> StoreResult<Vec<RollupRow>> {
+        let rq = validate_rollup(
+            q,
+            self.limits.max_result_rows,
+            self.limits.max_list_values,
+            self.limits.max_range_days,
+        )?;
+        let spec = rq.spec;
+        let inner = self.inner.read();
+        let Some(table) = inner.rollups.get(&spec.rollup) else {
+            return Ok(Vec::new());
+        };
+        let dim_index = |name: &str| spec.dims.iter().position(|d| d.name == name);
+        let mut groups: BTreeMap<Vec<String>, Vec<Acc>> = BTreeMap::new();
+        for ((bucket, dims), accs) in table {
+            if *bucket < rq.lo || *bucket >= rq.hi {
+                continue;
+            }
+            let pass = rq.filters.iter().all(|(d, values)| {
+                dim_index(d.name)
+                    .and_then(|i| dims.get(i))
+                    .is_some_and(|v| {
+                        values
+                            .iter()
+                            .any(|x| dim_cmp(d.ty, x, v) == Ordering::Equal)
+                    })
+            });
+            if !pass {
+                continue;
+            }
+            let key: Vec<String> = rq
+                .group_by
+                .iter()
+                .filter_map(|d| dim_index(d.name).and_then(|i| dims.get(i)).cloned())
+                .collect();
+            let slot = groups
+                .entry(key)
+                .or_insert_with(|| spec.metrics.iter().map(|m| Acc::new(m.kind)).collect());
+            for (a, b) in slot.iter_mut().zip(accs) {
+                a.merge(b);
+            }
+        }
+        let mut rows: Vec<RollupRow> = groups
+            .into_iter()
+            .map(|(key, accs)| RollupRow {
+                dims: rq.group_by.iter().map(|d| d.name).zip(key).collect(),
+                metrics: spec
+                    .metrics
+                    .iter()
+                    .map(|m| m.name)
+                    .zip(accs.iter().map(Acc::value))
+                    .collect(),
+            })
+            .collect();
+        let group_types: Vec<DimType> = rq.group_by.iter().map(|d| d.ty).collect();
+        rows.sort_by(|a, b| {
+            let ma = a.metrics.get(rq.order_by).map(|m| m.1);
+            let mb = b.metrics.get(rq.order_by).map(|m| m.1);
+            let first = match (ma, mb) {
+                (Some(x), Some(y)) => metric_cmp(&x, &y),
+                _ => Ordering::Equal,
+            };
+            first.then_with(|| {
+                for ((ty, (_, x)), (_, y)) in group_types.iter().zip(&a.dims).zip(&b.dims) {
+                    let o = dim_cmp(*ty, x, y);
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                Ordering::Equal
+            })
+        });
+        rows.truncate(usize::try_from(rq.limit).unwrap_or(usize::MAX));
+        Ok(rows)
+    }
+}
+
+impl EventStore for MemoryEventStore {
+    fn insert<'a>(&'a self, batch: &'a EventBatch) -> BoxFuture<'a, StoreResult<InsertReport>> {
+        Box::pin(async move {
+            let inserted_at = Timestamp::now(&*self.env);
+            let mut inner = self.inner.write();
+            let rows = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+            if batch.is_empty() || inner.token_set.contains(batch.token()) {
+                return Ok(InsertReport { rows });
+            }
+            let new_keys = batch
+                .rows()
+                .iter()
+                .filter(|r| !inner.rows.contains_key(&(r.timestamp, r.key.clone())))
+                .count();
+            if inner.rows.len().saturating_add(new_keys) > self.max_rows {
+                return Err(StoreError::LimitExceeded {
+                    what: "memory store rows",
+                    limit: u64::try_from(self.max_rows).unwrap_or(u64::MAX),
+                });
+            }
+            for r in batch.rows() {
+                Self::accumulate(&mut inner, &r.row, r.timestamp);
+                inner.rows.insert(
+                    (r.timestamp, r.key.clone()),
+                    Stored {
+                        key: r.key.clone(),
+                        timestamp: r.timestamp,
+                        inserted_at,
+                        row: r.row.clone(),
+                        text: r.text.clone(),
+                    },
+                );
+            }
+            inner.tokens.push_back(batch.token().to_owned());
+            inner.token_set.insert(batch.token().to_owned());
+            while inner.tokens.len() > TOKEN_WINDOW {
+                if let Some(old) = inner.tokens.pop_front() {
+                    inner.token_set.remove(&old);
+                }
+            }
+            Ok(InsertReport { rows })
+        })
+    }
+
+    fn search<'a>(&'a self, q: &'a SearchQuery) -> BoxFuture<'a, StoreResult<SearchPage>> {
+        Box::pin(async move { self.search_sync(q) })
+    }
+
+    fn aggregate<'a>(
+        &'a self,
+        q: &'a AggregateQuery,
+    ) -> BoxFuture<'a, StoreResult<AggregateResult>> {
+        Box::pin(async move { self.aggregate_sync(q) })
+    }
+
+    fn export<'a>(&'a self, q: &'a ExportQuery) -> BoxFuture<'a, StoreResult<EventStream<'a>>> {
+        Box::pin(async move {
+            q.range.validate(self.limits.max_range_days)?;
+            let filter = query::validate_filter(&q.filter, &self.limits)?;
+            let cols = query::resolve_columns(q.columns.as_ref())?;
+            let inner = self.inner.read();
+            let iter = inner
+                .rows
+                .range(span(&q.range))
+                .map(|(_, s)| s)
+                .filter(|s| eval(&filter, s));
+            let max = usize::try_from(self.limits.max_export_rows).unwrap_or(usize::MAX);
+            let mut rows: Vec<StoreResult<StoredEvent>> = match q.order {
+                Order::OldestFirst => iter
+                    .take(max.saturating_add(1))
+                    .map(|s| Ok(project(s, &cols)))
+                    .collect(),
+                Order::NewestFirst => iter
+                    .rev()
+                    .take(max.saturating_add(1))
+                    .map(|s| Ok(project(s, &cols)))
+                    .collect(),
+            };
+            if rows.len() > max {
+                rows.truncate(max);
+                rows.push(Err(StoreError::LimitExceeded {
+                    what: "export rows",
+                    limit: self.limits.max_export_rows,
+                }));
+            }
+            let stream: EventStream<'a> = Box::pin(futures::stream::iter(rows));
+            Ok(stream)
+        })
+    }
+
+    fn tail<'a>(&'a self, q: &'a TailQuery) -> BoxFuture<'a, StoreResult<TailPage>> {
+        Box::pin(async move { self.tail_sync(q) })
+    }
+
+    fn rollup<'a>(&'a self, q: &'a RollupQuery) -> BoxFuture<'a, StoreResult<Vec<RollupRow>>> {
+        Box::pin(async move { self.rollup_sync(q) })
+    }
+
+    fn delete<'a>(&'a self, req: &'a DeleteRequest) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(async move {
+            req.range.validate(u32::MAX / 86_400)?;
+            let filter = query::validate_filter(&req.filter, &self.limits)?;
+            let mut inner = self.inner.write();
+            let doomed: Vec<(Timestamp, String)> = inner
+                .rows
+                .range(span(&req.range))
+                .filter(|(_, s)| eval(&filter, s))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in &doomed {
+                inner.rows.remove(k);
+            }
+            Ok(u64::try_from(doomed.len()).unwrap_or(u64::MAX))
+        })
+    }
+
+    fn rebuild_rollups<'a>(&'a self, range: &'a TimeRange) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            require_whole_days(range)?;
+            let lo = range.from.unix_seconds();
+            let hi = range.to.unix_seconds();
+            let mut inner = self.inner.write();
+            for r in Rollup::ALL {
+                if let Some(t) = inner.rollups.get_mut(&r) {
+                    t.retain(|(b, _), _| *b < lo || *b >= hi);
+                }
+            }
+            let rows: Vec<(FlatRow, Timestamp)> = inner
+                .rows
+                .range(span(range))
+                .map(|(_, s)| (s.row.clone(), s.timestamp))
+                .collect();
+            for (row, ts) in rows {
+                Self::accumulate(&mut inner, &row, ts);
+            }
+            Ok(())
+        })
+    }
+
+    fn delete_rollup_rows<'a>(
+        &'a self,
+        rollup: Rollup,
+        before: Option<Timestamp>,
+        filter: Option<&'a DimFilter>,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            let spec = rollup.spec();
+            let dim = match filter {
+                Some(f) => {
+                    let i = spec
+                        .dims
+                        .iter()
+                        .position(|d| d.name == f.dim)
+                        .ok_or_else(|| StoreError::invalid("unknown rollup dimension"))?;
+                    let ty = spec.dims.get(i).map_or(DimType::Text, |d| d.ty);
+                    Some((i, ty, f.values.clone()))
+                }
+                None => None,
+            };
+            let cut = before.map(|t| spec.bucket.floor(t));
+            let mut inner = self.inner.write();
+            if let Some(t) = inner.rollups.get_mut(&rollup) {
+                t.retain(|(bucket, dims), _| {
+                    let old = cut.is_none_or(|c| *bucket < c);
+                    let hit = dim.as_ref().is_none_or(|(i, ty, values)| {
+                        dims.get(*i).is_some_and(|v| {
+                            values.iter().any(|x| dim_cmp(*ty, x, v) == Ordering::Equal)
+                        })
+                    });
+                    !(old && hit)
+                });
+            }
+            Ok(())
+        })
+    }
+
+    fn health(&self) -> BoxFuture<'_, HealthReport> {
+        Box::pin(async move {
+            let mut r = HealthReport::new(Backend::Memory, Duration::ZERO);
+            r.reachable = true;
+            r.schema = Some(SchemaVersion {
+                component: "events".into(),
+                version: i64::from(crate::events::schema::EVENTS_SCHEMA_VERSION),
+                checksum: "memory".into(),
+            });
+            r.schema_current = true;
+            r
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordering_null_last_and_ip_bytes() {
+        let a = FlatValue::String("10.0.0.2".into());
+        let b = FlatValue::String("2001:db8::1".into());
+        // IPv4 maps into ::ffff:0:0/96, below 2001:db8::/32.
+        assert_eq!(flat_cmp(ColumnType::Ip, &a, &b), Ordering::Less);
+        assert_eq!(
+            flat_cmp(ColumnType::String, &FlatValue::Null, &a),
+            Ordering::Greater
+        );
+    }
+}

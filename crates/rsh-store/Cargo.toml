@@ -1,6 +1,6 @@
 [package]
 name = "rsh-store"
-description = "RSHoney: rsh-store"
+description = "RSHoney: persistence layer (ClickHouse events store, PostgreSQL state store, S3 object store) with in-memory doubles"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,47 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rsh-base = { workspace = true }
+rsh-core = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+md-5 = { workspace = true }
+# HTTP client for ClickHouse (HTTP interface) and S3: rustls with the ring provider, no OpenSSL.
+reqwest = { workspace = true, features = ["rustls-no-provider", "stream", "query"] }
+# PostgreSQL: runtime queries only (no compile-time database), rustls with ring and webpki roots.
+sqlx = { workspace = true, default-features = false, features = [
+    "postgres",
+    "runtime-tokio",
+    "tls-rustls-ring-webpki",
+    "uuid",
+    "time",
+    "ipnet",
+    "json",
+] }
+# Crate-specific dependencies (not in the workspace table). Pure Rust, permissive licences.
+ipnet = { version = "2.12", features = ["serde"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
+webpki-roots = "1.0"
+url = "2.5"
+# Sans-IO S3 request signing and XML response parsing (BSD-2-Clause); see README.
+rusty-s3 = "0.12"
+jiff = { version = "1.0", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
