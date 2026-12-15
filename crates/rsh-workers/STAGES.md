@@ -20,16 +20,41 @@ stages! { ingest, normalise, enrich, credentials, sessionise, visits, attribute,
 ```
 
 Nothing else changes. Registry order only breaks ties between stages that have no ordering
-constraint between them. The six placeholders (`attribute`, `novelty`, `cluster`, `alert`,
-`malware`, `publish`) already have their directory, spec and line: replace the body of their
-`mod.rs` and keep the name. Each placeholder's module comment says what it is expected to
-consume and emit. Outside this crate (tests, another binary), the same registration can be
-added without touching the registry file:
+constraint between them. Outside this crate (tests, another binary), the same registration can
+be added without touching the registry file:
 `Registry::builtin().with(my_stage::registration())`.
 
-Your stage's library (for example `rsh-attribution`) is a dependency of this crate; the stage
-directory is the adapter between `WorkItem` and that library's own types. Keep the analysis
-logic in your crate and the adapter thin.
+**The six attachable stages** (`attribute`, `novelty`, `cluster`, `alert`, `malware`,
+`publish`) already have their directory, spec and registry line, and each has a build feature
+`stage-<name>` (`all-stages` turns on the six). Their directory holds three files:
+
+| File | Compiled | Content |
+|---|---|---|
+| `mod.rs` | always | what the stage consumes and emits, and the switch between the two below |
+| `pending.rs` | feature off | the pass-through placeholder: the stage's place in the plan |
+| `attached.rs` | feature on | the stage itself: exports `SPEC` and `registration()` |
+
+The owner of a stage replaces `attached.rs` (or turns it into a directory `attached/`) and
+leaves the rest of the crate alone. Several stages are attached at the same time by different
+owners, so build and test with your own feature only: your unfinished code is then never
+compiled by anyone else, and theirs never by you.
+
+```sh
+cargo test   --features stage-attribute --test stage_attribute
+cargo test   --features stage-attribute            # the whole suite once, before you finish
+cargo clippy --features stage-attribute --all-targets -- -D warnings
+rustfmt --edition 2024 --check src/stages/attribute/*.rs tests/stage_attribute.rs
+```
+
+A test file for an attached stage starts with `#![cfg(feature = "stage-<name>")]`, so the
+suite still runs without it. With no configuration section, an attached stage must start and
+change nothing an existing test asserts: the crate's suite has to pass with every combination
+of stage features.
+
+The stage's library (`rsh-attrib`, `rsh-novelty`, `rsh-cluster`, `rsh-alert`, `rsh-malware`,
+`rsh-publish`) is already a dependency of this crate; the stage directory is the adapter
+between `WorkItem` and that library's own types. Keep the analysis logic in the library and
+the adapter thin.
 
 ## 2. The declaration
 

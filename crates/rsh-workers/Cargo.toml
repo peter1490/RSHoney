@@ -14,6 +14,25 @@ path = "src/lib.rs"
 name = "rsh-workers"
 path = "src/main.rs"
 
+[features]
+default = []
+# One feature per attachable stage: on, `src/stages/<name>/` compiles its attached stage; off,
+# its pass-through placeholder.
+stage-attribute = []
+stage-novelty = []
+stage-cluster = []
+stage-alert = []
+stage-malware = []
+stage-publish = []
+all-stages = [
+    "stage-attribute",
+    "stage-novelty",
+    "stage-cluster",
+    "stage-alert",
+    "stage-malware",
+    "stage-publish",
+]
+
 [dependencies]
 rsh-base = { workspace = true }
 rsh-core = { workspace = true }
@@ -22,6 +41,15 @@ rsh-enrich = { workspace = true }
 rsh-fingerprint = { workspace = true }
 rsh-credintel = { workspace = true }
 rsh-honeytoken = { workspace = true }
+# The analysis libraries behind the attachable stages. Always dependencies, so that every build
+# of this crate resolves one dependency graph; the `stage-*` features only select which stage
+# directories are compiled as the attached stage instead of the placeholder (STAGES.md §1).
+rsh-attrib = { workspace = true }
+rsh-novelty = { workspace = true }
+rsh-cluster = { workspace = true }
+rsh-alert = { workspace = true }
+rsh-malware = { workspace = true }
+rsh-publish = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
