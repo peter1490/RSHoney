@@ -1,0 +1,70 @@
+# State store (zone z3_postgres): CloudNativePG cluster, operator installed
+# separately (zone z3_op_cnpg). Volumes on the encrypted storage class;
+# backups to the object store bucket with a retention lock (flow
+# platform-objstore). Credentials of the bucket come from the secret store.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: rsh-state
+  namespace: rsh-data
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  primaryUpdateStrategy: unsupervised
+  enableSuperuserAccess: false
+  enablePDB: true
+  bootstrap:
+    initdb:
+      database: rsh
+      owner: rsh
+  storage:
+    size: 50Gi
+    storageClass: rsh-encrypted
+  walStorage:
+    size: 20Gi
+    storageClass: rsh-encrypted
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 4Gi
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: topology.kubernetes.io/zone
+    podAntiAffinityType: required
+  postgresql:
+    parameters:
+      log_connections: "on"
+      log_disconnections: "on"
+      password_encryption: scram-sha-256
+    pg_hba:
+      - hostssl all all all scram-sha-256
+  backup:
+    retentionPolicy: 35d
+    barmanObjectStore:
+      destinationPath: s3://backups-placeholder/rsh-state
+      endpointURL: https://s3.fr-par.scw.cloud
+      s3Credentials:
+        accessKeyId:
+          name: rsh-state-backup
+          key: access-key-id
+        secretAccessKey:
+          name: rsh-state-backup
+          key: secret-access-key
+      wal:
+        compression: gzip
+      data:
+        compression: gzip
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: rsh-state-daily
+  namespace: rsh-data
+spec:
+  schedule: "0 0 3 * * *"
+  backupOwnerReference: self
+  cluster:
+    name: rsh-state

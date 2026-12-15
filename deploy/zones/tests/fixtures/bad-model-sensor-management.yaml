@@ -1,0 +1,13 @@
+# Deliberately bad: SSH to sensors from the bastion (sensors accept no management).
+fixture: model
+schema: rsh-zone-model/1
+extends: ../../zones.yaml
+add_flows:
+  - id: bad-bastion-ssh-sensor
+    from: z5_bastion
+    to: z0_sensor
+    service: ssh
+    via: public
+    purpose: Deliberately forbidden flow (negative test).
+expect:
+  - "invariant sensors-accept-no-management: flow bad-bastion-ssh-sensor"

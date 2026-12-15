@@ -1,0 +1,5 @@
+---
+rsh_zone: z2_fetch_egress
+base_ssh_listen_addresses: ["{{ ansible_host }}"]
+fetch_proxy_listen: "{{ ansible_host }}"
+fetch_proxy_allow: ["10.66.1.20/31"]

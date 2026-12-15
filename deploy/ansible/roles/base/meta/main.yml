@@ -1,0 +1,13 @@
+---
+galaxy_info:
+  role_name: base
+  namespace: rshoney
+  author: RSHoney platform team
+  description: Hardened baseline for every RSHoney host (zone firewall, SSH, audit, updates, time).
+  license: Apache-2.0
+  min_ansible_version: "2.18"
+  platforms:
+    - name: Debian
+      versions:
+        - trixie
+dependencies: []

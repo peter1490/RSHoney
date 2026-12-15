@@ -1,0 +1,47 @@
+---
+# Role `twin_host`: hypervisor host for rsh-twin (docs/07 §2.1 Z2). Every
+# variable is documented in meta/argument_specs.yml.
+
+# Twin networks. Must equal twin_networks of deploy/zones/environments/<env>.yaml
+# (the role refuses anything else): each is a bridge whose only next hop is
+# the fake internet on the bridge's own address.
+twin_host_networks: []
+#  - { name: rshtw0, subnet: 10.77.0.0/24, gateway: 10.77.0.1 }
+
+# Drivers whose prerequisites are installed: qemu, firecracker, docker.
+twin_host_drivers: [qemu]
+twin_host_packages_qemu: [qemu-system-x86, qemu-utils, ovmf]
+twin_host_packages_docker: [docker.io]
+twin_host_firecracker_artifact: ""
+twin_host_firecracker_sha256: ""
+twin_host_require_kvm: true
+
+# Forwarding is on (flow farm-twin-relay: the farm reaches twins through this
+# host); the zone ruleset drops everything a twin tries to forward.
+twin_host_sysctl:
+  net.ipv4.ip_forward: 1
+  net.ipv6.conf.all.forwarding: 0
+  net.ipv4.conf.all.rp_filter: 1
+  net.ipv4.conf.default.rp_filter: 1
+  net.ipv4.conf.all.arp_ignore: 1
+  net.ipv4.conf.all.arp_announce: 2
+  net.bridge.bridge-nf-call-iptables: 0
+  net.bridge.bridge-nf-call-ip6tables: 0
+  net.bridge.bridge-nf-call-arptables: 0
+
+# Egress self-test: runs before the twin agent starts and every
+# twin_host_selftest_interval; a failure stops the agent (fail closed).
+twin_host_selftest_enabled: true
+twin_host_selftest_interval: 15min
+# Addresses the test tries to reach from inside each twin network. Use
+# addresses that answer when reachable (the fetch egress host, the provider
+# resolver): a test against a black hole proves nothing.
+twin_host_selftest_targets:
+  - { address: "203.0.113.30", port: 443 }
+  - { address: "203.0.113.200", port: 53 }
+twin_host_selftest_timeout: 3
+twin_host_status_file: /run/rsh-twin/containment.json
+
+# The twin agent unit that must not run without a passing self-test.
+twin_host_agent_unit: rsh-twin-agent.service
+twin_host_container_test: false

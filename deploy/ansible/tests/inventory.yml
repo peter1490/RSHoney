@@ -1,0 +1,35 @@
+---
+# One target container per role, reached through the Docker API (no SSH).
+all:
+  vars:
+    ansible_connection: community.docker.docker_api
+    ansible_python_interpreter: /usr/bin/python3
+    rsh_test_root: "{{ playbook_dir }}/../../../.."
+  children:
+    base:
+      hosts:
+        rsh-deploy-target-base: {rsh_zone: z5_bastion, base_ssh_enabled: true}
+    sensor:
+      hosts:
+        rsh-deploy-target-sensor: {rsh_zone: z0_sensor, base_ssh_enabled: false, base_log_tls_source: secret_store}
+    farm:
+      hosts:
+        rsh-deploy-target-farm: {rsh_zone: z1_farm, farm_decoy_prefixes: ["198.51.100.128/25"]}
+    twin_host:
+      hosts:
+        rsh-deploy-target-twin_host:
+          rsh_zone: z2_twin_host
+          twin_host_networks:
+            - {name: rshtw0, subnet: 10.77.0.0/24, gateway: 10.77.0.1}
+    fetch_proxy:
+      hosts:
+        rsh-deploy-target-fetch_proxy: {rsh_zone: z2_fetch_egress, fetch_proxy_listen: "10.66.1.30", fetch_proxy_allow: ["10.66.1.20/31"]}
+    bastion:
+      hosts:
+        rsh-deploy-target-bastion:
+          rsh_zone: z5_bastion
+          base_ssh_enabled: true
+          base_ssh_allow_tcp_forwarding: local
+          base_ssh_permit_open: ["10.66.1.10:22", "10.66.2.1:6443"]
+          bastion_permit_open: ["10.66.1.10:22", "10.66.2.1:6443"]
+          bastion_relay_backend: "10.66.3.13:10443"

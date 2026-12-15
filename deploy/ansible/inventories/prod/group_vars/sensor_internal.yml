@@ -1,0 +1,11 @@
+---
+rsh_zone: z0_sensor_internal
+base_ssh_enabled: false
+base_ip_forward: false
+# The tunnel is the only flow of an internal sensor: no log shipping, no NTP
+# or DNS from the corporate network (docs/07). rsh-edge reports through the
+# tunnel.
+base_log_forward_enabled: false
+base_ntp_servers: []
+sensor_mode: image
+sensor_key_source: generate

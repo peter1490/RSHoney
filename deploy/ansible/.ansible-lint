@@ -1,0 +1,10 @@
+---
+profile: production
+exclude_paths:
+  - inventories/prod/zone-rules/
+  - tests/
+offline: true
+skip_list:
+  # Molecule-style scenarios are driven by tests/run-role-tests.sh, not by molecule.
+  - schema[meta]
+mock_modules: []

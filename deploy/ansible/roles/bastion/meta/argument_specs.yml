@@ -1,0 +1,16 @@
+---
+argument_specs:
+  main:
+    short_description: Bastion (z5_bastion)
+    description:
+      - SSH jump host restricted to the listed host:port pairs, TCP relay of the console and API to
+        the cluster gateway (SSO + MFA there), and the Ansible controller.
+    options:
+      bastion_permit_open: {type: list, elements: str, required: true, description: "host:port pairs reachable with ProxyJump (equal to base_ssh_permit_open)."}
+      bastion_ssh_principals: {type: list, elements: str, default: [rsh-admin], description: Certificate principals accepted.}
+      bastion_relay_enabled: {type: bool, default: true, description: Relay tcp/443 to the cluster gateway.}
+      bastion_relay_listen: {type: str, default: "0.0.0.0:443", description: Relay listen address (public interface; the zone ruleset admits admin_clients only).}
+      bastion_relay_backend: {type: str, description: "Gateway VIP:port (zone z3_gateway, service gateway_https)."}
+      bastion_relay_max_conn: {type: int, default: 512, description: Connection limit.}
+      bastion_controller_enabled: {type: bool, default: true, description: Install the Ansible controller prerequisites.}
+      bastion_controller_packages: {type: list, elements: str, description: Packages of the controller.}

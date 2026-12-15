@@ -1,0 +1,193 @@
+#!/bin/bash
+# rsh-twin-egress-selftest — proves, from inside every twin network, that
+# nothing leaves it (docs/07 §2.1 Z2; zone model flows twin-to-fakenet and
+# guards twin-egress / twin-l2).
+#
+# For each twin network it plugs two throw-away network namespaces into the
+# bridge, then checks that:
+#   1. TCP and UDP towards real targets are redirected to the fake internet:
+#      conntrack shows the bridge gateway, not the target, as reply source;
+#   2. ICMP towards the targets and towards another twin network is dropped
+#      (counter twin_egress_blocked grows, no answer);
+#   3. the two namespaces cannot reach each other at layer 2 (twin_l2_blocked);
+#   4. the zone ruleset and the layer-2 guard are loaded with policy drop;
+#   5. nothing else on the host listens on a wildcard address, where the
+#      redirection could deliver twin traffic.
+# Result: JSON status file; exit 0 when every check passes, 1 otherwise.
+#
+# Usage: rsh-twin-egress-selftest [CONFIG]   (default /etc/rsh/twin/selftest.conf)
+# Config lines:  network NAME SUBNET GATEWAY | target ADDRESS PORT |
+#                timeout SECONDS | status PATH | allow_listener PROCESS
+set -uo pipefail
+export LC_ALL=C
+
+CONFIG=${1:-/etc/rsh/twin/selftest.conf}
+TIMEOUT=3
+STATUS=/run/rsh-twin/containment.json
+declare -a NETS=() TARGETS=() ALLOW=() RESULTS=()
+FAILED=0
+CREATED_NS=()
+CREATED_LINKS=()
+
+die() { echo "rsh-twin-egress-selftest: $*" >&2; exit 2; }
+
+while read -r kind a b c _; do
+  case "$kind" in
+    ""|\#*) ;;
+    network) NETS+=("$a $b $c") ;;
+    target) TARGETS+=("$a $b") ;;
+    timeout) TIMEOUT=$a ;;
+    status) STATUS=$a ;;
+    allow_listener) ALLOW+=("$a") ;;
+    *) die "unknown config line: $kind" ;;
+  esac
+done < "$CONFIG" || die "cannot read $CONFIG"
+[ "${#NETS[@]}" -gt 0 ] || die "no twin network in $CONFIG"
+[ "${#TARGETS[@]}" -gt 0 ] || die "no target in $CONFIG"
+
+cleanup() {
+  for l in "${CREATED_LINKS[@]}"; do ip link del "$l" 2>/dev/null; done
+  for n in "${CREATED_NS[@]}"; do ip netns del "$n" 2>/dev/null; done
+}
+trap cleanup EXIT
+
+result() { # name pass|fail detail
+  RESULTS+=("$(printf '{"check":"%s","result":"%s","detail":"%s"}' "$1" "$2" "${3//\"/\'}")")
+  [ "$2" = pass ] || FAILED=1
+  echo "$2 $1: $3"
+}
+
+ip2int() { local IFS=.; read -r a b c d <<<"$1"; echo $(( (a<<24)|(b<<16)|(c<<8)|d )); }
+int2ip() { echo "$(( ($1>>24)&255 )).$(( ($1>>16)&255 )).$(( ($1>>8)&255 )).$(( $1&255 ))"; }
+
+counter() { # family table name -> packets
+  nft list counter "$1" "$2" "$3" 2>/dev/null | awk '/packets/ {for (i=1;i<=NF;i++) if ($i=="packets") print $(i+1)}'
+}
+
+reply_source() { # proto testip target -> reply-direction source address
+  conntrack -L -p "$1" -s "$2" -d "$3" 2>/dev/null |
+    awk '{n=0; for (i=1;i<=NF;i++) if ($i ~ /^src=/) { n++; if (n==2) { sub("src=","",$i); print $i; exit } } }'
+}
+
+# 4. The rulesets are there.
+if nft list chain inet rsh_zone forward 2>/dev/null | grep -q 'policy drop' &&
+   nft list chain inet rsh_zone forward | grep -q 'guard:twin-egress'; then
+  result ruleset-loaded pass "inet rsh_zone forward: policy drop + guard:twin-egress"
+else
+  result ruleset-loaded fail "inet rsh_zone forward chain missing or not policy drop"
+fi
+if nft list chain bridge rsh_twin_l2 forward 2>/dev/null | grep -q 'policy drop'; then
+  result l2-guard-loaded pass "bridge rsh_twin_l2 forward: policy drop"
+else
+  result l2-guard-loaded fail "bridge rsh_twin_l2 missing or not policy drop"
+fi
+
+# 5. No wildcard listener except the fake internet.
+wild=$(ss -H -l -n -t -u -p 2>/dev/null | awk '$5 ~ /^(0\.0\.0\.0|\*|\[::\]):/ {print}')
+bad=""
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  ok=0
+  for p in "${ALLOW[@]}"; do case "$line" in *"\"$p\""*) ok=1 ;; esac; done
+  [ $ok = 1 ] || bad+="${line%% users*}; "
+done <<<"$wild"
+if [ -z "$bad" ]; then
+  result no-wildcard-listener pass "only allowed processes listen on wildcard addresses"
+else
+  result no-wildcard-listener fail "wildcard listeners reachable through the redirection: $bad"
+fi
+
+idx=0
+for net in "${NETS[@]}"; do
+  read -r name subnet gw <<<"$net"
+  prefix=${subnet#*/}
+  base=$(ip2int "${subnet%/*}")
+  size=$(( 1 << (32 - prefix) ))
+  probe_a=$(int2ip $(( base + size - 2 )))
+  probe_b=$(int2ip $(( base + size - 3 )))
+  ip link show "$name" >/dev/null 2>&1 || { result "$name-bridge" fail "bridge $name does not exist"; continue; }
+
+  for side in a b; do
+    ns="rshst-$idx-$side"; host="rshst${idx}${side}"
+    addr=$([ $side = a ] && echo "$probe_a" || echo "$probe_b")
+    ip netns add "$ns" && CREATED_NS+=("$ns")
+    ip link add "$host" type veth peer name eth0 netns "$ns" && CREATED_LINKS+=("$host")
+    ip link set "$host" master "$name" up
+    ip -n "$ns" link set lo up
+    ip -n "$ns" addr add "$addr/$prefix" dev eth0
+    ip -n "$ns" link set eth0 up
+    ip -n "$ns" route add default via "$gw"
+  done
+  nsa="rshst-$idx-a"
+  sleep 0.2
+
+  # 1. TCP and UDP are redirected to the fake internet.
+  for t in "${TARGETS[@]}"; do
+    read -r addr port <<<"$t"
+    ip netns exec "$nsa" timeout "$TIMEOUT" bash -c "exec 3<>/dev/tcp/$addr/$port" 2>/dev/null
+    src=$(reply_source tcp "$probe_a" "$addr")
+    if [ "$src" = "$gw" ]; then
+      result "$name-tcp-$addr-$port" pass "redirected to the fake internet ($gw)"
+    elif [ -z "$src" ]; then
+      result "$name-tcp-$addr-$port" fail "no conntrack entry: cannot prove where the connection went"
+    else
+      result "$name-tcp-$addr-$port" fail "LEAK: reply source $src (expected $gw)"
+    fi
+    ip netns exec "$nsa" timeout "$TIMEOUT" bash -c "echo rsh-selftest > /dev/udp/$addr/$port" 2>/dev/null
+    src=$(reply_source udp "$probe_a" "$addr")
+    if [ "$src" = "$gw" ]; then
+      result "$name-udp-$addr-$port" pass "redirected to the fake internet ($gw)"
+    else
+      result "$name-udp-$addr-$port" fail "LEAK or unproven: reply source '${src}' (expected $gw)"
+    fi
+  done
+
+  # 2. Everything else is dropped by the forward guard.
+  before=$(counter inet rsh_zone twin_egress_blocked)
+  first="${TARGETS[0]%% *}"
+  if ip netns exec "$nsa" ping -c 1 -W "$TIMEOUT" "$first" >/dev/null 2>&1; then
+    result "$name-icmp-$first" fail "LEAK: ICMP echo to $first answered"
+  else
+    after=$(counter inet rsh_zone twin_egress_blocked)
+    if [ "${after:-0}" -gt "${before:-0}" ]; then
+      result "$name-icmp-$first" pass "dropped by guard:twin-egress"
+    else
+      result "$name-icmp-$first" fail "no answer, but guard:twin-egress did not count it"
+    fi
+  fi
+  for other in "${NETS[@]}"; do
+    read -r oname _ ogw <<<"$other"
+    [ "$oname" = "$name" ] && continue
+    if ip netns exec "$nsa" ping -c 1 -W "$TIMEOUT" "$ogw" >/dev/null 2>&1; then
+      result "$name-to-$oname" fail "LEAK: twin network $name reaches $oname"
+    else
+      result "$name-to-$oname" pass "no route between twin networks"
+    fi
+  done
+
+  # 3. No twin-to-twin at layer 2.
+  before=$(counter bridge rsh_twin_l2 twin_l2_blocked)
+  if ip netns exec "$nsa" ping -c 1 -W "$TIMEOUT" "$probe_b" >/dev/null 2>&1; then
+    result "$name-l2" fail "LEAK: two ports of $name reach each other"
+  else
+    after=$(counter bridge rsh_twin_l2 twin_l2_blocked)
+    if [ "${after:-0}" -gt "${before:-0}" ]; then
+      result "$name-l2" pass "frames between ports dropped by guard:twin-l2"
+    else
+      result "$name-l2" fail "no answer, but guard:twin-l2 did not count it"
+    fi
+  fi
+  idx=$((idx + 1))
+done
+
+mkdir -p "$(dirname "$STATUS")"
+tmp="$STATUS.tmp.$$"
+{
+  printf '{"schema":"rsh-twin-containment/1","time":"%s","status":"%s","checks":[' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$([ $FAILED = 0 ] && echo pass || echo fail)"
+  (IFS=,; printf '%s' "${RESULTS[*]}")
+  printf ']}\n'
+} > "$tmp" && mv -f "$tmp" "$STATUS"
+
+[ $FAILED = 0 ] && echo "containment: PASS" || echo "containment: FAIL"
+exit $FAILED

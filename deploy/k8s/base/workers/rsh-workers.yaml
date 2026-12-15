@@ -1,0 +1,134 @@
+# rsh-workers (zone z3_workers): enrichment and outputs. Talks to the bus,
+# the stores, the object store and the SOC's tools (flows api-*, workers-*).
+# Nothing reaches it except metrics scraping. ASSUMED health path /healthz on 9464.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rsh-workers
+  namespace: rsh-workers
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rsh-workers
+  namespace: rsh-workers
+  labels:
+    app.kubernetes.io/name: rsh-workers
+    app.kubernetes.io/part-of: rsh
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rsh-workers
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rsh-workers
+        app.kubernetes.io/part-of: rsh
+    spec:
+      serviceAccountName: rsh-workers
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: rsh-workers
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: rsh-workers
+      containers:
+        - name: rsh-workers
+          image: registry.example.net/rsh/rsh-workers@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: IfNotPresent
+          args:
+            - "run"
+            - "--config"
+            - "/etc/rsh/workers/workers.yaml"
+          ports:
+            - name: metrics
+              containerPort: 9464
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 5
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: postgres
+              mountPath: /var/run/secrets/rsh/postgres
+              readOnly: true
+            - name: nats
+              mountPath: /var/run/secrets/rsh/nats
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: postgres
+          secret:
+            secretName: rsh-state-app
+        - name: nats
+          secret:
+            secretName: rsh-workers-nats
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rsh-workers
+  namespace: rsh-workers
+  labels:
+    app.kubernetes.io/name: rsh-workers
+spec:
+  selector:
+    app.kubernetes.io/name: rsh-workers
+  ports:
+    - name: metrics
+      port: 9464
+      targetPort: metrics
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: rsh-workers
+  namespace: rsh-workers
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rsh-workers

@@ -1,0 +1,16 @@
+# Encrypted block storage for every PersistentVolume (policy: no unencrypted
+# volume). ASSUMED parameters of the Scaleway CSI driver (LUKS with a
+# passphrase from the secret store); verify in spike S6.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: rsh-encrypted
+provisioner: csi.scaleway.com
+reclaimPolicy: Retain
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer
+parameters:
+  type: sbs_5k
+  encrypted: "true"
+  csi.storage.k8s.io/node-stage-secret-name: rsh-volume-passphrase
+  csi.storage.k8s.io/node-stage-secret-namespace: kube-system

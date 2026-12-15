@@ -1,0 +1,7 @@
+---
+rsh_zone: z5_bastion
+# The bastion is the controller: Ansible runs locally there.
+ansible_connection: local
+ansible_ssh_common_args: ""
+base_ssh_allow_tcp_forwarding: local
+base_ssh_permit_open: "{{ bastion_permit_open }}"

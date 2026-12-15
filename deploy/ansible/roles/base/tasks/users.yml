@@ -1,0 +1,41 @@
+---
+- name: Find service accounts the zone ruleset refers to (meta skuid)
+  ansible.builtin.set_fact:
+    base_ruleset_users: "{{ base_zone_rules | regex_findall('meta skuid \"([a-z][a-z0-9-]*)\"') | unique }}"
+
+- name: Create those service accounts before the ruleset is loaded
+  ansible.builtin.user:
+    name: "{{ item }}"
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+    password: "!"
+  loop: "{{ base_ruleset_users }}"
+
+- name: Create the administration account (SSH certificate only, no password)
+  ansible.builtin.user:
+    name: "{{ base_ssh_admin_user }}"
+    shell: /bin/bash
+    password: "!"
+    password_lock: true
+    create_home: true
+  when: base_ssh_enabled
+
+- name: Let administrators use sudo (every command is audited)
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/50-rsh-admin
+    content: |
+      # Managed by Ansible (role base). Access is by SSH certificate issued after SSO + MFA.
+      Defaults:{{ base_ssh_admin_user }} log_subcmds, use_pty
+      {{ base_ssh_admin_user }} ALL=(ALL:ALL) NOPASSWD: ALL
+    owner: root
+    group: root
+    mode: "0440"
+    validate: /usr/sbin/visudo -cf %s
+  when: base_ssh_enabled
+
+- name: Remove the administration sudo rule where SSH is off
+  ansible.builtin.file:
+    path: /etc/sudoers.d/50-rsh-admin
+    state: absent
+  when: not base_ssh_enabled

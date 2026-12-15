@@ -1,0 +1,13 @@
+# {{ ansible_managed }} (role twin_host)
+# Fail closed: a failed self-test stops the twin agent and takes every twin
+# bridge down, which cuts every twin from everything (including the farm).
+[Unit]
+Description=RSHoney twin containment (self-test failed)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/systemctl stop {{ twin_host_agent_unit }}
+{% for n in twin_host_networks %}
+ExecStart=-/usr/sbin/ip link set {{ n.name }} down
+{% endfor %}
+ExecStart=/usr/bin/logger -p auth.crit -t rsh-twin-contain "twin egress self-test failed: agent stopped, twin bridges down"

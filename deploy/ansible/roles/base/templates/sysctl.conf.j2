@@ -1,0 +1,6 @@
+# {{ ansible_managed }} (role base)
+{% for key, value in (base_sysctl | combine(base_sysctl_extra)) | dictsort %}
+{{ key }} = {{ value }}
+{% endfor %}
+net.ipv4.ip_forward = {{ base_ip_forward | ternary(1, 0) }}
+net.ipv6.conf.all.forwarding = {{ base_ip_forward | ternary(1, 0) }}

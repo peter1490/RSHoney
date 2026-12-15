@@ -1,0 +1,65 @@
+---
+- name: Create the PKI directory
+  ansible.builtin.file:
+    path: /etc/rsh/pki
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Install log TLS material from the secret store
+  when: base_log_forward_enabled and base_log_tls_source == 'secret_store'
+  no_log: true
+  ansible.builtin.copy:
+    dest: "/etc/rsh/pki/{{ item.file }}"
+    content: "{{ lookup('rsh_secret', item.ref) }}\n"
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - { file: log-ca.pem, ref: "{{ base_log_tls_ca_ref }}", mode: "0644" }
+    - { file: log-client.pem, ref: "{{ base_log_tls_cert_ref }}", mode: "0644" }
+    - { file: log-client.key, ref: "{{ base_log_tls_key_ref }}", mode: "0600" }
+  notify: Restart rsyslog
+
+- name: Forward syslog and audit records over TLS
+  ansible.builtin.template:
+    src: rsyslog-forward.conf.j2
+    dest: /etc/rsyslog.d/60-rsh-forward.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart rsyslog
+
+- name: Check the rsyslog configuration
+  ansible.builtin.command:
+    cmd: rsyslogd -N1 -f /etc/rsyslog.conf
+  changed_when: false
+
+- name: Create the journald drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Configure journald
+  ansible.builtin.copy:
+    dest: /etc/systemd/journald.conf.d/50-rsh.conf
+    content: |
+      # Managed by Ansible (role base).
+      [Journal]
+      Storage={{ base_journal_storage }}
+      SystemMaxUse={{ base_journal_max_use }}
+      ForwardToSyslog=yes
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart journald
+
+- name: Enable rsyslog
+  ansible.builtin.systemd_service:
+    name: rsyslog
+    enabled: true
+    state: started

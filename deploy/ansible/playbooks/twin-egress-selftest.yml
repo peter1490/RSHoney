@@ -1,0 +1,18 @@
+---
+# Runs the egress self-test on every twin host now and reports. Part of the
+# pre-exposure checklist and of the monthly drill (deploy/runbooks/).
+- name: Twin egress self-test
+  hosts: twin_host
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Run the self-test
+      ansible.builtin.command:
+        cmd: /usr/local/sbin/rsh-twin-egress-selftest /etc/rsh/twin/selftest.conf
+      register: selftest
+      changed_when: false
+      failed_when: selftest.rc != 0
+
+    - name: Show the result
+      ansible.builtin.debug:
+        var: selftest.stdout_lines

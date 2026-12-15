@@ -1,0 +1,71 @@
+---
+# Infrastructure kill switches (docs/07; deploy/runbooks/kill-switches.md).
+# Independent of the application: they work even if rsh-farm, rsh-twin or the
+# control plane misbehave. Target: in force within 60 s.
+#
+#   kill_scope=decoy  kill_addresses=[...]  drop every packet to or from these
+#                                           decoy addresses on the farm nodes
+#   kill_scope=sensor kill_addresses=[...]  drop the tunnels of these sensors
+#                                           (their public addresses) at the hub
+#   kill_scope=zone   kill_zone=decoy-plane cut the decoy plane: farm hub and
+#                                           TUNs drop, twin bridges cut
+#   kill_scope=all                          both, on every farm and twin host
+#   kill_scope=clear                        lift every kill (after review)
+#
+# Sensors have no SSH: the hub drop silences them within seconds; powering
+# them off is the provider step in the runbook.
+- name: Kill switch
+  hosts: "{{ (kill_scope in ['decoy', 'sensor']) | ternary('farm', 'farm:twin_host') }}"
+  become: true
+  gather_facts: false
+  strategy: free
+  vars:
+    kill_scope: ""
+    kill_addresses: []
+    kill_zone: decoy-plane
+    kill_file: /etc/nftables.d/10-rsh-kill.nft
+  tasks:
+    - name: Check the request
+      ansible.builtin.assert:
+        that:
+          - kill_scope in ['decoy', 'sensor', 'zone', 'all', 'clear']
+          - kill_scope not in ['decoy', 'sensor'] or kill_addresses | length > 0
+          - kill_addresses | select('match', '^(0\.0\.0\.0|::)/0$') | list | length == 0
+        quiet: true
+      run_once: true
+
+    - name: Read the current kill state
+      ansible.builtin.slurp:
+        src: "{{ kill_file }}"
+      register: kill_current
+      failed_when: false
+
+    - name: Compute the new kill state
+      ansible.builtin.set_fact:
+        kill_state_addresses: >-
+          {{ [] if kill_scope == 'clear' else
+             (((kill_current.content | default('') | b64decode) | regex_findall('# kill-address (\S+)')) + kill_addresses) | unique }}
+        kill_state_plane: >-
+          {{ kill_scope in ['zone', 'all'] or
+             (kill_scope in ['decoy', 'sensor'] and ('# kill-plane on' in (kill_current.content | default('') | b64decode))) }}
+
+    - name: Write and load the kill table (one atomic nft transaction)
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../roles/base/templates/rsh-kill.nft.j2"
+        dest: "{{ kill_file }}"
+        owner: root
+        group: root
+        mode: "0640"
+        validate: /usr/sbin/nft -c -f %s
+      register: kill_written
+
+    - name: Load it now
+      ansible.builtin.command:
+        cmd: /usr/sbin/nft -f {{ kill_file }}
+      changed_when: kill_written.changed
+
+    - name: Contain the twins as well (agent stopped, bridges down)
+      when: kill_scope in ['zone', 'all'] and 'twin_host' in group_names
+      ansible.builtin.systemd_service:
+        name: rsh-twin-contain.service
+        state: started

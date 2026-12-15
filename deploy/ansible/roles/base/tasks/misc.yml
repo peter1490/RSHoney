@@ -1,0 +1,45 @@
+---
+- name: Set the hostname from the inventory (neutral names only, docs/07 §5.1)
+  ansible.builtin.hostname:
+    name: "{{ inventory_hostname }}"
+  when: base_manage_hostname and not base_container_test
+
+- name: Neutral login banners (nothing that names an operator)
+  ansible.builtin.copy:
+    dest: "{{ item }}"
+    content: ""
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - /etc/issue
+    - /etc/issue.net
+    - /etc/motd
+
+- name: Create the coredump drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/coredump.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Disable core dumps (they could hold captured secrets)
+  ansible.builtin.copy:
+    dest: /etc/systemd/coredump.conf.d/50-rsh.conf
+    content: |
+      [Coredump]
+      Storage=none
+      ProcessSizeMax=0
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Disable core dumps for login sessions
+  ansible.builtin.copy:
+    dest: /etc/security/limits.d/50-rsh.conf
+    content: |
+      *    hard    core    0
+    owner: root
+    group: root
+    mode: "0644"

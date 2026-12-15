@@ -1,0 +1,25 @@
+# {{ ansible_managed }} (role sensor)
+# First boot of a T3 internal sensor: generate the tunnel key on the host and
+# print the public key on the console for out-of-band enrolment
+# (deploy/runbooks/add-sensor.md). The private key never leaves the machine.
+[Unit]
+Description=Generate the rsh-edge tunnel key (first boot)
+ConditionPathExists=!{{ sensor_key_file }}
+Before=rsh-edge.service
+
+[Service]
+Type=oneshot
+User={{ sensor_user }}
+Group={{ sensor_user }}
+UMask=0077
+ExecStart=/usr/local/bin/rsh-edge genkey {{ sensor_key_file }}
+StandardOutput=journal+console
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths={{ sensor_state_dir }}
+PrivateNetwork=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+# {{ ansible_managed }} (role farm)
+# Sensors relay their logs here (flow sensor-log-relay); they are forwarded to
+# the intake with this host's own logs by role base. Sensors authenticate with
+# client certificates issued by the sensor CA.
+module(
+  load="imtcp"
+  StreamDriver.Name="gtls"
+  StreamDriver.Mode="1"
+  StreamDriver.AuthMode="x509/certvalid"
+  StreamDriver.CAFile="/etc/rsh/pki/sensor-ca.pem"
+  StreamDriver.CertFile="/etc/rsh/pki/relay.pem"
+  StreamDriver.KeyFile="/etc/rsh/pki/relay.key"
+  MaxSessions="2000"
+)
+input(type="imtcp" port="{{ farm_log_relay_port }}" name="rsh-sensor-relay")

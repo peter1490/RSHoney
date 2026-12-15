@@ -1,0 +1,49 @@
+---
+- name: Declare the twin bridges
+  ansible.builtin.copy:
+    dest: "/etc/systemd/network/30-{{ item.name }}.netdev"
+    content: |
+      # Managed by Ansible (role twin_host).
+      [NetDev]
+      Name={{ item.name }}
+      Kind=bridge
+
+      [Bridge]
+      STP=no
+      MulticastSnooping=no
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ twin_host_networks }}"
+  loop_control:
+    label: "{{ item.name }}"
+  notify: Restart networkd
+
+- name: Address the bridges (the gateway is the fake internet; no IPv6, no DHCP)
+  ansible.builtin.copy:
+    dest: "/etc/systemd/network/30-{{ item.name }}.network"
+    content: |
+      # Managed by Ansible (role twin_host).
+      [Match]
+      Name={{ item.name }}
+
+      [Network]
+      Address={{ item.gateway }}/{{ item.subnet.split('/')[1] }}
+      ConfigureWithoutCarrier=yes
+      LinkLocalAddressing=no
+      IPv6AcceptRA=no
+      DHCP=no
+      DHCPServer=no
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ twin_host_networks }}"
+  loop_control:
+    label: "{{ item.name }}"
+  notify: Restart networkd
+
+- name: Enable systemd-networkd
+  ansible.builtin.systemd_service:
+    name: systemd-networkd
+    enabled: true
+    state: "{{ twin_host_container_test | ternary(omit, 'started') }}"

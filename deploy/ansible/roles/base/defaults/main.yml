@@ -1,0 +1,113 @@
+---
+# Role `base`: hardened baseline for every RSHoney host. Every variable is
+# documented in meta/argument_specs.yml.
+
+# Zone of this host in deploy/zones/zones.yaml; selects the generated ruleset.
+base_zone: "{{ rsh_zone }}"
+base_zone_rules_file: "{{ inventory_dir }}/zone-rules/{{ base_zone }}.nft"
+
+# Container tests set this: skips what a container cannot do (kernel-wide
+# sysctls, auditd, time adjustment, hostname). Never set it on a real host.
+base_container_test: false
+
+base_manage_hostname: true
+base_apt_update_cache: true
+base_apt_mirror_url: "https://mirror.example.net/debian"
+base_apt_security_mirror_url: "https://mirror.example.net/debian-security"
+base_packages:
+  - nftables
+  - chrony
+  - unattended-upgrades
+  - apt-listchanges
+  - auditd
+  - audispd-plugins
+  - rsyslog
+  - rsyslog-gnutls
+  - ca-certificates
+  - sudo
+base_packages_extra: []
+base_packages_absent:
+  - telnet
+  - ftp
+  - rsh-client
+  - rsh-redone-client
+  - talk
+  - nis
+  - avahi-daemon
+  - cups
+  - rpcbind
+  - exim4-base
+  - postfix
+
+# Time: provider-local NTP servers (zone ops_mirror). Placeholders.
+base_ntp_servers:
+  - ntp1.mirror.example.net
+  - ntp2.mirror.example.net
+
+# Automatic security updates. Hosts whose reboot needs a drain (farm, twin
+# hosts) set base_auto_reboot to false and follow the upgrade runbook.
+base_auto_reboot: false
+base_auto_reboot_time: "04:30"
+
+# SSH: certificates only (issued after SSO + MFA by the SSH CA), no passwords,
+# no authorized_keys. Sensors set base_ssh_enabled: false (nothing listens).
+base_ssh_enabled: true
+base_ssh_listen_addresses: []
+base_ssh_user_ca_public_key: "ssh-ed25519 AAAAPLACEHOLDER-replace-with-the-rsh-ssh-user-ca rsh-ssh-user-ca"
+base_ssh_principals: []
+base_ssh_admin_user: rsh-admin
+base_ssh_allow_tcp_forwarding: "no"
+base_ssh_permit_open: []
+
+# Off-host logging (syslog over TLS to the intake, or to the farm relay for
+# sensors). TLS material comes from the secret store (references) or is
+# delivered at first boot by cloud-init (immutable sensors).
+base_log_forward_enabled: true
+base_log_target_host: "10.66.3.12"
+base_log_target_port: 6514
+base_log_target_name: "intake.rsh.internal.example"
+base_log_tls_source: secret_store   # secret_store | delivered
+base_log_tls_ca_ref: "pki/log-ca-cert"
+base_log_tls_cert_ref: "hosts/{{ inventory_hostname }}/log-client-cert"
+base_log_tls_key_ref: "hosts/{{ inventory_hostname }}/log-client-key"
+base_log_queue_max_disk: "512m"
+base_journal_storage: persistent
+base_journal_max_use: "1G"
+
+# Kernel settings (applied with sysctl --system). Roles add theirs through
+# base_sysctl_extra; forwarding stays off unless a role needs it.
+base_ip_forward: false
+base_sysctl:
+  kernel.kptr_restrict: 2
+  kernel.dmesg_restrict: 1
+  kernel.unprivileged_bpf_disabled: 1
+  net.core.bpf_jit_harden: 2
+  kernel.yama.ptrace_scope: 2
+  kernel.kexec_load_disabled: 1
+  kernel.sysrq: 0
+  kernel.perf_event_paranoid: 3
+  dev.tty.ldisc_autoload: 0
+  fs.protected_hardlinks: 1
+  fs.protected_symlinks: 1
+  fs.protected_fifos: 2
+  fs.protected_regular: 2
+  fs.suid_dumpable: 0
+  net.ipv4.conf.all.accept_redirects: 0
+  net.ipv4.conf.default.accept_redirects: 0
+  net.ipv4.conf.all.secure_redirects: 0
+  net.ipv4.conf.all.send_redirects: 0
+  net.ipv4.conf.default.send_redirects: 0
+  net.ipv4.conf.all.accept_source_route: 0
+  net.ipv4.conf.all.rp_filter: 1
+  net.ipv4.conf.default.rp_filter: 1
+  net.ipv4.conf.all.log_martians: 1
+  net.ipv4.icmp_echo_ignore_broadcasts: 1
+  net.ipv4.icmp_ignore_bogus_error_responses: 1
+  net.ipv4.tcp_syncookies: 1
+  net.ipv6.conf.all.accept_redirects: 0
+  net.ipv6.conf.default.accept_redirects: 0
+  net.ipv6.conf.all.accept_source_route: 0
+base_sysctl_extra: {}
+
+# Audit rules (auditd) shipped through the syslog plugin.
+base_audit_immutable: true

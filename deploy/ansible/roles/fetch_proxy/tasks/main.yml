@@ -1,0 +1,67 @@
+---
+- name: Check that the proxy listens on a private address only
+  ansible.builtin.assert:
+    that:
+      - fetch_proxy_listen is match('^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)')
+      - fetch_proxy_allow | length > 0
+      - "'0.0.0.0/0' not in fetch_proxy_allow"
+      - fetch_proxy_connect_ports | difference([80, 443]) | length == 0
+    fail_msg: The fetch proxy listens privately, serves only twin hosts and connects to 80/443 only.
+    quiet: true
+
+- name: Install tinyproxy
+  ansible.builtin.apt:
+    name: tinyproxy
+    state: present
+    install_recommends: false
+
+- name: Configure tinyproxy
+  ansible.builtin.template:
+    src: tinyproxy.conf.j2
+    dest: /etc/tinyproxy/tinyproxy.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart tinyproxy
+
+- name: Create the unit drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/tinyproxy.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Sandbox tinyproxy
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/tinyproxy.service.d/50-rsh-sandbox.conf
+    content: |
+      # Managed by Ansible (role fetch_proxy).
+      [Service]
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ProtectHome=yes
+      ReadWritePaths=/var/log/tinyproxy /run/tinyproxy
+      PrivateTmp=yes
+      PrivateDevices=yes
+      ProtectKernelTunables=yes
+      ProtectKernelModules=yes
+      ProtectControlGroups=yes
+      RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+      RestrictNamespaces=yes
+      LockPersonality=yes
+      MemoryDenyWriteExecute=yes
+      SystemCallArchitectures=native
+      MemoryMax=512M
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart tinyproxy
+
+- name: Enable tinyproxy
+  ansible.builtin.systemd_service:
+    name: tinyproxy
+    enabled: true
+    state: started

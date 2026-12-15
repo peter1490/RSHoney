@@ -1,0 +1,22 @@
+# Deliberately bad: a route from the corporate network to the farm, and a second
+# flow from an internal sensor besides its tunnel.
+fixture: model
+schema: rsh-zone-model/1
+extends: ../../zones.yaml
+add_flows:
+  - id: bad-corp-to-farm
+    from: corp
+    to: z1_farm
+    service: https
+    via: private
+    purpose: Deliberately forbidden flow (negative test).
+  - id: bad-internal-sensor-dns
+    from: z0_sensor_internal
+    to: corp
+    service: dns
+    via: local
+    purpose: Deliberately forbidden flow (negative test).
+expect:
+  - "invariant no-corporate-route: flow bad-corp-to-farm"
+  - "invariant internal-sensor-tunnel-only: flow bad-internal-sensor-dns"
+  - "invariant no-route-to-corporate: flow bad-internal-sensor-dns"

@@ -1,0 +1,18 @@
+# {{ ansible_managed }} (role sensor)
+# Static addressing: an internal sensor uses nothing of the corporate network
+# (no DHCP, no DNS, no NTP); the tunnel is its only flow.
+[Match]
+Name={{ sensor_network.interface }}
+
+[Network]
+DHCP=no
+IPv6AcceptRA=no
+LinkLocalAddressing=no
+LLMNR=no
+MulticastDNS=no
+{% for address in sensor_network.addresses %}
+Address={{ address }}
+{% endfor %}
+{% if sensor_network.gateway is defined %}
+Gateway={{ sensor_network.gateway }}
+{% endif %}

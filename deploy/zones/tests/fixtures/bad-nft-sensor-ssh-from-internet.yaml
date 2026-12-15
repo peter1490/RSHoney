@@ -1,0 +1,9 @@
+# Deliberately bad: an SSH accept added to the sensor's host firewall.
+fixture: nft
+env: prod
+zone: z0_sensor
+inject:
+  chain: input
+  rule: 'tcp dport { 22 } accept comment "flow:admin-ssh-bastion"'
+expect:
+  - "permits *any* -> z0_sensor tcp/22, which no flow of the model lists"

@@ -1,0 +1,23 @@
+---
+- name: Install the relay's TLS material
+  no_log: true
+  ansible.builtin.copy:
+    dest: "/etc/rsh/pki/{{ item.file }}"
+    content: "{{ lookup('rsh_secret', item.ref) }}\n"
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - { file: relay.pem, ref: "{{ farm_log_relay_cert_ref }}", mode: "0644" }
+    - { file: relay.key, ref: "{{ farm_log_relay_key_ref }}", mode: "0600" }
+    - { file: sensor-ca.pem, ref: "{{ farm_log_relay_client_ca_ref }}", mode: "0644" }
+  notify: Restart rsyslog
+
+- name: Accept sensor logs over mutually authenticated TLS
+  ansible.builtin.template:
+    src: rsyslog-relay.conf.j2
+    dest: /etc/rsyslog.d/40-rsh-relay.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart rsyslog

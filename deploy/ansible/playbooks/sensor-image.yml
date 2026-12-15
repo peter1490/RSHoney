@@ -1,0 +1,32 @@
+---
+# Bakes a sensor image on a throw-away build VM (connection set by the image
+# pipeline). The per-sensor configuration and, for T1, the key are written at
+# first boot by cloud-init (deploy/tofu/modules/sensor-cloudinit); a T3 image
+# generates its key on first boot and prints the public key on the console.
+#   ansible-playbook -i <build-vm>, -e rsh_zone=z0_sensor playbooks/sensor-image.yml
+- name: Sensor image
+  hosts: all
+  become: true
+  vars:
+    base_ssh_enabled: false
+    base_manage_hostname: false
+    sensor_mode: image
+  pre_tasks:
+    - name: Only sensor zones
+      ansible.builtin.assert:
+        that: rsh_zone in ['z0_sensor', 'z0_sensor_internal']
+        quiet: true
+  roles:
+    - role: base
+    - role: sensor
+  post_tasks:
+    - name: Remove build-time identity (machine id, host keys, logs)
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          truncate -s 0 /etc/machine-id
+          rm -f /var/lib/dbus/machine-id /etc/ssh/ssh_host_*
+          journalctl --rotate && journalctl --vacuum-time=1s
+          cloud-init clean --logs --seed || true
+        executable: /bin/bash
+      changed_when: true

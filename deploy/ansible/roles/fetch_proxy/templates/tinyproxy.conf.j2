@@ -1,0 +1,23 @@
+# {{ ansible_managed }} (role fetch_proxy)
+# CONNECT-only egress for the fake internet's fetch path. The nftables
+# ruleset of this host (flow fetch-egress-out) lets only the tinyproxy user
+# reach the internet, on 80/443, never a reserved or private address.
+User tinyproxy
+Group tinyproxy
+Listen {{ fetch_proxy_listen }}
+Port {{ fetch_proxy_port }}
+Timeout {{ fetch_proxy_timeout }}
+MaxClients {{ fetch_proxy_max_clients }}
+{% for a in fetch_proxy_allow %}
+Allow {{ a }}
+{% endfor %}
+{% for p in fetch_proxy_connect_ports %}
+ConnectPort {{ p }}
+{% endfor %}
+{% if fetch_proxy_disable_via %}
+DisableViaHeader Yes
+{% endif %}
+XTinyproxy No
+LogLevel {{ fetch_proxy_log_level }}
+Syslog On
+PidFile "/run/tinyproxy/tinyproxy.pid"

@@ -1,0 +1,204 @@
+# Host telemetry intake (zone z3_intake): syslog over TLS (6514) and OTLP
+# (4317) pushed by every host (flows host-telemetry, host-metrics); stored in
+# ClickHouse. Z3 never scrapes Z0-Z2: hosts push, this only receives.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rsh-intake
+  namespace: rsh-data
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rsh-intake
+  namespace: rsh-data
+  labels:
+    app.kubernetes.io/name: rsh-intake
+    app.kubernetes.io/part-of: rsh
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rsh-intake
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rsh-intake
+        app.kubernetes.io/part-of: rsh
+    spec:
+      serviceAccountName: rsh-intake
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: rsh-intake
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: rsh-intake
+      containers:
+        - name: rsh-intake
+          image: otel/opentelemetry-collector-contrib@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--config=/etc/otelcol/config.yaml"
+          ports:
+            - name: syslog-tls
+              containerPort: 6514
+            - name: otlp
+              containerPort: 4317
+            - name: metrics
+              containerPort: 9464
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          livenessProbe:
+            tcpSocket:
+              port: metrics
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: metrics
+            periodSeconds: 5
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: config
+              mountPath: /etc/otelcol
+              readOnly: true
+            - name: tls
+              mountPath: /var/run/secrets/rsh/intake-tls
+              readOnly: true
+            - name: clickhouse
+              mountPath: /var/run/secrets/rsh/clickhouse
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: config
+          configMap:
+            name: rsh-intake
+        - name: tls
+          secret:
+            secretName: rsh-intake-tls
+        - name: clickhouse
+          secret:
+            secretName: rsh-intake-clickhouse
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rsh-intake
+  namespace: rsh-data
+  labels:
+    app.kubernetes.io/name: rsh-intake
+spec:
+  selector:
+    app.kubernetes.io/name: rsh-intake
+  ports:
+    - name: syslog-tls
+      port: 6514
+      targetPort: syslog-tls
+    - name: otlp
+      port: 4317
+      targetPort: otlp
+    - name: metrics
+      port: 9464
+      targetPort: metrics
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: rsh-intake
+  namespace: rsh-data
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rsh-intake
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rsh-intake
+  namespace: rsh-data
+data:
+  config.yaml: |
+    receivers:
+      syslog:
+        tcp:
+          listen_address: 0.0.0.0:6514
+          tls:
+            cert_file: /var/run/secrets/rsh/intake-tls/tls.crt
+            key_file: /var/run/secrets/rsh/intake-tls/tls.key
+            client_ca_file: /var/run/secrets/rsh/intake-tls/ca.crt
+        protocol: rfc5424
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+            tls:
+              cert_file: /var/run/secrets/rsh/intake-tls/tls.crt
+              key_file: /var/run/secrets/rsh/intake-tls/tls.key
+              client_ca_file: /var/run/secrets/rsh/intake-tls/ca.crt
+    processors:
+      batch: {}
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 80
+    exporters:
+      clickhouse:
+        endpoint: https://clickhouse-rsh-events.rsh-data.svc.cluster.local:8443
+        database: host_telemetry
+        username: intake
+        password: ${file:/var/run/secrets/rsh/clickhouse/password}
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+    service:
+      extensions: [health_check]
+      telemetry:
+        metrics:
+          readers:
+            - pull:
+                exporter:
+                  prometheus:
+                    host: 0.0.0.0
+                    port: 9464
+      pipelines:
+        logs:
+          receivers: [syslog]
+          processors: [memory_limiter, batch]
+          exporters: [clickhouse]
+        metrics:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [clickhouse]

@@ -1,0 +1,54 @@
+# Address plan of the `dev` environment (a disposable cluster plus lab VMs) —
+# PLACEHOLDERS, same rules as prod.yaml: documentation ranges for anything
+# public, RFC 1918 placeholders for private ranges. Used by the Kubernetes
+# `dev` overlay; no host inventory uses it.
+
+environment: dev
+
+# Artefacts generated for this environment (zonectl.py generate).
+outputs: [cloud, k8s]
+
+zones:
+  internet: { public: ["0.0.0.0/0", "::/0"] }
+  corp: { public: ["192.0.2.0/26"] }
+  admin_clients: { public: ["192.0.2.96/28"] }
+  ops_mirror: { public: ["203.0.113.200/29"] }
+  provider_metadata: { local: ["169.254.169.254/32"] }
+  idp: { public: ["203.0.113.222/32"] }
+  secret_store: { public: ["203.0.113.223/32"] }
+  ext_integrations: { public: ["203.0.113.232/29"] }
+  objstore: { public: ["203.0.113.248/29"] }
+  z3_kube_api: { private: ["10.96.2.1/32"] }
+  z4_lab: {}
+
+  z0_sensor: { public: ["198.51.100.64/28"] }
+  z0_sensor_internal: { public: ["192.0.2.81/32"] }
+
+  z1_farm: { public: ["203.0.113.40/32"], private: ["10.96.1.10/32"] }
+  z1_decoys: { local: ["198.51.100.96/27"] }
+
+  z2_twin_host: { public: ["203.0.113.41/32"], private: ["10.96.1.20/32"] }
+  z2_twin: { local: ["10.97.0.0/24"] }
+  z2_fakenet: { local: ["10.97.0.1/32"] }
+  z2_fetch_egress: { public: ["203.0.113.42/32"], private: ["10.96.1.30/32"] }
+
+  z3_gateway: { private: ["10.96.3.13/32"] }
+  z3_sso: {}
+  z3_console: {}
+  z3_api: { private: ["10.96.3.11/32"] }
+  z3_workers: {}
+  z3_intake: { private: ["10.96.3.12/32"] }
+  z3_nats: { private: ["10.96.3.10/32"] }
+  z3_clickhouse: {}
+  z3_clickhouse_keeper: {}
+  z3_postgres: {}
+  z3_kube_dns: {}
+  z3_monitoring: {}
+  z3_op_envoy_gateway: {}
+  z3_op_cnpg: {}
+  z3_op_clickhouse: {}
+
+  z5_bastion: { public: ["203.0.113.43/32"], private: ["10.96.1.5/32"] }
+
+twin_networks:
+  - { name: rshtw0, subnet: 10.97.0.0/24, gateway: 10.97.0.1 }

@@ -1,0 +1,14 @@
+---
+# Variables of the container tests (tests/run-role-tests.sh, molecule).
+# Placeholders only; TLS material is generated per run by tests/prepare.yml.
+base_container_test: true
+base_manage_hostname: false
+base_apt_update_cache: false
+base_zone_rules_file: "{{ rsh_test_root }}/inventories/prod/zone-rules/{{ rsh_zone }}.nft"
+base_audit_immutable: false
+farm_container_test: true
+farm_install_binary: false
+sensor_install_binary: false
+twin_host_container_test: true
+twin_host_require_kvm: false
+twin_host_selftest_enabled: false

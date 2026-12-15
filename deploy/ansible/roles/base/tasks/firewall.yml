@@ -1,0 +1,73 @@
+---
+- name: Create the ruleset directory
+  ansible.builtin.file:
+    path: /etc/nftables.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Install the zone ruleset generated from deploy/zones/zones.yaml
+  ansible.builtin.copy:
+    content: "{{ base_zone_rules }}\n"
+    dest: /etc/nftables.d/50-rsh-zone.nft
+    owner: root
+    group: root
+    mode: "0640"
+    validate: /usr/sbin/nft -c -f %s
+  notify: Reload nftables
+
+- name: Install the (empty) kill table once; playbooks/kill-switch.yml owns it afterwards
+  ansible.builtin.template:
+    src: rsh-kill.nft.j2
+    dest: /etc/nftables.d/10-rsh-kill.nft
+    owner: root
+    group: root
+    mode: "0640"
+    force: false
+    validate: /usr/sbin/nft -c -f %s
+  notify: Reload nftables
+
+- name: Load only our rulesets (no flush, so rsh-edge's table survives a reload)
+  ansible.builtin.copy:
+    dest: /etc/nftables.conf
+    content: |
+      #!/usr/sbin/nft -f
+      # Managed by Ansible (role base). Do not add "flush ruleset": it would
+      # remove rsh-edge's netdev table and open the host while reloading.
+      include "/etc/nftables.d/*.nft"
+    owner: root
+    group: root
+    mode: "0750"
+    validate: /usr/sbin/nft -c -f %s
+  notify: Reload nftables
+
+- name: Create the nftables unit drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/nftables.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Never flush the ruleset when nftables.service stops (fail closed)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/nftables.service.d/50-rsh-fail-closed.conf
+    content: |
+      # Managed by Ansible (role base). Stopping the unit leaves the rules in
+      # place: a stopped firewall must not mean an open host.
+      [Service]
+      ExecStop=
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+- name: Flush handlers so the ruleset is live before services start
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start nftables
+  ansible.builtin.systemd_service:
+    name: nftables
+    enabled: true
+    state: started

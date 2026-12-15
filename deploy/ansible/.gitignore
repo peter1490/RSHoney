@@ -1,0 +1,3 @@
+# Release artefacts are fetched and verified per run, never committed.
+artifacts/
+*.retry

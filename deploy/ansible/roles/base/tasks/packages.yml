@@ -1,0 +1,27 @@
+---
+- name: Point APT at the provider-local mirror only
+  ansible.builtin.template:
+    src: debian.sources.j2
+    dest: /etc/apt/sources.list.d/debian.sources
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Remove the legacy sources list
+  ansible.builtin.file:
+    path: /etc/apt/sources.list
+    state: absent
+
+- name: Install the baseline packages
+  ansible.builtin.apt:
+    name: "{{ base_packages + base_packages_extra }}"
+    state: present
+    install_recommends: false
+    update_cache: "{{ base_apt_update_cache }}"
+    cache_valid_time: 3600
+
+- name: Purge packages a decoy platform host must not have
+  ansible.builtin.apt:
+    name: "{{ base_packages_absent }}"
+    state: absent
+    purge: true

@@ -1,0 +1,64 @@
+---
+- name: Mount the encrypted data volume with project quotas
+  when: farm_storage_device | length > 0
+  block:
+    - name: Format the data volume (only when it has no filesystem)
+      community.general.filesystem:
+        dev: "{{ farm_storage_device }}"
+        fstype: xfs
+
+    - name: Mount it with project quotas
+      ansible.posix.mount:
+        path: "{{ farm_storage_mount }}"
+        src: "{{ farm_storage_device }}"
+        fstype: xfs
+        opts: "defaults,nodev,nosuid,noexec,prjquota"
+        state: mounted
+
+- name: Create the state, spool and recordings directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ farm_user }}"
+    group: "{{ farm_user }}"
+    mode: "0750"
+  loop:
+    - "{{ farm_state_dir }}"
+    - "{{ farm_spool_dir }}"
+    - "{{ farm_recordings_dir }}"
+
+- name: Declare the quota projects
+  when: farm_storage_device | length > 0
+  ansible.builtin.copy:
+    dest: "{{ item.dest }}"
+    content: "{{ item.content }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - dest: /etc/projects
+      content: "{% for q in farm_quotas %}{{ q.id }}:{{ q.path }}\n{% endfor %}"
+    - dest: /etc/projid
+      content: "{% for q in farm_quotas %}rsh-{{ q.name }}:{{ q.id }}\n{% endfor %}"
+  loop_control:
+    label: "{{ item.dest }}"
+
+- name: Read the current quota limits
+  when: farm_storage_device | length > 0
+  ansible.builtin.command:
+    cmd: xfs_quota -x -c "report -p -b -N" {{ farm_storage_mount }}
+  register: farm_quota_report
+  changed_when: false
+
+- name: Apply the quota limits
+  when: >-
+    farm_storage_device | length > 0 and
+    not (farm_quota_report.stdout is search('(?m)^#?' ~ item.id ~ '\s'))
+  ansible.builtin.command:
+    cmd: >-
+      xfs_quota -x -c "project -s rsh-{{ item.name }}"
+      -c "limit -p bhard={{ item.hard }} rsh-{{ item.name }}" {{ farm_storage_mount }}
+  changed_when: true
+  loop: "{{ farm_quotas }}"
+  loop_control:
+    label: "{{ item.name }}"

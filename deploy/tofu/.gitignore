@@ -1,0 +1,11 @@
+# Never commit local state, plans, backend settings or variable files: they
+# can hold addresses, names or (encrypted) secrets of a real deployment.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+plan.bin
+backend.hcl
+*.tfvars
+*.tfvars.json
+!*.example
