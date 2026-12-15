@@ -1,0 +1,15 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative vendor-identifier label table. Labels are informational: they help an analyst
+# read an event and never change what the responder sends. The only entry not invented is the
+# RFC 3947 NAT-traversal identifier, defined by that RFC as MD5("RFC 3947").
+note: "illustrative table for tests; values invented except the RFC 3947 entry"
+entries:
+  - label: "NAT-T (RFC 3947)"
+    match: !md5_of "RFC 3947"
+  - label: "illustrative NAT-T draft"
+    match: !exact "1c82e958192f6ea2aca6d795018ab71e"
+  - label: "illustrative client"
+    match: !md5_of "illustrative client"
+  - label: "illustrative versioned family"
+    match: !prefix "deadbeef"
