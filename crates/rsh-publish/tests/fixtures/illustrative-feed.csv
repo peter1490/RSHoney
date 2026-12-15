@@ -1,0 +1,12 @@
+# UNVERIFIED — not captured from a reference system
+kind,value,confidence,first_seen,last_seen,expires,source_class,stage,honey_credential,tags,vulns,sessions
+"address","198.18.0.10",80,"2025-12-06T04:46:40.000Z","2025-12-06T05:45:40.000Z","2025-12-07T05:46:40.000Z","exploit_sprayer","payload_delivery",false,"cve-2024-21762;exploit","CVE-2024-21762","sess-a1;sess-a2"
+"address","198.18.0.11",80,"2025-12-06T04:46:40.000Z","2025-12-06T05:45:40.000Z","2025-12-07T05:46:40.000Z","exploit_sprayer","trigger",false,"'-sum","","'-2-3"
+"address","2001:2::beef",95,"2025-12-06T04:46:40.000Z","2025-12-06T05:45:40.000Z","2025-12-07T05:46:40.000Z","hands_on_operator","",true,"","","sess-b1"
+"network","198.18.1.0/24",80,"2025-12-06T04:46:40.000Z","2025-12-06T05:45:40.000Z","2025-12-07T05:46:40.000Z","exploit_sprayer","execution",false,"","","sess-0001"
+"url","http://evil.zz/=cmd|'%20/C%20calc'!A0?q=%3Cscript%3Ealert(1)%3C/script%3E",70,"2025-12-06T04:46:40.000Z","2025-12-06T05:45:40.000Z","2025-12-07T05:46:40.000Z","exploit_sprayer","execution",false,"","","sess-0001"
+"domain","c2.evil.zz",80,"2025-12-06T04:46:40.000Z","2025-12-06T05:45:40.000Z","2025-12-07T05:46:40.000Z","exploit_sprayer","execution",false,"","","sess-0001"
+"file_hash","md5:098f6bcd4621d373cade4e832627b4f6",80,"2025-12-06T04:46:40.000Z","2025-12-06T05:45:40.000Z","2025-12-07T05:46:40.000Z","exploit_sprayer","execution",false,"","","sess-0001"
+"file_hash","sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",80,"2025-12-06T04:46:40.000Z","2025-12-06T05:45:40.000Z","2025-12-07T05:46:40.000Z","exploit_sprayer","execution",false,"","","sess-0001"
+"client_fingerprint","hassh:@SUM(1+1)*cmd|'/C.calc'!A0",80,"2025-12-06T04:46:40.000Z","2025-12-06T05:45:40.000Z","2025-12-07T05:46:40.000Z","exploit_sprayer","execution",false,"","","sess-0001"
+"client_fingerprint","ja4:t13d1516h2_8daaf6152771_02713d6af862",80,"2025-12-06T04:46:40.000Z","2025-12-06T05:45:40.000Z","2025-12-07T05:46:40.000Z","exploit_sprayer","execution",false,"","","sess-0001"

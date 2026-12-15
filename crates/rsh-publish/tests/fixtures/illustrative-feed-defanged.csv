@@ -1,0 +1,12 @@
+# UNVERIFIED — not captured from a reference system
+kind,value,tags
+"address","198[.]18[.]0[.]10","cve-2024-21762;exploit"
+"address","198[.]18[.]0[.]11","'-sum"
+"address","2001[:]2[:][:]beef",""
+"network","198[.]18[.]1[.]0/24",""
+"url","hxxp://evil[.]zz/=cmd|'%20/C%20calc'!A0?q=%3Cscript%3Ealert(1)%3C/script%3E",""
+"domain","c2[.]evil[.]zz",""
+"file_hash","md5:098f6bcd4621d373cade4e832627b4f6",""
+"file_hash","sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",""
+"client_fingerprint","hassh:@SUM(1+1)*cmd|'/C.calc'!A0",""
+"client_fingerprint","ja4:t13d1516h2_8daaf6152771_02713d6af862",""

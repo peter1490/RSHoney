@@ -1,0 +1,8 @@
+# UNVERIFIED — not captured from a reference system
+# feed: intel-all (Indicator set)
+# generated: 2025-12-06T05:46:40.000Z
+# entries: 4
+198.18.0.10
+198.18.0.11
+2001:2::beef
+198.18.1.0/24

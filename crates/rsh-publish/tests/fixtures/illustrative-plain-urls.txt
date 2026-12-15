@@ -1,0 +1,5 @@
+# UNVERIFIED — not captured from a reference system
+# feed: intel-all (Indicator set)
+# generated: 2025-12-06T05:46:40.000Z
+# entries: 1
+http://evil.zz/=cmd|'%20/C%20calc'!A0?q=%3Cscript%3Ealert(1)%3C/script%3E
