@@ -1,0 +1,2597 @@
+//! The connection state machine.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use rsa::traits::PublicKeyParts;
+use rsh_base::{AuthDecision, BoxedIo, CapturedCredential, CapturedSecret, ConnInfo, Env};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
+
+use crate::auth::{caching_sha2_response, ct_eq, native_crackable, native_response, rsa_password};
+use crate::classify::{Classification, truncate_str};
+use crate::codec::{
+    BinParam, ChangeUser, ClientHello, CodecError, ColumnDef, Command, HandshakeResponse,
+    MAX_PACKET_PAYLOAD, caps, column_flags, enc, parse_client_hello, parse_command, parse_execute,
+    put_lenenc, put_lenenc_bytes, status, text_to_binary,
+};
+use crate::events::{
+    AnomalyKind, Attribute, EndReason, FileRequestKind, MyEvent, MyEventKind, PasswordPath,
+    StatementOutcome, TlsOutcome,
+};
+use crate::handler::{Admission, MyHandler};
+use crate::io::PrefixedIo;
+use crate::persona::{
+    AdmissionPoint, ConnType, EarlyData, FastAuth, Field, Item, LimitAction, MyPersona, Plugin,
+    PrepareMiss, SetOptionReply, SwitchScramble,
+};
+use crate::responder::{
+    Answer, Cell, Effect, ErrorOut, PreparedInfo, QueryPath, QueryRequest, SessionState, Statement,
+    StatementResult,
+};
+use crate::sqltok::{Dialect, TokenKind, normalize, split_statements, tokenize};
+use crate::upload::{UploadMeta, UploadOrigin, UploadStream};
+use crate::{MySummary, SERVICE};
+
+const D: Dialect = Dialect::MYSQL;
+
+type Flow<T = ()> = Result<T, EndReason>;
+
+/// Longest identifier (user, database) kept from the handshake.
+const MAX_IDENTIFIER: usize = 1024;
+/// Tracking entry types (protocol constants).
+const TRACK_SYSTEM_VARIABLES: u8 = 0;
+const TRACK_SCHEMA: u8 = 1;
+const TRACK_STATE_CHANGE: u8 = 2;
+/// Auth-more-data markers (protocol constants).
+const MORE_DATA: u8 = 0x01;
+const FAST_AUTH_SUCCESS: u8 = 0x03;
+const PERFORM_FULL_AUTH: u8 = 0x04;
+const AUTH_SWITCH: u8 = 0xfe;
+/// Public-key request bytes per plugin (protocol constants).
+const CACHING_SHA2_KEY_REQUEST: u8 = 0x02;
+const SHA256_KEY_REQUEST: u8 = 0x01;
+/// First byte of a TLS handshake record (RFC 8446 content type 22).
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+
+#[derive(Default)]
+struct Stats {
+    bytes_in: u64,
+    bytes_out: u64,
+    peak_buffered: usize,
+    statements: u32,
+    misses: u32,
+    credentials: u32,
+    uploads: u32,
+}
+
+struct LongData {
+    stream: UploadStream,
+    meta: UploadMeta,
+    preview: Vec<u8>,
+}
+
+struct Prepared {
+    stmt: Arc<Statement>,
+    params: usize,
+    types: Option<Vec<(u8, bool)>>,
+    long_data: BTreeMap<u16, LongData>,
+}
+
+/// Which deadline a wait is bounded by.
+#[derive(Clone, Copy)]
+enum Wait {
+    Auth,
+    Command,
+}
+
+enum ReadOutcome {
+    Read(std::io::Result<usize>),
+    Timeout,
+    Shutdown,
+}
+
+#[derive(Default)]
+struct Track {
+    variables: Vec<u8>,
+    schema: Option<String>,
+    state: bool,
+}
+
+pub(crate) struct Session {
+    io: Option<BoxedIo>,
+    rbuf: BytesMut,
+    plain: BytesMut,
+    out: Vec<u8>,
+    seq: u8,
+    cseq: u8,
+    compressed: bool,
+    conn: ConnInfo,
+    persona: Arc<MyPersona>,
+    handler: Arc<dyn MyHandler>,
+    env: Arc<dyn Env>,
+    start_mono: Duration,
+    session_deadline: Instant,
+    auth_deadline: Instant,
+    ev_seq: u64,
+    stats: Stats,
+    state: SessionState,
+    initial_vars: BTreeMap<String, (String, String)>,
+    server_caps: u32,
+    client_caps: u32,
+    caps: u32,
+    hello_seen: bool,
+    conn_id: u32,
+    scramble: Vec<u8>,
+    attrs: Vec<(String, String)>,
+    driver: Option<String>,
+    interactive: bool,
+    prepared: HashMap<u32, Prepared>,
+    next_stmt: u32,
+    upload_index: u32,
+    auth_rounds: usize,
+    rsa: Option<(rsa::PrivateKey, rsa::PublicKey)>,
+    logged_in: bool,
+    track: Track,
+}
+
+fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn cut(b: &[u8], max: usize) -> String {
+    lossy(b.get(..b.len().min(max)).unwrap_or_default())
+}
+
+fn until_nul(b: &[u8]) -> Vec<u8> {
+    b.split(|&x| x == 0).next().unwrap_or_default().to_vec()
+}
+
+fn trim_ascii(b: &[u8]) -> &[u8] {
+    let start = b
+        .iter()
+        .position(|c| !c.is_ascii_whitespace())
+        .unwrap_or(b.len());
+    let end = b
+        .iter()
+        .rposition(|c| !c.is_ascii_whitespace())
+        .map_or(start, |e| e + 1);
+    b.get(start..end.max(start)).unwrap_or_default()
+}
+
+fn u24(b: &[u8]) -> usize {
+    let g = |i: usize| usize::from(b.get(i).copied().unwrap_or(0));
+    g(0) | (g(1) << 8) | (g(2) << 16)
+}
+
+fn parse_bool(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" => Some(true),
+        "0" | "off" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn secret_of(pw: Vec<u8>) -> CapturedSecret {
+    match String::from_utf8(pw) {
+        Ok(password) => CapturedSecret::Plaintext { password },
+        Err(e) => CapturedSecret::PlaintextBytes {
+            password: e.into_bytes(),
+        },
+    }
+}
+
+/// Path of a `LOAD DATA|XML … LOCAL INFILE '<path>'` statement.
+fn local_infile(st: &Statement) -> Option<String> {
+    let t = &st.tokens;
+    if !t.first()?.is_word("load") {
+        return None;
+    }
+    let kind = t.get(1)?;
+    if !(kind.is_word("data") || kind.is_word("xml")) {
+        return None;
+    }
+    let mut i = 2;
+    while t
+        .get(i)
+        .is_some_and(|x| x.is_word("low_priority") || x.is_word("concurrent"))
+    {
+        i += 1;
+    }
+    if !t.get(i)?.is_word("local") || !t.get(i + 1)?.is_word("infile") {
+        return None;
+    }
+    Some(match t.get(i + 2) {
+        Some(p) if p.kind == TokenKind::String => p.value.clone(),
+        Some(p) => st.text_of(p).to_owned(),
+        None => String::new(),
+    })
+}
+
+impl Session {
+    pub(crate) fn new(
+        io: BoxedIo,
+        conn: ConnInfo,
+        persona: Arc<MyPersona>,
+        handler: Arc<dyn MyHandler>,
+        env: Arc<dyn Env>,
+    ) -> Self {
+        let now = Instant::now();
+        let session_deadline = now + Duration::from_millis(persona.timeouts.session_ms);
+        let auth_deadline = now + Duration::from_millis(persona.timeouts.connect.ms);
+        let start_mono = env.monotonic();
+        let rsa = persona
+            .auth
+            .key_pair
+            .as_ref()
+            .and_then(|kp| crate::auth::load_key_pair(kp).ok());
+        Self {
+            io: Some(io),
+            rbuf: BytesMut::with_capacity(8192),
+            plain: BytesMut::with_capacity(8192),
+            out: Vec::new(),
+            seq: 0,
+            cseq: 0,
+            compressed: false,
+            conn,
+            persona,
+            handler,
+            env,
+            start_mono,
+            session_deadline,
+            auth_deadline,
+            ev_seq: 0,
+            stats: Stats::default(),
+            state: SessionState::default(),
+            initial_vars: BTreeMap::new(),
+            server_caps: 0,
+            client_caps: 0,
+            caps: 0,
+            hello_seen: false,
+            conn_id: 0,
+            scramble: Vec::new(),
+            attrs: Vec::new(),
+            driver: None,
+            interactive: false,
+            prepared: HashMap::new(),
+            next_stmt: 1,
+            upload_index: 0,
+            auth_rounds: 0,
+            rsa,
+            logged_in: false,
+            track: Track::default(),
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Plumbing
+    // -----------------------------------------------------------------------------------------
+
+    fn elapsed_ms(&self) -> u64 {
+        let d = self.env.monotonic().saturating_sub(self.start_mono);
+        u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn emit(&mut self, kind: MyEventKind) {
+        let ev = MyEvent {
+            seq: self.ev_seq,
+            elapsed_ms: self.elapsed_ms(),
+            kind,
+        };
+        self.ev_seq += 1;
+        self.handler.on_event(&self.conn, &ev);
+    }
+
+    fn anomaly(&mut self, kind: AnomalyKind) {
+        tracing::debug!(?kind, "mysql anomaly");
+        self.emit(MyEventKind::Anomaly { kind });
+    }
+
+    fn truncate(&self, b: &[u8]) -> Vec<u8> {
+        b.get(..b.len().min(self.persona.limits.max_event_bytes))
+            .unwrap_or_default()
+            .to_vec()
+    }
+
+    fn truncate_text(&self, s: &str) -> String {
+        truncate_str(s, self.persona.limits.max_event_bytes).to_owned()
+    }
+
+    fn random_u64(&self) -> u64 {
+        u64::from_le_bytes(rsh_base::random_array::<8>(self.env.as_ref()))
+    }
+
+    fn random_in(&self, lo: u64, hi: u64) -> u64 {
+        if hi <= lo {
+            return lo;
+        }
+        let span = (hi - lo).saturating_add(1);
+        lo + self.random_u64() % span
+    }
+
+    fn new_scramble(&self) -> Vec<u8> {
+        let rule = &self.persona.greeting.scramble;
+        let allowed: Vec<u8> = (rule.min..=rule.max)
+            .filter(|b| !rule.exclude.contains(b))
+            .collect();
+        let mut raw = vec![0u8; rule.len];
+        self.env.fill_random(&mut raw);
+        raw.iter()
+            .map(|&r| {
+                allowed
+                    .get(usize::from(r) % allowed.len().max(1))
+                    .copied()
+                    .unwrap_or(rule.min)
+            })
+            .collect()
+    }
+
+    fn put(&mut self, payload: &[u8]) {
+        crate::codec::frame(&mut self.out, &mut self.seq, payload);
+    }
+
+    fn compress(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 16);
+        let min = self.persona.compression.min_length;
+        let level = flate2::Compression::new(self.persona.compression.level);
+        for chunk in data.chunks(MAX_PACKET_PAYLOAD) {
+            let mut body = chunk.to_vec();
+            let mut ulen = 0usize;
+            if chunk.len() >= min {
+                let mut e = flate2::write::ZlibEncoder::new(Vec::new(), level);
+                if e.write_all(chunk).is_ok()
+                    && let Ok(c) = e.finish()
+                    && c.len() <= MAX_PACKET_PAYLOAD
+                {
+                    body = c;
+                    ulen = chunk.len();
+                }
+            }
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes()[..3]);
+            out.push(self.cseq);
+            self.cseq = self.cseq.wrapping_add(1);
+            out.extend_from_slice(&(ulen as u32).to_le_bytes()[..3]);
+            out.extend_from_slice(&body);
+        }
+        out
+    }
+
+    async fn flush(&mut self) -> Flow {
+        if self.out.is_empty() {
+            return Ok(());
+        }
+        let data = std::mem::take(&mut self.out);
+        let data = if self.compressed {
+            self.compress(&data)
+        } else {
+            data
+        };
+        let Some(io) = self.io.as_mut() else {
+            return Ok(());
+        };
+        let deadline = self.session_deadline;
+        let res = tokio::time::timeout_at(deadline, async {
+            io.write_all(&data).await?;
+            io.flush().await
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {
+                self.stats.bytes_out = self.stats.bytes_out.saturating_add(data.len() as u64);
+                Ok(())
+            }
+            Ok(Err(e)) => Err(EndReason::Io {
+                error: e.to_string(),
+            }),
+            Err(_) => Err(EndReason::Timeout {
+                state: "session".into(),
+            }),
+        }
+    }
+
+    async fn sleep_ms(ms: u64) {
+        if ms > 0 {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+    }
+
+    fn deadline(&self, wait: Wait) -> (Instant, &'static str) {
+        let (d, state) = match wait {
+            Wait::Auth => (self.auth_deadline, "connect"),
+            Wait::Command => {
+                let t = &self.persona.timeouts;
+                match (&t.interactive, self.interactive) {
+                    (Some(i), true) => {
+                        (Instant::now() + Duration::from_millis(i.ms), "interactive")
+                    }
+                    _ => (Instant::now() + Duration::from_millis(t.wait.ms), "wait"),
+                }
+            }
+        };
+        if self.session_deadline < d {
+            (self.session_deadline, "session")
+        } else {
+            (d, state)
+        }
+    }
+
+    async fn on_timeout(&mut self, state: &str) -> EndReason {
+        self.emit(MyEventKind::Timeout {
+            state: state.to_owned(),
+        });
+        let t = &self.persona.timeouts;
+        let key = match state {
+            "connect" => t.connect.error.clone(),
+            "wait" => t.wait.error.clone(),
+            "interactive" => t.interactive.as_ref().and_then(|x| x.error.clone()),
+            _ => None,
+        };
+        if let Some(k) = key {
+            if self.logged_in {
+                // Unsolicited: no command is in progress.
+                self.seq = 0;
+                self.cseq = 0;
+            }
+            self.put_error(&k, &[]);
+            let _ = self.flush().await;
+        }
+        EndReason::Timeout {
+            state: state.to_owned(),
+        }
+    }
+
+    /// Reads once into the transport buffer (`plain == false`) or the packet buffer.
+    async fn read_some(&mut self, wait: Wait, plain: bool) -> Flow {
+        let (deadline, state) = self.deadline(wait);
+        let handler = self.handler.clone();
+        let shutdown = handler.shutdown_signal();
+        let Some(io) = self.io.as_mut() else {
+            return Err(EndReason::ClientClosed);
+        };
+        let buf = if plain {
+            &mut self.plain
+        } else {
+            &mut self.rbuf
+        };
+        buf.reserve(8192);
+        let res = tokio::select! {
+            r = io.read_buf(buf) => ReadOutcome::Read(r),
+            _ = tokio::time::sleep_until(deadline) => ReadOutcome::Timeout,
+            _ = shutdown => ReadOutcome::Shutdown,
+        };
+        match res {
+            ReadOutcome::Timeout => Err(self.on_timeout(state).await),
+            ReadOutcome::Shutdown => {
+                if self.persona.errors.contains_key("shutdown") {
+                    if self.logged_in {
+                        self.seq = 0;
+                        self.cseq = 0;
+                    }
+                    self.put_error("shutdown", &[]);
+                    let _ = self.flush().await;
+                }
+                Err(EndReason::Shutdown)
+            }
+            ReadOutcome::Read(Ok(0)) => Err(EndReason::ClientClosed),
+            ReadOutcome::Read(Ok(k)) => {
+                self.stats.bytes_in = self.stats.bytes_in.saturating_add(k as u64);
+                self.stats.peak_buffered = self
+                    .stats
+                    .peak_buffered
+                    .max(self.rbuf.len().saturating_add(self.plain.len()));
+                if self.stats.bytes_in > self.persona.limits.max_input_bytes {
+                    return Err(EndReason::InputLimit);
+                }
+                Ok(())
+            }
+            ReadOutcome::Read(Err(e)) => Err(EndReason::Io {
+                error: e.to_string(),
+            }),
+        }
+    }
+
+    /// Ensures `n` bytes of the packet stream are buffered (decompressing when needed).
+    async fn fill_plain(&mut self, n: usize, wait: Wait) -> Flow {
+        while self.plain.len() < n {
+            if !self.compressed {
+                self.read_some(wait, true).await?;
+                continue;
+            }
+            while self.rbuf.len() < 7 {
+                self.read_some(wait, false).await?;
+            }
+            let clen = u24(self.rbuf.get(0..3).unwrap_or_default());
+            let cseq = self.rbuf.get(3).copied().unwrap_or(0);
+            let ulen = u24(self.rbuf.get(4..7).unwrap_or_default());
+            let max = self.persona.limits.max_payload.saturating_add(64);
+            if clen > max || ulen > max {
+                self.anomaly(AnomalyKind::Oversized {
+                    length: clen.max(ulen) as u64,
+                });
+                return Err(self.oversized().await);
+            }
+            if cseq != self.cseq {
+                self.anomaly(AnomalyKind::SequenceMismatch {
+                    expected: self.cseq,
+                    got: cseq,
+                });
+            }
+            self.cseq = cseq.wrapping_add(1);
+            while self.rbuf.len() < 7 + clen {
+                self.read_some(wait, false).await?;
+            }
+            let frame = self.rbuf.split_to(7 + clen);
+            let body = frame.get(7..).unwrap_or_default();
+            if ulen == 0 {
+                self.plain.extend_from_slice(body);
+                continue;
+            }
+            let mut d = flate2::Decompress::new(true);
+            let mut outb = vec![0u8; ulen];
+            let ok = matches!(
+                d.decompress(body, &mut outb, flate2::FlushDecompress::Finish),
+                Ok(flate2::Status::StreamEnd)
+            ) && d.total_out() as usize == ulen;
+            if !ok {
+                self.anomaly(AnomalyKind::BadCompressedFrame);
+                return Err(self
+                    .fatal_key(&["malformed_packet", "handshake_error"])
+                    .await);
+            }
+            self.plain.extend_from_slice(&outb);
+        }
+        Ok(())
+    }
+
+    async fn oversized(&mut self) -> EndReason {
+        match self.persona.limits.oversized.clone() {
+            LimitAction::Close => EndReason::Oversized,
+            LimitAction::Error { error } => {
+                let max = self.persona.limits.max_payload.to_string();
+                self.put_error(&error, &[("max", max)]);
+                let _ = self.flush().await;
+                EndReason::Oversized
+            }
+        }
+    }
+
+    /// Reads one message (all packets of a payload split at the maximum packet size).
+    async fn read_packet(&mut self, wait: Wait) -> Flow<Vec<u8>> {
+        let max = self.persona.limits.max_payload;
+        let mut payload = Vec::new();
+        loop {
+            self.fill_plain(4, wait).await?;
+            let len = u24(self.plain.get(0..3).unwrap_or_default());
+            let got = self.plain.get(3).copied().unwrap_or(0);
+            if got != self.seq {
+                self.anomaly(AnomalyKind::SequenceMismatch {
+                    expected: self.seq,
+                    got,
+                });
+                if self.persona.errors.contains_key("packets_out_of_order") {
+                    self.seq = got.wrapping_add(1);
+                    self.put_error("packets_out_of_order", &[]);
+                    let _ = self.flush().await;
+                    return Err(EndReason::FatalError {
+                        error: "packets_out_of_order".into(),
+                    });
+                }
+            }
+            self.seq = got.wrapping_add(1);
+            let total = payload.len().saturating_add(len);
+            if total > max {
+                self.anomaly(AnomalyKind::Oversized {
+                    length: total as u64,
+                });
+                return Err(self.oversized().await);
+            }
+            self.fill_plain(4 + len, wait).await?;
+            let pkt = self.plain.split_to(4 + len);
+            payload.extend_from_slice(pkt.get(4..).unwrap_or_default());
+            if len < MAX_PACKET_PAYLOAD {
+                return Ok(payload);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Errors and OK packets
+    // -----------------------------------------------------------------------------------------
+
+    fn var(&self, name: &str, arg: Option<&str>, vars: &[(&str, String)]) -> Option<String> {
+        if let Some((_, v)) = vars.iter().find(|(k, _)| *k == name) {
+            return Some(v.clone());
+        }
+        match name {
+            "user" => Some(self.state.user.clone()),
+            "host" => Some(self.conn.peer.ip().to_string()),
+            "database" => Some(self.state.database.clone().unwrap_or_default()),
+            "conn_id" => Some(self.conn_id.to_string()),
+            "using_password" => Some("NO".into()),
+            "now" => {
+                let nanos = self
+                    .env
+                    .now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| i128::try_from(d.as_nanos()).unwrap_or(0))
+                    .unwrap_or(0);
+                crate::template::render_time(nanos, arg?, self.persona.clock.utc_offset_minutes)
+            }
+            "now_unix" => Some(
+                self.env
+                    .now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+                    .to_string(),
+            ),
+            _ => {
+                if let Some(f) = name.strip_prefix("fact.") {
+                    return self.persona.facts.get(f).cloned();
+                }
+                if let Some(v) = name.strip_prefix("var.") {
+                    return self.state.variable(v).map(str::to_owned);
+                }
+                if let Some(a) = name.strip_prefix("attr.") {
+                    return self
+                        .attrs
+                        .iter()
+                        .find(|(k, _)| k == a)
+                        .map(|(_, v)| v.clone());
+                }
+                None
+            }
+        }
+    }
+
+    fn protocol41(&self) -> bool {
+        if self.hello_seen {
+            self.client_caps & caps::PROTOCOL_41 != 0
+        } else {
+            self.persona.greeting.early_error_sql_state
+        }
+    }
+
+    /// First key of `keys` that the persona defines (else `miss`).
+    fn pick<'k>(&self, keys: &[&'k str]) -> &'k str {
+        keys.iter()
+            .copied()
+            .find(|k| self.persona.errors.contains_key(*k))
+            .unwrap_or("miss")
+    }
+
+    /// Writes a persona error. Returns whether it is fatal.
+    fn put_error(&mut self, key: &str, vars: &[(&str, String)]) -> bool {
+        let persona = self.persona.clone();
+        let Some(spec) = persona
+            .errors
+            .get(key)
+            .or_else(|| persona.errors.get("miss"))
+        else {
+            return false;
+        };
+        if let Some(h) = &spec.raw_hex {
+            let raw = hex::decode(h).unwrap_or_default();
+            self.put(&raw);
+        } else {
+            let msg = spec.message.render(&|n, a| self.var(n, a, vars));
+            let p = enc::err(spec.code, &spec.state, msg.as_bytes(), self.protocol41());
+            self.put(&p);
+        }
+        spec.fatal
+    }
+
+    /// Sends an error and ends the connection.
+    async fn fail(&mut self, key: &str, vars: &[(&str, String)]) -> EndReason {
+        self.put_error(key, vars);
+        let _ = self.flush().await;
+        EndReason::FatalError {
+            error: key.to_owned(),
+        }
+    }
+
+    async fn fatal_key(&mut self, keys: &[&str]) -> EndReason {
+        let k = self.pick(keys);
+        self.fail(k, &[]).await
+    }
+
+    fn put_error_out(&mut self, e: &ErrorOut) -> bool {
+        match e {
+            ErrorOut::Fields {
+                code,
+                state,
+                message,
+            } => {
+                let p = enc::err(*code, state, message.as_bytes(), self.protocol41());
+                self.put(&p);
+                false
+            }
+            ErrorOut::Persona { key, vars } => {
+                let v: Vec<(&str, String)> =
+                    vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+                self.put_error(key, &v)
+            }
+        }
+    }
+
+    fn status(&self) -> u16 {
+        let mut s = 0;
+        if self.state.autocommit {
+            s |= status::AUTOCOMMIT;
+        }
+        if self.state.in_transaction {
+            s |= status::IN_TRANS;
+        }
+        s
+    }
+
+    fn take_track(&mut self) -> Option<Vec<u8>> {
+        let t = std::mem::take(&mut self.track);
+        if self.caps & caps::SESSION_TRACK == 0 {
+            return None;
+        }
+        let mut out = Vec::new();
+        if !t.variables.is_empty() {
+            enc::track_entry(&mut out, TRACK_SYSTEM_VARIABLES, &t.variables);
+        }
+        if let Some(s) = t.schema {
+            let mut d = Vec::new();
+            put_lenenc_bytes(&mut d, s.as_bytes());
+            enc::track_entry(&mut out, TRACK_SCHEMA, &d);
+        }
+        if t.state {
+            let mut d = Vec::new();
+            put_lenenc_bytes(&mut d, b"1");
+            enc::track_entry(&mut out, TRACK_STATE_CHANGE, &d);
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn put_ok_full(
+        &mut self,
+        header: u8,
+        r: (u64, u64, &[u8]),
+        extra: u16,
+        warnings: u16,
+        track: Option<Vec<u8>>,
+    ) {
+        let mut st = self.status() | extra;
+        if track.is_some() {
+            st |= status::SESSION_STATE_CHANGED;
+        }
+        let p = enc::ok(
+            header,
+            r.0,
+            r.1,
+            st,
+            warnings,
+            r.2,
+            track.as_deref(),
+            self.caps,
+        );
+        self.put(&p);
+    }
+
+    fn put_ok(&mut self) {
+        let track = self.take_track();
+        self.put_ok_full(0x00, (0, 0, b""), 0, 0, track);
+    }
+
+    fn put_eof(&mut self, warnings: u16, extra: u16) {
+        let p = enc::eof(warnings, self.status() | extra, self.caps);
+        self.put(&p);
+    }
+
+    /// End of a result set: EOF, or an OK with the EOF header when EOF is deprecated.
+    fn put_end(&mut self, warnings: u16, extra: u16, track: Option<Vec<u8>>) {
+        if self.caps & caps::DEPRECATE_EOF != 0 {
+            self.put_ok_full(0xfe, (0, 0, b""), extra, warnings, track);
+        } else {
+            self.put_eof(warnings, extra);
+        }
+    }
+
+    /// Separator after column definitions when EOF is not deprecated.
+    fn put_meta_end(&mut self, extra: u16) {
+        if self.caps & caps::DEPRECATE_EOF == 0 {
+            self.put_eof(0, extra);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Entry
+    // -----------------------------------------------------------------------------------------
+
+    pub(crate) async fn run(mut self) -> MySummary {
+        let tls = self.conn.tls.is_some();
+        self.emit(MyEventKind::SessionStart { tls });
+        let reason = match self.handshake().await {
+            Ok(()) => match self.command_loop().await {
+                Ok(r) | Err(r) => r,
+            },
+            Err(r) => r,
+        };
+        let _ = self.flush().await;
+        self.finish_all_long_data().await;
+        if let Some(io) = self.io.as_mut() {
+            let _ = tokio::time::timeout(Duration::from_millis(100), io.shutdown()).await;
+        }
+        self.emit(MyEventKind::SessionEnd {
+            reason: reason.clone(),
+        });
+        MySummary {
+            end_reason: reason,
+            connection_id: self.conn_id,
+            user: (!self.state.user.is_empty()).then(|| self.state.user.clone()),
+            database: self.state.database.clone(),
+            client: self.driver.clone(),
+            tls: self.conn.tls.clone(),
+            authenticated_as: self.state.principal.clone(),
+            compression: self.compressed,
+            statements: self.stats.statements,
+            misses: self.stats.misses,
+            credentials: self.stats.credentials,
+            uploads: self.stats.uploads,
+            bytes_in: self.stats.bytes_in,
+            bytes_out: self.stats.bytes_out,
+            peak_buffered: self.stats.peak_buffered,
+            duration_ms: self.elapsed_ms(),
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Handshake
+    // -----------------------------------------------------------------------------------------
+
+    fn greeting(&self) -> Vec<u8> {
+        let persona = self.persona.clone();
+        let g = &persona.greeting;
+        let c = self.server_caps;
+        let mut p = Vec::new();
+        for it in &g.layout {
+            match it {
+                Item::Field(f) => match f {
+                    Field::ConnId => p.extend_from_slice(&self.conn_id.to_le_bytes()),
+                    Field::CapsLow => p.extend_from_slice(&((c & 0xffff) as u16).to_le_bytes()),
+                    Field::CapsHigh => p.extend_from_slice(&((c >> 16) as u16).to_le_bytes()),
+                    Field::CapsExt => p.extend_from_slice(&g.extended_capabilities.to_le_bytes()),
+                    Field::Charset => p.push(g.charset),
+                    Field::Status => p.extend_from_slice(&g.status.to_le_bytes()),
+                    Field::ScrambleLenPlusOne => {
+                        p.push(u8::try_from(self.scramble.len() + 1).unwrap_or(u8::MAX));
+                    }
+                    Field::DefaultPlugin => {
+                        p.extend_from_slice(persona.auth.default_plugin.name().as_bytes());
+                        p.push(0);
+                    }
+                },
+                Item::U8 { u8 } => p.push(*u8),
+                Item::U16 { u16 } => p.extend_from_slice(&u16.to_le_bytes()),
+                Item::U32 { u32 } => p.extend_from_slice(&u32.to_le_bytes()),
+                Item::Hex { hex: h } => p.extend_from_slice(&hex::decode(h).unwrap_or_default()),
+                Item::Zeros { zeros } => p.resize(p.len() + zeros, 0),
+                Item::Cstr { cstr } => {
+                    p.extend_from_slice(cstr.render(&|n, a| self.var(n, a, &[])).as_bytes());
+                    p.push(0);
+                }
+                Item::Str { str } => {
+                    p.extend_from_slice(str.render(&|n, a| self.var(n, a, &[])).as_bytes());
+                }
+                Item::Scramble { scramble: [a, b] } => {
+                    p.extend_from_slice(self.scramble.get(*a..*b).unwrap_or_default());
+                }
+            }
+        }
+        p
+    }
+
+    async fn handshake(&mut self) -> Flow {
+        let persona = self.persona.clone();
+        let mut server_caps = persona.capabilities();
+        if self.handler.tls_upgrader().is_none() || self.conn.tls.is_some() {
+            server_caps &= !caps::SSL;
+        }
+        if !persona.compression.zlib {
+            server_caps &= !caps::COMPRESS;
+        }
+        self.server_caps = server_caps;
+        let refused = self.handler.admit(&self.conn) == Admission::TooManyConnections;
+        if refused && persona.greeting.admission == AdmissionPoint::BeforeGreeting {
+            return Err(self.fail("too_many_connections", &[]).await);
+        }
+        let range = persona.greeting.connection_id;
+        self.conn_id = self.handler.connection_id(&self.conn).unwrap_or_else(|| {
+            u32::try_from(self.random_in(u64::from(range.min), u64::from(range.max)))
+                .unwrap_or(range.min)
+        });
+        self.scramble = self.new_scramble();
+        let g = self.greeting();
+        self.seq = 0;
+        self.put(&g);
+        self.flush().await?;
+        self.emit(MyEventKind::Greeting {
+            connection_id: self.conn_id,
+            capabilities: server_caps,
+            scramble: self.scramble.clone(),
+        });
+        loop {
+            let p = self.read_packet(Wait::Auth).await?;
+            match parse_client_hello(&p, persona.limits.max_attrs) {
+                Err(e) => {
+                    self.anomaly(AnomalyKind::Malformed {
+                        phase: "handshake".into(),
+                        error: e,
+                    });
+                    if let Some(b) = p.get(..4) {
+                        self.client_caps = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        self.hello_seen = true;
+                    }
+                    return Err(self.fail("handshake_error", &[]).await);
+                }
+                Ok(ClientHello::Ssl {
+                    caps: c,
+                    max_packet,
+                    charset,
+                }) => {
+                    let offered = server_caps & caps::SSL != 0;
+                    self.emit(MyEventKind::SslRequest {
+                        capabilities: c,
+                        max_packet,
+                        charset,
+                        accepted: offered,
+                    });
+                    self.client_caps = c;
+                    self.hello_seen = true;
+                    if !offered {
+                        self.anomaly(AnomalyKind::SslNotOffered);
+                        return Err(self.fail("handshake_error", &[]).await);
+                    }
+                    // The client sends its TLS ClientHello right after the SSL request
+                    // (there is no answer to wait for): bytes that start a TLS handshake
+                    // record are carried to the TLS layer; anything else is early data.
+                    let mut carry = Bytes::new();
+                    let pending = self.plain.len() + self.rbuf.len();
+                    if pending > 0 && self.plain.first() == Some(&TLS_HANDSHAKE_RECORD) {
+                        carry = self.plain.split().freeze();
+                    } else if pending > 0 {
+                        self.anomaly(AnomalyKind::EarlyDataAfterSslRequest {
+                            bytes: pending as u64,
+                        });
+                        match persona.tls.early_data.clone() {
+                            EarlyData::Reject { error } => {
+                                return Err(match error {
+                                    Some(k) => self.fail(&k, &[]).await,
+                                    None => EndReason::TlsFailed {
+                                        error: "early data after SSL request".into(),
+                                    },
+                                });
+                            }
+                            EarlyData::Discard => {
+                                self.plain.clear();
+                                self.rbuf.clear();
+                            }
+                            EarlyData::Carry => {
+                                let mut b = self.plain.split();
+                                b.extend_from_slice(&self.rbuf.split());
+                                carry = b.freeze();
+                            }
+                        }
+                    }
+                    self.upgrade(carry).await?;
+                }
+                Ok(ClientHello::Response(h)) => return self.login(h, &p).await,
+            }
+        }
+    }
+
+    async fn upgrade(&mut self, carry: Bytes) -> Flow {
+        let Some(io) = self.io.take() else {
+            return Err(EndReason::ClientClosed);
+        };
+        let io: BoxedIo = if carry.is_empty() {
+            io
+        } else {
+            Box::new(PrefixedIo::new(carry, io))
+        };
+        let handler = self.handler.clone();
+        let Some(up) = handler.tls_upgrader() else {
+            return Err(EndReason::TlsFailed {
+                error: "no upgrader".into(),
+            });
+        };
+        let conn = self.conn.clone();
+        let res = tokio::time::timeout_at(self.auth_deadline, up.upgrade(io, &conn)).await;
+        match res {
+            Ok(Ok((io, summary))) => {
+                self.io = Some(io);
+                self.conn.tls = Some(summary.clone());
+                self.emit(MyEventKind::TlsUpgrade {
+                    outcome: TlsOutcome::Upgraded { tls: summary },
+                });
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                self.emit(MyEventKind::TlsUpgrade {
+                    outcome: TlsOutcome::Failed { error: e.0.clone() },
+                });
+                Err(EndReason::TlsFailed { error: e.0 })
+            }
+            Err(_) => Err(EndReason::Timeout {
+                state: "connect".into(),
+            }),
+        }
+    }
+
+    fn attributes(attrs: &[(Vec<u8>, Vec<u8>)]) -> Vec<Attribute> {
+        attrs
+            .iter()
+            .map(|(k, v)| Attribute {
+                name: lossy(k),
+                value: lossy(v),
+            })
+            .collect()
+    }
+
+    fn set_attrs(&mut self, attrs: &[(Vec<u8>, Vec<u8>)]) {
+        self.attrs = attrs.iter().map(|(k, v)| (lossy(k), lossy(v))).collect();
+        let get = |n: &str| {
+            self.attrs
+                .iter()
+                .find(|(k, _)| k == n)
+                .map(|(_, v)| v.clone())
+        };
+        self.driver = match (get("_client_name"), get("_client_version")) {
+            (Some(n), Some(v)) => Some(format!("{n} {v}")),
+            (Some(n), None) => Some(n),
+            _ => get("program_name"),
+        };
+    }
+
+    async fn login(&mut self, h: HandshakeResponse, raw: &[u8]) -> Flow {
+        let persona = self.persona.clone();
+        self.client_caps = h.caps;
+        self.hello_seen = true;
+        self.caps = h.caps & self.server_caps;
+        self.set_attrs(&h.attrs);
+        self.state.user = cut(&h.user, MAX_IDENTIFIER);
+        self.state.database = h
+            .database
+            .as_ref()
+            .filter(|d| !d.is_empty())
+            .map(|d| cut(d, MAX_IDENTIFIER));
+        self.interactive = h.caps & caps::INTERACTIVE != 0;
+        self.state.multi_statements = self.caps & caps::MULTI_STATEMENTS != 0;
+        let names = caps::NAMES
+            .iter()
+            .filter(|(_, b)| h.caps & b != 0)
+            .map(|(n, _)| (*n).to_owned())
+            .collect();
+        self.emit(MyEventKind::ClientHello {
+            capabilities: h.caps,
+            capability_names: names,
+            unadvertised: h.caps & !self.server_caps,
+            max_packet: h.max_packet,
+            charset: h.charset,
+            user: self.state.user.clone(),
+            database: self.state.database.clone(),
+            plugin: h.plugin.as_deref().map(lossy),
+            attributes: Self::attributes(&h.attrs),
+            driver: self.driver.clone(),
+            filler_nonzero: h.filler_nonzero,
+            zstd_level: h.zstd_level,
+            trailing: h.trailing,
+            raw: self.truncate(raw),
+        });
+        if persona.greeting.admission == AdmissionPoint::AfterResponse
+            && self.handler.admit(&self.conn) == Admission::TooManyConnections
+        {
+            return Err(self.fail("too_many_connections", &[]).await);
+        }
+        let client_plugin = h.plugin.as_deref().map(lossy);
+        let Some(principal) = self.authenticate(client_plugin, h.auth).await? else {
+            return Err(EndReason::AuthFailed);
+        };
+        if let Some(db) = self.state.database.clone()
+            && !persona.session.databases.contains(&db)
+        {
+            return Err(self.fail("unknown_database", &[("database", db)]).await);
+        }
+        self.init_session();
+        self.state.principal = Some(principal.clone());
+        Self::sleep_ms(persona.pacing.auth_ok_ms).await;
+        self.put_ok();
+        self.flush().await?;
+        self.logged_in = true;
+        if self.caps & caps::COMPRESS != 0 {
+            self.compressed = true;
+            self.rbuf = self.plain.split();
+        }
+        self.emit(MyEventKind::LoginComplete {
+            principal,
+            database: self.state.database.clone(),
+            compression: self.compressed,
+            capabilities: self.caps,
+        });
+        Ok(())
+    }
+
+    /// Variables, autocommit and transaction back to the persona's initial state.
+    fn init_session(&mut self) {
+        let persona = self.persona.clone();
+        let mut m = BTreeMap::new();
+        for v in &persona.session.variables {
+            let val = v.value.render(&|n, a| self.var(n, a, &[]));
+            m.insert(v.name.to_ascii_lowercase(), (v.name.clone(), val));
+        }
+        self.state.variables = m.clone();
+        self.initial_vars = m;
+        self.state.user_variables.clear();
+        self.state.autocommit = persona.session.autocommit;
+        self.state.in_transaction = false;
+        self.track = Track::default();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Authentication
+    // -----------------------------------------------------------------------------------------
+
+    async fn read_auth(&mut self) -> Flow<Vec<u8>> {
+        self.auth_rounds += 1;
+        if self.auth_rounds > self.persona.limits.max_auth_rounds {
+            self.anomaly(AnomalyKind::TooManyAuthRounds);
+            return Err(self.fail("access_denied", &[]).await);
+        }
+        self.read_packet(Wait::Auth).await
+    }
+
+    fn credential(&self, mechanism: &str, secret: CapturedSecret) -> CapturedCredential {
+        CapturedCredential {
+            mechanism: mechanism.to_owned(),
+            username: Some(self.state.user.clone()),
+            domain: self.state.database.clone(),
+            workstation: self
+                .attrs
+                .iter()
+                .find(|(k, _)| k == "program_name")
+                .map(|(_, v)| v.clone()),
+            secret,
+        }
+    }
+
+    async fn decide(&mut self, cred: &CapturedCredential) -> AuthDecision {
+        let h = self.handler.clone();
+        h.auth_policy().check(&self.conn, SERVICE, cred).await
+    }
+
+    fn known_password(&self) -> Option<String> {
+        self.handler.auth_policy().known_password(
+            SERVICE,
+            &self.state.user,
+            self.state.database.as_deref(),
+        )
+    }
+
+    fn record_credential(
+        &mut self,
+        credential: CapturedCredential,
+        decision: AuthDecision,
+        verified: Option<bool>,
+        path: Option<PasswordPath>,
+    ) {
+        self.stats.credentials += 1;
+        self.emit(MyEventKind::Credential {
+            credential,
+            decision,
+            verified,
+            path,
+        });
+    }
+
+    /// A scramble response, verified against the honey password when one is known.
+    fn scramble_capture(
+        &self,
+        plugin: Plugin,
+        scramble: &[u8],
+        data: &[u8],
+    ) -> (CapturedCredential, Option<bool>) {
+        let known = self.known_password();
+        let (expected, crackable) = match plugin {
+            Plugin::Native => (
+                known.map(|pw| native_response(pw.as_bytes(), scramble)),
+                native_crackable(scramble, data),
+            ),
+            _ => (
+                known.map(|pw| caching_sha2_response(pw.as_bytes(), scramble)),
+                None,
+            ),
+        };
+        let cred = self.credential(
+            plugin.name(),
+            CapturedSecret::ChallengeResponse {
+                scheme: plugin.name().to_owned(),
+                challenge: scramble.to_vec(),
+                response: data.to_vec(),
+                crackable,
+            },
+        );
+        (cred, expected.map(|e| ct_eq(&e, data)))
+    }
+
+    /// Records what the client sent for a plugin other than the selected one.
+    fn capture_initial(&mut self, client_plugin: Option<&str>, data: &[u8]) {
+        let scramble = self.scramble.clone();
+        let plugin = match client_plugin {
+            Some("caching_sha2_password") => Plugin::CachingSha2,
+            Some("sha256_password") => Plugin::Sha256,
+            Some("mysql_clear_password") => Plugin::Clear,
+            _ => Plugin::Native,
+        };
+        let tls = self.conn.tls.is_some();
+        let (cred, verified, path) = match plugin {
+            Plugin::Native if data.len() == 20 => {
+                let (c, v) = self.scramble_capture(plugin, &scramble, data);
+                (c, v, None)
+            }
+            Plugin::CachingSha2 if data.len() == 32 => {
+                let (c, v) = self.scramble_capture(plugin, &scramble, data);
+                (c, v, None)
+            }
+            Plugin::Clear | Plugin::Sha256 if data.len() > 1 && data.last() == Some(&0) => (
+                self.credential(plugin.name(), secret_of(until_nul(data))),
+                None,
+                Some(if tls {
+                    PasswordPath::Tls
+                } else {
+                    PasswordPath::Plain
+                }),
+            ),
+            _ => (
+                self.credential(
+                    client_plugin.unwrap_or("unknown"),
+                    CapturedSecret::PlaintextBytes {
+                        password: data.to_vec(),
+                    },
+                ),
+                None,
+                None,
+            ),
+        };
+        self.record_credential(cred, AuthDecision::Reject, verified, path);
+    }
+
+    /// Runs authentication. `Ok(None)`: failed, the error has been sent.
+    async fn authenticate(
+        &mut self,
+        client_plugin: Option<String>,
+        data: Vec<u8>,
+    ) -> Flow<Option<String>> {
+        let persona = self.persona.clone();
+        let tls = self.conn.tls.is_some();
+        let user = self.state.user.clone();
+        let rule = persona.auth.rules.iter().enumerate().find(|(_, r)| {
+            let conn_ok = match r.connection {
+                ConnType::Any => true,
+                ConnType::Tls => tls,
+                ConnType::Plain => !tls,
+            };
+            conn_ok && r.users.as_ref().is_none_or(|u| u.contains(&user))
+        });
+        let (idx, plugin, fail_key) = match rule {
+            Some((i, r)) => (
+                Some(i),
+                r.plugin,
+                r.error.clone().unwrap_or_else(|| "access_denied".into()),
+            ),
+            None => (None, Plugin::Reject, "access_denied".to_owned()),
+        };
+        let can_switch = self.client_caps & caps::PLUGIN_AUTH != 0;
+        let mismatch = client_plugin.as_deref() != Some(plugin.name());
+        self.emit(MyEventKind::AuthPlugin {
+            plugin,
+            rule: idx,
+            client_plugin: client_plugin.clone(),
+            switched: plugin != Plugin::Reject && mismatch && can_switch,
+        });
+        if plugin == Plugin::Reject || mismatch {
+            if !data.is_empty() || plugin == Plugin::Reject || !can_switch {
+                self.capture_initial(client_plugin.as_deref(), &data);
+            }
+            if plugin == Plugin::Reject || !can_switch {
+                return self.auth_fail(&fail_key, !data.is_empty()).await;
+            }
+        }
+        let (data, scramble) = if mismatch {
+            let scr = match persona.auth.switch_scramble {
+                SwitchScramble::Same => self.scramble.clone(),
+                SwitchScramble::New => {
+                    let s = self.new_scramble();
+                    self.scramble = s.clone();
+                    s
+                }
+            };
+            let mut p = vec![AUTH_SWITCH];
+            p.extend_from_slice(plugin.name().as_bytes());
+            p.push(0);
+            if plugin != Plugin::Clear {
+                p.extend_from_slice(&scr);
+                p.push(0);
+            }
+            self.put(&p);
+            self.flush().await?;
+            (self.read_auth().await?, scr)
+        } else {
+            (data, self.scramble.clone())
+        };
+        let using_password = !data.is_empty() && data != [0];
+        let outcome = match plugin {
+            Plugin::Native => self.auth_native(&scramble, data).await,
+            Plugin::CachingSha2 => self.auth_caching_sha2(&scramble, data).await?,
+            Plugin::Sha256 => self.auth_sha256(&scramble, data).await?,
+            Plugin::Clear => self.auth_clear(data).await,
+            Plugin::Reject => None,
+        };
+        match outcome {
+            Some(p) => Ok(Some(p)),
+            None => self.auth_fail(&fail_key, using_password).await,
+        }
+    }
+
+    async fn auth_fail(&mut self, key: &str, using_password: bool) -> Flow<Option<String>> {
+        Self::sleep_ms(self.persona.pacing.auth_failure_ms).await;
+        let yn = if using_password { "YES" } else { "NO" };
+        self.put_error(key, &[("using_password", yn.to_owned())]);
+        let _ = self.flush().await;
+        Ok(None)
+    }
+
+    /// Empty password: accepted only through the policy and the honey password.
+    async fn empty_password(&mut self, plugin: Plugin) -> Option<String> {
+        let cred = self.credential(plugin.name(), secret_of(Vec::new()));
+        let mut decision = self.decide(&cred).await;
+        let verified = self.known_password().map(|pw| pw.is_empty());
+        if verified == Some(false) {
+            decision = AuthDecision::Reject;
+        }
+        self.record_credential(cred, decision.clone(), verified, None);
+        match decision {
+            AuthDecision::Accept { principal } => Some(principal),
+            AuthDecision::Reject => None,
+        }
+    }
+
+    async fn auth_native(&mut self, scramble: &[u8], data: Vec<u8>) -> Option<String> {
+        if data.is_empty() {
+            return self.empty_password(Plugin::Native).await;
+        }
+        if data.len() != 20 {
+            self.anomaly(AnomalyKind::MalformedAuthResponse {
+                plugin: Plugin::Native,
+            });
+        }
+        let (cred, verified) = self.scramble_capture(Plugin::Native, scramble, &data);
+        let mut decision = self.decide(&cred).await;
+        if verified != Some(true) {
+            decision = AuthDecision::Reject;
+        }
+        self.record_credential(cred, decision.clone(), verified, None);
+        match decision {
+            AuthDecision::Accept { principal } => Some(principal),
+            AuthDecision::Reject => None,
+        }
+    }
+
+    /// Clear-text password with the policy's verdict; a known honey password must match.
+    async fn plaintext_verdict(
+        &mut self,
+        plugin: Plugin,
+        pw: Vec<u8>,
+        path: PasswordPath,
+    ) -> Option<String> {
+        let verified = self.known_password().map(|k| ct_eq(k.as_bytes(), &pw));
+        let cred = self.credential(plugin.name(), secret_of(pw.clone()));
+        let mut decision = self.decide(&cred).await;
+        // A real server would not accept a clear-text password outside TLS for the SHA-256
+        // plugins; never be weaker than it.
+        let weak = path == PasswordPath::Plain && plugin != Plugin::Clear && !pw.is_empty();
+        if verified == Some(false) || weak {
+            decision = AuthDecision::Reject;
+        }
+        self.record_credential(cred, decision.clone(), verified, Some(path));
+        match decision {
+            AuthDecision::Accept { principal } => Some(principal),
+            AuthDecision::Reject => None,
+        }
+    }
+
+    /// The full-authentication exchange of the SHA-256 plugins: clear text over TLS, RSA with
+    /// the persona key, or a public-key request first.
+    async fn full_password(
+        &mut self,
+        plugin: Plugin,
+        scramble: &[u8],
+        mut data: Vec<u8>,
+        key_request: u8,
+    ) -> Flow<Option<(Vec<u8>, PasswordPath)>> {
+        if self.conn.tls.is_some() {
+            return Ok(Some((until_nul(&data), PasswordPath::Tls)));
+        }
+        if data == [key_request] {
+            let pem = self
+                .persona
+                .auth
+                .key_pair
+                .as_ref()
+                .map(|k| k.public_key_pem.clone());
+            self.emit(MyEventKind::PublicKeyRequest {
+                plugin,
+                sent: pem.is_some(),
+            });
+            let Some(pem) = pem else {
+                if self.persona.errors.contains_key("public_key_unavailable") {
+                    return Err(self.fail("public_key_unavailable", &[]).await);
+                }
+                return Ok(None);
+            };
+            let mut p = vec![MORE_DATA];
+            p.extend_from_slice(pem.as_bytes());
+            self.put(&p);
+            self.flush().await?;
+            data = self.read_auth().await?;
+        }
+        if let Some((key, _)) = &self.rsa
+            && data.len() == key.size()
+        {
+            return Ok(
+                match rsa_password(key, self.env.as_ref(), scramble, &data) {
+                    Some((pw, padding)) => Some((pw, PasswordPath::Rsa { padding })),
+                    None => {
+                        self.anomaly(AnomalyKind::RsaDecryptFailed { length: data.len() });
+                        None
+                    }
+                },
+            );
+        }
+        if data.last() == Some(&0) {
+            return Ok(Some((until_nul(&data), PasswordPath::Plain)));
+        }
+        self.anomaly(AnomalyKind::MalformedAuthResponse { plugin });
+        Ok(None)
+    }
+
+    async fn auth_caching_sha2(&mut self, scramble: &[u8], data: Vec<u8>) -> Flow<Option<String>> {
+        if data.is_empty() {
+            return Ok(self.empty_password(Plugin::CachingSha2).await);
+        }
+        if data.len() != 32 {
+            self.anomaly(AnomalyKind::MalformedAuthResponse {
+                plugin: Plugin::CachingSha2,
+            });
+        }
+        let (cred, verified) = self.scramble_capture(Plugin::CachingSha2, scramble, &data);
+        if self.persona.auth.fast_auth == FastAuth::WhenVerified && verified == Some(true) {
+            let decision = self.decide(&cred).await;
+            self.record_credential(cred, decision.clone(), verified, None);
+            return Ok(match decision {
+                AuthDecision::Accept { principal } => {
+                    self.put(&[MORE_DATA, FAST_AUTH_SUCCESS]);
+                    Some(principal)
+                }
+                AuthDecision::Reject => None,
+            });
+        }
+        self.put(&[MORE_DATA, PERFORM_FULL_AUTH]);
+        self.flush().await?;
+        let reply = self.read_auth().await?;
+        match self
+            .full_password(
+                Plugin::CachingSha2,
+                scramble,
+                reply,
+                CACHING_SHA2_KEY_REQUEST,
+            )
+            .await?
+        {
+            Some((pw, path)) => Ok(self.plaintext_verdict(Plugin::CachingSha2, pw, path).await),
+            None => {
+                self.record_credential(cred, AuthDecision::Reject, verified, None);
+                Ok(None)
+            }
+        }
+    }
+
+    async fn auth_sha256(&mut self, scramble: &[u8], data: Vec<u8>) -> Flow<Option<String>> {
+        if data.is_empty() || data == [0] {
+            return Ok(self.empty_password(Plugin::Sha256).await);
+        }
+        match self
+            .full_password(Plugin::Sha256, scramble, data, SHA256_KEY_REQUEST)
+            .await?
+        {
+            Some((pw, path)) => Ok(self.plaintext_verdict(Plugin::Sha256, pw, path).await),
+            None => {
+                let cred = self.credential(Plugin::Sha256.name(), CapturedSecret::None);
+                self.record_credential(cred, AuthDecision::Reject, None, None);
+                Ok(None)
+            }
+        }
+    }
+
+    async fn auth_clear(&mut self, data: Vec<u8>) -> Option<String> {
+        if data.last() != Some(&0) {
+            self.anomaly(AnomalyKind::MalformedAuthResponse {
+                plugin: Plugin::Clear,
+            });
+        }
+        let path = if self.conn.tls.is_some() {
+            PasswordPath::Tls
+        } else {
+            PasswordPath::Plain
+        };
+        self.plaintext_verdict(Plugin::Clear, until_nul(&data), path)
+            .await
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Commands
+    // -----------------------------------------------------------------------------------------
+
+    async fn command_loop(&mut self) -> Flow<EndReason> {
+        loop {
+            self.seq = 0;
+            self.cseq = 0;
+            let p = self.read_packet(Wait::Command).await?;
+            let persona = self.persona.clone();
+            let cmd = match parse_command(&p, self.caps, persona.limits.max_params) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.anomaly(AnomalyKind::Malformed {
+                        phase: "command".into(),
+                        error: e,
+                    });
+                    let code = p.first().copied().unwrap_or(0);
+                    let key = self.pick(&["malformed_packet", "unknown_command"]);
+                    let fatal = self.put_error(key, &[("command", code.to_string())]);
+                    self.flush().await?;
+                    if fatal {
+                        return Ok(EndReason::FatalError { error: key.into() });
+                    }
+                    continue;
+                }
+            };
+            let body = p.get(1..).unwrap_or_default();
+            if let Some(r) = self.dispatch(cmd, body).await? {
+                return Ok(r);
+            }
+            self.flush().await?;
+        }
+    }
+
+    fn command_event(&mut self, cmd: &Command, body: &[u8]) {
+        let raw = self.truncate(body);
+        self.emit(MyEventKind::Command {
+            command: cmd.name(),
+            raw,
+        });
+    }
+
+    async fn dispatch(&mut self, cmd: Command, body: &[u8]) -> Flow<Option<EndReason>> {
+        match cmd {
+            Command::Quit => {
+                self.command_event(&cmd, body);
+                return Ok(Some(EndReason::Quit));
+            }
+            Command::InitDb(ref db) => {
+                self.command_event(&cmd, body);
+                let db = cut(db, MAX_IDENTIFIER);
+                if self.persona.session.databases.contains(&db) {
+                    self.apply_effects(&[Effect::Use(db)]);
+                    self.put_ok();
+                } else {
+                    self.put_error("unknown_database", &[("database", db)]);
+                }
+            }
+            Command::Query { attrs, text } => self.query(&text, attrs, QueryPath::Query).await?,
+            Command::FieldList { table, wildcard } => self.field_list(&table, &wildcard).await?,
+            Command::Statistics => {
+                self.command_event(&cmd, body);
+                let text = self
+                    .persona
+                    .session
+                    .statistics
+                    .render(&|n, a| self.var(n, a, &[]));
+                self.put(text.as_bytes());
+            }
+            Command::ProcessInfo => {
+                self.command_event(&cmd, body);
+                self.query(b"SHOW PROCESSLIST", Vec::new(), QueryPath::Query)
+                    .await?;
+            }
+            Command::ProcessKill(id) => {
+                self.command_event(&cmd, body);
+                let text = format!("KILL {id}");
+                self.query(text.as_bytes(), Vec::new(), QueryPath::Query)
+                    .await?;
+            }
+            Command::Debug => {
+                self.command_event(&cmd, body);
+                self.put_error("unsupported_command", &[("command", cmd.name())]);
+            }
+            Command::Ping => {
+                self.command_event(&cmd, body);
+                self.put_ok();
+            }
+            Command::ChangeUser(c) => return self.change_user(c).await,
+            Command::StmtPrepare(text) => self.prepare(&text).await?,
+            Command::StmtExecute { stmt, body } => self.execute(stmt, &body).await?,
+            Command::StmtSendLongData { stmt, param, data } => {
+                self.long_data(stmt, param, &data).await;
+            }
+            Command::StmtClose(id) => {
+                self.command_event(&cmd, body);
+                self.finish_long_data(id, false).await;
+                self.prepared.remove(&id);
+                self.state.prepared.remove(&id);
+            }
+            Command::StmtReset(id) => {
+                self.command_event(&cmd, body);
+                if self.prepared.contains_key(&id) {
+                    self.finish_long_data(id, false).await;
+                    self.put_ok();
+                } else {
+                    self.unknown_statement(id, "mysql_stmt_reset");
+                }
+            }
+            Command::SetOption(op) => {
+                self.command_event(&cmd, body);
+                match op {
+                    0 | 1 => {
+                        self.state.multi_statements = op == 0;
+                        match self.persona.session.set_option_reply {
+                            SetOptionReply::Eof => self.put_eof(0, 0),
+                            SetOptionReply::Ok => self.put_ok(),
+                        }
+                    }
+                    _ => {
+                        self.put_error("unknown_command", &[("command", cmd.name())]);
+                    }
+                }
+            }
+            Command::StmtFetch { .. } => {
+                self.command_event(&cmd, body);
+                self.put_error("cursor_unsupported", &[]);
+            }
+            Command::ResetConnection => {
+                self.command_event(&cmd, body);
+                self.reset_session().await;
+                self.put_ok();
+            }
+            Command::Other { code, .. } => {
+                self.command_event(&cmd, body);
+                self.anomaly(AnomalyKind::UnknownCommand { code });
+                if self.put_error("unknown_command", &[("command", code.to_string())]) {
+                    self.flush().await?;
+                    return Ok(Some(EndReason::FatalError {
+                        error: "unknown_command".into(),
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn reset_session(&mut self) {
+        let ids: Vec<u32> = self.prepared.keys().copied().collect();
+        for id in ids {
+            self.finish_long_data(id, false).await;
+        }
+        self.prepared.clear();
+        self.state.prepared.clear();
+        self.init_session();
+        self.state.multi_statements = self.caps & caps::MULTI_STATEMENTS != 0;
+    }
+
+    async fn change_user(&mut self, c: ChangeUser) -> Flow<Option<EndReason>> {
+        let user = cut(&c.user, MAX_IDENTIFIER);
+        let database = (!c.database.is_empty()).then(|| cut(&c.database, MAX_IDENTIFIER));
+        self.emit(MyEventKind::ChangeUser {
+            user: user.clone(),
+            database: database.clone(),
+            plugin: c.plugin.as_deref().map(lossy),
+            attributes: Self::attributes(&c.attrs),
+        });
+        if !c.attrs.is_empty() {
+            self.set_attrs(&c.attrs);
+        }
+        self.state.user = user;
+        self.state.database = database;
+        self.state.principal = None;
+        self.auth_rounds = 0;
+        let client_plugin = c.plugin.as_deref().map(lossy);
+        let Some(principal) = self.authenticate(client_plugin, c.auth).await? else {
+            return Ok(Some(EndReason::AuthFailed));
+        };
+        if let Some(db) = self.state.database.clone()
+            && !self.persona.session.databases.contains(&db)
+        {
+            return Ok(Some(
+                self.fail("unknown_database", &[("database", db)]).await,
+            ));
+        }
+        self.reset_session().await;
+        self.state.principal = Some(principal.clone());
+        Self::sleep_ms(self.persona.pacing.auth_ok_ms).await;
+        self.put_ok();
+        self.emit(MyEventKind::LoginComplete {
+            principal,
+            database: self.state.database.clone(),
+            compression: self.compressed,
+            capabilities: self.caps,
+        });
+        Ok(None)
+    }
+
+    fn unknown_statement(&mut self, id: u32, command: &str) {
+        self.put_error(
+            "unknown_statement",
+            &[("name", id.to_string()), ("command", command.to_owned())],
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Statements
+    // -----------------------------------------------------------------------------------------
+
+    fn statement(&self, text: &[u8]) -> (Statement, bool) {
+        let text = trim_ascii(text);
+        let toks = tokenize(text, &D, self.persona.limits.max_tokens);
+        let partial = toks.truncated || toks.unterminated;
+        let normalized = normalize(&toks.tokens, &D, false);
+        let normalized_literals = normalize(&toks.tokens, &D, true);
+        (
+            Statement {
+                raw: lossy(text),
+                normalized,
+                normalized_literals,
+                tokens: toks.tokens,
+            },
+            partial,
+        )
+    }
+
+    fn classify(&self, st: &Statement) -> Classification {
+        self.handler
+            .classifier()
+            .classify(&st.tokens, &st.normalized, &self.state.history)
+    }
+
+    async fn upload_bytes(
+        &mut self,
+        origin: UploadOrigin,
+        label: Option<String>,
+        statement: Option<&str>,
+        data: &[u8],
+    ) {
+        let meta = self.upload_meta(origin, label, statement);
+        self.emit(MyEventKind::UploadStart { meta: meta.clone() });
+        let h = self.handler.clone();
+        let cap = self.persona.limits.max_upload_bytes;
+        let mut s = UploadStream::open(h.upload_sink(), &self.conn, &meta, cap).await;
+        s.write(data).await;
+        self.end_upload(s, meta, true).await;
+    }
+
+    fn upload_meta(
+        &mut self,
+        origin: UploadOrigin,
+        label: Option<String>,
+        statement: Option<&str>,
+    ) -> UploadMeta {
+        let meta = UploadMeta {
+            origin,
+            index: self.upload_index,
+            statement: statement.map(|s| truncate_str(s, 1024).to_owned()),
+            label,
+        };
+        self.upload_index = self.upload_index.saturating_add(1);
+        self.stats.uploads += 1;
+        meta
+    }
+
+    async fn end_upload(&mut self, mut s: UploadStream, meta: UploadMeta, complete: bool) {
+        let sink_error = s.sink_error.take();
+        let outcome = s.finish(complete).await;
+        self.emit(MyEventKind::Upload {
+            meta,
+            outcome,
+            sink_error,
+        });
+    }
+
+    async fn embedded_uploads(&mut self, st: &Statement) {
+        let bins = self.handler.classifier().embedded_binaries(&st.tokens);
+        for b in bins {
+            self.upload_bytes(
+                UploadOrigin::StatementLiteral,
+                Some(b.label),
+                Some(&st.raw),
+                &b.data,
+            )
+            .await;
+        }
+    }
+
+    fn record_statement(
+        &mut self,
+        path: QueryPath,
+        st: &Statement,
+        c: Classification,
+        params: &[BinParam],
+        outcome: StatementOutcome,
+    ) {
+        self.stats.statements += 1;
+        self.state.statements += 1;
+        for cl in &c.classes {
+            self.state.history.insert(*cl);
+        }
+        let raw = self.truncate(st.raw.as_bytes());
+        let normalized = self.truncate_text(&st.normalized);
+        self.emit(MyEventKind::Statement {
+            path,
+            raw,
+            normalized,
+            classification: c,
+            params: params.to_vec(),
+            outcome,
+        });
+    }
+
+    fn record_miss(&mut self, path: QueryPath, st: &Statement, params: &[BinParam]) {
+        self.stats.misses += 1;
+        let raw = self.truncate(st.raw.as_bytes());
+        let normalized = self.truncate_text(&st.normalized);
+        let normalized_literals = self.truncate_text(&st.normalized_literals);
+        self.emit(MyEventKind::Miss {
+            path,
+            raw,
+            normalized,
+            normalized_literals,
+            params: params.to_vec(),
+            session: Box::new(self.state.clone()),
+        });
+    }
+
+    fn miss_error(&mut self, st: &Statement) -> bool {
+        let text = self.truncate_text(&st.raw);
+        self.put_error("miss", &[("statement", text.clone()), ("query", text)])
+    }
+
+    async fn ask(
+        &mut self,
+        path: QueryPath,
+        st: &Statement,
+        whole: bool,
+        params: Option<&[BinParam]>,
+    ) -> Answer {
+        let h = self.handler.clone();
+        let persona = self.persona.clone();
+        let req = QueryRequest {
+            conn: &self.conn,
+            path,
+            statement: st,
+            whole_query: whole,
+            params,
+            session: &self.state,
+            facts: &persona.facts,
+            now: self.env.now(),
+            utc_offset_minutes: persona.clock.utc_offset_minutes,
+            conn_id: self.conn_id,
+        };
+        h.responder().respond(&req).await
+    }
+
+    async fn pace(&mut self) {
+        let (lo, hi) = self.persona.pacing.query_ms;
+        if hi == 0 {
+            return;
+        }
+        let ms = self.random_in(lo, hi);
+        Self::sleep_ms(ms).await;
+    }
+
+    /// `COM_QUERY` (and the commands answered as statements).
+    async fn query(&mut self, text: &[u8], attrs: Vec<BinParam>, path: QueryPath) -> Flow {
+        let persona = self.persona.clone();
+        let toks = tokenize(text, &D, persona.limits.max_tokens);
+        let spans = split_statements(text, &toks, &D);
+        if spans.is_empty() {
+            self.put_error("empty_query", &[]);
+            return Ok(());
+        }
+        let mut pieces: Vec<Range<usize>> = if self.state.multi_statements || spans.len() == 1 {
+            spans.iter().map(|s| s.text.clone()).collect()
+        } else {
+            std::iter::once(0..text.len()).collect()
+        };
+        if pieces.len() > persona.limits.max_statements {
+            let count = pieces.len();
+            self.anomaly(AnomalyKind::TooManyStatements { count });
+            pieces.truncate(persona.limits.max_statements);
+        }
+        if pieces.len() > 1 {
+            let (whole, _) = self.statement(text);
+            if let Answer::Results(rs) = self.ask(path, &whole, true, Some(&attrs)).await {
+                let c = self.classify(&whole);
+                let source = rs.first().map(|r| r.source.clone()).unwrap_or_default();
+                self.pace().await;
+                let error = self.send_results(rs, false, false).await?;
+                self.record_statement(
+                    path,
+                    &whole,
+                    c,
+                    &attrs,
+                    StatementOutcome::Answered { source, error },
+                );
+                return Ok(());
+            }
+        }
+        let n = pieces.len();
+        for (i, range) in pieces.into_iter().enumerate() {
+            let last = i + 1 == n;
+            let (st, partial) = self.statement(text.get(range).unwrap_or_default());
+            if partial {
+                self.anomaly(AnomalyKind::PartialTokenisation);
+            }
+            let c = self.classify(&st);
+            self.embedded_uploads(&st).await;
+            if let Some(file) = local_infile(&st) {
+                self.emit(MyEventKind::FileRequest {
+                    kind: FileRequestKind::LocalInfile,
+                    path: self.truncate_text(&file),
+                });
+                self.pace().await;
+                let key = "local_infile_refused";
+                self.put_error(key, &[("name", file)]);
+                self.record_statement(
+                    path,
+                    &st,
+                    c,
+                    &attrs,
+                    StatementOutcome::Refused { error: key.into() },
+                );
+                return Ok(());
+            }
+            self.pace().await;
+            match self.ask(path, &st, false, Some(&attrs)).await {
+                Answer::Miss => {
+                    self.record_miss(path, &st, &attrs);
+                    self.record_statement(path, &st, c, &attrs, StatementOutcome::Miss);
+                    self.miss_error(&st);
+                    return Ok(());
+                }
+                Answer::Results(rs) => {
+                    let source = rs.first().map(|r| r.source.clone()).unwrap_or_default();
+                    let error = self.send_results(rs, !last, false).await?;
+                    self.record_statement(
+                        path,
+                        &st,
+                        c,
+                        &attrs,
+                        StatementOutcome::Answered { source, error },
+                    );
+                    if error {
+                        return Ok(());
+                    }
+                    if !last {
+                        self.flush().await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends results; returns whether one was an error (the rest are dropped).
+    async fn send_results(
+        &mut self,
+        rs: Vec<StatementResult>,
+        more_after: bool,
+        binary: bool,
+    ) -> Flow<bool> {
+        let n = rs.len();
+        for (j, r) in rs.into_iter().enumerate() {
+            let more = more_after || j + 1 < n;
+            if self.send_result(r, more, binary) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Encodes rows for the columns; `None`: a value has no binary form.
+    fn encode_rows(
+        &mut self,
+        cols: &[ColumnDef],
+        rows: &[Vec<Cell>],
+        binary: bool,
+    ) -> Option<Vec<Vec<u8>>> {
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut cells: Vec<Option<Vec<u8>>> = Vec::with_capacity(row.len());
+            for (i, cell) in row.iter().enumerate() {
+                match cell {
+                    Cell::Null => cells.push(None),
+                    Cell::Value(v) if !binary => cells.push(Some(v.clone())),
+                    Cell::Value(v) => {
+                        let col = cols.get(i)?;
+                        let unsigned = col.flags & column_flags::UNSIGNED != 0;
+                        match text_to_binary(col.type_code, unsigned, v) {
+                            Some(b) => cells.push(Some(b)),
+                            None => {
+                                self.anomaly(AnomalyKind::BinaryConversion {
+                                    type_code: col.type_code,
+                                });
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(if binary {
+                enc::binary_row(&cells)
+            } else {
+                enc::text_row(&cells)
+            });
+        }
+        Some(out)
+    }
+
+    /// Sends one result. Returns whether it was an error.
+    fn send_result(&mut self, r: StatementResult, more: bool, binary: bool) -> bool {
+        if let Some(e) = &r.error {
+            self.put_error_out(e);
+            return true;
+        }
+        if let Some(e) = self.check_effects(&r) {
+            self.put_error_out(&e);
+            return true;
+        }
+        let session_rule = r.source.starts_with("session:");
+        self.apply_effects(&r.effects);
+        if !session_rule && !self.state.autocommit {
+            // Assumption: with autocommit off, any other statement opens a transaction.
+            self.state.in_transaction = true;
+        }
+        let extra = r.status_add | if more { status::MORE_RESULTS_EXISTS } else { 0 };
+        match &r.columns {
+            None => {
+                let track = self.take_track();
+                self.put_ok_full(
+                    0x00,
+                    (
+                        r.ok.affected_rows,
+                        r.ok.last_insert_id,
+                        r.ok.info.as_bytes(),
+                    ),
+                    extra,
+                    r.warnings,
+                    track,
+                );
+            }
+            Some(cols) => {
+                let Some(rows) = self.encode_rows(cols, &r.rows, binary) else {
+                    self.put_error("miss", &[]);
+                    return true;
+                };
+                let mut cnt = Vec::new();
+                put_lenenc(&mut cnt, cols.len() as u64);
+                self.put(&cnt);
+                for c in cols {
+                    let p = enc::column(c, None);
+                    self.put(&p);
+                }
+                self.put_meta_end(r.status_add);
+                for row in rows {
+                    self.put(&row);
+                }
+                let track = self.take_track();
+                self.put_end(r.warnings, extra, track);
+            }
+        }
+        false
+    }
+
+    /// Checks effects; returns the error to send instead of the result, if any.
+    fn check_effects(&self, r: &StatementResult) -> Option<ErrorOut> {
+        let lenient = r.source == "session:set_names";
+        for e in &r.effects {
+            match e {
+                Effect::Use(db) if !self.persona.session.databases.contains(db) => {
+                    return Some(ErrorOut::Persona {
+                        key: "unknown_database".into(),
+                        vars: vec![("database".into(), db.clone())],
+                    });
+                }
+                Effect::SetVariable { name, .. } => match self.persona.variable(name) {
+                    None if lenient => {}
+                    None => {
+                        return Some(ErrorOut::Persona {
+                            key: "unknown_variable".into(),
+                            vars: vec![("name".into(), name.clone())],
+                        });
+                    }
+                    Some(v) if v.read_only => {
+                        return Some(ErrorOut::Persona {
+                            key: "read_only_variable".into(),
+                            vars: vec![("name".into(), v.name.clone())],
+                        });
+                    }
+                    Some(_) => {}
+                },
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn apply_effects(&mut self, effects: &[Effect]) {
+        let persona = self.persona.clone();
+        let track = persona.session.track;
+        let mut changed = false;
+        for e in effects {
+            match e {
+                Effect::Use(db) => {
+                    self.state.database = Some(db.clone());
+                    self.emit(MyEventKind::DatabaseChanged {
+                        database: db.clone(),
+                    });
+                    if track.schema {
+                        self.track.schema = Some(db.clone());
+                    }
+                    changed = true;
+                }
+                Effect::SetVariable { name, value, .. } => {
+                    let Some(v) = persona.variable(name) else {
+                        continue;
+                    };
+                    let key = v.name.to_ascii_lowercase();
+                    let val = match value {
+                        Some(x) => x.clone(),
+                        None => self
+                            .initial_vars
+                            .get(&key)
+                            .map(|(_, x)| x.clone())
+                            .unwrap_or_default(),
+                    };
+                    let val = self.truncate_text(&val);
+                    if key == "autocommit"
+                        && let Some(on) = parse_bool(&val)
+                    {
+                        if on {
+                            self.state.in_transaction = false;
+                        }
+                        self.state.autocommit = on;
+                    }
+                    self.state
+                        .variables
+                        .insert(key, (v.name.clone(), val.clone()));
+                    if track.system_variables && v.track {
+                        put_lenenc_bytes(&mut self.track.variables, v.name.as_bytes());
+                        put_lenenc_bytes(&mut self.track.variables, val.as_bytes());
+                    }
+                    self.emit(MyEventKind::VariableChanged {
+                        name: v.name.clone(),
+                        value: val,
+                    });
+                    changed = true;
+                }
+                Effect::SetUserVariable { name, value } => {
+                    let key = name.to_ascii_lowercase();
+                    let full = self.state.user_variables.len() >= persona.limits.max_params;
+                    if !full || self.state.user_variables.contains_key(&key) {
+                        let v = self.truncate_text(value);
+                        self.state.user_variables.insert(key, v);
+                    }
+                    changed = true;
+                }
+                Effect::Begin => self.state.in_transaction = true,
+                Effect::Commit | Effect::Rollback => self.state.in_transaction = false,
+            }
+        }
+        if changed && track.state_change {
+            self.track.state = true;
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Field list
+    // -----------------------------------------------------------------------------------------
+
+    async fn field_list(&mut self, table: &[u8], wildcard: &[u8]) -> Flow {
+        let mut text = format!("field_list {}", cut(table, MAX_IDENTIFIER));
+        if !wildcard.is_empty() {
+            text.push(' ');
+            text.push_str(&cut(wildcard, MAX_IDENTIFIER));
+        }
+        let (st, _) = self.statement(text.as_bytes());
+        let c = self.classify(&st);
+        let path = QueryPath::FieldList;
+        match self.ask(path, &st, false, None).await {
+            Answer::Miss => {
+                self.record_miss(path, &st, &[]);
+                self.record_statement(path, &st, c, &[], StatementOutcome::Miss);
+                self.miss_error(&st);
+            }
+            Answer::Results(rs) => {
+                let Some(r) = rs.into_iter().next() else {
+                    self.put_end(0, 0, None);
+                    return Ok(());
+                };
+                let source = r.source.clone();
+                let mut error = false;
+                if let Some(e) = &r.error {
+                    self.put_error_out(e);
+                    error = true;
+                } else {
+                    let defaults = r.rows.first();
+                    for (i, col) in r.columns.iter().flatten().enumerate() {
+                        let mut p = enc::column(col, None);
+                        match defaults.and_then(|row| row.get(i)) {
+                            Some(Cell::Value(v)) => put_lenenc_bytes(&mut p, v),
+                            _ => p.push(0xfb),
+                        }
+                        self.put(&p);
+                    }
+                    self.put_end(r.warnings, 0, None);
+                }
+                self.record_statement(
+                    path,
+                    &st,
+                    c,
+                    &[],
+                    StatementOutcome::Answered { source, error },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Prepared statements
+    // -----------------------------------------------------------------------------------------
+
+    async fn prepare(&mut self, text: &[u8]) -> Flow {
+        let persona = self.persona.clone();
+        let path = QueryPath::Prepare;
+        if self.prepared.len() >= persona.limits.max_prepared {
+            self.anomaly(AnomalyKind::TooManyPrepared);
+            self.put_error(
+                "too_many_prepared",
+                &[("max", persona.limits.max_prepared.to_string())],
+            );
+            return Ok(());
+        }
+        let toks = tokenize(text, &D, persona.limits.max_tokens);
+        let spans = split_statements(text, &toks, &D);
+        let body = match spans.as_slice() {
+            [one] => text.get(one.text.clone()).unwrap_or_default(),
+            [] => {
+                self.put_error("empty_query", &[]);
+                return Ok(());
+            }
+            _ => text,
+        };
+        let (st, partial) = self.statement(body);
+        if partial {
+            self.anomaly(AnomalyKind::PartialTokenisation);
+        }
+        let c = self.classify(&st);
+        self.embedded_uploads(&st).await;
+        let params = st.param_count();
+        if params > persona.limits.max_params {
+            self.put_error(
+                "statement_param_count",
+                &[
+                    ("count", params.to_string()),
+                    ("max", persona.limits.max_params.to_string()),
+                ],
+            );
+            self.record_statement(
+                path,
+                &st,
+                c,
+                &[],
+                StatementOutcome::Answered {
+                    source: "engine:limit".into(),
+                    error: true,
+                },
+            );
+            return Ok(());
+        }
+        self.pace().await;
+        let (columns, source) = match self.ask(path, &st, false, None).await {
+            Answer::Miss => match persona.session.prepare_miss {
+                PrepareMiss::Error => {
+                    self.record_miss(path, &st, &[]);
+                    self.record_statement(path, &st, c, &[], StatementOutcome::Miss);
+                    self.miss_error(&st);
+                    return Ok(());
+                }
+                PrepareMiss::Accept => (None, "engine:prepare_miss".to_owned()),
+            },
+            Answer::Results(rs) => {
+                let Some(first) = rs.into_iter().next() else {
+                    self.miss_error(&st);
+                    return Ok(());
+                };
+                if let Some(e) = &first.error {
+                    self.put_error_out(e);
+                    self.record_statement(
+                        path,
+                        &st,
+                        c,
+                        &[],
+                        StatementOutcome::Answered {
+                            source: first.source.clone(),
+                            error: true,
+                        },
+                    );
+                    return Ok(());
+                }
+                (first.columns.clone(), first.source.clone())
+            }
+        };
+        let id = self.next_stmt;
+        self.next_stmt = self.next_stmt.wrapping_add(1).max(1);
+        let ncols = columns.as_ref().map_or(0, Vec::len);
+        let p = enc::prepare_ok(
+            id,
+            u16::try_from(ncols).unwrap_or(u16::MAX),
+            u16::try_from(params).unwrap_or(u16::MAX),
+            0,
+        );
+        self.put(&p);
+        if params > 0 {
+            let def = persona.session.param_column.to_def();
+            let col = enc::column(&def, None);
+            for _ in 0..params {
+                self.put(&col);
+            }
+            self.put_meta_end(0);
+        }
+        if let Some(cols) = &columns
+            && !cols.is_empty()
+        {
+            for col in cols {
+                let p = enc::column(col, None);
+                self.put(&p);
+            }
+            self.put_meta_end(0);
+        }
+        self.state.prepared.insert(
+            id,
+            PreparedInfo {
+                query: self.truncate_text(&st.raw),
+                params,
+                columns: ncols,
+            },
+        );
+        self.emit(MyEventKind::Prepared {
+            statement_id: id,
+            params,
+            columns: ncols,
+        });
+        self.record_statement(
+            path,
+            &st,
+            c,
+            &[],
+            StatementOutcome::Answered {
+                source,
+                error: false,
+            },
+        );
+        self.prepared.insert(
+            id,
+            Prepared {
+                stmt: Arc::new(st),
+                params,
+                types: None,
+                long_data: BTreeMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    async fn long_data(&mut self, stmt: u32, param: u16, data: &[u8]) {
+        let Some(pre) = self.prepared.get_mut(&stmt) else {
+            return;
+        };
+        if usize::from(param) >= pre.params {
+            return;
+        }
+        let existing = pre.long_data.remove(&param);
+        let statement = pre.stmt.raw.clone();
+        let mut ld = match existing {
+            Some(ld) => ld,
+            None => {
+                let meta = self.upload_meta(
+                    UploadOrigin::LongData,
+                    Some(format!("statement {stmt} parameter {param}")),
+                    Some(&statement),
+                );
+                self.emit(MyEventKind::UploadStart { meta: meta.clone() });
+                let h = self.handler.clone();
+                let cap = self.persona.limits.max_upload_bytes;
+                let stream = UploadStream::open(h.upload_sink(), &self.conn, &meta, cap).await;
+                LongData {
+                    stream,
+                    meta,
+                    preview: Vec::new(),
+                }
+            }
+        };
+        ld.stream.write(data).await;
+        let room = self
+            .persona
+            .limits
+            .max_event_bytes
+            .saturating_sub(ld.preview.len());
+        ld.preview
+            .extend_from_slice(data.get(..room.min(data.len())).unwrap_or_default());
+        if let Some(pre) = self.prepared.get_mut(&stmt) {
+            pre.long_data.insert(param, ld);
+        }
+    }
+
+    /// Ends the long-data uploads of a statement; returns the first bytes of each parameter.
+    async fn finish_long_data(&mut self, stmt: u32, complete: bool) -> BTreeMap<u16, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let Some(pre) = self.prepared.get_mut(&stmt) else {
+            return out;
+        };
+        let lds = std::mem::take(&mut pre.long_data);
+        for (param, ld) in lds {
+            let mut stream = ld.stream;
+            let sink_error = stream.sink_error.take();
+            let outcome = stream.finish(complete).await;
+            out.insert(param, ld.preview);
+            self.emit(MyEventKind::Upload {
+                meta: ld.meta,
+                outcome,
+                sink_error,
+            });
+        }
+        out
+    }
+
+    async fn finish_all_long_data(&mut self) {
+        let ids: Vec<u32> = self.prepared.keys().copied().collect();
+        for id in ids {
+            self.finish_long_data(id, false).await;
+        }
+    }
+
+    async fn execute(&mut self, stmt: u32, body: &[u8]) -> Flow {
+        let persona = self.persona.clone();
+        let path = QueryPath::Execute;
+        let Some(pre) = self.prepared.get(&stmt) else {
+            self.unknown_statement(stmt, "mysql_stmt_execute");
+            return Ok(());
+        };
+        let long: Vec<usize> = pre.long_data.keys().map(|k| usize::from(*k)).collect();
+        let parsed = parse_execute(
+            body,
+            pre.params,
+            pre.types.as_deref(),
+            self.caps,
+            persona.limits.max_params,
+            &long,
+        );
+        let st = pre.stmt.clone();
+        let nparams = pre.params;
+        let ex = match parsed {
+            Ok(ex) => ex,
+            Err(e) => {
+                self.anomaly(AnomalyKind::Malformed {
+                    phase: "execute".into(),
+                    error: e,
+                });
+                self.finish_long_data(stmt, false).await;
+                let key = match e {
+                    CodecError::TooManyFields => "statement_param_count",
+                    _ => self.pick(&["malformed_packet", "statement_param_count"]),
+                };
+                self.put_error(
+                    key,
+                    &[
+                        ("count", nparams.to_string()),
+                        ("expected", nparams.to_string()),
+                        ("command", "mysql_stmt_execute".into()),
+                    ],
+                );
+                return Ok(());
+            }
+        };
+        let mut params = ex.params;
+        if ex.new_types
+            && let Some(pre) = self.prepared.get_mut(&stmt)
+        {
+            pre.types = Some(params.iter().map(|p| (p.type_code, p.unsigned)).collect());
+        }
+        for (idx, preview) in self.finish_long_data(stmt, true).await {
+            if let Some(p) = params.get_mut(usize::from(idx)) {
+                p.display = Some(String::from_utf8_lossy(&preview).into_owned());
+                p.value = Some(preview);
+            }
+        }
+        for p in &mut params {
+            if let Some(v) = p.value.take() {
+                p.value = Some(self.truncate(&v));
+            }
+            if let Some(d) = p.display.take() {
+                p.display = Some(self.truncate_text(&d));
+            }
+        }
+        let c = self.classify(&st);
+        for p in &params {
+            if let Some(v) = &p.value
+                && v.len() >= self.handler.classifier().min_embedded_binary()
+                && std::str::from_utf8(v).is_err()
+            {
+                let label = p.name.clone().or_else(|| Some("parameter".into()));
+                self.upload_bytes(UploadOrigin::BoundParameter, label, Some(&st.raw), v)
+                    .await;
+            }
+        }
+        let cursor = ex.flags & 0x07 != 0;
+        if cursor {
+            self.anomaly(AnomalyKind::CursorRequested { flags: ex.flags });
+        }
+        self.pace().await;
+        match self.ask(path, &st, false, Some(&params)).await {
+            Answer::Miss => {
+                self.record_miss(path, &st, &params);
+                self.record_statement(path, &st, c, &params, StatementOutcome::Miss);
+                self.miss_error(&st);
+            }
+            Answer::Results(rs) => {
+                let source = rs.first().map(|r| r.source.clone()).unwrap_or_default();
+                let has_rows = rs.first().is_some_and(|r| r.columns.is_some());
+                let error = if cursor && has_rows {
+                    self.put_error("cursor_unsupported", &[]);
+                    true
+                } else {
+                    self.send_results(rs, false, true).await?
+                };
+                self.record_statement(
+                    path,
+                    &st,
+                    c,
+                    &params,
+                    StatementOutcome::Answered { source, error },
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helpers() {
+        assert_eq!(trim_ascii(b"  ab \n"), b"ab");
+        assert_eq!(trim_ascii(b"   "), b"");
+        assert_eq!(until_nul(b"pw\0x"), b"pw");
+        assert_eq!(u24(&[1, 2, 3]), 0x030201);
+        assert_eq!(parse_bool("ON"), Some(true));
+        assert_eq!(parse_bool("0"), Some(false));
+        assert_eq!(parse_bool("maybe"), None);
+    }
+}

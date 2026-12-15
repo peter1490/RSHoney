@@ -1,0 +1,238 @@
+//! The caller's side of a connection: telemetry sink and the services the engine needs.
+
+use std::sync::{Arc, Mutex};
+
+use rsh_base::{AuthPolicy, BoxFuture, ConnInfo, RejectAll, TlsUpgrader};
+use tokio_util::sync::CancellationToken;
+
+use crate::classify::{Classifier, Heuristics};
+use crate::events::MyEvent;
+use crate::responder::{MissResponder, QueryResponder};
+use crate::upload::{NullUploadSink, UploadSink};
+
+/// The heuristics table shipped with the crate (`heuristics/mysql.yaml`).
+pub const DEFAULT_HEURISTICS: &str = include_str!("../heuristics/mysql.yaml");
+
+/// Compiles [`DEFAULT_HEURISTICS`].
+pub fn default_classifier() -> Arc<Classifier> {
+    let compiled = serde_yaml_ng::from_str::<Heuristics>(DEFAULT_HEURISTICS)
+        .ok()
+        .and_then(|h| h.compile().ok());
+    // The shipped table is tested; an empty table is the safe fallback.
+    Arc::new(compiled.unwrap_or_else(Classifier::empty))
+}
+
+/// Whether a new connection may proceed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// Proceed.
+    Accept,
+    /// Answer with the persona's `too_many_connections` error.
+    TooManyConnections,
+}
+
+/// Everything the engine calls back into. [`MyServices`] is a ready-made implementation.
+pub trait MyHandler: Send + Sync + 'static {
+    /// Receives every event, in order. Must not block.
+    fn on_event(&self, conn: &ConnInfo, event: &MyEvent);
+    /// TLS upgrader. `None`: the `ssl` capability is withdrawn from the greeting.
+    fn tls_upgrader(&self) -> Option<&dyn TlsUpgrader>;
+    /// Verdict on captured credentials; honey passwords for challenge-response methods.
+    fn auth_policy(&self) -> &dyn AuthPolicy;
+    /// Answers statements.
+    fn responder(&self) -> &dyn QueryResponder;
+    /// Statement classification table.
+    fn classifier(&self) -> &Classifier;
+    /// Destination of uploaded data.
+    fn upload_sink(&self) -> &dyn UploadSink;
+    /// Admission control (connection counting is the caller's business).
+    fn admit(&self, _conn: &ConnInfo) -> Admission {
+        Admission::Accept
+    }
+    /// Connection id for the greeting (`None`: drawn from the persona range).
+    fn connection_id(&self, _conn: &ConnInfo) -> Option<u32> {
+        None
+    }
+    /// Resolves when the engine should stop. Must be level-triggered.
+    fn shutdown_signal(&self) -> BoxFuture<'_, ()>;
+}
+
+/// Receives events.
+pub trait MyObserver: Send + Sync + 'static {
+    /// Called for every event, in order. Must not block.
+    fn on_event(&self, conn: &ConnInfo, event: &MyEvent);
+}
+
+/// An observer that drops everything.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NullObserver;
+
+impl MyObserver for NullObserver {
+    fn on_event(&self, _conn: &ConnInfo, _event: &MyEvent) {}
+}
+
+/// An observer that keeps events in memory, up to `capacity`. For tests.
+#[derive(Debug, Clone)]
+pub struct EventLog {
+    inner: Arc<Mutex<Vec<MyEvent>>>,
+    capacity: usize,
+}
+
+impl EventLog {
+    /// A log keeping at most `capacity` events.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Vec::new())),
+            capacity,
+        }
+    }
+
+    /// Events recorded so far.
+    pub fn events(&self) -> Vec<MyEvent> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl MyObserver for EventLog {
+    fn on_event(&self, _conn: &ConnInfo, event: &MyEvent) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.len() < self.capacity {
+            g.push(event.clone());
+        }
+    }
+}
+
+/// A plain [`MyHandler`] assembled from parts.
+#[derive(Clone)]
+pub struct MyServices {
+    observer: Arc<dyn MyObserver>,
+    tls: Option<Arc<dyn TlsUpgrader>>,
+    auth: Arc<dyn AuthPolicy>,
+    responder: Arc<dyn QueryResponder>,
+    classifier: Arc<Classifier>,
+    sink: Arc<dyn UploadSink>,
+    admission: Admission,
+    conn_id: Option<u32>,
+    shutdown: CancellationToken,
+}
+
+impl Default for MyServices {
+    fn default() -> Self {
+        Self::new(Arc::new(MissResponder))
+    }
+}
+
+impl MyServices {
+    /// Services with the given responder, no TLS, [`RejectAll`] credentials, the shipped
+    /// heuristics, a discarding upload sink and no observer.
+    pub fn new(responder: Arc<dyn QueryResponder>) -> Self {
+        Self {
+            observer: Arc::new(NullObserver),
+            tls: None,
+            auth: Arc::new(RejectAll),
+            responder,
+            classifier: default_classifier(),
+            sink: Arc::new(NullUploadSink),
+            admission: Admission::Accept,
+            conn_id: None,
+            shutdown: CancellationToken::new(),
+        }
+    }
+
+    /// Sets the event observer.
+    pub fn with_observer(mut self, o: Arc<dyn MyObserver>) -> Self {
+        self.observer = o;
+        self
+    }
+
+    /// Sets the TLS upgrader.
+    pub fn with_tls(mut self, t: Arc<dyn TlsUpgrader>) -> Self {
+        self.tls = Some(t);
+        self
+    }
+
+    /// Sets the credential policy.
+    pub fn with_auth_policy(mut self, a: Arc<dyn AuthPolicy>) -> Self {
+        self.auth = a;
+        self
+    }
+
+    /// Sets the classification table.
+    pub fn with_classifier(mut self, c: Arc<Classifier>) -> Self {
+        self.classifier = c;
+        self
+    }
+
+    /// Sets the upload sink.
+    pub fn with_upload_sink(mut self, s: Arc<dyn UploadSink>) -> Self {
+        self.sink = s;
+        self
+    }
+
+    /// Sets the admission verdict for every connection.
+    pub fn with_admission(mut self, a: Admission) -> Self {
+        self.admission = a;
+        self
+    }
+
+    /// Uses a fixed connection id.
+    pub fn with_connection_id(mut self, id: u32) -> Self {
+        self.conn_id = Some(id);
+        self
+    }
+
+    /// Uses `token` as the shutdown signal.
+    pub fn with_shutdown(mut self, token: CancellationToken) -> Self {
+        self.shutdown = token;
+        self
+    }
+}
+
+impl MyHandler for MyServices {
+    fn on_event(&self, conn: &ConnInfo, event: &MyEvent) {
+        self.observer.on_event(conn, event);
+    }
+    fn tls_upgrader(&self) -> Option<&dyn TlsUpgrader> {
+        self.tls.as_deref()
+    }
+    fn auth_policy(&self) -> &dyn AuthPolicy {
+        self.auth.as_ref()
+    }
+    fn responder(&self) -> &dyn QueryResponder {
+        self.responder.as_ref()
+    }
+    fn classifier(&self) -> &Classifier {
+        &self.classifier
+    }
+    fn upload_sink(&self) -> &dyn UploadSink {
+        self.sink.as_ref()
+    }
+    fn admit(&self, _conn: &ConnInfo) -> Admission {
+        self.admission
+    }
+    fn connection_id(&self, _conn: &ConnInfo) -> Option<u32> {
+        self.conn_id
+    }
+    fn shutdown_signal(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.shutdown.cancelled())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_heuristics_compile() {
+        let h: Heuristics = serde_yaml_ng::from_str(DEFAULT_HEURISTICS).expect("parses");
+        let n = h.rules.len();
+        assert!(n > 20);
+        h.compile().expect("compiles");
+    }
+}

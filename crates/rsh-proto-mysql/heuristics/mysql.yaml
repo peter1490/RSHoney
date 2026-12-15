@@ -1,0 +1,193 @@
+# HEURISTICS — statement classification hints for telemetry, not captured from a reference
+# system and not a product profile. A class is a hint for an analyst, never a verdict.
+# Format: rsh-sql-heuristics/1 (see src/classify.rs). Every matching rule adds its class.
+format: rsh-sql-heuristics/1
+dialect: mysql
+min_embedded_binary: 64
+decoders:
+  - { call: unhex, encoding: hex }
+  - { call: from_base64, encoding: base64 }
+rules:
+  # --- reconnaissance -----------------------------------------------------------------------
+  - id: version-function
+    class: version_read
+    when:
+      any:
+        - { call: [version] }
+        - { variable: [version, version_comment, version_compile_os, version_compile_machine] }
+  - id: catalog-schemas
+    class: catalog_read
+    when: { word: [information_schema, performance_schema, sys, mysql] }
+  - id: catalog-variables
+    class: catalog_read
+    when:
+      any:
+        - { seq: [show, variables] }
+        - { seq: [show, global, variables] }
+        - { seq: [show, session, variables] }
+        - { seq: [show, status] }
+        - { seq: [show, global, status] }
+        - { seq: [show, processlist] }
+        - { seq: [show, full, processlist] }
+        - { seq: [show, plugins] }
+        - { seq: [show, engines] }
+        - { variable: [datadir, basedir, plugin_dir, hostname, secure_file_priv, tmpdir, port] }
+  - id: users
+    class: user_enumeration
+    when:
+      any:
+        - { qualified: [mysql.user, mysql.db] }
+        - { call: [user, current_user, session_user, system_user] }
+        - { seq: [select, current_user] }
+        - { word: [authentication_string] }
+  - id: password-hashes
+    class: user_enumeration
+    when:
+      any:
+        - { word: [authentication_string, password] }
+        - { call: [password, old_password] }
+  - id: privileges
+    class: privilege_enumeration
+    when:
+      any:
+        - { seq: [show, grants] }
+        - { word: [user_privileges, schema_privileges, table_privileges, column_privileges,
+                   super_priv, file_priv, grant_priv] }
+  - id: schemas
+    class: schema_enumeration
+    when:
+      any:
+        - { seq: [show, databases] }
+        - { seq: [show, schemas] }
+        - { seq: [show, tables] }
+        - { seq: [show, full, tables] }
+        - { seq: [show, columns] }
+        - { seq: [show, create, table] }
+        - { first: [describe] }
+        - { first: [desc] }
+        - { word: [schemata, tables, columns, table_schema, table_name] }
+        - { call: [database, schema] }
+  # --- data ---------------------------------------------------------------------------------
+  - id: select-star-unrestricted
+    class: bulk_read
+    when:
+      all:
+        - { first: [select] }
+        - { seq: [select, "*", from] }
+        - { not: { word: [where, limit] } }
+  - id: dump-outfile
+    class: bulk_read
+    when: { seq: [select, "...", into, outfile] }
+  - id: writes
+    class: data_write
+    when:
+      any:
+        - { first: [insert] }
+        - { first: [update] }
+        - { first: [replace] }
+  - id: drops
+    class: destructive
+    when:
+      any:
+        - { first: [drop] }
+        - { first: [truncate] }
+        - { all: [ { first: [delete] }, { not: { word: [where] } } ] }
+  # --- host interaction ---------------------------------------------------------------------
+  - id: read-file-function
+    class: file_read
+    when: { call: [load_file] }
+  - id: load-data-infile
+    class: file_read
+    when: { seq: [load, data, "...", infile, $string] }
+  - id: load-xml
+    class: file_read
+    when: { seq: [load, xml, "...", infile, $string] }
+  - id: write-file
+    class: file_write
+    when:
+      any:
+        - { seq: [into, outfile, $string] }
+        - { seq: [into, dumpfile, $string] }
+  - id: log-file-pivot
+    class: file_write
+    when:
+      any:
+        - { variable: [general_log_file, slow_query_log_file] }
+        - { seq: [set, global, general_log] }
+  - id: udf-functions
+    class: command_execution
+    when: { call: [sys_exec, sys_eval, sys_get, lib_mysqludf_sys_info, do_system, cmdshell] }
+  - id: udf-creation
+    class: binary_function_creation
+    when:
+      all:
+        - { seq: [create, "...", function] }
+        - { word: [soname] }
+  - id: plugin-install
+    class: extension_creation
+    when:
+      any:
+        - { seq: [install, plugin] }
+        - { seq: [install, soname] }
+        - { seq: [install, component] }
+  - id: outbound
+    class: outbound_connection
+    when:
+      any:
+        - { seq: [change, master, to] }
+        - { seq: [change, replication, source, to] }
+        - { word: [federated] }
+        - { seq: [create, server] }
+  # --- persistence and destruction ----------------------------------------------------------
+  - id: credentials
+    class: credential_change
+    when:
+      any:
+        - { seq: [create, user] }
+        - { seq: [alter, user] }
+        - { seq: [set, password] }
+        - { first: [grant] }
+        - { seq: [rename, user] }
+  - id: configuration
+    class: configuration_change
+    when:
+      any:
+        - { seq: [set, global] }
+        - { seq: [set, persist] }
+  - id: timing
+    class: timing_probe
+    when: { call: [sleep, benchmark] }
+  - id: events-and-triggers
+    class: configuration_change
+    when:
+      any:
+        - { seq: [create, event] }
+        - { seq: [create, "...", trigger] }
+  - id: transactions
+    class: transaction_control
+    when:
+      any:
+        - { first: [begin] }
+        - { first: [start, transaction] }
+        - { first: [commit] }
+        - { first: [rollback] }
+        - { first: [xa] }
+  - id: session-settings
+    class: session_control
+    when:
+      any:
+        - { first: [set] }
+        - { first: [use] }
+        - { first: [show] }
+  - id: ransom-note
+    class: ransom_note
+    when:
+      all:
+        - { after: [destructive] }
+        - any:
+            - { first: [create, table] }
+            - { first: [create, database] }
+            - { first: [insert] }
+        - any:
+            - { literal: "(?i)(bitcoin|\\bbtc\\b|monero|\\bxmr\\b|ransom|recover|restore|backup|decrypt|e-?mail|contact|pay|wallet|leaked|deleted)" }
+            - { word: [readme, warning, recover, recovery, readme_to_recover, how_to_restore] }

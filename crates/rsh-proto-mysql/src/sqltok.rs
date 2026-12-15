@@ -1,0 +1,936 @@
+//! Tolerant SQL tokenizer: splits statements, normalises them and feeds the classifier.
+//!
+//! This is **not** a parser and nothing here is executed. It never fails: every byte of input
+//! ends up in some token (bytes it does not understand become [`TokenKind::Other`]), and work
+//! is bounded by the token limit given by the caller. The same file is used by the MySQL and
+//! PostgreSQL engines; the differences between the two languages are expressed by [`Dialect`].
+
+use std::ops::Range;
+
+/// Lexical differences between SQL dialects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dialect {
+    /// `#` starts a comment to end of line (MySQL).
+    pub hash_comments: bool,
+    /// `--` starts a comment only when followed by whitespace or a control character (MySQL).
+    pub dash_comment_needs_space: bool,
+    /// `/* /* */ */` nests (PostgreSQL).
+    pub nested_block_comments: bool,
+    /// `` `x` `` quotes an identifier (MySQL).
+    pub backtick_identifiers: bool,
+    /// `"x"` is a string (MySQL without `ANSI_QUOTES`); otherwise it quotes an identifier.
+    pub double_quote_strings: bool,
+    /// Backslash escapes in ordinary strings (MySQL default; PostgreSQL only in `E''`).
+    pub backslash_escapes: bool,
+    /// `$tag$ … $tag$` strings and `$1` parameters (PostgreSQL).
+    pub dollar_quoting: bool,
+    /// `E'…'` strings with backslash escapes (PostgreSQL).
+    pub e_strings: bool,
+    /// `0xABCD` hexadecimal literals (MySQL).
+    pub hex_0x: bool,
+    /// `@x` and `@@x` variables (MySQL).
+    pub at_variables: bool,
+    /// `/*! … */` comments whose content is code (MySQL).
+    pub executable_comments: bool,
+    /// `BEGIN … END` compound statements inside `CREATE` bodies (MySQL stored programs).
+    pub compound_bodies: bool,
+    /// `?` is a positional parameter (MySQL); otherwise it is an operator character.
+    pub question_params: bool,
+    /// Character used to re-quote identifiers in normalised text.
+    pub identifier_quote: char,
+}
+
+impl Dialect {
+    /// PostgreSQL lexical rules (standard-conforming strings on).
+    pub const POSTGRES: Dialect = Dialect {
+        hash_comments: false,
+        dash_comment_needs_space: false,
+        nested_block_comments: true,
+        backtick_identifiers: false,
+        double_quote_strings: false,
+        backslash_escapes: false,
+        dollar_quoting: true,
+        e_strings: true,
+        hex_0x: false,
+        at_variables: false,
+        executable_comments: false,
+        compound_bodies: false,
+        question_params: false,
+        identifier_quote: '"',
+    };
+
+    /// MySQL / MariaDB lexical rules (default SQL mode).
+    pub const MYSQL: Dialect = Dialect {
+        hash_comments: true,
+        dash_comment_needs_space: true,
+        nested_block_comments: false,
+        backtick_identifiers: true,
+        double_quote_strings: true,
+        backslash_escapes: true,
+        dollar_quoting: false,
+        e_strings: false,
+        hex_0x: true,
+        at_variables: true,
+        executable_comments: true,
+        compound_bodies: true,
+        question_params: true,
+        identifier_quote: '`',
+    };
+}
+
+/// Kind of a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TokenKind {
+    /// Unquoted identifier or keyword. `value` is lower case.
+    Word,
+    /// Quoted identifier. `value` is the unescaped content, case preserved.
+    QuotedIdent,
+    /// String literal of any quoting style. `value` is the unescaped content (lossy UTF-8).
+    String,
+    /// Numeric literal.
+    Number,
+    /// Hexadecimal literal (`0xAB`, `X'AB'`). `value` holds the hex digits, lower case.
+    Hex,
+    /// Bit literal (`b'01'`, `B'01'`). `value` holds the digits.
+    Bits,
+    /// Positional parameter (`$1`, `?`).
+    Param,
+    /// Session or user variable (`@x`, `@@x`). `value` is lower case, with the `@`s.
+    Variable,
+    /// Single punctuation character: `( ) , ; . [ ] { }`.
+    Punct,
+    /// Run of operator characters (`=`, `::`, `<>`, `||`, `*`).
+    Operator,
+    /// Anything else (one byte, or a run of non-ASCII bytes).
+    Other,
+}
+
+/// One token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    /// What it is.
+    pub kind: TokenKind,
+    /// Byte range in the input.
+    pub span: Range<usize>,
+    /// Canonical value (see [`TokenKind`]).
+    pub value: String,
+}
+
+impl Token {
+    /// The token is the word `w` (lower case).
+    pub fn is_word(&self, w: &str) -> bool {
+        self.kind == TokenKind::Word && self.value == w
+    }
+
+    /// The token is the punctuation or operator `p`.
+    pub fn is_punct(&self, p: &str) -> bool {
+        matches!(self.kind, TokenKind::Punct | TokenKind::Operator) && self.value == p
+    }
+
+    /// Word or quoted identifier, compared case-insensitively.
+    pub fn ident_eq(&self, w: &str) -> bool {
+        matches!(self.kind, TokenKind::Word | TokenKind::QuotedIdent)
+            && self.value.eq_ignore_ascii_case(w)
+    }
+
+    /// Is a literal (string, number, hex, bits) or a parameter.
+    pub fn is_literal_or_param(&self) -> bool {
+        matches!(
+            self.kind,
+            TokenKind::String
+                | TokenKind::Number
+                | TokenKind::Hex
+                | TokenKind::Bits
+                | TokenKind::Param
+        )
+    }
+}
+
+/// Result of tokenising one input.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tokens {
+    /// Tokens in input order.
+    pub tokens: Vec<Token>,
+    /// Number of comments skipped.
+    pub comments: usize,
+    /// The token limit was reached; the rest of the input was not tokenised.
+    pub truncated: bool,
+    /// A string, quoted identifier or comment was still open at end of input.
+    pub unterminated: bool,
+}
+
+const OPERATOR_CHARS: &[u8] = b"+-*/<>=~!@#%^&|`?:";
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+/// Splits `input` into tokens. At most `max_tokens` tokens are produced.
+pub fn tokenize(input: &[u8], dialect: &Dialect, max_tokens: usize) -> Tokens {
+    let mut out = Tokens::default();
+    let mut lx = Lexer {
+        input,
+        pos: 0,
+        dialect,
+        out: &mut out,
+        max_tokens,
+    };
+    lx.run(input.len());
+    out
+}
+
+struct Lexer<'a, 'o> {
+    input: &'a [u8],
+    pos: usize,
+    dialect: &'a Dialect,
+    out: &'o mut Tokens,
+    max_tokens: usize,
+}
+
+impl Lexer<'_, '_> {
+    fn at(&self, i: usize) -> Option<u8> {
+        self.input.get(i).copied()
+    }
+
+    fn push(&mut self, kind: TokenKind, start: usize, value: String) -> bool {
+        if self.out.tokens.len() >= self.max_tokens {
+            self.out.truncated = true;
+            return false;
+        }
+        self.out.tokens.push(Token {
+            kind,
+            span: start..self.pos,
+            value,
+        });
+        true
+    }
+
+    fn lossy(&self, r: Range<usize>) -> String {
+        String::from_utf8_lossy(self.input.get(r).unwrap_or_default()).into_owned()
+    }
+
+    /// Tokenises up to `end` (exclusive).
+    fn run(&mut self, end: usize) {
+        while self.pos < end {
+            let Some(b) = self.at(self.pos) else { break };
+            let start = self.pos;
+            if b.is_ascii_whitespace() {
+                self.pos += 1;
+                continue;
+            }
+            // Comments.
+            if b == b'-' && self.at(start + 1) == Some(b'-') {
+                let ok = !self.dialect.dash_comment_needs_space
+                    || self
+                        .at(start + 2)
+                        .is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control());
+                if ok {
+                    self.skip_line(end);
+                    continue;
+                }
+            }
+            if b == b'#' && self.dialect.hash_comments {
+                self.skip_line(end);
+                continue;
+            }
+            if b == b'/' && self.at(start + 1) == Some(b'*') {
+                if self.dialect.executable_comments && self.at(start + 2) == Some(b'!') {
+                    if !self.executable_comment(end) {
+                        return;
+                    }
+                    continue;
+                }
+                self.skip_block_comment(end);
+                continue;
+            }
+            let more = match b {
+                b'\'' => self.quoted(
+                    start,
+                    b'\'',
+                    TokenKind::String,
+                    self.dialect.backslash_escapes,
+                    end,
+                ),
+                b'"' if self.dialect.double_quote_strings => self.quoted(
+                    start,
+                    b'"',
+                    TokenKind::String,
+                    self.dialect.backslash_escapes,
+                    end,
+                ),
+                b'"' => self.quoted(start, b'"', TokenKind::QuotedIdent, false, end),
+                b'`' if self.dialect.backtick_identifiers => {
+                    self.quoted(start, b'`', TokenKind::QuotedIdent, false, end)
+                }
+                b'$' if self.dialect.dollar_quoting => self.dollar(start, end),
+                b'@' if self.dialect.at_variables => self.variable(start, end),
+                b'?' if self.dialect.question_params => {
+                    self.pos += 1;
+                    self.push(TokenKind::Param, start, "?".into())
+                }
+                b'(' | b')' | b',' | b';' | b'[' | b']' | b'{' | b'}' => {
+                    self.pos += 1;
+                    self.push(TokenKind::Punct, start, char::from(b).to_string())
+                }
+                b'.' if !self.at(start + 1).is_some_and(|c| c.is_ascii_digit()) => {
+                    self.pos += 1;
+                    self.push(TokenKind::Punct, start, ".".into())
+                }
+                b'0'..=b'9' | b'.' => self.number(start, end),
+                _ if is_ident_start(b) => self.word(start, end),
+                _ if OPERATOR_CHARS.contains(&b) => {
+                    while self.pos < end
+                        && self
+                            .at(self.pos)
+                            .is_some_and(|c| OPERATOR_CHARS.contains(&c))
+                        && !(self.pos > start && self.comment_starts_at(self.pos))
+                        && !(self.dialect.question_params && self.at(self.pos) == Some(b'?'))
+                    {
+                        self.pos += 1;
+                    }
+                    if self.pos == start {
+                        self.pos += 1;
+                    }
+                    let v = self.lossy(start..self.pos);
+                    self.push(TokenKind::Operator, start, v)
+                }
+                _ => {
+                    self.pos += 1;
+                    let v = self.lossy(start..self.pos);
+                    self.push(TokenKind::Other, start, v)
+                }
+            };
+            if !more {
+                return;
+            }
+        }
+    }
+
+    fn comment_starts_at(&self, i: usize) -> bool {
+        match (self.at(i), self.at(i + 1)) {
+            (Some(b'-'), Some(b'-')) => {
+                !self.dialect.dash_comment_needs_space
+                    || self
+                        .at(i + 2)
+                        .is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+            }
+            (Some(b'/'), Some(b'*')) => true,
+            (Some(b'#'), _) => self.dialect.hash_comments,
+            _ => false,
+        }
+    }
+
+    fn skip_line(&mut self, end: usize) {
+        while self.pos < end && self.at(self.pos) != Some(b'\n') {
+            self.pos += 1;
+        }
+        self.out.comments += 1;
+    }
+
+    fn skip_block_comment(&mut self, end: usize) {
+        self.pos += 2;
+        let mut depth = 1usize;
+        while self.pos < end {
+            if self.at(self.pos) == Some(b'*') && self.at(self.pos + 1) == Some(b'/') {
+                self.pos += 2;
+                depth -= 1;
+                if depth == 0 {
+                    self.out.comments += 1;
+                    return;
+                }
+                continue;
+            }
+            if self.dialect.nested_block_comments
+                && self.at(self.pos) == Some(b'/')
+                && self.at(self.pos + 1) == Some(b'*')
+            {
+                self.pos += 2;
+                depth = depth.saturating_add(1);
+                continue;
+            }
+            self.pos += 1;
+        }
+        self.out.comments += 1;
+        self.out.unterminated = true;
+    }
+
+    /// `/*!50001 code */`: the content is tokenised as code. Returns false when the token
+    /// limit was hit.
+    fn executable_comment(&mut self, end: usize) -> bool {
+        self.pos += 3;
+        // Optional version number (5 or 6 digits).
+        let digits_start = self.pos;
+        while self.pos < end && self.at(self.pos).is_some_and(|c| c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.pos - digits_start > 6 {
+            self.pos = digits_start;
+        }
+        let mut close = self.pos;
+        let mut found = false;
+        while close + 1 < end {
+            if self.at(close) == Some(b'*') && self.at(close + 1) == Some(b'/') {
+                found = true;
+                break;
+            }
+            close += 1;
+        }
+        let inner_end = if found { close } else { end };
+        self.out.comments += 1;
+        self.run(inner_end);
+        if self.out.truncated {
+            return false;
+        }
+        if found {
+            self.pos = close + 2;
+        } else {
+            self.pos = end;
+            self.out.unterminated = true;
+        }
+        true
+    }
+
+    fn quoted(
+        &mut self,
+        start: usize,
+        q: u8,
+        kind: TokenKind,
+        backslash: bool,
+        end: usize,
+    ) -> bool {
+        self.pos += 1;
+        let mut content: Vec<u8> = Vec::new();
+        let mut closed = false;
+        while self.pos < end {
+            let Some(c) = self.at(self.pos) else { break };
+            if backslash && c == b'\\' {
+                if let Some(n) = self.at(self.pos + 1).filter(|_| self.pos + 1 < end) {
+                    content.push(unescape_byte(n));
+                    self.pos += 2;
+                    continue;
+                }
+                self.pos += 1;
+                continue;
+            }
+            if c == q {
+                if self.at(self.pos + 1) == Some(q) && self.pos + 1 < end {
+                    content.push(q);
+                    self.pos += 2;
+                    continue;
+                }
+                self.pos += 1;
+                closed = true;
+                break;
+            }
+            content.push(c);
+            self.pos += 1;
+        }
+        if !closed {
+            self.out.unterminated = true;
+        }
+        let v = String::from_utf8_lossy(&content).into_owned();
+        self.push(kind, start, v)
+    }
+
+    fn dollar(&mut self, start: usize, end: usize) -> bool {
+        // $1 parameter.
+        if self.at(start + 1).is_some_and(|c| c.is_ascii_digit()) {
+            self.pos += 1;
+            while self.pos < end && self.at(self.pos).is_some_and(|c| c.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            let v = self.lossy(start..self.pos);
+            return self.push(TokenKind::Param, start, v);
+        }
+        // $tag$ … $tag$.
+        let mut t = start + 1;
+        while t < end
+            && self
+                .at(t)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            t += 1;
+        }
+        if self.at(t) != Some(b'$') || t >= end {
+            self.pos += 1;
+            return self.push(TokenKind::Operator, start, "$".into());
+        }
+        let tag = self.input.get(start..=t).unwrap_or_default().to_vec();
+        let body_start = t + 1;
+        let mut i = body_start;
+        while i < end {
+            if self.input.get(i..i + tag.len()) == Some(tag.as_slice()) && i + tag.len() <= end {
+                let v = self.lossy(body_start..i);
+                self.pos = i + tag.len();
+                return self.push(TokenKind::String, start, v);
+            }
+            i += 1;
+        }
+        self.out.unterminated = true;
+        let v = self.lossy(body_start..end);
+        self.pos = end;
+        self.push(TokenKind::String, start, v)
+    }
+
+    fn variable(&mut self, start: usize, end: usize) -> bool {
+        self.pos += 1;
+        if self.at(self.pos) == Some(b'@') {
+            self.pos += 1;
+        }
+        if let Some(q @ (b'\'' | b'"' | b'`')) = self.at(self.pos) {
+            // @'quoted name'
+            let qs = self.pos;
+            let ok = self.quoted(qs, q, TokenKind::Variable, false, end);
+            if let Some(last) = self.out.tokens.last_mut()
+                && last.span.start == qs
+            {
+                let prefix = self.input.get(start..qs).unwrap_or_default();
+                last.value = format!("{}{}", String::from_utf8_lossy(prefix), last.value)
+                    .to_ascii_lowercase();
+                last.span.start = start;
+            }
+            return ok;
+        }
+        while self.pos < end
+            && self.at(self.pos).is_some_and(|c| {
+                c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c == b'.' || c >= 0x80
+            })
+        {
+            self.pos += 1;
+        }
+        let v = self.lossy(start..self.pos).to_ascii_lowercase();
+        self.push(TokenKind::Variable, start, v)
+    }
+
+    fn number(&mut self, start: usize, end: usize) -> bool {
+        if self.dialect.hex_0x
+            && self.at(start) == Some(b'0')
+            && matches!(self.at(start + 1), Some(b'x' | b'X'))
+            && self.at(start + 2).is_some_and(|c| c.is_ascii_hexdigit())
+        {
+            self.pos += 2;
+            while self.pos < end && self.at(self.pos).is_some_and(|c| c.is_ascii_hexdigit()) {
+                self.pos += 1;
+            }
+            let v = self.lossy(start + 2..self.pos).to_ascii_lowercase();
+            return self.push(TokenKind::Hex, start, v);
+        }
+        if self.dialect.hex_0x
+            && self.at(start) == Some(b'0')
+            && matches!(self.at(start + 1), Some(b'b'))
+            && self.at(start + 2).is_some_and(|c| c == b'0' || c == b'1')
+        {
+            self.pos += 2;
+            while self.pos < end && matches!(self.at(self.pos), Some(b'0' | b'1')) {
+                self.pos += 1;
+            }
+            let v = self.lossy(start + 2..self.pos);
+            return self.push(TokenKind::Bits, start, v);
+        }
+        let mut seen_dot = false;
+        let mut seen_exp = false;
+        while self.pos < end {
+            let Some(c) = self.at(self.pos) else { break };
+            if c.is_ascii_digit() || c == b'_' {
+                self.pos += 1;
+            } else if c == b'.' && !seen_dot && !seen_exp {
+                // `1..2` is not a number followed by a number.
+                if self.at(self.pos + 1) == Some(b'.') {
+                    break;
+                }
+                seen_dot = true;
+                self.pos += 1;
+            } else if (c == b'e' || c == b'E') && !seen_exp {
+                let next = self.at(self.pos + 1);
+                let after = self.at(self.pos + 2);
+                if next.is_some_and(|n| n.is_ascii_digit())
+                    || (matches!(next, Some(b'+' | b'-'))
+                        && after.is_some_and(|a| a.is_ascii_digit()))
+                {
+                    seen_exp = true;
+                    self.pos += 2;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            self.pos += 1;
+        }
+        let v = self.lossy(start..self.pos).to_ascii_lowercase();
+        self.push(TokenKind::Number, start, v)
+    }
+
+    fn word(&mut self, start: usize, end: usize) -> bool {
+        let b = self.at(start).unwrap_or(0);
+        let next = self.at(start + 1);
+        // Prefixed strings: E'…', X'…', B'…', N'…', _charset'…'.
+        if next == Some(b'\'') && start + 1 < end {
+            match b {
+                b'e' | b'E' if self.dialect.e_strings => {
+                    self.pos += 1;
+                    return self.quoted_as(start, TokenKind::String, true, end);
+                }
+                b'x' | b'X' => {
+                    self.pos += 1;
+                    return self.quoted_as(start, TokenKind::Hex, false, end);
+                }
+                b'b' | b'B' => {
+                    self.pos += 1;
+                    return self.quoted_as(start, TokenKind::Bits, false, end);
+                }
+                b'n' | b'N' => {
+                    self.pos += 1;
+                    return self.quoted_as(
+                        start,
+                        TokenKind::String,
+                        self.dialect.backslash_escapes,
+                        end,
+                    );
+                }
+                _ => {}
+            }
+        }
+        while self.pos < end && self.at(self.pos).is_some_and(is_ident_char) {
+            self.pos += 1;
+        }
+        let v = self.lossy(start..self.pos).to_ascii_lowercase();
+        self.push(TokenKind::Word, start, v)
+    }
+
+    fn quoted_as(&mut self, start: usize, kind: TokenKind, backslash: bool, end: usize) -> bool {
+        let qs = self.pos;
+        if !self.quoted(qs, b'\'', kind, backslash, end) {
+            return false;
+        }
+        if let Some(last) = self.out.tokens.last_mut()
+            && last.span.start == qs
+        {
+            last.span.start = start;
+            if matches!(kind, TokenKind::Hex) {
+                last.value = last.value.to_ascii_lowercase();
+            }
+        }
+        true
+    }
+}
+
+fn unescape_byte(n: u8) -> u8 {
+    match n {
+        b'n' => b'\n',
+        b't' => b'\t',
+        b'r' => b'\r',
+        b'0' => 0,
+        b'b' => 0x08,
+        b'Z' => 0x1a,
+        other => other,
+    }
+}
+
+/// One statement found by [`split_statements`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatementSpan {
+    /// Byte range of the statement text, trimmed of surrounding whitespace, without the `;`.
+    pub text: Range<usize>,
+    /// Token index range.
+    pub tokens: Range<usize>,
+}
+
+/// Splits tokenised input into statements at top-level `;`. Empty statements are dropped.
+///
+/// With [`Dialect::compound_bodies`], `;` inside `BEGIN … END` of a `CREATE` statement does not
+/// split (a heuristic for stored programs).
+pub fn split_statements(input: &[u8], toks: &Tokens, dialect: &Dialect) -> Vec<StatementSpan> {
+    let mut out = Vec::new();
+    let mut first = 0usize;
+    let mut text_start = 0usize;
+    let mut depth = 0usize;
+    let tokens = &toks.tokens;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let Some(t) = tokens.get(i) else { break };
+        if dialect.compound_bodies && t.kind == TokenKind::Word {
+            let starts_create = tokens.get(first).is_some_and(|f| f.is_word("create"));
+            if starts_create && t.value == "begin" {
+                let next_is_semi = tokens.get(i + 1).is_none_or(|n| n.is_punct(";"));
+                if !next_is_semi || depth > 0 {
+                    depth = depth.saturating_add(1);
+                }
+            } else if depth > 0 && t.value == "end" {
+                let closes_other = tokens.get(i + 1).is_some_and(|n| {
+                    n.kind == TokenKind::Word
+                        && matches!(
+                            n.value.as_str(),
+                            "if" | "loop" | "while" | "case" | "repeat"
+                        )
+                });
+                if !closes_other {
+                    depth -= 1;
+                }
+            }
+        }
+        if t.is_punct(";") && depth == 0 {
+            let text_end = t.span.start.min(input.len());
+            push_span(input, text_start..text_end, first..i, &mut out);
+            first = i + 1;
+            text_start = t.span.end.min(input.len());
+        }
+        i += 1;
+    }
+    let end = if toks.truncated {
+        // Past the token limit: stop the text where tokenisation stopped.
+        tokens
+            .last()
+            .map_or(input.len(), |t| t.span.end.min(input.len()))
+    } else {
+        input.len()
+    };
+    push_span(input, text_start..end, first..tokens.len(), &mut out);
+    out
+}
+
+/// Adds a statement whose text runs from the previous separator to the next one (comments
+/// kept, surrounding whitespace trimmed). Pieces without tokens are dropped.
+fn push_span(input: &[u8], text: Range<usize>, r: Range<usize>, out: &mut Vec<StatementSpan>) {
+    if r.start >= r.end || text.start >= text.end {
+        return;
+    }
+    let Some(slice) = input.get(text.clone()) else {
+        return;
+    };
+    let lead = slice.iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let trail = slice
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_whitespace())
+        .count();
+    let start = text.start.saturating_add(lead);
+    let end = text.end.saturating_sub(trail).max(start);
+    out.push(StatementSpan {
+        text: start..end,
+        tokens: r,
+    });
+}
+
+/// Normalised form of a token sequence: comments removed, whitespace collapsed, keywords and
+/// unquoted identifiers in lower case, strings re-quoted canonically, and a trailing `;`
+/// dropped. With `literals`, every literal and parameter becomes `?`.
+pub fn normalize(tokens: &[Token], dialect: &Dialect, literals: bool) -> String {
+    let mut out = String::new();
+    let toks: &[Token] = match tokens.last() {
+        Some(t) if t.is_punct(";") => tokens.get(..tokens.len() - 1).unwrap_or_default(),
+        _ => tokens,
+    };
+    let mut prev_no_space_after = true;
+    let mut prev_word = false;
+    for t in toks {
+        let punct = matches!(t.kind, TokenKind::Punct | TokenKind::Operator);
+        let no_space_before = punct
+            && (matches!(t.value.as_str(), "," | ")" | "." | ";" | "]" | "::")
+                || (t.value == "(" && prev_word));
+        prev_word = matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent);
+        if !out.is_empty() && !no_space_before && !prev_no_space_after {
+            out.push(' ');
+        }
+        prev_no_space_after = matches!(t.kind, TokenKind::Punct | TokenKind::Operator)
+            && matches!(t.value.as_str(), "(" | "." | "[" | "::");
+        if literals && t.is_literal_or_param() {
+            out.push('?');
+            continue;
+        }
+        match t.kind {
+            TokenKind::String => {
+                out.push('\'');
+                out.push_str(&t.value.replace('\'', "''"));
+                out.push('\'');
+            }
+            TokenKind::QuotedIdent => {
+                let q = dialect.identifier_quote;
+                out.push(q);
+                out.push_str(&t.value.replace(q, &format!("{q}{q}")));
+                out.push(q);
+            }
+            TokenKind::Hex => {
+                out.push_str("x'");
+                out.push_str(&t.value);
+                out.push('\'');
+            }
+            TokenKind::Bits => {
+                out.push_str("b'");
+                out.push_str(&t.value);
+                out.push('\'');
+            }
+            _ => out.push_str(&t.value),
+        }
+    }
+    out
+}
+
+/// Tokenises and normalises `text` in one step.
+pub fn normalize_text(text: &str, dialect: &Dialect, literals: bool, max_tokens: usize) -> String {
+    let toks = tokenize(text.as_bytes(), dialect, max_tokens);
+    normalize(&toks.tokens, dialect, literals)
+}
+
+/// Decodes hexadecimal digits (odd length: a leading `0` is assumed, as MySQL does for `0x`).
+pub fn decode_hex(digits: &str) -> Option<Vec<u8>> {
+    let d = digits.as_bytes();
+    let mut out = Vec::with_capacity(d.len() / 2 + 1);
+    let mut i = 0;
+    if d.len() % 2 == 1 {
+        out.push(hex_val(*d.first()?)?);
+        i = 1;
+    }
+    while i < d.len() {
+        let hi = hex_val(*d.get(i)?)?;
+        let lo = hex_val(*d.get(i + 1)?)?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Some(out)
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(s: &str, d: &Dialect) -> Vec<(TokenKind, String)> {
+        tokenize(s.as_bytes(), d, 1000)
+            .tokens
+            .into_iter()
+            .map(|t| (t.kind, t.value))
+            .collect()
+    }
+
+    #[test]
+    fn postgres_tokens() {
+        let k = kinds(
+            "SELECT \"Name\", E'a\\nb', $$x;y$$, $1::int FROM t -- c\n/* a /* b */ c */;",
+            &Dialect::POSTGRES,
+        );
+        assert_eq!(
+            k,
+            vec![
+                (TokenKind::Word, "select".into()),
+                (TokenKind::QuotedIdent, "Name".into()),
+                (TokenKind::Punct, ",".into()),
+                (TokenKind::String, "a\nb".into()),
+                (TokenKind::Punct, ",".into()),
+                (TokenKind::String, "x;y".into()),
+                (TokenKind::Punct, ",".into()),
+                (TokenKind::Param, "$1".into()),
+                (TokenKind::Operator, "::".into()),
+                (TokenKind::Word, "int".into()),
+                (TokenKind::Word, "from".into()),
+                (TokenKind::Word, "t".into()),
+                (TokenKind::Punct, ";".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn mysql_tokens() {
+        let k = kinds(
+            "select `a`, \"s\\'q\", 0xCAFE, x'00', @@version, @v #c\n/*!40101 SET x=1*/ --x",
+            &Dialect::MYSQL,
+        );
+        assert_eq!(
+            k,
+            vec![
+                (TokenKind::Word, "select".into()),
+                (TokenKind::QuotedIdent, "a".into()),
+                (TokenKind::Punct, ",".into()),
+                (TokenKind::String, "s'q".into()),
+                (TokenKind::Punct, ",".into()),
+                (TokenKind::Hex, "cafe".into()),
+                (TokenKind::Punct, ",".into()),
+                (TokenKind::Hex, "00".into()),
+                (TokenKind::Punct, ",".into()),
+                (TokenKind::Variable, "@@version".into()),
+                (TokenKind::Punct, ",".into()),
+                (TokenKind::Variable, "@v".into()),
+                (TokenKind::Word, "set".into()),
+                (TokenKind::Word, "x".into()),
+                (TokenKind::Operator, "=".into()),
+                (TokenKind::Number, "1".into()),
+                (TokenKind::Operator, "--".into()),
+                (TokenKind::Word, "x".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_and_normalize() {
+        let s = b"  select 1 ;; SELECT  'a''b' ,2 ; ";
+        let t = tokenize(s, &Dialect::POSTGRES, 100);
+        let spans = split_statements(s, &t, &Dialect::POSTGRES);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(&s[spans[0].text.clone()], b"select 1");
+        assert_eq!(&s[spans[1].text.clone()], b"SELECT  'a''b' ,2");
+        let toks = &t.tokens[spans[1].tokens.clone()];
+        assert_eq!(
+            normalize(toks, &Dialect::POSTGRES, false),
+            "select 'a''b', 2"
+        );
+        assert_eq!(normalize(toks, &Dialect::POSTGRES, true), "select ?, ?");
+        assert_eq!(
+            normalize_text(
+                "SELECT * FROM pg_catalog.pg_user WHERE f(x) = 1;",
+                &Dialect::POSTGRES,
+                false,
+                100
+            ),
+            "select * from pg_catalog.pg_user where f(x) = 1"
+        );
+        // Comments around a statement stay in its text.
+        let s = b"/* tool */ select 1 -- tail\n; select 2 ";
+        let t = tokenize(s, &Dialect::POSTGRES, 100);
+        let spans = split_statements(s, &t, &Dialect::POSTGRES);
+        assert_eq!(&s[spans[0].text.clone()], b"/* tool */ select 1 -- tail");
+        assert_eq!(&s[spans[1].text.clone()], b"select 2");
+    }
+
+    #[test]
+    fn compound_body_not_split() {
+        let s = b"CREATE PROCEDURE p() BEGIN SELECT 1; IF x THEN SELECT 2; END IF; END; SELECT 3";
+        let t = tokenize(s, &Dialect::MYSQL, 100);
+        let spans = split_statements(s, &t, &Dialect::MYSQL);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(&s[spans[1].text.clone()], b"SELECT 3");
+        let s2 = b"BEGIN; SELECT 1";
+        let t2 = tokenize(s2, &Dialect::MYSQL, 100);
+        assert_eq!(split_statements(s2, &t2, &Dialect::MYSQL).len(), 2);
+    }
+
+    #[test]
+    fn limits_and_unterminated() {
+        let t = tokenize(b"select 'abc", &Dialect::POSTGRES, 100);
+        assert!(t.unterminated);
+        let t = tokenize(b"a b c d e", &Dialect::POSTGRES, 3);
+        assert!(t.truncated);
+        assert_eq!(t.tokens.len(), 3);
+    }
+
+    #[test]
+    fn hex_decode() {
+        assert_eq!(decode_hex("cafe"), Some(vec![0xca, 0xfe]));
+        assert_eq!(decode_hex("abc"), Some(vec![0x0a, 0xbc]));
+        assert_eq!(decode_hex("zz"), None);
+        assert_eq!(decode_hex(""), Some(vec![]));
+    }
+}
