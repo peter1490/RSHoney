@@ -348,7 +348,18 @@ async fn stubs_answer_501_naming_the_module() {
         c.check(op.id, &r);
         n += 1;
     }
-    assert!(n > 60, "{n}");
+    // Every module is implemented today, so there may be no stub left to exercise here. The
+    // loop still guards any operation added later as contract-only.
+    assert_eq!(
+        n,
+        h.app
+            .state()
+            .operations()
+            .iter()
+            .filter(|o| !o.implemented)
+            .count(),
+        "a stub required a grant instead of answering 501"
+    );
 }
 
 #[tokio::test]
