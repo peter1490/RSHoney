@@ -432,6 +432,37 @@ async fn try_family(
     Ok(report)
 }
 
+/// A family: source index and class name.
+type FamilyKey = (usize, String);
+/// Members of a family: (probe, candidate) indices.
+type FamilyMembers = Vec<(usize, usize)>;
+
+/// Name of the part of family `class` with one request method and version: `class@METHOD`,
+/// with the version appended when it is not HTTP/1.1. Bytes outside `[A-Za-z0-9._-]` become
+/// `_` (the name feeds a route id and a latency class).
+fn family_part(class: &str, method: &[u8], version: &[u8]) -> String {
+    let clean = |b: &[u8]| -> String {
+        b.iter()
+            .take(32)
+            .map(|&c| {
+                if c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-') {
+                    char::from(c)
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let mut name = format!("{class}@{}", clean(method));
+    if version.is_empty() {
+        name.push_str("@no-version");
+    } else if version != b"HTTP/1.1" {
+        name.push('@');
+        name.push_str(&clean(version));
+    }
+    name
+}
+
 fn shared<T: PartialEq + Clone>(v: &[T]) -> Option<T> {
     let f = v.first()?;
     v.iter().all(|x| x == f).then(|| f.clone())
@@ -474,14 +505,38 @@ pub(crate) async fn generalise(
         .collect();
     let mut taken: HashSet<usize> = HashSet::new();
     if cfg.generalise.class_rules {
-        let mut families: BTreeMap<(usize, String), Vec<(usize, usize)>> = BTreeMap::new();
+        // A `class:` family is proposed per request method and version: a rule carries its
+        // members' shared method and version, so a family that mixes them (a HEAD among GETs)
+        // is several rules, each validated on its own held-out members.
+        let mut by_class: BTreeMap<FamilyKey, BTreeMap<(Vec<u8>, Vec<u8>), FamilyMembers>> =
+            BTreeMap::new();
         for &(pi, ci) in &single {
             let p = &probes[pi];
             if let Some(class) = p.model.tags.iter().find_map(|t| t.strip_prefix("class:")) {
-                families
+                let (method, version) = p
+                    .exchanges
+                    .first()
+                    .and_then(|e| e.first())
+                    .map(|e| (e.view.method.to_vec(), e.view.version.to_vec()))
+                    .unwrap_or_default();
+                by_class
                     .entry((p.src, class.to_owned()))
                     .or_default()
+                    .entry((method, version))
+                    .or_default()
                     .push((pi, ci));
+            }
+        }
+        let mut families: Vec<(FamilyKey, FamilyMembers)> = Vec::new();
+        for ((src, class), parts) in by_class {
+            let split = parts.len() > 1;
+            for ((method, version), ms) in parts {
+                let name = if split {
+                    family_part(&class, &method, &version)
+                } else {
+                    class.clone()
+                };
+                families.push(((src, name), ms));
             }
         }
         for ((src, class), ms) in families {
@@ -750,4 +805,21 @@ pub(crate) async fn generalise(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn family_parts_are_named_by_method_and_version() {
+        assert_eq!(family_part("notfound", b"GET", b"HTTP/1.1"), "notfound@GET");
+        assert_eq!(family_part("limits", b"GET", b""), "limits@GET@no-version");
+        assert_eq!(
+            family_part("version", b"GET", b"HTTP/1.0"),
+            "version@GET@HTTP_1.0"
+        );
+        assert_eq!(family_part("odd", b"G\x00T /", b"HTTP/1.1"), "odd@G_T__");
+        assert!(family_part("x", &[b'A'; 500], b"HTTP/1.1").len() <= 40);
+    }
 }

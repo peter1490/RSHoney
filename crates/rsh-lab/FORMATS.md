@@ -308,6 +308,10 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
   failing that, one is dropped and reported with the route it cannot be told from (the
   smallest that has a twin no feature tells apart in either direction, else the smallest), and
   the rest are separated again.
+- **Empty request tokens**: an exchange whose method or request-target is empty (a malformed
+  request line) cannot have an `exact` key; it is keyed by a validated `class` rule whose `when`
+  requires that exact method and target (`validation: captured exactly…`). Its tier in the
+  reports stays `exact`.
 - **Responses**: status line, header lines in captured order and casing, body, and framing
   (`content-length`, `chunked` with captured chunk sizes, `close`, none). A complete head whose
   framing announces a body of which no byte arrives (the answer to `HEAD`) compiles with
@@ -353,7 +357,11 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
 ### Generalisation
 
 A proposal (class rule for a `class:<x>` family, parametric route for single-request probes
-that differ in one path segment) is built from a training subset (members ordered by the
+that differ in one path segment) is built from a training subset. A `class:<x>` family whose
+members use several request methods or versions is proposed once per (method, version), as
+`<x>@<METHOD>` (`@<version>` appended unless HTTP/1.1, `@no-version` without one): a rule
+carries its members' shared method and version, so a HEAD among GETs is its own rule. Each
+proposal is built from a training subset (members ordered by the
 SHA-256 of their label; the last `round(n × holdout)` are held out). It is accepted only if
 
 1. every member's response, in generalised form, is the same (else the counter-example names the

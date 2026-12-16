@@ -30,6 +30,25 @@ fn merged_latency_classes_resolve_per_answer() {
 }
 
 #[test]
+fn empty_request_tokens_are_keyed_by_an_exact_class_rule() {
+    let key = crate::compiler::plan::KeyPlan::Exact {
+        method: b"GET".to_vec(),
+        target: Vec::new(),
+    };
+    let (m, conds) = key.matcher();
+    assert!(matches!(m, MatchSpec::Class(ref c) if c.validated));
+    assert_eq!(conds.len(), 2);
+    assert!(
+        matches!(&conds[1], ConditionSpec::Target(t) if t.equals.as_ref().is_some_and(|e| e.0.is_empty()))
+    );
+    let key = crate::compiler::plan::KeyPlan::Exact {
+        method: b"GET".to_vec(),
+        target: b"/".to_vec(),
+    };
+    assert!(matches!(key.matcher(), (MatchSpec::Exact(_), ref c) if c.is_empty()));
+}
+
+#[test]
 fn route_ids_are_sanitised() {
     assert_eq!(ident("e2e-http.get-root.0"), "e2e-http.get-root.0");
     assert_eq!(ident("/odd id"), "r-odd-id");

@@ -8,7 +8,7 @@ use rsh_http::ConnPolicy;
 use rsh_profile::ByteLit;
 use rsh_profile::TemplateSource;
 use rsh_profile::spec::{
-    BodyFate, BytesMatchSpec, ConditionSpec, ConnectionSpec, ExactMatchSpec,
+    BodyFate, BytesMatchSpec, ClassMatchSpec, ConditionSpec, ConnectionSpec, ExactMatchSpec,
     ExactRenderedMatchSpec, FieldCondSpec, FieldFromSpec, MatchSpec, ParametricMatchSpec,
     VariableSpec,
 };
@@ -62,6 +62,10 @@ pub struct ParamPlan {
     /// Value in every run.
     pub values: Vec<Vec<u8>>,
 }
+
+/// `validation` of the class rule that keys a request with an empty method or target.
+pub const EMPTY_TOKEN_VALIDATION: &str =
+    "captured exactly: request line with an empty method or target";
 
 /// How a route is keyed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +148,24 @@ impl KeyPlan {
     /// Match key and the conditions the parameters impose.
     pub fn matcher(&self) -> (MatchSpec, Vec<ConditionSpec>) {
         match self {
+            // A request line with an empty method or target (malformed input) has no exact
+            // key: a validated class rule requires that exact method and target instead.
+            KeyPlan::Exact { method, target } if method.is_empty() || target.is_empty() => {
+                let equals = |b: &[u8]| BytesMatchSpec {
+                    equals: Some(ByteLit(b.to_vec())),
+                    ..BytesMatchSpec::default()
+                };
+                (
+                    MatchSpec::Class(ClassMatchSpec {
+                        validated: true,
+                        validation: Some(EMPTY_TOKEN_VALIDATION.into()),
+                    }),
+                    vec![
+                        ConditionSpec::Method(equals(method)),
+                        ConditionSpec::Target(equals(target)),
+                    ],
+                )
+            }
             KeyPlan::Exact { method, target } => (
                 MatchSpec::Exact(ExactMatchSpec {
                     method: ByteLit(method.clone()),
