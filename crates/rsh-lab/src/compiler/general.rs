@@ -436,6 +436,8 @@ async fn try_family(
 type FamilyKey = (usize, String);
 /// Members of a family: (probe, candidate) indices.
 type FamilyMembers = Vec<(usize, usize)>;
+/// Members of a family by request (method, version).
+type FamilyParts = BTreeMap<(Vec<u8>, Vec<u8>), FamilyMembers>;
 
 /// Name of the part of family `class` with one request method and version: `class@METHOD`,
 /// with the version appended when it is not HTTP/1.1. Bytes outside `[A-Za-z0-9._-]` become
@@ -508,8 +510,7 @@ pub(crate) async fn generalise(
         // A `class:` family is proposed per request method and version: a rule carries its
         // members' shared method and version, so a family that mixes them (a HEAD among GETs)
         // is several rules, each validated on its own held-out members.
-        let mut by_class: BTreeMap<FamilyKey, BTreeMap<(Vec<u8>, Vec<u8>), FamilyMembers>> =
-            BTreeMap::new();
+        let mut by_class: BTreeMap<FamilyKey, FamilyParts> = BTreeMap::new();
         for &(pi, ci) in &single {
             let p = &probes[pi];
             if let Some(class) = p.model.tags.iter().find_map(|t| t.strip_prefix("class:")) {
