@@ -282,8 +282,8 @@ the compile with the field and the probe named (`--partial` drops such probes an
   8 KiB; header-size limits), so oversized lines and headers do not compile; an invalid request
   line that nginx rejects on its first bytes is answered by the engine only at the line end
   ("responses for 0 requests"); the raw version token (`HTTP/1.01`, `http/1.1`) is not in the
-  request view, so version variants conflict; `{{target.addr}}` inside an absolute URI and a
-  placeholder that spans path segments have no route pattern.
+  request view, so version variants conflict; `{{target.addr}}` inside an absolute URI and two
+  placeholders in one path segment have no route pattern.
 - Class rules generalise over the request-line dimensions their members vary in; header lines
   are never conditions. Exceptions (probes a rule would answer differently) are reported, not
   excluded: an unseen request shaped like an exception gets the rule's answer.
