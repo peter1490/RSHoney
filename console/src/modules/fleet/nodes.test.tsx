@@ -149,6 +149,132 @@ describe('Sensors', () => {
   });
 });
 
+describe('Credential rotation', () => {
+  /** A fresh credential of the first sensor, never rotated. */
+  async function freshCredential(runtime: TestRuntime) {
+    const s = await firstSensor(runtime);
+    const issued = await runtime.transport.call('issueSensorCredential', {
+      path: { id: s.id },
+      body: { ttl_days: 30 },
+    });
+    return { sensor: s, id: issued.body.id };
+  }
+
+  async function credentialRow(runtime: TestRuntime, id: string) {
+    const list = await runtime.transport.call('listNodeCredentials', { query: { q: `id:${id}` } });
+    const row = list.body.items[0];
+    if (!row) throw new Error(`credential ${id} not listed`);
+    return row;
+  }
+
+  it('rotates a credential: states the overlap, shows the new token once, never caches it', async () => {
+    const user = userEvent.setup();
+    const runtime = deception();
+    const { sensor, id } = await freshCredential(runtime);
+    const { queryClient } = renderApp({ path: fleetPaths.sensor(sensor.id), runtime });
+    const card = await screen.findByRole('region', { name: 'Credentials' });
+    await user.click(await within(card).findByRole('button', { name: `Rotate ${id}` }));
+    const dialog = await screen.findByRole('dialog', { name: `Rotate ${id}` });
+    expect(within(dialog).getByLabelText('Overlap')).toHaveTextContent(
+      /keeps working for 1 h 00 min/,
+    );
+    const overlap = within(dialog).getByRole('spinbutton', { name: /Overlap/ });
+    await user.clear(overlap);
+    await user.type(overlap, '30');
+    expect(within(dialog).getByLabelText('Overlap')).toHaveTextContent(
+      /keeps working for 30 min 00 s/,
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Rotate' }));
+
+    const issued = await screen.findByRole('status', { name: 'Issued credential' });
+    expect(issued).toHaveTextContent(`It replaces ${id}`);
+    const token = within(issued).getByLabelText('Token').textContent ?? '';
+    expect(token).toMatch(/^rshn_ncr_/);
+    const newId = /Credential (\S+),/.exec(issued.textContent ?? '')?.[1] ?? '';
+    expect(newId).not.toBe('');
+    const cached = JSON.stringify([
+      queryClient
+        .getQueryCache()
+        .getAll()
+        .map((q) => q.state.data),
+      queryClient
+        .getMutationCache()
+        .getAll()
+        .map((m) => m.state.data),
+    ]);
+    expect(cached).not.toContain(token);
+    expect(window.location.href).not.toContain(token);
+
+    await user.click(within(issued).getByRole('button', { name: 'I stored it' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.queryByText(token)).toBeNull();
+    const old = await credentialRow(runtime, id);
+    expect(old.replaced_by).toBe(newId);
+    const table = within(card).getByRole('table', { name: 'Node credentials' });
+    const newRow = (await within(table).findByRole('button', { name: `Rotate ${newId}` })).closest(
+      'tr',
+    );
+    const oldRow = within(table)
+      .getByRole('button', { name: `Rotate ${id}` })
+      .closest('tr');
+    if (!oldRow || !newRow) throw new Error('rows missing');
+    expect(oldRow).toHaveTextContent(`Replaced by ${newId}`);
+    expect(oldRow).toHaveTextContent(/Overlap until/);
+    expect(newRow).toHaveTextContent(`Replaces ${id}`);
+    const again = within(oldRow).getByRole('button', { name: `Rotate ${id}` });
+    expect(again).toBeDisabled();
+    expect(again).toHaveAttribute('title', expect.stringMatching(/Already rotated once/));
+    expect(within(newRow).getByRole('button', { name: `Rotate ${newId}` })).toBeEnabled();
+  });
+
+  it('disables rotation of a revoked credential, and of an overlap past seven days', async () => {
+    const user = userEvent.setup();
+    const runtime = deception();
+    const { sensor, id } = await freshCredential(runtime);
+    const second = await runtime.transport.call('issueSensorCredential', {
+      path: { id: sensor.id },
+      body: { ttl_days: 30 },
+    });
+    const row = await credentialRow(runtime, id);
+    await runtime.transport.call('revokeNodeCredential', { path: { id }, ifMatch: row.etag });
+    renderApp({ path: fleetPaths.sensor(sensor.id), runtime });
+    const card = await screen.findByRole('region', { name: 'Credentials' });
+    const revoked = await within(card).findByRole('button', { name: `Rotate ${id}` });
+    expect(revoked).toBeDisabled();
+    expect(revoked).toHaveAttribute('title', expect.stringMatching(/^Revoked/));
+
+    await user.click(within(card).getByRole('button', { name: `Rotate ${second.body.id}` }));
+    const dialog = await screen.findByRole('dialog', { name: `Rotate ${second.body.id}` });
+    const overlap = within(dialog).getByRole('spinbutton', { name: /Overlap/ });
+    await user.clear(overlap);
+    await user.type(overlap, '20000');
+    expect(within(dialog).getByRole('button', { name: 'Rotate' })).toBeDisabled();
+    expect(within(dialog).getByText(/A whole number from 0 to 10080/)).toBeInTheDocument();
+  });
+
+  it('shows the refusal of a credential rotated meanwhile (412) and no token', async () => {
+    const user = userEvent.setup();
+    const runtime = deception();
+    const { sensor, id } = await freshCredential(runtime);
+    renderApp({ path: fleetPaths.sensor(sensor.id), runtime });
+    const card = await screen.findByRole('region', { name: 'Credentials' });
+    const button = await within(card).findByRole('button', { name: `Rotate ${id}` });
+    const row = await credentialRow(runtime, id);
+    await runtime.transport.call('rotateNodeCredential', {
+      path: { id },
+      ifMatch: row.etag,
+      body: {},
+    });
+    await user.click(button);
+    const dialog = await screen.findByRole('dialog', { name: `Rotate ${id}` });
+    await user.click(within(dialog).getByRole('button', { name: 'Rotate' }));
+    expect(
+      await within(dialog).findByRole('alert', { name: 'Rotation refused' }),
+    ).toHaveTextContent(/changed since you loaded/);
+    expect(screen.queryByRole('status', { name: 'Issued credential' })).toBeNull();
+  });
+});
+
 describe('Node credentials page', () => {
   it('lists every credential with its node and the kind filter in the URL', async () => {
     const user = userEvent.setup();

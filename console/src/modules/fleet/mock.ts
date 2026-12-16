@@ -46,14 +46,19 @@ import {
   type Table,
   type View,
 } from './mockStore';
-import { canTransition, isDeployedState, isExposedState, isInternetFacing } from './vocab';
+import {
+  canTransition,
+  isDeployedState,
+  isExposedState,
+  isInternetFacing,
+  MAX_ROTATION_OVERLAP_SECONDS,
+  ROTATION_OVERLAP_SECONDS,
+} from './vocab';
 
 const DAY = 86_400_000;
 /** Longest node credential lifetime (the API's default configuration is not published). */
 export const NODE_CREDENTIAL_MAX_DAYS = 90;
-/** Overlap of a rotated credential (`DEFAULT_ROTATION_OVERLAP` and its maximum, fleet/mod.rs). */
-export const ROTATION_OVERLAP_SECONDS = 3600;
-export const MAX_ROTATION_OVERLAP_SECONDS = 7 * 86_400;
+export { MAX_ROTATION_OVERLAP_SECONDS, ROTATION_OVERLAP_SECONDS } from './vocab';
 
 const NAME = /^[A-Za-z0-9._-]{1,64}$/;
 

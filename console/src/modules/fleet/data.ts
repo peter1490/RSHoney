@@ -235,6 +235,10 @@ export function useNodeCredentials(search: ListSearch, enabled = true) {
 export function useRevokeNodeCredential() {
   return useApiMutation('revokeNodeCredential');
 }
+/** Rotation of a node credential: the new token is shown once and never cached. */
+export function useRotateNodeCredential() {
+  return useSecretMutation('rotateNodeCredential');
+}
 
 // --- Personas and profile versions ---------------------------------------------------------
 

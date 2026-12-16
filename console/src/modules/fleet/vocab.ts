@@ -232,3 +232,11 @@ export function canRotate(l: LifecycleState): boolean {
 export function canDelete(l: LifecycleState): boolean {
   return l === 'draft' || l === 'retired';
 }
+
+/**
+ * Overlap of a rotated node credential with its replacement, in seconds: the API default and
+ * maximum (`DEFAULT_ROTATION_OVERLAP`, `MAX_ROTATION_OVERLAP`, rsh-api fleet/mod.rs; also in the
+ * `RotateNodeCredential` description). 0 revokes the old credential at once.
+ */
+export const ROTATION_OVERLAP_SECONDS = 3600;
+export const MAX_ROTATION_OVERLAP_SECONDS = 7 * 86_400;

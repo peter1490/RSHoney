@@ -13,10 +13,10 @@ W5, rule R2), on the `fleet` API module (49 operations).
 | `/fleet/health`                 | `HealthPage`                                | `getFleetHealth` (tiles, per-zone table, `BarList`, decoy and node tables)                                                                                                                     |
 | `/fleet/desired-state`          | `DesiredStatePage`                          | `getPublishedDesiredState`, `previewDesiredState`, `publishDesiredState`, the four node/decoy lists with `from`                                                                                |
 | `/fleet/kill-switches[/:id]`    | `KillSwitchesPage`, `KillSwitchPage`        | `listKillSwitches`, `getKillSwitch`, `engageKillSwitch`, `createApproval` (`killswitch.release`)                                                                                               |
-| `/fleet/sensors[/:id]`          | `SensorsPage`, `SensorPage`                 | `listSensors`, `getSensor`, `createSensor`, `replaceSensor`, `deleteSensor`, `issueSensorCredential`, `listNodeCredentials`, `revokeNodeCredential`                                            |
+| `/fleet/sensors[/:id]`          | `SensorsPage`, `SensorPage`                 | `listSensors`, `getSensor`, `createSensor`, `replaceSensor`, `deleteSensor`, `issueSensorCredential`, `listNodeCredentials`, `revokeNodeCredential`, `rotateNodeCredential`                    |
 | `/fleet/farm-nodes[/:id]`       | `FarmNodesPage`, `FarmNodePage`             | `listFarmNodes`, `getFarmNode`, `createFarmNode`, `replaceFarmNode`, `deleteFarmNode`, `issueFarmNodeCredential`, credentials                                                                  |
 | `/fleet/twin-pools[/:id]`       | `TwinPoolsPage`, `TwinPoolPage`             | `listTwinPools`, `getTwinPool`, `createTwinPool`, `replaceTwinPool`, `deleteTwinPool`                                                                                                          |
-| `/fleet/credentials`            | `CredentialsPage`                           | `listNodeCredentials`, `revokeNodeCredential`                                                                                                                                                  |
+| `/fleet/credentials`            | `CredentialsPage`                           | `listNodeCredentials`, `revokeNodeCredential`, `rotateNodeCredential`                                                                                                                          |
 | `/fleet/personas[/:id]`         | `PersonasPage`, `PersonaPage`               | `listPersonas`, `getPersona`, `createPersona`, `replacePersona`, `deletePersona`, `checkPersona`                                                                                               |
 | `/fleet/profile-versions[/:id]` | `ProfileVersionsPage`, `ProfileVersionPage` | `listProfileVersions`, `getProfileVersion`, `registerProfileVersion`, `replaceProfileVersion`, `deleteProfileVersion`                                                                          |
 | `/fleet/templates[/:id]`        | `TemplatesPage`, `TemplatePage`             | `listCampaignTemplates`, `applyCampaignTemplate`, `createApproval`                                                                                                                             |
@@ -26,9 +26,6 @@ Not called by a page:
 - `pullDesiredState`, `pullKillSwitches`: node-only (access kind `node`). The mock builds the
   signed documents (`nodeDocuments`) but does not register them: a person is refused 403 before
   any handler, and the shared mock test expects every registered read to answer a person.
-- `rotateNodeCredential`: mocked, not wired. It returns a token shown once, so it must go through
-  `useSecretMutation`, which only takes operations listed in `src/api/secrets.ts`
-  (`SECRET_OPERATIONS`); it is not listed yet.
 
 ## How it behaves
 
@@ -48,6 +45,11 @@ Not called by a page:
   console only explains.
 - Node credentials go through `useSecretMutation`: the token is shown once, kept in the
   component, never in the query or mutation cache, the URL or storage.
+- Credential rotation (`rotateNodeCredential`, in every credential list): the dialog states how
+  long the old credential keeps working (overlap, default 60 minutes, 0 to 7 days, never past its
+  own expiry), then shows the new token once. "Rotate" is disabled with the reason for a revoked,
+  expired or already rotated credential and for a role without the permission. The list shows
+  `replaced_by`, and `replaces` read from the replaced row, with an "Overlap until" state.
 - Attacker-influenced strings (decoy names, labels, persona facts, kill-switch reasons) render as
   text only.
 
