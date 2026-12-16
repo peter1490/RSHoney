@@ -1,6 +1,1457 @@
 #![cfg(feature = "svc-directory")]
-//! End-to-end tests of the `svc-directory` services (ldap, cldap, kerberos).
-//!
-//! Empty until the service is written. Helpers go in `tests/it/svc_directory_support/mod.rs` (already
-//! declared in `main.rs` behind the feature: `use crate::svc_directory_support;`), fixtures in
-//! `tests/fixtures/svc-directory/`.
+//! The directory services (`ldap`, CLDAP, `kerberos`) end to end: real sockets and the
+//! in-memory frontend, the svc-directory fixtures, the engines' own test clients, and the
+//! system `ldapsearch` when installed.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use proptest::prelude::*;
+use proptest::test_runner::{Config, TestCaseError, TestRunner};
+use rsh_base::SystemEnv;
+use rsh_farm::NodeConfig;
+use rsh_farm::frontend::Endpoint;
+use rsh_farm::frontend::channel::ChannelFrontend;
+use rsh_proto_ldap::msg::Control;
+use rsh_proto_ldap::{Octets, ProtocolOp};
+use rsh_proto_ntlm::NegotiateFlags;
+use rsh_proto_ntlm::client::{ClientMode, NtlmClient};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::common::*;
+use crate::svc_directory_support::*;
+
+fn people(uid: &str) -> String {
+    format!("uid={uid},ou=people,{BASE_DN}")
+}
+
+// ---------------------------------------------------------------------------------------------
+// LDAP over TCP: binds, searches, telemetry
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ldap_binds_searches_and_reconnaissance_telemetry() {
+    let mut d = DirFarm::start(DirOpts::ldap()).await;
+    let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+
+    // The root entry names the decoy's naming context (a fact of the decoy, not code).
+    let root = c
+        .search("", 0, "(objectClass=*)", &["namingContexts", "vendorName"])
+        .await;
+    assert_eq!(root.code(), 0, "{root:?}");
+    assert_eq!(root.values("", "namingContexts"), vec![BASE_DN.to_owned()]);
+
+    // Anonymous searches are refused by the alpha persona.
+    let anon = c.search(BASE_DN, 2, "(uid=*)", &[]).await;
+    assert_ne!(anon.code(), 0, "{anon:?}");
+
+    // A wrong password, then the right one, by DN.
+    let r = c.bind(&people(ALICE.0), "not-the-password").await;
+    assert_eq!(r.code, 49, "{r:?}");
+    let r = c.bind(&people(ALICE.0), ALICE.1).await;
+    assert_eq!(r.code, 0, "{r:?}");
+
+    // SPN enumeration asking for password attributes.
+    let spn = c
+        .search(
+            BASE_DN,
+            2,
+            "(&(servicePrincipal=*)(!(objectClass=computer)))",
+            &["servicePrincipal", "userPassword", "cn"],
+        )
+        .await;
+    assert_eq!(spn.code(), 0, "{spn:?}");
+    let svc = format!("cn=svc-backup,ou=services,{BASE_DN}");
+    assert_eq!(spn.dns(), vec![svc.clone()], "{spn:?}");
+    assert_eq!(
+        spn.values(&svc, "servicePrincipal"),
+        vec![format!("backup/files01.{DNS_DOMAIN}")]
+    );
+    // Never returned, whoever asks.
+    assert!(spn.values(&svc, "userPassword").is_empty());
+
+    // A directory dump.
+    let all = c.search(BASE_DN, 2, "(objectClass=*)", &["*"]).await;
+    assert_eq!(all.code(), 0, "{all:?}");
+    assert!(all.entries.len() >= 12, "{}", all.entries.len());
+    assert!(
+        all.dns()
+            .iter()
+            .any(|dn| dn == &format!("cn=dc01,ou=computers,{BASE_DN}")),
+        "{:?}",
+        all.dns()
+    );
+    c.unbind().await;
+    assert!(c.closed_within(Duration::from_secs(10)).await);
+
+    let v = d.farm.wait_summaries(1).await;
+    // Every bind attempt is a credential event, decided by the persona's accounts.
+    let creds = credentials(&v, "ldap");
+    assert_eq!(creds.len(), 2, "{creds:?}");
+    assert_eq!(
+        str_at(creds[0], "/rshoney/credential/result"),
+        Some("rejected"),
+        "{}",
+        creds[0]
+    );
+    assert_eq!(
+        str_at(creds[1], "/rshoney/credential/result"),
+        Some("accepted"),
+        "{}",
+        creds[1]
+    );
+    for c in &creds {
+        assert_eq!(
+            c.pointer("/rshoney/credential/honey_account"),
+            Some(&Value::Bool(true)),
+            "{c}"
+        );
+        assert_eq!(
+            str_at(c, "/rshoney/credential/account"),
+            Some(ALICE.0),
+            "{c}"
+        );
+    }
+    // Searches carry base, scope, filter, attributes and the reconnaissance flags.
+    let searches = ldap_ops(&v, "search");
+    assert_eq!(searches.len(), 4, "{searches:?}");
+    let s = searches[2];
+    assert_eq!(str_at(s, "/rshoney/ldap/base_dn"), Some(BASE_DN));
+    assert_eq!(str_at(s, "/rshoney/ldap/scope"), Some("sub"));
+    assert!(
+        str_at(s, "/rshoney/ldap/filter").is_some_and(|f| f.contains("servicePrincipal=*")),
+        "{s}"
+    );
+    assert_eq!(
+        s.pointer("/rshoney/ldap/requested_password_attributes"),
+        Some(&serde_json::json!(["userPassword"])),
+        "{s}"
+    );
+    assert!(
+        s.pointer("/rshoney/ldap/filter_sensitive")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| x == "servicePrincipal")),
+        "{s}"
+    );
+    assert_eq!(
+        s.pointer("/rshoney/ldap/entries_returned"),
+        Some(&serde_json::json!(1))
+    );
+    assert_eq!(
+        str_at(s, "/rshoney/response/basis"),
+        Some("synthetic"),
+        "{s}"
+    );
+    // The SPN and the description of the service account are honeytokens: handed out.
+    let emitted = honeytokens(&v, "emitted");
+    assert!(
+        emitted
+            .iter()
+            .any(|e| str_at(e, "/rshoney/honeytoken/planted_in")
+                .is_some_and(|p| p.contains("svc-backup") && p.contains("servicePrincipal"))),
+        "{emitted:?}"
+    );
+    assert_events_valid(&v);
+    d.farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ldap_bind_names_map_to_the_persona_accounts() {
+    let mut d = DirFarm::start(DirOpts::ldap()).await;
+    let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+    let cases = [
+        (format!("{NETBIOS}\\{}", ALICE.0), ALICE.1, 0),
+        (format!("{}@{DNS_DOMAIN}", ALICE.0), ALICE.1, 0),
+        (ALICE.0.to_owned(), ALICE.1, 0),
+        (format!("OTHER\\{}", ALICE.0), ALICE.1, 49),
+        (people(BOB.0), BOB.1, 0),
+        (
+            "uid=nobody,ou=people,dc=corp,dc=example".to_owned(),
+            "x",
+            49,
+        ),
+    ];
+    for (name, pw, code) in &cases {
+        let r = c.bind(name, pw).await;
+        assert_eq!(r.code, *code, "{name}: {r:?}");
+    }
+    c.unbind().await;
+    let v = d.farm.wait_summaries(1).await;
+    let creds = credentials(&v, "ldap");
+    assert_eq!(creds.len(), cases.len(), "{creds:?}");
+    // Bob is an ordinary account: accepted, not a honey account.
+    let bob = creds[4];
+    assert_eq!(
+        bob.pointer("/rshoney/credential/honey_account"),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(str_at(bob, "/rshoney/credential/result"), Some("accepted"));
+    assert_events_valid(&v);
+    d.farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binding_as_a_honeytoken_entry_trips_it() {
+    let mut d = DirFarm::start(DirOpts::ldap()).await;
+    let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+    let r = c.bind(&people("heidi"), "guess").await;
+    assert_eq!(r.code, 49, "{r:?}");
+    c.unbind().await;
+    let v = d.farm.wait_summaries(1).await;
+    let tripped = honeytokens(&v, "tripped");
+    assert_eq!(tripped.len(), 1, "{tripped:?}");
+    assert!(
+        str_at(tripped[0], "/rshoney/honeytoken/planted_in").is_some_and(|p| p.contains("heidi")),
+        "{}",
+        tripped[0]
+    );
+    assert_events_valid(&v);
+    d.farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ldap_starttls_and_ldaps_serve_the_descriptor_tls() {
+    let mut d = DirFarm::start(DirOpts::ldap()).await;
+    // StartTLS, then a bind inside TLS.
+    let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+    let r = c.start_tls().await;
+    assert_eq!(r.code, 0, "{r:?}");
+    assert_eq!(c.bind(&people(ALICE.0), ALICE.1).await.code, 0);
+    c.unbind().await;
+    // LDAPS from the first byte.
+    let mut s = Ldap::tls(d.tcp(LDAPS)).await;
+    let root = s
+        .search("", 0, "(objectClass=*)", &["namingContexts"])
+        .await;
+    assert_eq!(root.values("", "namingContexts"), vec![BASE_DN.to_owned()]);
+    assert_eq!(s.bind(&people(ALICE.0), "wrong").await.code, 49);
+    s.unbind().await;
+    let v = d.farm.wait_summaries(2).await;
+    assert_eq!(of_dataset(&v, "rshoney.tls").len(), 2, "{v:?}");
+    assert_eq!(ldap_ops(&v, "start_tls").len(), 1);
+    let tls_bind = credentials(&v, "ldap");
+    assert_eq!(tls_bind.len(), 2);
+    assert!(
+        summaries(&v).iter().all(|s| s.pointer("/tls").is_some()),
+        "{v:?}"
+    );
+    assert_events_valid(&v);
+    d.farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ntlm_sasl_bind_goes_through_the_catalogue_persona() {
+    let mut d = DirFarm::start(DirOpts::ldap()).await;
+    for (password, want) in [(ALICE.1, 0), ("wrong-password", 49)] {
+        let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+        let mut client = NtlmClient::new(
+            ALICE.0,
+            NETBIOS,
+            password,
+            ClientMode::NtlmV2,
+            NegotiateFlags(0xe208_8297),
+        );
+        let (r1, challenge) = c
+            .sasl("X-ILLUSTRATIVE-NTLM", Some(client.negotiate()))
+            .await;
+        assert_eq!(r1.code, 14, "{r1:?}");
+        let challenge = challenge.unwrap_or_else(|| panic!("no challenge"));
+        let auth = client
+            .authenticate(&challenge)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (r2, _) = c.sasl("X-ILLUSTRATIVE-NTLM", Some(auth)).await;
+        assert_eq!(r2.code, want, "{password}: {r2:?}");
+        c.unbind().await;
+    }
+    let v = d.farm.wait_summaries(2).await;
+    let creds = credentials(&v, "ldap");
+    assert_eq!(creds.len(), 2, "{creds:?}");
+    assert_eq!(
+        str_at(creds[0], "/rshoney/credential/secret_scheme"),
+        Some("ntlmv2")
+    );
+    assert_eq!(
+        str_at(creds[0], "/rshoney/credential/result"),
+        Some("accepted")
+    );
+    assert_eq!(
+        str_at(creds[1], "/rshoney/credential/result"),
+        Some("rejected")
+    );
+    // The challenge–response never carries the password.
+    let text = all_text(&v);
+    assert!(!text.contains(ALICE.1), "honey password in events");
+    assert_events_valid(&v);
+    d.farm.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rule R1: descriptors decide what a client sees
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_descriptors_answer_differently_on_the_wire() {
+    async fn probe(descriptor: &str) -> (Vec<String>, i64, String) {
+        let mut opts = DirOpts::beta();
+        opts.ldap = Some(fixtures().join(descriptor));
+        let mut d = DirFarm::start(opts).await;
+        let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+        let root = c
+            .search("", 0, "(objectClass=*)", &["supportedSASLMechanisms"])
+            .await;
+        let r = c.bind(&people(ALICE.0), "wrong").await;
+        c.unbind().await;
+        d.farm.stop().await;
+        (
+            root.values("", "supportedSASLMechanisms"),
+            r.code,
+            r.message.lossy().into_owned(),
+        )
+    }
+    let a = probe("illustrative-ldap-service.yaml").await;
+    let b = probe("illustrative-ldap-service-beta.yaml").await;
+    assert_ne!(a.0, b.0, "root entries");
+    // Alpha refuses the wrong password; beta refuses simple binds in clear text.
+    assert_eq!(a.1, 49, "{a:?}");
+    assert_eq!(b.1, 13, "{b:?}");
+    assert_ne!(a.2, b.2);
+}
+
+async fn check_with(
+    opts: DirOpts,
+    edit: impl FnOnce(&mut NodeConfig),
+) -> rsh_farm::check::CheckReport {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let fleet = Fleet::new();
+    let mut config = base_config(dir.path(), &fleet);
+    configure_directory(&mut config, &opts);
+    edit(&mut config);
+    let decoy = fleet.decoy_with(&fleet.decoy, DECOY_IP, opts.surfaces.clone());
+    fleet.write(
+        &dir.path().join("desired.json"),
+        &fleet.state(1, vec![decoy]),
+    );
+    rsh_farm::check::check(&config, Arc::new(SystemEnv::new())).await
+}
+
+fn detail(r: &rsh_farm::check::CheckReport) -> String {
+    r.decoys
+        .first()
+        .and_then(|d| d.detail.clone())
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ldap_build_checks_name_what_is_missing() {
+    let ok = check_with(DirOpts::ldap(), |_| {}).await;
+    assert!(ok.ok, "{ok:#?}");
+    assert_eq!(ok.decoys[0].endpoints.len(), 3, "{ok:#?}");
+    let r = check_with(DirOpts::beta(), |_| {}).await;
+    assert!(r.ok, "{}", detail(&r));
+    // A CLDAP surface whose persona has no CLDAP section is a build error.
+    let mut beta = DirOpts::ldap();
+    beta.ldap = Some(fixtures().join("illustrative-ldap-service-beta.yaml"));
+    let r = check_with(beta, |_| {}).await;
+    assert!(
+        !r.ok && detail(&r).contains("no cldap section"),
+        "{}",
+        detail(&r)
+    );
+
+    let r = check_with(DirOpts::ldap(), |c| {
+        c.catalog.descriptors.remove("ldap");
+    })
+    .await;
+    assert!(!r.ok);
+    let d = detail(&r);
+    assert!(
+        d.contains("ldap") && d.contains("illustrative-gateway"),
+        "{d}"
+    );
+
+    let r = check_with(DirOpts::ldap(), |c| {
+        c.catalog.ntlm_personas.clear();
+    })
+    .await;
+    assert!(
+        !r.ok && detail(&r).contains("illustrative-domain-member"),
+        "{}",
+        detail(&r)
+    );
+
+    let r = check_with(DirOpts::ldap(), |c| {
+        if let Some(m) = c.catalog.descriptors.get_mut("ldap-directory") {
+            m.clear();
+        }
+    })
+    .await;
+    assert!(
+        !r.ok && detail(&r).contains("ldap-directory/illustrative-farm-directory"),
+        "{}",
+        detail(&r)
+    );
+
+    // A placeholder without a fact.
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let text = std::fs::read_to_string(fixtures().join("illustrative-ldap-service.yaml"))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .replace("  host_short: { decoy_fact: host.hostname }\n", "");
+    let p = write_descriptor(dir.path(), "no-host.yaml", &text);
+    let mut opts = DirOpts::ldap();
+    opts.ldap = Some(p);
+    let r = check_with(opts, |_| {}).await;
+    assert!(!r.ok && detail(&r).contains("host_short"), "{}", detail(&r));
+
+    // A decoy fact the persona does not have.
+    let text = std::fs::read_to_string(fixtures().join("illustrative-ldap-service.yaml"))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .replace("decoy_fact: host.hostname", "decoy_fact: host.site_code");
+    let p = write_descriptor(dir.path(), "bad-fact.yaml", &text);
+    let mut opts = DirOpts::ldap();
+    opts.ldap = Some(p);
+    let r = check_with(opts, |_| {}).await;
+    assert!(
+        !r.ok && detail(&r).contains("host.site_code"),
+        "{}",
+        detail(&r)
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Referrals are text: never followed
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ldap_referrals_are_never_followed() {
+    let watch = Watch::start().await;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let text = std::fs::read_to_string(fixtures().join("illustrative-ldap-service-beta.yaml"))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .replace(
+            "referral_host: { value: elsewhere.example }",
+            &format!("referral_host: {{ value: \"{}\" }}", watch.addr),
+        );
+    let p = write_descriptor(dir.path(), "beta-watch.yaml", &text);
+    let mut opts = DirOpts::beta();
+    opts.ldap = Some(p);
+    let mut d = DirFarm::start(opts).await;
+    let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+    // Outside the naming context: a referral to the watched address.
+    let out = c
+        .search("dc=elsewhere,dc=example", 2, "(objectClass=*)", &[])
+        .await;
+    assert_eq!(out.code(), 10, "{out:?}");
+    let urls: Vec<String> = out
+        .done
+        .as_ref()
+        .and_then(|r| r.referral.clone())
+        .unwrap_or_default()
+        .iter()
+        .map(|u| u.lossy().into_owned())
+        .collect();
+    assert!(
+        urls.iter().any(|u| u.contains(&watch.addr.to_string())),
+        "{urls:?}"
+    );
+    // A subtree search over the naming context: a continuation (next-server hint) to the
+    // watched address.
+    let out = c.search(BASE_DN, 2, "(cn=no-such-entry)", &["cn"]).await;
+    assert_eq!(out.code(), 0, "{out:?}");
+    assert!(
+        out.references
+            .iter()
+            .flatten()
+            .any(|u| u.contains(&watch.addr.to_string())),
+        "{:?}",
+        out.references
+    );
+    c.unbind().await;
+    d.farm.wait_summaries(1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(watch.hits(), 0, "the decoy connected to a referral target");
+    let v = d.farm.event_values();
+    assert!(of_dataset(&v, "rshoney.outbound").is_empty());
+    d.farm.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cancellation
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_the_decoy_ends_ldap_sessions() {
+    let mut d = DirFarm::start(DirOpts::ldap()).await;
+    let mut plain = Ldap::tcp(d.tcp(LDAP)).await;
+    assert_eq!(plain.bind(&people(ALICE.0), ALICE.1).await.code, 0);
+    let mut tls = Ldap::tls(d.tcp(LDAPS)).await;
+    let _ = tls.search("", 0, "(objectClass=*)", &[]).await;
+    let decoy = d.farm.fleet.decoy.to_string();
+    d.farm.node().safety().kill_decoy(&decoy, "test");
+    d.farm.node().sync_safety();
+    assert!(
+        plain.closed_within(Duration::from_secs(10)).await,
+        "ldap survived"
+    );
+    assert!(
+        tls.closed_within(Duration::from_secs(10)).await,
+        "ldaps survived"
+    );
+    let v = d.farm.wait_summaries(2).await;
+    for s in summaries(&v) {
+        assert_eq!(
+            str_at(s, "/rshoney/connection/close_reason"),
+            Some("cancelled"),
+            "{s}"
+        );
+    }
+    d.farm.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paging and limits from the persona
+// ---------------------------------------------------------------------------------------------
+
+fn paged(size: u32, cookie: &[u8]) -> Vec<Control> {
+    // pagedResultsControl value: SEQUENCE { size INTEGER, cookie OCTET STRING }.
+    let mut int = Vec::new();
+    let b = size.to_be_bytes();
+    let first = b.iter().position(|x| *x != 0).unwrap_or(3);
+    int.extend_from_slice(&b[first..]);
+    if int.first().is_some_and(|x| x & 0x80 != 0) {
+        int.insert(0, 0);
+    }
+    let mut seq = vec![0x02, int.len() as u8];
+    seq.extend_from_slice(&int);
+    seq.push(0x04);
+    seq.push(cookie.len() as u8);
+    seq.extend_from_slice(cookie);
+    let mut value = vec![0x30, seq.len() as u8];
+    value.extend_from_slice(&seq);
+    vec![Control {
+        oid: Octets(PAGED_OID.as_bytes().to_vec()),
+        criticality: Some(true),
+        value: Some(Octets(value)),
+    }]
+}
+
+/// Session limits are the persona's: beta closes after 100 operations, alpha (10000) does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operation_limits_come_from_the_persona() {
+    async fn answered(opts: DirOpts) -> (usize, Option<String>) {
+        let mut d = DirFarm::start(opts).await;
+        let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+        let mut n = 0;
+        for _ in 0..105 {
+            let out = c
+                .search("", 0, "(objectClass=*)", &["namingContexts"])
+                .await;
+            if out.done.is_none() {
+                break;
+            }
+            n += 1;
+        }
+        if n == 105 {
+            c.unbind().await;
+        }
+        let v = d.farm.wait_summaries(1).await;
+        let reason = str_at(summaries(&v)[0], "/rshoney/connection/close_reason").map(String::from);
+        d.farm.stop().await;
+        (n, reason)
+    }
+    let (beta, reason) = answered(DirOpts::beta()).await;
+    assert_eq!(beta, 100, "{reason:?}");
+    let (alpha, _) = answered(DirOpts::ldap()).await;
+    assert_eq!(alpha, 105);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paging_follows_the_persona() {
+    let mut d = DirFarm::start(DirOpts::ldap()).await;
+    let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+    assert_eq!(c.bind(&people(ALICE.0), ALICE.1).await.code, 0);
+    let first = c
+        .search_with(
+            BASE_DN,
+            2,
+            "(objectClass=person)",
+            &["cn"],
+            0,
+            Some(paged(2, b"")),
+        )
+        .await;
+    assert_eq!(first.code(), 0, "{first:?}");
+    assert_eq!(first.entries.len(), 2, "{first:?}");
+    assert!(!first.controls.is_empty(), "no paging cookie");
+    c.unbind().await;
+    let v = d.farm.wait_summaries(1).await;
+    let s = ldap_ops(&v, "search");
+    assert_eq!(
+        s[0].pointer("/rshoney/ldap/page_size"),
+        Some(&serde_json::json!(2))
+    );
+    assert_eq!(
+        s[0].pointer("/rshoney/ldap/more_pages"),
+        Some(&Value::Bool(true))
+    );
+    d.farm.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Real client
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ldapsearch_reads_the_root_entry_and_binds() {
+    let Some(tool) = find_tool("ldapsearch") else {
+        eprintln!("skipped: ldapsearch not installed");
+        return;
+    };
+    let mut d = DirFarm::start(DirOpts::ldap()).await;
+    let addr = d.tcp(LDAP);
+    let url = format!("ldap://{addr}");
+    let root = tokio::process::Command::new(&tool)
+        .args([
+            "-x",
+            "-H",
+            &url,
+            "-b",
+            "",
+            "-s",
+            "base",
+            "(objectClass=*)",
+            "namingContexts",
+        ])
+        .output()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let out = String::from_utf8_lossy(&root.stdout);
+    assert!(
+        root.status.success(),
+        "{out} {}",
+        String::from_utf8_lossy(&root.stderr)
+    );
+    assert!(out.contains(&format!("namingContexts: {BASE_DN}")), "{out}");
+    let dn = people(ALICE.0);
+    let found = tokio::process::Command::new(&tool)
+        .args([
+            "-x",
+            "-H",
+            &url,
+            "-D",
+            &dn,
+            "-w",
+            ALICE.1,
+            "-b",
+            BASE_DN,
+            "(uid=bob)",
+            "cn",
+        ])
+        .output()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let out = String::from_utf8_lossy(&found.stdout);
+    assert!(
+        found.status.success(),
+        "{out} {}",
+        String::from_utf8_lossy(&found.stderr)
+    );
+    assert!(out.contains("cn: Bob Example"), "{out}");
+    let v = d.farm.wait_summaries(2).await;
+    assert_eq!(credentials(&v, "ldap").len(), 1);
+    assert_events_valid(&v);
+    d.farm.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hostile input
+// ---------------------------------------------------------------------------------------------
+
+fn hostile_ldap() -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![
+        proptest::collection::vec(any::<u8>(), 0..2048),
+        // Valid envelopes with garbage operations.
+        (any::<u8>(), proptest::collection::vec(any::<u8>(), 0..512)).prop_map(|(tag, body)| {
+            let mut op = vec![tag, 0x82];
+            op.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            op.extend_from_slice(&body);
+            let mut m = vec![0x02, 0x01, 0x01];
+            m.extend_from_slice(&op);
+            let mut v = vec![0x30, 0x82];
+            v.extend_from_slice(&(m.len() as u16).to_be_bytes());
+            v.extend_from_slice(&m);
+            v
+        }),
+        // Huge declared lengths.
+        proptest::collection::vec(any::<u8>(), 0..64).prop_map(|tail| {
+            let mut v = vec![0x30, 0x84, 0x7f, 0xff, 0xff, 0xff];
+            v.extend_from_slice(&tail);
+            v
+        }),
+    ]
+}
+
+#[test]
+fn arbitrary_bytes_on_directory_streams_never_panic() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut opts = DirOpts::all();
+    opts.channel = true;
+    let front_opts = opts.clone();
+    let d = rt.block_on(async move {
+        let channel = Arc::new(rsh_farm::frontend::channel::ChannelFrontend::new(64));
+        let surfaces = front_opts.surfaces.clone();
+        let farm = Farm::start(FarmOpts {
+            frontend: Some(channel.clone()),
+            configure: Some(Box::new(move |c: &mut NodeConfig, _| {
+                configure_directory(c, &front_opts);
+                c.limits.max_session_ms = 5_000;
+            })),
+            decoys_from: Some(Box::new(move |f: &Fleet| {
+                vec![f.decoy_with(&f.decoy, DECOY_IP, surfaces)]
+            })),
+            ..FarmOpts::default()
+        })
+        .await;
+        DirFarm {
+            farm,
+            channel: Some(channel),
+        }
+    });
+    let front = d.channel.clone().unwrap_or_else(|| panic!("channel"));
+    let ports = [LDAP, LDAPS, KDC];
+    let counter = AtomicU32::new(1);
+    let mut runner = TestRunner::new(Config {
+        cases: 48,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let result = runner.run(&(hostile_ldap(), 0..ports.len()), |(bytes, which)| {
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        let peer = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::from(0x0a20_0000 + n)),
+            u16::try_from(20_000 + n % 40_000).unwrap_or(20_000),
+        );
+        let port = ports[which];
+        let ep = Endpoint::tcp(decoy_addr(DECOY_IP, port));
+        rt.block_on(async {
+            let mut io = front
+                .connect(peer, ep, 64 * 1024)
+                .await
+                .ok_or_else(|| TestCaseError::fail("endpoint not served"))?;
+            let _ = io.write_all(&bytes).await;
+            let _ = io.shutdown().await;
+            let mut buf = [0u8; 4096];
+            let ended = tokio::time::timeout(Duration::from_secs(20), async {
+                let mut total = 0usize;
+                loop {
+                    match io.read(&mut buf).await {
+                        Ok(0) | Err(_) => break total,
+                        Ok(k) => total = total.saturating_add(k),
+                    }
+                }
+            })
+            .await;
+            prop_assert!(
+                ended.is_ok(),
+                "session on {port} did not end for {:?}",
+                bytes
+            );
+            if let Ok(total) = ended {
+                prop_assert!(total < 1 << 20, "{total} bytes of replies on {port}");
+            }
+            let ip = peer.ip().to_string();
+            let mut found = false;
+            for _ in 0..400 {
+                let v = d.farm.event_values();
+                if summaries(&v)
+                    .iter()
+                    .any(|e| e.pointer("/source/ip").and_then(|x| x.as_str()) == Some(ip.as_str()))
+                {
+                    found = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            prop_assert!(found, "no summary for {peer} on {port}");
+            Ok(())
+        })
+    });
+    if let Err(e) = result {
+        panic!("{e}");
+    }
+    let events = d.farm.event_values();
+    assert_events_valid(&events);
+    let metrics = d.farm.node().metrics_text();
+    assert!(
+        metrics.contains("rsh_farm_sessions_panicked 0"),
+        "{metrics}"
+    );
+    let mut farm = d.farm;
+    let report = rt.block_on(farm.stop());
+    assert!(report.drained, "{report:?}");
+}
+
+/// The directory services never open connections, files or processes on the host (their
+/// shipped code names no socket, file or process API).
+#[test]
+fn directory_sources_open_nothing_on_the_host() {
+    let root = crate_dir().join("src/services");
+    let forbidden = [
+        "TcpStream",
+        "TcpSocket",
+        "UdpSocket",
+        "tokio::net",
+        "std::net::Tcp",
+        "reqwest",
+        "std::process",
+        "tokio::process",
+        "Command::new",
+        "std::fs",
+        "tokio::fs",
+        "File::open",
+        "File::create",
+    ];
+    let mut scanned = 0;
+    for dir in ["ldap", "kerberos"] {
+        let entries = std::fs::read_dir(root.join(dir)).unwrap_or_else(|e| panic!("{e}"));
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            scanned += 1;
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
+            for (n, line) in text
+                .lines()
+                .take_while(|l| !l.contains("#[cfg(test)]"))
+                .enumerate()
+            {
+                let code = line.split("//").next().unwrap_or("");
+                for f in forbidden {
+                    assert!(!code.contains(f), "{}:{}: {f}", rel(&path), n + 1);
+                }
+            }
+        }
+    }
+    assert!(scanned >= 6, "{scanned}");
+}
+
+fn rel(p: &Path) -> String {
+    p.strip_prefix(crate_dir())
+        .unwrap_or(p)
+        .display()
+        .to_string()
+}
+
+// ---------------------------------------------------------------------------------------------
+// CLDAP
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cldap_answers_the_root_query_within_the_budget() {
+    let mut d = DirFarm::start(DirOpts::ldap()).await;
+    let udp = Udp::new().await;
+    let q = cldap_query(
+        7,
+        "(&(clientTag=abc)(dnsDomain=corp.example))",
+        &["serverPing"],
+    );
+    let reply = udp
+        .ask(d.udp(LDAP), &q)
+        .await
+        .unwrap_or_else(|| panic!("no CLDAP reply"));
+    assert!(
+        reply.len() <= q.len() * 4,
+        "{} > 4 x {}",
+        reply.len(),
+        q.len()
+    );
+    // serverPing: 17000000 ‖ assertion ‖ "-alpha" (persona ping attribute).
+    let tail = b"abc-alpha";
+    assert!(reply.windows(tail.len()).any(|w| w == tail), "{reply:02x?}");
+    // A request for the whole root entry is larger than 4 x a small query: not answered.
+    let big = cldap_query(8, "(objectClass=*)", &[]);
+    assert!(udp.ask(d.udp(LDAP), &big).await.is_none());
+    // Not the root entry: refused, recorded.
+    let other = encode_other_base();
+    assert!(udp.ask(d.udp(LDAP), &other).await.is_none());
+    let v = d
+        .farm
+        .wait_for("cldap events", |v| ldap_ops(v, "cldap").len() >= 3)
+        .await;
+    let outcomes: Vec<&str> = ldap_ops(&v, "cldap")
+        .iter()
+        .filter_map(|e| str_at(e, "/rshoney/ldap/outcome"))
+        .collect();
+    assert!(outcomes.contains(&"answered"), "{outcomes:?}");
+    assert!(outcomes.contains(&"amplification_bounded"), "{outcomes:?}");
+    assert!(outcomes.contains(&"refused"), "{outcomes:?}");
+    assert_events_valid(&v);
+    d.farm.stop().await;
+}
+
+fn encode_other_base() -> Vec<u8> {
+    use rsh_proto_ldap::msg::{LdapMessage, SearchRequest, encode_minimal};
+    encode_minimal(&LdapMessage::new(
+        9,
+        ProtocolOp::SearchRequest(SearchRequest {
+            base: Octets(BASE_DN.as_bytes().to_vec()),
+            scope: 2,
+            deref: 0,
+            size_limit: 0,
+            time_limit: 0,
+            types_only: false,
+            filter: rsh_proto_ldap::Filter::parse_str("(objectClass=*)")
+                .unwrap_or_else(|e| panic!("{e:?}")),
+            attributes: Vec::new(),
+        }),
+    ))
+}
+
+fn hostile_datagram() -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![
+        proptest::collection::vec(any::<u8>(), 0..1500),
+        // Well-formed CLDAP root queries with arbitrary attribute lists.
+        (
+            any::<u16>(),
+            proptest::collection::vec("[a-zA-Z]{1,24}", 0..40)
+        )
+            .prop_map(|(id, attrs)| {
+                let a: Vec<&str> = attrs.iter().map(String::as_str).collect();
+                cldap_query(i64::from(id), "(objectClass=*)", &a)
+            }),
+        // AS-REQs for arbitrary names with arbitrary etype lists.
+        ("[a-z.]{1,40}", proptest::collection::vec(-5i32..30, 0..16))
+            .prop_map(|(user, etypes)| as_req(&user, &etypes).encode()),
+    ]
+}
+
+/// Every datagram to CLDAP or the KDC: no panic, and the replies to a source never exceed
+/// the node's amplification ratio of what it sent (nor the per-datagram bound).
+#[test]
+fn arbitrary_datagrams_stay_within_the_amplification_budget() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut opts = DirOpts::all();
+    opts.channel = true;
+    let d = rt.block_on(DirFarm::start(opts));
+    let ratio = 12usize;
+    let front = d.channel.clone().unwrap_or_else(|| panic!("channel"));
+    let ports = [LDAP, KDC];
+    let counter = AtomicU32::new(1);
+    let sent_by = std::sync::Mutex::new(HashMap::<SocketAddr, (usize, usize)>::new());
+    let got_by = std::sync::Mutex::new(HashMap::<SocketAddr, (usize, usize)>::new());
+    let collect = |front: &ChannelFrontend| {
+        let mut got = got_by.lock().unwrap_or_else(|e| e.into_inner());
+        for (peer, payload) in front.replies().take() {
+            let entry = got.entry(peer).or_default();
+            entry.0 += payload.len();
+            entry.1 += 1;
+        }
+    };
+    let check = || -> Result<(), String> {
+        let sent = sent_by.lock().unwrap_or_else(|e| e.into_inner());
+        let got = got_by.lock().unwrap_or_else(|e| e.into_inner());
+        for (peer, (bytes, count)) in got.iter() {
+            let Some((s_bytes, s_count)) = sent.get(peer) else {
+                return Err(format!("a reply to {peer}, which sent nothing"));
+            };
+            if *bytes > ratio * s_bytes {
+                return Err(format!("{bytes} bytes back to {peer} for {s_bytes} sent"));
+            }
+            if *count > 2 * s_count {
+                return Err(format!("{count} replies to {peer} for {s_count} datagrams"));
+            }
+        }
+        Ok(())
+    };
+    let mut runner = TestRunner::new(Config {
+        cases: 96,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let result = runner.run(
+        &(
+            proptest::collection::vec(hostile_datagram(), 1..6),
+            0..ports.len(),
+        ),
+        |(datagrams, which)| {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            let peer = SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::from(0x0a30_0000 + n)),
+                u16::try_from(20_000 + n % 40_000).unwrap_or(20_000),
+            );
+            let port = ports[which];
+            rt.block_on(async {
+                for g in &datagrams {
+                    {
+                        let mut sent = sent_by.lock().unwrap_or_else(|e| e.into_inner());
+                        let entry = sent.entry(peer).or_default();
+                        entry.0 += g.len();
+                        entry.1 += 1;
+                    }
+                    let _ = d.inject(peer, port, g).await;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            });
+            collect(&front);
+            prop_assert!(check().is_ok(), "{:?}", check());
+            Ok(())
+        },
+    );
+    if let Err(e) = result {
+        panic!("{e}");
+    }
+    // Late replies count too.
+    rt.block_on(async { tokio::time::sleep(Duration::from_millis(1500)).await });
+    collect(&front);
+    if let Err(e) = check() {
+        panic!("{e}");
+    }
+    let answered = got_by.lock().map(|g| g.len()).unwrap_or(0);
+    assert!(answered > 0, "nothing was ever answered");
+    let metrics = d.farm.node().metrics_text();
+    assert!(
+        metrics.contains("rsh_farm_sessions_panicked 0"),
+        "{metrics}"
+    );
+    assert_events_valid(&d.farm.event_values());
+    let mut farm = d.farm;
+    rt.block_on(farm.stop());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Kerberos
+// ---------------------------------------------------------------------------------------------
+
+use rsh_proto_kerberos::crypto::Etype;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kerberos_as_exchange_with_preauthentication_over_udp_and_tcp() {
+    let mut d = DirFarm::start(DirOpts::kerberos()).await;
+    let udp = Udp::new().await;
+    let kdc = d.udp(KDC);
+    let e = Etype::Aes256Sha1;
+    // No pre-authentication: required.
+    let r = parse(
+        &udp.ask(kdc, &as_req(ALICE.0, &[18]).encode())
+            .await
+            .unwrap_or_default(),
+    );
+    assert_eq!(r.error_code(), Some(25));
+    // A wrong password: refused.
+    let r = parse(
+        &udp.ask(kdc, &as_req_preauth(ALICE.0, "wrong", e))
+            .await
+            .unwrap_or_default(),
+    );
+    assert_eq!(r.error_code(), Some(24));
+    // The honey password: a TGT whose reply opens with it.
+    let creds = tgt(&udp, kdc, ALICE.0, ALICE.1).await;
+    assert_eq!(creds.crealm, REALM);
+    // Unknown names are distinguishable with persona A.
+    let r = parse(
+        &udp.ask(kdc, &as_req("nobody", &[18]).encode())
+            .await
+            .unwrap_or_default(),
+    );
+    assert_eq!(r.error_code(), Some(6));
+    // Over TCP.
+    let tcp = d.tcp(KDC);
+    let reply = krb_tcp(tcp, &as_req_preauth(ALICE.0, ALICE.1, e))
+        .await
+        .unwrap_or_else(|| panic!("no TCP reply"));
+    let rep = parse(&reply).rep();
+    assert!(decrypt_part(&rep, &key(e, ALICE.0, ALICE.1), 3).is_some());
+
+    let v = d
+        .farm
+        .wait_for("kerberos credentials", |v| {
+            credentials(v, "kerberos").len() >= 5
+        })
+        .await;
+    let all = credentials(&v, "kerberos");
+    // Requests without pre-authentication are attempts too (no secret).
+    let probes: Vec<&&Value> = all
+        .iter()
+        .filter(|c| str_at(c, "/rshoney/credential/mechanism") == Some("kerberos-as-req"))
+        .collect();
+    assert_eq!(probes.len(), 2, "{all:?}");
+    assert!(
+        probes
+            .iter()
+            .all(|c| str_at(c, "/rshoney/credential/secret_kind") == Some("none"))
+    );
+    let creds: Vec<&&Value> = all
+        .iter()
+        .filter(|c| str_at(c, "/rshoney/credential/mechanism") == Some("kerberos-pa-enc-timestamp"))
+        .collect();
+    let results: Vec<&str> = creds
+        .iter()
+        .filter_map(|c| str_at(c, "/rshoney/credential/result"))
+        .collect();
+    assert_eq!(
+        results,
+        vec!["rejected", "accepted", "accepted"],
+        "{creds:?}"
+    );
+    for c in &creds {
+        assert_eq!(
+            c.pointer("/rshoney/credential/honey_account"),
+            Some(&Value::Bool(true))
+        );
+        assert!(
+            str_at(c, "/rshoney/credential/secret_scheme")
+                .is_some_and(|s| s.starts_with("kerberos-pa-enc-timestamp-")),
+            "{c}"
+        );
+    }
+    // Using the honey password is a trip of its token.
+    let tripped = honeytokens(&v, "tripped");
+    assert!(
+        tripped.iter().any(|t| str_at(t, "/rshoney/honeytoken/planted_in")
+            == Some("kerberos/password/alice")),
+        "{tripped:?}"
+    );
+    let as_lines = krb_lines(&v, "AS-REQ");
+    assert!(as_lines.len() >= 4, "{as_lines:?}");
+    assert!(
+        as_lines
+            .iter()
+            .any(|l| l.pointer("/rshoney/line/reply_code") == Some(&serde_json::json!(25)))
+    );
+    assert!(anomalies(&v, "verdict_mismatch").is_empty(), "{v:?}");
+    assert_events_valid(&v);
+    d.farm.stop().await;
+}
+
+fn anomalies<'a>(v: &'a [Value], code: &str) -> Vec<&'a Value> {
+    of_dataset(v, "rshoney.anomaly")
+        .into_iter()
+        .filter(|e| str_at(e, "/rshoney/anomaly/code") == Some(code))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn roasting_bait_is_handed_out_under_honey_keys_and_tripped_later() {
+    let mut d = DirFarm::start(DirOpts::all()).await;
+    let udp = Udp::new().await;
+    let kdc = d.udp(KDC);
+    // AS-REP roasting: no pre-authentication, the reply opens with the honey password.
+    let reply = udp
+        .ask(kdc, &as_req(LEGACY.0, &[23]).encode())
+        .await
+        .unwrap_or_else(|| panic!("no reply"));
+    let rep = parse(&reply).rep();
+    assert!(decrypt_part(&rep, &key(Etype::Rc4Hmac, LEGACY.0, LEGACY.1), 3).is_some());
+    // Kerberoasting: a service ticket for the honey SPN, under svc-backup's key.
+    let creds = tgt(&udp, kdc, ALICE.0, ALICE.1).await;
+    let spn = name(2, &["backup", &format!("files01.{DNS_DOMAIN}")]);
+    let reply = udp
+        .ask(kdc, &tgs_req(&creds, spn, &[23]))
+        .await
+        .unwrap_or_else(|| panic!("no TGS reply"));
+    let rep = parse(&reply).rep();
+    let svc_key = key(Etype::Rc4Hmac, SVC_BACKUP.0, SVC_BACKUP.1);
+    assert!(
+        decrypt_ticket(&rep.ticket, &svc_key).is_some(),
+        "ticket not under the honey key"
+    );
+    // The cracked password used later over LDAP: the same token, tripped.
+    let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+    assert_eq!(
+        c.bind(&format!("{NETBIOS}\\{}", SVC_BACKUP.0), SVC_BACKUP.1)
+            .await
+            .code,
+        0
+    );
+    c.unbind().await;
+    let v = d
+        .farm
+        .wait_for("honeytokens", |v| honeytokens(v, "tripped").len() >= 2)
+        .await;
+    let emitted = honeytokens(&v, "emitted");
+    let asrep = emitted
+        .iter()
+        .find(|e| {
+            str_at(e, "/rshoney/honeytoken/planted_in") == Some("kerberos/as-rep/legacy.scanner")
+        })
+        .unwrap_or_else(|| panic!("{emitted:?}"));
+    let tgsrep = emitted
+        .iter()
+        .find(|e| {
+            str_at(e, "/rshoney/honeytoken/planted_in") == Some("kerberos/tgs-rep/svc-backup")
+        })
+        .unwrap_or_else(|| panic!("{emitted:?}"));
+    assert_ne!(
+        str_at(asrep, "/rshoney/honeytoken/value_hash"),
+        str_at(tgsrep, "/rshoney/honeytoken/value_hash")
+    );
+    let tripped = honeytokens(&v, "tripped");
+    let ldap_trip = tripped
+        .iter()
+        .find(|e| {
+            str_at(e, "/rshoney/honeytoken/planted_in")
+                .is_some_and(|p| p.starts_with("ldap/bind/account/"))
+        })
+        .unwrap_or_else(|| panic!("{tripped:?}"));
+    assert_eq!(
+        str_at(ldap_trip, "/rshoney/honeytoken/value_hash"),
+        str_at(tgsrep, "/rshoney/honeytoken/value_hash"),
+        "the trip does not name the emitted token"
+    );
+    let tgs = krb_lines(&v, "TGS-REQ");
+    assert!(!tgs.is_empty());
+    assert_events_valid(&v);
+    d.farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn udp_replies_over_the_persona_limit_answer_response_too_big() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let text = std::fs::read_to_string(fixtures().join("illustrative-kerberos-service.yaml"))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .replace(
+            "udp_max_reply: { value: \"1400\" }",
+            "udp_max_reply: { value: \"300\" }",
+        );
+    let mut opts = DirOpts::kerberos();
+    opts.kerberos = Some(write_descriptor(dir.path(), "small-udp.yaml", &text));
+    let mut d = DirFarm::start(opts).await;
+    let udp = Udp::new().await;
+    let e = Etype::Aes256Sha1;
+    let reply = udp
+        .ask(d.udp(KDC), &as_req_preauth(ALICE.0, ALICE.1, e))
+        .await
+        .unwrap_or_else(|| panic!("no reply"));
+    assert_eq!(parse(&reply).error_code(), Some(52));
+    // The same request over TCP is answered.
+    let reply = krb_tcp(d.tcp(KDC), &as_req_preauth(ALICE.0, ALICE.1, e))
+        .await
+        .unwrap_or_else(|| panic!("no TCP reply"));
+    assert!(parse(&reply).error_code().is_none());
+    let v = d
+        .farm
+        .wait_for("too big", |v| {
+            krb_lines(v, "AS-REQ")
+                .iter()
+                .any(|l| l.pointer("/rshoney/line/too_big") == Some(&Value::Bool(true)))
+        })
+        .await;
+    assert_events_valid(&v);
+    d.farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kerberos_referrals_and_cross_realm_names_are_never_followed() {
+    let watch = Watch::start().await;
+    let target = watch.addr.to_string();
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let text = std::fs::read_to_string(fixtures().join("illustrative-kerberos-service.yaml"))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .replace(
+            "partner_realm: { value: PARTNER.EXAMPLE }",
+            &format!("partner_realm: {{ value: \"{target}\" }}"),
+        );
+    let mut opts = DirOpts::kerberos();
+    opts.kerberos = Some(write_descriptor(dir.path(), "watched-partner.yaml", &text));
+    let mut d = DirFarm::start(opts).await;
+    let udp = Udp::new().await;
+    let kdc = d.udp(KDC);
+    // A client of the partner realm: referred by name.
+    let mut r = as_req(ALICE.0, &[18]);
+    r.realm = target.clone();
+    let reply = udp
+        .ask(kdc, &r.encode())
+        .await
+        .unwrap_or_else(|| panic!("no reply"));
+    let err = parse(&reply).err();
+    assert_eq!(err.error_code, 68, "{err:?}");
+    // A ticket for another realm's ticket-granting service.
+    let creds = tgt(&udp, kdc, ALICE.0, ALICE.1).await;
+    let reply = udp
+        .ask(kdc, &tgs_req(&creds, name(2, &["krbtgt", &target]), &[18]))
+        .await
+        .unwrap_or_else(|| panic!("no reply"));
+    assert!(parse(&reply).error_code().is_some());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(watch.hits(), 0, "the decoy connected to a referral target");
+    assert!(of_dataset(&d.farm.event_values(), "rshoney.outbound").is_empty());
+    d.farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_kerberos_descriptors_answer_differently_on_the_wire() {
+    async fn probe(descriptor: &str) -> Vec<u8> {
+        let mut opts = DirOpts::kerberos();
+        opts.kerberos = Some(fixtures().join(descriptor));
+        let mut d = DirFarm::start(opts).await;
+        let udp = Udp::new().await;
+        let reply = udp
+            .ask(d.udp(KDC), &as_req("nobody", &[18]).encode())
+            .await
+            .unwrap_or_default();
+        d.farm.stop().await;
+        reply
+    }
+    let a = probe("illustrative-kerberos-service.yaml").await;
+    let b = probe("illustrative-kerberos-service-b.yaml").await;
+    assert!(!a.is_empty() && !b.is_empty());
+    assert_ne!(a, b);
+    assert_ne!(parse(&a).error_code(), parse(&b).error_code());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kerberos_build_checks_refuse_written_passwords_and_name_what_is_missing() {
+    let ok = check_with(DirOpts::all(), |_| {}).await;
+    assert!(ok.ok, "{ok:#?}");
+    assert_eq!(ok.decoys[0].endpoints.len(), 5, "{ok:#?}");
+
+    let r = check_with(DirOpts::kerberos(), |c| {
+        c.catalog.descriptors.remove("kerberos");
+    })
+    .await;
+    assert!(
+        !r.ok && detail(&r).contains("kerberos/illustrative-gateway"),
+        "{}",
+        detail(&r)
+    );
+
+    // A bait password written in the directory is refused.
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let text = std::fs::read_to_string(fixtures().join("illustrative-kerberos-directory.yaml"))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .replace(
+            "honeytoken_id: ht-krb-alice, password_from_auth_policy: true",
+            "honeytoken_id: ht-krb-alice, password: Written-In-Clear-1",
+        );
+    let p = write_descriptor(dir.path(), "written.yaml", &text);
+    let r = check_with(DirOpts::kerberos(), move |c| {
+        c.catalog
+            .descriptors
+            .entry("kerberos-directory".into())
+            .or_default()
+            .insert("illustrative-farm-principals".into(), p);
+    })
+    .await;
+    let dt = detail(&r);
+    assert!(!r.ok && dt.contains("password_from_auth_policy"), "{dt}");
+    assert!(
+        !dt.contains("Written-In-Clear-1"),
+        "the password is in the error: {dt}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The honey passwords never leave the account table
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn honey_passwords_never_appear_in_events_or_logs() {
+    let logs = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut d = DirFarm::start(DirOpts::all()).await;
+    let udp = Udp::new().await;
+    let kdc = d.udp(KDC);
+    // Kerberos: pre-authentication (right and wrong), AS-REP roasting, kerberoasting.
+    let creds = tgt(&udp, kdc, ALICE.0, ALICE.1).await;
+    let _ = udp
+        .ask(kdc, &as_req_preauth(ALICE.0, "wrong", Etype::Aes128Sha1))
+        .await;
+    let _ = udp.ask(kdc, &as_req(LEGACY.0, &[23, 18]).encode()).await;
+    let spn = name(2, &["backup", &format!("files01.{DNS_DOMAIN}")]);
+    let _ = udp.ask(kdc, &tgs_req(&creds, spn, &[23, 18])).await;
+    let _ = krb_tcp(
+        d.tcp(KDC),
+        &as_req_preauth(SVC_BACKUP.0, SVC_BACKUP.1, Etype::Aes256Sha1),
+    )
+    .await;
+    // LDAP: NTLM with the right password, a wrong simple bind, CLDAP.
+    let mut c = Ldap::tcp(d.tcp(LDAP)).await;
+    let mut client = NtlmClient::new(
+        SVC_BACKUP.0,
+        NETBIOS,
+        SVC_BACKUP.1,
+        ClientMode::NtlmV2,
+        NegotiateFlags(0xe208_8297),
+    );
+    let (_, ch) = c
+        .sasl("X-ILLUSTRATIVE-NTLM", Some(client.negotiate()))
+        .await;
+    let auth = client
+        .authenticate(&ch.unwrap_or_default())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (r, _) = c.sasl("X-ILLUSTRATIVE-NTLM", Some(auth)).await;
+    assert_eq!(r.code, 0);
+    assert_eq!(c.bind(&people(BOB.0), "not-bob").await.code, 49);
+    c.unbind().await;
+    let _ = udp
+        .ask(
+            d.udp(LDAP),
+            &cldap_query(3, "(objectClass=*)", &["serverPing"]),
+        )
+        .await;
+    let v = d
+        .farm
+        .wait_for("credentials", |v| credentials(v, "kerberos").len() >= 3)
+        .await;
+    d.farm.stop().await;
+    let events = all_text(&d.farm.event_values());
+    let log = logs.text();
+    for pw in HONEY_PASSWORDS {
+        assert!(!events.contains(pw), "a honey password is in the events");
+        assert!(!log.contains(pw), "a honey password is in the logs");
+    }
+    assert!(!v.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Kerberos streams: cancellation and hostile input
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_the_decoy_ends_kerberos_sessions() {
+    let mut d = DirFarm::start(DirOpts::kerberos()).await;
+    let mut s = TcpStream::connect(d.tcp(KDC))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let r = krb_tcp_on(&mut s, &as_req(ALICE.0, &[18]).encode()).await;
+    assert!(r.is_some());
+    let decoy = d.farm.fleet.decoy.to_string();
+    d.farm.node().safety().kill_decoy(&decoy, "test");
+    d.farm.node().sync_safety();
+    let mut buf = [0u8; 64];
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match s.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the KDC session survived the cancellation");
+    let v = d.farm.wait_summaries(1).await;
+    assert_eq!(
+        str_at(summaries(&v)[0], "/rshoney/connection/close_reason"),
+        Some("cancelled")
+    );
+    d.farm.stop().await;
+}

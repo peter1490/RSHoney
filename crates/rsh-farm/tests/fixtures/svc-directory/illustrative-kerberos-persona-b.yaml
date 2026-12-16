@@ -1,0 +1,197 @@
+# UNVERIFIED — not captured from a reference system
+# Derived for the farm's svc-directory tests from rsh-proto-kerberos/tests/fixtures/illustrative-persona-b.yaml:
+# the realm is a placeholder the service descriptor fills per decoy. Everything else is that invented persona.
+# Illustrative persona "B" for tests: invented values under a reserved example domain. It
+# differs from persona A on purpose (unknown names indistinguishable, other encodings, other
+# error layout, pacing, a rate-limit answer) and describes no real product.
+realm:
+  name: "{{realm}}"
+  accepted: []
+  case_insensitive: false
+encoding:
+  string_tag: 27
+  time_precision: seconds
+  susec: zero
+  enc_as_rep_part_tag: 25
+  ticket_kvno: true
+  as_rep_enc_part_kvno: false
+  tgs_rep_enc_part_kvno: false
+served: { as_req: true, tgs_req: true, kpasswd: false }
+decoding:
+  limits: { max_depth: 24, max_elements: 128, max_string_octets: 512, max_octet_string: 32768, max_length_octets: 3 }
+  tolerances:
+    non_minimal_length: reject
+    indefinite_length: reject
+    non_minimal_integer: accept
+    string_tag: reject
+    time_format: accept
+    short_bit_string: accept
+    unknown_field: accept
+    field_order: reject
+    trailing_bytes: accept
+    negative_unsigned: accept
+    bad_pvno: reject
+    msg_type_mismatch: reject
+    empty_sequence: accept
+    boolean_encoding: accept
+encryption:
+  supported: [20, 19, 18, 17]
+  reply_etype: client
+  session_etype: server
+  ticket_etype: service_strongest
+names:
+  case_insensitive: false
+  enterprise_names: false
+  service_by_account_name: false
+  unknown_client: indistinguishable
+  phantom: { etypes: [18, 17], iterations: 4096 }
+  reply_cname: as_requested
+  krbtgt_name_type: 2
+clock_skew_secs: 300
+as_exchange:
+  state_check: after_preauth
+  unsupported_preauth: preauth_required
+  service_tickets: true
+  reply_padata: []
+tickets:
+  tgt_lifetime_secs: 86400
+  service_lifetime_secs: 28800
+  max_renew_secs: 0
+  tgt_flags: { always: [9], on_request: [1, 3], on_preauth: [10], on_canonicalize: [] }
+  service_flags: { always: [], on_request: [1], on_preauth: [10], on_canonicalize: [] }
+  starttime: false
+  caddr: true
+  authorization_data:
+    - { ad_type: 1, hex: "3000" }
+  transited_type: 1
+  transited_hex: ""
+  last_req: []
+  key_expiration: !after_secs 31536000
+tgs_exchange:
+  renew: refuse
+  forward: refuse
+  require_checksum: false
+  accept_unverifiable_checksum: true
+  reply_padata: []
+errors:
+  layout: { echo_ctime: true, crealm: false, cname: false, sname: krbtgt, realm: request }
+  outcomes:
+    client_unknown:
+      code: 6
+    server_unknown:
+      code: 7
+    preauth_required:
+      code: 25
+      e_data:
+        kind: method_data
+        entries:
+          - { kind: empty, pa_type: 136 }
+          - { kind: etype_info2, pa_type: 19, etypes: client_order, salt: always, s2kparams: always, omit_if_empty: true }
+          - { kind: empty, pa_type: 2 }
+          - { kind: empty, pa_type: 133 }
+    preauth_failed:
+      code: 24
+    client_disabled:
+      code: 18
+    client_locked:
+      code: 18
+    client_expired:
+      code: 1
+    password_expired:
+      code: 23
+    clock_skew:
+      code: 37
+    never_valid:
+      code: 11
+    wrong_realm:
+      code: 68
+      e_data: { kind: raw, hex: "3000" }
+    wrong_realm_referral:
+      code: 68
+    policy:
+      code: 12
+    bad_option:
+      code: 13
+    etype_unsupported:
+      code: 14
+    padata_unsupported:
+      code: 16
+    malformed:
+      code: 60
+    bad_pvno:
+      code: 3
+    msg_type_unsupported:
+      code: 40
+    response_too_big:
+      code: 52
+    rate_limited:
+      code: 60
+    request_too_large:
+      code: 61
+      action: reply_close
+    length_high_bit:
+      code: 61
+      action: close
+    service_not_served:
+      code: 60
+      action: silence
+    client_without_key:
+      code: 9
+    service_without_key:
+      code: 9
+    service_disabled:
+      code: 18
+    ticket_invalid:
+      code: 31
+      e_data:
+        kind: typed_data
+        entries:
+          - { data_type: 1, hex: "00" }
+    ticket_expired:
+      code: 32
+    ticket_not_tgt:
+      code: 41
+    authenticator_invalid:
+      code: 31
+    client_mismatch:
+      code: 36
+    checksum_invalid:
+      code: 31
+    checksum_unsupported:
+      code: 15
+    renew_refused:
+      code: 13
+    validate_refused:
+      code: 13
+    forward_refused:
+      code: 13
+    s4u_refused:
+      code: 16
+    delegation_refused:
+      code: 13
+    user_to_user_refused:
+      code: 13
+    cross_realm_refused:
+      code: 7
+transport:
+  stream: { max_request_bytes: 16384, idle_timeout_ms: 10000, max_session_ms: 60000, max_requests: 8, close_after_reply: false }
+  datagram:
+    max_request_bytes: 4096
+    max_reply_bytes: 1400
+    max_amplification_percent: 300
+    rate:
+      per_source: { burst: 5, per_second: 1 }
+      global: { burst: 50, per_second: 20 }
+      max_sources: 1024
+      over_budget: error
+pacing:
+  success: { min_ms: 5, max_ms: 20 }
+  error: { min_ms: 5, max_ms: 20 }
+  outcomes:
+    preauth_failed: { min_ms: 50, max_ms: 80 }
+kpasswd:
+  reply_version: 1
+  error_code: 60
+  error_framing: bare
+  malformed: { code: 1, text: "" }
+  auth_error: { code: 3, text: "" }

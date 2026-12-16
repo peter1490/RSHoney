@@ -1,0 +1,28 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative LDAP service descriptor for the farm's svc-directory tests: the invented
+# "alpha" persona over the invented directory, both filled from the decoy's facts.
+persona: illustrative-farm-dc-alpha
+directory: illustrative-farm-directory
+shapes: illustrative-heuristic-shapes
+facts:
+  base_dn: { derived: { from: host.dns_domain, transform: dn_lower } }
+  first_label: { derived: { from: host.dns_domain, transform: first_label } }
+  dns_domain: { decoy_fact: host.dns_domain }
+  netbios: { decoy_fact: host.netbios_domain }
+  host_fqdn: { decoy_fact: host.fqdn }
+  host_short: { decoy_fact: host.hostname }
+  domain_id: { kept: { octets: 16 } }
+tls: { tls_persona: illustrative-modern, certificate: ldap }
+ntlm_persona: illustrative-domain-member
+accounts:
+  dn_attribute: uid
+  domains:
+    "{{netbios}}": "{{netbios}}"
+    "{{dns_domain}}": "{{netbios}}"
+  # Passwords planted as Kerberos roasting bait (illustrative-kerberos-directory.yaml).
+  tokens:
+    svc-backup: ht-krb-spn-backup
+    legacy.scanner: ht-krb-asrep-legacy
+basis: synthetic
+node:
+  events: { window_ms: 60000, max_sources: 1024, max_kinds_per_source: 32, burst: 200, per_sec: 50 }

@@ -1,0 +1,14 @@
+# UNVERIFIED — not captured from a reference system.
+# A second illustrative Kerberos service descriptor: the invented KDC persona "B" over the
+# same principals. Used to show that what a client sees comes from the descriptor.
+persona: illustrative-farm-kdc-b
+directory: illustrative-farm-principals
+facts:
+  realm: { derived: { from: host.dns_domain, transform: upper } }
+  dns_domain: { decoy_fact: host.dns_domain }
+  netbios: { decoy_fact: host.netbios_domain }
+  netbios_host: { decoy_fact: host.netbios_name }
+  host_fqdn: { decoy_fact: host.fqdn }
+accounts:
+  domains:
+    "{{realm}}": "{{netbios}}"
