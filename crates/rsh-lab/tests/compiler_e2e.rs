@@ -182,6 +182,16 @@ async fn faithful_round_trip_passes_the_gate() {
         b.report.residuals_us
     );
     assert!(!root.join("replica-captures").join(".warmup").exists());
+    // Every timing class whose answers were paired reports its residual.
+    assert!(!b.report.residuals_by_class_us.is_empty());
+    assert!(
+        b.report
+            .residuals_by_class_us
+            .values()
+            .all(|(n, m)| *n > 0 && m.abs() < 20_000),
+        "{:?}",
+        b.report.residuals_by_class_us
+    );
 }
 
 const FAMILY: &str = r#"  - id: doc-alpha

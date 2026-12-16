@@ -435,7 +435,7 @@ an earlier request) but cannot be compiled to a proven flow.
 `rsh-lab build` loads the bundle with `Bundle::load_dir`, serves it with the real `Runtime`
 behind the real rsh-http engine on `127.0.0.1:0`, replays each corpus with the capture rig,
 then runs the differ and the gate per set.
-`{schema, bundle, bundle_digest, replica, floor_us, floors_us, floor_corrections_us, residuals_us, sets: [{set, captures, rep_captures, probes, byte_parity, timing, verdict, components}], probes: [{set, probe, tier, compiled, first_difference?}], skipped, not_measured, answers, misses, verdict}`.
+`{schema, bundle, bundle_digest, replica, floor_us, floors_us, floor_corrections_us, residuals_us, residuals_by_class_us: {<class>: [answers, median µs]}, sets: [{set, captures, rep_captures, probes, byte_parity, timing, verdict, components}], probes: [{set, probe, tier, compiled, first_difference?}], skipped, not_measured, answers, misses, verdict}`.
 `tier` is `exact`, `parametric`, `class` or `failed`; `first_difference` is the differ's first
 finding. Each repetition is a capture of its own (`rep_captures`), preceded by a floor
 calibration through the capture rig itself: 32 runs of a one-request probe against the replica
@@ -450,7 +450,9 @@ first-byte time the rig measured on that connection. `first byte − target + fl
 the floor that answer had; each repetition uses the median of these samples over the warm-up
 and the earlier repetitions. The warm-up repetition (captured and discarded) runs on the rig
 floor. `floor_corrections_us` is, per repetition, the floor in use minus the rig floor;
-`residuals_us` the median `first byte − target` (0: the replica met its targets). The floor
+`residuals_us` the median `first byte − target` (0: the replica met its targets), and
+`residuals_by_class_us` the same per timing class over all repetitions: a class far from 0 is
+one whose answers cost the replica more or less than the floor. The floor
 uses only the replica's own targets and measurements, never the reference's. Non-TCP probes are listed in `skipped`. `tools`,
 `fingerprints`, `detectors` and `consistency` are `not_measured` and waived for this gate.
 

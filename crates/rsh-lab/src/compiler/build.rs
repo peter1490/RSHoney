@@ -123,6 +123,11 @@ pub struct BuildReport {
     /// answer) (µs): how closely the replica met its targets; 0 is exact.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub residuals_us: Vec<i64>,
+    /// Per timing class (the differ's route class), over every repetition: number of answers
+    /// paired and the median of (first byte − target delay) (µs). A class far from 0 is one
+    /// whose answers cost the replica more or less than the floor.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub residuals_by_class_us: BTreeMap<String, (usize, i64)>,
     pub sets: Vec<SetOutcome>,
     pub probes: Vec<ProbeOutcome>,
     /// Probes not replayed (non-TCP transports): not measured.
@@ -247,6 +252,7 @@ pub async fn build(
     let mut floors: Vec<u64> = Vec::new();
     let mut corrections: Vec<i64> = Vec::new();
     let mut residuals: Vec<i64> = Vec::new();
+    let mut by_class: BTreeMap<String, Vec<i64>> = BTreeMap::new();
     let mut probes_out = Vec::new();
     let mut skipped = Vec::new();
     let mut diffs = Vec::new();
@@ -322,12 +328,18 @@ pub async fn build(
                 opts.captures_out.as_path()
             };
             let dir = capture(&set, &target, &copts, env.clone(), root).await?;
-            let res = answer_residuals(&dir, &rep.take_delays())?;
+            let paired = answer_residuals(&dir, &rep.take_delays())?;
+            let res: Vec<i64> = paired.iter().map(|(_, r)| *r).collect();
             // Floor each answer actually had: its residual plus the floor in use.
             insitu.extend(res.iter().map(|r| r.saturating_add(used_us)));
             if warmup {
                 let _ = std::fs::remove_dir_all(&warmup_root);
                 continue;
+            }
+            for (probe, r) in &paired {
+                if let Some(p) = an.probes.iter().find(|p| &p.probe == probe) {
+                    by_class.entry(p.route_class.clone()).or_default().push(*r);
+                }
             }
             floors.push(u64::try_from(f_us).unwrap_or(0));
             corrections.push(corr);
@@ -425,6 +437,10 @@ pub async fn build(
             floors_us: floors,
             floor_corrections_us: corrections,
             residuals_us: residuals,
+            residuals_by_class_us: by_class
+                .iter()
+                .map(|(c, v)| (c.clone(), (v.len(), median_i64(v).unwrap_or(0))))
+                .collect(),
             sets,
             probes: probes_out,
             skipped,
@@ -449,11 +465,12 @@ fn median_i64(v: &[i64]) -> Option<i64> {
 const MAX_RESIDUALS: usize = 1 << 20;
 
 /// For every run of the capture in `dir` whose client address has a noted target delay: the
-/// first byte time the rig measured for its first answered `recv` step minus that target (µs).
+/// probe, and the first byte time the rig measured for its first answered `recv` step minus
+/// that target (µs).
 fn answer_residuals(
     dir: &Path,
     delays: &std::collections::HashMap<std::net::SocketAddr, u64>,
-) -> Result<Vec<i64>, CompileError> {
+) -> Result<Vec<(String, i64)>, CompileError> {
     let caps = Captures::load(&[dir.to_path_buf()])?;
     let mut out = Vec::new();
     for r in &caps.runs {
@@ -480,7 +497,7 @@ fn answer_residuals(
         };
         let m = i64::try_from(measured).unwrap_or(i64::MAX);
         let t = i64::try_from(*target).unwrap_or(i64::MAX);
-        out.push(m.saturating_sub(t));
+        out.push((r.run.probe.clone(), m.saturating_sub(t)));
     }
     Ok(out)
 }
@@ -582,6 +599,18 @@ pub fn markdown(r: &BuildReport) -> String {
             "Floor in use minus rig floor (the floor in use is the median floor the replica's own answers showed in the warm-up and earlier repetitions) (µs): {}.\n\nMedian of first byte measured minus target delay, per repetition (µs): {}.\n\n",
             join(&r.floor_corrections_us),
             join(&r.residuals_us)
+        ));
+    }
+    if !r.residuals_by_class_us.is_empty() {
+        let mut v: Vec<(&String, &(usize, i64))> = r.residuals_by_class_us.iter().collect();
+        v.sort_by_key(|(c, (_, m))| (std::cmp::Reverse(m.unsigned_abs()), (*c).clone()));
+        s.push_str(&format!(
+            "Timing classes furthest from their targets (answers, median first byte − target, µs): {}.\n\n",
+            v.iter()
+                .take(10)
+                .map(|(c, (n, m))| format!("{c} ({n}, {m})"))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     for set in &r.sets {
