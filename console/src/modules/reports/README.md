@@ -18,8 +18,9 @@ by the output digest (attachment, never opened). None declares `approval_require
 
 ## Links in
 
-`reportPaths` (`paths.ts`): `list`, `schedules`, `report(id)`, `schedule(id)`,
-`newFor(kind, subject?)` (an exploit or actor page: "Produce a report").
+Links (`src/app/paths.ts`): `paths.reports`, `reportSchedules`, `report(id)`, `reportSchedule(id)`,
+`newReport(kind, subject?)` (an exploit or actor page: "Produce a report"); `parseNewKind` and
+`parseSubject` (`catalog.ts`) read them back.
 
 ## Illustrative (mock)
 

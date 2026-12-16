@@ -23,7 +23,6 @@ import {
   type ListSpec,
   type MockContext,
 } from '@/api/mock/kit';
-import type { MockSession } from '@/api/mock/world';
 import type * as S from '@/api/schemas';
 import { parseQuery } from '@/lib/query';
 import {
@@ -137,64 +136,16 @@ const ALERT_SPEC: ListSpec<S.AlertView> = {
   id: (a) => a.id,
 };
 
-interface AlertSeed {
-  session: MockSession;
-  rule: string;
-  severity: S.Severity;
-  title: string;
-}
-
+/**
+ * The world's alerts (`World.alerts`: raised on sessions and on honeytoken trips, the identifiers
+ * case items and token trips name), with a triage state by position and the case that holds each.
+ */
 function seedAlerts(ctx: MockContext, suppressionId: string): Map<string, S.AlertView> {
-  const rng = ctx.rng('detection:alerts');
-  const sessions = ctx.world.sessions.filter((s) => !s.hostile);
-  const host = (s: MockSession) => ctx.world.decoy(s.summary.decoy_id ?? '')?.host ?? 'a decoy';
-  const seeds: AlertSeed[] = [];
-  for (const s of sessions.filter((x) => x.exposure === 'internal').slice(0, 6))
-    seeds.push({
-      session: s,
-      rule: 'internal-decoy-interaction',
-      severity: 'critical',
-      title: `Internal decoy ${host(s)} touched from ${s.summary.source_ip ?? 'an unknown source'}`,
-    });
-  for (const s of sessions
-    .filter((x) => x.exposure !== 'internal' && (x.summary.vulns ?? []).length > 0)
-    .slice(0, 18))
-    seeds.push({
-      session: s,
-      rule: 'exploit-on-product-we-run',
-      severity:
-        s.summary.severity === 'critical' || s.summary.severity === 'high' ? 'high' : 'medium',
-      title: `${s.summary.vulns?.[0] ?? 'Exploit'} attempt on ${host(s)}`,
-    });
-  for (const s of sessions.filter((x) => x.summary.credential_count > 3).slice(0, 8))
-    seeds.push({
-      session: s,
-      rule: 'credential-attack-real-users',
-      severity: 'medium',
-      title: `Credential attack (${s.summary.credential_count} attempts) on ${host(s)}`,
-    });
-  for (const s of sessions.filter((x) => x.summary.source_class === 'research_scanner').slice(0, 4))
-    seeds.push({
-      session: s,
-      rule: 'commodity-scanning',
-      severity: 'informational',
-      title: `Scanning from ${s.summary.source_ip ?? 'a known scanner'}`,
-    });
-  const hostile = ctx.world.session(ctx.world.hostileSessionIds[0] ?? '');
-  if (hostile)
-    seeds.push({
-      session: hostile,
-      rule: 'suspicious-user-agent',
-      severity: 'high',
-      title: `Suspicious request: ${HOSTILE.markup}`,
-    });
-
   const reasons: S.CloseReason[] = ['true_positive', 'false_positive', 'benign', 'duplicate'];
   const alerts = new Map<string, S.AlertView>();
-  seeds.forEach((seed, i) => {
-    const s = seed.session.summary;
-    const raised = Math.min(ctx.now - MIN, seed.session.startedMs + MIN);
-    const id = typedId(rng, 'alr');
+  ctx.world.alerts.forEach((seed, i) => {
+    const raised = seed.raisedMs;
+    const id = seed.id;
     const state = i % 6 === 4 ? 'acknowledged' : i % 6 === 5 ? 'closed' : 'open';
     const base: S.AlertView = {
       id,
@@ -203,10 +154,10 @@ function seedAlerts(ctx: MockContext, suppressionId: string): Map<string, S.Aler
       status: state,
       rule: seed.rule,
       raised_at: iso(raised),
-      sessions: [s.id],
-      decoy_id: s.decoy_id ?? null,
-      source_ip: s.source_ip ?? null,
-      actor_id: s.actor_id ?? null,
+      sessions: seed.sessionId ? [seed.sessionId] : [],
+      decoy_id: seed.decoyId,
+      source_ip: seed.sourceIp,
+      actor_id: seed.actorId,
       revision: 1,
       etag: etagFor(id, 1),
     };
@@ -221,7 +172,7 @@ function seedAlerts(ctx: MockContext, suppressionId: string): Map<string, S.Aler
       base.close_reason = reasons[i % reasons.length] ?? 'benign';
       base.close_comment = 'Reviewed in the morning triage.';
     }
-    if (i % 6 === 4 && i % 12 === 4) base.case_id = typedId(rng, 'cas');
+    if (seed.caseId) base.case_id = seed.caseId;
     if (seed.rule === 'commodity-scanning') base.suppressed_by = suppressionId;
     alerts.set(id, base);
   });

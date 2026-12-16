@@ -10,15 +10,17 @@ import {
   EmptyState,
   ErrorState,
   Field,
+  FieldErrors,
+  LoadMore,
   Page,
   PageHeader,
   Select,
+  type TabItem,
   TabPanel,
   Tabs,
-  TextInput,
   Textarea,
+  TextInput,
   useToast,
-  type TabItem,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
 import { useTimeRange } from '@/app/time';
@@ -27,18 +29,10 @@ import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchPa
 import { quoteValue } from '@/lib/query';
 import { APPROVAL_KINDS, APPROVAL_STATUSES } from './catalog';
 import { useApprovals, useCreateApproval } from './data';
-import { approvalPath } from './paths';
-import {
-  AdminNav,
-  ApprovalStatusBadge,
-  APPROVAL_STATUS_LABEL,
-  FieldErrors,
-  Gate,
-  LoadMore,
-  Mono,
-  kindLabel,
-  styles,
-} from './ui';
+import { AdminNav, ApprovalStatusBadge, APPROVAL_STATUS_LABEL, Mono, styles } from './ui';
+import { paths } from '@/app/paths';
+import { Gate } from '@/components/access';
+import { approvalKindLabel } from '@/components/approval';
 
 export type InboxView = 'awaiting' | 'mine' | 'all';
 const VIEWS: readonly InboxView[] = ['awaiting', 'mine', 'all'];
@@ -74,7 +68,7 @@ function columns(now: number): ColumnDef<ApprovalView>[] {
     {
       id: 'kind',
       header: 'Change',
-      value: (a) => kindLabel(a.kind),
+      value: (a) => approvalKindLabel(a.kind),
       width: 220,
     },
     { id: 'summary', header: 'Summary', value: (a) => a.summary, width: 320 },
@@ -189,7 +183,7 @@ export function ApprovalsPage() {
                   onChange={(v) => set({ kind: v || null })}
                   options={[
                     { value: '', label: 'Any kind' },
-                    ...APPROVAL_KINDS.map((k) => ({ value: k, label: kindLabel(k) })),
+                    ...APPROVAL_KINDS.map((k) => ({ value: k, label: approvalKindLabel(k) })),
                   ]}
                 />
               </Field>
@@ -212,7 +206,7 @@ export function ApprovalsPage() {
                   stateKey="ap"
                   defaultSort={{ id: 'requested_at', desc: true }}
                   loading={list.isPending}
-                  onRowActivate={(a) => navigate(approvalPath(a.id))}
+                  onRowActivate={(a) => navigate(paths.approval(a.id))}
                   rowTone={(a) => (a.effective_status === 'failed' ? 'danger' : null)}
                   height={420}
                   exportName="approvals"
@@ -225,11 +219,10 @@ export function ApprovalsPage() {
                   }
                 />
                 <LoadMore
-                  loaded={list.rows.length}
-                  total={list.total}
-                  hasNextPage={list.hasNextPage}
-                  isFetchingNextPage={list.isFetchingNextPage}
-                  onMore={() => void list.fetchNextPage()}
+                  count={{ loaded: list.rows.length, total: list.total }}
+                  hasNext={list.hasNextPage}
+                  loading={list.isFetchingNextPage}
+                  onLoad={() => void list.fetchNextPage()}
                 />
               </>
             )}
@@ -239,7 +232,7 @@ export function ApprovalsPage() {
       {creating && (
         <NewApprovalDialog
           onClose={() => setCreating(false)}
-          onCreated={(id) => navigate(approvalPath(id))}
+          onCreated={(id) => navigate(paths.approval(id))}
         />
       )}
     </Page>
@@ -338,7 +331,7 @@ function NewApprovalDialog({
           <Select
             value={kind}
             onChange={(v) => setKind(v)}
-            options={APPROVAL_KINDS.map((k) => ({ value: k, label: kindLabel(k) }))}
+            options={APPROVAL_KINDS.map((k) => ({ value: k, label: approvalKindLabel(k) }))}
           />
         </Field>
         <Field label="Object identifier" hint="A decoy (dcy_…) or a kill switch (ksw_…).">

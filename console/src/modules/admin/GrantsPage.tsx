@@ -9,18 +9,23 @@ import { useOperationAccess, usePermission } from '@/auth';
 import {
   Button,
   Card,
+  ConfirmDialog,
+  describeError,
   Dialog,
   EmptyState,
   ErrorState,
   Field,
+  FieldErrors,
+  KeyValues,
+  LoadMore,
   Page,
   PageHeader,
   Select,
   SkeletonText,
-  TextInput,
   Textarea,
-  describeError,
+  TextInput,
   useToast,
+  When,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
 import { useTimeRange } from '@/app/time';
@@ -28,19 +33,9 @@ import { formatRelative, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { quoteValue } from '@/lib/query';
 import { useCreateGrant, useGrant, useGrants, useRevokeGrant } from './data';
-import { adminPaths } from './paths';
-import {
-  AdminNav,
-  ConfirmDialog,
-  CredentialStateBadge,
-  Facts,
-  FieldErrors,
-  Gate,
-  LoadMore,
-  Mono,
-  When,
-  styles,
-} from './ui';
+import { AdminNav, CredentialStateBadge, Mono, styles } from './ui';
+import { paths } from '@/app/paths';
+import { Gate } from '@/components/access';
 
 /** Permissions some role holds only through a named grant (the only ones grants can open). */
 export const GRANTABLE: readonly Permission[] = ROLE_MATRIX.filter((row) =>
@@ -93,7 +88,7 @@ export function GrantsPage() {
       <PageHeader
         title="Named grants"
         description="A grant lets one person use a permission their roles hold only by grant, until it expires. Nobody grants themselves; every use is audited."
-        breadcrumbs={[{ label: 'Administration', to: adminPaths.home }, { label: 'Named grants' }]}
+        breadcrumbs={[{ label: 'Administration', to: paths.admin }, { label: 'Named grants' }]}
         actions={
           <Button
             icon={<UserPlus size={14} aria-hidden="true" />}
@@ -134,17 +129,16 @@ export function GrantsPage() {
                 stateKey="grants"
                 defaultSort={{ id: 'expires_at', desc: true }}
                 loading={list.isPending}
-                onRowActivate={(g) => navigate(adminPaths.grant(g.id))}
+                onRowActivate={(g) => navigate(paths.grant(g.id))}
                 height={360}
                 exportName="named-grants"
                 emptyState={<EmptyState compact title="No grants" />}
               />
               <LoadMore
-                loaded={list.rows.length}
-                total={list.total}
-                hasNextPage={list.hasNextPage}
-                isFetchingNextPage={list.isFetchingNextPage}
-                onMore={() => void list.fetchNextPage()}
+                count={{ loaded: list.rows.length, total: list.total }}
+                hasNext={list.hasNextPage}
+                loading={list.isFetchingNextPage}
+                onLoad={() => void list.fetchNextPage()}
               />
             </>
           )}
@@ -153,7 +147,7 @@ export function GrantsPage() {
       {creating && (
         <CreateGrantDialog
           onClose={() => setCreating(false)}
-          onCreated={(id) => navigate(adminPaths.grant(id))}
+          onCreated={(id) => navigate(paths.grant(id))}
         />
       )}
     </Page>
@@ -339,8 +333,8 @@ function GrantBody({ id }: { id: string }) {
         meta={<CredentialStateBadge state={g.state} />}
         description={g.reason}
         breadcrumbs={[
-          { label: 'Administration', to: adminPaths.home },
-          { label: 'Named grants', to: adminPaths.grants },
+          { label: 'Administration', to: paths.admin },
+          { label: 'Named grants', to: paths.grants },
           { label: g.id },
         ]}
         actions={
@@ -356,7 +350,7 @@ function GrantBody({ id }: { id: string }) {
       />
       <AdminNav />
       <Card title="Grant">
-        <Facts
+        <KeyValues
           items={[
             ['Who', g.principal],
             ['Permission', `${g.permission}: ${PERMISSION_LABEL[g.permission]}`],
@@ -372,7 +366,7 @@ function GrantBody({ id }: { id: string }) {
       </Card>
       {audit.allowed && (
         <p className={styles.muted}>
-          <Link to={adminPaths.auditQuery(`grant:${quoteValue(g.id)}`)}>Uses of this grant</Link>
+          <Link to={paths.auditQuery(`grant:${quoteValue(g.id)}`)}>Uses of this grant</Link>
         </p>
       )}
       {confirm && (

@@ -1,18 +1,20 @@
 import { useState } from 'react';
 import type { AllowCategory, AllowKind, HashAlgorithm } from '@/api/schemas';
 import {
+  Banner,
   Button,
+  describeError,
   Dialog,
   Field,
   Select,
-  TextInput,
   Textarea,
-  describeError,
+  TextInput,
   useToast,
 } from '@/components';
 import { useCreateAllowEntry } from './data';
-import { ALLOW_CATEGORY_LABEL, ALLOW_KIND_LABEL, Banner, fieldErrorsOf } from './ui';
+import { ALLOW_CATEGORY_LABEL, ALLOW_KIND_LABEL } from './ui';
 import styles from './sharing.module.css';
+import { fieldErrorsOf } from '@/api';
 
 const CATEGORIES: readonly AllowCategory[] = [
   'research_scanner',

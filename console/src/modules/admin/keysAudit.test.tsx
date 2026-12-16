@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { HOSTILE } from '@/api/mock';
 import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
-import { adminPaths } from './paths';
+import { paths } from '@/app/paths';
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -17,7 +17,7 @@ async function keyNamed(runtime: TestRuntime, name: string) {
 describe('API keys', () => {
   it('lists keys, keeps the search in the URL and renders hostile names as text', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: adminPaths.apiKeys, roles: ['admin'] });
+    const { router } = renderApp({ path: paths.apiKeys, roles: ['admin'] });
     const grid = await screen.findByRole('grid', { name: 'API keys' });
     await waitFor(() => expect(within(grid).getByText('soar-enrichment')).toBeInTheDocument());
     expect(within(grid).getByText(HOSTILE.markup)).toBeInTheDocument();
@@ -32,7 +32,7 @@ describe('API keys', () => {
 
   it('shows the token once and never puts it in the query cache', async () => {
     const user = userEvent.setup();
-    const { queryClient } = renderApp({ path: adminPaths.apiKeys, roles: ['admin'] });
+    const { queryClient } = renderApp({ path: paths.apiKeys, roles: ['admin'] });
     await user.click(await screen.findByRole('button', { name: 'Create key' }));
     const dialog = screen.getByRole('dialog', { name: 'Create an API key' });
     await user.type(within(dialog).getByRole('textbox', { name: /Name/ }), 'pipeline-test');
@@ -63,7 +63,7 @@ describe('API keys', () => {
 
   it('shows the refusal for an expiry beyond the policy', async () => {
     const user = userEvent.setup();
-    renderApp({ path: adminPaths.apiKeys, roles: ['admin'] });
+    renderApp({ path: paths.apiKeys, roles: ['admin'] });
     await user.click(await screen.findByRole('button', { name: 'Create key' }));
     const dialog = screen.getByRole('dialog', { name: 'Create an API key' });
     await user.type(within(dialog).getByRole('textbox', { name: /Name/ }), 'too-long');
@@ -78,7 +78,7 @@ describe('API keys', () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['admin'] });
     const soar = await keyNamed(runtime, 'soar-enrichment');
-    renderApp({ path: adminPaths.apiKey(soar.id), runtime });
+    renderApp({ path: paths.apiKey(soar.id), runtime });
     expect(await screen.findByRole('heading', { name: 'soar-enrichment' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Revoke' }));
     const dialog = screen.getByRole('dialog', { name: 'Revoke this key?' });
@@ -97,7 +97,7 @@ describe('API keys', () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['admin'] });
     const siem = await keyNamed(runtime, 'siem-pull');
-    renderApp({ path: adminPaths.apiKey(siem.id), runtime });
+    renderApp({ path: paths.apiKey(siem.id), runtime });
     expect(await screen.findByRole('heading', { name: 'siem-pull' })).toBeInTheDocument();
     // Someone else revokes it meanwhile.
     await runtime.transport.call('revokeApiKey', { path: { id: siem.id }, ifMatch: siem.etag });
@@ -115,7 +115,7 @@ describe('API keys', () => {
   });
 
   it('disables key creation for a role without the permission, with the reason', async () => {
-    renderApp({ path: adminPaths.apiKeys, roles: ['auditor'] });
+    renderApp({ path: paths.apiKeys, roles: ['auditor'] });
     expect(await screen.findByText('Not available with your roles')).toBeInTheDocument();
     const create = screen.getByRole('button', { name: 'Create key' });
     expect(create).toBeDisabled();
@@ -126,7 +126,7 @@ describe('API keys', () => {
 describe('Audit log', () => {
   it('filters by outcome and query in the URL and renders hostile values as text', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: `${adminPaths.audit}?range=7d`, roles: ['auditor'] });
+    const { router } = renderApp({ path: `${paths.auditLog}?range=7d`, roles: ['auditor'] });
     const grid = await screen.findByRole('grid', { name: 'Audit records' });
     await waitFor(() => expect(within(grid).getAllByRole('row').length).toBeGreaterThan(2));
     expect(within(grid).getAllByText(new RegExp(escape(HOSTILE.markup))).length).toBeGreaterThan(0);
@@ -150,7 +150,7 @@ describe('Audit log', () => {
     const fetchFile = vi.spyOn(runtime.transport, 'fetchFile');
     vi.spyOn(URL, 'createObjectURL').mockImplementation(() => 'blob:mock');
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
-    renderApp({ path: `${adminPaths.audit}?outcome=denied`, runtime });
+    renderApp({ path: `${paths.auditLog}?outcome=denied`, runtime });
     await screen.findByRole('grid', { name: 'Audit records' });
     await user.click(screen.getByRole('button', { name: 'Export' }));
     await user.click(screen.getByRole('menuitem', { name: 'CSV' }));
@@ -165,7 +165,7 @@ describe('Audit log', () => {
     const list = await runtime.transport.call('listAuditRecords', { query: { limit: 5 } });
     const r = list.body.items[0];
     if (!r) throw new Error('no audit record');
-    renderApp({ path: adminPaths.auditRecord(r.id), runtime });
+    renderApp({ path: paths.auditRecord(r.id), runtime });
     expect(
       await screen.findByRole('heading', { name: `Audit record ${r.seq}` }),
     ).toBeInTheDocument();
@@ -176,7 +176,7 @@ describe('Audit log', () => {
   });
 
   it('is not available to a role without audit access', async () => {
-    renderApp({ path: adminPaths.audit, roles: ['viewer'] });
+    renderApp({ path: paths.auditLog, roles: ['viewer'] });
     expect(await screen.findByText(/Not available (with|for) your roles/)).toBeInTheDocument();
     expect(screen.queryByRole('grid', { name: 'Audit records' })).toBeNull();
   });

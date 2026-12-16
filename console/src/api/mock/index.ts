@@ -24,6 +24,7 @@ export type { MockModule, MockTransport, MockTransportOptions } from './mockTran
 export { MOCK_TRANSPORT_MARKER, createMockTransportFrom, whoAmIFor } from './mockTransport';
 export { createWorld, type World, type WorldOptions } from './world';
 export { HOSTILE, HOSTILE_VALUES } from './hostile';
+export { illustrativeDocument, serveObject, type MockObject, type MockObjects } from './objects';
 
 const found = import.meta.glob<ModuleMockFactory>('../../modules/*/mock.ts', {
   eager: true,

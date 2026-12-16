@@ -39,8 +39,8 @@ import {
   type ListArgs,
 } from './data';
 import { MissDetail } from './MissDetail';
-import { profilePaths, type StudioView } from './paths';
 import styles from './profiles.module.css';
+import { paths, type StudioView } from '@/app/paths';
 
 const VIEWS: { id: StudioView; label: string }[] = [
   { id: 'registry', label: 'Registry' },
@@ -84,7 +84,7 @@ export const PROFILE_COLUMNS: readonly ColumnDef<S.ProfileSummary>[] = [
     header: 'Profile',
     value: (p) => p.name,
     cell: (p) => (
-      <Link to={profilePaths.profile(p.name)} className="mono">
+      <Link to={paths.profile(p.name)} className="mono">
         {p.name}
       </Link>
     ),
@@ -189,7 +189,7 @@ function RegistryView() {
             manualSort
             loading={list.isPending}
             onRowActivate={(p) =>
-              navigate(withGlobalParams(profilePaths.profile(p.name), location.search))
+              navigate(withGlobalParams(paths.profile(p.name), location.search))
             }
             rowTone={(p) =>
               p.versions.some((v) => v.signature === 'rejected' || v.digest_matches === false)

@@ -24,21 +24,21 @@ lucide-react. Dev dependencies add Ajv (JSON Schema validation of the mock, neve
 
 ## Layout
 
-| Path                 | What                                                                                                                                                                                |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/api/generated/` | Generated from the contract (committed): schema types, operation types, the `OPERATIONS` table, role matrix, `contract.json` for validation                                         |
-| `src/api/`           | `ApiError`, the transport interface, the HTTP transport, TanStack Query hooks, access decisions, downloads, secrets, session-expiry signal                                          |
-| `src/api/mock/`      | Mock transport (same interface, contract-validated), the seeded world, hostile fixtures, `system` handlers; module handlers live in `src/modules/<id>/mock.ts`                      |
-| `src/app/`           | Shell (sidebar, top bar, global search, time-range picker, user menu), routes built from module folders, runtime selection, sign-in and status pages, `paths.ts` (every URL)        |
-| `src/auth/`          | `AuthProvider` (`whoAmI`, `usePermission`, `useOperationAccess`), OIDC PKCE adapter, development adapter, `RequireAuth`                                                             |
-| `src/design/`        | Tokens (light and dark), global CSS, `ThemeProvider`                                                                                                                                |
-| `src/components/`    | Button, TextInput, Textarea, Field, Select, Checkbox, Tabs, Dialog, MenuButton, Toast, Badge family, Card, StatTile, EmptyState, ErrorState, Skeleton, Pagination, Page, CopyButton |
-| `src/investigation/` | DataTable, QueryBar, RawBytesViewer, ByteDiffViewer, HttpExchangeView, SessionTimeline, TerminalReplay, JsonTree, TimeSeriesChart, BarList, AttackMatrix, EntityLink                |
-| `src/lib/`           | Pure helpers: bytes, SHA-256, HTTP/1.x parser, byte diff, VT terminal, query language, formatting, time ranges, CSV export, hooks                                                   |
-| `src/modules/`       | Registry (16 modules, 5 groups), discovery (`routes.tsx`, `mock.ts` by glob), placeholder page, `overview/`, `sessions/`                                                            |
-| `build/`             | `productionGuard` Vite plugin and its test                                                                                                                                          |
-| `scripts/`           | `gen-api.mjs` (the generator), `module-check.mjs`                                                                                                                                   |
-| `src/test/`          | Test setup, `testRuntime` / `renderApp` / `renderWithProviders`                                                                                                                     |
+| Path                 | What                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `src/api/generated/` | Generated from the contract (committed): schema types, operation types, the `OPERATIONS` table, role matrix, `contract.json` for validation                                                                                                                                                                                                                                                                                    |
+| `src/api/`           | `ApiError`, the transport interface, the HTTP transport, TanStack Query hooks, access decisions, downloads, secrets, session-expiry signal                                                                                                                                                                                                                                                                                     |
+| `src/api/mock/`      | Mock transport (same interface, contract-validated), the seeded world (`world/`, cross-module records in `world/shared.ts`), the object store and `downloadObject` handler (`objects.ts`), hostile fixtures, `system` handlers; module handlers live in `src/modules/<id>/mock.ts`                                                                                                                                             |
+| `src/app/`           | Shell (sidebar, top bar, global search, time-range picker, user menu), routes built from module folders, runtime selection, sign-in and status pages, `paths.ts` (every URL of every module, `entityPath`), `apiLinks.ts` (API `href` → page)                                                                                                                                                                                  |
+| `src/auth/`          | `AuthProvider` (`whoAmI`, `usePermission`, `useOperationAccess`), OIDC PKCE adapter, development adapter, `RequireAuth`                                                                                                                                                                                                                                                                                                        |
+| `src/design/`        | Tokens (light and dark), global CSS, `ThemeProvider`                                                                                                                                                                                                                                                                                                                                                                           |
+| `src/components/`    | Button, TextInput, Textarea, Field, Select, Checkbox, Tabs, Dialog, MenuButton, Toast, Badge family, Card, StatTile, EmptyState, ErrorState, Skeleton, Pagination, Page, CopyButton, Banner, ConfirmDialog, ReasonDialog, ChangeError, FieldErrors, KeyValues, When, Stepper, LoadMore, ListEditor, `useOperation`; `access.tsx` (Gate, GatedButton) and `approval.tsx` (the shared two-person presentation), imported by path |
+| `src/investigation/` | DataTable, QueryBar, ListView (with `useListUrlState`), RawBytesViewer, ByteDiffViewer, HttpExchangeView (and replay frame pairing), SessionTimeline, TerminalReplay, JsonTree, TimeSeriesChart, BarList, AttackMatrix (and `attackMatrixOf`), EntityLink                                                                                                                                                                      |
+| `src/lib/`           | Pure helpers: bytes, SHA-256, HTTP/1.x parser, byte diff, VT terminal, query language, formatting, time ranges, CSV export, hooks                                                                                                                                                                                                                                                                                              |
+| `src/modules/`       | Registry (16 modules, 5 groups), discovery (`routes.tsx`, `mock.ts` by glob), placeholder page, `overview/`, `sessions/`                                                                                                                                                                                                                                                                                                       |
+| `build/`             | `productionGuard` Vite plugin and its test                                                                                                                                                                                                                                                                                                                                                                                     |
+| `scripts/`           | `gen-api.mjs` (the generator), `module-check.mjs`                                                                                                                                                                                                                                                                                                                                                                              |
+| `src/test/`          | Test setup, `testRuntime` / `renderApp` / `renderWithProviders`, the link crawler and reference walker (`crawl.ts`, `references.ts`, `linkTargets.ts`)                                                                                                                                                                                                                                                                         |
 
 ## Public API sketch (what module pages use)
 
@@ -62,6 +62,11 @@ useTimeRange(); useToast(); useSearchParamState(); useSetSearchParams(); useTabl
 <QueryBar value onSubmit fields savedSearches … />  <ErrorState error onRetry />
 <RawBytesViewer bytes label />  <HttpExchangeView request response />  <SessionTimeline transactions />
 <TerminalReplay events label />  <JsonTree value label />  <EntityLink kind id label? />
+<ListView … /> <OperationListView operationId search … />  <ConfirmDialog … />  <ReasonDialog … />
+<ApprovalNeeded approvalId what />  <ApprovalStatus approval />   // @/components/approval
+
+// Links (src/app/paths.ts)
+paths.*; entityPath(kind, id); consolePathOf(apiHref)
 ```
 
 ## Configuration (Vite environment variables)
@@ -100,6 +105,11 @@ Verified by tests in this directory:
   escapes) render as text in every session tab and in search results; pivots quote values.
 - Production guard (`build/productionGuard.test.ts`) and a clean production bundle.
 - Overview figures agree with the session searches their tiles link to.
+- No dead ends across modules (`src/app/links.test.tsx`): every identifier a mock answer names
+  resolves in the module that owns it, every link a crawled page shows leads to a record its
+  target page finds, and `entityPath` / `consolePathOf` lead every kind with a page to a record.
+- Every file a mock produces (case evidence packages, report outputs, sample archives, disclosure
+  packages) downloads through the one `downloadObject` handler, under its access rule.
 
 Not verified against a real system:
 
@@ -116,7 +126,7 @@ captured from a reference system`). Documentation address ranges only, `.example
 
 ## Known gaps
 
-- Fourteen modules are placeholders.
+- Every module has pages; the placeholder routes remain for a module folder without `routes.tsx`.
 - Tokens live in memory only: a reload asks to sign in again (no silent renewal).
 - No streaming helper for `x-rsh-stream` operations (`streamSessions`, the live feed).
 - Session detail shows what `getSession` returns: no attribution reasons, enrichment, custody

@@ -16,23 +16,25 @@ import type {
 import { withGlobalParams } from '@/app/navigation';
 import {
   Badge,
+  type BadgeTone,
   Button,
   Card,
   Checkbox,
+  ConfirmDialog,
   CopyButton,
   Dialog,
   EmptyState,
   ErrorState,
   Field,
+  LoadMore,
   Page,
   PageHeader,
   Select,
   SeverityBadge,
   SkeletonText,
-  TextInput,
   Textarea,
+  TextInput,
   useToast,
-  type BadgeTone,
 } from '@/components';
 import { SEVERITIES, SEVERITY_LABEL, SEVERITY_RANK } from '@/domain/vocab';
 import {
@@ -47,15 +49,11 @@ import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import styles from './alerting.module.css';
 import { useDraft, useDraftMutations, useDrafts, useListFields } from './data';
-import { alertingPaths } from './paths';
 import {
   AlertingNav,
-  ConfirmDialog,
-  GatedButton,
   JobStateBadge,
   JobStatus,
   ListQuery,
-  LoadMore,
   TestResultView,
   fieldError,
   listFailed,
@@ -71,6 +69,8 @@ import {
   DRAFT_OP_LABEL,
   DRAFT_STATUS_LABEL,
 } from './vocab';
+import { paths } from '@/app/paths';
+import { GatedButton } from '@/components/access';
 
 const DEFAULT_SORT: SortState = { id: 'created_at', desc: true };
 const MAX_CONDITIONS = 16;
@@ -95,7 +95,7 @@ export function exportable(d: DraftView): boolean {
 function DraftLink({ draft }: { draft: DraftView }) {
   const location = useLocation();
   return (
-    <Link to={withGlobalParams(alertingPaths.draft(draft.id), location.search)}>{draft.name}</Link>
+    <Link to={withGlobalParams(paths.ruleDraft(draft.id), location.search)}>{draft.name}</Link>
   );
 }
 
@@ -483,7 +483,7 @@ export function DraftsPage() {
               manualSort
               loading={list.isPending}
               onRowActivate={(d) =>
-                void navigate(withGlobalParams(alertingPaths.draft(d.id), location.search))
+                void navigate(withGlobalParams(paths.ruleDraft(d.id), location.search))
               }
               height={480}
               exportName="rule-drafts"
@@ -499,7 +499,12 @@ export function DraftsPage() {
                 />
               }
             />
-            <LoadMore list={list} label="Load more drafts" />
+            <LoadMore
+              hasNext={list.hasNextPage}
+              loading={list.isFetchingNextPage}
+              onLoad={() => void list.fetchNextPage()}
+              label="Load more drafts"
+            />
           </>
         )}
       </div>
@@ -508,9 +513,7 @@ export function DraftsPage() {
           current={null}
           fromSession={from || undefined}
           onClose={() => setParams({ new: null, from: null })}
-          onSaved={(d) =>
-            void navigate(withGlobalParams(alertingPaths.draft(d.id), location.search))
-          }
+          onSaved={(d) => void navigate(withGlobalParams(paths.ruleDraft(d.id), location.search))}
         />
       )}
     </Page>
@@ -532,7 +535,7 @@ export function DraftPage() {
   const [pending, setPending] = useState<Pending>(null);
   const [job, setJob] = useState<JobView | null>(null);
   const [stale, setStale] = useState(false);
-  const back = withGlobalParams(alertingPaths.drafts, location.search);
+  const back = withGlobalParams(paths.ruleDrafts, location.search);
   const crumbs = [{ label: 'Detection content', to: back }, { label: id }];
 
   if (res.isPending)
@@ -756,7 +759,7 @@ export function DraftPage() {
               outside RSHoney, where the detection tools pick it up.
             </>
           }
-          confirm="Export rule"
+          confirmLabel="Export rule"
           tone="primary"
           busy={m.exp.isPending}
           error={
@@ -772,7 +775,7 @@ export function DraftPage() {
         <ConfirmDialog
           title="Delete this draft?"
           description="Its tests are kept in the job history; an exported rule stays in the repository."
-          confirm="Delete draft"
+          confirmLabel="Delete draft"
           busy={m.remove.isPending}
           error={
             isApiError(m.remove.error) && m.remove.error.isPreconditionFailed

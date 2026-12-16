@@ -5,24 +5,25 @@ import type { DisclosureState, ManifestFile, TwoPersonVerdict } from '@/api/sche
 import { useTimeRange } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
+  Banner,
   Button,
   Card,
   CopyButton,
+  describeError,
   ErrorState,
   Page,
   PageHeader,
   Skeleton,
   SkeletonText,
-  describeError,
   useToast,
 } from '@/components';
 import { EntityLink } from '@/investigation';
 import { formatInt, formatTimestamp, truncateMiddle } from '@/lib/format';
 import { useDecideDisclosure, useDisclosure, usePackageFileDownload } from './data';
-import { sharingPaths } from './paths';
 import { TwoPersonPanel, type RequestState } from './TwoPersonPanel';
-import { Banner, DELIVERY_LABEL, DisclosureStateBadge, RECIPIENT_KIND_LABEL } from './ui';
+import { DELIVERY_LABEL, DisclosureStateBadge, RECIPIENT_KIND_LABEL } from './ui';
 import styles from './sharing.module.css';
+import { paths } from '@/app/paths';
 
 const REQUEST_STATE: Record<DisclosureState, RequestState> = {
   pending_approval: 'pending',
@@ -62,7 +63,7 @@ export function DisclosurePage() {
       <Page>
         <PageHeader
           title={`Disclosure ${id}`}
-          breadcrumbs={[{ label: 'Sharing', to: sharingPaths.tab('disclosures') }, { label: id }]}
+          breadcrumbs={[{ label: 'Sharing', to: paths.sharingTab('disclosures') }, { label: id }]}
         />
         <ErrorState error={q.error} onRetry={() => void q.refetch()} />
       </Page>
@@ -100,7 +101,7 @@ export function DisclosurePage() {
   return (
     <Page>
       <PageHeader
-        breadcrumbs={[{ label: 'Sharing', to: sharingPaths.tab('disclosures') }, { label: d.id }]}
+        breadcrumbs={[{ label: 'Sharing', to: paths.sharingTab('disclosures') }, { label: d.id }]}
         title={<span className={styles.title}>{d.title}</span>}
         meta={
           <span className={styles.headerMeta}>

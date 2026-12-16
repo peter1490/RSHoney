@@ -1,10 +1,15 @@
 import type { DirectoryMatchRow, MatchClass, MatchStrength } from '@/api/schemas';
 import { Badge, Field, Page, PageHeader, Select } from '@/components';
-import { EntityLink, type ColumnDef, type SortState } from '@/investigation';
+import {
+  type ColumnDef,
+  EntityLink,
+  OperationListView,
+  type SortState,
+  useListUrlState,
+} from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { CredentialsNav } from './CredentialsNav';
-import { ListView, useListUrlState } from './ListView';
 import { useDirectoryMatchSearch } from './data';
 import styles from './credentials.module.css';
 
@@ -196,7 +201,7 @@ export function DirectoryPage() {
         description="Attempted user names that exist in the corporate directory. Names are compared by keyed hash; no password is read. Hand privileged and executive hits to the identity team."
       />
       <CredentialsNav />
-      <ListView
+      <OperationListView
         operationId="listDirectoryMatches"
         label="Directory matches"
         queryLabel="Directory match query"

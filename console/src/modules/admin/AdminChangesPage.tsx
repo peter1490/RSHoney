@@ -9,6 +9,7 @@ import {
   EmptyState,
   ErrorState,
   Field,
+  LoadMore,
   Page,
   PageHeader,
   Select,
@@ -22,8 +23,9 @@ import { quoteValue } from '@/lib/query';
 import { APPROVAL_STATUSES } from './catalog';
 import { CHANGE_KIND_LABEL, RequestChangeDialog, changeTitle } from './changes';
 import { useAdminChanges, useSsoSettings } from './data';
-import { adminPaths } from './paths';
-import { AdminNav, APPROVAL_STATUS_LABEL, ApprovalStatusBadge, Gate, LoadMore, styles } from './ui';
+import { AdminNav, APPROVAL_STATUS_LABEL, ApprovalStatusBadge, styles } from './ui';
+import { paths } from '@/app/paths';
+import { Gate } from '@/components/access';
 
 function columns(now: number): ColumnDef<AdminChangeView>[] {
   return [
@@ -78,7 +80,7 @@ export function AdminChangesPage() {
       <PageHeader
         title="Admin changes"
         description="Changes to administration that take two administrators: single sign-on, retention below its documented floor, and turning off audit forwarding. Egress and twin policy of a decoy are requested from the decoy and decided in Approvals."
-        breadcrumbs={[{ label: 'Administration', to: adminPaths.home }, { label: 'Admin changes' }]}
+        breadcrumbs={[{ label: 'Administration', to: paths.admin }, { label: 'Admin changes' }]}
         actions={
           <Button
             icon={<Plus size={14} aria-hidden="true" />}
@@ -130,17 +132,16 @@ export function AdminChangesPage() {
                 stateKey="ch"
                 defaultSort={{ id: 'requested_at', desc: true }}
                 loading={list.isPending}
-                onRowActivate={(c) => navigate(adminPaths.change(c.id))}
+                onRowActivate={(c) => navigate(paths.adminChange(c.id))}
                 height={420}
                 exportName="admin-changes"
                 emptyState={<EmptyState compact title="No changes match" />}
               />
               <LoadMore
-                loaded={list.rows.length}
-                total={list.total}
-                hasNextPage={list.hasNextPage}
-                isFetchingNextPage={list.isFetchingNextPage}
-                onMore={() => void list.fetchNextPage()}
+                count={{ loaded: list.rows.length, total: list.total }}
+                hasNext={list.hasNextPage}
+                loading={list.isFetchingNextPage}
+                onLoad={() => void list.fetchNextPage()}
               />
             </>
           )}
@@ -149,7 +150,7 @@ export function AdminChangesPage() {
       {ssoOpen && (
         <SsoChangeDialog
           onClose={() => setSsoOpen(false)}
-          onFiled={(id) => navigate(adminPaths.change(id))}
+          onFiled={(id) => navigate(paths.adminChange(id))}
         />
       )}
     </Page>

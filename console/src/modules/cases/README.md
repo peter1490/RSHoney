@@ -17,10 +17,11 @@ All eight are used: `listCases`, `createCase`, `getCase`, `updateCase`, `addCase
 
 ## Links in and out
 
-`casePaths` (`paths.ts`): `list`, `case(id, tab?)`, `evidenceExport(id, exportId)`,
-`withItem(kind, ref)` (other modules: "add to a case"), `caseWithItem(id, kind, ref)`.
-Items link to sessions and artifacts (`EntityLink`), alerts to the alerting page, token trips to
-honeytokens. The external case-tool URL is shown as text with a copy button, never as a link.
+Links (`src/app/paths.ts`): `paths.cases`, `case(id, tab?)`, `caseEvidenceExport(id, exportId)`,
+`casesWithItem(kind, ref)` (other modules: "add to a case"), `caseWithItem(id, kind, ref)`;
+`parseAttach` reads `attach=`.
+Items link to sessions and artifacts (`EntityLink`), alerts to their alert page, token trips to
+the trip list filtered on that trip. The external case-tool URL is shown as text with a copy button, never as a link.
 
 ## Illustrative (mock)
 
@@ -33,8 +34,7 @@ titles, descriptions and notes (`HOSTILE`), cases linked to an example case tool
 
 - No list operation for evidence exports: the evidence tab derives them from the timeline
   (`evidence_exported` entries).
-- `alr_` alerts: any well-formed identifier is accepted by the mock (the real API checks them);
-  there is no per-alert console path, so alert items link to the alerting page.
-- Package files: the sessions mock answers `downloadObject` for world recordings only, so
-  downloads of package files fail in the mock (the call itself is tested).
+- `alr_` alerts: any well-formed identifier is accepted by the mock (the real API checks them).
+- Package files are registered in the mock's object store (`ctx.objects`) when an export is
+  built, so the shared `downloadObject` handler serves them (`src/api/mock/objects.test.ts`).
 - The list is not tied to the global time range.

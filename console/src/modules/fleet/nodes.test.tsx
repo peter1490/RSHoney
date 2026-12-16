@@ -2,7 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
-import { fleetPaths } from './paths';
+import { paths } from '@/app/paths';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -22,7 +22,7 @@ async function firstSensor(runtime: TestRuntime) {
 describe('Sensors', () => {
   it('lists sensors with the state filter in the URL', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: fleetPaths.sensors, roles: ['analyst'] });
+    const { router } = renderApp({ path: paths.sensors, roles: ['analyst'] });
     const grid = await screen.findByRole('grid', { name: 'Sensors' });
     await waitFor(() => expect(within(grid).getAllByRole('row').length).toBeGreaterThan(2));
     await user.selectOptions(screen.getByRole('combobox', { name: 'State' }), 'retired');
@@ -33,7 +33,7 @@ describe('Sensors', () => {
   it('creates a sensor, and shows field errors when refused', async () => {
     const user = userEvent.setup();
     const runtime = deception();
-    const { router } = renderApp({ path: fleetPaths.sensors, runtime });
+    const { router } = renderApp({ path: paths.sensors, runtime });
     await user.click(await screen.findByRole('button', { name: 'New sensor' }));
     const dialog = await screen.findByRole('dialog', { name: 'New sensor' });
     await user.type(within(dialog).getByRole('textbox', { name: 'Name' }), 'edge-test-1');
@@ -58,7 +58,7 @@ describe('Sensors', () => {
     const user = userEvent.setup();
     const runtime = deception();
     const s = await firstSensor(runtime);
-    const { queryClient } = renderApp({ path: fleetPaths.sensor(s.id), runtime });
+    const { queryClient } = renderApp({ path: paths.sensor(s.id), runtime });
     const card = await screen.findByRole('region', { name: 'Credentials' });
     await user.click(within(card).getByRole('button', { name: 'Issue a credential' }));
     const issued = await within(card).findByRole('status', { name: 'Issued credential' });
@@ -87,7 +87,7 @@ describe('Sensors', () => {
     const user = userEvent.setup();
     const runtime = deception();
     const s = await firstSensor(runtime);
-    renderApp({ path: fleetPaths.sensor(s.id), runtime });
+    renderApp({ path: paths.sensor(s.id), runtime });
     const card = await screen.findByRole('region', { name: 'Credentials' });
     const days = within(card).getByRole('spinbutton', { name: /Lifetime/ });
     await user.clear(days);
@@ -99,7 +99,7 @@ describe('Sensors', () => {
     const user = userEvent.setup();
     const runtime = deception();
     const s = await firstSensor(runtime);
-    renderApp({ path: fleetPaths.sensor(s.id), runtime });
+    renderApp({ path: paths.sensor(s.id), runtime });
     const card = await screen.findByRole('region', { name: 'Credentials' });
     const revoke = await within(card).findByRole('button', { name: /^Revoke ncr_/ });
     const id = (revoke.getAttribute('aria-label') ?? '').replace('Revoke ', '');
@@ -118,7 +118,7 @@ describe('Sensors', () => {
       path: { id: s.id },
       body: { ttl_days: 10 },
     });
-    renderApp({ path: fleetPaths.sensor(s.id), runtime });
+    renderApp({ path: paths.sensor(s.id), runtime });
     const card = await screen.findByRole('region', { name: 'Credentials' });
     const button = await within(card).findByRole('button', { name: `Revoke ${issued.body.id}` });
     const list = await runtime.transport.call('listNodeCredentials', {
@@ -139,7 +139,7 @@ describe('Sensors', () => {
   it('hides credentials from a role that cannot list them, with the reason', async () => {
     const runtime = testRuntime({ roles: ['analyst'] });
     const s = await firstSensor(runtime);
-    renderApp({ path: fleetPaths.sensor(s.id), runtime });
+    renderApp({ path: paths.sensor(s.id), runtime });
     expect(await screen.findByText('Credentials are not shown to your roles')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Issue a credential' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Edit' })).toHaveAttribute(
@@ -171,7 +171,7 @@ describe('Credential rotation', () => {
     const user = userEvent.setup();
     const runtime = deception();
     const { sensor, id } = await freshCredential(runtime);
-    const { queryClient } = renderApp({ path: fleetPaths.sensor(sensor.id), runtime });
+    const { queryClient } = renderApp({ path: paths.sensor(sensor.id), runtime });
     const card = await screen.findByRole('region', { name: 'Credentials' });
     await user.click(await within(card).findByRole('button', { name: `Rotate ${id}` }));
     const dialog = await screen.findByRole('dialog', { name: `Rotate ${id}` });
@@ -237,7 +237,7 @@ describe('Credential rotation', () => {
     });
     const row = await credentialRow(runtime, id);
     await runtime.transport.call('revokeNodeCredential', { path: { id }, ifMatch: row.etag });
-    renderApp({ path: fleetPaths.sensor(sensor.id), runtime });
+    renderApp({ path: paths.sensor(sensor.id), runtime });
     const card = await screen.findByRole('region', { name: 'Credentials' });
     const revoked = await within(card).findByRole('button', { name: `Rotate ${id}` });
     expect(revoked).toBeDisabled();
@@ -256,7 +256,7 @@ describe('Credential rotation', () => {
     const user = userEvent.setup();
     const runtime = deception();
     const { sensor, id } = await freshCredential(runtime);
-    renderApp({ path: fleetPaths.sensor(sensor.id), runtime });
+    renderApp({ path: paths.sensor(sensor.id), runtime });
     const card = await screen.findByRole('region', { name: 'Credentials' });
     const button = await within(card).findByRole('button', { name: `Rotate ${id}` });
     const row = await credentialRow(runtime, id);
@@ -278,7 +278,7 @@ describe('Credential rotation', () => {
 describe('Node credentials page', () => {
   it('lists every credential with its node and the kind filter in the URL', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: fleetPaths.credentials, roles: ['deception'] });
+    const { router } = renderApp({ path: paths.nodeCredentials, roles: ['deception'] });
     const table = await screen.findByRole('table', { name: 'Node credentials' });
     await waitFor(() => expect(within(table).getAllByRole('row').length).toBeGreaterThan(3));
     await user.selectOptions(screen.getByRole('combobox', { name: 'Node kind' }), 'farm_node');
@@ -293,7 +293,7 @@ describe('Node credentials page', () => {
 describe('Farm nodes', () => {
   it('opens a farm node with its health and issues its credential', async () => {
     const user = userEvent.setup();
-    renderApp({ path: fleetPaths.farmNodes, roles: ['deception'] });
+    renderApp({ path: paths.farmNodes, roles: ['deception'] });
     const grid = await screen.findByRole('grid', { name: 'Farm nodes' });
     await waitFor(() => expect(within(grid).getAllByRole('row')).toHaveLength(4));
     await user.click(within(grid).getByText('farm-2'));
@@ -309,7 +309,7 @@ describe('Farm nodes', () => {
   it('edits a farm node and refuses a stale edit', async () => {
     const user = userEvent.setup();
     const runtime = deception();
-    renderApp({ path: fleetPaths.farmNode('farm-3'), runtime });
+    renderApp({ path: paths.farmNode('farm-3'), runtime });
     await screen.findByRole('heading', { level: 1, name: 'farm-3' });
     const cur = await runtime.transport.call('getFarmNode', { path: { id: 'farm-3' } });
     await runtime.transport.call('replaceFarmNode', {
@@ -327,7 +327,7 @@ describe('Farm nodes', () => {
 describe('Twin pools', () => {
   it('lists pools, creates one and opens it', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: fleetPaths.twinPools, roles: ['deception'] });
+    const { router } = renderApp({ path: paths.twinPools, roles: ['deception'] });
     const grid = await screen.findByRole('grid', { name: 'Twin pools' });
     await waitFor(() => expect(within(grid).getAllByRole('row')).toHaveLength(3));
     await user.click(screen.getByRole('button', { name: 'New twin pool' }));
@@ -340,9 +340,7 @@ describe('Twin pools', () => {
     await user.clear(sha);
     await user.type(sha, 'a'.repeat(64));
     await user.click(within(dialog).getByRole('button', { name: 'Save' }));
-    await waitFor(() =>
-      expect(router.state.location.pathname).toBe(fleetPaths.twinPool('linux-db')),
-    );
+    await waitFor(() => expect(router.state.location.pathname).toBe(paths.twinPool('linux-db')));
     expect(await screen.findByRole('heading', { level: 1, name: 'linux-db' })).toBeInTheDocument();
   });
 });

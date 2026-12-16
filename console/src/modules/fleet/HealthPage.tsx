@@ -2,22 +2,21 @@ import { useMemo } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import type { DecoyBurnHealth, NodeHealth } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { Card, ErrorState, Page, PageHeader, Skeleton, StatTile } from '@/components';
+import { Card, ErrorState, KeyValues, Page, PageHeader, Skeleton, StatTile } from '@/components';
 import { BarList, DataTable, type ColumnDef } from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useFleetHealth } from './data';
-import { fleetPaths } from './paths';
 import {
   BurnBadge,
   ExposureBadge,
   FleetNav,
-  KeyValues,
   LifecycleBadge,
   NodeHealthBadge,
   NodeStateBadge,
   styles,
 } from './ui';
 import { BURN_STATUSES, NODE_HEALTH_LABEL } from './vocab';
+import { paths } from '@/app/paths';
 
 /** Farm nodes have no sensor group: they are shown as one zone. */
 const FARM_ZONE = 'Twin farm';
@@ -81,7 +80,7 @@ function decoyColumns(link: (to: string) => string): ColumnDef<DecoyBurnHealth>[
       id: 'name',
       header: 'Decoy',
       value: (d) => d.name ?? d.id,
-      cell: (d) => <Link to={link(fleetPaths.decoy(d.id))}>{d.name ?? d.id}</Link>,
+      cell: (d) => <Link to={link(paths.decoy(d.id))}>{d.name ?? d.id}</Link>,
       width: 240,
       required: true,
     },
@@ -201,7 +200,7 @@ export function HealthPage() {
     [location.search],
   );
   const nodeCols = useMemo(() => nodeColumns(), []);
-  const burnLink = (b: string) => link(`${fleetPaths.decoys}?burn=${encodeURIComponent(b)}`);
+  const burnLink = (b: string) => link(`${paths.fleet}?burn=${encodeURIComponent(b)}`);
 
   return (
     <Page>
@@ -228,7 +227,7 @@ export function HealthPage() {
             </p>
           )}
           <div className={styles.tiles}>
-            <StatTile label="Decoys" value={h.totals.decoys} to={link(fleetPaths.decoys)} />
+            <StatTile label="Decoys" value={h.totals.decoys} to={link(paths.fleet)} />
             <StatTile label="Exposed" value={h.totals.exposed} />
             <StatTile
               label="Burned"
@@ -243,7 +242,7 @@ export function HealthPage() {
               attentionWhenNonZero
             />
             <StatTile label="Quiet" value={h.totals.quiet} to={burnLink('quiet')} />
-            <StatTile label="Nodes" value={h.totals.nodes} to={link(fleetPaths.sensors)} />
+            <StatTile label="Nodes" value={h.totals.nodes} to={link(paths.sensors)} />
             <StatTile
               label="Nodes not healthy"
               value={h.totals.nodes_degraded}
@@ -320,7 +319,7 @@ export function HealthPage() {
             rowTone={(d) =>
               d.burn === 'burned' ? 'danger' : d.burn === 'suspected' ? 'warning' : null
             }
-            onRowActivate={(d) => navigate(link(fleetPaths.decoy(d.id)))}
+            onRowActivate={(d) => navigate(link(paths.decoy(d.id)))}
             height={360}
             exportName="decoy-health"
           />
@@ -338,9 +337,7 @@ export function HealthPage() {
                   : null
             }
             onRowActivate={(n) =>
-              navigate(
-                link(n.kind === 'farm_node' ? fleetPaths.farmNode(n.id) : fleetPaths.sensor(n.id)),
-              )
+              navigate(link(n.kind === 'farm_node' ? paths.farmNode(n.id) : paths.sensor(n.id)))
             }
             height={300}
             exportName="node-health"

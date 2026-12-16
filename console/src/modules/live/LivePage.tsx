@@ -34,7 +34,6 @@ import {
   type FeedRow,
 } from './feed';
 import styles from './live.module.css';
-import { livePaths } from './paths';
 
 /** Selection pivots and pins are capped so that queries stay readable and requests few. */
 const MAX_PIVOT = 50;
@@ -226,10 +225,7 @@ export function LivePage() {
             >
               Clear
             </Button>
-            <Link
-              to={withGlobalParams(livePaths.pins, location.search)}
-              className={styles.linkAction}
-            >
+            <Link to={withGlobalParams(paths.pins, location.search)} className={styles.linkAction}>
               <BellRing size={14} aria-hidden="true" /> My pins
             </Link>
           </>

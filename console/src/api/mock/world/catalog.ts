@@ -9,6 +9,7 @@
  * not exploit reproductions. Nothing here may be used to build a decoy response (rule R1).
  */
 
+import type { HoneytokenKind } from '@/api/schemas';
 import type { ExploitStage, SourceClass } from '@/domain/vocab';
 
 export interface VulnDef {
@@ -300,6 +301,17 @@ export const PERSONA_ORGS = [
 ] as const;
 
 export const REGIONS = ['eu-west', 'eu-central', 'us-east', 'ap-southeast'] as const;
+
+/** Kinds of the world's honeytokens, assigned in turn to its token trips (newest first). */
+export const TOKEN_KINDS = [
+  'credential',
+  'api_key',
+  'url',
+  'dns_name',
+  'document',
+  'config_secret',
+  'session_cookie',
+] as const satisfies readonly HoneytokenKind[];
 
 /** Fictional autonomous systems (documentation AS numbers). */
 export const ASES = [

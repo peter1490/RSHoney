@@ -13,10 +13,12 @@ import {
   EmptyState,
   ErrorState,
   Field,
+  FieldErrors,
+  LoadMore,
   Page,
   PageHeader,
-  TextInput,
   Textarea,
+  TextInput,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
 import { useTimeRange } from '@/app/time';
@@ -24,8 +26,9 @@ import { formatRelative, formatTimestamp } from '@/lib/format';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { quoteValue } from '@/lib/query';
 import { useApiKeys, useCreateApiKey } from './data';
-import { adminPaths } from './paths';
-import { AdminNav, CredentialStateBadge, FieldErrors, Gate, LoadMore, styles } from './ui';
+import { AdminNav, CredentialStateBadge, styles } from './ui';
+import { paths } from '@/app/paths';
+import { Gate } from '@/components/access';
 
 const MAX_DAYS = 365;
 
@@ -77,7 +80,7 @@ export function ApiKeysPage() {
       <PageHeader
         title="API keys"
         description="Keys let pipelines and tools call the API with roles no stronger than their creator's. A key never holds a named grant and never approves a two-person change. The token is shown once."
-        breadcrumbs={[{ label: 'Administration', to: adminPaths.home }, { label: 'API keys' }]}
+        breadcrumbs={[{ label: 'Administration', to: paths.admin }, { label: 'API keys' }]}
         actions={
           <Button
             icon={<KeyRound size={14} aria-hidden="true" />}
@@ -124,18 +127,17 @@ export function ApiKeysPage() {
                 stateKey="keys"
                 defaultSort={{ id: 'name', desc: false }}
                 loading={list.isPending}
-                onRowActivate={(k) => navigate(adminPaths.apiKey(k.id))}
+                onRowActivate={(k) => navigate(paths.apiKey(k.id))}
                 rowTone={(k) => (k.state === 'revoked' ? 'danger' : null)}
                 height={380}
                 exportName="api-keys"
                 emptyState={<EmptyState compact title="No API keys" />}
               />
               <LoadMore
-                loaded={list.rows.length}
-                total={list.total}
-                hasNextPage={list.hasNextPage}
-                isFetchingNextPage={list.isFetchingNextPage}
-                onMore={() => void list.fetchNextPage()}
+                count={{ loaded: list.rows.length, total: list.total }}
+                hasNext={list.hasNextPage}
+                loading={list.isFetchingNextPage}
+                onLoad={() => void list.fetchNextPage()}
               />
             </>
           )}

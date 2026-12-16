@@ -7,17 +7,20 @@ import { useOperationAccess } from '@/auth';
 import {
   Button,
   Card,
+  describeError,
   Dialog,
   EmptyState,
   ErrorState,
   Field,
+  KeyValues,
+  LoadMore,
   Page,
   PageHeader,
   Select,
   SkeletonText,
   TextInput,
-  describeError,
   useToast,
+  When,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
 import { useTimeRange } from '@/app/time';
@@ -26,8 +29,9 @@ import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchPa
 import { quoteValue } from '@/lib/query';
 import { BACKUP_SCOPES } from './catalog';
 import { useBackup, useBackups, useStartBackup } from './data';
-import { adminPaths } from './paths';
-import { AdminNav, BackupStateBadge, Facts, Gate, LoadMore, Mono, When, styles } from './ui';
+import { AdminNav, BackupStateBadge, Mono, styles } from './ui';
+import { paths } from '@/app/paths';
+import { Gate } from '@/components/access';
 
 export const SCOPE_LABEL: Record<BackupScope, string> = {
   full: 'Everything',
@@ -79,7 +83,7 @@ export function BackupsPage() {
       <PageHeader
         title="Backups"
         description="Backups run in the background, one at a time. Starting one answers at once with its record; open it later to see how it ended."
-        breadcrumbs={[{ label: 'Administration', to: adminPaths.home }, { label: 'Backups' }]}
+        breadcrumbs={[{ label: 'Administration', to: paths.admin }, { label: 'Backups' }]}
         actions={
           <Button
             icon={<DatabaseBackup size={14} aria-hidden="true" />}
@@ -121,18 +125,17 @@ export function BackupsPage() {
                 stateKey="bak"
                 defaultSort={{ id: 'requested_at', desc: true }}
                 loading={list.isPending}
-                onRowActivate={(b) => navigate(adminPaths.backup(b.id))}
+                onRowActivate={(b) => navigate(paths.backup(b.id))}
                 rowTone={(b) => (b.progress.state === 'failed' ? 'danger' : null)}
                 height={320}
                 exportName="backups"
                 emptyState={<EmptyState compact title="No backups" />}
               />
               <LoadMore
-                loaded={list.rows.length}
-                total={list.total}
-                hasNextPage={list.hasNextPage}
-                isFetchingNextPage={list.isFetchingNextPage}
-                onMore={() => void list.fetchNextPage()}
+                count={{ loaded: list.rows.length, total: list.total }}
+                hasNext={list.hasNextPage}
+                loading={list.isFetchingNextPage}
+                onLoad={() => void list.fetchNextPage()}
               />
             </>
           )}
@@ -141,7 +144,7 @@ export function BackupsPage() {
       {starting && (
         <StartBackupDialog
           onClose={() => setStarting(false)}
-          onStarted={(id) => navigate(adminPaths.backup(id))}
+          onStarted={(id) => navigate(paths.backup(id))}
         />
       )}
     </Page>
@@ -242,8 +245,8 @@ function BackupBody({ id }: { id: string }) {
         meta={<BackupStateBadge state={p.state} />}
         description={b.note ?? undefined}
         breadcrumbs={[
-          { label: 'Administration', to: adminPaths.home },
-          { label: 'Backups', to: adminPaths.backups },
+          { label: 'Administration', to: paths.admin },
+          { label: 'Backups', to: paths.backups },
           { label: b.id },
         ]}
         actions={
@@ -254,7 +257,7 @@ function BackupBody({ id }: { id: string }) {
       />
       <AdminNav />
       <Card title="Backup">
-        <Facts
+        <KeyValues
           items={[
             ['Scope', SCOPE_LABEL[b.scope]],
             ['State', p.state],

@@ -8,13 +8,17 @@ import type {
 import { withGlobalParams } from '@/app/navigation';
 import { usePermission } from '@/auth';
 import { Badge, EmptyState, Page, PageHeader } from '@/components';
-import { type ColumnDef, type SortState } from '@/investigation';
+import {
+  type ColumnDef,
+  OperationListView,
+  type SortState,
+  useListUrlState,
+} from '@/investigation';
 import { formatTimestamp } from '@/lib/format';
 import { CredentialsNav } from './CredentialsNav';
-import { ListView, useListUrlState } from './ListView';
 import { useValiditySearch } from './data';
-import { credentialPaths } from './paths';
 import styles from './credentials.module.css';
+import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'requested_at', desc: true };
 
@@ -161,7 +165,7 @@ export function ValidityPage() {
           description={`${perm.reason || 'Validity checks need a named grant for credentials.cleartext.'} Every read of these requests is audited.`}
         />
       ) : (
-        <ListView
+        <OperationListView
           operationId="listValidityChecks"
           label="Validity checks"
           queryLabel="Validity check query"
@@ -175,7 +179,7 @@ export function ValidityPage() {
           rowKey={(c) => c.id}
           defaultSort={DEFAULT_SORT}
           onRowActivate={(c) =>
-            navigate(withGlobalParams(credentialPaths.validityCheck(c.id), location.search))
+            navigate(withGlobalParams(paths.validityCheck(c.id), location.search))
           }
           rowTone={(c) => (c.outcome === 'valid' ? 'danger' : null)}
           height={360}

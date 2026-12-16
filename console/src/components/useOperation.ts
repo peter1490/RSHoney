@@ -1,10 +1,11 @@
 import { useState } from 'react';
-import { isApiError } from '@/api';
+import { isApiError } from '@/api/errors';
 import type { FieldProblem } from '@/api/schemas';
-import { describeApiError, useToast } from '@/components';
+import { describeApiError } from './EmptyState';
+import { useToast } from './Toast';
 
 /**
- * State of one change made from a dialog: busy flag, the API's field errors (422) and the
+ * State of one change made from a dialog (`ReasonDialog`): busy flag, the API's field errors (422) and the
  * refusal text (403, 409, 412…). A 412 asks the caller to reload (`onStale`), so the analyst sees
  * the new version before retrying; nothing is resent automatically.
  */

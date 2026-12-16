@@ -17,15 +17,15 @@ import {
   Skeleton,
   SkeletonText,
   Textarea,
+  useOperation,
 } from '@/components';
 import { EntityLink } from '@/investigation';
 import { formatTimestamp } from '@/lib/format';
-import { useOperation } from '../actors/useOperation';
 import { CredentialsNav } from './CredentialsNav';
 import { REFUSAL_LABEL, ResultText, STATUS_LABEL, STATUS_TONE } from './ValidityPage';
 import { useApproveValidityCheck, useRejectValidityCheck, useValidityCheck } from './data';
-import { credentialPaths } from './paths';
 import styles from './credentials.module.css';
+import { paths } from '@/app/paths';
 
 const MAX_COMMENT = 1000;
 
@@ -64,8 +64,8 @@ export function ValidityCheckPage() {
   const [comment, setComment] = useState('');
   const to = (path: string) => withGlobalParams(path, search);
   const crumbs = [
-    { label: 'Credentials', to: to(credentialPaths.attempts) },
-    { label: 'Validity checks', to: to(credentialPaths.validity) },
+    { label: 'Credentials', to: to(paths.credentials) },
+    { label: 'Validity checks', to: to(paths.validityChecks) },
   ];
 
   const header = (title: string) => (
@@ -181,7 +181,7 @@ export function ValidityCheckPage() {
             <dd>{c.service}</dd>
             <dt>Attempt</dt>
             <dd>
-              <Link to={to(credentialPaths.attempt(c.attempt_id))}>{c.attempt_id}</Link>
+              <Link to={to(paths.credentialAttempt(c.attempt_id))}>{c.attempt_id}</Link>
             </dd>
             <dt>Session</dt>
             <dd>

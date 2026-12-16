@@ -3,13 +3,17 @@ import type { CredentialPattern, PatternKind, PatternVariant } from '@/api/schem
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
 import { Badge, Button, Card, Page, PageHeader, SeverityBadge } from '@/components';
-import { EntityLink, type ColumnDef, type SortState } from '@/investigation';
+import {
+  type ColumnDef,
+  EntityLink,
+  OperationListView,
+  type SortState,
+  useListUrlState,
+} from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { CredentialsNav } from './CredentialsNav';
-import { ListView, useListUrlState } from './ListView';
 import { usePatternSearch } from './data';
-import { credentialPaths } from './paths';
 import styles from './credentials.module.css';
 
 const DEFAULT_SORT: SortState = { id: 'detected_at', desc: true };
@@ -161,7 +165,7 @@ function PatternDetail({ p, onClose }: { p: CredentialPattern; onClose: () => vo
               {(p.secret_hashes ?? []).map((h) => (
                 <li key={h}>
                   <Link
-                    to={withGlobalParams(credentialPaths.attemptsQuery(`secret_hash:${h}`), search)}
+                    to={withGlobalParams(paths.credentialAttemptsQuery(`secret_hash:${h}`), search)}
                     className={styles.mono}
                   >
                     {h.slice(0, 16)}…
@@ -192,7 +196,7 @@ function PatternDetail({ p, onClose }: { p: CredentialPattern; onClose: () => vo
               <li key={`${e.observed_at}:${i}`}>
                 <span className="num">{formatTimestamp(e.observed_at)}</span>{' '}
                 {e.attempt_id && (
-                  <Link to={withGlobalParams(credentialPaths.attempt(e.attempt_id), search)}>
+                  <Link to={withGlobalParams(paths.credentialAttempt(e.attempt_id), search)}>
                     attempt
                   </Link>
                 )}
@@ -227,7 +231,7 @@ export function PatternsPage() {
         description="Spraying, brute force, stuffing, default credentials, reuse and shared word lists, as credential intelligence detects them."
       />
       <CredentialsNav />
-      <ListView
+      <OperationListView
         operationId="listCredentialPatterns"
         label="Credential patterns"
         queryLabel="Pattern query"

@@ -22,8 +22,8 @@ import { formatInt, formatTimestamp } from '@/lib/format';
 import { BasisBadge, MissStatusBadge, RESOLUTION_LABEL } from './badges';
 import { MISS_RESOLUTIONS } from './catalog';
 import { useCloseMiss, useMiss, useProfileSummary, useReplayMiss } from './data';
-import { profilePaths } from './paths';
 import styles from './profiles.module.css';
+import { paths } from '@/app/paths';
 
 const REFERENCE = /^[a-z0-9._-]{1,64}$/;
 
@@ -270,7 +270,7 @@ export function MissDetail({ id, onClose }: { id: string; onClose: () => void })
           <dl className={styles.facts}>
             <dt>Profile version</dt>
             <dd>
-              <Link to={profilePaths.profile(nameOf(miss.profile), 'diff')} className="mono">
+              <Link to={paths.profile(nameOf(miss.profile), 'diff')} className="mono">
                 {miss.profile}
               </Link>
             </dd>

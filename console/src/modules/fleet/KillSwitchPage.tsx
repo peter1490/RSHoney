@@ -1,15 +1,14 @@
 import { Link, useLocation, useParams } from 'react-router';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
-import { Card, ErrorState, Page, PageHeader, Skeleton } from '@/components';
+import { Card, ErrorState, KeyValues, Page, PageHeader, Skeleton } from '@/components';
 import { formatInt, formatTimestamp } from '@/lib/format';
-import { ApprovalRequest, ApprovalStatus } from './approvals';
 import { useApprovalsFor, useKillSwitch } from './data';
 import { AffectedLink } from './EngageKillSwitchDialog';
 import { KillSwitchStateBadge } from './KillSwitchesPage';
-import { fleetPaths } from './paths';
-import { FleetNav, KeyValues, styles } from './ui';
+import { FleetNav, styles } from './ui';
 import { SCOPE_EFFECT, SCOPE_LABEL } from './vocab';
+import { ApprovalRequest, ApprovalStatus } from '@/components/approval';
 
 /**
  * One kill switch: scope, target, reason, the objects it stopped and, while engaged, the
@@ -22,8 +21,8 @@ export function KillSwitchPage() {
   const approvals = useApprovalsFor(id, !!k.data);
   const link = (to: string) => withGlobalParams(to, location.search);
   const crumbs = [
-    { label: 'Fleet', to: link(fleetPaths.decoys) },
-    { label: 'Kill switches', to: link(fleetPaths.killSwitches) },
+    { label: 'Fleet', to: link(paths.fleet) },
+    { label: 'Kill switches', to: link(paths.killSwitches) },
   ];
   if (k.isPending)
     return (
@@ -44,9 +43,9 @@ export function KillSwitchPage() {
   const title = `${SCOPE_LABEL[s.scope]}${s.target ? `: ${s.target}` : ''}`;
   const target =
     s.scope === 'decoy' && s.target ? (
-      <Link to={link(fleetPaths.decoy(s.target))}>{s.target}</Link>
+      <Link to={link(paths.decoy(s.target))}>{s.target}</Link>
     ) : s.scope === 'sensor' && s.target ? (
-      <Link to={link(fleetPaths.sensor(s.target))}>{s.target}</Link>
+      <Link to={link(paths.sensor(s.target))}>{s.target}</Link>
     ) : (
       (s.target ?? '—')
     );
@@ -116,6 +115,7 @@ export function KillSwitchPage() {
             </div>
           ) : (
             <ApprovalRequest
+              invalidates={['approvals', 'fleet']}
               kind="killswitch.release"
               objectId={s.id}
               what="Releasing this kill switch"

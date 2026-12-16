@@ -2,20 +2,23 @@ import { useState } from 'react';
 import type { NewDisclosure, RecipientKind } from '@/api/schemas';
 import { useOperationAccess, usePermission } from '@/auth';
 import {
+  Banner,
   Button,
   Checkbox,
+  describeError,
   Dialog,
   Field,
   Select,
-  TextInput,
   Textarea,
-  describeError,
+  TextInput,
   useToast,
 } from '@/components';
-import { ApprovalPending, useApprovalFallback } from './approval';
+import { ApprovalNeeded } from '@/components/approval';
+import { useApprovalFallback } from './approval';
 import { useCreateDisclosure } from './data';
-import { Banner, RECIPIENT_KIND_LABEL, fieldErrorsOf } from './ui';
+import { RECIPIENT_KIND_LABEL } from './ui';
 import styles from './sharing.module.css';
+import { fieldErrorsOf } from '@/api';
 
 const lines = (s: string) =>
   s
@@ -127,7 +130,11 @@ export function NewDisclosureDialog({
           </Button>
         }
       >
-        <ApprovalPending approval={fallback.approval} what="this disclosure" />
+        <ApprovalNeeded
+          approvalId={fallback.approval.id}
+          filed={fallback.approval.filed}
+          what="this disclosure"
+        />
       </Dialog>
     );
 

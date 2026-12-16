@@ -1,35 +1,35 @@
 import { Plus, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router';
-import { isApiError, type SuccessBody } from '@/api';
+import { fieldProblemsOf, isApiError, type SuccessBody } from '@/api';
 import type * as S from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import {
   Button,
   Checkbox,
+  describeError,
   Field,
   IconButton,
-  TextInput,
+  ListEditor,
   Textarea,
-  describeError,
+  TextInput,
   useToast,
 } from '@/components';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { useReplaceWorld } from './data';
-import { fieldId, personaOfPath, worldPaths } from './paths';
 import styles from './world.module.css';
+import { paths } from '@/app/paths';
+import { fieldId, personaOfPath } from './fields';
 
 type WorldDetail = SuccessBody<'getWorld'>;
 
 type Messages = (path: string) => string | undefined;
 
-function ListEditor({
+/** A list field of the definition, with the check's findings on the list and on each entry. */
+function ListField({
   path,
-  label,
-  items,
-  onChange,
   messagesFor,
-  placeholder,
+  ...props
 }: {
   path: 'domains' | 'external_domains' | 'public_ranges';
   label: string;
@@ -39,42 +39,13 @@ function ListEditor({
   placeholder: string;
 }) {
   return (
-    <fieldset className={styles.fieldset}>
-      <legend>{label}s</legend>
-      {messagesFor(path) && (
-        <p className={styles.danger} id={fieldId(path)} tabIndex={-1}>
-          {messagesFor(path)}
-        </p>
-      )}
-      {items.map((v, i) => (
-        <div key={i} className={styles.listRow}>
-          <Field label={`${label} ${i + 1}`} error={messagesFor(`${path}.${i}`)}>
-            <TextInput
-              id={fieldId(`${path}.${i}`)}
-              mono
-              value={v}
-              placeholder={placeholder}
-              onChange={(e) => onChange(items.map((x, k) => (k === i ? e.target.value : x)))}
-            />
-          </Field>
-          <IconButton
-            label={`Remove ${label.toLowerCase()} ${i + 1}`}
-            icon={<Trash2 size={14} aria-hidden="true" />}
-            size="sm"
-            onClick={() => onChange(items.filter((_, k) => k !== i))}
-          />
-        </div>
-      ))}
-      <div className={styles.row}>
-        <Button
-          size="sm"
-          icon={<Plus size={14} aria-hidden="true" />}
-          onClick={() => onChange([...items, ''])}
-        >
-          Add {label.toLowerCase()}
-        </Button>
-      </div>
-    </fieldset>
+    <ListEditor
+      {...props}
+      error={messagesFor(path)}
+      errorId={fieldId(path)}
+      itemError={(i) => messagesFor(`${path}.${i}`)}
+      itemId={(i) => fieldId(`${path}.${i}`)}
+    />
   );
 }
 
@@ -194,7 +165,7 @@ export function DefinitionForm({
   const set = <K extends keyof S.WorldDefinition>(k: K, v: S.WorldDefinition[K]) =>
     setDraft((d) => ({ ...d, [k]: v }));
   const err = replace.error;
-  const refusals = isApiError(err) ? err.fieldErrors : [];
+  const refusals = fieldProblemsOf(err);
   const check = world.status.last_check ?? null;
 
   const messagesFor: Messages = (path) => {
@@ -269,7 +240,7 @@ export function DefinitionForm({
                 return (
                   <li key={`${f.field}:${f.message}`}>
                     {persona ? (
-                      <Link to={worldPaths.persona(persona)} className="mono">
+                      <Link to={paths.personaFactSheet(persona)} className="mono">
                         {f.field}
                       </Link>
                     ) : (
@@ -345,7 +316,7 @@ export function DefinitionForm({
           {text('public_ca', 'Public certificate authority')}
           {text('private_supernet', 'Private supernet', 'Inside 10/8, 172.16/12 or 192.168/16.')}
         </div>
-        <ListEditor
+        <ListField
           path="domains"
           label="Public domain"
           items={draft.domains ?? []}
@@ -353,7 +324,7 @@ export function DefinitionForm({
           messagesFor={messagesFor}
           placeholder="name.example"
         />
-        <ListEditor
+        <ListField
           path="external_domains"
           label="Partner domain"
           items={draft.external_domains ?? []}
@@ -361,7 +332,7 @@ export function DefinitionForm({
           messagesFor={messagesFor}
           placeholder="supplier.example"
         />
-        <ListEditor
+        <ListField
           path="public_ranges"
           label="Public range"
           items={draft.public_ranges ?? []}

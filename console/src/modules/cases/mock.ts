@@ -20,7 +20,8 @@ import {
   type ListSpec,
   type MockContext,
 } from '@/api/mock/kit';
-import { HOSTILE } from '@/api/mock';
+import { HOSTILE } from '@/api/mock/hostile';
+import { illustrativeDocument } from '@/api/mock/objects';
 import type * as S from '@/api/schemas';
 import type { Rng } from '@/lib/random';
 import { CASE_CATALOG } from './catalog';
@@ -132,18 +133,12 @@ function rowOf(r: CaseRecord): S.CaseRow {
   };
 }
 
-/** File digests of sessions that dropped a file, for artifact items (as the artifacts mock sees them). */
+/** Digests of the world's captured files that sessions dropped (`World.artifacts`), for artifact items. */
 function artifactDigests(ctx: MockContext, limit: number): string[] {
-  const out: string[] = [];
-  for (const s of ctx.world.sessions) {
-    if (out.length >= limit) break;
-    if (s.hostile || s.facets.fileNames.length === 0) continue;
-    const m = ctx.world.material(s.summary.id);
-    const sha = m?.detail.transactions.find((t) => t.event.file?.hash?.sha256)?.event.file?.hash
-      ?.sha256;
-    if (sha && !out.includes(sha)) out.push(sha);
-  }
-  return out;
+  return ctx.world.artifacts
+    .filter((a) => a.sessionIds.length > 0 && a.index !== 0)
+    .slice(0, limit)
+    .map((a) => a.sha256);
 }
 
 const TEAMS = ['team:network', 'team:identity', 'team:soc', 'team:workplace'] as const;
@@ -170,10 +165,12 @@ function seedCases(ctx: MockContext) {
   const trips = ctx.world.tokenTrips;
   const hostileSession = ctx.world.hostileSessionIds[0];
 
-  for (let i = 0; i < 28; i++) {
+  // The world's cases (`World.cases`): their identifiers and alerts are the ones the alerting mock
+  // shows, so a case named by an alert opens here and an alert item opens there.
+  ctx.world.cases.forEach((seed, i) => {
     const created = ctx.now - (i * 19 + rng.int(1, 18)) * HOUR - rng.int(0, 50) * MINUTE;
     const by = PEOPLE[i % PEOPLE.length] ?? 'dev-soc-lead';
-    const id = typedId(rng, 'cas');
+    const id = seed.id;
     const status: S.CaseStatus = i % 5 === 4 ? 'closed' : i % 3 === 1 ? 'investigating' : 'open';
     const severity: S.Severity =
       (['critical', 'high', 'medium', 'low'] as const)[i % 4] ?? 'medium';
@@ -225,7 +222,7 @@ function seedCases(ctx: MockContext) {
     const s2 = sessions[(i * 7 + 3) % Math.max(1, sessions.length)];
     if (s1) add('session', s1.summary.id, i === 0 ? 'First request of the campaign.' : null);
     if (s2 && i % 2 === 0) add('session', s2.summary.id);
-    add('alert', typedId(rng, 'alr'));
+    for (const alert of seed.alertIds) add('alert', alert);
     const digest = digests[i % Math.max(1, digests.length)];
     if (digest && i % 3 === 0) add('artifact', digest, 'Second stage fetched by the decoy.');
     const trip = trips[i % Math.max(1, trips.length)];
@@ -262,7 +259,7 @@ function seedCases(ctx: MockContext) {
     }
     value.updated_at = iso(Math.min(at, ctx.now - MINUTE));
     store.set(id, { value, revision: (value.timeline ?? []).length });
-  }
+  });
 
   // One packaged export on the first case.
   const first = [...store.values()][0];
@@ -316,6 +313,8 @@ function buildExport(
       redacted: false,
     },
   ].map((f) => ({ ...f, sha256: fakeSha256(`${id}:${f.name}`) }));
+  const manifestSha = fakeSha256(`${id}:manifest`);
+  registerPackage(ctx, id, rec, files, manifestSha, redact);
   return {
     id,
     case_id: rec.value.id,
@@ -336,10 +335,62 @@ function buildExport(
         created: iso(ctx.now),
         created_by: by,
         files,
-        manifest_sha256: fakeSha256(`${id}:manifest`),
+        manifest_sha256: manifestSha,
       },
     },
   };
+}
+
+/**
+ * Registers the members of an evidence package (and its manifest) with the object store, so the
+ * evidence panel downloads them through `downloadObject`. Members are illustrative JSON
+ * documents built from the case as it was packaged; redacted packages leave internal fields out.
+ */
+function registerPackage(
+  ctx: MockContext,
+  id: string,
+  rec: CaseRecord,
+  files: readonly S.ManifestFile[],
+  manifestSha: string,
+  redact: boolean,
+) {
+  const snapshot = structuredClone(rec.value);
+  const items = snapshot.items ?? [];
+  const member = (f: S.ManifestFile, n: number) => () => {
+    if (f.name === 'case.json')
+      return illustrativeDocument('case', {
+        package: id,
+        case: {
+          id: snapshot.id,
+          title: snapshot.title,
+          status: snapshot.status,
+          severity: snapshot.severity ?? null,
+          ...(redact ? {} : { assignee: snapshot.assignee ?? null, tags: snapshot.tags ?? [] }),
+        },
+      });
+    if (f.name === 'custody.json')
+      return illustrativeDocument('custody', {
+        package: id,
+        files: files.filter((x) => x.name !== 'custody.json').map((x) => [x.name, x.sha256]),
+      });
+    const item = items[n - 1];
+    return illustrativeDocument('case_item', {
+      package: id,
+      item: item ? { kind: item.kind, ref_id: item.ref_id ?? null, text: item.text ?? null } : null,
+    });
+  };
+  files.forEach((f, n) =>
+    ctx.objects.put(f.sha256, { producer: 'cases', mediaType: f.media_type, bytes: member(f, n) }),
+  );
+  ctx.objects.put(manifestSha, {
+    producer: 'cases',
+    mediaType: 'application/json',
+    bytes: () =>
+      illustrativeDocument('evidence_manifest', {
+        reference: id,
+        files: files.map((f) => ({ name: f.name, sha256: f.sha256, size: f.size })),
+      }),
+  });
 }
 
 function caseSpec(store: Map<string, CaseRecord>): ListSpec<S.CaseRow> {

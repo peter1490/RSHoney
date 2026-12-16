@@ -6,7 +6,7 @@ called by a page; none is machine-only.
 
 ## Pages
 
-| Path (`./paths.ts`)           | Page                                      | Operations                                                                                                    |
+| Path (`paths.*`)              | Page                                      | Operations                                                                                                    |
 | ----------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `/admin`                      | `AdminHomePage`: sections, or the reason  | (access decisions only)                                                                                       |
 | `/admin/approvals`            | `ApprovalsPage`: inbox, new request       | `listApprovals`, `createApproval`                                                                             |
@@ -22,9 +22,10 @@ called by a page; none is machine-only.
 | `/admin/backups`, `/:id`      | `BackupsPage`, `BackupPage`               | `listBackups`, `startBackup` (202), `getBackup`                                                               |
 | `/admin/sso`                  | `SsoPage` (read-only)                     | `getSsoSettings`                                                                                              |
 
-Links for other modules: `approvalPath(id)` (open an approval request, e.g. after a 409
-`approval_required` carrying `approval_id`) and `approvalsPath(view?)`. All other links are in
-`adminPaths`.
+Links (`src/app/paths.ts`): other modules open an approval request with `paths.approval(id)`
+(e.g. after a 409 `approval_required` carrying `approval_id`) and the inbox with
+`paths.approvals(view?)`; they show a change waiting for a second person with
+`ApprovalNeeded` / `ApprovalStatus` from `@/components/approval`.
 
 ## Rules the pages follow
 
@@ -72,5 +73,6 @@ Run `npm run check:module -- admin`.
 - The grants catalog has no `state` field: the state filter applies to the loaded rows.
 - Approvals filed by other modules link here; a deception engineer holds `decoys.expose`
   (two-person) but not `admin.manage`/`audit.read`, so the registry hides this module from them.
-- Candidates for `src/components`: `ConfirmDialog`, `Facts`, `When`, `LoadMore`,
-  `SettingsDiff`, `FieldErrors`, `Gate`, `TwoPersonPanel`.
+- `ConfirmDialog`, `Facts` (now `KeyValues`), `When`, `LoadMore`, `FieldErrors` and `Gate` moved
+  to `src/components/`. `TwoPersonPanel` stays here: it drives the shared approval request
+  (approve, reject, withdraw, execute), unlike the sharing module's embedded decision.

@@ -2,13 +2,12 @@ import { Plus } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useOperationAccess } from '@/auth';
 import { Button } from '@/components';
-import { useTableUrlState, type SortState } from '@/investigation';
+import { ListView, type SortState, useTableUrlState } from '@/investigation';
 import { formatSortParam } from '@/investigation/DataTable/useTableUrlState';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { AllowEntryDialog } from './AllowEntryDialog';
 import { ALLOW_COLUMNS } from './columns';
 import { useAllowEntries, useSharingFields } from './data';
-import { ListView } from './ListView';
 import styles from './sharing.module.css';
 
 const DEFAULT_SORT: SortState = { id: 'created_at', desc: true };

@@ -16,8 +16,8 @@ import { quoteValue } from '@/lib/query';
 import { SecretReveal } from './SecretReveal';
 import { ValidityRequest } from './ValidityRequest';
 import { useAttempt } from './data';
-import { credentialPaths } from './paths';
 import styles from './credentials.module.css';
+import { paths } from '@/app/paths';
 
 /**
  * One credential attempt: what was tried, from where, against which decoy, and the keyed hash of
@@ -28,7 +28,7 @@ export function AttemptPage() {
   const { id = '' } = useParams();
   const { search } = useLocation();
   const q = useAttempt(id);
-  const crumbs = [{ label: 'Credentials', to: withGlobalParams(credentialPaths.attempts, search) }];
+  const crumbs = [{ label: 'Credentials', to: withGlobalParams(paths.credentials, search) }];
 
   if (q.isPending)
     return (
@@ -104,26 +104,26 @@ export function AttemptPage() {
             {a.secret_hash && (
               <li>
                 <Link
-                  to={to(credentialPaths.attemptsQuery(`secret_hash:${quoteValue(a.secret_hash)}`))}
+                  to={to(paths.credentialAttemptsQuery(`secret_hash:${quoteValue(a.secret_hash)}`))}
                 >
                   Attempts with the same secret
                 </Link>
               </li>
             )}
             <li>
-              <Link to={to(credentialPaths.attemptsQuery(`username:${quoteValue(a.username)}`))}>
+              <Link to={to(paths.credentialAttemptsQuery(`username:${quoteValue(a.username)}`))}>
                 Attempts with the same user name
               </Link>
             </li>
             <li>
-              <Link to={to(credentialPaths.directoryQuery(`username:${quoteValue(a.username)}`))}>
+              <Link to={to(paths.credentialDirectoryQuery(`username:${quoteValue(a.username)}`))}>
                 Directory matches for this name
               </Link>
             </li>
             {a.source_ip && (
               <li>
                 <Link
-                  to={to(credentialPaths.attemptsQuery(`source.ip:${quoteValue(a.source_ip)}`))}
+                  to={to(paths.credentialAttemptsQuery(`source.ip:${quoteValue(a.source_ip)}`))}
                 >
                   Attempts from the same source
                 </Link>

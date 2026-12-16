@@ -5,7 +5,7 @@ import { discoverModuleMocks, HOSTILE } from '@/api/mock';
 import type { CaseRow } from '@/api/schemas';
 import { renderApp, testRuntime, testWorld, type TestRuntime } from '@/test/utils';
 import { caseQuery } from './CasesPage';
-import { casePaths, parseAttach } from './paths';
+import { paths, parseAttach } from '@/app/paths';
 
 /** Nothing attacker-controlled became markup, a script, a link target or a download. */
 function expectInert() {
@@ -43,8 +43,8 @@ afterEach(() => {
 
 describe('Case paths', () => {
   it('encodes ids and reads only well-formed items', () => {
-    expect(casePaths.case('cas_a/b')).toBe('/cases/cas_a%2Fb');
-    expect(casePaths.withItem('session', 'ses_1')).toBe('/cases?attach=session%3Ases_1');
+    expect(paths.case('cas_a/b')).toBe('/cases/cas_a%2Fb');
+    expect(paths.casesWithItem('session', 'ses_1')).toBe('/cases?attach=session%3Ases_1');
     expect(parseAttach('session:ses_1')).toEqual({ kind: 'session', ref: 'ses_1' });
     expect(parseAttach('note:x')).toBeNull();
     expect(parseAttach(`alert:${'a'.repeat(200)}`)).toBeNull();
@@ -144,7 +144,7 @@ describe('Opening a case', () => {
   it('opens a case with the session named in the URL (W1, W3)', async () => {
     const user = userEvent.setup();
     const sid = session();
-    const { router } = renderApp({ path: casePaths.withItem('session', sid) });
+    const { router } = renderApp({ path: paths.casesWithItem('session', sid) });
     const banner = await screen.findByRole('note', { name: 'Item to attach' });
     expect(banner).toHaveTextContent(sid);
     await user.click(within(banner).getByRole('button', { name: 'Open a case with it' }));
@@ -164,7 +164,7 @@ describe('Opening a case', () => {
     const runtime = testRuntime();
     const c = await pickCase(runtime, (x) => x.status === 'open');
     const sid = testWorld().sessions.filter((x) => !x.hostile)[500]?.summary.id ?? '';
-    renderApp({ path: casePaths.caseWithItem(c.id, 'session', sid), runtime });
+    renderApp({ path: paths.caseWithItem(c.id, 'session', sid), runtime });
     const banner = await screen.findByRole('note', { name: 'Item to attach' });
     await user.click(within(banner).getByRole('button', { name: 'Attach session' }));
     const table = await screen.findByRole('table', { name: 'Attached objects' });
@@ -181,7 +181,7 @@ describe('Case page', () => {
     const runtime = testRuntime();
     const c = await pickCase(runtime, (x) => x.status === 'open');
     const update = vi.spyOn(runtime.transport, 'call');
-    renderApp({ path: casePaths.case(c.id), runtime });
+    renderApp({ path: paths.case(c.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Change' }));
     const dialog = await screen.findByRole('dialog', { name: 'Change the case' });
     await user.selectOptions(within(dialog).getByLabelText('State'), 'investigating');
@@ -203,7 +203,7 @@ describe('Case page', () => {
     const user = userEvent.setup();
     const runtime = testRuntime();
     const c = await pickCase(runtime, (x) => x.status === 'open');
-    renderApp({ path: casePaths.case(c.id), runtime });
+    renderApp({ path: paths.case(c.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Change' }));
     const dialog = await screen.findByRole('dialog', { name: 'Change the case' });
     // Someone else changes the case meanwhile.
@@ -227,7 +227,7 @@ describe('Case page', () => {
     const user = userEvent.setup();
     const runtime = testRuntime();
     const c = await pickCase(runtime, (x) => x.status === 'investigating');
-    renderApp({ path: casePaths.case(c.id), runtime });
+    renderApp({ path: paths.case(c.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Change' }));
     const dialog = await screen.findByRole('dialog', { name: 'Change the case' });
     await user.selectOptions(within(dialog).getByLabelText('State'), 'closed');
@@ -243,7 +243,7 @@ describe('Case page', () => {
     const c = await pickCase(runtime, (x) => x.status === 'open');
     const full = (await runtime.transport.call('getCase', { path: { id: c.id } })).body;
     const attached = full.items?.find((i) => i.kind === 'session')?.ref_id ?? '';
-    renderApp({ path: casePaths.case(c.id), runtime });
+    renderApp({ path: paths.case(c.id), runtime });
     const note = await screen.findByRole('form', { name: 'Add a note' });
     await user.type(within(note).getByLabelText('Note'), HOSTILE.markup);
     await user.click(within(note).getByRole('button', { name: 'Add note' }));
@@ -267,7 +267,7 @@ describe('Case page', () => {
   it('disables every change for a viewer, with the reason', async () => {
     const runtime = testRuntime({ roles: ['viewer'] });
     const c = await pickCase(runtime, (x) => x.status === 'open');
-    renderApp({ path: casePaths.case(c.id), runtime });
+    renderApp({ path: paths.case(c.id), runtime });
     for (const name of ['Change', 'Synchronise with the case tool', 'Export evidence']) {
       const b = await screen.findByRole('button', { name });
       expect(b).toBeDisabled();
@@ -280,7 +280,7 @@ describe('Case page', () => {
   it('blocks attaching to a closed case, with the reason', async () => {
     const runtime = testRuntime();
     const c = await pickCase(runtime, (x) => x.status === 'closed');
-    renderApp({ path: casePaths.case(c.id), runtime });
+    renderApp({ path: paths.case(c.id), runtime });
     const form = await screen.findByRole('form', { name: 'Attach an item' });
     expect(within(form).getByRole('button', { name: 'Attach' })).toHaveAttribute(
       'title',
@@ -290,7 +290,7 @@ describe('Case page', () => {
 
   it('shows a not-found state for an unknown case', async () => {
     const id = 'cas_0000000000000000000000000z';
-    renderApp({ path: casePaths.case(id) });
+    renderApp({ path: paths.case(id) });
     expect(await screen.findByText('Not found')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Retry/ })).toBeInTheDocument();
   });
@@ -304,7 +304,7 @@ describe('Evidence export', () => {
     const fetchFile = vi.spyOn(runtime.transport, 'fetchFile');
     vi.spyOn(URL, 'createObjectURL').mockImplementation(() => 'blob:mock');
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
-    const { router } = renderApp({ path: casePaths.case(c.id), runtime });
+    const { router } = renderApp({ path: paths.case(c.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Export evidence' }));
     const dialog = await screen.findByRole('dialog', { name: 'Export evidence' });
     await user.type(within(dialog).getByLabelText(/Reason/), 'Handed to legal.');
@@ -343,7 +343,7 @@ describe('Synchronisation with the case tool', () => {
     const user = userEvent.setup();
     const runtime = testRuntime();
     const c = await pickCase(runtime, (x) => !!x.external && x.status !== 'closed');
-    renderApp({ path: casePaths.case(c.id), runtime });
+    renderApp({ path: paths.case(c.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Synchronise with the case tool' }));
     const dialog = await screen.findByRole('dialog', { name: 'Synchronise with the case tool?' });
     expect(dialog).toHaveTextContent(/outside the platform/);

@@ -53,6 +53,7 @@ import {
   type MockStreamOut,
   type ModuleMockFactory,
 } from './kit';
+import { createObjectStore } from './objects';
 import { typedId } from './world';
 import { createContractValidator, type ContractValidator } from './validator';
 import type { World } from './world';
@@ -180,6 +181,7 @@ export function createMockTransportFrom(options: MockTransportOptions): MockTran
     world,
     rng: (label) => createRng(`${world.seed}:${label}`),
     catalogs: () => catalogs,
+    objects: createObjectStore(),
   };
 
   const handlers = new Map<OperationId, MockHandler<OperationId>>();

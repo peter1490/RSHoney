@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { isApiError } from '@/api';
-import { EmptyState, ErrorState } from '@/components';
+import { EmptyState, ErrorState, LoadMore } from '@/components';
 import {
   DataTable,
   QueryBar,
@@ -12,7 +12,7 @@ import { formatSortParam } from '@/investigation/DataTable/useTableUrlState';
 import { formatInt } from '@/lib/format';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { allOf, useListFields, type ListSearch } from './data';
-import { LoadMore, styles } from './ui';
+import { styles } from './ui';
 
 type ListOp = Parameters<typeof useListFields>[0];
 

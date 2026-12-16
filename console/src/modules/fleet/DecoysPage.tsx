@@ -11,6 +11,7 @@ import {
   EmptyState,
   ErrorState,
   Field,
+  LoadMore,
   Page,
   PageHeader,
   Select,
@@ -27,8 +28,7 @@ import { formatSortParam } from '@/investigation/DataTable/useTableUrlState';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { allOf, anyOf, useDecoys, useFleetHealth, useListFields } from './data';
-import { fleetPaths } from './paths';
-import { BurnBadge, ExposureBadge, FleetNav, LifecycleBadge, LoadMore, styles } from './ui';
+import { BurnBadge, ExposureBadge, FleetNav, LifecycleBadge, styles } from './ui';
 import {
   BURN_LABEL,
   BURN_STATUSES,
@@ -37,6 +37,7 @@ import {
   LIFECYCLE_LABEL,
   LIFECYCLE_STATES,
 } from './vocab';
+import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'updated_at', desc: true };
 /** A burn filter becomes an identifier filter; past this many decoys it is cut (URL length). */
@@ -200,7 +201,7 @@ export function DecoysPage() {
             icon={<Plus size={14} aria-hidden="true" />}
             disabled={!create.allowed}
             title={create.allowed ? undefined : create.reason}
-            onClick={() => navigate(withGlobalParams(fleetPaths.newDecoy, location.search))}
+            onClick={() => navigate(withGlobalParams(paths.newDecoy, location.search))}
           >
             New decoy
           </Button>
@@ -266,9 +267,7 @@ export function DecoysPage() {
             defaultSort={DEFAULT_SORT}
             manualSort
             loading={result.isPending && !noBurnMatch}
-            onRowActivate={(v) =>
-              navigate(withGlobalParams(fleetPaths.decoy(v.id), location.search))
-            }
+            onRowActivate={(v) => navigate(withGlobalParams(paths.decoy(v.id), location.search))}
             rowTone={(v) =>
               byDecoy.get(v.id)?.burn === 'burned'
                 ? 'danger'

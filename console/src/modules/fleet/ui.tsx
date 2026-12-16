@@ -4,13 +4,11 @@
  * table, "Load more"). Candidates for `src/components/`: `Stepper`, `KeyValues`, `FieldErrors`.
  */
 
-import type { ReactNode } from 'react';
 import { Link, useLocation } from 'react-router';
 import { isApiError, type ApiError } from '@/api';
 import type {
   BurnStatus,
   ExposureClass,
-  FieldProblem,
   LifecycleState,
   NodeHealthStatus,
   NodeState,
@@ -19,8 +17,7 @@ import type {
 import { withGlobalParams } from '@/app/navigation';
 import { type Decision } from '@/auth';
 import { PERMISSION_LABEL } from '@/auth';
-import { Badge, Button, cx } from '@/components';
-import { fleetPaths } from './paths';
+import { Badge } from '@/components';
 import {
   BURN_LABEL,
   BURN_TONE,
@@ -35,52 +32,53 @@ import {
   isInternetFacing,
 } from './vocab';
 import styles from './fleet.module.css';
+import { paths } from '@/app/paths';
 
 export { styles };
 
 const SECTIONS: { to: string; label: string; match: (p: string) => boolean }[] = [
   {
-    to: fleetPaths.decoys,
+    to: paths.fleet,
     label: 'Decoys',
-    match: (p) => p === fleetPaths.decoys || p.startsWith(`${fleetPaths.decoys}/decoys`),
+    match: (p) => p === paths.fleet || p.startsWith(`${paths.fleet}/decoys`),
   },
-  { to: fleetPaths.health, label: 'Health', match: (p) => p.startsWith(fleetPaths.health) },
+  { to: paths.fleetHealth, label: 'Health', match: (p) => p.startsWith(paths.fleetHealth) },
   {
-    to: fleetPaths.desiredState,
+    to: paths.desiredState,
     label: 'Desired state',
-    match: (p) => p.startsWith(fleetPaths.desiredState),
+    match: (p) => p.startsWith(paths.desiredState),
   },
   {
-    to: fleetPaths.killSwitches,
+    to: paths.killSwitches,
     label: 'Kill switches',
-    match: (p) => p.startsWith(fleetPaths.killSwitches),
+    match: (p) => p.startsWith(paths.killSwitches),
   },
-  { to: fleetPaths.sensors, label: 'Sensors', match: (p) => p.startsWith(fleetPaths.sensors) },
+  { to: paths.sensors, label: 'Sensors', match: (p) => p.startsWith(paths.sensors) },
   {
-    to: fleetPaths.farmNodes,
+    to: paths.farmNodes,
     label: 'Farm nodes',
-    match: (p) => p.startsWith(fleetPaths.farmNodes),
+    match: (p) => p.startsWith(paths.farmNodes),
   },
   {
-    to: fleetPaths.twinPools,
+    to: paths.twinPools,
     label: 'Twin pools',
-    match: (p) => p.startsWith(fleetPaths.twinPools),
+    match: (p) => p.startsWith(paths.twinPools),
   },
   {
-    to: fleetPaths.credentials,
+    to: paths.nodeCredentials,
     label: 'Node credentials',
-    match: (p) => p.startsWith(fleetPaths.credentials),
+    match: (p) => p.startsWith(paths.nodeCredentials),
   },
-  { to: fleetPaths.personas, label: 'Personas', match: (p) => p.startsWith(fleetPaths.personas) },
+  { to: paths.personas, label: 'Personas', match: (p) => p.startsWith(paths.personas) },
   {
-    to: fleetPaths.profileVersions,
+    to: paths.profileVersions,
     label: 'Profile versions',
-    match: (p) => p.startsWith(fleetPaths.profileVersions),
+    match: (p) => p.startsWith(paths.profileVersions),
   },
   {
-    to: fleetPaths.templates,
+    to: paths.campaignTemplates,
     label: 'Campaign templates',
-    match: (p) => p.startsWith(fleetPaths.templates),
+    match: (p) => p.startsWith(paths.campaignTemplates),
   },
 ];
 
@@ -103,20 +101,6 @@ export function FleetNav() {
         ))}
       </ul>
     </nav>
-  );
-}
-
-/** A definition list of labelled values. */
-export function KeyValues({ items, label }: { items: [string, ReactNode][]; label?: string }) {
-  return (
-    <dl className={styles.kv} aria-label={label}>
-      {items.map(([k, v]) => (
-        <div key={k} style={{ display: 'contents' }}>
-          <dt>{k}</dt>
-          <dd>{v ?? '—'}</dd>
-        </div>
-      ))}
-    </dl>
   );
 }
 
@@ -168,41 +152,6 @@ export function ChannelBadge({ channel }: { channel: ReleaseChannel }) {
   );
 }
 
-/** The field errors of a refused change (`validation_failed`, `policy_violation`). */
-export function fieldErrorsOf(error: unknown): readonly FieldProblem[] {
-  return isApiError(error) ? error.fieldErrors : [];
-}
-
-/** The API's detail and field errors of a refused change, as an alert. */
-export function ChangeError({ error, label }: { error: unknown; label?: string }) {
-  if (!error) return null;
-  const e = isApiError(error) ? error : null;
-  const fields = fieldErrorsOf(error);
-  const title = e
-    ? e.isPreconditionFailed
-      ? 'It changed since you loaded it. Reload it, check the new version, and try again.'
-      : e.isUnavailable
-        ? `Not available yet: ${e.detail ?? e.title}`
-        : (e.detail ?? e.title)
-    : error instanceof Error
-      ? error.message
-      : String(error);
-  return (
-    <div role="alert" aria-label={label ?? 'Refused'} className={styles.errors}>
-      <p style={{ margin: 0 }}>{title}</p>
-      {fields.length > 0 && (
-        <ul className={styles.list}>
-          {fields.map((f, i) => (
-            <li key={`${f.field}-${i}`}>
-              <span className="mono">{f.field}</span>: {f.message}
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
-
 /** Whether an error says the object changed since it was read (412). */
 export function isStale(error: unknown): error is ApiError {
   return isApiError(error) && error.isPreconditionFailed;
@@ -227,57 +176,6 @@ export function PermissionLine({ decision }: { decision: Decision }) {
     <p className={styles.muted} data-permission="held">
       Your permission: {label} ({mode}).
     </p>
-  );
-}
-
-/** Steps of a wizard; the current one is marked for assistive technology. */
-export function Stepper({
-  steps,
-  current,
-  label,
-}: {
-  steps: readonly string[];
-  current: number;
-  label: string;
-}) {
-  return (
-    <ol className={styles.steps} aria-label={label}>
-      {steps.map((s, i) => (
-        <li
-          key={s}
-          className={cx(styles.step, i < current && styles.stepDone)}
-          aria-current={i === current ? 'step' : undefined}
-        >
-          <span className={styles.stepNumber} aria-hidden="true">
-            {i + 1}
-          </span>
-          {s}
-          {i < current && <span className="visually-hidden"> (done)</span>}
-        </li>
-      ))}
-    </ol>
-  );
-}
-
-/** A "Load more" button under a paged list. */
-export function LoadMore({
-  hasNext,
-  loading,
-  onLoad,
-  label,
-}: {
-  hasNext: boolean;
-  loading: boolean;
-  onLoad: () => void;
-  label: string;
-}) {
-  if (!hasNext) return null;
-  return (
-    <div className={styles.loadMore}>
-      <Button onClick={onLoad} loading={loading}>
-        {label}
-      </Button>
-    </div>
   );
 }
 

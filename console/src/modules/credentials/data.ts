@@ -5,18 +5,9 @@
  * navigation.
  */
 
-import { useMemo } from 'react';
-import {
-  rangeParams,
-  type ListOperationId,
-  useApiInfiniteList,
-  useApiMutation,
-  useApiQuery,
-  useExport,
-  useSecretMutation,
-} from '@/api';
-import type { FieldCatalog, ValidityCheckView } from '@/api/schemas';
-import type { FieldDescriptor } from '@/lib/query';
+import { useApiInfiniteList, useApiMutation, useApiQuery, useSecretMutation } from '@/api';
+import type { ValidityCheckView } from '@/api/schemas';
+import { listQueryParams as listQuery, type ListSearch } from '@/investigation';
 
 /** Rows per page (the API accepts up to 500). */
 export const CREDENTIAL_PAGE_SIZE = 100;
@@ -27,43 +18,6 @@ export type CredentialListId =
   | 'listDirectoryMatches'
   | 'listHoneyCredentials'
   | 'listValidityChecks';
-
-type Range = { from: number; to: number };
-
-/**
- * The search fields of a list operation, as the API describes them (`getListFields`). Any list
- * operation of the contract (the artifacts module reuses it).
- */
-export function useListFields(operationId: ListOperationId) {
-  const q = useApiQuery(
-    'getListFields',
-    { path: { operation_id: operationId } },
-    { staleTime: Infinity },
-  );
-  const fields = useMemo<FieldDescriptor[]>(() => toDescriptors(q.data), [q.data]);
-  return { ...q, fields };
-}
-
-function toDescriptors(catalog: FieldCatalog | undefined): FieldDescriptor[] {
-  return (catalog?.fields ?? []).map((f) => ({
-    name: f.name,
-    type: f.type,
-    description: f.description,
-    ...(f.values ? { values: f.values } : {}),
-  }));
-}
-
-export interface ListSearch {
-  q: string;
-  /** `field` or `-field` of the catalog's sortable fields. */
-  sort?: string;
-  /** On the catalog's time field; absent: every row whatever its time. */
-  range?: Range;
-}
-
-function listQuery(s: ListSearch) {
-  return { q: s.q || undefined, sort: s.sort, ...(s.range ? rangeParams(s.range) : {}) };
-}
 
 /** Credential attempts (secrets as keyed hashes only), paged by cursor. */
 export function useAttemptSearch(search: ListSearch) {
@@ -111,14 +65,6 @@ export function useValiditySearch(search: ListSearch, enabled: boolean) {
     { query: listQuery(search) },
     { limit: CREDENTIAL_PAGE_SIZE, enabled },
   );
-}
-
-/** Exports every matching row of a list through the API (audited, exported fields only). */
-export function useListExport() {
-  const run = useExport();
-  return (id: ListOperationId, search: ListSearch, format: 'csv' | 'jsonl', name: string) =>
-    // Every list operation takes the same `q`, `sort`, `from` and `to` query parameters.
-    run(id, { query: listQuery(search) } as Parameters<typeof run>[1], format, name);
 }
 
 /** One attempt (its secret as a keyed hash). */

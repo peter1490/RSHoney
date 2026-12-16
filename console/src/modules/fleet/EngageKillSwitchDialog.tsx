@@ -3,12 +3,20 @@ import { Link, useLocation } from 'react-router';
 import type { KillSwitch, KillSwitchScope } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useOperationAccess } from '@/auth';
-import { Button, Dialog, Field, Select, TextInput, Textarea } from '@/components';
+import {
+  Button,
+  ChangeError,
+  Dialog,
+  Field,
+  KeyValues,
+  Select,
+  Textarea,
+  TextInput,
+} from '@/components';
 import { formatInt } from '@/lib/format';
 import { useDecoyLookup, useEngageKillSwitch, useFleetHealth, useSensorLookup } from './data';
-import { fleetPaths } from './paths';
 import { sensorGroups } from './placement';
-import { ChangeError, KeyValues, PermissionLine, styles } from './ui';
+import { PermissionLine, styles } from './ui';
 import {
   KILL_SWITCH_SCOPES,
   SCOPE_EFFECT,
@@ -16,6 +24,7 @@ import {
   isExposedState,
   scopeNeedsTarget,
 } from './vocab';
+import { paths } from '@/app/paths';
 
 /** An affected object (`decoy:<id>`, `sensor:<id>`, `farm_node:<name>`) as a link. */
 export function AffectedLink({ entry }: { entry: string }) {
@@ -23,11 +32,11 @@ export function AffectedLink({ entry }: { entry: string }) {
   const [kind, id = ''] = entry.split(/:(.*)/s);
   const to =
     kind === 'decoy'
-      ? fleetPaths.decoy(id)
+      ? paths.decoy(id)
       : kind === 'sensor'
-        ? fleetPaths.sensor(id)
+        ? paths.sensor(id)
         : kind === 'farm_node'
-          ? fleetPaths.farmNode(id)
+          ? paths.farmNode(id)
           : null;
   const label = kind === 'farm_node' ? 'Farm node' : kind === 'sensor' ? 'Sensor' : 'Decoy';
   return to ? (
@@ -132,7 +141,7 @@ export function EngageKillSwitchDialog({ onClose, initial }: EngageKillSwitchDia
             {engaged.scope === 'session'
               ? 'The session was cut off; there is nothing to release.'
               : 'Releasing it takes a two-person request.'}{' '}
-            <Link to={withGlobalParams(fleetPaths.killSwitch(engaged.id), location.search)}>
+            <Link to={withGlobalParams(paths.killSwitch(engaged.id), location.search)}>
               Open the kill switch
             </Link>
           </p>

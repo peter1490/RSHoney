@@ -16,9 +16,9 @@ credentials were used, and the two-person validity check (decision D7).
 | `/credentials/validity`     | `ValidityPage`      | Validity-check requests as the API reports them (needs the named grant; not requested without it).                                          |
 | `/credentials/validity/:id` | `ValidityCheckPage` | One request: reason, state, refusal, result; approve or reject as the second person (If-Match, optional comment).                           |
 
-Path helpers: `credentialPaths` in `paths.ts` (`attempts`, `attempt(id)`, `attemptsQuery(q)`,
-`patterns`, `pattern(id)`, `directory`, `directoryQuery(q)`, `honey`, `validity`,
-`validityCheck(id)`), all built on `paths.credentials` with `encodeURIComponent`.
+Links (`src/app/paths.ts`): `paths.credentials`, `credentialAttempt(id)`,
+`credentialAttemptsQuery(q)`, `credentialPatterns`, `credentialPattern(id)`, `credentialDirectory`,
+`credentialDirectoryQuery(q)`, `honeyCredentials`, `validityChecks`, `validityCheck(id)`.
 
 ## Operations used
 
@@ -52,5 +52,5 @@ builds the mock with checks `off` (default), `refusing` or `checking` for tests.
   not server-side aggregates (no aggregation operation).
 - `HoneyCredential` has no "used against a production system" flag; the page shows uses only.
 - No operation reports whether validity checks are enabled.
-- Shared-component candidates: `ListView` / `useListUrlState` (query bar + table + filter errors +
-  API export), `ResultText`. Reuses `ReasonDialog` and `useOperation` from `../actors/`.
+- Lists use the shared `OperationListView` / `useListUrlState` (`src/investigation/ListView/`);
+  dialogs use `ReasonDialog` and `useOperation` (`src/components/`). `ResultText` stays here.

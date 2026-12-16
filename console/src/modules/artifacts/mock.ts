@@ -1,14 +1,15 @@
 /**
  * UNVERIFIED — not captured from a reference system.
  *
- * Mock of the `artifacts` API module over the shared world. The world carries no samples, so this
- * mock builds a deterministic set of illustrative artifacts (generic file types, families named
- * `illustrative-*`, indicators in documentation address ranges and `.example` names) and attaches
- * each to sessions of the world that reached payload delivery or beyond. No sample bytes exist:
- * archives are records whose digest the shared `downloadObject` does not serve. Rules follow
- * crates/rsh-api artifacts/mod.rs: reason 10–1000 characters, case reference 1–128, password of
- * printable ASCII, a dev builder that writes ZipCrypto only, 409 when the platform does not hold
- * the bytes, sharing only to a configured partner at a marking it accepts, samples only with
+ * Mock of the `artifacts` API module over the shared world. The world names its captured files
+ * (`World.artifacts`: digests the sessions' file events carry, and the sessions that dropped
+ * each); this mock dresses each as an illustrative artifact (generic file types, families named
+ * `illustrative-*`, indicators in documentation address ranges and `.example` names) sighted on
+ * those sessions. No sample bytes exist: an archive is registered with the object store
+ * (`ctx.objects`) as an illustrative document, which the shared `downloadObject` serves. Rules
+ * follow crates/rsh-api artifacts/mod.rs: reason 10–1000 characters, case reference 1–128,
+ * password of printable ASCII, a dev builder that writes ZipCrypto only, 409 when the platform does
+ * not hold the bytes, sharing only to a configured partner at a marking it accepts, samples only with
  * `evidence.download` and to a partner that accepts them, and a CTI connector that is off by
  * default (422 "nothing was sent") unless a test turns it on.
  */
@@ -29,23 +30,28 @@ import {
   type ModuleMockFactory,
 } from '@/api/mock/kit';
 import { HOSTILE } from '@/api/mock/hostile';
-import type { MockSession } from '@/api/mock/world';
+import { illustrativeDocument } from '@/api/mock/objects';
+import {
+  ARTIFACT_COUNT,
+  HOSTILE_ARTIFACT_INDEX,
+  artifactDigest,
+  type MockSession,
+} from '@/api/mock/world';
 import type * as S from '@/api/schemas';
 import { ARTIFACT_CATALOG, TLPS } from './catalog';
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
-const ARTIFACT_COUNT = 36;
 const MAX_HISTORY = 20;
 
 /** The artifact carrying the hostile fixtures (names, sighting, indicators). */
-export const HOSTILE_ARTIFACT = 0;
+export const HOSTILE_ARTIFACT = HOSTILE_ARTIFACT_INDEX;
 /** An artifact whose bytes the platform does not hold (every seventh, from index 6). */
 export const NOT_HELD_ARTIFACT = 6;
 
-/** SHA-256 of the illustrative artifact at `index` for a world seed. */
+/** SHA-256 of the illustrative artifact at `index` for a world seed (`World.artifacts`). */
 export function artifactSha(seed: number, index: number): string {
-  return fakeSha256(`${seed}:artifact:${index}`);
+  return artifactDigest(seed, index);
 }
 
 export type CtiMode = 'disabled' | 'enabled';
@@ -174,15 +180,6 @@ interface Stored {
 export function createArtifactsBackend(ctx: MockContext, options: ArtifactsMockOptions = {}) {
   const w = ctx.world;
   const cti: CtiMode = options.cti ?? 'disabled';
-  const delivering = w.sessions.filter(
-    (s) =>
-      s.summary.max_stage === 'payload_delivery' ||
-      s.summary.max_stage === 'execution' ||
-      s.summary.max_stage === 'interactive',
-  );
-  const hostileSsh = w.hostileSessionIds
-    .map((id) => w.session(id))
-    .find((s) => s?.summary.protocol === 'ssh');
 
   const stored = new Map<string, Stored>();
   const order: string[] = [];
@@ -196,12 +193,13 @@ export function createArtifactsBackend(ctx: MockContext, options: ArtifactsMockO
     const held = i % 7 !== NOT_HELD_ARTIFACT;
     const derivedFrom = i % 9 === 8 && i > 0 ? artifactSha(ctx.seed, i - 1) : null;
 
-    // Sightings: sessions of the world that reached payload delivery or beyond.
-    const picks: MockSession[] =
-      delivering.length > 0 ? r.sample(delivering, Math.min(delivering.length, r.int(1, 6))) : [];
-    if (hostile && hostileSsh) picks.unshift(hostileSsh);
+    // Sightings: the sessions of the world that dropped this file (`World.artifacts`, whose
+    // file events name the same digest), newest first; the hostile file is the hostile session's.
+    const picks: MockSession[] = (w.artifacts[i]?.sessionIds ?? [])
+      .map((id) => w.session(id))
+      .filter((s): s is MockSession => s !== undefined);
     const at = (s: MockSession) => Date.parse(s.summary.started_at);
-    picks.sort((a, b) => at(b) - at(a));
+    picks.sort((a, b) => Number(b.hostile) - Number(a.hostile) || at(b) - at(a));
     const n = (k: number) => 10 + ((i * 7 + k) % 240);
     const url = `http://198.51.100.${n(1)}/x${i}.${t.ext}`;
     const sightings: S.ArtifactSighting[] = picks.map((s, k) => ({
@@ -419,6 +417,18 @@ export function createArtifactsBackend(ctx: MockContext, options: ArtifactsMockO
     const n = archives.get(a.artifact.sha256)?.length ?? 0;
     const id = typedId(ctx.rng(`arc:${a.artifact.sha256}:${n}:${reason}`), 'arc');
     const archiveSha = fakeSha256(`archive:${id}`);
+    // The archive is what the safe download saves (through `downloadObject`); the mock holds no
+    // sample, so its bytes are an illustrative document naming what the archive would hold.
+    ctx.objects.put(archiveSha, {
+      producer: 'artifacts',
+      mediaType: 'application/zip',
+      bytes: () =>
+        illustrativeDocument('sample_archive', {
+          archive: id,
+          encryption: 'zip_crypto',
+          entries: [{ name: `${a.artifact.sha256}.bin`, size: a.artifact.size }],
+        }),
+    });
     return {
       id,
       sha256: a.artifact.sha256,

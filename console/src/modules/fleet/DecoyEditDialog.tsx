@@ -10,19 +10,20 @@ import type {
 } from '@/api/schemas';
 import {
   Button,
+  ChangeError,
   Checkbox,
   Dialog,
   Field,
   Select,
-  TextInput,
   Textarea,
+  TextInput,
   useToast,
 } from '@/components';
-import { ApprovalRequest } from './approvals';
 import { useReplaceDecoy, useSensorLookup, useTwinPoolLookup } from './data';
 import { sensorGroups } from './placement';
-import { ChangeError, isStale, parseList, styles } from './ui';
+import { isStale, parseList, styles } from './ui';
 import { EXPOSURE_CLASSES, EXPOSURE_CLASS_LABEL, isInternetFacing } from './vocab';
+import { ApprovalRequest } from '@/components/approval';
 
 /** Twin limits proposed when promotion is first enabled (the API checks them). */
 const NEW_TWIN_POLICY: TwinQualificationPolicy = {
@@ -285,6 +286,7 @@ export function DecoyEditDialog({ decoy, etag, onClose, onReload }: DecoyEditDia
             </p>
             {needed.map((n) => (
               <ApprovalRequest
+                invalidates={['approvals', 'fleet']}
                 key={n.kind}
                 kind={n.kind}
                 objectId={decoy.id}

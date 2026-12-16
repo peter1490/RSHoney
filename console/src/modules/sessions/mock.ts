@@ -20,6 +20,7 @@ import {
 } from '@/api/mock/kit';
 import { decidePermission } from '@/api/access';
 import { whoAmIFor } from '@/api/mock/mockTransport';
+import { serveObject } from '@/api/mock/objects';
 import type { MockSession } from '@/api/mock/world';
 import type * as S from '@/api/schemas';
 import { SAVED_SEARCH_CATALOG, SESSION_CATALOG } from './catalog';
@@ -206,24 +207,8 @@ export default defineMock((ctx) => {
         };
       },
 
-      downloadObject: (req) => {
-        const sha = req.path.sha256;
-        const recording = ctx.world.recording(sha);
-        if (recording)
-          return {
-            file: new Blob([recording as Uint8Array<ArrayBuffer>]),
-            contentType: 'application/octet-stream',
-          };
-        for (const s of ctx.world.sessions.slice(0, 200)) {
-          const m = ctx.world.material(s.summary.id);
-          if (m?.detail.links.some((l) => l.sha256 === sha && l.kind !== 'capture'))
-            problem(
-              'policy_violation',
-              'captured content is never served raw: read it in the session replay, or request an encrypted archive',
-            );
-        }
-        problem('not_found', 'no such object');
-      },
+      // One handler for every object (recordings, and what other modules register).
+      downloadObject: serveObject,
 
       runSessionAction: (req) => {
         const row = ctx.world.session(req.path.id);

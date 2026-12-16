@@ -2,12 +2,10 @@ import { Undo2 } from 'lucide-react';
 import { useState } from 'react';
 import type { ActorOperation, AnalystAction } from '@/api/schemas';
 import { usePermission } from '@/auth';
-import { Badge, Button, EmptyState, ErrorState } from '@/components';
+import { Badge, Button, EmptyState, ErrorState, ReasonDialog, useOperation } from '@/components';
 import { DataTable, EntityLink, type ColumnDef } from '@/investigation';
 import { formatTimestamp } from '@/lib/format';
 import { useActorOperations, useUndoActorOperation } from './data';
-import { ReasonDialog } from './ReasonDialog';
-import { useOperation } from './useOperation';
 import styles from './actors.module.css';
 
 const KIND_LABEL: Record<AnalystAction['kind'], string> = {

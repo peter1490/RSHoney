@@ -5,7 +5,7 @@ import { ApiError } from '@/api';
 import { HOSTILE } from '@/api/mock';
 import type { DecoyView } from '@/api/schemas';
 import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
-import { fleetPaths } from './paths';
+import { paths } from '@/app/paths';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -50,7 +50,7 @@ function failing(runtime: TestRuntime, op: string) {
 
 describe('Decoys list', () => {
   it('lists decoys with lifecycle, exposure and burn status; hostile names stay text', async () => {
-    renderApp({ path: fleetPaths.decoys, roles: ['deception'] });
+    renderApp({ path: paths.fleet, roles: ['deception'] });
     const grid = await screen.findByRole('grid', { name: 'Decoys' });
     await waitFor(() => expect(within(grid).getAllByRole('row').length).toBeGreaterThan(5));
     expect(within(grid).getByText(HOSTILE.markup)).toBeInTheDocument();
@@ -60,7 +60,7 @@ describe('Decoys list', () => {
 
   it('keeps the filters in the URL and sends them to the API', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: `${fleetPaths.decoys}?range=7d`, roles: ['deception'] });
+    const { router } = renderApp({ path: `${paths.fleet}?range=7d`, roles: ['deception'] });
     const grid = await screen.findByRole('grid', { name: 'Decoys' });
     await waitFor(() => expect(within(grid).getAllByRole('row').length).toBeGreaterThan(5));
     await user.selectOptions(screen.getByRole('combobox', { name: 'Lifecycle' }), 'draft');
@@ -78,14 +78,14 @@ describe('Decoys list', () => {
     const health = await runtime.transport.call('getFleetHealth');
     const burned = health.body.decoys.filter((d) => d.burn === 'burned');
     expect(burned.length).toBeGreaterThan(0);
-    renderApp({ path: `${fleetPaths.decoys}?burn=burned`, runtime });
+    renderApp({ path: `${paths.fleet}?burn=burned`, runtime });
     const grid = await screen.findByRole('grid', { name: 'Decoys' });
     await waitFor(() => expect(within(grid).getAllByRole('row')).toHaveLength(burned.length + 1));
   });
 
   it('ignores an unknown filter value from the URL', async () => {
     renderApp({
-      path: `${fleetPaths.decoys}?lifecycle=${encodeURIComponent(HOSTILE.filterInjection)}`,
+      path: `${paths.fleet}?lifecycle=${encodeURIComponent(HOSTILE.filterInjection)}`,
       roles: ['deception'],
     });
     const grid = await screen.findByRole('grid', { name: 'Decoys' });
@@ -94,7 +94,7 @@ describe('Decoys list', () => {
   });
 
   it('disables "New decoy" with the reason when the role cannot create decoys', async () => {
-    renderApp({ path: fleetPaths.decoys, roles: ['analyst'] });
+    renderApp({ path: paths.fleet, roles: ['analyst'] });
     const button = await screen.findByRole('button', { name: 'New decoy' });
     expect(button).toBeDisabled();
     expect(button).toHaveAttribute('title', expect.stringMatching(/role/i));
@@ -103,7 +103,7 @@ describe('Decoys list', () => {
   it('shows a failure state with a retry', async () => {
     const runtime = deception();
     failing(runtime, 'listDecoys');
-    renderApp({ path: fleetPaths.decoys, runtime });
+    renderApp({ path: paths.fleet, runtime });
     expect(await screen.findByRole('button', { name: /Retry/ })).toBeInTheDocument();
   });
 });
@@ -112,7 +112,7 @@ describe('Decoy page', () => {
   it('shows placement, persona, profiles, health and links to its sessions', async () => {
     const runtime = deception();
     const d = await decoyWhere(runtime, (x) => x.spec.lifecycle === 'active', 'active');
-    renderApp({ path: fleetPaths.decoy(d.id), runtime });
+    renderApp({ path: paths.decoy(d.id), runtime });
     expect(
       await screen.findByRole('heading', { level: 1, name: d.spec.name ?? d.id }),
     ).toBeInTheDocument();
@@ -130,7 +130,7 @@ describe('Decoy page', () => {
   it('renders hostile labels as text', async () => {
     const runtime = deception();
     const d = await decoyWhere(runtime, (x) => x.spec.name === HOSTILE.markup, 'hostile');
-    renderApp({ path: fleetPaths.decoy(d.id), runtime });
+    renderApp({ path: paths.decoy(d.id), runtime });
     expect(
       await screen.findByRole('heading', { level: 1, name: HOSTILE.markup }),
     ).toBeInTheDocument();
@@ -143,7 +143,7 @@ describe('Decoy page', () => {
     const user = userEvent.setup();
     const runtime = deception();
     const d = await decoyWhere(runtime, (x) => x.spec.lifecycle === 'active', 'active');
-    renderApp({ path: fleetPaths.decoy(d.id), runtime });
+    renderApp({ path: paths.decoy(d.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Pause' }));
     const dialog = await screen.findByRole('dialog', { name: /Pause/ });
     await user.click(within(dialog).getByRole('button', { name: 'Pause' }));
@@ -157,7 +157,7 @@ describe('Decoy page', () => {
     const user = userEvent.setup();
     const runtime = deception();
     const d = await decoyWhere(runtime, (x) => x.spec.lifecycle === 'active', 'active');
-    renderApp({ path: fleetPaths.decoy(d.id), runtime });
+    renderApp({ path: paths.decoy(d.id), runtime });
     await screen.findByRole('heading', { level: 1, name: d.spec.name ?? d.id });
     await runtime.transport.call('replaceDecoy', {
       path: { id: d.id },
@@ -184,7 +184,7 @@ describe('Decoy page', () => {
     });
     const target = switches.body.items[0]?.target;
     if (!target) throw new Error('no engaged decoy switch');
-    renderApp({ path: fleetPaths.decoy(target), runtime });
+    renderApp({ path: paths.decoy(target), runtime });
     expect(
       await screen.findByRole('status', { name: 'Kill switches in force' }),
     ).toBeInTheDocument();
@@ -197,7 +197,7 @@ describe('Decoy page', () => {
   it('disables an impossible transition with its reason', async () => {
     const runtime = deception();
     const d = await decoyWhere(runtime, (x) => x.spec.lifecycle === 'draft', 'draft');
-    renderApp({ path: fleetPaths.decoy(d.id), runtime });
+    renderApp({ path: paths.decoy(d.id), runtime });
     const pause = await screen.findByRole('button', { name: 'Pause' });
     expect(pause).toBeDisabled();
     expect(pause).toHaveAttribute('title', expect.stringMatching(/only an exposed decoy/i));
@@ -208,7 +208,7 @@ describe('Decoy page', () => {
   it('disables changes with the reason for a role without the permission', async () => {
     const runtime = testRuntime({ roles: ['analyst'] });
     const d = await decoyWhere(runtime, (x) => x.spec.lifecycle === 'active', 'active');
-    renderApp({ path: fleetPaths.decoy(d.id), runtime });
+    renderApp({ path: paths.decoy(d.id), runtime });
     const pause = await screen.findByRole('button', { name: 'Pause' });
     expect(pause).toBeDisabled();
     expect(pause).toHaveAttribute('title', expect.stringMatching(/role/i));
@@ -223,7 +223,7 @@ describe('Decoy page', () => {
       (x) => x.spec.exposure === 'internal' && x.spec.lifecycle === 'active',
       'internal',
     );
-    renderApp({ path: fleetPaths.decoy(d.id), runtime });
+    renderApp({ path: paths.decoy(d.id), runtime });
     const card = await screen.findByRole('region', { name: 'Internet exposure' });
     await user.type(
       within(card).getByRole('textbox', { name: /Reason for the request/ }),
@@ -244,7 +244,7 @@ describe('Decoy page', () => {
       (x) => x.spec.exposure === 'internal' && x.spec.lifecycle === 'active',
       'internal',
     );
-    renderApp({ path: fleetPaths.decoy(d.id), runtime });
+    renderApp({ path: paths.decoy(d.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Edit' }));
     const dialog = await screen.findByRole('dialog', { name: /Edit/ });
     await user.selectOptions(
@@ -284,7 +284,7 @@ describe('Decoy page', () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['admin'] });
     const d = await decoyWhere(runtime, plainDecoy, 'active, deny-all egress, no twin');
-    renderApp({ path: fleetPaths.decoy(d.id), runtime });
+    renderApp({ path: paths.decoy(d.id), runtime });
     const needed = await widenEgressAndTwin(user);
     expect(within(needed).getByText(/The egress policy change needs/)).toBeInTheDocument();
     expect(within(needed).getByText(/The twin policy change needs/)).toBeInTheDocument();
@@ -314,7 +314,7 @@ describe('Decoy page', () => {
     const user = userEvent.setup();
     const runtime = deception();
     const d = await decoyWhere(runtime, plainDecoy, 'active, deny-all egress, no twin');
-    renderApp({ path: fleetPaths.decoy(d.id), runtime });
+    renderApp({ path: paths.decoy(d.id), runtime });
     const needed = await widenEgressAndTwin(user);
     const buttons = within(needed).getAllByRole('button', { name: 'Request approval' });
     expect(buttons).toHaveLength(2);
@@ -329,7 +329,7 @@ describe('Decoy page', () => {
     const user = userEvent.setup();
     const runtime = deception();
     const d = await decoyWhere(runtime, (x) => x.spec.lifecycle === 'active', 'active');
-    renderApp({ path: fleetPaths.decoy(d.id), runtime });
+    renderApp({ path: paths.decoy(d.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Edit' }));
     let dialog = await screen.findByRole('dialog', { name: /Edit/ });
     const addresses = within(dialog).getByRole('textbox', { name: /Addresses/ });
@@ -359,7 +359,7 @@ describe('Decoy page', () => {
       (x) => x.spec.lifecycle === 'active' && x.spec.exposure !== 'lab',
       'active',
     );
-    renderApp({ path: fleetPaths.decoy(d.id), runtime });
+    renderApp({ path: paths.decoy(d.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Rotate' }));
     const dialog = await screen.findByRole('dialog', { name: /Rotate/ });
     const persona = within(dialog).getByRole('combobox', { name: /New persona/ });
@@ -380,7 +380,7 @@ describe('Decoy page', () => {
     const user = userEvent.setup();
     const runtime = deception();
     const d = await decoyWhere(runtime, (x) => x.spec.lifecycle === 'active', 'active');
-    renderApp({ path: fleetPaths.decoy(d.id), runtime });
+    renderApp({ path: paths.decoy(d.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Rotate' }));
     const dialog = await screen.findByRole('dialog', { name: /Rotate/ });
     await user.type(
@@ -399,18 +399,18 @@ describe('Decoy page', () => {
       (x) => x.spec.lifecycle === 'draft' && x.spec.name !== HOSTILE.markup,
       'draft',
     );
-    const { router } = renderApp({ path: fleetPaths.decoy(d.id), runtime });
+    const { router } = renderApp({ path: paths.decoy(d.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Delete' }));
     const dialog = await screen.findByRole('dialog', { name: /Delete/ });
     await user.click(within(dialog).getByRole('button', { name: 'Delete' }));
-    await waitFor(() => expect(router.state.location.pathname).toBe(fleetPaths.decoys));
+    await waitFor(() => expect(router.state.location.pathname).toBe(paths.fleet));
     await expect(runtime.transport.call('getDecoy', { path: { id: d.id } })).rejects.toMatchObject({
       status: 404,
     });
   });
 
   it('shows not found for an unknown decoy', async () => {
-    renderApp({ path: fleetPaths.decoy('dcy_0000000000000000000000000z'), roles: ['deception'] });
+    renderApp({ path: paths.decoy('dcy_0000000000000000000000000z'), roles: ['deception'] });
     expect(await screen.findByRole('heading', { level: 1, name: 'Decoy' })).toBeInTheDocument();
     expect((await screen.findAllByText(/not found|no such/i)).length).toBeGreaterThan(0);
   });
@@ -449,7 +449,7 @@ describe('New decoy wizard (W4)', () => {
     const user = userEvent.setup();
     const runtime = deception();
     const before = (await decoys(runtime)).length;
-    renderApp({ path: fleetPaths.newDecoy, runtime });
+    renderApp({ path: paths.newDecoy, runtime });
     await fillProfileAndPersona(user);
     await user.type(screen.getByRole('textbox', { name: /Name/ }), 'Wizard decoy');
     await user.click(screen.getByRole('button', { name: 'Next' }));
@@ -464,7 +464,7 @@ describe('New decoy wizard (W4)', () => {
   it('creates an internet-facing decoy in the lab and files the exposure request', async () => {
     const user = userEvent.setup();
     const runtime = deception();
-    renderApp({ path: fleetPaths.newDecoy, runtime });
+    renderApp({ path: paths.newDecoy, runtime });
     await fillProfileAndPersona(user);
     await user.selectOptions(
       screen.getByRole('combobox', { name: 'Exposure' }),
@@ -489,7 +489,7 @@ describe('New decoy wizard (W4)', () => {
   it('shows the API refusal of a creation with its fields', async () => {
     const user = userEvent.setup();
     const runtime = deception();
-    renderApp({ path: fleetPaths.newDecoy, runtime });
+    renderApp({ path: paths.newDecoy, runtime });
     await fillProfileAndPersona(user);
     const addresses = screen.getByRole('textbox', { name: /Addresses/ });
     await user.clear(addresses);
@@ -502,7 +502,7 @@ describe('New decoy wizard (W4)', () => {
   });
 
   it('is closed to a role that cannot create decoys', async () => {
-    renderApp({ path: fleetPaths.newDecoy, roles: ['analyst'] });
+    renderApp({ path: paths.newDecoy, roles: ['analyst'] });
     expect(await screen.findByText('You cannot create decoys')).toBeInTheDocument();
   });
 });

@@ -1,9 +1,7 @@
 import { PackageCheck } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { Link } from 'react-router';
 import { etagOf, isApiError, type ListItem } from '@/api';
 import type * as S from '@/api/schemas';
-import { paths } from '@/app/paths';
 import { useOperationAccess } from '@/auth';
 import {
   Badge,
@@ -19,6 +17,7 @@ import {
   describeError,
   useToast,
 } from '@/components';
+import { ApprovalNeeded } from '@/components/approval';
 import { EntityLink } from '@/investigation';
 import { formatInt } from '@/lib/format';
 import { useBoundDecoys, useSetVulnPacks } from './data';
@@ -201,24 +200,18 @@ function PacksDialog({
             maxLength={REASON_MAX}
           />
         </Field>
-        {err && (
+        {isApiError(err) && err.isApprovalRequired && (
+          <ApprovalNeeded approvalId={err.approvalId} what="this change of vulnerability packs" />
+        )}
+        {err && !(isApiError(err) && err.isApprovalRequired) && (
           <div className={styles.danger} role="alert">
             <p>
               {isApiError(err) && err.isPreconditionFailed
                 ? 'The decoy changed since it was loaded. It was reloaded: check its packs and try again.'
-                : isApiError(err) && err.isApprovalRequired
-                  ? 'This change needs a second person: it waits for an approval.'
-                  : isApiError(err) && err.code === 'policy_violation'
-                    ? `Refused: ${err.detail ?? describeError(err)}`
-                    : describeError(err)}
+                : isApiError(err) && err.code === 'policy_violation'
+                  ? `Refused: ${err.detail ?? describeError(err)}`
+                  : describeError(err)}
             </p>
-            {isApiError(err) && err.isApprovalRequired && err.approvalId && (
-              <p>
-                <Link to={paths.approval(err.approvalId)}>
-                  Open approval request {err.approvalId}
-                </Link>
-              </p>
-            )}
             {isApiError(err) && err.fieldErrors.length > 0 && (
               <ul className={styles.list}>
                 {err.fieldErrors.map((f) => (

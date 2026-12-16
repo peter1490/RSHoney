@@ -9,9 +9,18 @@ import { useState } from 'react';
 import { isApiError } from '@/api';
 import type { AdminChange, AdminChangeView, ForwardingOperation } from '@/api/schemas';
 import { useTimeRange } from '@/app/time';
-import { Button, Dialog, Field, Select, TextInput, Textarea, useToast } from '@/components';
+import {
+  Button,
+  Dialog,
+  Field,
+  FieldErrors,
+  Select,
+  Textarea,
+  TextInput,
+  useToast,
+} from '@/components';
 import { useRequestAdminChange } from './data';
-import { FieldErrors, styles } from './ui';
+import { styles } from './ui';
 
 export const CHANGE_KIND_LABEL: Record<AdminChange['kind'], string> = {
   sso_settings: 'Single sign-on settings',

@@ -317,11 +317,6 @@ export function useApplyCampaignTemplate() {
 
 // --- Approvals (two-person changes) ---------------------------------------------------------
 
-/** Files a two-person request (`createApproval`); the change waits for a second person. */
-export function useCreateApproval() {
-  return useApiMutation('createApproval', { invalidates: ['approvals', 'fleet'] });
-}
-
 /** Approval requests about one object (decoy or kill switch), newest first. */
 export function useApprovalsFor(objectId: string, enabled: boolean) {
   return useApiQuery(

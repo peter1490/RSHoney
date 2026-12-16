@@ -116,6 +116,18 @@ export function isApiError(value: unknown): value is ApiError {
   return value instanceof ApiError;
 }
 
+/** The field errors of a refused change (`validation_failed`, `policy_violation`), in order. */
+export function fieldProblemsOf(error: unknown): readonly FieldProblem[] {
+  return isApiError(error) ? error.fieldErrors : [];
+}
+
+/** The first message the API gave for each field of a refused change (422), by field name. */
+export function fieldErrorsOf(error: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const f of fieldProblemsOf(error)) out[f.field] ??= f.message;
+  return out;
+}
+
 /** Parses `Retry-After` (delta-seconds or HTTP date) against `now`. */
 export function parseRetryAfter(value: string | null, now: number): number | null {
   if (!value) return null;

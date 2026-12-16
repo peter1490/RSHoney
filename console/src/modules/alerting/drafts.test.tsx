@@ -5,7 +5,7 @@ import { HOSTILE } from '@/api/mock';
 import type { DraftView } from '@/api/schemas';
 import { renderApp, testRuntime, testWorld, type TestRuntime } from '@/test/utils';
 import { exportable } from './DraftsPage';
-import { alertingPaths } from './paths';
+import { paths } from '@/app/paths';
 
 async function draft(runtime: TestRuntime, q: string): Promise<DraftView> {
   const [d] = (await runtime.transport.call('listRuleDrafts', { query: { q } })).body.items;
@@ -16,7 +16,7 @@ async function draft(runtime: TestRuntime, q: string): Promise<DraftView> {
 describe('detection content', () => {
   it('lists drafts with sort and query in the URL', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: alertingPaths.drafts, roles: ['viewer'] });
+    const { router } = renderApp({ path: paths.ruleDrafts, roles: ['viewer'] });
     const grid = await screen.findByRole('grid', { name: 'Rule drafts' });
     await waitFor(() => expect(within(grid).getAllByRole('row').length).toBe(4));
     const create = screen.getByRole('button', { name: 'Draft a rule' });
@@ -32,7 +32,7 @@ describe('detection content', () => {
   it('renders a hostile condition as text in the rule and the conditions', async () => {
     const runtime = testRuntime({ roles: ['viewer'] });
     const d = await draft(runtime, 'format:suricata');
-    renderApp({ path: alertingPaths.draft(d.id), runtime });
+    renderApp({ path: paths.ruleDraft(d.id), runtime });
     const rule = await screen.findByLabelText('Rendered rule');
     expect(rule.textContent?.length).toBeGreaterThan(0);
     const conditions = screen.getByRole('list', { name: 'Conditions' });
@@ -47,7 +47,7 @@ describe('detection content', () => {
     const runtime = testRuntime({ roles: ['detection'] });
     const d = await draft(runtime, 'format:suricata');
     expect(exportable(d)).toBe(false);
-    renderApp({ path: alertingPaths.draft(d.id), runtime });
+    renderApp({ path: paths.ruleDraft(d.id), runtime });
     const exp = await screen.findByRole('button', { name: 'Export' });
     expect(exp).toBeDisabled();
     expect(exp.getAttribute('title')).toMatch(/Test the current definition first/);
@@ -60,14 +60,14 @@ describe('detection content', () => {
     const user = userEvent.setup();
     const session = testWorld().sessions.find((s) => !s.hostile && s.facets.urls.length > 0);
     if (!session) throw new Error('no session with a URL');
-    const { router } = renderApp({ path: alertingPaths.drafts + '?new=1', roles: ['detection'] });
+    const { router } = renderApp({ path: paths.ruleDrafts + '?new=1', roles: ['detection'] });
     let dialog = await screen.findByRole('dialog', { name: 'Draft a detection rule' });
     await user.type(within(dialog).getByRole('textbox', { name: 'Name' }), 'Empty');
     await user.click(within(dialog).getByRole('button', { name: 'Create draft' }));
     expect(await within(dialog).findByText(/1 to 16 conditions/)).toBeInTheDocument();
     await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
 
-    await router.navigate(alertingPaths.draftFromSession(session.summary.id));
+    await router.navigate(paths.ruleDraftFromSession(session.summary.id));
     dialog = await screen.findByRole('dialog', { name: 'Draft a detection rule' });
     expect(within(dialog).getByRole('textbox', { name: 'Source session' })).toHaveValue(
       session.summary.id,
@@ -85,7 +85,7 @@ describe('detection content', () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['detection'] });
     const d = await draft(runtime, 'format:suricata');
-    renderApp({ path: alertingPaths.draft(d.id), runtime });
+    renderApp({ path: paths.ruleDraft(d.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Test' }));
     const job = await screen.findByRole('region', { name: 'Draft test job' });
     await waitFor(() => expect(within(job).getByText('Succeeded')).toBeInTheDocument(), {
@@ -101,7 +101,7 @@ describe('detection content', () => {
     const runtime = testRuntime({ roles: ['detection'] });
     const d = await draft(runtime, 'format:sigma');
     expect(exportable(d)).toBe(true);
-    renderApp({ path: alertingPaths.draft(d.id), runtime });
+    renderApp({ path: paths.ruleDraft(d.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Export' }));
     const confirm = await screen.findByRole('dialog', { name: 'Export this rule?' });
     expect(confirm).toHaveTextContent(/outside RSHoney/);
@@ -118,7 +118,7 @@ describe('detection content', () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['detection'] });
     const d = await draft(runtime, 'format:yara');
-    renderApp({ path: alertingPaths.draft(d.id), runtime });
+    renderApp({ path: paths.ruleDraft(d.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Edit' }));
     const dialog = await screen.findByRole('dialog', { name: `Edit draft ${d.name}` });
     await runtime.transport.call('replaceRuleDraft', {
@@ -140,7 +140,7 @@ describe('detection content', () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['detection'] });
     const d = await draft(runtime, 'format:yara');
-    const { router } = renderApp({ path: alertingPaths.draft(d.id), runtime });
+    const { router } = renderApp({ path: paths.ruleDraft(d.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Delete' }));
     const confirm = await screen.findByRole('dialog', { name: 'Delete this draft?' });
     await user.click(within(confirm).getByRole('button', { name: 'Delete draft' }));
@@ -151,7 +151,7 @@ describe('detection content', () => {
   });
 
   it('shows a failure state for an unknown draft', async () => {
-    renderApp({ path: alertingPaths.draft('rdr_01hzzzzzzzzzzzzzzzzzzzzz') });
+    renderApp({ path: paths.ruleDraft('rdr_01hzzzzzzzzzzzzzzzzzzzzz') });
     expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
   });
 });

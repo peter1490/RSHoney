@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/api';
 import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
-import { fleetPaths } from './paths';
+import { paths } from '@/app/paths';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -23,7 +23,7 @@ function failing(runtime: TestRuntime, op: string) {
 
 describe('Fleet health', () => {
   it('shows totals, zones and the decoy and node tables', async () => {
-    renderApp({ path: fleetPaths.health, roles: ['analyst'] });
+    renderApp({ path: paths.fleetHealth, roles: ['analyst'] });
     expect(
       await screen.findByRole('heading', { level: 1, name: 'Fleet health' }),
     ).toBeInTheDocument();
@@ -39,7 +39,7 @@ describe('Fleet health', () => {
   it('shows a failure state', async () => {
     const runtime = deception();
     failing(runtime, 'getFleetHealth');
-    renderApp({ path: fleetPaths.health, runtime });
+    renderApp({ path: paths.fleetHealth, runtime });
     expect(await screen.findByRole('button', { name: /Retry/ })).toBeInTheDocument();
   });
 });
@@ -48,7 +48,7 @@ describe('Desired state', () => {
   it('shows the publication, the preview and the pending changes, then publishes', async () => {
     const user = userEvent.setup();
     const runtime = deception();
-    renderApp({ path: fleetPaths.desiredState, runtime });
+    renderApp({ path: paths.desiredState, runtime });
     const published = await screen.findByRole('region', { name: 'Published' });
     await within(published).findByText('41');
     const changed = await screen.findByRole('list', { name: 'Changed objects' });
@@ -76,7 +76,7 @@ describe('Desired state', () => {
       body: { ...d.spec, addresses: ['192.0.2.254'] },
       ifMatch: d.meta.etag,
     });
-    renderApp({ path: fleetPaths.desiredState, runtime });
+    renderApp({ path: paths.desiredState, runtime });
     const findings = await screen.findByRole('list', { name: 'Validation findings' });
     expect(findings).toHaveTextContent('address_not_owned');
     const publish = screen.getByRole('button', { name: 'Publish' });
@@ -85,7 +85,7 @@ describe('Desired state', () => {
   });
 
   it('disables publication with the reason for a role without the permission', async () => {
-    renderApp({ path: fleetPaths.desiredState, roles: ['analyst'] });
+    renderApp({ path: paths.desiredState, roles: ['analyst'] });
     const publish = await screen.findByRole('button', { name: 'Publish' });
     expect(publish).toBeDisabled();
     expect(publish).toHaveAttribute('title', expect.stringMatching(/role/i));
@@ -95,7 +95,7 @@ describe('Desired state', () => {
 describe('Kill switches', () => {
   it('lists switches with the filters in the URL; hostile reasons stay text', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: fleetPaths.killSwitches, roles: ['analyst'] });
+    const { router } = renderApp({ path: paths.killSwitches, roles: ['analyst'] });
     const grid = await screen.findByRole('grid', { name: 'Kill switches' });
     await waitFor(() => expect(within(grid).getAllByRole('row').length).toBe(3));
     // The released switch's reason carries terminal escapes: shown as text, nothing interpreted.
@@ -109,7 +109,7 @@ describe('Kill switches', () => {
   it('engages a switch on a decoy: scope, reason, permission, then the state it left', async () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['analyst'] });
-    renderApp({ path: fleetPaths.killSwitches, runtime });
+    renderApp({ path: paths.killSwitches, runtime });
     await user.click(await screen.findByRole('button', { name: 'Engage a kill switch' }));
     const dialog = await screen.findByRole('dialog', { name: 'Engage a kill switch' });
     expect(within(dialog).getByText(/Your permission/)).toBeInTheDocument();
@@ -132,7 +132,7 @@ describe('Kill switches', () => {
 
   it('shows the refusal of a malformed target', async () => {
     const user = userEvent.setup();
-    renderApp({ path: fleetPaths.killSwitches, roles: ['analyst'] });
+    renderApp({ path: paths.killSwitches, roles: ['analyst'] });
     await user.click(await screen.findByRole('button', { name: 'Engage a kill switch' }));
     const dialog = await screen.findByRole('dialog', { name: 'Engage a kill switch' });
     await user.selectOptions(within(dialog).getByRole('combobox', { name: 'Scope' }), 'session');
@@ -148,7 +148,7 @@ describe('Kill switches', () => {
   });
 
   it('disables engagement with the reason for a role without the permission', async () => {
-    renderApp({ path: fleetPaths.killSwitches, roles: ['viewer'] });
+    renderApp({ path: paths.killSwitches, roles: ['viewer'] });
     const button = await screen.findByRole('button', { name: 'Engage a kill switch' });
     expect(button).toBeDisabled();
     expect(button).toHaveAttribute('title', expect.stringMatching(/role/i));
@@ -162,7 +162,7 @@ describe('Kill switches', () => {
     });
     const k = list.body.items[0];
     if (!k) throw new Error('no engaged switch');
-    renderApp({ path: fleetPaths.killSwitch(k.id), runtime });
+    renderApp({ path: paths.killSwitch(k.id), runtime });
     const release = await screen.findByRole('region', { name: 'Release' });
     await user.type(within(release).getByRole('textbox'), 'Containment verified');
     await user.click(within(release).getByRole('button', { name: 'Request approval' }));

@@ -7,10 +7,13 @@ import {
   Badge,
   Button,
   Card,
+  ChangeError,
   Checkbox,
+  ConfirmDialog,
   Dialog,
   ErrorState,
   Field,
+  KeyValues,
   Page,
   PageHeader,
   Select,
@@ -20,7 +23,6 @@ import {
 } from '@/components';
 import type { ColumnDef, SortState } from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
-import { ConfirmDialog } from './ConfirmDialog';
 import {
   useCreateTwinPool,
   useDeleteTwinPool,
@@ -29,8 +31,8 @@ import {
   useTwinPools,
 } from './data';
 import { FleetListView, useFleetListState } from './FleetList';
-import { fleetPaths } from './paths';
-import { ChangeError, FleetNav, KeyValues, styles } from './ui';
+import { FleetNav, styles } from './ui';
+import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'name', desc: false };
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -109,9 +111,7 @@ export function TwinPoolsPage() {
         columns={COLUMNS}
         rowKey={(p) => p.id}
         defaultSort={DEFAULT_SORT}
-        onRowActivate={(p) =>
-          navigate(withGlobalParams(fleetPaths.twinPool(p.id), location.search))
-        }
+        onRowActivate={(p) => navigate(withGlobalParams(paths.twinPool(p.id), location.search))}
         placeholder="e.g. hypervisor:firecracker dressed:true"
         emptyTitle="No twin pool"
         exportName="twin-pools"
@@ -120,7 +120,7 @@ export function TwinPoolsPage() {
       {creating && (
         <TwinPoolDialog
           onClose={() => setCreating(false)}
-          onSaved={(p) => navigate(withGlobalParams(fleetPaths.twinPool(p.id), location.search))}
+          onSaved={(p) => navigate(withGlobalParams(paths.twinPool(p.id), location.search))}
         />
       )}
     </Page>
@@ -324,8 +324,8 @@ export function TwinPoolPage() {
   const [open, setOpen] = useState<'edit' | 'delete' | null>(null);
   const link = (to: string) => withGlobalParams(to, location.search);
   const crumbs = [
-    { label: 'Fleet', to: link(fleetPaths.decoys) },
-    { label: 'Twin pools', to: link(fleetPaths.twinPools) },
+    { label: 'Fleet', to: link(paths.fleet) },
+    { label: 'Twin pools', to: link(paths.twinPools) },
   ];
   const pool = resource.data?.body ?? null;
   const etag = resource.data?.etag ?? pool?.meta.etag ?? '';
@@ -422,7 +422,7 @@ export function TwinPoolPage() {
           onConfirm={async () => {
             await remove.mutateAsync({ path: { id: pool.id }, ifMatch: etag });
             toast.show({ title: `${p.name} deleted`, tone: 'success' });
-            navigate(link(fleetPaths.twinPools));
+            navigate(link(paths.twinPools));
           }}
           onClose={() => setOpen(null)}
           error={remove.error}

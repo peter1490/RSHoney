@@ -1,19 +1,21 @@
 import { useState } from 'react';
 import type { SyncResult } from '@/api/schemas';
 import {
+  Banner,
   Button,
   Checkbox,
   CopyButton,
+  describeError,
   Dialog,
   Field,
   Textarea,
-  describeError,
   useToast,
 } from '@/components';
 import { formatTimestamp } from '@/lib/format';
 import { useExportCaseEvidence, useSyncCase } from '../data';
-import { Banner, STATUS_LABEL, fieldErrorsOf } from '../ui';
+import { STATUS_LABEL } from '../ui';
 import styles from '../cases.module.css';
+import { fieldErrorsOf } from '@/api';
 
 /**
  * Starts an evidence export (`exportCaseEvidence`, 202): a reason for the custody record and the

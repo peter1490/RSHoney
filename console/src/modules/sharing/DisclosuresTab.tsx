@@ -6,15 +6,14 @@ import { withGlobalParams } from '@/app/navigation';
 import { useTimeRange } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import { Button } from '@/components';
-import { useTableUrlState, type SortState } from '@/investigation';
+import { ListView, type SortState, useTableUrlState } from '@/investigation';
 import { formatSortParam } from '@/investigation/DataTable/useTableUrlState';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { DISCLOSURE_COLUMNS } from './columns';
 import { useDisclosures, useSharingFields } from './data';
-import { ListView } from './ListView';
 import { NewDisclosureDialog } from './NewDisclosureDialog';
-import { parseSessions, sharingPaths } from './paths';
 import styles from './sharing.module.css';
+import { paths, parseSessions } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'requested_at', desc: true };
 const NOVELTY = /^nov_[0-7][0-9a-hjkmnp-tv-z]{25}$/;
@@ -88,7 +87,7 @@ export function DisclosuresTab() {
         defaultSort={DEFAULT_SORT}
         rowKey={(d) => d.id}
         onRowActivate={(d: DisclosureView) =>
-          navigate(withGlobalParams(sharingPaths.disclosure(d.id), location.search))
+          navigate(withGlobalParams(paths.disclosure(d.id), location.search))
         }
         rowTone={(d) => (d.effective_state === 'pending_approval' ? 'warning' : null)}
         emptyTitle="No disclosure matches"
@@ -101,7 +100,7 @@ export function DisclosuresTab() {
           onClose={close}
           onCreated={(id) => {
             setBuilding(false);
-            navigate(withGlobalParams(sharingPaths.disclosure(id), location.search));
+            navigate(withGlobalParams(paths.disclosure(id), location.search));
           }}
         />
       )}

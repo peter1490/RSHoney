@@ -6,27 +6,22 @@ import { useOperationAccess, usePermission } from '@/auth';
 import {
   Button,
   Card,
+  ConfirmDialog,
+  describeError,
   ErrorState,
+  KeyValues,
   Page,
   PageHeader,
   SkeletonText,
-  describeError,
   useToast,
+  When,
 } from '@/components';
 import { useTimeRange } from '@/app/time';
 import { quoteValue } from '@/lib/query';
 import { useApiKey, useRevokeApiKey } from './data';
-import { adminPaths } from './paths';
-import {
-  AdminNav,
-  ConfirmDialog,
-  CredentialStateBadge,
-  Facts,
-  Gate,
-  Mono,
-  When,
-  styles,
-} from './ui';
+import { AdminNav, CredentialStateBadge, Mono, styles } from './ui';
+import { paths } from '@/app/paths';
+import { Gate } from '@/components/access';
 
 /** One API key (never its token) and its revocation. */
 export function ApiKeyPage() {
@@ -94,8 +89,8 @@ function KeyBody({ id }: { id: string }) {
         meta={<CredentialStateBadge state={k.state} />}
         description={k.description ?? undefined}
         breadcrumbs={[
-          { label: 'Administration', to: adminPaths.home },
-          { label: 'API keys', to: adminPaths.apiKeys },
+          { label: 'Administration', to: paths.admin },
+          { label: 'API keys', to: paths.apiKeys },
           { label: k.name },
         ]}
         actions={
@@ -112,7 +107,7 @@ function KeyBody({ id }: { id: string }) {
       />
       <AdminNav />
       <Card title="Key">
-        <Facts
+        <KeyValues
           items={[
             ['Identifier', <Mono key="i">{k.id}</Mono>],
             ['Roles', k.roles.join(', ')],
@@ -132,9 +127,7 @@ function KeyBody({ id }: { id: string }) {
       </p>
       {audit.allowed && (
         <p className={styles.muted}>
-          <Link
-            to={adminPaths.auditQuery(`actor:${quoteValue(k.id)} OR object_id:${quoteValue(k.id)}`)}
-          >
+          <Link to={paths.auditQuery(`actor:${quoteValue(k.id)} OR object_id:${quoteValue(k.id)}`)}>
             Audit records of this key
           </Link>
         </p>

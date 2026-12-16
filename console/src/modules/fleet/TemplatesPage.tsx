@@ -6,19 +6,20 @@ import { useOperationAccess } from '@/auth';
 import {
   Button,
   Card,
+  ChangeError,
   Checkbox,
   ErrorState,
   Field,
+  KeyValues,
   Page,
   PageHeader,
   Select,
   Skeleton,
-  TextInput,
   Textarea,
+  TextInput,
 } from '@/components';
 import type { ColumnDef, SortState } from '@/investigation';
 import { formatInt } from '@/lib/format';
-import { ApprovalStatus, useFileApproval } from './approvals';
 import {
   useApplyCampaignTemplate,
   useCampaignTemplate,
@@ -30,20 +31,19 @@ import {
 import { surfaceLines } from './DecoyCreatePage';
 import { FidelityGate } from './FidelityGate';
 import { FleetListView, useFleetListState } from './FleetList';
-import { fleetPaths } from './paths';
 import { personaLabel, unusedPersonas } from './placement';
 import {
-  ChangeError,
   ChannelBadge,
   ExposureBadge,
   FleetNav,
-  KeyValues,
   LifecycleBadge,
   PermissionLine,
   parseList,
   styles,
 } from './ui';
 import { EXPOSURE_CLASS_LABEL, isInternetFacing } from './vocab';
+import { paths } from '@/app/paths';
+import { ApprovalStatus, useFileApproval } from '@/components/approval';
 
 const DEFAULT_SORT: SortState = { id: 'name', desc: false };
 
@@ -116,7 +116,7 @@ export function TemplatesPage() {
         rowKey={(t) => t.name}
         defaultSort={DEFAULT_SORT}
         onRowActivate={(t) =>
-          navigate(withGlobalParams(fleetPaths.template(t.name), location.search))
+          navigate(withGlobalParams(paths.campaignTemplate(t.name), location.search))
         }
         placeholder="e.g. exposure:external_unattributed sensor_group:eu-west"
         emptyTitle="No campaign template"
@@ -138,8 +138,8 @@ export function TemplatePage() {
   const tpl = useCampaignTemplate(id);
   const link = (to: string) => withGlobalParams(to, location.search);
   const crumbs = [
-    { label: 'Fleet', to: link(fleetPaths.decoys) },
-    { label: 'Campaign templates', to: link(fleetPaths.templates) },
+    { label: 'Fleet', to: link(paths.fleet) },
+    { label: 'Campaign templates', to: link(paths.campaignTemplates) },
   ];
   if (tpl.isPending)
     return (
@@ -235,7 +235,7 @@ function TemplateView({
               [
                 'Profile',
                 <span key="p" className={styles.row}>
-                  <Link className="mono" to={link(fleetPaths.profileVersion(t.profile))}>
+                  <Link className="mono" to={link(paths.profileVersion(t.profile))}>
                     {t.profile}
                   </Link>
                   {channel && <ChannelBadge channel={channel} />}
@@ -364,7 +364,7 @@ function TemplateView({
 /** The campaign created, and the exposure requests it still needs. */
 function CampaignResult({ result, reason }: { result: AppliedCampaign; reason: string }) {
   const location = useLocation();
-  const approval = useFileApproval();
+  const approval = useFileApproval(['approvals', 'fleet']);
   const [filed, setFiled] = useState<ApprovalView[]>([]);
   const fileAll = async () => {
     try {
@@ -400,7 +400,7 @@ function CampaignResult({ result, reason }: { result: AppliedCampaign; reason: s
         <ul className={styles.list} aria-label="Decoys created">
           {result.decoys.map((d) => (
             <li key={d.id}>
-              <Link to={withGlobalParams(fleetPaths.decoy(d.id), location.search)}>
+              <Link to={withGlobalParams(paths.decoy(d.id), location.search)}>
                 {d.spec.name ?? d.id}
               </Link>{' '}
               <LifecycleBadge state={d.spec.lifecycle} /> {d.spec.sensor_group},{' '}

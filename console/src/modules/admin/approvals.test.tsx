@@ -5,7 +5,7 @@ import { ApiError } from '@/api';
 import { HOSTILE } from '@/api/mock';
 import { renderApp, testRuntime, testWorld } from '@/test/utils';
 import { inboxQuery } from './ApprovalsPage';
-import { approvalPath } from './paths';
+import { paths } from '@/app/paths';
 
 const internalDecoy = () => {
   const d = testWorld().decoys.find((x) => x.exposure === 'internal' || x.exposure === 'lab');
@@ -125,7 +125,7 @@ describe('Approval request', () => {
     });
     await runtime.auth.signIn({ identity: { name: 'Approver A', roles: ['admin'], grants: [] } });
     const user = userEvent.setup();
-    renderApp({ path: approvalPath(filed.body.id), runtime });
+    renderApp({ path: paths.approval(filed.body.id), runtime });
     expect(
       await screen.findByRole('heading', { level: 1, name: 'Expose a decoy to the internet' }),
     ).toBeInTheDocument();
@@ -168,7 +168,7 @@ describe('Approval request', () => {
     });
     await runtime.auth.signIn({ identity: { name: 'Approver B', roles: ['admin'], grants: [] } });
     const user = userEvent.setup();
-    renderApp({ path: approvalPath(filed.body.id), runtime });
+    renderApp({ path: paths.approval(filed.body.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Reject' }));
     const dialog = screen.getByRole('dialog', { name: 'Reject this change?' });
     const go = within(dialog).getByRole('button', { name: 'Reject' });
@@ -187,7 +187,7 @@ describe('Approval request', () => {
     const stale = page.body.items[0];
     if (!stale) throw new Error('no seeded stale request');
     const user = userEvent.setup();
-    renderApp({ path: approvalPath(stale.id), runtime });
+    renderApp({ path: paths.approval(stale.id), runtime });
     const execute = await screen.findByRole('button', { name: 'Execute' });
     await waitFor(() => expect(execute).toBeEnabled());
     await user.click(execute);

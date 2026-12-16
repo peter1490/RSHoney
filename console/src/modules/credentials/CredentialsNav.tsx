@@ -1,14 +1,14 @@
 import { NavLink, useLocation } from 'react-router';
 import { withGlobalParams } from '@/app/navigation';
-import { credentialPaths } from './paths';
 import styles from './credentials.module.css';
+import { paths } from '@/app/paths';
 
 const LINKS = [
-  { to: credentialPaths.attempts, label: 'Attempts', end: true },
-  { to: credentialPaths.patterns, label: 'Patterns', end: false },
-  { to: credentialPaths.directory, label: 'Directory matches', end: false },
-  { to: credentialPaths.honey, label: 'Honey credentials', end: false },
-  { to: credentialPaths.validity, label: 'Validity checks', end: false },
+  { to: paths.credentials, label: 'Attempts', end: true },
+  { to: paths.credentialPatterns, label: 'Patterns', end: false },
+  { to: paths.credentialDirectory, label: 'Directory matches', end: false },
+  { to: paths.honeyCredentials, label: 'Honey credentials', end: false },
+  { to: paths.validityChecks, label: 'Validity checks', end: false },
 ] as const;
 
 /** Switches between the credential views; every view keeps the time range. */

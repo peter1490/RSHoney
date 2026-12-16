@@ -12,8 +12,10 @@
  *   since the request (another executed request on the same object, or a seeded stale one) the
  *   request ends `failed` and the call answers 409 `approval_stale`.
  *
- * The objects (decoys, kill switches) belong to the fleet module's mock, which this mock cannot
- * read: it keeps its own revision counter per object, bumped by each executed request.
+ * The objects (decoys, kill switches) belong to the fleet module's mock: seeded requests name the
+ * world's decoys and kill switches (`World.killSwitches`, `World.approvals`), so a request's
+ * object opens in Fleet and a kill switch's release approval opens here. This mock keeps its own
+ * revision counter per object, bumped by each executed request.
  */
 
 import { decidePermission } from '@/api/access';
@@ -233,7 +235,13 @@ export function approvalsMock(ctx: MockContext, audit?: AuditTrail): ApprovalsMo
 
   const decoys = ctx.world.decoys;
   const decoyAt = (i: number) => decoys[i % Math.max(decoys.length, 1)]?.id ?? typedId(rng, 'dcy');
-  const killSwitch = typedId(rng, 'ksw');
+  // Kill-switch releases name the fleet's kill switches and carry the identifiers the fleet shows
+  // (`World.killSwitches`, `World.approvals`).
+  const approvalOf = (status: S.ApprovalStatus) =>
+    ctx.world.approvals.find((a) => a.kind === 'killswitch.release' && a.status === status);
+  const pendingRelease = approvalOf('approved');
+  const executedRelease = approvalOf('executed');
+  const killSwitch = pendingRelease?.objectId ?? typedId(rng, 'ksw');
   const seed = (
     kind: S.ApprovalKind,
     objectId: string,
@@ -323,8 +331,29 @@ export function approvalsMock(ctx: MockContext, audit?: AuditTrail): ApprovalsMo
     3 * HOUR,
     DAY,
     'approved',
-    decided('dev-second.admin', 2 * HOUR),
+    {
+      ...decided('dev-second.admin', 2 * HOUR),
+      ...(pendingRelease ? { id: pendingRelease.id } : {}),
+    },
   );
+  if (executedRelease)
+    seed(
+      'killswitch.release',
+      executedRelease.objectId,
+      {},
+      `release kill switch ${executedRelease.objectId} (sensor_group)`,
+      'Provider maintenance finished; resume the sensor group',
+      'dev-soc.lead',
+      8 * DAY + 3 * HOUR,
+      DAY,
+      'executed',
+      {
+        ...decided('dev-second.admin', 8 * DAY + HOUR),
+        executed_by: 'dev-second.admin',
+        executed_at: iso(ctx.now - 8 * DAY),
+        id: executedRelease.id,
+      },
+    );
   seed(
     'decoy.exposure',
     d3,

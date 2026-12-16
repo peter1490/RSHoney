@@ -16,9 +16,10 @@ maintenance windows) and the detection-content factory (W7: rule drafts, tests, 
 | `/alerting/drafts?q=&new=1&from=<ses>`  | Rule drafts; `from=<session>` opens "Draft a detection rule" from that session (conditions derived by the API when none are given), or from a payload cluster of sessions.                                                                                                                                                                                            |
 | `/alerting/drafts/:id`                  | One draft: the rendered rule (copy), conditions, source and cluster, last test (true and false positives, samples), export receipt. Edit (If-Match), Test (202 job), Export (only a passing current definition; confirmation: it leaves RSHoney), Delete (confirmation).                                                                                              |
 
-Path helpers (`paths.ts`): `alertingPaths.alerts`, `alertsQuery(q)`, `alert(id)`, `rules`,
-`rule(id)`, `newRule`, `routing(tab?)`, `drafts`, `draft(id)`, `draftFromSession(sessionId)`,
-`case(id)`, `caseWithAlert(alertId)` (the cases module's `attach=` link).
+Links (`src/app/paths.ts`): `paths.alerting`, `alertsQuery(q)`, `alert(id)`, `alertRules`,
+`alertRule(id)`, `newAlertRule`, `alertRouting(tab?)`, `ruleDrafts`, `ruleDraft(id)`,
+`ruleDraftFromSession(sessionId)`, `case(id)`, `casesWithItem('alert', id)` (the cases module's
+`attach=` link).
 
 Access: reads need `data.read`; triage needs `cases.write`; rules, routes, suppressions, scanners,
 windows and drafts need `detection.write`; webhooks need `admin.manage`. A control the caller cannot
@@ -55,5 +56,5 @@ another module's).
 - The suppression lifetime (90 days), back-test window (31 days) and webhook limits are API
   configuration, not in the contract; the forms repeat them as hints.
 - No alert history or comments: the contract has none beyond the close comment.
-- Shared-code candidates: `ConfirmDialog`, `GatedButton` (disabled with the reason), `AlertingNav`,
-  `ListQuery`/`LoadMore`, `JobStatus`, `fieldError`/`otherErrors`, the UTC `datetime-local` helpers.
+- `ConfirmDialog`, `GatedButton` and `LoadMore` moved to `src/components/`. `JobStatus` stays: it
+  reads detection jobs (`getDetectionJob`) and shows their detection-specific outcomes.

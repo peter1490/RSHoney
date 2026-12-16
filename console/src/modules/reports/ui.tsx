@@ -3,12 +3,8 @@
  * `src/components/` (the cases and sharing modules carry the same ones).
  */
 
-import { AlertTriangle, Info } from 'lucide-react';
-import type { ReactNode } from 'react';
-import { isApiError } from '@/api';
 import type * as S from '@/api/schemas';
-import { Badge, cx, type BadgeTone } from '@/components';
-import styles from './reports.module.css';
+import { Badge, type BadgeTone } from '@/components';
 
 export const KIND_LABEL: Record<S.ReportKind, string> = {
   weekly_soc_digest: 'Weekly SOC digest',
@@ -86,34 +82,4 @@ export function cadenceText(s: {
   if (s.cadence === 'weekly' && s.weekday) return `Weekly, ${WEEKDAY_LABEL[s.weekday]} at ${at}`;
   if (s.cadence === 'monthly' && s.day_of_month) return `Monthly, day ${s.day_of_month} at ${at}`;
   return `${CADENCE_LABEL[s.cadence]} at ${at}`;
-}
-
-/** Field errors of a refused change (422), by field name. */
-export function fieldErrorsOf(error: unknown): Record<string, string> {
-  if (!isApiError(error) || error.fieldErrors.length === 0) return {};
-  const out: Record<string, string> = {};
-  for (const f of error.fieldErrors) out[f.field] ??= f.message;
-  return out;
-}
-
-export function Banner({
-  tone = 'info',
-  children,
-  label,
-}: {
-  tone?: 'info' | 'warning' | 'danger';
-  children: ReactNode;
-  label?: string;
-}) {
-  const Icon = tone === 'info' ? Info : AlertTriangle;
-  return (
-    <div
-      className={cx(styles.banner, styles[`banner_${tone}`])}
-      role={tone === 'info' ? 'note' : 'alert'}
-      aria-label={label}
-    >
-      <Icon size={16} aria-hidden="true" />
-      <div className={styles.bannerBody}>{children}</div>
-    </div>
-  );
 }

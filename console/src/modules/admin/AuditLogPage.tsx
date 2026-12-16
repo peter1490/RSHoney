@@ -7,15 +7,16 @@ import { useTimeRange } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
   Badge,
+  type BadgeTone,
   EmptyState,
   ErrorState,
   Field,
+  LoadMore,
   MenuButton,
   Page,
   PageHeader,
   Select,
   useToast,
-  type BadgeTone,
 } from '@/components';
 import { DataTable, QueryBar, type ColumnDef } from '@/investigation';
 import { formatTimestamp } from '@/lib/format';
@@ -23,8 +24,9 @@ import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchPa
 import type { FieldDescriptor } from '@/lib/query';
 import { AUDIT_OUTCOMES } from './catalog';
 import { useAuditExport, useAuditRecords, type ListArgs } from './data';
-import { adminPaths } from './paths';
-import { AdminNav, Gate, LoadMore, Mono, styles } from './ui';
+import { AdminNav, Mono, styles } from './ui';
+import { paths } from '@/app/paths';
+import { Gate } from '@/components/access';
 
 const OUTCOME_TONE: Record<AuditOutcome, BadgeTone> = {
   success: 'success',
@@ -152,7 +154,7 @@ export function AuditLogPage() {
       <PageHeader
         title="Audit log"
         description="Every action of every person, key and node: the permission used and how it was held, the object, the outcome. Records are chained by hash."
-        breadcrumbs={[{ label: 'Administration', to: adminPaths.home }, { label: 'Audit log' }]}
+        breadcrumbs={[{ label: 'Administration', to: paths.admin }, { label: 'Audit log' }]}
       />
       <AdminNav />
       <Gate operation="listAuditRecords">
@@ -196,7 +198,7 @@ export function AuditLogPage() {
                 stateKey="audit"
                 defaultSort={{ id: 'seq', desc: true }}
                 loading={list.isPending}
-                onRowActivate={(r) => navigate(adminPaths.auditRecord(r.id))}
+                onRowActivate={(r) => navigate(paths.auditRecord(r.id))}
                 rowTone={(r) =>
                   r.outcome === 'failed' ? 'danger' : r.outcome === 'denied' ? 'warning' : null
                 }
@@ -221,11 +223,10 @@ export function AuditLogPage() {
                 emptyState={<EmptyState compact title="No records match" />}
               />
               <LoadMore
-                loaded={list.rows.length}
-                total={list.total}
-                hasNextPage={list.hasNextPage}
-                isFetchingNextPage={list.isFetchingNextPage}
-                onMore={() => void list.fetchNextPage()}
+                count={{ loaded: list.rows.length, total: list.total }}
+                hasNext={list.hasNextPage}
+                loading={list.isFetchingNextPage}
+                onLoad={() => void list.fetchNextPage()}
               />
             </>
           )}

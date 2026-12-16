@@ -6,15 +6,18 @@ import { useOperationAccess } from '@/auth';
 import {
   Button,
   Card,
+  ChangeError,
+  ConfirmDialog,
   Dialog,
   ErrorState,
   Field,
+  KeyValues,
   Page,
   PageHeader,
   Select,
   Skeleton,
-  TextInput,
   Textarea,
+  TextInput,
   useToast,
 } from '@/components';
 import { isOneOf } from '@/domain/vocab';
@@ -22,7 +25,6 @@ import type { ColumnDef, SortState } from '@/investigation';
 import { formatTimestamp } from '@/lib/format';
 import { quoteValue } from '@/lib/query';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
-import { ConfirmDialog } from './ConfirmDialog';
 import {
   useDecoyLookup,
   useDeleteProfileVersion,
@@ -33,9 +35,9 @@ import {
 } from './data';
 import { FidelityGate } from './FidelityGate';
 import { FleetListView, useFleetListState } from './FleetList';
-import { fleetPaths } from './paths';
-import { ChangeError, ChannelBadge, FleetNav, KeyValues, LifecycleBadge, styles } from './ui';
+import { ChannelBadge, FleetNav, LifecycleBadge, styles } from './ui';
 import { CHANNEL_LABEL, RELEASE_CHANNELS } from './vocab';
+import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'profile', desc: false };
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -117,7 +119,7 @@ export function ProfileVersionsPage() {
         rowKey={(v) => v.id}
         defaultSort={DEFAULT_SORT}
         onRowActivate={(v) =>
-          navigate(withGlobalParams(fleetPaths.profileVersion(v.id), location.search))
+          navigate(withGlobalParams(paths.profileVersion(v.id), location.search))
         }
         rowTone={(v) => (v.spec.channel === 'withdrawn' ? 'danger' : null)}
         placeholder="e.g. channel:fleet profile:openssh*"
@@ -140,9 +142,7 @@ export function ProfileVersionsPage() {
       {creating && (
         <ProfileVersionDialog
           onClose={() => setCreating(false)}
-          onSaved={(v) =>
-            navigate(withGlobalParams(fleetPaths.profileVersion(v.id), location.search))
-          }
+          onSaved={(v) => navigate(withGlobalParams(paths.profileVersion(v.id), location.search))}
         />
       )}
     </Page>
@@ -298,8 +298,8 @@ export function ProfileVersionPage() {
   const [open, setOpen] = useState<'edit' | 'delete' | null>(null);
   const link = (to: string) => withGlobalParams(to, location.search);
   const crumbs = [
-    { label: 'Fleet', to: link(fleetPaths.decoys) },
-    { label: 'Profile versions', to: link(fleetPaths.profileVersions) },
+    { label: 'Fleet', to: link(paths.fleet) },
+    { label: 'Profile versions', to: link(paths.profileVersions) },
   ];
   const view = resource.data?.body ?? null;
   const etag = resource.data?.etag ?? view?.meta.etag ?? '';
@@ -379,7 +379,7 @@ export function ProfileVersionPage() {
             <ul className={styles.list} aria-label="Decoys running the version">
               {users.map((d) => (
                 <li key={d.id}>
-                  <Link to={link(fleetPaths.decoy(d.id))}>{d.spec.name ?? d.id}</Link>{' '}
+                  <Link to={link(paths.decoy(d.id))}>{d.spec.name ?? d.id}</Link>{' '}
                   <LifecycleBadge state={d.spec.lifecycle} />
                 </li>
               ))}
@@ -405,7 +405,7 @@ export function ProfileVersionPage() {
           onConfirm={async () => {
             await remove.mutateAsync({ path: { id: view.id }, ifMatch: etag });
             toast.show({ title: `${v.profile} deleted`, tone: 'success' });
-            navigate(link(fleetPaths.profileVersions));
+            navigate(link(paths.profileVersions));
           }}
           onClose={() => setOpen(null)}
           error={remove.error}

@@ -11,9 +11,9 @@ import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { useKillSwitches } from './data';
 import { EngageKillSwitchDialog } from './EngageKillSwitchDialog';
 import { FleetListView, useFleetListState } from './FleetList';
-import { fleetPaths } from './paths';
 import { FleetNav } from './ui';
 import { KILL_SWITCH_SCOPES, SCOPE_LABEL } from './vocab';
+import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'engaged_at', desc: true };
 const STATES = ['engaged', 'released'] as const satisfies readonly KillSwitchState[];
@@ -126,9 +126,7 @@ export function KillSwitchesPage() {
         columns={COLUMNS}
         rowKey={(k) => k.id}
         defaultSort={DEFAULT_SORT}
-        onRowActivate={(k) =>
-          navigate(withGlobalParams(fleetPaths.killSwitch(k.id), location.search))
-        }
+        onRowActivate={(k) => navigate(withGlobalParams(paths.killSwitch(k.id), location.search))}
         rowTone={(k) => (k.state === 'engaged' ? 'danger' : null)}
         placeholder="e.g. state:engaged scope:decoy"
         filters={

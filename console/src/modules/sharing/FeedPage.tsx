@@ -6,6 +6,7 @@ import type { FeedDetail, PublicationState, TwoPersonVerdict } from '@/api/schem
 import { useTimeRange } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
+  Banner,
   Button,
   Card,
   ErrorState,
@@ -15,7 +16,7 @@ import {
   SkeletonText,
   useToast,
 } from '@/components';
-import { useTableUrlState, type SortState } from '@/investigation';
+import { ListView, type SortState, useTableUrlState } from '@/investigation';
 import { formatSortParam } from '@/investigation/DataTable/useTableUrlState';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
@@ -28,18 +29,10 @@ import {
   useFeedEntriesExport,
   useSharingFields,
 } from './data';
-import { ListView } from './ListView';
-import { parsePushed, parseSessions, sharingPaths } from './paths';
 import { TwoPersonPanel, type RequestState } from './TwoPersonPanel';
-import {
-  AUDIENCE_LABEL,
-  Banner,
-  FORMAT_LABEL,
-  KIND_LABEL,
-  PURPOSE_LABEL,
-  PublicationBadge,
-} from './ui';
+import { AUDIENCE_LABEL, FORMAT_LABEL, KIND_LABEL, PURPOSE_LABEL, PublicationBadge } from './ui';
 import styles from './sharing.module.css';
+import { paths, parsePushed, parseSessions } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'last_seen', desc: true };
 
@@ -108,7 +101,7 @@ export function FeedPage() {
       <Page>
         <PageHeader
           title={`Feed ${id}`}
-          breadcrumbs={[{ label: 'Sharing', to: sharingPaths.home }, { label: id }]}
+          breadcrumbs={[{ label: 'Sharing', to: paths.sharing }, { label: id }]}
         />
         <ErrorState error={q.error} onRetry={() => void q.refetch()} />
       </Page>
@@ -147,7 +140,7 @@ export function FeedPage() {
   return (
     <Page>
       <PageHeader
-        breadcrumbs={[{ label: 'Sharing', to: sharingPaths.home }, { label: feed.name }]}
+        breadcrumbs={[{ label: 'Sharing', to: paths.sharing }, { label: feed.name }]}
         title={<span className={styles.title}>{feed.name}</span>}
         meta={
           <span className={styles.headerMeta}>

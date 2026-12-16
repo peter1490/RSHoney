@@ -2,28 +2,22 @@ import { useState } from 'react';
 import type { Cadence, NewReportSchedule, ReportFormat, ReportKind, Weekday } from '@/api/schemas';
 import { useOperationAccess, usePermission } from '@/auth';
 import {
+  Banner,
   Button,
   Checkbox,
+  describeError,
   Dialog,
   Field,
   Select,
-  TextInput,
   Textarea,
-  describeError,
+  TextInput,
   useToast,
 } from '@/components';
 import { CADENCES, REPORT_FORMATS, REPORT_KINDS, WEEKDAYS } from './catalog';
 import { useCreateSchedule } from './data';
-import {
-  Banner,
-  CADENCE_LABEL,
-  FORMAT_LABEL,
-  KIND_LABEL,
-  SUBJECT_OF,
-  WEEKDAY_LABEL,
-  fieldErrorsOf,
-} from './ui';
+import { CADENCE_LABEL, FORMAT_LABEL, KIND_LABEL, SUBJECT_OF, WEEKDAY_LABEL } from './ui';
 import styles from './reports.module.css';
+import { fieldErrorsOf } from '@/api';
 
 const HOURS = Array.from({ length: 24 }, (_, h) => h);
 

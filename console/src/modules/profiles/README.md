@@ -13,7 +13,7 @@ vocabulary from docs/03-fidelity-engine.md).
 | `/profiles/:name`                                           | Tabs (`tab`): **Scorecard** (per version and per layer, `version`), **Differences** (reference bytes beside decoy bytes with `ByteDiffViewer`, plus the escaped text; `version`, `failed`, `probe`), **Release pipeline** (development → canary → fleet), **Vuln packs** (per decoy binding). |
 | `/profiles/:name?tab=release&version=…&to=…&override=apv_…` | The second person's view of a pending gate override.                                                                                                                                                                                                                                          |
 
-Path helpers: `paths.ts` (`profilePaths.studio`, `.misses`, `.profile`, `.override`).
+Links (`src/app/paths.ts`): `paths.profileStudio`, `profileMisses`, `profile`, `profileOverride`.
 
 ## Operations
 

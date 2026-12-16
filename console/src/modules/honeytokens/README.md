@@ -12,7 +12,7 @@ where a token was taken to where it was used.
 | `/honeytokens?view=trips` | Every trip in the console's time range (`tq`, `on` = decoy/production, sort `tr.sort`), exported as CSV or JSON lines through the API.                                                                             |
 | `/honeytokens/:id`        | The token: facts, Edit / Retire / Make active (If-Match), Reveal value (reason, audited). Tabs (`tab`): Placements, Trips (every trip, any time), Path (SVG drawing, or `graph=table` for the table of relations). |
 
-Path helpers: `paths.ts` (`honeytokenPaths.list`, `honeytokenPaths.token`).
+Links (`src/app/paths.ts`): `paths.honeytokenList(view?, q?)`, `paths.honeytoken(id, tab?)`.
 
 ## Operations
 

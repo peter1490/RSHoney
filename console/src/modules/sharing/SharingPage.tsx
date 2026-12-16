@@ -3,7 +3,7 @@ import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { AllowListTab } from './AllowListTab';
 import { DisclosuresTab } from './DisclosuresTab';
 import { FeedsTab } from './FeedsTab';
-import type { SharingTab } from './paths';
+import { type SharingTab } from '@/app/paths';
 
 const TABS: readonly TabItem<SharingTab>[] = [
   { id: 'feeds', label: 'Feeds' },

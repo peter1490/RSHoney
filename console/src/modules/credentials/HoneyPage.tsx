@@ -1,9 +1,14 @@
 import type { HoneyCredential } from '@/api/schemas';
 import { Badge, Page, PageHeader } from '@/components';
-import { EntityLink, type ColumnDef, type SortState } from '@/investigation';
+import {
+  type ColumnDef,
+  EntityLink,
+  OperationListView,
+  type SortState,
+  useListUrlState,
+} from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { CredentialsNav } from './CredentialsNav';
-import { ListView, useListUrlState } from './ListView';
 import { useHoneySearch } from './data';
 import styles from './credentials.module.css';
 
@@ -137,7 +142,7 @@ export function HoneyPage() {
         description="Every planted credential, whatever the time range, and where it was used. A use anywhere is an intrusion signal; a use on a production system is an incident."
       />
       <CredentialsNav />
-      <ListView
+      <OperationListView
         operationId="listHoneyCredentials"
         label="Honey credentials"
         queryLabel="Honey credential query"

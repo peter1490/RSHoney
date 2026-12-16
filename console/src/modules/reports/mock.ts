@@ -12,7 +12,8 @@
  */
 
 import { decidePermission } from '@/api/access';
-import { HOSTILE } from '@/api/mock';
+import { HOSTILE } from '@/api/mock/hostile';
+import { illustrativeDocument } from '@/api/mock/objects';
 import {
   defineMock,
   etagFor,
@@ -154,6 +155,37 @@ interface ReportRecord {
   finishedAt: number | null;
 }
 
+/** Digest of a report's rendered output. */
+const outputSha = (id: string) => fakeSha256(`report:${id}`);
+
+/**
+ * Registers a ready report's output with the object store, so the report page downloads it
+ * through `downloadObject`. The bytes are an illustrative document in the report's format.
+ */
+function publishOutput(ctx: MockContext, r: ReportRecord) {
+  if (r.state !== 'ready') return;
+  const format = r.report.format === 'pdf' ? 'html' : r.report.format;
+  const { id, title, kind, period, subject, redactions } = r.report;
+  ctx.objects.put(outputSha(id), {
+    producer: 'reports',
+    mediaType: MEDIA_TYPE[format],
+    bytes: () => {
+      const doc = illustrativeDocument('report', {
+        id,
+        report_kind: kind,
+        period,
+        subject,
+        redactions,
+      });
+      if (format === 'json') return doc;
+      if (format === 'markdown') return `# ${title}\n\nIllustrative report (mock data).\n`;
+      // Text only: the title is user text and stays escaped markup in the file.
+      const escaped = title.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+      return `<!doctype html><title>${escaped}</title><p>Illustrative report (mock data).</p>\n`;
+    },
+  });
+}
+
 function statusOf(r: ReportRecord): S.JobStatus {
   const base = { job: r.report.job, state: r.state };
   if (r.state === 'ready')
@@ -164,7 +196,7 @@ function statusOf(r: ReportRecord): S.JobStatus {
       output: {
         media_type: MEDIA_TYPE[r.report.format === 'pdf' ? 'html' : r.report.format],
         size: 4_096 + (r.report.title.length % 97) * 211,
-        sha256: fakeSha256(`report:${r.report.id}`),
+        sha256: outputSha(r.report.id),
       },
     };
   if (r.state === 'failed')
@@ -350,6 +382,7 @@ function seed(ctx: MockContext) {
       finishedAt: state === 'queued' || state === 'running' ? null : requestedMs + 40_000,
     };
     reports.set(id, rec);
+    publishOutput(ctx, rec);
     return rec;
   };
 
@@ -455,6 +488,7 @@ export default defineMock((ctx) => {
         if (next) {
           r.state = next;
           if (next === 'ready' || next === 'failed') r.finishedAt = now;
+          publishOutput(ctx, r);
         }
         return { status: 200, body: viewOf(r) };
       },

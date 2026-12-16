@@ -16,7 +16,12 @@
 import type { SuccessBody } from '@/api';
 import { etagFor, fakeSha256, iso, typedId, type MockContext } from '@/api/mock/kit';
 import { HOSTILE } from '@/api/mock/hostile';
-import { PRODUCTS, type MockDecoy } from '@/api/mock/world';
+import {
+  PRODUCTS,
+  productPacks as worldProductPacks,
+  type MockBundle,
+  type MockDecoy,
+} from '@/api/mock/world';
 import type * as S from '@/api/schemas';
 import { toEscaped, utf8 } from '@/lib/bytes';
 import { createRng } from '@/lib/random';
@@ -28,13 +33,7 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
 /** Registry record of a bundle (what `rsh-profile` knows). */
-export interface BundleRecord {
-  bundleSha256: string;
-  signature: S.SignatureState;
-  gate: S.GateState;
-  /** Vuln packs the bundle carries. */
-  packs: string[];
-}
+export type BundleRecord = MockBundle;
 
 export interface VersionRecord {
   name: string;
@@ -90,154 +89,35 @@ export function profileVersion(ref: string): string {
   return at < 0 ? '' : ref.slice(at + 1);
 }
 
-/** Persona identifier of a world decoy (one persona per decoy), shared with the world mock. */
-export function personaIdFor(decoyId: string): string {
-  return typedId(createRng(`persona:${decoyId}`), 'prs');
-}
-
 /** Vuln pack identifiers of a product (one per vulnerability label of the world catalog). */
 function productPacks(productKey: string): string[] {
   const p = PRODUCTS.find((x) => x.key === productKey);
-  return (p?.vulns ?? []).map((v) => `pack-${v.id.toLowerCase()}`);
+  return p ? worldProductPacks(p) : [];
 }
 
-function gatePassed(at: number): S.GateState {
-  return { status: 'passed', measured_at: iso(at), reasons: [] };
-}
-
-function verified(keyId: string): S.SignatureState {
-  return { status: 'verified', key_id: keyId, algorithm: 'ed25519' };
-}
-
-const KEY_ID = 'profile-signing-2026';
-
-function buildVersions(now: number): Map<string, VersionRecord> {
+/**
+ * Versions of the shared world (`World.profileVersions`, which the fleet mock registers for
+ * deployment): their registered channel beside the registry's record of the bundle.
+ */
+function buildVersions(ctx: MockContext): Map<string, VersionRecord> {
   const out = new Map<string, VersionRecord>();
-  PRODUCTS.forEach((product, pi) => {
-    const name = profileName(product.profile);
-    const base = profileVersion(product.profile);
-    const packs = productPacks(product.key);
-    // The newest pack (the flaw seen most recently) ships in the canary and development bundles.
-    const stablePacks = packs.length > 1 ? packs.slice(0, -1) : packs;
-    const add = (
-      version: string,
-      channel: S.ReleaseChannel | null,
-      registry: BundleRecord | null,
-      ageDays: number,
-      bundle?: string,
-    ) => {
-      const key = `${name}@${version}`;
-      const sha = bundle ?? registry?.bundleSha256 ?? fakeSha256(`bundle:${key}`);
-      out.set(key, {
-        name,
-        version,
-        key,
-        channel,
-        revision: 1,
-        bundleSha256: sha,
-        signedBy: registry?.signature.key_id ?? null,
-        notes:
-          channel === 'withdrawn' ? 'Withdrawn after a timing regression (illustrative).' : null,
-        created: now - ageDays * DAY,
-        updated: now - ageDays * DAY + HOUR,
-        updatedBy: 'dev-deception-lead',
-        registry,
-      });
-    };
-    const sha = (v: string) => fakeSha256(`bundle:${name}@${v}`);
-    if (pi % 3 === 2)
-      add(
-        `${base}+r0`,
-        'withdrawn',
-        {
-          bundleSha256: sha(`${base}+r0`),
-          signature: verified(KEY_ID),
-          gate: {
-            status: 'failed',
-            measured_at: iso(now - 90 * DAY),
-            reasons: ['timing: 0.71 below 0.90'],
-          },
-          packs: stablePacks,
-        },
-        120,
-      );
-    add(
-      base,
-      'fleet',
-      {
-        bundleSha256: sha(base),
-        signature: verified(KEY_ID),
-        gate: gatePassed(now - 40 * DAY),
-        packs: stablePacks,
-      },
-      60,
-    );
-    const canary = `${base}+r2`;
-    const canaryFails = pi % 3 === 1;
-    add(
-      canary,
-      'canary',
-      {
-        bundleSha256: sha(canary),
-        signature: verified(KEY_ID),
-        gate: canaryFails
-          ? {
-              status: 'failed',
-              measured_at: iso(now - 2 * DAY),
-              reasons: ['bytes: byte parity 0.91 below 0.98', 'timing: 0.84 below 0.90'],
-            }
-          : gatePassed(now - 3 * DAY),
-        packs,
-      },
-      9,
-    );
-    const dev = `${base}+lab1`;
-    const devCase = pi % 5;
-    if (devCase === 3) {
-      // The registry's digest differs from the registered one: never overridable.
-      add(
-        dev,
-        'development',
-        {
-          bundleSha256: sha(`${dev}-rebuilt`),
-          signature: verified(KEY_ID),
-          gate: gatePassed(now - DAY),
-          packs,
-        },
-        2,
-        sha(dev),
-      );
-    } else {
-      add(
-        dev,
-        'development',
-        {
-          bundleSha256: sha(dev),
-          signature:
-            devCase === 0
-              ? { status: 'unverified', key_id: 'lab-key-unknown', algorithm: 'ed25519' }
-              : devCase === 2
-                ? { status: 'rejected', key_id: KEY_ID, algorithm: 'ed25519' }
-                : verified(KEY_ID),
-          gate: devCase === 1 ? { status: 'not_measured', reasons: [] } : gatePassed(now - DAY),
-          packs,
-        },
-        2,
-      );
-    }
-    if (pi % 3 === 0)
-      add(
-        `${base}+r3`,
-        null,
-        {
-          bundleSha256: sha(`${base}+r3`),
-          signature: { status: 'absent' },
-          gate: { status: 'not_measured', reasons: [] },
-          packs,
-        },
-        1,
-      );
-  });
+  for (const v of ctx.world.profileVersions) {
+    const created = ctx.now - v.ageDays * DAY;
+    out.set(v.key, {
+      name: v.name,
+      version: v.version,
+      key: v.key,
+      channel: v.channel,
+      revision: 1,
+      bundleSha256: v.bundleSha256,
+      signedBy: v.signedBy,
+      notes: v.notes,
+      created,
+      updated: created + HOUR,
+      updatedBy: 'dev-deception-lead',
+      registry: v.registry ? { ...v.registry, packs: [...v.registry.packs] } : null,
+    });
+  }
   return out;
 }
 
@@ -260,7 +140,7 @@ function buildDecoys(ctx: MockContext): Map<string, DecoyRecord> {
     const r = createRng(`packs:${d.id}`);
     out.set(d.id, {
       world: d,
-      persona: personaIdFor(d.id),
+      persona: d.personaId,
       lifecycle: lifecycleOf(d),
       profile: d.profile,
       surfaces: Object.entries(product?.ports ?? {}).map(([protocol, port]) => ({
@@ -516,7 +396,7 @@ const STATES = new WeakMap<MockContext, ProfilesState>();
 export function profilesState(ctx: MockContext): ProfilesState {
   let state = STATES.get(ctx);
   if (!state) {
-    const versions = buildVersions(ctx.now);
+    const versions = buildVersions(ctx);
     state = {
       versions,
       decoys: buildDecoys(ctx),

@@ -1,7 +1,7 @@
 import { Plus, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
-import { isApiError } from '@/api';
+import { fieldProblemsOf, isApiError } from '@/api';
 import type { Licence, LicenceView } from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import {
@@ -9,17 +9,22 @@ import {
   Button,
   Card,
   Checkbox,
+  ConfirmDialog,
+  describeError,
   Dialog,
   EmptyState,
   ErrorState,
   Field,
+  FieldErrors,
+  KeyValues,
+  LoadMore,
   Page,
   PageHeader,
   SkeletonText,
-  TextInput,
   Textarea,
-  describeError,
+  TextInput,
   useToast,
+  When,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
 import { useTimeRange } from '@/app/time';
@@ -33,18 +38,9 @@ import {
   useLicences,
   useReplaceLicence,
 } from './data';
-import { adminPaths } from './paths';
-import {
-  AdminNav,
-  ConfirmDialog,
-  Facts,
-  FieldErrors,
-  Gate,
-  LoadMore,
-  Mono,
-  When,
-  styles,
-} from './ui';
+import { AdminNav, Mono, styles } from './ui';
+import { paths } from '@/app/paths';
+import { Gate } from '@/components/access';
 
 const COLUMNS: ColumnDef<LicenceView>[] = [
   { id: 'vendor', header: 'Vendor', value: (l) => l.spec.vendor, width: 200 },
@@ -93,7 +89,7 @@ export function LicencesPage() {
       <PageHeader
         title="Licences"
         description="The entitlement behind each product image the decoys and the lab run: vendor, product, versions, image digests, instances and end date. Keys are never stored here, only the reference in the contract register."
-        breadcrumbs={[{ label: 'Administration', to: adminPaths.home }, { label: 'Licences' }]}
+        breadcrumbs={[{ label: 'Administration', to: paths.admin }, { label: 'Licences' }]}
         actions={
           <Button
             icon={<Plus size={14} aria-hidden="true" />}
@@ -140,17 +136,16 @@ export function LicencesPage() {
                 stateKey="lic"
                 defaultSort={{ id: 'vendor', desc: false }}
                 loading={list.isPending}
-                onRowActivate={(l) => navigate(adminPaths.licence(l.id))}
+                onRowActivate={(l) => navigate(paths.licence(l.id))}
                 height={360}
                 exportName="licences"
                 emptyState={<EmptyState compact title="No licences" />}
               />
               <LoadMore
-                loaded={list.rows.length}
-                total={list.total}
-                hasNextPage={list.hasNextPage}
-                isFetchingNextPage={list.isFetchingNextPage}
-                onMore={() => void list.fetchNextPage()}
+                count={{ loaded: list.rows.length, total: list.total }}
+                hasNext={list.hasNextPage}
+                loading={list.isFetchingNextPage}
+                onLoad={() => void list.fetchNextPage()}
               />
             </>
           )}
@@ -159,7 +154,7 @@ export function LicencesPage() {
       {adding && (
         <AddLicenceDialog
           onClose={() => setAdding(false)}
-          onAdded={(id) => navigate(adminPaths.licence(id))}
+          onAdded={(id) => navigate(paths.licence(id))}
         />
       )}
     </Page>
@@ -317,7 +312,7 @@ function AddLicenceDialog({
 }) {
   const add = useAddLicence();
   const toast = useToast();
-  const errors = isApiError(add.error) ? add.error.fieldErrors : [];
+  const errors = fieldProblemsOf(add.error);
   const submit = async (l: Licence) => {
     try {
       const r = await add.run(l);
@@ -409,14 +404,14 @@ function LicenceBody({ id }: { id: string }) {
     try {
       await remove.run(l.id, l.meta.etag);
       toast.show({ title: 'Licence deleted', tone: 'success' });
-      navigate(adminPaths.licences);
+      navigate(paths.licences);
     } catch (err) {
       if (!changed(err))
         toast.show({ title: 'Deletion failed', description: describeError(err), tone: 'danger' });
     }
   };
   const s = l.spec;
-  const replaceErrors = isApiError(replace.error) ? replace.error.fieldErrors : [];
+  const replaceErrors = fieldProblemsOf(replace.error);
 
   return (
     <>
@@ -424,8 +419,8 @@ function LicenceBody({ id }: { id: string }) {
         title={`${s.vendor} ${s.product}`}
         meta={s.lab_only ? <Badge>Lab only</Badge> : undefined}
         breadcrumbs={[
-          { label: 'Administration', to: adminPaths.home },
-          { label: 'Licences', to: adminPaths.licences },
+          { label: 'Administration', to: paths.admin },
+          { label: 'Licences', to: paths.licences },
           { label: s.product },
         ]}
         actions={
@@ -465,7 +460,7 @@ function LicenceBody({ id }: { id: string }) {
         </Card>
       ) : (
         <Card title="Licence">
-          <Facts
+          <KeyValues
             items={[
               ['Vendor', s.vendor],
               ['Product', s.product],

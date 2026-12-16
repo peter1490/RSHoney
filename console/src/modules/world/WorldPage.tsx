@@ -3,7 +3,7 @@ import { Fragment, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { isApiError, type SuccessBody } from '@/api';
 import type * as S from '@/api/schemas';
-import { paths } from '@/app/paths';
+import { paths, type WorldTab } from '@/app/paths';
 import { useOperationAccess } from '@/auth';
 import {
   Badge,
@@ -27,8 +27,8 @@ import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchPa
 import { CONTENT_KINDS } from './catalog';
 import { useCheckWorld, useGenerateContent, useWorld } from './data';
 import { DefinitionForm } from './DefinitionForm';
-import { personaOfPath, worldPaths, type WorldTab } from './paths';
 import styles from './world.module.css';
+import { personaOfPath } from './fields';
 
 type WorldDetail = SuccessBody<'getWorld'>;
 
@@ -61,9 +61,9 @@ function SeverityBadge({ severity }: { severity: string }) {
 export function FindingPath({ worldId, path }: { worldId: string; path: string }) {
   const persona = personaOfPath(path);
   const to = persona
-    ? worldPaths.persona(persona)
+    ? paths.personaFactSheet(persona)
     : /^[a-z_]+(\.\d+(\.[a-z_]+)?)?$/.test(path)
-      ? worldPaths.world(worldId, 'definition', path)
+      ? paths.worldDetail(worldId, 'definition', path)
       : null;
   return to ? (
     <Link to={to} className="mono">
@@ -358,7 +358,7 @@ function PersonasTab({ world }: { world: WorldDetail }) {
               <td className="mono">{p.persona}</td>
               <td className="mono">{p.hostname}</td>
               <td>
-                <Link to={worldPaths.persona(p.id)}>Fact sheet of {p.persona}</Link>
+                <Link to={paths.personaFactSheet(p.id)}>Fact sheet of {p.persona}</Link>
               </td>
             </tr>
           ))}

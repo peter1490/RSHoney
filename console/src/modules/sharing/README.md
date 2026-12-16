@@ -28,9 +28,10 @@ names) and links to `paths.approval(id)`.
 
 ## Links in
 
-`sharingPaths` (`paths.ts`): `home`, `tab(tab)`, `feed(id)`, `disclosure(id)`,
-`publish(indicators, sessions)` (push from a session, actor or artifact), `feedWithIndicators`,
-`newDisclosure({ novelty, sessions })`.
+Links (`src/app/paths.ts`): `paths.sharing`, `sharingTab(tab)`, `feed(id)`, `disclosure(id)`,
+`publishIndicators(indicators, sessions)` (push from a session, actor or artifact),
+`feedWithIndicators`, `newDisclosure({ novelty, sessions })`; `parsePushed` / `parseSessions`
+read them back.
 
 ## Illustrative (mock)
 
@@ -48,5 +49,9 @@ feed description, an entry URL, allow-list notes and a disclosure title.
   maps `feed.external_publication` to `feeds.publish`: an analyst filing through the fallback
   would be refused (403).
 - No update, pause or delete of feeds, entries or allow-list entries in the contract.
-- Package files are not served by the mock's `downloadObject`.
-- `ListView`, `Banner`, `fieldErrorsOf` and `TwoPersonPanel` are candidates for shared code.
+- Package files are registered in the mock's object store, so the shared `downloadObject`
+  handler serves them.
+- `ListView`, `Banner` and `fieldErrorsOf` are shared now; a 409 `approval_required` shows
+  `ApprovalNeeded` (`@/components/approval`). `TwoPersonPanel` stays: it decides the request a
+  feed or disclosure carries (`decideFeedPublication`, `decideDisclosure`, with `If-Match`), not
+  a shared approval request.

@@ -35,10 +35,11 @@ Not called by a page:
   offers a reload instead of overwriting.
 - Two-person changes: an internet exposure (on the decoy page, in the edit dialog, in the wizard
   and from a template), an egress or twin policy change, and a kill-switch release are filed with
-  `createApproval` and shown as pending (`ApprovalStatus`, linking to `paths.approval(id)`). The
+  `createApproval` and shown as pending (`ApprovalStatus` from `@/components/approval`, linking to
+  `paths.approval(id)`). The
   wizard creates an internet-facing decoy as a lab draft, then files the request. Filing needs
-  the kind's permission (`APPROVAL_KIND_PERMISSION`, repeated from the `ApprovalKind`
-  description): `decoys.expose` for exposure and release, `policy.change` (admin only) for
+  the kind's permission (`APPROVAL_KIND_PERMISSION` of `@/components/approval`, repeated from the
+  `ApprovalKind` description): `decoys.expose` for exposure and release, `policy.change` (admin only) for
   egress and twin policy; without it the request is disabled with the reason.
 - Controls the role cannot use are disabled with the reason in their title; impossible lifecycle
   transitions are disabled with the state-machine reason (`vocab.ts`). The API decides; the
@@ -56,9 +57,9 @@ Not called by a page:
 ## Files
 
 `data.ts` (hooks), `mock.ts` + `mockStore.ts` (mock, rules from `crates/rsh-api/src/modules/fleet`),
-`catalog.ts` (field catalogs), `vocab.ts` (labels, state machine), `paths.ts`, `placement.ts`
-(free addresses, unused personas), `ui.tsx`, `FleetList.tsx`, `ConfirmDialog.tsx`,
-`approvals.tsx`, `FidelityGate.tsx`, `NodeCredentials.tsx`, pages, tests (`*.test.ts[x]`).
+`catalog.ts` (field catalogs), `vocab.ts` (labels, state machine), `placement.ts` (free
+addresses, unused personas), `ui.tsx`, `FleetList.tsx`, `FidelityGate.tsx`, `NodeCredentials.tsx`,
+pages, tests (`*.test.ts[x]`). Links come from `src/app/paths.ts`.
 
 ## Illustrative data
 
@@ -79,5 +80,6 @@ lab draft, a hostile draft and a retired decoy so that every state is shown.
 - `setDecoyVulnPacks` (profiles module) is not used; packs are edited through `replaceDecoy`.
 - The permission each approval kind needs is prose in the contract, not data; the console
   repeats it for the four fleet kinds.
-- Candidates for `src/components/`: `Stepper`, `KeyValues`, `ChangeError` (field errors),
-  `ConfirmDialog`, `ApprovalRequest`/`ApprovalStatus`, `FleetListView`.
+- `Stepper`, `KeyValues`, `ChangeError`, `ConfirmDialog` and `LoadMore` moved to
+  `src/components/`, `ApprovalRequest`/`ApprovalStatus` to `@/components/approval`.
+  `FleetListView` stays (fleet lists read `spec`/`meta` views and their own quick filters).

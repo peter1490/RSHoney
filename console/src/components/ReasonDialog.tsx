@@ -1,7 +1,9 @@
 import { useState, type ReactNode } from 'react';
 import type { FieldProblem } from '@/api/schemas';
-import { Button, Dialog, Field, Textarea } from '@/components';
-import styles from './actors.module.css';
+import { Button, cx } from './Button';
+import { Dialog } from './Dialog';
+import { Field, Textarea } from './Input';
+import styles from './Notice.module.css';
 
 export interface ReasonDialogProps {
   title: string;
@@ -26,9 +28,9 @@ export interface ReasonDialogProps {
 }
 
 /**
- * Confirmation of an analyst operation with the reason the API records with it. The dialog stays
- * open on a refusal so the analyst can read why and correct the input. Candidate for
- * `src/components/` (several modules need it).
+ * Confirmation of an analyst operation with the reason the API records with it (bounded by
+ * `minReason` and `maxReason`). The dialog stays open on a refusal so the analyst can read why
+ * and correct the input. Pair it with `useOperation` (`@/api/useOperation`).
  */
 export function ReasonDialog({
   title,
@@ -96,7 +98,7 @@ export function ReasonDialog({
           />
         </Field>
         {error && (
-          <p role="alert" className={`${styles.banner} ${styles.bannerWarning}`}>
+          <p role="alert" className={cx(styles.banner, styles.banner_warning)}>
             {error}
           </p>
         )}

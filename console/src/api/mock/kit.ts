@@ -33,6 +33,7 @@ import type {
 import type { Operations } from '../generated/operations';
 import type { StreamOperationId } from '../stream';
 import type { ErrorCode, FieldCatalog, FieldProblem, Permission, Role } from '../schemas';
+import type { MockObjects } from './objects';
 import type { World } from './world';
 
 /** The signed-in person as the mock sees them (the dev sign-in identity). */
@@ -87,6 +88,11 @@ export interface MockContext {
   rng(label: string): Rng;
   /** Field catalogs every module mock contributed, by operation id (read at request time). */
   catalogs(): ReadonlyMap<string, FieldCatalog>;
+  /**
+   * The object store `downloadObject` serves (`./objects.ts`): register here every package or
+   * file a module produces (evidence packages, report outputs, archives) under its digest.
+   */
+  objects: MockObjects;
 }
 
 /**

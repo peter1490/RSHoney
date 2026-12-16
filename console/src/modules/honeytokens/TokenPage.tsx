@@ -1,7 +1,7 @@
 import type { SuccessBody } from '@/api';
 import { useParams } from 'react-router';
 import type * as S from '@/api/schemas';
-import { paths } from '@/app/paths';
+import { paths, type TokenTab } from '@/app/paths';
 import {
   Badge,
   Button,
@@ -21,7 +21,6 @@ import { useHoneytoken, useTokenGraph, useTokenTrips } from './data';
 import { TRIP_COLUMNS } from './HoneytokensPage';
 import styles from './honeytokens.module.css';
 import { PathGraph } from './PathGraph';
-import type { TokenTab } from './paths';
 import { TokenActions } from './TokenActions';
 import { KindBadge, StateBadge, words } from './ui';
 

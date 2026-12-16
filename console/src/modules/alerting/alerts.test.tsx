@@ -6,7 +6,7 @@ import { HOSTILE } from '@/api/mock';
 import type { AlertView } from '@/api/schemas';
 import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
 import { alertQuery } from './AlertsPage';
-import { alertingPaths } from './paths';
+import { paths } from '@/app/paths';
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -41,7 +41,7 @@ describe('alert queue', () => {
 
   it('lists open alerts from the mock, keeps filters in the URL and opens an alert', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: `${alertingPaths.alerts}?range=7d`, roles: ['analyst'] });
+    const { router } = renderApp({ path: `${paths.alerting}?range=7d`, roles: ['analyst'] });
     const grid = await screen.findByRole('grid', { name: 'Alerts' });
     await waitFor(() => expect(within(grid).getAllByRole('row').length).toBeGreaterThan(2));
     expect(within(grid).queryByText('Closed')).toBeNull();
@@ -73,12 +73,12 @@ describe('alert queue', () => {
   });
 
   it('shows the API’s query errors next to the query bar', async () => {
-    renderApp({ path: `${alertingPaths.alerts}?q=${encodeURIComponent('nosuchfield:x')}` });
+    renderApp({ path: `${paths.alerting}?q=${encodeURIComponent('nosuchfield:x')}` });
     expect(await screen.findByRole('alert', { name: 'Query errors' })).toBeInTheDocument();
   });
 
   it('renders hostile titles as text', async () => {
-    renderApp({ path: `${alertingPaths.alerts}?status=all&q=rule:suspicious-user-agent` });
+    renderApp({ path: `${paths.alerting}?status=all&q=rule:suspicious-user-agent` });
     const grid = await screen.findByRole('grid', { name: 'Alerts' });
     await waitFor(() =>
       expect(within(grid).getAllByText(new RegExp(escape(HOSTILE.markup))).length).toBe(1),
@@ -100,7 +100,7 @@ describe('alert queue', () => {
               id,
               ...rest,
             )) as typeof runtime.transport.call);
-    renderApp({ path: alertingPaths.alerts, runtime });
+    renderApp({ path: paths.alerting, runtime });
     expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
     spy.mockRestore();
     await userEvent.setup().click(screen.getByRole('button', { name: 'Retry' }));
@@ -110,7 +110,7 @@ describe('alert queue', () => {
   it('acknowledges the selected open alerts', async () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['analyst'] });
-    renderApp({ path: alertingPaths.alerts, runtime });
+    renderApp({ path: paths.alerting, runtime });
     const grid = await screen.findByRole('grid', { name: 'Alerts' });
     await waitFor(() => expect(within(grid).getAllByRole('row').length).toBeGreaterThan(2));
     const before = (await alerts(runtime, 'status:open')).length;
@@ -128,7 +128,7 @@ describe('one alert', () => {
     const runtime = testRuntime({ roles: ['viewer'] });
     const [internal] = await alerts(runtime, 'rule:internal-decoy-interaction');
     if (!internal) throw new Error('no internal alert');
-    renderApp({ path: alertingPaths.alert(internal.id), runtime });
+    renderApp({ path: paths.alert(internal.id), runtime });
     expect(await screen.findByRole('heading', { name: internal.title })).toBeInTheDocument();
     expect(screen.getByRole('region', { name: 'Severity meaning' })).toHaveTextContent(
       /What critical means.*internal decoy/,
@@ -140,7 +140,7 @@ describe('one alert', () => {
     const runtime = testRuntime({ roles: ['analyst'] });
     const [exploit] = await alerts(runtime, 'rule:exploit-on-product-we-run');
     if (!exploit) throw new Error('no exploit alert');
-    renderApp({ path: alertingPaths.alert(exploit.id), runtime });
+    renderApp({ path: paths.alert(exploit.id), runtime });
     const region = await screen.findByRole('region', { name: 'Exposure' });
     await waitFor(() => expect(region).not.toHaveTextContent('reading our exposure'));
     expect(within(region).getAllByRole('link').length).toBeGreaterThan(0);
@@ -149,7 +149,7 @@ describe('one alert', () => {
   it('disables triage for a viewer, with the reason', async () => {
     const runtime = testRuntime({ roles: ['viewer'] });
     const [open] = await alerts(runtime, 'status:open');
-    renderApp({ path: alertingPaths.alert(open!.id), runtime });
+    renderApp({ path: paths.alert(open!.id), runtime });
     const ack = await screen.findByRole('button', { name: 'Acknowledge' });
     expect(ack).toBeDisabled();
     expect(ack.getAttribute('title')).toMatch(/^Your roles do not include/);
@@ -162,13 +162,13 @@ describe('one alert', () => {
     const [a, b] = await alerts(runtime, 'status:open');
     if (!a || !b) throw new Error('no open alerts');
 
-    renderApp({ path: alertingPaths.alert(a.id), runtime });
+    renderApp({ path: paths.alert(a.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Acknowledge' }));
     expect(await screen.findByText('Alert acknowledged')).toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole('button', { name: 'Acknowledge' })).toBeDisabled());
 
     // Someone else assigns the second alert after the page read it.
-    const view = renderApp({ path: alertingPaths.alert(b.id), runtime });
+    const view = renderApp({ path: paths.alert(b.id), runtime });
     const ack = await within(view.container).findByRole('button', { name: 'Acknowledge' });
     await runtime.transport.call('assignAlert', {
       path: { id: b.id },
@@ -185,7 +185,7 @@ describe('one alert', () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['analyst'] });
     const [a] = await alerts(runtime, 'status:open');
-    renderApp({ path: alertingPaths.alert(a!.id), runtime });
+    renderApp({ path: paths.alert(a!.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Assign' }));
     const dialog = await screen.findByRole('dialog', { name: 'Assign this alert' });
     const input = within(dialog).getByRole('textbox', { name: 'Assignee' });
@@ -204,7 +204,7 @@ describe('one alert', () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['analyst'] });
     const [a] = await alerts(runtime, 'status:open');
-    renderApp({ path: alertingPaths.alert(a!.id), runtime });
+    renderApp({ path: paths.alert(a!.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Link to case' }));
     const dialog = await screen.findByRole('dialog', { name: 'Link this alert to a case' });
     const input = within(dialog).getByRole('textbox', { name: 'Case identifier' });
@@ -227,7 +227,7 @@ describe('one alert', () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['analyst'] });
     const [a] = await alerts(runtime, 'status:open');
-    renderApp({ path: alertingPaths.alert(a!.id), runtime });
+    renderApp({ path: paths.alert(a!.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Close' }));
     const dialog = await screen.findByRole('dialog', { name: 'Close this alert?' });
     await user.selectOptions(
@@ -251,7 +251,7 @@ describe('one alert', () => {
   });
 
   it('shows a failure state for an unknown alert', async () => {
-    renderApp({ path: alertingPaths.alert('alr_01hzzzzzzzzzzzzzzzzzzzzz') });
+    renderApp({ path: paths.alert('alr_01hzzzzzzzzzzzzzzzzzzzzz') });
     expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
   });
 });

@@ -1,7 +1,7 @@
 import { Building2 } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
-import { isApiError, type ListItem } from '@/api';
+import { fieldProblemsOf, isApiError, type ListItem } from '@/api';
 import type * as S from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useTimeRange } from '@/app/time';
@@ -30,8 +30,8 @@ import { formatInt, formatTimestamp } from '@/lib/format';
 import { hashString } from '@/lib/random';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { useCreateWorld, useWorldFields, useWorlds } from './data';
-import { worldPaths } from './paths';
 import styles from './world.module.css';
+import { paths } from '@/app/paths';
 
 type WorldRow = ListItem<'listWorlds'>;
 
@@ -42,7 +42,7 @@ export const WORLD_COLUMNS: readonly ColumnDef<WorldRow>[] = [
     id: 'organisation',
     header: 'Organisation',
     value: (w) => w.spec.organisation_name,
-    cell: (w) => <Link to={worldPaths.world(w.id)}>{w.spec.organisation_name}</Link>,
+    cell: (w) => <Link to={paths.worldDetail(w.id)}>{w.spec.organisation_name}</Link>,
     width: 260,
     required: true,
   },
@@ -126,7 +126,7 @@ function CreateWorldDialog({ onClose }: { onClose: () => void }) {
   const [domains, setDomains] = useState('');
   const effectiveSlug = slug || slugOf(name);
   const err = create.error;
-  const fieldErrors = isApiError(err) ? err.fieldErrors : [];
+  const fieldErrors = fieldProblemsOf(err);
   const errorOf = (prefix: string) =>
     fieldErrors
       .filter((f) => f.field === prefix || f.field.startsWith(`${prefix}.`))
@@ -150,7 +150,7 @@ function CreateWorldDialog({ onClose }: { onClose: () => void }) {
     try {
       const r = await create.mutateAsync({ body: def });
       onClose();
-      navigate(worldPaths.world(r.body.id));
+      navigate(paths.worldDetail(r.body.id));
     } catch {
       // Shown in the dialog.
     }
@@ -300,7 +300,7 @@ export function WorldsPage() {
               manualSort
               loading={list.isPending}
               onRowActivate={(w) =>
-                navigate(withGlobalParams(worldPaths.world(w.id), location.search))
+                navigate(withGlobalParams(paths.worldDetail(w.id), location.search))
               }
               height={420}
               exportName="worlds"

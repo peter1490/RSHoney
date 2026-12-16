@@ -7,15 +7,18 @@ import { useOperationAccess } from '@/auth';
 import {
   Button,
   Card,
+  ChangeError,
+  ConfirmDialog,
   Dialog,
   ErrorState,
   Field,
+  KeyValues,
   Page,
   PageHeader,
   Select,
   Skeleton,
-  TextInput,
   Textarea,
+  TextInput,
   useToast,
 } from '@/components';
 import { isOneOf } from '@/domain/vocab';
@@ -23,7 +26,6 @@ import type { ColumnDef, SortState } from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { quoteValue } from '@/lib/query';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
-import { ConfirmDialog } from './ConfirmDialog';
 import {
   useCreateSensor,
   useDecoyLookup,
@@ -35,11 +37,8 @@ import {
 } from './data';
 import { FleetListView, useFleetListState } from './FleetList';
 import { CredentialList, IssueSensorCredential } from './NodeCredentials';
-import { fleetPaths } from './paths';
 import {
-  ChangeError,
   FleetNav,
-  KeyValues,
   LifecycleBadge,
   NodeHealthBadge,
   NodeStateBadge,
@@ -49,6 +48,7 @@ import {
   styles,
 } from './ui';
 import { NODE_STATES, NODE_STATE_LABEL } from './vocab';
+import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'name', desc: false };
 
@@ -130,7 +130,7 @@ export function SensorsPage() {
         columns={COLUMNS}
         rowKey={(s) => s.id}
         defaultSort={DEFAULT_SORT}
-        onRowActivate={(s) => navigate(withGlobalParams(fleetPaths.sensor(s.id), location.search))}
+        onRowActivate={(s) => navigate(withGlobalParams(paths.sensor(s.id), location.search))}
         rowTone={(s) => (s.spec.state === 'down' ? 'danger' : null)}
         placeholder="e.g. group:eu-west address:203.0.113.0/24"
         filters={
@@ -153,7 +153,7 @@ export function SensorsPage() {
       {creating && (
         <SensorDialog
           onClose={() => setCreating(false)}
-          onSaved={(s) => navigate(withGlobalParams(fleetPaths.sensor(s.id), location.search))}
+          onSaved={(s) => navigate(withGlobalParams(paths.sensor(s.id), location.search))}
         />
       )}
     </Page>
@@ -301,8 +301,8 @@ export function SensorPage() {
   const decoys = useDecoyLookup(sensor ? `sensor_group:${quoteValue(sensor.spec.group)}` : '');
   const link = (to: string) => withGlobalParams(to, location.search);
   const crumbs = [
-    { label: 'Fleet', to: link(fleetPaths.decoys) },
-    { label: 'Sensors', to: link(fleetPaths.sensors) },
+    { label: 'Fleet', to: link(paths.fleet) },
+    { label: 'Sensors', to: link(paths.sensors) },
   ];
   if (resource.isPending)
     return (
@@ -421,7 +421,7 @@ export function SensorPage() {
                   {d ? (
                     <>
                       {' — '}
-                      <Link to={link(fleetPaths.decoy(d.id))}>{d.spec.name ?? d.id}</Link>{' '}
+                      <Link to={link(paths.decoy(d.id))}>{d.spec.name ?? d.id}</Link>{' '}
                       <LifecycleBadge state={d.spec.lifecycle} />
                     </>
                   ) : (
@@ -457,7 +457,7 @@ export function SensorPage() {
           onConfirm={async () => {
             await remove.mutateAsync({ path: { id: sensor.id }, ifMatch: etag });
             toast.show({ title: `${s.name} deleted`, tone: 'success' });
-            navigate(link(fleetPaths.sensors));
+            navigate(link(paths.sensors));
           }}
           onClose={() => setOpen(null)}
           error={remove.error}

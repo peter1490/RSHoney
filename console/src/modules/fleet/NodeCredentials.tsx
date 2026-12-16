@@ -6,16 +6,18 @@ import { useOperationAccess } from '@/auth';
 import {
   Badge,
   Button,
+  ChangeError,
+  ConfirmDialog,
   CopyButton,
   Dialog,
   EmptyState,
   ErrorState,
   Field,
+  LoadMore,
   TextInput,
   useToast,
 } from '@/components';
 import { formatDuration, formatTimestamp } from '@/lib/format';
-import { ConfirmDialog } from './ConfirmDialog';
 import {
   useIssueFarmNodeCredential,
   useIssueSensorCredential,
@@ -23,7 +25,7 @@ import {
   useRevokeNodeCredential,
   useRotateNodeCredential,
 } from './data';
-import { ChangeError, LoadMore, styles } from './ui';
+import { styles } from './ui';
 import { MAX_ROTATION_OVERLAP_SECONDS, ROTATION_OVERLAP_SECONDS } from './vocab';
 
 /** `ttl_days` bounds of the API configuration default (`node_credential_max_days`). */

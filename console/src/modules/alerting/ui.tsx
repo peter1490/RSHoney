@@ -5,29 +5,19 @@
  * errors, table, "load more") and the status of a detection job.
  */
 
-import { useEffect, useEffectEvent, useState, type ReactNode } from 'react';
+import { useEffect, useEffectEvent, useState } from 'react';
 import { NavLink, useLocation } from 'react-router';
 import { isApiError } from '@/api';
-import type { OperationId } from '@/api/contract';
 import type * as S from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { useOperationAccess } from '@/auth';
-import {
-  Badge,
-  Button,
-  Dialog,
-  ErrorState,
-  describeError,
-  type BadgeTone,
-  type ButtonProps,
-} from '@/components';
+import { Badge, ErrorState, describeError, type BadgeTone } from '@/components';
 import { EntityLink, QueryBar } from '@/investigation';
 import type { FieldDescriptor } from '@/lib/query';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import styles from './alerting.module.css';
 import { useDetectionJob } from './data';
-import { alertingPaths } from './paths';
 import { JOB_KIND_LABEL, JOB_STATE_LABEL } from './vocab';
+import { paths } from '@/app/paths';
 
 /** The API's message for one body field, if it refused it. */
 export function fieldError(error: unknown, field: string): string | undefined {
@@ -52,79 +42,11 @@ export function otherErrors(error: unknown, shown: readonly string[]): string | 
   return describeError(error);
 }
 
-/** A button the caller's access may refuse: disabled, with the reason as its description. */
-export function GatedButton({
-  operation,
-  disabledReason,
-  disabled,
-  ...props
-}: ButtonProps & { operation: OperationId; disabledReason?: string | null }) {
-  const access = useOperationAccess(operation);
-  const reason = !access.allowed ? access.reason : (disabledReason ?? null);
-  return (
-    <Button
-      {...props}
-      disabled={disabled || !access.allowed || !!disabledReason}
-      title={reason ?? props.title}
-    />
-  );
-}
-
-/** Asks before something destructive or outward-facing; the confirm button names the action. */
-export function ConfirmDialog({
-  title,
-  description,
-  confirm,
-  tone = 'danger',
-  busy,
-  error,
-  onConfirm,
-  onClose,
-  children,
-}: {
-  title: string;
-  description?: ReactNode;
-  confirm: string;
-  tone?: 'danger' | 'primary';
-  busy?: boolean;
-  error?: string | null;
-  onConfirm: () => void;
-  onClose: () => void;
-  children?: ReactNode;
-}) {
-  return (
-    <Dialog
-      open
-      onClose={onClose}
-      title={title}
-      description={description}
-      size="sm"
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button variant={tone} loading={busy} onClick={onConfirm}>
-            {confirm}
-          </Button>
-        </>
-      }
-    >
-      {children}
-      {error && (
-        <p role="alert" className={styles.errors}>
-          {error}
-        </p>
-      )}
-    </Dialog>
-  );
-}
-
 const SECTIONS = [
-  { to: alertingPaths.alerts, label: 'Alerts', end: true },
-  { to: alertingPaths.rules, label: 'Rules', end: false },
-  { to: alertingPaths.routing(), label: 'Routing', end: false },
-  { to: alertingPaths.drafts, label: 'Detection content', end: false },
+  { to: paths.alerting, label: 'Alerts', end: true },
+  { to: paths.alertRules, label: 'Rules', end: false },
+  { to: paths.alertRouting(), label: 'Routing', end: false },
+  { to: paths.ruleDrafts, label: 'Detection content', end: false },
 ] as const;
 
 /** Sections of the module. */
@@ -192,23 +114,6 @@ export function listFailed(list: { isError: boolean; error: unknown; rows: reado
     list.isError &&
     list.rows.length === 0 &&
     !(isApiError(list.error) && list.error.code === 'invalid_filter')
-  );
-}
-
-export function LoadMore({
-  list,
-  label,
-}: {
-  list: { hasNextPage: boolean; fetchNextPage: () => unknown; isFetchingNextPage: boolean };
-  label: string;
-}) {
-  if (!list.hasNextPage) return null;
-  return (
-    <div className={styles.row} style={{ justifyContent: 'center' }}>
-      <Button onClick={() => void list.fetchNextPage()} loading={list.isFetchingNextPage}>
-        {label}
-      </Button>
-    </div>
   );
 }
 

@@ -7,7 +7,7 @@
  */
 
 import type { ValueCount } from '@/api/schemas';
-import type { AttackMatrixData } from '@/investigation';
+import type { AttackMatrixData } from './AttackMatrix';
 
 /** Enterprise tactics in matrix order. */
 const TACTICS: readonly (readonly [string, string])[] = [

@@ -1,23 +1,15 @@
 import { Link, useParams } from 'react-router';
 import { useAuth, usePermission } from '@/auth';
-import { Card, ErrorState, Page, PageHeader, SkeletonText } from '@/components';
+import { Card, ErrorState, KeyValues, Page, PageHeader, SkeletonText, When } from '@/components';
 import { JsonTree } from '@/investigation';
 import { useTimeRange } from '@/app/time';
 import { quoteValue } from '@/lib/query';
 import { useApproval, useApprovalDecisions } from './data';
-import { adminPaths } from './paths';
 import { TwoPersonPanel } from './TwoPersonPanel';
-import {
-  AdminNav,
-  ApprovalStatusBadge,
-  Facts,
-  Gate,
-  KIND_PERMISSION,
-  Mono,
-  When,
-  kindLabel,
-  styles,
-} from './ui';
+import { AdminNav, ApprovalStatusBadge, Mono, styles } from './ui';
+import { paths } from '@/app/paths';
+import { Gate } from '@/components/access';
+import { APPROVAL_KIND_PERMISSION, approvalKindLabel } from '@/components/approval';
 
 /**
  * One two-person request: what will change, who asked and why, until when, the decision and
@@ -40,7 +32,7 @@ function ApprovalBody({ id }: { id: string }) {
   const q = useApproval(id);
   const actions = useApprovalDecisions(id);
   const a = q.data;
-  const permission = usePermission(KIND_PERMISSION[a?.kind ?? ''] ?? 'policy.change');
+  const permission = usePermission(a ? APPROVAL_KIND_PERMISSION[a.kind] : 'policy.change');
   const audit = usePermission('audit.read');
 
   if (q.isError) return <ErrorState error={q.error} onRetry={() => void q.refetch()} />;
@@ -54,12 +46,12 @@ function ApprovalBody({ id }: { id: string }) {
   return (
     <>
       <PageHeader
-        title={kindLabel(a.kind)}
+        title={approvalKindLabel(a.kind)}
         meta={<ApprovalStatusBadge status={a.effective_status} />}
         description={a.summary}
         breadcrumbs={[
-          { label: 'Administration', to: adminPaths.home },
-          { label: 'Approvals', to: adminPaths.approvals() },
+          { label: 'Administration', to: paths.admin },
+          { label: 'Approvals', to: paths.approvals() },
           { label: a.id },
         ]}
       />
@@ -80,7 +72,7 @@ function ApprovalBody({ id }: { id: string }) {
         />
       </Card>
       <Card title="Request">
-        <Facts
+        <KeyValues
           items={[
             ['Requested by', a.requested_by],
             ['Requested', <When key="r" at={a.requested_at} now={now} />],
@@ -101,7 +93,7 @@ function ApprovalBody({ id }: { id: string }) {
       </Card>
       {(a.decided_by || a.executed_by || a.failure) && (
         <Card title="Outcome">
-          <Facts
+          <KeyValues
             items={[
               ...(a.decided_by
                 ? ([
@@ -123,7 +115,7 @@ function ApprovalBody({ id }: { id: string }) {
       )}
       {audit.allowed && (
         <p className={styles.muted}>
-          <Link to={adminPaths.auditQuery(`approval:${quoteValue(a.id)}`)}>
+          <Link to={paths.auditQuery(`approval:${quoteValue(a.id)}`)}>
             Audit records of this request
           </Link>
         </p>

@@ -10,6 +10,8 @@ import {
   Badge,
   Button,
   Card,
+  ConfirmDialog,
+  cx,
   Dialog,
   ErrorState,
   Field,
@@ -18,9 +20,8 @@ import {
   Select,
   SeverityBadge,
   SkeletonText,
-  TextInput,
   Textarea,
-  cx,
+  TextInput,
   useToast,
 } from '@/components';
 import { SEVERITY_LABEL } from '@/domain/vocab';
@@ -30,9 +31,9 @@ import { quoteValue } from '@/lib/query';
 import styles from './alerting.module.css';
 import { STATUS_TONE } from './AlertsPage';
 import { useAlert, useAlertActions, useDecoy, useExposure, useSessionDetail } from './data';
-import { alertingPaths } from './paths';
-import { AlertingNav, ConfirmDialog, GatedButton, fieldError, otherErrors } from './ui';
+import { AlertingNav, fieldError, otherErrors } from './ui';
 import { ALERT_STATUS_LABEL, CLOSE_REASONS, CLOSE_REASON_LABEL, SEVERITY_MEANING } from './vocab';
+import { GatedButton } from '@/components/access';
 
 /** Vulnerabilities whose exposure is shown (one call each). */
 const MAX_EXPOSURE_VULNS = 3;
@@ -112,7 +113,7 @@ function InternalDecoyCallout({ decoyId }: { decoyId: string }) {
       <span>
         Nothing legitimate talks to <EntityLink kind="decoy" id={decoyId} />: activity there means
         someone is already inside, unless the source is a{' '}
-        <Link to={withGlobalParams(alertingPaths.routing('scanners'), location.search)}>
+        <Link to={withGlobalParams(paths.alertRouting('scanners'), location.search)}>
           declared scanner
         </Link>
         .
@@ -306,7 +307,7 @@ function CloseDialog({
     <ConfirmDialog
       title="Close this alert?"
       description="A closed alert cannot be reopened; a new occurrence raises a new alert."
-      confirm="Close alert"
+      confirmLabel="Close alert"
       busy={actions.close.isPending}
       error={otherErrors(err, ['comment'])}
       onConfirm={() => void submit()}
@@ -351,7 +352,7 @@ export function AlertPage() {
   const actions = useAlertActions();
   const [dialog, setDialog] = useState<Dialogs>(null);
   const [stale, setStale] = useState(false);
-  const back = withGlobalParams(alertingPaths.alerts, location.search);
+  const back = withGlobalParams(paths.alerting, location.search);
 
   if (res.isPending)
     return (
@@ -461,7 +462,7 @@ export function AlertPage() {
                 {a.rule ? (
                   <Link
                     className="mono"
-                    to={withGlobalParams(alertingPaths.rule(a.rule), location.search)}
+                    to={withGlobalParams(paths.alertRule(a.rule), location.search)}
                   >
                     {a.rule}
                   </Link>
@@ -496,12 +497,12 @@ export function AlertPage() {
                 {a.case_id ? (
                   <Link
                     className="mono"
-                    to={withGlobalParams(alertingPaths.case(a.case_id), location.search)}
+                    to={withGlobalParams(paths.case(a.case_id), location.search)}
                   >
                     {a.case_id}
                   </Link>
                 ) : (
-                  <Link to={alertingPaths.caseWithAlert(a.id)}>
+                  <Link to={paths.casesWithItem('alert', a.id)}>
                     <FolderPlus size={12} aria-hidden="true" /> Open a case with this alert
                   </Link>
                 )}
@@ -525,7 +526,7 @@ export function AlertPage() {
                   <dt>Suppressed by</dt>
                   <dd>
                     <Link
-                      to={withGlobalParams(alertingPaths.routing('suppressions'), location.search)}
+                      to={withGlobalParams(paths.alertRouting('suppressions'), location.search)}
                       className="mono"
                     >
                       {a.suppressed_by}
@@ -560,10 +561,7 @@ export function AlertPage() {
               {firstSession && (
                 <Link
                   className={styles.linkAction}
-                  to={withGlobalParams(
-                    alertingPaths.draftFromSession(firstSession),
-                    location.search,
-                  )}
+                  to={withGlobalParams(paths.ruleDraftFromSession(firstSession), location.search)}
                 >
                   Draft a detection rule from this session
                 </Link>

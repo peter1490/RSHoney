@@ -1,20 +1,22 @@
 import { useState } from 'react';
 import type { NewCase, Severity } from '@/api/schemas';
 import {
+  Banner,
   Button,
+  describeError,
   Dialog,
   Field,
   Select,
-  TextInput,
   Textarea,
-  describeError,
+  TextInput,
   useToast,
 } from '@/components';
 import { SEVERITIES, SEVERITY_LABEL } from '@/domain/vocab';
 import { useAddCaseItem, useCreateCase } from './data';
-import type { AttachTarget } from './paths';
-import { Banner, ITEM_KIND_LABEL, fieldErrorsOf } from './ui';
+import { ITEM_KIND_LABEL } from './ui';
 import styles from './cases.module.css';
+import { type AttachTarget } from '@/app/paths';
+import { fieldErrorsOf } from '@/api';
 
 const NO_SEVERITY = '';
 

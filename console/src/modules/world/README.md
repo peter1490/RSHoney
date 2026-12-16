@@ -11,8 +11,9 @@ it, check it, generate its content, and read each persona's fact sheet.
 | `/world/:id`          | Tabs (`tab`): **Definition** (an edit form saved with If-Match; `field=<path>` focuses the field named by a finding), **Consistency check** (runs `checkWorld`; each finding links to its field or persona), **Content** (`generateWorldContent`, 202 with the queued job; the job list), **Personas** (the personas claiming this world). |
 | `/world/personas/:id` | The persona's fact sheet as a page, plus "Export fact sheet", which saves a fresh, audited read of the sheet as JSON.                                                                                                                                                                                                                      |
 
-Path helpers: `paths.ts` (`worldPaths.list`, `worldPaths.world(id, tab, field)`,
-`worldPaths.persona`, `fieldId(path)` for the DOM id of a definition field, `personaOfPath`).
+Links (`src/app/paths.ts`): `paths.worldList(q?)`, `paths.worldDetail(id, tab, field)`,
+`paths.personaFactSheet(id)`. `fields.ts`: `fieldId(path)` (DOM id of a definition field) and
+`personaOfPath`. List fields use the shared `ListEditor`.
 
 ## Operations
 

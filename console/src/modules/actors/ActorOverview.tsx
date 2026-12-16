@@ -5,7 +5,6 @@ import { paths } from '@/app/paths';
 import { Badge, Card, EmptyState } from '@/components';
 import { BarList, DataTable, EntityLink, type ColumnDef } from '@/investigation';
 import { formatInt } from '@/lib/format';
-import { actorPaths } from './paths';
 import styles from './actors.module.css';
 
 export const FINGERPRINT_LABEL: Record<FingerprintKind, string> = {
@@ -194,7 +193,7 @@ export function ActorOverview({ actor }: { actor: ActorDetail }) {
           <dd>
             <Chips
               items={actor.campaigns.map((c) => (
-                <Link key={c.id} to={withGlobalParams(actorPaths.campaign(c.id), search)}>
+                <Link key={c.id} to={withGlobalParams(paths.campaign(c.id), search)}>
                   <span className={styles.mono}>{c.id}</span> · {ROLE_LABEL[c.role]}
                   {c.ongoing ? ' · ongoing' : ''}
                 </Link>

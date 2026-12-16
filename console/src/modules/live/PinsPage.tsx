@@ -27,7 +27,7 @@ import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchPa
 import { PIN_TARGET_LABEL, pinColumns } from './columns';
 import { useCreatePin, useDeletePin, usePin, usePinFields, usePins, useReplacePin } from './data';
 import styles from './live.module.css';
-import { livePaths } from './paths';
+import { paths } from '@/app/paths';
 
 const DAY = 86_400_000;
 const DEFAULT_DAYS = 30;
@@ -379,9 +379,7 @@ export function PinsPage() {
       <PageHeader
         title="My pins"
         description="Sessions and actors you asked to be told about. Pins are personal and always expire."
-        breadcrumbs={[
-          { label: 'Live feed', to: withGlobalParams(livePaths.feed, location.search) },
-        ]}
+        breadcrumbs={[{ label: 'Live feed', to: withGlobalParams(paths.live, location.search) }]}
         actions={
           <Button
             variant="primary"

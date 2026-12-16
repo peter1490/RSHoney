@@ -23,8 +23,9 @@ edit outside its folder: no route table, no registry flag, no shared mock file.
 
 Shared code lives in `src/components/` (design system), `src/investigation/` (investigation
 views), `src/lib/` (pure helpers) and `src/api/` (contract, transport, hooks). Use it instead of
-local copies. If something is missing, propose it there with tests, as one small change. Do not
-edit another module's folder. The registry entry (`src/modules/registry.ts`: title, icon, group,
+local copies (see [Shared components](#shared-components)). If something is missing, propose it
+there with tests, as one small change. Do not edit another module's folder, and do not import
+from one: a module imports only from the shared layers and `src/app/paths.ts`. The registry entry (`src/modules/registry.ts`: title, icon, group,
 `apiModules`, optional `permissions`) already exists for all sixteen modules.
 
 ## Adding a page
@@ -56,10 +57,16 @@ edit another module's folder. The registry entry (`src/modules/registry.ts`: tit
 
     The shell wraps them in `RequireModule`, which applies the registry's `permissions`.
 
-2. **Paths.** Build every link with `paths.*` / `entityPath()` from `src/app/paths.ts`, never a
-   literal URL. Use `withGlobalParams(to, location.search)` so links keep the time range. API
-   `href`s (search hits, call-outs, evidence links) go through `consolePathOf()` from
-   `src/app/apiLinks.ts`: the console never navigates to an API URL.
+2. **Paths.** Build every link with `paths.*` / `entityPath(kind, id)` from `src/app/paths.ts`,
+   never a literal URL. It is the one place for routes: one flat `paths` object (module roots
+   such as `paths.fleet`, and helpers such as `paths.killSwitch(id)` or
+   `paths.casesWithItem('alert', id)`), every parameter encoded with `encodeURIComponent`. Links
+   that carry a value to another module are written and parsed there (`parseAttach`,
+   `parsePushed`, `parseSessions`). Add a route to `paths` when you add a page, and add its kind
+   to `entityPath` when it is the page of one record. Use `withGlobalParams(to, location.search)`
+   so links keep the time range. API `href`s (search hits, call-outs, evidence links) go through
+   `consolePathOf()` from `src/app/apiLinks.ts` (`PAGE_OF_READ` maps each read of one record to
+   its page kind): the console never navigates to an API URL.
 3. **Page skeleton.** Use `<Page>` and `<PageHeader title description actions breadcrumbs>`.
    Show `ErrorState` (with `onRetry`) on failure, `EmptyState` when there is nothing, and
    `Skeleton` / `SkeletonText` with fixed heights while loading. `ErrorState` already renders an
@@ -129,6 +136,20 @@ A permission held in `two_person` mode (exposure, egress or twin policy) is allo
 with **409 `approval_required`** (`isApprovalRequired`): file the request with `createApproval`
 and show it as pending. Approvals are executed by the requester after a second person approves
 (`approveApproval`, then `executeApproval`); a stale object answers `approval_stale`.
+
+Show such a change the same way everywhere, with `@/components/approval`:
+
+- `ApprovalNeeded({ approvalId, filed, what })` for a 409 `approval_required`: the change waits
+  for a second person, with links to the approval page and the approvals inbox;
+- `ApprovalStatus({ approval })` for a filed request (`ApprovalView`): its state, kind, requester,
+  expiry and page;
+- `ApprovalRequest({ kind, objectId, change, what })`, a reason and "Request approval", or
+  `useFileApproval()` / `useApprovalAccess(kind)` to file a request from your own form;
+- `APPROVAL_KIND_LABEL` / `APPROVAL_KIND_PERMISSION` name each kind and the permission the API
+  checks before filing it.
+
+The second person decides on the approval page of the Administration module
+(`paths.approval(id)`), never in your module.
 
 ### Paging and exports
 
@@ -203,6 +224,26 @@ export default defineMock((ctx) => {
 });
 ```
 
+**One mock world.** Records more than one module shows come from one seeded world,
+`ctx.world` (`src/api/mock/world/`): sessions, decoys, actors, token trips, and in
+`world/shared.ts` personas, profile versions, artifacts, alerts, cases, kill switches and their
+approvals (the file's header says which module owns and which reads each). Build your records
+from it instead of inventing identifiers, so a link from another module lands on a record your
+mock knows. World objects are immutable; keep what changes in your `defineMock` closure (one
+per transport). Two tests keep it so (`src/app/links.test.tsx`): every identifier an answer
+names (typed prefixes, profile references, artifact digests) must resolve with the read of the
+module that owns it (`src/test/references.ts`), and every link a rendered page shows must lead
+to a record its target page finds (`src/test/crawl.ts`, the page reads in
+`src/test/linkTargets.ts`). A new page of one record adds its read to `linkTargets.ts`.
+
+**Files.** `downloadObject` has one handler (`serveObject` in `src/api/mock/objects.ts`,
+contributed by the sessions mock). It serves the world's recordings and what modules register
+in the per-transport object store: `ctx.objects.put(sha256, { producer, mediaType, bytes })`
+when your mock produces a file (an evidence package, a report output, a sample archive), with
+`illustrativeDocument(kind, fields)` for its content. Access (`evidence.download`) is checked
+by the transport; captured content of a session is refused (`policy_violation`) and an unknown
+digest is `not_found`. `src/api/mock/objects.test.ts` downloads what each producer registers.
+
 Handlers of changes to revisioned objects call `checkIfMatch(req, current.etag)` (412 when
 stale) and return the new tag; actions that start work return `{ status: 202, body: record }`.
 Problems are thrown with `problem(code, detail, extra?)`, using the operation's declared codes.
@@ -230,6 +271,27 @@ The mock and the development sign-in are never in a production build: `import.me
 selects the HTTP runtime, and `build/productionGuard.ts` fails `vite build` when a production
 build asks for the mock or contains either (tested).
 
+## Shared components
+
+Use these instead of a local copy (each has tests next to it):
+
+| Need                                        | Use                                                                                                   |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Confirm a destructive or outward change     | `ConfirmDialog` (`confirmLabel`, `tone`, optional `reason`, `error` as text or as the API error)      |
+| An analyst operation with a recorded reason | `ReasonDialog` with `useOperation(onStale)` (busy, field errors, refusal text, 412 reload)            |
+| A note or an alert across the content       | `Banner` (`tone` info, warning, danger)                                                               |
+| Why the API refused a change                | `ChangeError` (detail and field errors), `FieldErrors`; `fieldErrorsOf` / `fieldProblemsOf` (`@/api`) |
+| Labelled values, a time, wizard steps       | `KeyValues`, `When`, `Stepper`                                                                        |
+| "Load more" under a cursor-paged list       | `LoadMore` (`count` shows "n loaded of m")                                                            |
+| An editable list of short strings           | `ListEditor`                                                                                          |
+| A section or button the roles may refuse    | `Gate`, `GatedButton` from `@/components/access`                                                      |
+| A change that needs a second person         | `@/components/approval` ([Approvals](#approvals))                                                     |
+| An API list: query bar, table, export       | `ListView`, or `OperationListView` with `useListUrlState` (`@/investigation`)                         |
+| ATT&CK matrix data, HTTP replay pairs       | `attackMatrixOf`, `httpFramesByTransaction` / `framesOfTransaction` (`@/investigation`)               |
+
+`@/components/access` and `@/components/approval` read access decisions, so they are imported
+from their own path, not from the `@/components` index (which `@/auth` imports).
+
 ## State in the URL
 
 Every view and filter must have a URL (docs/05 §8). Use:
@@ -239,6 +301,8 @@ Every view and filter must have a URL (docs/05 §8). Use:
 - `useSetSearchParams()` sets several keys at once. `null` removes a key.
 - `useTableUrlState(stateKey, columns, defaultSort)` keeps DataTable sort and columns. Give each
   DataTable on a page a distinct `stateKey`.
+- `useListUrlState(columns, defaultSort, extra?)` (`@/investigation`) keeps the query, the sort
+  and the time range of an API list, as the `ListSearch` its list hook and export take.
 - `useTimeRange()` gives the global range (`range`, `from`/`to` in ms, `label`) and `now`. Never
   read the clock yourself.
 
@@ -336,4 +400,8 @@ npx tsc -b --noEmit --pretty false | grep '^src/modules/sessions/'   # type erro
   directly, for checks against the API's answers; `runtime.revoke()` simulates an expired
   session.
 - `renderWithProviders(ui)` for a component that needs context.
+- Cross-module links: `src/app/links.test.tsx` crawls the pages from seed URLs and fails on a link
+  to a record its target page does not find; it also resolves every identifier the mock's
+  answers name, and checks that `entityPath` and `consolePathOf` lead every kind with a page to
+  a record. Add your module's landing pages to a crawl's seeds.
 - Tests never need the network.

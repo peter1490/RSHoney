@@ -162,13 +162,6 @@
   gap: var(--space-4);
 }
 
-.listRow {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: var(--space-2);
-  align-items: end;
-}
-
 .productRow {
   display: grid;
   grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) 7rem auto auto;

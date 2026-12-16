@@ -1,10 +1,10 @@
 import { useState } from 'react';
 import type { DecoyRotation, ExposureClass, DecoyView } from '@/api/schemas';
-import { Button, Dialog, Field, Select, Textarea } from '@/components';
+import { Button, ChangeError, Dialog, Field, KeyValues, Select, Textarea } from '@/components';
 import { formatInt } from '@/lib/format';
 import { useDecoyLookup, usePersonaLookup, useRotateDecoy, useSensorLookup } from './data';
 import { freeAddresses, personaLabel, sensorGroups, unusedPersonas } from './placement';
-import { ChangeError, KeyValues, isStale, parseList, styles } from './ui';
+import { isStale, parseList, styles } from './ui';
 import { EXPOSURE_CLASS_LABEL, isInternetFacing } from './vocab';
 
 export interface DecoyRotateDialogProps {

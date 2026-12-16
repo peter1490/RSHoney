@@ -3,15 +3,13 @@
  * the link of an attached item. Candidates for `src/components/` (Banner, fieldErrorsOf).
  */
 
-import { AlertTriangle, Info } from 'lucide-react';
-import type { ReactNode } from 'react';
 import { Link } from 'react-router';
-import { isApiError } from '@/api';
 import type { CaseItemKind, CaseStatus } from '@/api/schemas';
 import { paths } from '@/app/paths';
-import { Badge, cx, type BadgeTone } from '@/components';
+import { Badge, type BadgeTone } from '@/components';
 import { EntityLink } from '@/investigation';
 import { truncateMiddle } from '@/lib/format';
+import { quoteValue } from '@/lib/query';
 import styles from './cases.module.css';
 
 export const STATUS_LABEL: Record<CaseStatus, string> = {
@@ -53,48 +51,22 @@ export const TIMELINE_ACTION_LABEL: Record<string, string> = {
   evidence_exported: 'Evidence exported',
 };
 
-/** Field errors of a refused change (422), by field name; `_` holds the problem's detail. */
-export function fieldErrorsOf(error: unknown): Record<string, string> {
-  if (!isApiError(error) || error.fieldErrors.length === 0) return {};
-  const out: Record<string, string> = {};
-  for (const f of error.fieldErrors) out[f.field] ??= f.message;
-  return out;
-}
-
-export function Banner({
-  tone = 'info',
-  children,
-  label,
-}: {
-  tone?: 'info' | 'warning' | 'danger';
-  children: ReactNode;
-  label?: string;
-}) {
-  const Icon = tone === 'info' ? Info : AlertTriangle;
-  return (
-    <div
-      className={cx(styles.banner, styles[`banner_${tone}`])}
-      role={tone === 'info' ? 'note' : 'alert'}
-      aria-label={label}
-    >
-      <Icon size={16} aria-hidden="true" />
-      <div className={styles.bannerBody}>{children}</div>
-    </div>
-  );
-}
-
 const SHA256 = /^[0-9a-f]{64}$/;
 
 /**
- * Where an attached object leads: sessions and artifacts (by digest) to their pages; alerts and
- * token trips to the module that owns them (no per-object console page yet). References are
- * shown as text and only ever placed in a URL through `paths`.
+ * Where an attached object leads: sessions and artifacts (by digest) to their pages, alerts to
+ * the alert page, token trips to the trip list filtered on that trip (trips have no page of their
+ * own). References are shown as text and only ever placed in a URL through `paths`.
  */
 export function ItemRef({ kind, refId }: { kind: CaseItemKind; refId: string }) {
   if (kind === 'session') return <EntityLink kind="session" id={refId} />;
   if (kind === 'artifact' && SHA256.test(refId)) return <EntityLink kind="artifact" id={refId} />;
   const to =
-    kind === 'alert' ? paths.alerting : kind === 'token_trip' ? paths.honeytokens : paths.artifacts;
+    kind === 'alert'
+      ? paths.alert(refId)
+      : kind === 'token_trip'
+        ? paths.honeytokenList('trips', `id:${quoteValue(refId)}`)
+        : paths.artifacts;
   const where =
     kind === 'alert'
       ? 'Detection & alerting'

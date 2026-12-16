@@ -1,25 +1,30 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router';
-import { ApiError, isApiError } from '@/api';
+import { ApiError, fieldProblemsOf, isApiError } from '@/api';
 import type { RetentionSettings, RetentionView } from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import {
   Button,
   Card,
+  ConfirmDialog,
+  describeError,
   ErrorState,
   Field,
+  FieldErrors,
+  KeyValues,
   Page,
   PageHeader,
   SkeletonText,
   TextInput,
-  describeError,
   useToast,
+  When,
 } from '@/components';
 import { useTimeRange } from '@/app/time';
 import { RequestChangeDialog } from './changes';
 import { useReplaceRetention, useRetention } from './data';
-import { adminPaths } from './paths';
-import { AdminNav, ConfirmDialog, Facts, FieldErrors, Gate, When, styles } from './ui';
+import { AdminNav, styles } from './ui';
+import { paths } from '@/app/paths';
+import { Gate } from '@/components/access';
 
 type NumKey =
   | 'events_hot_days'
@@ -80,7 +85,7 @@ export function RetentionPage() {
       <PageHeader
         title="Retention"
         description="How long each kind of data is kept. Lowering a period below its documented floor takes a second administrator; the audit log is always kept at least 13 months."
-        breadcrumbs={[{ label: 'Administration', to: adminPaths.home }, { label: 'Retention' }]}
+        breadcrumbs={[{ label: 'Administration', to: paths.admin }, { label: 'Retention' }]}
       />
       <AdminNav />
       <Gate operation="getRetention">
@@ -163,12 +168,12 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
     }
   };
 
-  const fieldErrors = isApiError(replace.error) ? replace.error.fieldErrors : [];
+  const fieldErrors = fieldProblemsOf(replace.error);
 
   return (
     <div className={styles.stack}>
       <Card title="Last change">
-        <Facts
+        <KeyValues
           items={[
             ['Revision', String(view.revision)],
             [
@@ -183,7 +188,7 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
             [
               'Approved change',
               view.approval ? (
-                <Link key="a" to={adminPaths.change(view.approval)}>
+                <Link key="a" to={paths.adminChange(view.approval)}>
                   {view.approval}
                 </Link>
               ) : (
@@ -272,7 +277,7 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
               : 'The new periods apply from the next retention run.'
           }
           confirmLabel={short.length > 0 ? 'Shorten and delete' : 'Save'}
-          danger={short.length > 0}
+          tone={short.length > 0 ? 'danger' : 'primary'}
           onClose={() => setConfirm(null)}
           onConfirm={() => void save(confirm)}
         />
@@ -282,7 +287,7 @@ function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => 
           change={{ kind: 'retention', settings: requesting }}
           title="Request a retention change"
           onClose={() => setRequesting(null)}
-          onFiled={(c) => navigate(adminPaths.change(c.id))}
+          onFiled={(c) => navigate(paths.adminChange(c.id))}
         />
       )}
     </div>

@@ -7,9 +7,12 @@ import {
   Badge,
   Button,
   Card,
+  ChangeError,
+  ConfirmDialog,
   Dialog,
   ErrorState,
   Field,
+  KeyValues,
   Page,
   PageHeader,
   Skeleton,
@@ -19,7 +22,6 @@ import {
 import type { ColumnDef, SortState } from '@/investigation';
 import { formatTimestamp } from '@/lib/format';
 import { quoteValue } from '@/lib/query';
-import { ConfirmDialog } from './ConfirmDialog';
 import {
   useCheckPersona,
   useCreatePersona,
@@ -30,8 +32,8 @@ import {
   useReplacePersona,
 } from './data';
 import { FleetListView, useFleetListState } from './FleetList';
-import { fleetPaths } from './paths';
-import { ChangeError, FleetNav, KeyValues, LifecycleBadge, isStale, styles } from './ui';
+import { FleetNav, LifecycleBadge, isStale, styles } from './ui';
+import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'persona', desc: false };
 
@@ -118,7 +120,7 @@ export function PersonasPage() {
         columns={COLUMNS}
         rowKey={(p) => p.id}
         defaultSort={DEFAULT_SORT}
-        onRowActivate={(p) => navigate(withGlobalParams(fleetPaths.persona(p.id), location.search))}
+        onRowActivate={(p) => navigate(withGlobalParams(paths.persona(p.id), location.search))}
         placeholder="e.g. persona:lakeside* timezone:Europe/Paris"
         emptyTitle="No persona"
         exportName="personas"
@@ -127,7 +129,7 @@ export function PersonasPage() {
       {creating && (
         <PersonaDialog
           onClose={() => setCreating(false)}
-          onSaved={(p) => navigate(withGlobalParams(fleetPaths.persona(p.id), location.search))}
+          onSaved={(p) => navigate(withGlobalParams(paths.persona(p.id), location.search))}
         />
       )}
     </Page>
@@ -269,8 +271,8 @@ export function PersonaPage() {
   const [open, setOpen] = useState<'edit' | 'delete' | null>(null);
   const link = (to: string) => withGlobalParams(to, location.search);
   const crumbs = [
-    { label: 'Fleet', to: link(fleetPaths.decoys) },
-    { label: 'Personas', to: link(fleetPaths.personas) },
+    { label: 'Fleet', to: link(paths.fleet) },
+    { label: 'Personas', to: link(paths.personas) },
   ];
   const view = resource.data?.body ?? null;
   const etag = resource.data?.etag ?? view?.meta.etag ?? '';
@@ -374,7 +376,7 @@ export function PersonaPage() {
             <ul className={styles.list} aria-label="Decoys using the persona">
               {users.map((d) => (
                 <li key={d.id}>
-                  <Link to={link(fleetPaths.decoy(d.id))}>{d.spec.name ?? d.id}</Link>{' '}
+                  <Link to={link(paths.decoy(d.id))}>{d.spec.name ?? d.id}</Link>{' '}
                   <LifecycleBadge state={d.spec.lifecycle} />
                 </li>
               ))}
@@ -433,7 +435,7 @@ export function PersonaPage() {
           onConfirm={async () => {
             await remove.mutateAsync({ path: { id: view.id }, ifMatch: etag });
             toast.show({ title: `${p.persona} deleted`, tone: 'success' });
-            navigate(link(fleetPaths.personas));
+            navigate(link(paths.personas));
           }}
           onClose={() => setOpen(null)}
           error={remove.error}

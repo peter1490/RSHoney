@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/api';
 import { HOSTILE } from '@/api/mock';
 import { renderApp, testRuntime } from '@/test/utils';
-import { alertingPaths } from './paths';
+import { paths } from '@/app/paths';
 
 /** Nothing attacker-controlled became markup, a script or a link target. */
 function expectInert() {
@@ -36,7 +36,7 @@ function cacheText(qc: {
 describe('routing: notification routes', () => {
   it('lists routes, keeps the tab and the query in the URL', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: alertingPaths.routing(), roles: ['viewer'] });
+    const { router } = renderApp({ path: paths.alertRouting(), roles: ['viewer'] });
     const grid = await screen.findByRole('grid', { name: 'Notification routes' });
     await waitFor(() => expect(within(grid).getByText('paging-oncall')).toBeInTheDocument());
     const create = screen.getByRole('button', { name: 'New route' });
@@ -56,7 +56,7 @@ describe('routing: notification routes', () => {
 
   it('creates a route: refuses a bad name, then saves', async () => {
     const user = userEvent.setup();
-    renderApp({ path: `${alertingPaths.routing('routes')}&new=1`, roles: ['detection'] });
+    renderApp({ path: `${paths.alertRouting('routes')}&new=1`, roles: ['detection'] });
     const dialog = await screen.findByRole('dialog', { name: 'New notification route' });
     const name = within(dialog).getByRole('textbox', { name: 'Name' });
     await user.type(name, 'Bad Name');
@@ -76,7 +76,7 @@ describe('routing: notification routes', () => {
     const routes = (await runtime.transport.call('listNotificationRoutes', {})).body.items;
     const chat = routes.find((r) => r.spec.name === 'chat-soc');
     if (!chat) throw new Error('no route');
-    renderApp({ path: `${alertingPaths.routing('routes')}&edit=${chat.id}`, runtime });
+    renderApp({ path: `${paths.alertRouting('routes')}&edit=${chat.id}`, runtime });
     const dialog = await screen.findByRole('dialog', { name: 'Route chat-soc' });
     await runtime.transport.call('replaceNotificationRoute', {
       path: { id: chat.id },
@@ -98,12 +98,12 @@ describe('routing: notification routes', () => {
 
 describe('routing: webhooks', () => {
   it('tells a non-administrator who manages webhooks', async () => {
-    renderApp({ path: alertingPaths.routing('webhooks'), roles: ['detection'] });
+    renderApp({ path: paths.alertRouting('webhooks'), roles: ['detection'] });
     expect(await screen.findByText('Webhooks are managed by administrators')).toBeInTheDocument();
   });
 
   it('lists webhooks with hostile names as text', async () => {
-    renderApp({ path: alertingPaths.routing('webhooks'), roles: ['admin'] });
+    renderApp({ path: paths.alertRouting('webhooks'), roles: ['admin'] });
     const grid = await screen.findByRole('grid', { name: 'Webhooks' });
     await waitFor(() =>
       expect(within(grid).getByText(`Imported: ${HOSTILE.attribute}`)).toBeInTheDocument(),
@@ -114,7 +114,7 @@ describe('routing: webhooks', () => {
   it('shows the signing secret once and never caches it', async () => {
     const user = userEvent.setup();
     const { queryClient } = renderApp({
-      path: `${alertingPaths.routing('webhooks')}&new=1`,
+      path: `${paths.alertRouting('webhooks')}&new=1`,
       roles: ['admin'],
     });
     const dialog = await screen.findByRole('dialog', { name: 'New webhook' });
@@ -147,7 +147,7 @@ describe('routing: webhooks', () => {
     const soar = hooks.find((h) => h.name === 'SOAR playbooks');
     if (!soar) throw new Error('no webhook');
     const { queryClient } = renderApp({
-      path: `${alertingPaths.routing('webhooks')}&edit=${soar.id}`,
+      path: `${paths.alertRouting('webhooks')}&edit=${soar.id}`,
       runtime,
     });
     let dialog = await screen.findByRole('dialog', { name: 'Webhook SOAR playbooks' });
@@ -174,7 +174,7 @@ describe('routing: webhooks', () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['admin'] });
     const [hook] = (await runtime.transport.call('listWebhooks', {})).body.items;
-    renderApp({ path: `${alertingPaths.routing('webhooks')}&edit=${hook!.id}`, runtime });
+    renderApp({ path: `${paths.alertRouting('webhooks')}&edit=${hook!.id}`, runtime });
     const dialog = await screen.findByRole('dialog', { name: `Webhook ${hook!.name}` });
     await user.click(within(dialog).getByRole('button', { name: 'Delete' }));
     const confirm = await screen.findByRole('dialog', { name: 'Delete this webhook?' });
@@ -189,7 +189,7 @@ describe('routing: webhooks', () => {
 describe('routing: suppressions, scanners, windows', () => {
   it('refuses a suppression whose filter does not parse, then creates one', async () => {
     const user = userEvent.setup();
-    renderApp({ path: `${alertingPaths.routing('suppressions')}&new=1`, roles: ['detection'] });
+    renderApp({ path: `${paths.alertRouting('suppressions')}&new=1`, roles: ['detection'] });
     const dialog = await screen.findByRole('dialog', { name: 'New suppression' });
     await user.type(within(dialog).getByRole('textbox', { name: 'Name' }), 'Lab traffic');
     await user.type(
@@ -208,7 +208,7 @@ describe('routing: suppressions, scanners, windows', () => {
 
   it('refuses a scanner network wider than /16', async () => {
     const user = userEvent.setup();
-    renderApp({ path: `${alertingPaths.routing('scanners')}&new=1`, roles: ['detection'] });
+    renderApp({ path: `${paths.alertRouting('scanners')}&new=1`, roles: ['detection'] });
     const dialog = await screen.findByRole('dialog', { name: 'Declare a known scanner' });
     await user.type(within(dialog).getByRole('textbox', { name: 'Organisation' }), 'Wide');
     await user.type(within(dialog).getByRole('textbox', { name: /^Networks/ }), '10.0.0.0/8');
@@ -221,7 +221,7 @@ describe('routing: suppressions, scanners, windows', () => {
 
   it('refuses a maintenance window longer than 7 days', async () => {
     const user = userEvent.setup();
-    renderApp({ path: `${alertingPaths.routing('windows')}&new=1`, roles: ['detection'] });
+    renderApp({ path: `${paths.alertRouting('windows')}&new=1`, roles: ['detection'] });
     const dialog = await screen.findByRole('dialog', { name: 'New maintenance window' });
     const end = within(dialog).getByLabelText(/^End \(UTC\)/);
     await user.clear(end);
@@ -244,7 +244,7 @@ describe('routing: suppressions, scanners, windows', () => {
             id,
             ...rest,
           )) as typeof runtime.transport.call);
-    renderApp({ path: alertingPaths.routing('suppressions'), runtime });
+    renderApp({ path: paths.alertRouting('suppressions'), runtime });
     expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
   });
 });

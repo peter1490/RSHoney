@@ -2,13 +2,18 @@ import { useLocation, useNavigate } from 'react-router';
 import type { Artifact, Confidence, DetonationState, Verdict } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { Badge, Page, PageHeader } from '@/components';
-import { EntityLink, type ColumnDef, type SortState } from '@/investigation';
+import {
+  type ColumnDef,
+  EntityLink,
+  OperationListView,
+  type SortState,
+  useListUrlState,
+} from '@/investigation';
 import { formatBytes } from '@/lib/bytes';
 import { formatInt, formatTimestamp } from '@/lib/format';
-import { ListView, useListUrlState } from '../credentials/ListView';
 import { useArtifactSearch } from './data';
-import { artifactPaths } from './paths';
 import styles from './artifacts.module.css';
+import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'last_seen', desc: true };
 
@@ -156,7 +161,7 @@ export function ArtifactsPage() {
         title="Artifacts"
         description="Files, scripts, webshells and payloads captured on decoys, with their static analysis, sandbox verdict and family. Samples never open here: they leave only as an encrypted archive."
       />
-      <ListView
+      <OperationListView
         operationId="listArtifacts"
         label="Artifacts"
         queryLabel="Artifact query"
@@ -169,9 +174,7 @@ export function ArtifactsPage() {
         columns={ARTIFACT_COLUMNS}
         rowKey={(a) => a.sha256}
         defaultSort={DEFAULT_SORT}
-        onRowActivate={(a) =>
-          navigate(withGlobalParams(artifactPaths.artifact(a.sha256), location.search))
-        }
+        onRowActivate={(a) => navigate(withGlobalParams(paths.artifact(a.sha256), location.search))}
         rowTone={(a) => (a.verdict === 'malicious' ? 'danger' : null)}
         empty={{
           title: 'No artifact',

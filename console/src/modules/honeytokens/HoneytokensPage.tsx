@@ -41,8 +41,8 @@ import {
   type TripArgs,
 } from './data';
 import styles from './honeytokens.module.css';
-import { honeytokenPaths, type HoneytokenView } from './paths';
 import { KeyStandingBadge, KindBadge, ObservedOnBadge, StateBadge, words } from './ui';
+import { paths, type HoneytokenView } from '@/app/paths';
 
 const VIEWS: { id: HoneytokenView; label: string }[] = [
   { id: 'tokens', label: 'Tokens' },
@@ -83,7 +83,7 @@ export const TOKEN_COLUMNS: readonly ColumnDef<S.HoneytokenView>[] = [
     id: 'name',
     header: 'Name',
     value: (t) => t.name,
-    cell: (t) => <Link to={honeytokenPaths.token(t.id)}>{t.name}</Link>,
+    cell: (t) => <Link to={paths.honeytoken(t.id)}>{t.name}</Link>,
     width: 320,
     required: true,
   },
@@ -228,7 +228,7 @@ function TokensView() {
             manualSort
             loading={list.isPending}
             onRowActivate={(t) =>
-              navigate(withGlobalParams(honeytokenPaths.token(t.id), location.search))
+              navigate(withGlobalParams(paths.honeytoken(t.id), location.search))
             }
             height={480}
             exportName="honeytokens"
@@ -268,7 +268,7 @@ export const TRIP_COLUMNS: readonly ColumnDef<S.TokenTrip>[] = [
     header: 'Token',
     value: (t) => t.token_id,
     cell: (t) => (
-      <Link to={honeytokenPaths.token(t.token_id, 'trips')} className="mono">
+      <Link to={paths.honeytoken(t.token_id, 'trips')} className="mono">
         {truncateMiddle(t.token_id, 18)}
       </Link>
     ),

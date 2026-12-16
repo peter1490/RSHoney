@@ -1,10 +1,9 @@
 import { useState } from 'react';
-import { isApiError } from '@/api';
+import { fieldErrorsOf, isApiError } from '@/api';
 import type { TwoPerson, TwoPersonVerdict } from '@/api/schemas';
 import { useAuth, type Decision } from '@/auth';
-import { Button, Card, Dialog, Field, Textarea, describeError } from '@/components';
+import { Banner, Button, Card, describeError, Dialog, Field, Textarea } from '@/components';
 import { formatRelative, formatTimestamp } from '@/lib/format';
-import { Banner, fieldErrorsOf } from './ui';
 import styles from './sharing.module.css';
 
 export type RequestState = 'pending' | 'approved' | 'rejected' | 'expired';

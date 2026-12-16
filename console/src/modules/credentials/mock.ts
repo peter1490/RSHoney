@@ -408,7 +408,11 @@ export function createCredentialsBackend(ctx: MockContext, options: CredentialsM
   })();
 
   // --- Honey credentials -------------------------------------------------------------------
+  // Honey credentials are the world's credential honeytokens (`MockTokenTrip.kind`): they share
+  // their identifier with the honeytoken they came from, which the honeytokens mock serves.
+  const credentialTokens = w.tokenTrips.filter((t) => t.kind === 'credential');
   const honey: S.HoneyCredential[] = HONEY_PLANTS.map((h, i) => {
+    const token = credentialTokens[i]?.tokenId ?? null;
     const decoy =
       w.decoys.find((d) => PRODUCT_BY_KEY.get(d.productKey)?.kind === h.kind) ?? w.decoys[i];
     const trips = i === HONEY_PLANTS.length - 1 ? [] : w.tokenTrips.filter((_, k) => k % 7 === i);
@@ -419,14 +423,14 @@ export function createCredentialsBackend(ctx: MockContext, options: CredentialsM
       ]),
     ].slice(0, 32);
     return {
-      id: typedId(ctx.rng(`honey:${h.username}`), 'tok'),
+      id: token ?? `honey-${i + 1}`,
       username: h.username,
       domain: h.domain,
       planted_at: h.where(decoy?.host ?? 'decoy.example'),
       planted_on: iso(ctx.now - (40 + i * 9) * DAY),
       decoy_id: decoy?.id ?? null,
       campaign: h.campaign,
-      honeytoken_id: null,
+      honeytoken_id: token,
       uses: trips.length,
       partial_uses: trips.length > 0 ? ctx.rng(`honey-partial:${h.username}`).int(0, 3) : 0,
       last_used_at: trips[0] ? iso(trips[0].at) : null,

@@ -4,13 +4,11 @@ import { Link, useLocation } from 'react-router';
 import type { CredentialAttempt, ValidityCheckView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { usePermission } from '@/auth';
-import { Button, Card } from '@/components';
+import { Button, Card, ReasonDialog, useOperation } from '@/components';
 import { formatTimestamp } from '@/lib/format';
-import { ReasonDialog } from '../actors/ReasonDialog';
-import { useOperation } from '../actors/useOperation';
 import { useRequestValidityCheck } from './data';
-import { credentialPaths } from './paths';
 import styles from './credentials.module.css';
+import { paths } from '@/app/paths';
 
 /** Why a validity check cannot be requested from here, or '' when it can be asked for. */
 export function validityBlocker(attempt: CredentialAttempt, allowed: boolean, reason: string) {
@@ -66,7 +64,7 @@ export function ValidityRequest({ attempt }: { attempt: CredentialAttempt }) {
           <div className={`${styles.banner} ${styles.bannerInfo}`} role="status">
             <span>
               Request filed, waiting for a second person until {formatTimestamp(filed.expires_at)}:{' '}
-              <Link to={withGlobalParams(credentialPaths.validityCheck(filed.id), search)}>
+              <Link to={withGlobalParams(paths.validityCheck(filed.id), search)}>
                 open the request
               </Link>
               .

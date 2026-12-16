@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { HOSTILE } from '@/api/mock';
 import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
-import { adminPaths } from './paths';
+import { paths } from '@/app/paths';
 
 const notifications = () => screen.getByRole('region', { name: 'Notifications' });
 
@@ -16,12 +16,9 @@ async function licenceOf(runtime: TestRuntime, product: string) {
 
 describe('Administration home', () => {
   it('links the sections the role opens and gives the reason for the others', async () => {
-    renderApp({ path: adminPaths.home, roles: ['auditor'] });
+    renderApp({ path: paths.admin, roles: ['auditor'] });
     expect(await screen.findByRole('heading', { name: 'Administration' })).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Audit log' })).toHaveAttribute(
-      'href',
-      adminPaths.audit,
-    );
+    expect(screen.getByRole('link', { name: 'Audit log' })).toHaveAttribute('href', paths.auditLog);
     expect(screen.queryByRole('link', { name: 'API keys' })).toBeNull();
     expect(screen.getAllByText(/^Your roles do not include/).length).toBeGreaterThan(0);
   });
@@ -30,7 +27,7 @@ describe('Administration home', () => {
 describe('Named grants', () => {
   it('filters by state in the URL and renders hostile reasons as text', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: adminPaths.grants, roles: ['admin'] });
+    const { router } = renderApp({ path: paths.grants, roles: ['admin'] });
     const grid = await screen.findByRole('grid', { name: 'Named grants' });
     await waitFor(() =>
       expect(within(grid).getByText(/CASE-212: check reuse/)).toBeInTheDocument(),
@@ -44,7 +41,7 @@ describe('Named grants', () => {
 
   it('grants access and opens the grant, then revokes it after confirmation', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: adminPaths.grants, roles: ['admin'] });
+    const { router } = renderApp({ path: paths.grants, roles: ['admin'] });
     await user.click(await screen.findByRole('button', { name: 'Grant access' }));
     const dialog = screen.getByRole('dialog', { name: 'Grant access' });
     await user.type(within(dialog).getByRole('textbox', { name: /^Who/ }), 'dev-intel.analyst');
@@ -73,7 +70,7 @@ describe('Named grants', () => {
 
   it('shows the refusal of a grant to oneself', async () => {
     const user = userEvent.setup();
-    renderApp({ path: adminPaths.grants, roles: ['admin'], name: 'Grant Admin' });
+    renderApp({ path: paths.grants, roles: ['admin'], name: 'Grant Admin' });
     await user.click(await screen.findByRole('button', { name: 'Grant access' }));
     const dialog = screen.getByRole('dialog', { name: 'Grant access' });
     await user.type(within(dialog).getByRole('textbox', { name: /^Who/ }), 'dev-grant.admin');
@@ -87,7 +84,7 @@ describe('Named grants', () => {
 describe('Licences', () => {
   it('lists licences with the search in the URL and hostile values as text', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: adminPaths.licences, roles: ['admin'] });
+    const { router } = renderApp({ path: paths.licences, roles: ['admin'] });
     const grid = await screen.findByRole('grid', { name: 'Licences' });
     await waitFor(() => expect(within(grid).getByText('Webmail server')).toBeInTheDocument());
     expect(within(grid).getByText(HOSTILE.markup)).toBeInTheDocument();
@@ -100,7 +97,7 @@ describe('Licences', () => {
 
   it('registers a licence, refusing a malformed digest before sending it', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: adminPaths.licences, roles: ['admin'] });
+    const { router } = renderApp({ path: paths.licences, roles: ['admin'] });
     await user.click(await screen.findByRole('button', { name: 'Register licence' }));
     const dialog = screen.getByRole('dialog', { name: 'Register a licence' });
     await user.type(within(dialog).getByRole('textbox', { name: /^Vendor/ }), 'Example Vendor');
@@ -125,7 +122,7 @@ describe('Licences', () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['admin'] });
     const l = await licenceOf(runtime, 'Webmail server');
-    const { router } = renderApp({ path: adminPaths.licence(l.id), runtime });
+    const { router } = renderApp({ path: paths.licence(l.id), runtime });
     expect(
       await screen.findByRole('heading', { name: 'Example Mail Systems Webmail server' }),
     ).toBeInTheDocument();
@@ -145,11 +142,11 @@ describe('Licences', () => {
         name: 'Delete',
       }),
     );
-    await waitFor(() => expect(router.state.location.pathname).toBe(adminPaths.licences));
+    await waitFor(() => expect(router.state.location.pathname).toBe(paths.licences));
   });
 
   it('disables changes for a role without administration', async () => {
-    renderApp({ path: adminPaths.licences, roles: ['auditor'] });
+    renderApp({ path: paths.licences, roles: ['auditor'] });
     const add = await screen.findByRole('button', { name: 'Register licence' });
     expect(add).toBeDisabled();
     expect(add.getAttribute('title')).toMatch(/^Your roles do not include/);
@@ -159,7 +156,7 @@ describe('Licences', () => {
 describe('Backups', () => {
   it('lists backups with the state in the URL; notes render as text', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: adminPaths.backups, roles: ['admin'] });
+    const { router } = renderApp({ path: paths.backups, roles: ['admin'] });
     const grid = await screen.findByRole('grid', { name: 'Backups' });
     await waitFor(() => expect(within(grid).getByText('Weekly full backup')).toBeInTheDocument());
     expect(grid.textContent).toContain('[2J');
@@ -170,7 +167,7 @@ describe('Backups', () => {
 
   it('starts a backup (202) and opens its record', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: adminPaths.backups, roles: ['admin'] });
+    const { router } = renderApp({ path: paths.backups, roles: ['admin'] });
     await user.click(await screen.findByRole('button', { name: 'Start backup' }));
     const dialog = screen.getByRole('dialog', { name: 'Start a backup' });
     await user.selectOptions(
@@ -188,7 +185,7 @@ describe('Backups', () => {
   it('reports that a backup is already running', async () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['admin'] });
-    renderApp({ path: adminPaths.backups, runtime });
+    renderApp({ path: paths.backups, runtime });
     await user.click(await screen.findByRole('button', { name: 'Start backup' }));
     await runtime.transport.call('startBackup', { body: { scope: 'full', note: null } });
     const dialog = screen.getByRole('dialog', { name: 'Start a backup' });

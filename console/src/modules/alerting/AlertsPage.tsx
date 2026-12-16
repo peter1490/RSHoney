@@ -7,15 +7,16 @@ import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
 import {
   Badge,
+  type BadgeTone,
   EmptyState,
   ErrorState,
   Field,
+  LoadMore,
   Page,
   PageHeader,
   Select,
   SeverityBadge,
   useToast,
-  type BadgeTone,
 } from '@/components';
 import { SEVERITIES, SEVERITY_LABEL, SEVERITY_RANK, isOneOf } from '@/domain/vocab';
 import {
@@ -31,9 +32,9 @@ import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { quoteValue } from '@/lib/query';
 import styles from './alerting.module.css';
 import { useAlertActions, useAlerts, useListFields } from './data';
-import { alertingPaths } from './paths';
-import { AlertingNav, GatedButton, ListQuery, LoadMore, listFailed } from './ui';
+import { AlertingNav, ListQuery, listFailed } from './ui';
 import { ALERT_STATUSES, ALERT_STATUS_LABEL } from './vocab';
+import { GatedButton } from '@/components/access';
 
 const DEFAULT_SORT: SortState = { id: 'raised_at', desc: true };
 /** Longest list of internal decoys folded into the "internal decoys" preset. */
@@ -174,9 +175,7 @@ function alertColumns(exposure: ReadonlyMap<string, ExposureClass>): ColumnDef<A
 
 function AlertLink({ alert }: { alert: AlertView }) {
   const location = useLocation();
-  return (
-    <Link to={withGlobalParams(alertingPaths.alert(alert.id), location.search)}>{alert.title}</Link>
-  );
+  return <Link to={withGlobalParams(paths.alert(alert.id), location.search)}>{alert.title}</Link>;
 }
 
 /**
@@ -255,7 +254,7 @@ export function AlertsPage() {
           {internalQuery && (
             <Link
               className={styles.linkAction}
-              to={withGlobalParams(alertingPaths.alertsQuery(internalQuery), location.search)}
+              to={withGlobalParams(paths.alertsQuery(internalQuery), location.search)}
             >
               Internal decoys only
             </Link>
@@ -285,7 +284,7 @@ export function AlertsPage() {
               selectable
               loading={list.isPending}
               onRowActivate={(a) =>
-                void navigate(withGlobalParams(alertingPaths.alert(a.id), location.search))
+                void navigate(withGlobalParams(paths.alert(a.id), location.search))
               }
               rowTone={(a) =>
                 a.decoy_id && exposure.get(a.decoy_id) === 'internal' ? 'danger' : null
@@ -316,14 +315,19 @@ export function AlertsPage() {
                   title={effective ? 'No alert matches' : 'No alert'}
                   description={
                     <>
-                      Alerts are raised by the <Link to={alertingPaths.rules}>rules</Link>. Every
+                      Alerts are raised by the <Link to={paths.alertRules}>rules</Link>. Every
                       session stays searchable in <Link to={paths.sessions}>sessions</Link>.
                     </>
                   }
                 />
               }
             />
-            <LoadMore list={list} label="Load more alerts" />
+            <LoadMore
+              hasNext={list.hasNextPage}
+              loading={list.isFetchingNextPage}
+              onLoad={() => void list.fetchNextPage()}
+              label="Load more alerts"
+            />
           </>
         )}
       </div>

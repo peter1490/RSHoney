@@ -19,8 +19,8 @@ import {
 } from '@/components';
 import { useCreateHoneytoken, useDecoyChoices, useTokenDescriptors } from './data';
 import styles from './honeytokens.module.css';
-import { honeytokenPaths } from './paths';
 import { words } from './ui';
+import { paths } from '@/app/paths';
 
 const MAX_PLACEMENTS = 100;
 
@@ -172,7 +172,7 @@ export function CreateTokenDialog({ onClose }: { onClose: () => void }) {
               variant="ghost"
               onClick={() => {
                 create.clear();
-                navigate(honeytokenPaths.token(created.id));
+                navigate(paths.honeytoken(created.id));
               }}
             >
               Open the token

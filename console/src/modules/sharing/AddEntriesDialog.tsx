@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { isApiError } from '@/api';
+import { fieldErrorsOf, isApiError } from '@/api';
 import type {
   Candidate,
   EvidenceRef,
@@ -13,20 +13,21 @@ import type {
 } from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import {
+  Banner,
   Button,
+  describeError,
   Dialog,
   Field,
   Select,
-  TextInput,
   Textarea,
-  describeError,
+  TextInput,
   useToast,
 } from '@/components';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useAddFeedEntries, useEvidenceSessions } from './data';
-import { INDICATOR_KINDS, isSessionId, sharingPaths, type PushedIndicator } from './paths';
-import { Banner, KIND_LABEL, REJECTION_LABEL, SOURCE_CLASS_LABEL, fieldErrorsOf } from './ui';
+import { KIND_LABEL, REJECTION_LABEL, SOURCE_CLASS_LABEL } from './ui';
 import styles from './sharing.module.css';
+import { paths, INDICATOR_KINDS, isSessionId, type PushedIndicator } from '@/app/paths';
 
 /** Most candidates in one submission (the API's limit). */
 export const MAX_LINES = 1000;
@@ -469,7 +470,7 @@ export function SubmitOutcome({
       {anyAllowListed && (
         <p className={styles.muted}>
           Allow-listed values are refused by every feed:{' '}
-          <Link to={sharingPaths.tab('allow')} className={styles.refLink}>
+          <Link to={paths.sharingTab('allow')} className={styles.refLink}>
             see the allow-list
           </Link>
           .

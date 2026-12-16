@@ -3,14 +3,20 @@ import { useLocation, useNavigate } from 'react-router';
 import type { CredentialAttempt } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { Badge, Card, Page, PageHeader } from '@/components';
-import { BarList, EntityLink, type ColumnDef, type SortState } from '@/investigation';
+import {
+  BarList,
+  type ColumnDef,
+  EntityLink,
+  OperationListView,
+  type SortState,
+  useListUrlState,
+} from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { quoteValue } from '@/lib/query';
 import { CredentialsNav } from './CredentialsNav';
-import { ListView, useListUrlState } from './ListView';
 import { useAttemptSearch } from './data';
-import { credentialPaths } from './paths';
 import styles from './credentials.module.css';
+import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'at', desc: true };
 const TOP = 8;
@@ -141,7 +147,7 @@ export function AttemptsPage() {
   const byDecoy = useMemo(() => countBy(result.rows, (a) => a.decoy_id ?? null), [result.rows]);
   const byService = useMemo(() => countBy(result.rows, (a) => a.service), [result.rows]);
   const filterTo = (q: string) =>
-    withGlobalParams(credentialPaths.attemptsQuery(q), location.search);
+    withGlobalParams(paths.credentialAttemptsQuery(q), location.search);
 
   return (
     <Page>
@@ -150,7 +156,7 @@ export function AttemptsPage() {
         description="What attackers tried: user names, keyed hashes of the secrets and how the decoys answered. Clear text only under a named grant, from an attempt's page."
       />
       <CredentialsNav />
-      <ListView
+      <OperationListView
         operationId="listCredentialAttempts"
         label="Credential attempts"
         queryLabel="Attempt query"
@@ -164,7 +170,7 @@ export function AttemptsPage() {
         rowKey={(a) => a.id}
         defaultSort={DEFAULT_SORT}
         onRowActivate={(a) =>
-          navigate(withGlobalParams(credentialPaths.attempt(a.id), location.search))
+          navigate(withGlobalParams(paths.credentialAttempt(a.id), location.search))
         }
         rowTone={(a) => (a.honey_account ? 'danger' : a.result === 'accepted' ? 'warning' : null)}
         empty={{

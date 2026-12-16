@@ -10,17 +10,19 @@ import {
   Button,
   Card,
   Checkbox,
+  ConfirmDialog,
   Dialog,
   EmptyState,
   ErrorState,
   Field,
+  LoadMore,
   Page,
   PageHeader,
   Select,
   SeverityBadge,
   SkeletonText,
-  TextInput,
   Textarea,
+  TextInput,
   useToast,
 } from '@/components';
 import { SEVERITIES, SEVERITY_LABEL, SEVERITY_RANK } from '@/domain/vocab';
@@ -36,14 +38,10 @@ import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import styles from './alerting.module.css';
 import { useAlertRule, useAlertRules, useListFields, useRuleMutations } from './data';
-import { alertingPaths } from './paths';
 import {
   AlertingNav,
-  ConfirmDialog,
-  GatedButton,
   JobStatus,
   ListQuery,
-  LoadMore,
   fieldError,
   fromLocalInput,
   listFailed,
@@ -51,6 +49,8 @@ import {
   splitList,
   toLocalInput,
 } from './ui';
+import { paths } from '@/app/paths';
+import { GatedButton } from '@/components/access';
 
 const DEFAULT_SORT: SortState = { id: 'created_at', desc: true };
 const DAY = 86_400_000;
@@ -178,7 +178,7 @@ function ruleColumns(): ColumnDef<AlertRuleView>[] {
 function RuleLink({ id }: { id: string }) {
   const location = useLocation();
   return (
-    <Link className="mono" to={withGlobalParams(alertingPaths.rule(id), location.search)}>
+    <Link className="mono" to={withGlobalParams(paths.alertRule(id), location.search)}>
       {id}
     </Link>
   );
@@ -402,7 +402,7 @@ export function RulesPage() {
               manualSort
               loading={list.isPending}
               onRowActivate={(r) =>
-                void navigate(withGlobalParams(alertingPaths.rule(r.id), location.search))
+                void navigate(withGlobalParams(paths.alertRule(r.id), location.search))
               }
               height={480}
               exportName="alert-rules"
@@ -413,7 +413,12 @@ export function RulesPage() {
               }
               emptyState={<EmptyState title={query ? 'No rule matches' : 'No rule yet'} />}
             />
-            <LoadMore list={list} label="Load more rules" />
+            <LoadMore
+              hasNext={list.hasNextPage}
+              loading={list.isFetchingNextPage}
+              onLoad={() => void list.fetchNextPage()}
+              label="Load more rules"
+            />
           </>
         )}
       </div>
@@ -421,7 +426,7 @@ export function RulesPage() {
         <RuleDialog
           current={null}
           onClose={() => setParams({ new: null })}
-          onSaved={(id) => void navigate(withGlobalParams(alertingPaths.rule(id), location.search))}
+          onSaved={(id) => void navigate(withGlobalParams(paths.alertRule(id), location.search))}
         />
       )}
     </Page>
@@ -494,7 +499,7 @@ export function RulePage() {
   const m = useRuleMutations();
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const back = withGlobalParams(alertingPaths.rules, location.search);
+  const back = withGlobalParams(paths.alertRules, location.search);
   const crumbs = [{ label: 'Alert rules', to: back }, { label: id }];
 
   if (res.isPending)
@@ -579,7 +584,7 @@ export function RulePage() {
               <dd>
                 <Link
                   to={withGlobalParams(
-                    `${alertingPaths.alertsQuery(`rule:${r.id}`)}&status=all`,
+                    `${paths.alertsQuery(`rule:${r.id}`)}&status=all`,
                     location.search,
                   )}
                 >
@@ -605,7 +610,7 @@ export function RulePage() {
         <ConfirmDialog
           title="Delete this rule?"
           description="It stops raising alerts at once. Alerts it already raised are kept."
-          confirm="Delete rule"
+          confirmLabel="Delete rule"
           busy={m.remove.isPending}
           error={otherErrors(m.remove.error, [])}
           onConfirm={() => void doDelete()}

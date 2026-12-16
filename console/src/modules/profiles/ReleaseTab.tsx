@@ -21,8 +21,8 @@ import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { ChannelBadge, GateBadge, SignatureBadge } from './badges';
 import { usePromote, useProfileVersion } from './data';
-import { profilePaths } from './paths';
 import styles from './profiles.module.css';
+import { paths } from '@/app/paths';
 
 type Forward = 'canary' | 'fleet';
 
@@ -136,7 +136,7 @@ function refusal(err: unknown): string {
 }
 
 function overrideLink(name: string, o: S.GateOverride): string {
-  const path = profilePaths.override(name, versionOf(o.version), o.to, o.id);
+  const path = paths.profileOverride(name, versionOf(o.version), o.to, o.id);
   return typeof window === 'undefined' ? path : `${window.location.origin}${path}`;
 }
 
@@ -159,7 +159,7 @@ function PendingOverride({ name, override }: { name: string; override: S.GateOve
       <p className={styles.row}>
         <span>Share this link with the second person:</span>
         <span className="mono">
-          {profilePaths.override(name, versionOf(override.version), override.to, override.id)}
+          {paths.profileOverride(name, versionOf(override.version), override.to, override.id)}
         </span>
         <CopyButton value={link} label="Copy the override link" />
       </p>
@@ -326,7 +326,7 @@ function PromoteDialog({
               <p>
                 An override for this promotion is already pending:{' '}
                 <Link
-                  to={profilePaths.override(name, versionOf(target.ref), target.to, conflictId)}
+                  to={paths.profileOverride(name, versionOf(target.ref), target.to, conflictId)}
                 >
                   open request {conflictId}
                 </Link>
@@ -486,7 +486,7 @@ function VersionCard({
   return (
     <li className={styles.version} aria-label={row.ref}>
       <span className={styles.versionTitle}>
-        <Link to={profilePaths.profile(name, 'scorecard', row.version)} className="mono">
+        <Link to={paths.profile(name, 'scorecard', row.version)} className="mono">
           {row.version}
         </Link>
       </span>

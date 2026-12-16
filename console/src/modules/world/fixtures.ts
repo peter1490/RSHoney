@@ -3,8 +3,9 @@
  *
  * Illustrative state of the world builder mock: one fictional organisation per persona
  * organisation of the shared mock world (`.example` domains, documentation ranges), plus one
- * whose notes carry hostile text, and one persona per world decoy of that organisation
- * (host names from the shared world, accounts from its fictional directory). Sector and country
+ * whose notes carry hostile text, and the fact sheet of every persona of the shared world that
+ * belongs to that organisation (`World.personas`: one per decoy plus spare ones, the identifiers
+ * the fleet mock serves; host names from the shared world, accounts from its fictional directory). Sector and country
  * pack keys, content counts and builder findings are invented for the mock. Time comes from
  * `ctx.now`, everything else from the seed.
  */
@@ -12,7 +13,7 @@
 import type { ListItem } from '@/api';
 import { etagFor, fakeSha256, iso, typedId, type MockContext } from '@/api/mock/kit';
 import { HOSTILE } from '@/api/mock/hostile';
-import type { MockDecoy } from '@/api/mock/world';
+import { PRODUCT_BY_KEY, type MockDecoy, type MockPersona } from '@/api/mock/world';
 import { DIRECTORY, PERSONA_ORGS } from '@/api/mock/world/catalog';
 import type * as S from '@/api/schemas';
 import { createRng } from '@/lib/random';
@@ -46,11 +47,6 @@ export interface PersonaRecord {
 export interface WorldState {
   worlds: Map<string, WorldRecord>;
   personas: Map<string, PersonaRecord>;
-}
-
-/** Persona identifier of a world decoy (one persona per decoy). */
-export function personaIdFor(decoyId: string): string {
-  return typedId(createRng(`persona:${decoyId}`), 'prs');
 }
 
 export function worldView(rec: WorldRecord): WorldView {
@@ -101,15 +97,22 @@ function definition(
   };
 }
 
+/**
+ * The fact sheet of a world persona (`World.personas`, shared with the fleet): one per decoy,
+ * plus the spare personas no decoy presents yet.
+ */
 function personaFor(
-  decoy: MockDecoy,
+  persona: MockPersona,
+  decoy: MockDecoy | undefined,
   org: { name: string; domain: string },
   slug: string,
   now: number,
 ): PersonaRecord {
-  const r = createRng(`world-persona:${decoy.id}`);
-  const id = personaIdFor(decoy.id);
-  const [hostname = 'host'] = decoy.host.split('.');
+  const r = createRng(`world-persona:${decoy?.id ?? persona.id}`);
+  const id = persona.id;
+  const host = persona.host;
+  const product = PRODUCT_BY_KEY.get(persona.productKey)?.product ?? persona.productKey;
+  const [hostname = 'host'] = host.split('.');
   const accounts: S.FactAccount[] = [
     {
       username: 'admin',
@@ -142,8 +145,8 @@ function personaFor(
   const certificates: S.FactCertificate[] = [
     {
       id: 'web',
-      subject_cn: decoy.host,
-      subject_alt_names: [decoy.host],
+      subject_cn: host,
+      subject_alt_names: [host],
       issuer_cn: 'Example Public CA (illustrative)',
       key_algorithm: 'rsa',
       key_bits: 2048,
@@ -159,7 +162,7 @@ function personaFor(
     facts: {
       id,
       organisation: org.name,
-      fqdn: decoy.host,
+      fqdn: host,
       dnsDomain: org.domain,
       forest: null,
       hostname,
@@ -168,37 +171,43 @@ function personaFor(
     },
     sheet: {
       id,
-      persona: `${slug}-${hostname}`,
+      persona: persona.name,
       revision: 1,
       identity: {
         hostname,
-        fqdn: decoy.host,
+        fqdn: host,
         dns_domain: org.domain,
         forest: null,
         netbios_domain: slug.split('-')[0]?.toUpperCase().slice(0, 15) ?? null,
         netbios_name: hostname.toUpperCase().slice(0, 15),
       },
-      os: { family: 'linux', name: `${decoy.product} (illustrative)`, version: 'illustrative' },
+      os: { family: 'linux', name: `${product} (illustrative)`, version: 'illustrative' },
       patch: { level: 'illustrative-2026-10', installed: iso(now - 40 * DAY), released: null },
       timezone: 'UTC',
       install_date: iso(now - r.int(300, 900) * DAY),
       last_boot: iso(now - r.int(2, 40) * DAY),
-      addresses: [{ ip: decoy.ip, interface: 'eth0', prefix_len: 24, mac: null }],
+      addresses: persona.ip
+        ? [{ ip: persona.ip, interface: 'eth0', prefix_len: 24, mac: null }]
+        : [],
       accounts,
       certificates,
       content_roots: [
         { name: 'home', mount: '/home', source: `world:${slug}/home_directories/${hostname}` },
       ],
-      decoys: [
-        {
-          id: decoy.id,
-          name: decoy.host,
-          addresses: [decoy.ip],
-          exposure: decoy.exposure,
-          lifecycle: 'active',
-        },
-      ],
-      facts: { sensor: decoy.sensorId, note: 'Illustrative product facts (mock data).' },
+      decoys: decoy
+        ? [
+            {
+              id: decoy.id,
+              name: decoy.host,
+              addresses: [decoy.ip],
+              exposure: decoy.exposure,
+              lifecycle: 'active',
+            },
+          ]
+        : [],
+      facts: decoy
+        ? { sensor: decoy.sensorId, note: 'Illustrative product facts (mock data).' }
+        : { note: 'Spare persona: no decoy presents it yet (mock data).' },
     },
   };
 }
@@ -267,8 +276,9 @@ function build(ctx: MockContext): WorldState {
       },
       lastCheck: null,
     });
-    for (const d of decoys) {
-      const p = personaFor(d, org, spec.slug, now);
+    for (const persona of world.personas.filter((p) => p.organisation === org.name)) {
+      const decoy = persona.decoyId ? world.decoy(persona.decoyId) : undefined;
+      const p = personaFor(persona, decoy, org, spec.slug, now);
       personas.set(p.facts.id, p);
     }
   });

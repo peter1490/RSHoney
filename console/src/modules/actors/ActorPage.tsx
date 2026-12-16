@@ -21,7 +21,13 @@ import {
   Tabs,
   type TabItem,
 } from '@/components';
-import { AttackMatrix, DataTable, EntityLink, type ColumnDef } from '@/investigation';
+import {
+  AttackMatrix,
+  DataTable,
+  EntityLink,
+  attackMatrixOf,
+  type ColumnDef,
+} from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { quoteValue } from '@/lib/query';
@@ -29,9 +35,7 @@ import { ActorActions, type ActorDialog } from './ActorActions';
 import { ActorOperationsTab } from './ActorOperationsTab';
 import { ActorOverview } from './ActorOverview';
 import { STATUS_LABEL, STATUS_TONE } from './ActorsPage';
-import { attackMatrixOf } from './attack';
 import { useActor } from './data';
-import { actorPaths } from './paths';
 import styles from './actors.module.css';
 
 export type ActorTab =
@@ -186,7 +190,7 @@ export function ActorPage() {
         <PageHeader
           title={`Actor ${id}`}
           breadcrumbs={[
-            { label: 'Actors', to: withGlobalParams(actorPaths.list, search) },
+            { label: 'Actors', to: withGlobalParams(paths.actors, search) },
             { label: id },
           ]}
         />
@@ -212,7 +216,7 @@ export function ActorPage() {
     <Page>
       <PageHeader
         breadcrumbs={[
-          { label: 'Actors', to: withGlobalParams(actorPaths.list, search) },
+          { label: 'Actors', to: withGlobalParams(paths.actors, search) },
           { label: title },
         ]}
         title={a.name ? a.name : <span className="mono">{a.id}</span>}

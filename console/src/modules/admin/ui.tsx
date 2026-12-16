@@ -4,15 +4,14 @@
  * access gate. Candidates for `src/components/` once another module needs them.
  */
 
-import { useState, type ReactNode } from 'react';
+import { type ReactNode } from 'react';
 import { Link, useLocation } from 'react-router';
 import type { OperationId } from '@/api';
-import type { ApprovalStatus, BackupState, CredentialState, Permission } from '@/api/schemas';
+import type { ApprovalStatus, BackupState, CredentialState } from '@/api/schemas';
 import { useAuth } from '@/auth';
-import { Badge, Button, Dialog, EmptyState, Field, Textarea, type BadgeTone } from '@/components';
-import { formatInt, formatRelative, formatTimestamp } from '@/lib/format';
-import { adminPaths } from './paths';
+import { Badge, type BadgeTone } from '@/components';
 import styles from './admin.module.css';
+import { paths } from '@/app/paths';
 
 export { styles };
 
@@ -27,70 +26,70 @@ export const SECTIONS: readonly {
   {
     id: 'approvals',
     label: 'Approvals',
-    path: adminPaths.approvals(),
+    path: paths.approvals(),
     operation: 'listApprovals',
     description: 'Two-person changes: exposure, egress and twin policy, kill-switch release.',
   },
   {
     id: 'changes',
     label: 'Admin changes',
-    path: adminPaths.changes,
+    path: paths.adminChanges,
     operation: 'listAdminChanges',
     description: 'Single sign-on, retention below its floor, audit forwarding: two administrators.',
   },
   {
     id: 'api-keys',
     label: 'API keys',
-    path: adminPaths.apiKeys,
+    path: paths.apiKeys,
     operation: 'listApiKeys',
     description: 'Keys for automation; the token is shown once.',
   },
   {
     id: 'audit',
     label: 'Audit log',
-    path: adminPaths.audit,
+    path: paths.auditLog,
     operation: 'listAuditRecords',
     description: 'Every action, its permission and outcome, chained by hash.',
   },
   {
     id: 'grants',
     label: 'Named grants',
-    path: adminPaths.grants,
+    path: paths.grants,
     operation: 'listGrants',
     description: 'Time-limited, audited access such as clear-text passwords.',
   },
   {
     id: 'integrations',
     label: 'Integrations',
-    path: adminPaths.integrations,
+    path: paths.integrations,
     operation: 'listIntegrations',
     description: 'SIEM, SOAR, EDR, firewalls, CTI, chat, e-mail, ticketing; secrets write-only.',
   },
   {
     id: 'retention',
     label: 'Retention',
-    path: adminPaths.retention,
+    path: paths.retention,
     operation: 'getRetention',
     description: 'How long events, captures and credentials are kept.',
   },
   {
     id: 'licences',
     label: 'Licences',
-    path: adminPaths.licences,
+    path: paths.licences,
     operation: 'listLicences',
     description: 'Licence register of the product images decoys run.',
   },
   {
     id: 'backups',
     label: 'Backups',
-    path: adminPaths.backups,
+    path: paths.backups,
     operation: 'listBackups',
     description: 'Backups of the state store, configuration and audit log.',
   },
   {
     id: 'sso',
     label: 'Single sign-on',
-    path: adminPaths.sso,
+    path: paths.sso,
     operation: 'getSsoSettings',
     description: 'Identity provider, groups and their roles (read-only here).',
   },
@@ -121,41 +120,6 @@ export function AdminNav() {
         );
       })}
     </nav>
-  );
-}
-
-/**
- * Renders `children` when the caller may call `operation`; otherwise says which permission is
- * missing (the API would refuse it: the console avoids the dead end).
- */
-export function Gate({ operation, children }: { operation: OperationId; children: ReactNode }) {
-  const d = useAuth().decideOperation(operation);
-  if (!d.allowed)
-    return <EmptyState title="Not available with your roles" description={d.reason} />;
-  return <>{children}</>;
-}
-
-/** A definition list of facts. Values are rendered as text. */
-export function Facts({ items }: { items: readonly (readonly [string, ReactNode])[] }) {
-  return (
-    <dl className={styles.facts}>
-      {items.map(([k, v]) => (
-        <div key={k} style={{ display: 'contents' }}>
-          <dt>{k}</dt>
-          <dd>{v ?? '—'}</dd>
-        </div>
-      ))}
-    </dl>
-  );
-}
-
-/** A timestamp in UTC with its distance from now. */
-export function When({ at, now }: { at: string | null | undefined; now: number }) {
-  if (!at) return <>—</>;
-  return (
-    <time dateTime={at} title={formatRelative(at, now)}>
-      {formatTimestamp(at)} <span className={styles.muted}>({formatRelative(at, now)})</span>
-    </time>
   );
 }
 
@@ -212,112 +176,6 @@ const BACKUP_TONE: Record<BackupState, BadgeTone> = {
 
 export function BackupStateBadge({ state }: { state: BackupState }) {
   return <Badge tone={BACKUP_TONE[state]}>{state[0]?.toUpperCase() + state.slice(1)}</Badge>;
-}
-
-/** "Load more" under a cursor-paged list, with the count loaded and the API's total. */
-export function LoadMore({
-  loaded,
-  total,
-  hasNextPage,
-  isFetchingNextPage,
-  onMore,
-}: {
-  loaded: number;
-  total: number | null;
-  hasNextPage: boolean;
-  isFetchingNextPage: boolean;
-  onMore: () => void;
-}) {
-  return (
-    <div className={styles.row}>
-      <span className={styles.muted}>
-        {formatInt(loaded)} loaded{total !== null ? ` of ${formatInt(total)}` : ''}
-      </span>
-      {hasNextPage && (
-        <Button size="sm" onClick={onMore} loading={isFetchingNextPage}>
-          Load more
-        </Button>
-      )}
-    </div>
-  );
-}
-
-/**
- * Confirmation of a destructive or outward-facing change. With `reasonLabel`, a reason of at
- * least `minReason` characters is asked for and passed to `onConfirm`.
- */
-export function ConfirmDialog({
-  title,
-  description,
-  confirmLabel,
-  onConfirm,
-  onClose,
-  reasonLabel,
-  minReason = 1,
-  danger = true,
-  busy,
-  children,
-}: {
-  title: string;
-  description?: ReactNode;
-  confirmLabel: string;
-  onConfirm: (reason: string) => void;
-  onClose: () => void;
-  reasonLabel?: string;
-  minReason?: number;
-  danger?: boolean;
-  busy?: boolean;
-  children?: ReactNode;
-}) {
-  const [reason, setReason] = useState('');
-  const ok = !reasonLabel || reason.trim().length >= minReason;
-  const submit = () => {
-    if (ok && !busy) onConfirm(reason.trim());
-  };
-  return (
-    <Dialog
-      open
-      onClose={onClose}
-      title={title}
-      description={description}
-      size="sm"
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button
-            variant={danger ? 'danger' : 'primary'}
-            disabled={!ok}
-            loading={busy}
-            onClick={submit}
-          >
-            {confirmLabel}
-          </Button>
-        </>
-      }
-    >
-      {children}
-      {reasonLabel && (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            submit();
-          }}
-        >
-          <Field label={reasonLabel}>
-            <Textarea
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              rows={3}
-              maxLength={1000}
-              required
-            />
-          </Field>
-        </form>
-      )}
-    </Dialog>
-  );
 }
 
 function flatten(value: unknown, prefix = ''): [string, string][] {
@@ -386,59 +244,4 @@ export function SettingsDiff({
       </tbody>
     </table>
   );
-}
-
-/** Field errors of a refused change, as a list (they are rendered as text). */
-export function FieldErrors({
-  errors,
-  label = 'Problems',
-}: {
-  errors: readonly { field: string; message: string }[];
-  label?: string;
-}) {
-  if (errors.length === 0) return null;
-  return (
-    <ul className={styles.errors} role="alert" aria-label={label}>
-      {errors.map((e, i) => (
-        <li key={i}>
-          <span className={styles.mono}>{e.field}</span>: {e.message}
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-/** Permission label of a two-person approval kind (`ApprovalKind::permission`). */
-export const KIND_PERMISSION: Readonly<Record<string, Permission>> = {
-  'decoy.exposure': 'decoys.expose',
-  'killswitch.release': 'decoys.expose',
-  'decoy.egress_policy': 'policy.change',
-  'decoy.twin_policy': 'policy.change',
-  'credentials.validity_check': 'credentials.cleartext',
-  'artifact.sharing': 'evidence.download',
-  'profile.gate_override': 'deception.manage',
-  'feed.external_publication': 'feeds.publish',
-  'intel.disclosure': 'intel.write',
-  'admin.sso_change': 'admin.manage',
-  'admin.retention_below_floor': 'admin.manage',
-  'admin.audit_forwarding_off': 'admin.manage',
-};
-
-export const KIND_LABEL: Readonly<Record<string, string>> = {
-  'decoy.exposure': 'Expose a decoy to the internet',
-  'killswitch.release': 'Release a kill switch',
-  'decoy.egress_policy': 'Change a decoy’s egress policy',
-  'decoy.twin_policy': 'Change a decoy’s twin qualification policy',
-  'credentials.validity_check': 'Check credentials against the directory',
-  'artifact.sharing': 'Share an artifact with a partner',
-  'profile.gate_override': 'Override a profile’s fidelity gate',
-  'feed.external_publication': 'Publish to an external feed',
-  'intel.disclosure': 'Disclose to a third party',
-  'admin.sso_change': 'Change single sign-on',
-  'admin.retention_below_floor': 'Retention below its floor',
-  'admin.audit_forwarding_off': 'Stop forwarding the audit log',
-};
-
-export function kindLabel(kind: string): string {
-  return KIND_LABEL[kind] ?? kind;
 }

@@ -2,19 +2,21 @@ import { useState } from 'react';
 import type { NewReport, ReportFormat, ReportKind } from '@/api/schemas';
 import { useOperationAccess, usePermission } from '@/auth';
 import {
+  Banner,
   Button,
   Checkbox,
+  describeError,
   Dialog,
   Field,
   Select,
   TextInput,
-  describeError,
   useToast,
 } from '@/components';
 import { REPORT_FORMATS, REPORT_KINDS } from './catalog';
 import { useCreateReport } from './data';
-import { Banner, FORMAT_LABEL, KIND_LABEL, SUBJECT_OF, fieldErrorsOf } from './ui';
+import { FORMAT_LABEL, KIND_LABEL, SUBJECT_OF } from './ui';
 import styles from './reports.module.css';
+import { fieldErrorsOf } from '@/api';
 
 const DAY_MS = 86_400_000;
 const SPAN_DAYS: Record<ReportKind, number> = {

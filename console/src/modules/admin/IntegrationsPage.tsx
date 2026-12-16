@@ -1,23 +1,28 @@
 import { Plus, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
-import { ApiError, isApiError } from '@/api';
+import { ApiError, fieldProblemsOf, isApiError } from '@/api';
 import type { ForwardingOperation, IntegrationSpec, IntegrationView } from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import {
   Badge,
   Button,
   Card,
+  ConfirmDialog,
+  describeError,
   Dialog,
   EmptyState,
   ErrorState,
   Field,
+  FieldErrors,
+  KeyValues,
+  LoadMore,
   Page,
   PageHeader,
   Select,
   SkeletonText,
-  describeError,
   useToast,
+  When,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
 import { useTimeRange } from '@/app/time';
@@ -34,18 +39,9 @@ import {
   useReplaceIntegration,
 } from './data';
 import { INTEGRATION_KIND_LABEL, IntegrationForm } from './IntegrationForm';
-import { adminPaths } from './paths';
-import {
-  AdminNav,
-  ConfirmDialog,
-  Facts,
-  FieldErrors,
-  Gate,
-  LoadMore,
-  Mono,
-  When,
-  styles,
-} from './ui';
+import { AdminNav, Mono, styles } from './ui';
+import { paths } from '@/app/paths';
+import { Gate } from '@/components/access';
 
 const COLUMNS: ColumnDef<IntegrationView>[] = [
   { id: 'name', header: 'Name', value: (i) => i.name, width: 220 },
@@ -90,7 +86,7 @@ export function IntegrationsPage() {
       <PageHeader
         title="Integrations"
         description="Where alerts, indicators and the audit log go, and where context comes from. Secrets are write-only: the API shows which are set, never their values."
-        breadcrumbs={[{ label: 'Administration', to: adminPaths.home }, { label: 'Integrations' }]}
+        breadcrumbs={[{ label: 'Administration', to: paths.admin }, { label: 'Integrations' }]}
         actions={
           <Button
             icon={<Plus size={14} aria-hidden="true" />}
@@ -129,17 +125,16 @@ export function IntegrationsPage() {
                 stateKey="int"
                 defaultSort={{ id: 'name', desc: false }}
                 loading={list.isPending}
-                onRowActivate={(i) => navigate(adminPaths.integration(i.id))}
+                onRowActivate={(i) => navigate(paths.integration(i.id))}
                 height={360}
                 exportName="integrations"
                 emptyState={<EmptyState compact title="No integrations" />}
               />
               <LoadMore
-                loaded={list.rows.length}
-                total={list.total}
-                hasNextPage={list.hasNextPage}
-                isFetchingNextPage={list.isFetchingNextPage}
-                onMore={() => void list.fetchNextPage()}
+                count={{ loaded: list.rows.length, total: list.total }}
+                hasNext={list.hasNextPage}
+                loading={list.isFetchingNextPage}
+                onLoad={() => void list.fetchNextPage()}
               />
             </>
           )}
@@ -148,7 +143,7 @@ export function IntegrationsPage() {
       {creating && (
         <CreateIntegrationDialog
           onClose={() => setCreating(false)}
-          onCreated={(id) => navigate(adminPaths.integration(id))}
+          onCreated={(id) => navigate(paths.integration(id))}
         />
       )}
     </Page>
@@ -164,7 +159,7 @@ function CreateIntegrationDialog({
 }) {
   const create = useCreateIntegration();
   const toast = useToast();
-  const errors = isApiError(create.error) ? create.error.fieldErrors : [];
+  const errors = fieldProblemsOf(create.error);
   const submit = async (spec: IntegrationSpec) => {
     try {
       const r = await create.run(spec);
@@ -270,7 +265,7 @@ function IntegrationBody({ id }: { id: string }) {
     try {
       await remove.run(i.id, i.etag);
       toast.show({ title: 'Integration deleted', tone: 'success' });
-      navigate(adminPaths.integrations);
+      navigate(paths.integrations);
     } catch (err) {
       if (stale(err)) return;
       if (isApiError(err) && err.code === 'approval_required')
@@ -280,7 +275,7 @@ function IntegrationBody({ id }: { id: string }) {
     }
   };
 
-  const replaceErrors = isApiError(replace.error) ? replace.error.fieldErrors : [];
+  const replaceErrors = fieldProblemsOf(replace.error);
   const forwarding = i.enabled && i.forward_audit;
 
   return (
@@ -294,8 +289,8 @@ function IntegrationBody({ id }: { id: string }) {
           </>
         }
         breadcrumbs={[
-          { label: 'Administration', to: adminPaths.home },
-          { label: 'Integrations', to: adminPaths.integrations },
+          { label: 'Administration', to: paths.admin },
+          { label: 'Integrations', to: paths.integrations },
           { label: i.name },
         ]}
         actions={
@@ -348,7 +343,7 @@ function IntegrationBody({ id }: { id: string }) {
       ) : (
         <>
           <Card title="Integration">
-            <Facts
+            <KeyValues
               items={[
                 ['Kind', INTEGRATION_KIND_LABEL[i.kind]],
                 ['Endpoint', i.endpoint ? <Mono key="e">{i.endpoint}</Mono> : '—'],
@@ -366,7 +361,7 @@ function IntegrationBody({ id }: { id: string }) {
             {Object.keys(i.settings).length === 0 ? (
               <p className={styles.muted}>No settings.</p>
             ) : (
-              <Facts items={Object.entries(i.settings).map(([k, v]) => [k, v] as const)} />
+              <KeyValues items={Object.entries(i.settings).map(([k, v]) => [k, v] as const)} />
             )}
           </Card>
           <Card title="Secrets">
@@ -377,7 +372,7 @@ function IntegrationBody({ id }: { id: string }) {
               {Object.keys(i.secrets).length === 0 ? (
                 <p className={styles.muted}>No secret is set.</p>
               ) : (
-                <Facts
+                <KeyValues
                   items={Object.entries(i.secrets).map(
                     ([k, s]) =>
                       [
@@ -411,7 +406,7 @@ function IntegrationBody({ id }: { id: string }) {
           change={{ kind: 'audit_forwarding', integration: i.id, operation: requesting }}
           title={`Request: ${FORWARDING_LABEL[requesting]}`}
           onClose={() => setRequesting(null)}
-          onFiled={(c) => navigate(adminPaths.change(c.id))}
+          onFiled={(c) => navigate(paths.adminChange(c.id))}
         />
       )}
     </>

@@ -1,7 +1,7 @@
 import { Link, useParams } from 'react-router';
 import type { AdminChange } from '@/api/schemas';
 import { useAuth, useOperationAccess } from '@/auth';
-import { Card, ErrorState, Page, PageHeader, SkeletonText } from '@/components';
+import { Card, ErrorState, KeyValues, Page, PageHeader, SkeletonText, When } from '@/components';
 import { useTimeRange } from '@/app/time';
 import { FORWARDING_LABEL, changeTitle } from './changes';
 import {
@@ -11,9 +11,10 @@ import {
   useRetention,
   useSsoSettings,
 } from './data';
-import { adminPaths } from './paths';
 import { TwoPersonPanel } from './TwoPersonPanel';
-import { AdminNav, ApprovalStatusBadge, Facts, Gate, Mono, SettingsDiff, When, styles } from './ui';
+import { AdminNav, ApprovalStatusBadge, Mono, SettingsDiff, styles } from './ui';
+import { paths } from '@/app/paths';
+import { Gate } from '@/components/access';
 
 /** The current revision and value of what a change touches. */
 function useCurrent(change: AdminChange | undefined) {
@@ -83,8 +84,8 @@ function ChangeBody({ id }: { id: string }) {
         meta={<ApprovalStatusBadge status={c.status} />}
         description={c.reason}
         breadcrumbs={[
-          { label: 'Administration', to: adminPaths.home },
-          { label: 'Admin changes', to: adminPaths.changes },
+          { label: 'Administration', to: paths.admin },
+          { label: 'Admin changes', to: paths.adminChanges },
           { label: c.id },
         ]}
       />
@@ -114,14 +115,12 @@ function ChangeBody({ id }: { id: string }) {
       </Card>
       <Card title="Current and requested value">
         {c.change.kind === 'audit_forwarding' ? (
-          <Facts
+          <KeyValues
             items={[
               [
                 'Integration',
                 current.value && 'name' in current.value ? (
-                  <Link to={adminPaths.integration(c.change.integration)}>
-                    {current.value.name}
-                  </Link>
+                  <Link to={paths.integration(c.change.integration)}>{current.value.name}</Link>
                 ) : (
                   <Mono>{c.change.integration}</Mono>
                 ),
@@ -146,7 +145,7 @@ function ChangeBody({ id }: { id: string }) {
         )}
       </Card>
       <Card title="Request">
-        <Facts
+        <KeyValues
           items={[
             ['Requested by', c.requested_by],
             ['Requested', <When key="r" at={c.requested_at} now={now} />],

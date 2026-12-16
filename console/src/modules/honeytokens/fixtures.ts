@@ -181,7 +181,9 @@ function build(ctx: MockContext): HoneytokensState {
 
   world.tokenTrips.forEach((t, i) => {
     const r = root.fork(`trip${i}`);
-    const kind = TOKEN_KINDS[i % TOKEN_KINDS.length] ?? 'credential';
+    // Kind and alert of the trip's honeytoken come from the world (shared with the credentials
+    // and alerting mocks).
+    const kind = t.kind;
     const decoy = world.decoy(t.decoyId);
     const hostile = i === 3;
     const createdAt = Math.max(t.at - r.int(2, 40) * DAY, now - 90 * DAY);
@@ -265,7 +267,7 @@ function build(ctx: MockContext): HoneytokensState {
         : production
           ? 'auth failure for [token] (SIEM excerpt, illustrative)'
           : 'Authorization: Bearer [token]',
-      alert_id: i % 4 === 0 ? typedId(r, 'alr') : null,
+      alert_id: t.alertId,
       field: null,
     });
   });

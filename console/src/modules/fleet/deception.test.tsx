@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HOSTILE } from '@/api/mock';
 import type { PersonaView } from '@/api/schemas';
 import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
-import { fleetPaths } from './paths';
+import { paths } from '@/app/paths';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -29,7 +29,7 @@ const spare = (n: number) => (p: PersonaView) => p.spec.persona.endsWith(`-spare
 
 describe('Personas', () => {
   it('lists personas and disables creation with the reason for a role without the permission', async () => {
-    renderApp({ path: fleetPaths.personas, roles: ['analyst'] });
+    renderApp({ path: paths.personas, roles: ['analyst'] });
     const grid = await screen.findByRole('grid', { name: 'Personas' });
     await waitFor(() => expect(within(grid).getAllByRole('row').length).toBeGreaterThan(10));
     const create = screen.getByRole('button', { name: 'New persona' });
@@ -45,7 +45,7 @@ describe('Personas', () => {
       (x) => x.spec.facts?.['note'] === HOSTILE.markup,
       'hostile',
     );
-    renderApp({ path: fleetPaths.persona(p.id), runtime });
+    renderApp({ path: paths.persona(p.id), runtime });
     expect(
       await screen.findByRole('heading', { level: 1, name: p.spec.persona }),
     ).toBeInTheDocument();
@@ -61,7 +61,7 @@ describe('Personas', () => {
   it('redacts honey passwords for a role that cannot manage deception', async () => {
     const runtime = testRuntime({ roles: ['analyst'] });
     const p = await personaWhere(runtime, spare(4), 'spare 4');
-    renderApp({ path: fleetPaths.persona(p.id), runtime });
+    renderApp({ path: paths.persona(p.id), runtime });
     const accounts = await screen.findByRole('table', { name: 'Accounts' });
     expect(accounts).toHaveTextContent('[redacted]');
   });
@@ -70,7 +70,7 @@ describe('Personas', () => {
     const user = userEvent.setup();
     const runtime = deception();
     const p = await personaWhere(runtime, spare(5), 'spare 5');
-    renderApp({ path: fleetPaths.persona(p.id), runtime });
+    renderApp({ path: paths.persona(p.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Edit' }));
     const dialog = await screen.findByRole('dialog', { name: /Edit/ });
     const editor = within(dialog).getByRole('textbox', { name: /Persona/ });
@@ -91,7 +91,7 @@ describe('Personas', () => {
       query: { q: 'lifecycle:active', limit: 1 },
     });
     const persona = d.body.items[0]?.spec.persona ?? '';
-    renderApp({ path: fleetPaths.persona(persona), runtime });
+    renderApp({ path: paths.persona(persona), runtime });
     expect(
       await screen.findByRole('list', { name: 'Decoys using the persona' }),
     ).toBeInTheDocument();
@@ -105,7 +105,7 @@ describe('Personas', () => {
 describe('Profile versions', () => {
   it('registers a version in development and shows its fidelity gate', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: fleetPaths.profileVersions, roles: ['deception'] });
+    const { router } = renderApp({ path: paths.profileVersions, roles: ['deception'] });
     const grid = await screen.findByRole('grid', { name: 'Profile versions' });
     await waitFor(() => expect(within(grid).getAllByRole('row').length).toBeGreaterThan(3));
     await user.click(screen.getByRole('button', { name: 'Register a version' }));
@@ -123,7 +123,7 @@ describe('Profile versions', () => {
     );
     await user.click(within(dialog).getByRole('button', { name: 'Save' }));
     await waitFor(() =>
-      expect(router.state.location.pathname).toBe(fleetPaths.profileVersion('openssh@9.6p1')),
+      expect(router.state.location.pathname).toBe(paths.profileVersion('openssh@9.6p1')),
     );
     expect(
       await screen.findByRole('region', { name: 'Fidelity gate of openssh@9.6p1' }),
@@ -134,7 +134,7 @@ describe('Profile versions', () => {
     const user = userEvent.setup();
     const runtime = deception();
     const ref = 'fortinet-fortigate@7.2.4+r2';
-    renderApp({ path: fleetPaths.profileVersion(ref), runtime });
+    renderApp({ path: paths.profileVersion(ref), runtime });
     await user.click(await screen.findByRole('button', { name: 'Edit' }));
     const dialog = await screen.findByRole('dialog', { name: /Edit/ });
     const channel = within(dialog).getByRole('combobox', { name: /Channel/ });
@@ -166,7 +166,7 @@ describe('Campaign templates', () => {
   it('applies an internal template: drafts, one per persona', async () => {
     const user = userEvent.setup();
     const runtime = deception();
-    renderApp({ path: fleetPaths.templates, runtime });
+    renderApp({ path: paths.campaignTemplates, runtime });
     const grid = await screen.findByRole('grid', { name: 'Campaign templates' });
     await waitFor(() => expect(within(grid).getAllByRole('row')).toHaveLength(4));
     await user.click(within(grid).getByText('internal-files'));
@@ -189,7 +189,7 @@ describe('Campaign templates', () => {
   it('applies an internet-facing template as lab drafts and files the exposure requests', async () => {
     const user = userEvent.setup();
     const runtime = deception();
-    renderApp({ path: fleetPaths.template('edge-vpn-30d'), runtime });
+    renderApp({ path: paths.campaignTemplate('edge-vpn-30d'), runtime });
     const form = await screen.findByRole('form', { name: 'Apply the template' });
     const activate = within(form).getByRole('checkbox', { name: 'Deploy at once' });
     expect(activate).toBeDisabled();
@@ -214,7 +214,7 @@ describe('Campaign templates', () => {
 
   it('shows the refusal of an invalid name prefix', async () => {
     const user = userEvent.setup();
-    renderApp({ path: fleetPaths.template('internal-files'), roles: ['deception'] });
+    renderApp({ path: paths.campaignTemplate('internal-files'), roles: ['deception'] });
     const form = await screen.findByRole('form', { name: 'Apply the template' });
     const prefix = within(form).getByRole('textbox', { name: 'Decoy name prefix' });
     await user.clear(prefix);

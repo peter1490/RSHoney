@@ -1,10 +1,11 @@
 import { Link } from 'react-router';
 import { ROLE_TITLES } from '@/api/generated/meta';
-import { Card, ErrorState, Page, PageHeader, SkeletonText } from '@/components';
+import { Card, ErrorState, KeyValues, Page, PageHeader, SkeletonText, When } from '@/components';
 import { useTimeRange } from '@/app/time';
 import { useSsoSettings } from './data';
-import { adminPaths } from './paths';
-import { AdminNav, Facts, Gate, Mono, When, styles } from './ui';
+import { AdminNav, Mono, styles } from './ui';
+import { paths } from '@/app/paths';
+import { Gate } from '@/components/access';
 
 /**
  * Single sign-on settings, read-only. What the identity provider does (multi-factor
@@ -17,10 +18,7 @@ export function SsoPage() {
       <PageHeader
         title="Single sign-on"
         description="The identity provider the API trusts and how its groups map to roles. Read-only here."
-        breadcrumbs={[
-          { label: 'Administration', to: adminPaths.home },
-          { label: 'Single sign-on' },
-        ]}
+        breadcrumbs={[{ label: 'Administration', to: paths.admin }, { label: 'Single sign-on' }]}
       />
       <AdminNav />
       <Gate operation="getSsoSettings">
@@ -48,7 +46,7 @@ function SsoBody() {
         Configured outside the console: user accounts, passwords, multi-factor authentication and
         group membership live in the identity provider; client secrets are never stored by RSHoney.
         Changing the settings below takes two administrators: request it from{' '}
-        <Link to={adminPaths.changes}>Admin changes</Link>.
+        <Link to={paths.adminChanges}>Admin changes</Link>.
       </p>
       {!v.configured || !s ? (
         <p className={styles.warning}>
@@ -58,7 +56,7 @@ function SsoBody() {
       ) : (
         <>
           <Card title="Identity provider">
-            <Facts
+            <KeyValues
               items={[
                 ['Issuer', <Mono key="i">{s.issuer}</Mono>],
                 ['Audiences', s.audiences.join(', ')],
@@ -103,7 +101,7 @@ function SsoBody() {
         </>
       )}
       <Card title="Last change">
-        <Facts
+        <KeyValues
           items={[
             ['Revision', String(v.revision)],
             ['Changed', v.updated_at ? <When key="u" at={v.updated_at} now={now} /> : '—'],
@@ -111,7 +109,7 @@ function SsoBody() {
             [
               'Approved change',
               v.approval ? (
-                <Link key="a" to={adminPaths.change(v.approval)}>
+                <Link key="a" to={paths.adminChange(v.approval)}>
                   {v.approval}
                 </Link>
               ) : (

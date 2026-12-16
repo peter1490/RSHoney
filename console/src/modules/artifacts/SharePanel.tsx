@@ -2,10 +2,18 @@ import { Send } from 'lucide-react';
 import { useState } from 'react';
 import type { ArtifactWithAnalysis, Tlp } from '@/api/schemas';
 import { usePermission } from '@/auth';
-import { Badge, Button, Card, Checkbox, Field, Select, TextInput } from '@/components';
+import {
+  Badge,
+  Button,
+  Card,
+  Checkbox,
+  Field,
+  ReasonDialog,
+  Select,
+  TextInput,
+  useOperation,
+} from '@/components';
 import { formatTimestamp } from '@/lib/format';
-import { ReasonDialog } from '../actors/ReasonDialog';
-import { useOperation } from '../actors/useOperation';
 import { TLPS } from './catalog';
 import { useShareArtifact } from './data';
 import styles from './artifacts.module.css';

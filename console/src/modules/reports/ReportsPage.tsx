@@ -6,18 +6,17 @@ import { withGlobalParams } from '@/app/navigation';
 import { useTimeRange } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import { Button, ButtonGroup, Page, PageHeader, TabPanel, Tabs, type TabItem } from '@/components';
-import { useTableUrlState, type SortState } from '@/investigation';
+import { ListView, type SortState, useTableUrlState } from '@/investigation';
 import { formatSortParam } from '@/investigation/DataTable/useTableUrlState';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
-import { REPORT_KINDS } from './catalog';
+import { REPORT_KINDS, parseNewKind, parseSubject } from './catalog';
 import { REPORT_COLUMNS, SCHEDULE_COLUMNS } from './columns';
 import { useReportFields, useReports, useSchedules } from './data';
-import { ListView } from './ListView';
 import { NewReportDialog } from './NewReportDialog';
 import { NewScheduleDialog } from './NewScheduleDialog';
-import { parseNewKind, parseSubject, reportPaths, type ReportsTab } from './paths';
 import { KIND_LABEL } from './ui';
 import styles from './reports.module.css';
+import { paths, type ReportsTab } from '@/app/paths';
 
 const TABS: readonly TabItem<ReportsTab>[] = [
   { id: 'reports', label: 'Reports' },
@@ -127,7 +126,7 @@ function ReportsList() {
         defaultSort={REPORT_SORT}
         rowKey={(r) => r.id}
         onRowActivate={(r: ReportView) =>
-          navigate(withGlobalParams(reportPaths.report(r.id), location.search))
+          navigate(withGlobalParams(paths.report(r.id), location.search))
         }
         rowTone={(r) => (r.status.state === 'failed' ? 'danger' : null)}
         emptyTitle="No report matches"
@@ -142,7 +141,7 @@ function ReportsList() {
           onClose={close}
           onCreated={(id) => {
             setCreating(false);
-            navigate(withGlobalParams(reportPaths.report(id), location.search));
+            navigate(withGlobalParams(paths.report(id), location.search));
           }}
         />
       )}

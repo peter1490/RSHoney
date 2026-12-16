@@ -17,8 +17,8 @@ name, annotate, merge (confirmation dialog), split (confirmation dialog, also fr
 pin together or apart, and undo from the operation history (confirmation dialog, reason required).
 A 412 shows "Changed by someone else" and reloads; 409 conflicts show the API's detail.
 
-Path helpers (`paths.ts`): `actorPaths.list`, `actorPaths.actor(id, tab?)`, `actorPaths.campaigns`,
-`actorPaths.campaign(id)`.
+Links (`src/app/paths.ts`): `paths.actors`, `paths.actor(id, tab?)`, `paths.campaigns`,
+`paths.campaign(id)`.
 
 ## Operations used
 
@@ -30,12 +30,12 @@ All ten: `listActors`, `getActor`, `updateActor`, `mergeActors`, `splitActor`, `
 `mock.ts` builds actors from `ctx.world` (sources, sessions, token trips) with documentation addresses
 and `.example` names. Campaign themes, roles and pauses follow the Rust rules loosely (one campaign per
 vulnerability, a pause after 3 days without activity); they are not a copy of the engine. The ATT&CK
-tactic and technique names in `attack.ts` come from the public Enterprise matrix; the contract carries
+tactic and technique names in `attackMatrixOf` (`src/investigation/AttackMatrix/`) come from the public Enterprise matrix; the contract carries
 technique ids only.
 
 ## Gaps
 
 - `ActorDetail.attack` has no tactic or name, so the matrix maps ids locally and puts unknown ids in
   an "Unmapped" column.
-- `ReasonDialog`, `useOperation` and `attackMatrixOf` are candidates for `src/components/` and
-  `src/lib/`.
+- `ReasonDialog` and `useOperation` now live in `src/components/`, `attackMatrixOf` in
+  `src/investigation/AttackMatrix/`.

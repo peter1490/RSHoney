@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { HOSTILE } from '@/api/mock';
 import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
-import { adminPaths } from './paths';
+import { paths } from '@/app/paths';
 
 const notifications = () => screen.getByRole('region', { name: 'Notifications' });
 
@@ -34,7 +34,7 @@ async function integrationNamed(runtime: TestRuntime, name: string) {
 describe('Retention', () => {
   it('saves a longer period with If-Match after a confirmation', async () => {
     const user = userEvent.setup();
-    renderApp({ path: adminPaths.retention, roles: ['admin'] });
+    renderApp({ path: paths.retention, roles: ['admin'] });
     await screen.findByRole('spinbutton', { name: /Packet captures and payloads/ });
     await setNumber(/Packet captures and payloads/, '60');
     await user.click(screen.getByRole('button', { name: 'Save retention' }));
@@ -50,7 +50,7 @@ describe('Retention', () => {
 
   it('warns that shortening deletes data, and routes a below-floor change to a second administrator', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: adminPaths.retention, roles: ['admin'] });
+    const { router } = renderApp({ path: paths.retention, roles: ['admin'] });
     await screen.findByRole('spinbutton', { name: /Packet captures and payloads/ });
     await setNumber(/Packet captures and payloads/, '20');
     expect(screen.getByText(/Below the documented floor/)).toBeInTheDocument();
@@ -74,7 +74,7 @@ describe('Retention', () => {
   it('reloads when the settings changed after they were loaded (412)', async () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['admin'] });
-    renderApp({ path: adminPaths.retention, runtime });
+    renderApp({ path: paths.retention, runtime });
     await screen.findByRole('spinbutton', { name: /Packet captures and payloads/ });
     const cur = await runtime.transport.call('getRetention');
     await runtime.transport.call('replaceRetention', {
@@ -100,7 +100,7 @@ describe('Retention', () => {
 describe('Admin changes', () => {
   it('lists changes with the status in the URL and hostile reasons as text', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: adminPaths.changes, roles: ['admin'] });
+    const { router } = renderApp({ path: paths.adminChanges, roles: ['admin'] });
     const grid = await screen.findByRole('grid', { name: 'Administrative changes' });
     await waitFor(() =>
       expect(within(grid).getByText(new RegExp('SIEM migration window'))).toBeInTheDocument(),
@@ -117,7 +117,7 @@ describe('Admin changes', () => {
       mine,
       (x) => x.change.kind === 'retention' && x.status === 'pending',
     );
-    const first = renderApp({ path: adminPaths.change(c.id), runtime: mine });
+    const first = renderApp({ path: paths.adminChange(c.id), runtime: mine });
     const decision = await screen.findByRole('group', { name: 'Decision' });
     const approve = within(decision).getByRole('button', { name: 'Approve' });
     expect(approve).toBeDisabled();
@@ -136,7 +136,7 @@ describe('Admin changes', () => {
 
     const user = userEvent.setup();
     const other = testRuntime({ roles: ['admin'], name: 'Ops Admin' });
-    renderApp({ path: adminPaths.change(c.id), runtime: other });
+    renderApp({ path: paths.adminChange(c.id), runtime: other });
     // The other runtime has its own mock world: the same seed gives the same change.
     const panel = await screen.findByRole('group', { name: 'Decision' });
     await user.click(within(panel).getByRole('button', { name: 'Approve' }));
@@ -168,7 +168,7 @@ describe('Admin changes', () => {
       runtime,
       (x) => x.change.kind === 'sso_settings' && x.status === 'approved',
     );
-    renderApp({ path: adminPaths.change(c.id), runtime });
+    renderApp({ path: paths.adminChange(c.id), runtime });
     expect(await screen.findByText(/The object changed since the request/)).toBeInTheDocument();
     const panel = screen.getByRole('group', { name: 'Decision' });
     await user.click(within(panel).getByRole('button', { name: 'Execute' }));
@@ -188,7 +188,7 @@ describe('Admin changes', () => {
 describe('Integrations', () => {
   it('lists integrations with the kind in the URL and hostile names as text', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: adminPaths.integrations, roles: ['admin'] });
+    const { router } = renderApp({ path: paths.integrations, roles: ['admin'] });
     const grid = await screen.findByRole('grid', { name: 'Integrations' });
     await waitFor(() => expect(within(grid).getByText('SIEM intake')).toBeInTheDocument());
     expect(within(grid).getByText(HOSTILE.markup)).toBeInTheDocument();
@@ -204,7 +204,7 @@ describe('Integrations', () => {
     const runtime = testRuntime({ roles: ['admin'] });
     const chat = await integrationNamed(runtime, 'SOC chat channel');
     const call = vi.spyOn(runtime.transport, 'call');
-    const { queryClient } = renderApp({ path: adminPaths.integration(chat.id), runtime });
+    const { queryClient } = renderApp({ path: paths.integration(chat.id), runtime });
     expect(await screen.findByRole('heading', { name: 'SOC chat channel' })).toBeInTheDocument();
     expect(screen.getByText(/^Set .* by dev-second\.admin$/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Edit' }));
@@ -230,7 +230,7 @@ describe('Integrations', () => {
 
   it('shows the field errors of a refused endpoint', async () => {
     const user = userEvent.setup();
-    renderApp({ path: adminPaths.integrations, roles: ['admin'] });
+    renderApp({ path: paths.integrations, roles: ['admin'] });
     await user.click(await screen.findByRole('button', { name: 'Add integration' }));
     const dialog = screen.getByRole('dialog', { name: 'Add an integration' });
     await user.type(within(dialog).getByRole('textbox', { name: /^Name/ }), 'Plain intake');
@@ -247,7 +247,7 @@ describe('Integrations', () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['admin'] });
     const siem = await integrationNamed(runtime, 'SIEM intake');
-    const { router } = renderApp({ path: adminPaths.integration(siem.id), runtime });
+    const { router } = renderApp({ path: paths.integration(siem.id), runtime });
     expect(await screen.findByText('Receives the audit log')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Edit' }));
     await user.click(screen.getByRole('checkbox', { name: 'Forward the audit log here' }));
@@ -265,7 +265,7 @@ describe('Integrations', () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['admin'] });
     const t = await integrationNamed(runtime, 'Ticketing');
-    renderApp({ path: adminPaths.integration(t.id), runtime });
+    renderApp({ path: paths.integration(t.id), runtime });
     expect(await screen.findByRole('heading', { name: 'Ticketing' })).toBeInTheDocument();
     await runtime.transport.call('replaceIntegration', {
       path: { id: t.id },
@@ -291,20 +291,20 @@ describe('Integrations', () => {
 
 describe('Single sign-on', () => {
   it('shows the settings read-only and says what is configured outside the console', async () => {
-    renderApp({ path: adminPaths.sso, roles: ['admin'] });
+    renderApp({ path: paths.sso, roles: ['admin'] });
     expect(await screen.findByText('https://login.soc.example/realms/soc')).toBeInTheDocument();
     const map = screen.getByRole('table', { name: 'Group to role mapping' });
     expect(within(map).getByText('soc-admins')).toBeInTheDocument();
     const note = screen.getByText(/Configured outside the console/);
     expect(within(note).getByRole('link', { name: 'Admin changes' })).toHaveAttribute(
       'href',
-      adminPaths.changes,
+      paths.adminChanges,
     );
     expect(screen.queryByRole('textbox')).toBeNull();
   });
 
   it('is gated for a role without administration', async () => {
-    renderApp({ path: adminPaths.sso, roles: ['auditor'] });
+    renderApp({ path: paths.sso, roles: ['auditor'] });
     expect(await screen.findByText('Not available with your roles')).toBeInTheDocument();
   });
 });

@@ -1,23 +1,24 @@
 import { useState } from 'react';
-import { isApiError } from '@/api';
+import { fieldErrorsOf, isApiError } from '@/api';
 import type { CaseItem, CaseView } from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import {
+  Banner,
   Button,
   Card,
+  describeError,
   EmptyState,
   Field,
   Select,
-  TextInput,
   Textarea,
-  describeError,
+  TextInput,
   useToast,
 } from '@/components';
 import { formatTimestamp } from '@/lib/format';
 import { useAddCaseItem } from '../data';
-import { ATTACHABLE_KINDS, type AttachableKind } from '../paths';
-import { Banner, ITEM_KIND_LABEL, ItemRef, fieldErrorsOf } from '../ui';
+import { ITEM_KIND_LABEL, ItemRef } from '../ui';
 import styles from '../cases.module.css';
+import { ATTACHABLE_KINDS, type AttachableKind } from '@/app/paths';
 
 const REF_HINT: Record<AttachableKind, string> = {
   alert: 'alr_…',

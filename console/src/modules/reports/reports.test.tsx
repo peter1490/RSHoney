@@ -5,9 +5,10 @@ import { discoverModuleMocks, HOSTILE } from '@/api/mock';
 import type { ReportView } from '@/api/schemas';
 import { renderApp, testRuntime, testWorld, type TestRuntime } from '@/test/utils';
 import { nextRun } from './mock';
-import { parseNewKind, parseSubject, reportPaths } from './paths';
 import { reportQuery } from './ReportsPage';
 import { cadenceText } from './ui';
+import { paths } from '@/app/paths';
+import { parseNewKind, parseSubject } from './catalog';
 
 /** Nothing attacker-controlled became markup, a script, a link target or a download. */
 function expectInert() {
@@ -43,11 +44,11 @@ afterEach(() => {
 
 describe('Report paths and helpers', () => {
   it('encodes paths and reads only well-formed prefill values', () => {
-    expect(reportPaths.report('rpt_a/b')).toBe('/reports/rpt_a%2Fb');
-    expect(reportPaths.newFor('vulnerability', 'CVE-2024-21762')).toBe(
+    expect(paths.report('rpt_a/b')).toBe('/reports/rpt_a%2Fb');
+    expect(paths.newReport('vulnerability', 'CVE-2024-21762')).toBe(
       '/reports?new=vulnerability&subject=CVE-2024-21762',
     );
-    expect(reportPaths.schedule('rsc_1')).toBe(
+    expect(paths.reportSchedule('rsc_1')).toBe(
       '/reports?tab=schedules&schedules.q=id%3A%22rsc_1%22',
     );
     expect(parseNewKind('actor')).toBe('actor');
@@ -139,7 +140,7 @@ describe('Producing a report', () => {
     vi.spyOn(URL, 'createObjectURL').mockImplementation(() => 'blob:mock');
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
     const vuln = worldVuln();
-    const { router } = renderApp({ path: reportPaths.newFor('vulnerability', vuln), runtime });
+    const { router } = renderApp({ path: paths.newReport('vulnerability', vuln), runtime });
     const dialog = await screen.findByRole('dialog', { name: 'Produce a report' });
     expect(within(dialog).getByLabelText('Kind')).toHaveValue('vulnerability');
     expect(within(dialog).getByLabelText('Subject')).toHaveValue(vuln);
@@ -184,7 +185,7 @@ describe('Producing a report', () => {
   it('shows a failed rendering with its reason', async () => {
     const runtime = testRuntime();
     const r = await pick(runtime, (x) => x.status.state === 'failed');
-    renderApp({ path: reportPaths.report(r.id), runtime });
+    renderApp({ path: paths.report(r.id), runtime });
     const rendering = await screen.findByLabelText('Rendering state');
     expect(rendering).toHaveTextContent('Failed');
     expect(rendering).toHaveTextContent('the in-memory renderer does not produce PDF');
@@ -194,16 +195,16 @@ describe('Producing a report', () => {
   it('links a scheduled report to its schedule and reports a missing one', async () => {
     const runtime = testRuntime();
     const r = await pick(runtime, (x) => x.schedule_id != null);
-    renderApp({ path: reportPaths.report(r.id), runtime });
+    renderApp({ path: paths.report(r.id), runtime });
     const details = await screen.findByLabelText('Report details');
     expect(within(details).getByRole('link', { name: r.schedule_id ?? '' })).toHaveAttribute(
       'href',
-      reportPaths.schedule(r.schedule_id ?? ''),
+      paths.reportSchedule(r.schedule_id ?? ''),
     );
   });
 
   it('shows not found for an unknown report', async () => {
-    renderApp({ path: reportPaths.report('rpt_00000000000000000000000000') });
+    renderApp({ path: paths.report('rpt_00000000000000000000000000') });
     expect((await screen.findAllByText(/no such report|not found/i)).length).toBeGreaterThan(0);
   });
 });

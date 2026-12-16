@@ -23,6 +23,7 @@ import {
   type ModuleMock,
 } from '@/api/mock/kit';
 import { HOSTILE } from '@/api/mock/hostile';
+import { labelledId } from '@/api/mock/world';
 import { ROLE_MATRIX } from '@/api/generated/meta';
 import type * as S from '@/api/schemas';
 import {
@@ -35,6 +36,15 @@ import {
   LICENCE_CATALOG,
 } from './catalog';
 import { APPROVAL_MAX_TTL_SECONDS, APPROVAL_TTL_SECONDS } from './approvalsMock';
+
+/** Identifiers of seeded records that other seeded records name (the audit history, SSO). */
+function seededIds(seed: number) {
+  return {
+    soarKey: labelledId(`${seed}:api-key:soar-enrichment`, 'key'),
+    intelGrant: labelledId(`${seed}:grant:intel-cleartext`, 'grt'),
+    ssoChange: labelledId(`${seed}:admin-change:sso-initial`, 'apv'),
+  };
+}
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -198,7 +208,8 @@ export function auditTrail(ctx: MockContext): AuditTrail {
     { id: 'dev-deception.lead', kind: 'user', name: 'Deception Lead', roles: ['deception'] },
     { id: 'dev-auditor.one', kind: 'user', name: 'Auditor One', roles: ['auditor'] },
   ];
-  const keyId = typedId(rng, 'key');
+  // The key and the grant the history names are seeded ones (`seededIds`), so they open.
+  const keyId = seededIds(ctx.seed).soarKey;
   const key: S.AuditActor = {
     id: keyId,
     kind: 'api_key',
@@ -256,7 +267,7 @@ export function auditTrail(ctx: MockContext): AuditTrail {
       actor: { id: 'dev-intel.analyst', kind: 'user', name: HOSTILE.markup, roles: ['intel'] },
       permission: 'credentials.cleartext',
       mode: 'named_grant',
-      grant: typedId(rng, 'grt'),
+      grant: seededIds(ctx.seed).intelGrant,
       object: { kind: 'credential', id: typedId(rng, 'crd') },
       detail: { principal: HOSTILE.sqlInjection, user_agent: HOSTILE.crlf },
       source: '203.0.113.77',
@@ -480,20 +491,25 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
     revision,
     etag: etagFor(value.id, revision),
   });
-  const seedKey = (k: Omit<KeyRec, 'id'>, revision = 1) => {
-    const id = typedId(rng, 'key');
+  const ids = seededIds(ctx.seed);
+  const seedKey = (k: Omit<KeyRec, 'id'>, revision = 1, given?: string) => {
+    const id = given ?? typedId(rng, 'key');
     keys.set(id, { value: { ...k, id }, revision });
   };
-  seedKey({
-    name: 'soar-enrichment',
-    description: 'SOAR playbook: session lookup',
-    roles: ['viewer'],
-    owner: 'dev-soc.lead',
-    created_at: iso(now - 40 * DAY),
-    expires_at: iso(now + 140 * DAY),
-    last_used_at: iso(now - 12 * MINUTE),
-    last_used_from: '198.51.100.40',
-  });
+  seedKey(
+    {
+      name: 'soar-enrichment',
+      description: 'SOAR playbook: session lookup',
+      roles: ['viewer'],
+      owner: 'dev-soc.lead',
+      created_at: iso(now - 40 * DAY),
+      expires_at: iso(now + 140 * DAY),
+      last_used_at: iso(now - 12 * MINUTE),
+      last_used_from: '198.51.100.40',
+    },
+    1,
+    ids.soarKey,
+  );
   seedKey({
     name: 'siem-pull',
     description: 'SIEM pulls alerts every minute',
@@ -565,18 +581,22 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
     revision,
     etag: etagFor(value.id, revision),
   });
-  const seedGrant = (g: Omit<GrantRec, 'id'>, revision = 1) => {
-    const id = typedId(rng, 'grt');
+  const seedGrant = (g: Omit<GrantRec, 'id'>, revision = 1, given?: string) => {
+    const id = given ?? typedId(rng, 'grt');
     grants.set(id, { value: { ...g, id }, revision });
   };
-  seedGrant({
-    principal: 'user:dev-intel.analyst',
-    permission: 'credentials.cleartext',
-    reason: 'CASE-212: check reuse of the leaked VPN password',
-    created_by: 'dev-soc.lead',
-    created_at: iso(now - 2 * HOUR),
-    expires_at: iso(now + 6 * HOUR),
-  });
+  seedGrant(
+    {
+      principal: 'user:dev-intel.analyst',
+      permission: 'credentials.cleartext',
+      reason: 'CASE-212: check reuse of the leaked VPN password',
+      created_by: 'dev-soc.lead',
+      created_at: iso(now - 2 * HOUR),
+      expires_at: iso(now + 6 * HOUR),
+    },
+    1,
+    ids.intelGrant,
+  );
   seedGrant({
     principal: 'user:dev-second.admin',
     permission: 'credentials.cleartext',
@@ -788,7 +808,8 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
       },
       updated_at: iso(now - 45 * DAY),
       updated_by: 'dev-second.admin',
-      approval: typedId(rng, 'apv'),
+      // The executed change request that set these settings (seeded below).
+      approval: ids.ssoChange,
     },
     revision: 1,
   };
@@ -863,8 +884,9 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
     status: S.ApprovalStatus,
     extra: Partial<ChangeRec> = {},
     staleBy = 0,
+    given?: string,
   ) => {
-    const id = typedId(rng, 'apv');
+    const id = given ?? typedId(rng, 'apv');
     changes.set(id, {
       value: {
         id,
@@ -881,6 +903,22 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
     });
   };
   const siemId = [...integrations.values()].find((i) => i.kind === 'siem')?.id ?? '';
+  // The change that set the current single sign-on settings (the settings name it).
+  seedChange(
+    { kind: 'sso_settings', settings: sso.value.settings },
+    'Initial single sign-on configuration',
+    'dev-second.admin',
+    45 * DAY + 2 * HOUR,
+    'executed',
+    {
+      decided_by: 'dev-soc.lead',
+      decided_at: iso(now - 45 * DAY - HOUR),
+      executed_by: 'dev-second.admin',
+      executed_at: sso.value.updated_at,
+    },
+    1,
+    ids.ssoChange,
+  );
   seedChange(
     { kind: 'retention', settings: { ...DEFAULT_RETENTION, captures_days: 14 } },
     'Privacy review: keep packet captures two weeks only',

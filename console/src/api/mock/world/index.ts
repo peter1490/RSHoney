@@ -31,11 +31,25 @@ import {
   SHELL_SCRIPTS,
   SSH_CLIENTS,
   STAGE_WEIGHTS,
+  TOKEN_KINDS,
   TOOLS,
   USER_AGENTS,
   type ProductDef,
   type VulnDef,
 } from './catalog';
+import {
+  artifactDigest,
+  artifactIndexOf,
+  buildSharedRecords,
+  personaIdOfDecoy,
+  type MockAlert,
+  type MockApproval,
+  type MockArtifact,
+  type MockCase,
+  type MockKillSwitch,
+  type MockPersona,
+  type MockProfileVersion,
+} from './shared';
 import {
   buildPcap,
   htmlPage,
@@ -46,6 +60,27 @@ import {
 } from './wire';
 
 export { EXPOSURE_ASSETS, PRODUCTS, PRODUCT_BY_KEY } from './catalog';
+export {
+  ARTIFACT_COUNT,
+  CASE_COUNT,
+  HOSTILE_ARTIFACT_INDEX,
+  PROFILE_SIGNING_KEY,
+  SPARE_PERSONAS,
+  artifactDigest,
+  artifactIndexOf,
+  labelledId,
+  personaIdOfDecoy,
+  productPacks,
+  type MockAlert,
+  type MockApproval,
+  type MockArtifact,
+  type MockBundle,
+  type MockCase,
+  type MockKillSwitch,
+  type MockPersona,
+  type MockProfileVersion,
+  type SharedRecords,
+} from './shared';
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -97,7 +132,10 @@ export interface MockDecoy {
   id: string;
   host: string;
   ip: string;
+  /** Organisation the decoy presents (its persona's organisation name). */
   persona: string;
+  /** The persona the decoy presents (`World.personas`). */
+  personaId: string;
   profile: string;
   productKey: string;
   product: string;
@@ -147,9 +185,14 @@ export interface SessionMaterial {
 export interface MockTokenTrip {
   id: string;
   at: number;
+  /** The honeytoken that tripped (one honeytoken per trip; the honeytokens mock owns it). */
   tokenId: string;
+  /** Kind of that honeytoken. */
+  kind: S.HoneytokenKind;
   decoyId: string;
   sourceIp: string;
+  /** The alert the trip raised (`World.alerts`), for every fourth trip. */
+  alertId: string | null;
 }
 
 export interface MockNovelty {
@@ -175,7 +218,19 @@ export interface World {
   readonly novelty: readonly MockNovelty[];
   /** First time each vulnerability was seen in the sessions, epoch ms. */
   readonly firstSeen: ReadonlyMap<string, number>;
+  /**
+   * Records more than one module shows (`./shared.ts`): one persona per decoy plus spare ones,
+   * profile versions, captured files, alerts, cases, kill switches and the approvals naming them.
+   */
+  readonly personas: readonly MockPersona[];
+  readonly profileVersions: readonly MockProfileVersion[];
+  readonly artifacts: readonly MockArtifact[];
+  readonly alerts: readonly MockAlert[];
+  readonly cases: readonly MockCase[];
+  readonly killSwitches: readonly MockKillSwitch[];
+  readonly approvals: readonly MockApproval[];
   session(id: string): MockSession | undefined;
+  persona(id: string): MockPersona | undefined;
   decoy(id: string): MockDecoy | undefined;
   actor(id: string): MockActor | undefined;
   /** Transactions, replay frames and evidence links of a session (cached). */
@@ -568,11 +623,13 @@ export function createWorld(options: WorldOptions): World {
         : org.branded
           ? 'external_branded'
           : 'external_unattributed';
+      const id = typedId(r, 'dcy');
       decoys.push({
-        id: typedId(r, 'dcy'),
+        id,
         host: `${product.key}-${n + 1}.${org.domain}`,
         ip: internal ? docIpv4(r, 1, 200, 254) : docIpv4(r, 2),
         persona: org.name,
+        personaId: personaIdOfDecoy(id),
         profile: product.profile,
         productKey: product.key,
         product: product.product,
@@ -742,10 +799,16 @@ export function createWorld(options: WorldOptions): World {
       id: typedId(r, 'trp'),
       at: now - Math.floor(WORLD_SPAN_MS * r.next()),
       tokenId: typedId(r.fork('token'), 'tok'),
+      kind: 'credential' as S.HoneytokenKind,
       decoyId: r.pick(decoys).id,
       sourceIp: attackerIp(r),
+      alertId: null as string | null,
     };
   }).sort((a, b) => b.at - a.at);
+  // Kinds by position in time order, as the honeytokens mock shows them.
+  tokenTrips.forEach((t, i) => {
+    t.kind = TOKEN_KINDS[i % TOKEN_KINDS.length] ?? 'credential';
+  });
 
   const TEMPLATES = [
     'POST /api/<*>/exec?cmd=<*>',
@@ -952,10 +1015,11 @@ export function createWorld(options: WorldOptions): World {
           header_order: ['Host', 'User-Agent', ...step.headers.map(([n]) => n)].join(','),
         };
         if (step.fileName) {
+          // The file is one of the world's artifacts (`World.artifacts`), named by its label.
           event.file = {
             name: step.fileName,
             size: utf8(step.body).length,
-            hash: { sha256: sha256Hex(utf8(step.body)) },
+            hash: { sha256: artifactDigest(seed, artifactIndexOf(id, step.fileName)) },
           };
         }
         record.request_sha256 = frame(reqBytes, 'http', 'client_to_server', at, txn);
@@ -1060,6 +1124,18 @@ export function createWorld(options: WorldOptions): World {
     return { material: { detail, frames }, pcap };
   }
 
+  const hostileSessionIds = drafts.filter((d) => d.hostile).map((d) => d.id);
+  const shared = buildSharedRecords({
+    seed,
+    now,
+    decoys,
+    sessions,
+    hostileSessionIds,
+    tokenTrips,
+    hostOf: (id) => decoys.find((d) => d.id === id)?.host ?? 'a decoy',
+  });
+  const personaById = new Map(shared.personas.map((p) => [p.id, p]));
+
   return {
     seed,
     now,
@@ -1067,11 +1143,13 @@ export function createWorld(options: WorldOptions): World {
     decoys,
     actors,
     sessions,
-    hostileSessionIds: drafts.filter((d) => d.hostile).map((d) => d.id),
+    hostileSessionIds,
     tokenTrips,
     novelty,
     firstSeen,
+    ...shared,
     session: (id) => byId.get(id),
+    persona: (id) => personaById.get(id),
     decoy: (id) => decoys.find((d) => d.id === id),
     actor: (id) => actors.find((a) => a.id === id),
     material(id) {

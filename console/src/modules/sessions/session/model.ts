@@ -81,28 +81,8 @@ export function exposureOf(detail: SessionDetail): ExposureClass | null {
   return null;
 }
 
-export interface FramePair {
-  request: Uint8Array | null;
-  response: Uint8Array | null;
-  truncated: boolean;
-}
-
 function decode(frame: ReplayFrame): Uint8Array {
   return fromBase64(frame.data_b64) ?? new Uint8Array();
-}
-
-/** HTTP frames grouped by transaction: request (client → decoy) and response bytes. */
-export function httpFramesByTransaction(frames: readonly ReplayFrame[]): Map<string, FramePair> {
-  const out = new Map<string, FramePair>();
-  for (const f of frames) {
-    if (f.kind !== 'http' || !f.transaction) continue;
-    const pair = out.get(f.transaction) ?? { request: null, response: null, truncated: false };
-    if (f.direction === 'client_to_server') pair.request ??= decode(f);
-    else pair.response ??= decode(f);
-    pair.truncated ||= f.truncated;
-    out.set(f.transaction, pair);
-  }
-  return out;
 }
 
 /** Terminal frames as a replayable stream (`i` typed by the client, `o` shown by the decoy). */

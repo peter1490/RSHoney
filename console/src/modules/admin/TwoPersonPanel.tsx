@@ -3,8 +3,8 @@ import { useState } from 'react';
 import { isApiError } from '@/api';
 import type { ApprovalStatus } from '@/api/schemas';
 import type { Decision } from '@/auth';
-import { Button, Field, Textarea, describeError, useToast } from '@/components';
-import { APPROVAL_STATUS_LABEL, ConfirmDialog, styles } from './ui';
+import { Button, ConfirmDialog, describeError, Field, Textarea, useToast } from '@/components';
+import { APPROVAL_STATUS_LABEL, styles } from './ui';
 
 export interface TwoPersonRequest {
   requested_by: string;
@@ -173,7 +173,7 @@ export function TwoPersonPanel({
           title="Approve this change?"
           description={`As the second person, you allow: ${what}. The requester or you then execute it before it expires.`}
           confirmLabel="Approve"
-          danger={false}
+          tone="primary"
           onClose={() => setOpen(null)}
           onConfirm={() =>
             void run('Approval', 'Approved', () => actions.approve(comment.trim() || undefined))
@@ -194,7 +194,7 @@ export function TwoPersonPanel({
           title="Reject this change?"
           description={`The request to ${what} ends here. The requester sees your reason.`}
           confirmLabel="Reject"
-          reasonLabel="Reason (recorded in the audit log)"
+          reason={{ label: 'Reason (recorded in the audit log)' }}
           onClose={() => setOpen(null)}
           onConfirm={(reason) => void run('Rejection', 'Rejected', () => actions.reject(reason))}
         />

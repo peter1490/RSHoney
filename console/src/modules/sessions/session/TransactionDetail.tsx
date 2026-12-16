@@ -1,11 +1,16 @@
 import { useMemo } from 'react';
 import type { SessionDetail } from '@/api/schemas';
 import { ErrorState, FidelityBadge, ResponseSourceBadge, Skeleton, StageBadge } from '@/components';
-import { HttpExchangeView, RawBytesViewer, type HttpView } from '@/investigation';
+import {
+  HttpExchangeView,
+  RawBytesViewer,
+  httpFramesByTransaction,
+  type HttpView,
+} from '@/investigation';
 import { formatTimestamp } from '@/lib/format';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { useSessionReplay } from '../data';
-import { httpFramesByTransaction, type TxView } from './model';
+import type { TxView } from './model';
 import styles from './session.module.css';
 
 /**

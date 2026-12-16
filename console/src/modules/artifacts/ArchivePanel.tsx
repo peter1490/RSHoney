@@ -2,11 +2,19 @@ import { Download, PackageOpen } from 'lucide-react';
 import { useState } from 'react';
 import type { ArchiveJob, ArtifactWithAnalysis } from '@/api/schemas';
 import { usePermission } from '@/auth';
-import { Button, Card, Checkbox, Field, TextInput, describeError, useToast } from '@/components';
+import {
+  Button,
+  Card,
+  Checkbox,
+  describeError,
+  Field,
+  ReasonDialog,
+  TextInput,
+  useOperation,
+  useToast,
+} from '@/components';
 import { formatBytes } from '@/lib/bytes';
 import { formatTimestamp } from '@/lib/format';
-import { ReasonDialog } from '../actors/ReasonDialog';
-import { useOperation } from '../actors/useOperation';
 import { useArchiveDownload, useCreateArchive } from './data';
 import styles from './artifacts.module.css';
 

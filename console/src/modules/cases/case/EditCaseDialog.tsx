@@ -1,21 +1,22 @@
 import { useState } from 'react';
 import type { CaseStatus, CaseView, Severity, UpdateCase } from '@/api/schemas';
-import { isApiError } from '@/api';
+import { fieldErrorsOf, isApiError } from '@/api';
 import {
+  Banner,
   Button,
+  describeError,
   Dialog,
   Field,
   Select,
-  TextInput,
   Textarea,
-  describeError,
+  TextInput,
   useToast,
 } from '@/components';
 import { SEVERITIES, SEVERITY_LABEL } from '@/domain/vocab';
 import { CASE_STATUSES } from '../catalog';
 import { useUpdateCase } from '../data';
 import { parseTags } from '../NewCaseDialog';
-import { Banner, STATUS_LABEL, fieldErrorsOf } from '../ui';
+import { STATUS_LABEL } from '../ui';
 import styles from '../cases.module.css';
 
 /** The fields that differ from the case as read (the API rejects a change that changes nothing). */

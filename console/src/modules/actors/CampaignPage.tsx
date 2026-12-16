@@ -15,8 +15,8 @@ import { DataTable, EntityLink, type ColumnDef } from '@/investigation';
 import { formatDuration, formatInt, formatTimestamp } from '@/lib/format';
 import { THEME_LABEL } from './CampaignsPage';
 import { useCampaign } from './data';
-import { actorPaths } from './paths';
 import styles from './actors.module.css';
+import { paths } from '@/app/paths';
 
 const ROLE_LABEL = {
   participant: 'Participant',
@@ -89,7 +89,7 @@ export function CampaignPage() {
   const { search } = useLocation();
   const q = useCampaign(id);
   const crumbs = [
-    { label: 'Campaigns', to: withGlobalParams(actorPaths.campaigns, search) },
+    { label: 'Campaigns', to: withGlobalParams(paths.campaigns, search) },
     { label: id },
   ];
   if (q.isPending)

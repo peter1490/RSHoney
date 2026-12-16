@@ -3,7 +3,7 @@
  *
  * In-memory fleet store of the mock, seeded deterministically from the shared world: one decoy
  * per world decoy (same identifiers, addresses, profiles and exposure, so sessions and the
- * overview link here), one persona per decoy plus spare personas, the world's sensors, farm
+ * overview link here), the world's personas (one per decoy plus spare ones), its sensors, farm
  * nodes, twin pools, profile versions, node credentials, kill switches and campaign templates.
  * Product names come from the world's catalogue; OS names and versions are labels derived from
  * the profile reference and marked illustrative, never banners written from memory.
@@ -14,7 +14,7 @@
 
 import { etagFor, fakeSha256, iso, typedId, type MockContext } from '@/api/mock/kit';
 import { HOSTILE } from '@/api/mock/hostile';
-import { PRODUCT_BY_KEY } from '@/api/mock/world';
+import { PRODUCT_BY_KEY, type MockPersona } from '@/api/mock/world';
 import type * as S from '@/api/schemas';
 import type { Rng } from '@/lib/random';
 import { isDeployedState, isExposedState, isInternetFacing } from './vocab';
@@ -132,12 +132,6 @@ const OS_FAMILY: Record<string, string> = {
   smb: 'windows',
 };
 
-const ORG_SLUG = (name: string) =>
-  name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/(^-|-$)/g, '');
-
 const TIMEZONES = ['Europe/Paris', 'Europe/Berlin', 'America/New_York', 'Asia/Singapore'];
 
 function base64(bytes: Uint8Array): string {
@@ -164,22 +158,16 @@ function surfacesOf(productKey: string, host: string): S.Surface[] {
   return out;
 }
 
-function personaFor(
-  r: Rng,
-  slug: string,
-  host: string,
-  ip: string | null,
-  profile: string,
-  productKey: string,
-  org: { name: string; slug: string },
-  now: number,
-): S.Persona {
+/** The fleet's record of a world persona (`World.personas`): identity from the world, the rest drawn. */
+function personaFor(r: Rng, p: MockPersona, ip: string | null, now: number): S.Persona {
+  const { host, profile, productKey } = p;
+  const org = { name: p.organisation, slug: p.worldSlug };
   const [hostname = 'host', ...rest] = host.split('.');
   const product = PRODUCT_BY_KEY.get(productKey);
   const install = now - r.int(200, 900) * DAY;
   return {
-    id: typedId(r, 'prs'),
-    persona: slug,
+    id: p.id,
+    persona: p.name,
     host: { hostname, dns_domain: rest.join('.') || null, fqdn: host },
     os: {
       family: OS_FAMILY[productKey] ?? 'linux',
@@ -320,56 +308,30 @@ export function createFleetStore(ctx: MockContext): FleetStore {
   ];
   for (const p of pools) store.twinPools.put(p.name, p, lead, seedAt(30));
 
-  // Profile versions: each world product's profile on `fleet`, plus one canary, one development
-  // and one withdrawn version (suffixes mark them as illustrative builds of the same profile).
-  const profiles = [...new Set(world.decoys.map((d) => d.profile))];
-  for (const p of profiles)
+  // Profile versions: the world's versions registered for deployment (`World.profileVersions`,
+  // which the profile studio shows with their registry records).
+  for (const v of world.profileVersions) {
+    if (v.channel === null) continue;
     store.versions.put(
-      p,
+      v.key,
       {
-        profile: p,
-        bundle_sha256: fakeSha256(`bundle:${p}`),
-        channel: 'fleet',
-        signed_by: 'profile-release-key-1',
-        notes: 'Illustrative profile version (mock data).',
+        profile: v.key,
+        bundle_sha256: v.bundleSha256,
+        channel: v.channel,
+        signed_by: v.channel === 'development' ? null : v.signedBy,
+        notes: v.notes ?? `Illustrative ${v.channel} build (mock data).`,
       },
       lead,
-      seedAt(60),
+      seedAt(v.ageDays),
     );
-  const extra: [string, S.ReleaseChannel][] = [
-    ['fortinet-fortigate@7.2.4+r2', 'canary'],
-    ['openssh@8.9p1+lab1', 'development'],
-    ['cisco-asa@9.16.4+r0', 'withdrawn'],
-  ];
-  for (const [p, channel] of extra)
-    store.versions.put(
-      p,
-      {
-        profile: p,
-        bundle_sha256: fakeSha256(`bundle:${p}`),
-        channel,
-        signed_by: channel === 'development' ? null : 'profile-release-key-1',
-        notes: `Illustrative ${channel} build (mock data).`,
-      },
-      lead,
-      seedAt(10),
-    );
+  }
 
   // Personas and decoys from the world.
-  const orgOf = (name: string) => ({ name, slug: ORG_SLUG(name) });
   world.decoys.forEach((d, i) => {
     const r = root.fork(`decoy${i}`);
-    const org = orgOf(d.persona);
-    const persona = personaFor(
-      r,
-      `${org.slug}-${d.host.split('.')[0] ?? i}`,
-      d.host,
-      addressOf.get(d.id) ?? d.ip,
-      d.profile,
-      d.productKey,
-      org,
-      now,
-    );
+    const shared = world.persona(d.personaId);
+    if (!shared) return;
+    const persona = personaFor(r, shared, addressOf.get(d.id) ?? d.ip, now);
     const pid = persona.id ?? '';
     store.personas.put(pid, persona, lead, seedAt(50));
     const product = PRODUCT_BY_KEY.get(d.productKey);
@@ -428,27 +390,17 @@ export function createFleetStore(ctx: MockContext): FleetStore {
 
   // Spare personas (rotation and campaign templates), the first one carrying hostile facts and
   // an inconsistent boot time, so the consistency checker has something to report.
-  const spareOrgs = [...new Set(world.decoys.map((d) => d.persona))];
-  for (let n = 0; n < 15; n++) {
-    const r = root.fork(`spare${n}`);
-    const org = orgOf(spareOrgs[n % spareOrgs.length] ?? 'Example Org');
-    const host = `vpn-${n + 1}.${org.slug}.example`;
-    const p = personaFor(
-      r,
-      `${org.slug}-spare-${n + 1}`,
-      host,
-      null,
-      'fortinet-fortigate@7.2.4',
-      'fortigate',
-      org,
-      now,
-    );
-    if (n === 0) {
-      p.facts = { note: HOSTILE.markup, path: HOSTILE.traversal, template: HOSTILE.template };
-      p.last_boot = iso(Date.parse(p.install_date) - DAY);
-    }
-    store.personas.put(p.id ?? '', p, lead, seedAt(15));
-  }
+  world.personas
+    .filter((p) => p.decoyId === null)
+    .forEach((shared, n) => {
+      const r = root.fork(`spare${n}`);
+      const p = personaFor(r, shared, null, now);
+      if (n === 0) {
+        p.facts = { note: HOSTILE.markup, path: HOSTILE.traversal, template: HOSTILE.template };
+        p.last_boot = iso(Date.parse(p.install_date) - DAY);
+      }
+      store.personas.put(p.id ?? '', p, lead, seedAt(15));
+    });
   const spare = store.personas.values().filter((p) => p.spec.persona.includes('-spare-'));
 
   // A draft with hostile strings in its name and labels, and a retired decoy.
@@ -541,10 +493,13 @@ export function createFleetStore(ctx: MockContext): FleetStore {
   addCredential({ kind: 'farm_node', name: 'farm-1' }, true);
 
   // Kill switches: one engaged on a paused decoy, one released.
+  // Their identifiers and the approval of the release come from the world
+  // (`World.killSwitches`), so the approvals inbox names the same kill switches.
   const ksRng = root.fork('kill-switches');
+  const [engagedSeed, releasedSeed] = world.killSwitches;
   const paused = store.decoys.values().find((v) => v.spec.lifecycle === 'paused');
-  if (paused) {
-    const id = typedId(ksRng, 'ksw');
+  if (paused && engagedSeed) {
+    const id = engagedSeed.id;
     store.killSwitches.set(id, {
       id,
       scope: 'decoy',
@@ -556,7 +511,7 @@ export function createFleetStore(ctx: MockContext): FleetStore {
       affected: [`decoy:${paused.id}`],
     });
   }
-  const releasedId = typedId(ksRng, 'ksw');
+  const releasedId = releasedSeed?.id ?? typedId(ksRng, 'ksw');
   const lastGroup = groups[groups.length - 1] ?? 'eu-west';
   store.killSwitches.set(releasedId, {
     id: releasedId,
@@ -568,7 +523,7 @@ export function createFleetStore(ctx: MockContext): FleetStore {
     engaged_at: iso(seedAt(9)),
     released_by: 'dev-admin',
     released_at: iso(seedAt(8)),
-    release_approval: typedId(ksRng, 'apv'),
+    release_approval: releasedSeed?.releaseApproval ?? null,
     affected: store.decoys
       .values()
       .filter((v) => v.spec.sensor_group === lastGroup)

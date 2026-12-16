@@ -5,20 +5,21 @@ import { isApiError } from '@/api';
 import type { CaseView } from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import {
+  Banner,
   Button,
   Card,
   CopyButton,
+  describeError,
   ErrorState,
   Page,
   PageHeader,
   SeverityBadge,
   Skeleton,
   SkeletonText,
+  type TabItem,
   TabPanel,
   Tabs,
-  describeError,
   useToast,
-  type TabItem,
 } from '@/components';
 import { formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
@@ -28,9 +29,9 @@ import { EvidencePanel, exportsOf } from './case/EvidencePanel';
 import { ItemsPanel, addBlocked } from './case/ItemsPanel';
 import { TimelinePanel } from './case/TimelinePanel';
 import { useAddCaseItem, useCase } from './data';
-import { casePaths, parseAttach, type AttachTarget } from './paths';
-import { Banner, ITEM_KIND_LABEL, StatusBadge } from './ui';
+import { ITEM_KIND_LABEL, StatusBadge } from './ui';
 import styles from './cases.module.css';
+import { paths, parseAttach, type AttachTarget } from '@/app/paths';
 
 type CaseTab = 'items' | 'timeline' | 'evidence';
 
@@ -182,7 +183,7 @@ export function CasePage() {
       <Page>
         <PageHeader
           title={`Case ${id}`}
-          breadcrumbs={[{ label: 'Cases', to: casePaths.list }, { label: id }]}
+          breadcrumbs={[{ label: 'Cases', to: paths.cases }, { label: id }]}
         />
         <ErrorState error={q.error} onRetry={() => void q.refetch()} />
       </Page>
@@ -201,7 +202,7 @@ export function CasePage() {
   return (
     <Page>
       <PageHeader
-        breadcrumbs={[{ label: 'Cases', to: casePaths.list }, { label: c.id }]}
+        breadcrumbs={[{ label: 'Cases', to: paths.cases }, { label: c.id }]}
         title={<span className={styles.title}>{c.title}</span>}
         meta={
           <span className={styles.headerMeta}>
@@ -282,7 +283,7 @@ export function CasePage() {
           onClose={() => setDialog(null)}
           onStarted={(x) => {
             setDialog(null);
-            navigate(casePaths.evidenceExport(c.id, x));
+            navigate(paths.caseEvidenceExport(c.id, x));
           }}
         />
       )}

@@ -7,7 +7,7 @@ import type { DisclosureView, FeedView } from '@/api/schemas';
 import { renderApp, testRuntime, testWorld, type TestRuntime } from '@/test/utils';
 import { evidenceOf, parseLines, parseSessionList } from './AddEntriesDialog';
 import { canonical } from './guard';
-import { parsePushed, parseSessions, sharingPaths } from './paths';
+import { paths, parsePushed, parseSessions } from '@/app/paths';
 
 /** Nothing attacker-controlled became markup, a script, a link target or a download. */
 function expectInert() {
@@ -73,7 +73,7 @@ afterEach(() => {
 describe('Sharing paths and parsing', () => {
   it('builds and reads push links, keeping only well-formed values', () => {
     const sid = attackerSession().id;
-    const link = sharingPaths.publish(
+    const link = paths.publishIndicators(
       [{ kind: 'url', value: 'http://203.0.113.9/a?b=c&d' }],
       [sid],
     );
@@ -87,8 +87,8 @@ describe('Sharing paths and parsing', () => {
     bad.append('session', HOSTILE.scriptUrl);
     expect(parsePushed(bad)).toEqual([]);
     expect(parseSessions(bad)).toEqual([]);
-    expect(sharingPaths.feed('fed_a/b')).toBe('/sharing/feeds/fed_a%2Fb');
-    expect(sharingPaths.newDisclosure({ novelty: 'nov_1', sessions: [sid] })).toBe(
+    expect(paths.feed('fed_a/b')).toBe('/sharing/feeds/fed_a%2Fb');
+    expect(paths.newDisclosure({ novelty: 'nov_1', sessions: [sid] })).toBe(
       `/sharing?tab=disclosures&new=1&novelty=nov_1&session=${sid}`,
     );
   });
@@ -156,7 +156,7 @@ describe('Feeds', () => {
   it('renders a hostile feed description as text', async () => {
     const runtime = testRuntime();
     const f = await feedNamed(runtime, 'Proxy block list');
-    renderApp({ path: sharingPaths.feed(f.id), runtime });
+    renderApp({ path: paths.feed(f.id), runtime });
     await screen.findByRole('heading', { level: 1, name: 'Proxy block list' });
     expect(screen.getByText(`Payload hosts fetched by attackers. ${HOSTILE.markup}`)).toBeVisible();
     await screen.findByRole('grid', { name: 'Feed entries' });
@@ -242,7 +242,7 @@ describe('Feeds', () => {
     const runtime = testRuntime();
     const f = await feedNamed(runtime, 'CTI partner exchange');
     const call = vi.spyOn(runtime.transport, 'call');
-    renderApp({ path: sharingPaths.feed(f.id), runtime });
+    renderApp({ path: paths.feed(f.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Approve' }));
     const dialog = await screen.findByRole('dialog', {
       name: 'Approve publishing this feed outside?',
@@ -269,7 +269,7 @@ describe('Feeds', () => {
     const user = userEvent.setup();
     const runtime = testRuntime();
     const f = await feedNamed(runtime, 'CTI partner exchange');
-    renderApp({ path: sharingPaths.feed(f.id), runtime });
+    renderApp({ path: paths.feed(f.id), runtime });
     const approve = await screen.findByRole('button', { name: 'Approve' });
     await runtime.transport.call('decideFeedPublication', {
       path: { id: f.id },
@@ -290,7 +290,7 @@ describe('Adding entries', () => {
     const user = userEvent.setup();
     const attacker = attackerSession();
     const scanner = ALLOW_LISTED;
-    const link = sharingPaths.publish(
+    const link = paths.publishIndicators(
       [
         { kind: 'address', value: attacker.ip },
         { kind: 'address', value: scanner },
@@ -334,7 +334,7 @@ describe('Adding entries', () => {
     const user = userEvent.setup();
     const runtime = testRuntime();
     const f = await feedNamed(runtime, 'Firewall block list');
-    renderApp({ path: sharingPaths.feed(f.id), runtime });
+    renderApp({ path: paths.feed(f.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Add entries' }));
     const dialog = await screen.findByRole('dialog', { name: /Add entries to/ });
     await user.type(within(dialog).getByLabelText('Indicators'), freeIp());
@@ -351,7 +351,7 @@ describe('Adding entries', () => {
   it('disables adding entries to a rejected feed, with the reason', async () => {
     const runtime = testRuntime();
     const f = await feedNamed(runtime, 'Regional CERT feed');
-    renderApp({ path: sharingPaths.feed(f.id), runtime });
+    renderApp({ path: paths.feed(f.id), runtime });
     const button = await screen.findByRole('button', { name: 'Add entries' });
     expect(button).toBeDisabled();
     expect(button.getAttribute('title')).toMatch(/rejected/);
@@ -406,7 +406,7 @@ describe('Disclosures (W7)', () => {
     const nov = world.novelty[0]?.id ?? '';
     const sid = attackerSession().id;
     const { router } = renderApp({
-      path: sharingPaths.newDisclosure({ novelty: nov, sessions: [sid] }),
+      path: paths.newDisclosure({ novelty: nov, sessions: [sid] }),
       roles: ['intel'],
     });
     const dialog = await screen.findByRole('dialog', { name: 'Build a disclosure package' });
@@ -453,7 +453,7 @@ describe('Disclosures (W7)', () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['intel'] });
     const d = await disclosure(runtime, (x) => x.effective_state === 'pending_approval');
-    renderApp({ path: sharingPaths.disclosure(d.id), runtime });
+    renderApp({ path: paths.disclosure(d.id), runtime });
     await user.click(await screen.findByRole('button', { name: 'Reject' }));
     const dialog = await screen.findByRole('dialog', { name: 'Reject this disclosure?' });
     await user.type(within(dialog).getByLabelText(/Comment/), 'Needs a second lab run.');
@@ -472,7 +472,7 @@ describe('Disclosures (W7)', () => {
     const fetchFile = vi.spyOn(runtime.transport, 'fetchFile');
     vi.spyOn(URL, 'createObjectURL').mockImplementation(() => 'blob:mock');
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
-    renderApp({ path: sharingPaths.disclosure(d.id), runtime });
+    renderApp({ path: paths.disclosure(d.id), runtime });
     expect(
       await screen.findByRole('heading', {
         level: 1,

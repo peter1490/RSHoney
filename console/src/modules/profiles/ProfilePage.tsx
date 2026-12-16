@@ -1,11 +1,10 @@
 import { Link, useParams } from 'react-router';
-import { paths } from '@/app/paths';
+import { paths, type ProfileTab } from '@/app/paths';
 import { Badge, ErrorState, Page, PageHeader, SkeletonText, TabPanel, Tabs } from '@/components';
 import { formatInt } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { anyOf, useProfileSummary, useScorecard } from './data';
 import { DiffTab } from './DiffTab';
-import { profilePaths, type ProfileTab } from './paths';
 import { ReleaseTab } from './ReleaseTab';
 import { ScorecardTab } from './ScorecardTab';
 import { VulnPacksTab } from './VulnPacksTab';
@@ -68,7 +67,7 @@ export function ProfilePage() {
         }
         actions={
           profile ? (
-            <Link to={profilePaths.misses(misses)}>
+            <Link to={paths.profileMisses(misses)}>
               {formatInt(profile.open_misses)} open misses
             </Link>
           ) : null

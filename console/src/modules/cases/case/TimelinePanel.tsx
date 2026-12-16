@@ -1,7 +1,7 @@
 import type { CaseView } from '@/api/schemas';
-import { EmptyState } from '@/components';
+import { Banner, EmptyState } from '@/components';
 import { formatTimestamp } from '@/lib/format';
-import { Banner, TIMELINE_ACTION_LABEL } from '../ui';
+import { TIMELINE_ACTION_LABEL } from '../ui';
 import styles from '../cases.module.css';
 
 /** What happened to the case, oldest first, as the API records it. */

@@ -4,18 +4,17 @@ import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import type { FeedView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useOperationAccess } from '@/auth';
-import { Button } from '@/components';
-import { useTableUrlState, type SortState } from '@/investigation';
+import { Banner, Button } from '@/components';
+import { ListView, type SortState, useTableUrlState } from '@/investigation';
 import { formatSortParam } from '@/investigation/DataTable/useTableUrlState';
 import { formatInt } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { FEED_COLUMNS } from './columns';
 import { useFeeds, useSharingFields } from './data';
-import { ListView } from './ListView';
 import { NewFeedDialog } from './NewFeedDialog';
-import { parsePushed, parseSessions, sharingPaths } from './paths';
-import { Banner, KIND_LABEL } from './ui';
+import { KIND_LABEL } from './ui';
 import styles from './sharing.module.css';
+import { paths, parsePushed, parseSessions } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'created_at', desc: true };
 const SHOWN = 5;
@@ -46,9 +45,7 @@ export function FeedsTab() {
   const open = (f: FeedView) =>
     navigate(
       withGlobalParams(
-        pushed.length > 0
-          ? sharingPaths.feedWithIndicators(f.id, pushed, sessions)
-          : sharingPaths.feed(f.id),
+        pushed.length > 0 ? paths.feedWithIndicators(f.id, pushed, sessions) : paths.feed(f.id),
         location.search,
       ),
     );
@@ -127,7 +124,7 @@ export function FeedsTab() {
           onCreated={(id) => {
             setCreating(false);
             setParams({ ioc: null, session: null });
-            navigate(withGlobalParams(sharingPaths.feed(id), location.search));
+            navigate(withGlobalParams(paths.feed(id), location.search));
           }}
         />
       )}

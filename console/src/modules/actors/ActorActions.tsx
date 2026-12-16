@@ -2,11 +2,18 @@ import { Combine, GitFork, Link2, NotebookPen, PenLine } from 'lucide-react';
 import { useState } from 'react';
 import type { ActorDetail, PinMode } from '@/api/schemas';
 import { usePermission } from '@/auth';
-import { Button, Checkbox, Field, Select, Textarea, TextInput } from '@/components';
+import {
+  Button,
+  Checkbox,
+  Field,
+  ReasonDialog,
+  Select,
+  Textarea,
+  TextInput,
+  useOperation,
+} from '@/components';
 import { formatInt } from '@/lib/format';
 import { useMergeActors, usePinActorSources, useSplitActor, useUpdateActor } from './data';
-import { ReasonDialog } from './ReasonDialog';
-import { useOperation } from './useOperation';
 import styles from './actors.module.css';
 
 export type ActorDialog = 'name' | 'note' | 'merge' | 'split' | 'pin';

@@ -1,12 +1,13 @@
 import { Link, useParams } from 'react-router';
-import { Card, ErrorState, Page, PageHeader, SkeletonText } from '@/components';
+import { Card, ErrorState, KeyValues, Page, PageHeader, SkeletonText, When } from '@/components';
 import { JsonTree } from '@/investigation';
 import { useTimeRange } from '@/app/time';
 import { quoteValue } from '@/lib/query';
 import { OutcomeBadge } from './AuditLogPage';
 import { useAuditRecord } from './data';
-import { adminPaths, approvalPath } from './paths';
-import { AdminNav, Facts, Gate, Mono, When, styles } from './ui';
+import { AdminNav, Mono, styles } from './ui';
+import { paths } from '@/app/paths';
+import { Gate } from '@/components/access';
 
 /**
  * One audit record, every field as the API returns it. The hash-chain fields are shown, not
@@ -41,14 +42,14 @@ function RecordBody({ id }: { id: string }) {
         meta={<OutcomeBadge outcome={r.outcome} />}
         description={r.route}
         breadcrumbs={[
-          { label: 'Administration', to: adminPaths.home },
-          { label: 'Audit log', to: adminPaths.audit },
+          { label: 'Administration', to: paths.admin },
+          { label: 'Audit log', to: paths.auditLog },
           { label: String(r.seq) },
         ]}
       />
       <AdminNav />
       <Card title="Action">
-        <Facts
+        <KeyValues
           items={[
             ['Time', <When key="t" at={r.at} now={now} />],
             ['Action', r.action],
@@ -62,7 +63,7 @@ function RecordBody({ id }: { id: string }) {
             [
               'Approval',
               r.approval ? (
-                <Link key="a" to={approvalPath(r.approval)}>
+                <Link key="a" to={paths.approval(r.approval)}>
                   {r.approval}
                 </Link>
               ) : (
@@ -75,7 +76,7 @@ function RecordBody({ id }: { id: string }) {
         />
       </Card>
       <Card title="Actor">
-        <Facts
+        <KeyValues
           items={[
             ['Name', r.actor.name ?? '—'],
             ['Identifier', <Mono key="i">{r.actor.id}</Mono>],
@@ -93,7 +94,7 @@ function RecordBody({ id }: { id: string }) {
             These fields are shown as the API returns them. The console does not recompute or verify
             the chain; verify it with the API’s own tooling.
           </p>
-          <Facts
+          <KeyValues
             items={[
               ['Position', String(r.seq)],
               ['Record hash', <Mono key="h">{r.hash}</Mono>],
@@ -103,7 +104,7 @@ function RecordBody({ id }: { id: string }) {
             ]}
           />
           {r.seq > 1 && (
-            <Link to={adminPaths.auditQuery(`seq:${quoteValue(String(r.seq - 1))}`)}>
+            <Link to={paths.auditQuery(`seq:${quoteValue(String(r.seq - 1))}`)}>
               Previous record in the log
             </Link>
           )}

@@ -29,8 +29,8 @@ import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { ActorsNav } from './ActorsNav';
 import { useCampaignExport, useCampaignSearch, useListFields, type CampaignSearch } from './data';
-import { actorPaths } from './paths';
 import styles from './actors.module.css';
+import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'last_seen', desc: true };
 
@@ -44,7 +44,7 @@ function CampaignLink({ c }: { c: CampaignSummary }) {
   const { search } = useLocation();
   const theme = c.themes[0];
   return (
-    <Link to={withGlobalParams(actorPaths.campaign(c.id), search)}>
+    <Link to={withGlobalParams(paths.campaign(c.id), search)}>
       {theme ? `${THEME_LABEL[theme.kind]} ${theme.value}` : c.id}
     </Link>
   );
@@ -195,9 +195,7 @@ export function CampaignsPage() {
             defaultSort={DEFAULT_SORT}
             manualSort
             loading={result.isPending}
-            onRowActivate={(c) =>
-              navigate(withGlobalParams(actorPaths.campaign(c.id), location.search))
-            }
+            onRowActivate={(c) => navigate(withGlobalParams(paths.campaign(c.id), location.search))}
             rowTone={(c) => (c.ongoing ? 'danger' : null)}
             height={520}
             countSuffix={

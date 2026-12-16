@@ -1,8 +1,7 @@
 import { useState } from 'react';
 import type { KillSwitch, DecoyView } from '@/api/schemas';
 import { useOperationAccess, type Decision } from '@/auth';
-import { Button, useToast } from '@/components';
-import { ConfirmDialog } from './ConfirmDialog';
+import { Button, ConfirmDialog, useToast } from '@/components';
 import { useDeleteDecoy, useSetDecoyLifecycle } from './data';
 import { DecoyEditDialog } from './DecoyEditDialog';
 import { DecoyRotateDialog } from './DecoyRotateDialog';

@@ -2,8 +2,8 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { renderApp, testRuntime } from '@/test/utils';
-import { alertingPaths } from './paths';
 import { logicText, parseLogic } from './RulesPage';
+import { paths } from '@/app/paths';
 
 describe('rule logic editor', () => {
   it('accepts a JSON object of logic keys only, never evaluating it', () => {
@@ -30,7 +30,7 @@ describe('rule logic editor', () => {
 describe('alert rules', () => {
   it('lists rules with sort and query in the URL', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: alertingPaths.rules, roles: ['viewer'] });
+    const { router } = renderApp({ path: paths.alertRules, roles: ['viewer'] });
     const grid = await screen.findByRole('grid', { name: 'Alert rules' });
     await waitFor(() =>
       expect(
@@ -53,7 +53,7 @@ describe('alert rules', () => {
   });
 
   it('disables changes for a role without detection.write, with the reason', async () => {
-    renderApp({ path: alertingPaths.rule('internal-decoy-interaction'), roles: ['analyst'] });
+    renderApp({ path: paths.alertRule('internal-decoy-interaction'), roles: ['analyst'] });
     const edit = await screen.findByRole('button', { name: 'Edit' });
     expect(edit).toBeDisabled();
     expect(edit.getAttribute('title')).toMatch(/^Your roles do not include/);
@@ -64,7 +64,7 @@ describe('alert rules', () => {
 
   it('creates a rule: shows field errors, then opens the new rule', async () => {
     const user = userEvent.setup();
-    const { router } = renderApp({ path: `${alertingPaths.rules}?new=1`, roles: ['detection'] });
+    const { router } = renderApp({ path: `${paths.alertRules}?new=1`, roles: ['detection'] });
     const dialog = await screen.findByRole('dialog', { name: 'New alert rule' });
     await user.type(within(dialog).getByRole('textbox', { name: 'Rule id' }), 'Bad Id');
     await user.type(within(dialog).getByRole('textbox', { name: 'Title' }), 'Test rule');
@@ -83,7 +83,7 @@ describe('alert rules', () => {
   it('refuses a logic change without a new version, then saves; a stale edit gets 412', async () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['detection'] });
-    renderApp({ path: alertingPaths.rule('credential-attack-real-users'), runtime });
+    renderApp({ path: paths.alertRule('credential-attack-real-users'), runtime });
     await user.click(await screen.findByRole('button', { name: 'Edit' }));
     let dialog = await screen.findByRole('dialog', { name: /^Edit rule/ });
     const logic = within(dialog).getByRole('textbox', { name: 'Logic (JSON)' });
@@ -117,7 +117,7 @@ describe('alert rules', () => {
 
   it('back-tests a rule and follows the job to its result', async () => {
     const user = userEvent.setup();
-    renderApp({ path: alertingPaths.rule('exploit-on-product-we-run'), roles: ['detection'] });
+    renderApp({ path: paths.alertRule('exploit-on-product-we-run'), roles: ['detection'] });
     await user.click(await screen.findByRole('button', { name: 'Run back-test' }));
     const job = await screen.findByRole('region', { name: 'Back-test job' });
     await waitFor(() => expect(within(job).getByText('Succeeded')).toBeInTheDocument(), {
@@ -128,7 +128,7 @@ describe('alert rules', () => {
 
   it('refuses a back-test window over 31 days', async () => {
     const user = userEvent.setup();
-    renderApp({ path: alertingPaths.rule('exploit-on-product-we-run'), roles: ['detection'] });
+    renderApp({ path: paths.alertRule('exploit-on-product-we-run'), roles: ['detection'] });
     const from = await screen.findByLabelText('From (UTC)');
     await user.clear(from);
     await user.type(from, '2026-10-01T00:00');

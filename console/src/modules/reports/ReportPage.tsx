@@ -3,30 +3,24 @@ import { Link, useParams } from 'react-router';
 import type { ReportView } from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import {
+  Banner,
   Button,
   Card,
   CopyButton,
+  describeError,
   ErrorState,
   Page,
   PageHeader,
   Skeleton,
   SkeletonText,
-  describeError,
   useToast,
 } from '@/components';
 import { formatInt, formatTimestamp, truncateMiddle } from '@/lib/format';
 import { Subject } from './columns';
 import { useReport, useReportDownload } from './data';
-import { reportPaths } from './paths';
-import {
-  Banner,
-  FORMAT_EXTENSION,
-  FORMAT_LABEL,
-  KIND_LABEL,
-  RENDER_STATE_LABEL,
-  RenderBadge,
-} from './ui';
+import { FORMAT_EXTENSION, FORMAT_LABEL, KIND_LABEL, RENDER_STATE_LABEL, RenderBadge } from './ui';
 import styles from './reports.module.css';
+import { paths } from '@/app/paths';
 
 /** Why the rendered file cannot be saved now, or null. */
 export function downloadBlocked(
@@ -71,7 +65,7 @@ export function ReportPage() {
       <Page>
         <PageHeader
           title={`Report ${id}`}
-          breadcrumbs={[{ label: 'Reports', to: reportPaths.list }, { label: id }]}
+          breadcrumbs={[{ label: 'Reports', to: paths.reports }, { label: id }]}
         />
         <ErrorState error={q.error} onRetry={() => void q.refetch()} />
       </Page>
@@ -92,7 +86,7 @@ export function ReportPage() {
   return (
     <Page>
       <PageHeader
-        breadcrumbs={[{ label: 'Reports', to: reportPaths.list }, { label: r.id }]}
+        breadcrumbs={[{ label: 'Reports', to: paths.reports }, { label: r.id }]}
         title={<span className={styles.title}>{r.title}</span>}
         meta={
           <span className={styles.headerMeta}>
@@ -204,7 +198,7 @@ export function ReportPage() {
                 <>
                   <dt>Schedule</dt>
                   <dd>
-                    <Link to={reportPaths.schedule(r.schedule_id)} className={styles.refLink}>
+                    <Link to={paths.reportSchedule(r.schedule_id)} className={styles.refLink}>
                       {r.schedule_id}
                     </Link>
                   </dd>

@@ -1,27 +1,23 @@
 import { useState } from 'react';
 import type { Audience, FeedFormat, FeedPurpose, IndicatorKind, NewFeed } from '@/api/schemas';
 import {
+  Banner,
   Button,
   Checkbox,
+  describeError,
   Dialog,
   Field,
   Select,
-  TextInput,
   Textarea,
-  describeError,
+  TextInput,
 } from '@/components';
-import { ApprovalPending, useApprovalFallback } from './approval';
-import { INDICATOR_KINDS } from './paths';
+import { ApprovalNeeded } from '@/components/approval';
+import { useApprovalFallback } from './approval';
 import { useCreateFeed } from './data';
-import {
-  AUDIENCE_LABEL,
-  Banner,
-  FORMAT_LABEL,
-  KIND_LABEL,
-  PURPOSE_LABEL,
-  fieldErrorsOf,
-} from './ui';
+import { AUDIENCE_LABEL, FORMAT_LABEL, KIND_LABEL, PURPOSE_LABEL } from './ui';
 import styles from './sharing.module.css';
+import { INDICATOR_KINDS } from '@/app/paths';
+import { fieldErrorsOf } from '@/api';
 
 const FORMATS: readonly FeedFormat[] = ['plain', 'csv', 'jsonl', 'stix', 'misp'];
 const DAY_S = 86_400;
@@ -98,7 +94,11 @@ export function NewFeedDialog({
           </Button>
         }
       >
-        <ApprovalPending approval={fallback.approval} what="this feed" />
+        <ApprovalNeeded
+          approvalId={fallback.approval.id}
+          filed={fallback.approval.filed}
+          what="this feed"
+        />
       </Dialog>
     );
 

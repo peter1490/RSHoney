@@ -11,7 +11,8 @@
  */
 
 import { decidePermission } from '@/api/access';
-import { HOSTILE } from '@/api/mock';
+import { HOSTILE } from '@/api/mock/hostile';
+import { illustrativeDocument } from '@/api/mock/objects';
 import {
   checkIfMatch,
   defineMock,
@@ -544,6 +545,7 @@ function seed(ctx: MockContext) {
       sha256: fakeSha256(`${id}:${name}`),
       redacted: redacted && !(d.include_internals ?? false),
     }));
+    registerDisclosurePackage(ctx, id, files, fakeSha256(`${id}:manifest`));
     const rec: DisclosureRecord = {
       d: {
         id,
@@ -621,6 +623,38 @@ function seed(ctx: MockContext) {
     },
   });
   return { feeds, entries, allow, disclosures };
+}
+
+/**
+ * Registers the members of a disclosure package (and its manifest) with the object store, so the
+ * disclosure page downloads them through `downloadObject`. Members are illustrative documents.
+ */
+function registerDisclosurePackage(
+  ctx: MockContext,
+  id: string,
+  files: readonly S.ManifestFile[],
+  manifestSha: string,
+) {
+  for (const f of files)
+    ctx.objects.put(f.sha256, {
+      producer: 'sharing',
+      mediaType: f.media_type,
+      bytes: () =>
+        illustrativeDocument('disclosure_member', {
+          package: id,
+          name: f.name,
+          redacted: f.redacted,
+        }),
+    });
+  ctx.objects.put(manifestSha, {
+    producer: 'sharing',
+    mediaType: 'application/json',
+    bytes: () =>
+      illustrativeDocument('disclosure_manifest', {
+        reference: id,
+        files: files.map((f) => ({ name: f.name, sha256: f.sha256, size: f.size })),
+      }),
+  });
 }
 
 export default defineMock((ctx) => {
@@ -1066,6 +1100,7 @@ export default defineMock((ctx) => {
           sha256: fakeSha256(`${id}:${name}`),
           redacted: !internals && name !== 'custody.json',
         }));
+        registerDisclosurePackage(ctx, id, files, fakeSha256(`${id}:manifest`));
         const rec: DisclosureRecord = {
           d: {
             id,

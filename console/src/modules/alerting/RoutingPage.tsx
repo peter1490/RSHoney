@@ -29,11 +29,13 @@ import {
   Badge,
   Button,
   Checkbox,
+  ConfirmDialog,
   CopyButton,
   Dialog,
   EmptyState,
   ErrorState,
   Field,
+  LoadMore,
   Page,
   PageHeader,
   Select,
@@ -41,8 +43,8 @@ import {
   SkeletonText,
   TabPanel,
   Tabs,
-  TextInput,
   Textarea,
+  TextInput,
   useToast,
 } from '@/components';
 import { SEVERITIES, SEVERITY_LABEL, SEVERITY_RANK, isOneOf } from '@/domain/vocab';
@@ -76,13 +78,9 @@ import {
   useWindowMutations,
   useWindows,
 } from './data';
-import { alertingPaths, type RoutingTab } from './paths';
 import {
   AlertingNav,
-  ConfirmDialog,
-  GatedButton,
   ListQuery,
-  LoadMore,
   fieldError,
   fromLocalInput,
   listFailed,
@@ -100,6 +98,8 @@ import {
   WEBHOOK_EVENTS,
   WEBHOOK_EVENT_LABEL,
 } from './vocab';
+import { paths, type RoutingTab } from '@/app/paths';
+import { GatedButton } from '@/components/access';
 
 const DAY = 86_400_000;
 const TABS: readonly { id: RoutingTab; label: string }[] = [
@@ -167,7 +167,7 @@ function SpecDialog({
       <ConfirmDialog
         title={deleteTitle ?? 'Delete this?'}
         description="This cannot be undone."
-        confirm="Delete"
+        confirmLabel="Delete"
         busy={deleting}
         error={otherErrors(deleteError, [])}
         onConfirm={onDelete}
@@ -372,7 +372,12 @@ function TabList<Row extends { id: string }>({
               <EmptyState title={state.query ? `No ${noun} matches` : `No ${noun} yet`} />
             }
           />
-          <LoadMore list={list} label={`Load more ${noun}s`} />
+          <LoadMore
+            hasNext={list.hasNextPage}
+            loading={list.isFetchingNextPage}
+            onLoad={() => void list.fetchNextPage()}
+            label={`Load more ${noun}s`}
+          />
         </>
       )}
     </div>
@@ -767,7 +772,7 @@ function WebhookDialog({
       <ConfirmDialog
         title="Rotate the signing secret?"
         description="The current secret stops working at once: deliveries fail verification until the receiver has the new one."
-        confirm="Rotate secret"
+        confirmLabel="Rotate secret"
         busy={secrets.rotate.isPending}
         error={otherErrors(secrets.rotate.error, [])}
         onConfirm={() => void rotate()}
@@ -784,7 +789,7 @@ function WebhookDialog({
             <span className="mono">{current.view.url}</span>, outside RSHoney.
           </>
         }
-        confirm="Send test"
+        confirmLabel="Send test"
         tone="primary"
         busy={m.test.isPending}
         error={otherErrors(m.test.error, [])}
@@ -1576,7 +1581,7 @@ export function RoutingPage() {
         title="Routing"
         description="Where alerts are sent, and what is held back: suppressions, declared scanners, maintenance windows."
         breadcrumbs={[
-          { label: 'Alerts', to: withGlobalParams(alertingPaths.alerts, location.search) },
+          { label: 'Alerts', to: withGlobalParams(paths.alerting, location.search) },
           { label: 'Routing' },
         ]}
       />

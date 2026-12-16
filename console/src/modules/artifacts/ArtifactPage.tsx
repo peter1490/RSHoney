@@ -31,8 +31,8 @@ import { ArchivePanel } from './ArchivePanel';
 import { CONFIDENCE_LABEL, DETONATION_LABEL, VERDICT_LABEL, VerdictBadge } from './ArtifactsPage';
 import { SharePanel } from './SharePanel';
 import { useArtifact } from './data';
-import { artifactPaths } from './paths';
 import styles from './artifacts.module.css';
+import { paths } from '@/app/paths';
 
 export type ArtifactTab = 'overview' | 'analysis' | 'indicators' | 'sandbox' | 'sightings';
 
@@ -170,7 +170,7 @@ function Overview({ a }: { a: ArtifactWithAnalysis }) {
         <p className={styles.muted}>
           <Link
             to={withGlobalParams(
-              artifactPaths.listQuery(
+              paths.artifactsQuery(
                 a.family
                   ? `family:${quoteValue(a.family)}`
                   : `file_type:${quoteValue(a.file_type)}`,
@@ -196,7 +196,7 @@ function Overview({ a }: { a: ArtifactWithAnalysis }) {
               {(a.source_ips ?? []).map((ip) => (
                 <li key={ip}>
                   <EntityLink kind="ip" id={ip} /> ·{' '}
-                  <Link to={withGlobalParams(artifactPaths.actorsBySource(ip), search)}>
+                  <Link to={withGlobalParams(paths.actorsBySource(ip), search)}>
                     actors using it
                   </Link>
                 </li>
@@ -535,7 +535,7 @@ function SightingsTab({ a }: { a: ArtifactWithAnalysis }) {
           <span>
             <EntityLink kind="ip" id={s.source_ip} plain />{' '}
             <Link
-              to={withGlobalParams(artifactPaths.actorsBySource(s.source_ip), search)}
+              to={withGlobalParams(paths.actorsBySource(s.source_ip), search)}
               aria-label={`Actors using ${s.source_ip}`}
             >
               actors
@@ -591,7 +591,7 @@ export function ArtifactPage() {
   const q = useArtifact(sha256);
   const [tabParam] = useSearchParamState('tab', 'overview');
   const setParams = useSetSearchParams();
-  const crumbs = [{ label: 'Artifacts', to: withGlobalParams(artifactPaths.list, search) }];
+  const crumbs = [{ label: 'Artifacts', to: withGlobalParams(paths.artifacts, search) }];
 
   if (q.isPending) return <ArtifactSkeleton />;
   if (q.isError)

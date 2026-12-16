@@ -6,15 +6,18 @@ import { useOperationAccess } from '@/auth';
 import {
   Button,
   Card,
+  ChangeError,
+  ConfirmDialog,
   Dialog,
   ErrorState,
   Field,
+  KeyValues,
   Page,
   PageHeader,
   Select,
   Skeleton,
-  TextInput,
   Textarea,
+  TextInput,
   useToast,
 } from '@/components';
 import { isOneOf } from '@/domain/vocab';
@@ -22,7 +25,6 @@ import type { ColumnDef, SortState } from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { quoteValue } from '@/lib/query';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
-import { ConfirmDialog } from './ConfirmDialog';
 import {
   useCreateFarmNode,
   useDeleteFarmNode,
@@ -34,9 +36,9 @@ import {
 import { parseLabels } from './DecoyEditDialog';
 import { FleetListView, useFleetListState } from './FleetList';
 import { CredentialList, IssueFarmNodeCredential } from './NodeCredentials';
-import { fleetPaths } from './paths';
-import { ChangeError, FleetNav, KeyValues, NodeHealthBadge, NodeStateBadge, styles } from './ui';
+import { FleetNav, NodeHealthBadge, NodeStateBadge, styles } from './ui';
 import { NODE_STATES, NODE_STATE_LABEL } from './vocab';
+import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'name', desc: false };
 
@@ -112,9 +114,7 @@ export function FarmNodesPage() {
         columns={COLUMNS}
         rowKey={(n) => n.id}
         defaultSort={DEFAULT_SORT}
-        onRowActivate={(n) =>
-          navigate(withGlobalParams(fleetPaths.farmNode(n.id), location.search))
-        }
+        onRowActivate={(n) => navigate(withGlobalParams(paths.farmNode(n.id), location.search))}
         rowTone={(n) => (n.spec.state === 'down' ? 'danger' : null)}
         placeholder="e.g. state:active region:eu-west"
         filters={
@@ -136,7 +136,7 @@ export function FarmNodesPage() {
       {creating && (
         <FarmNodeDialog
           onClose={() => setCreating(false)}
-          onSaved={(n) => navigate(withGlobalParams(fleetPaths.farmNode(n.id), location.search))}
+          onSaved={(n) => navigate(withGlobalParams(paths.farmNode(n.id), location.search))}
         />
       )}
     </Page>
@@ -277,8 +277,8 @@ export function FarmNodePage() {
   const [open, setOpen] = useState<'edit' | 'delete' | null>(null);
   const link = (to: string) => withGlobalParams(to, location.search);
   const crumbs = [
-    { label: 'Fleet', to: link(fleetPaths.decoys) },
-    { label: 'Farm nodes', to: link(fleetPaths.farmNodes) },
+    { label: 'Fleet', to: link(paths.fleet) },
+    { label: 'Farm nodes', to: link(paths.farmNodes) },
   ];
   const node = resource.data?.body ?? null;
   const etag = resource.data?.etag ?? node?.meta.etag ?? '';
@@ -401,7 +401,7 @@ export function FarmNodePage() {
           onConfirm={async () => {
             await remove.mutateAsync({ path: { id: node.id }, ifMatch: etag });
             toast.show({ title: `${n.name} deleted`, tone: 'success' });
-            navigate(link(fleetPaths.farmNodes));
+            navigate(link(paths.farmNodes));
           }}
           onClose={() => setOpen(null)}
           error={remove.error}

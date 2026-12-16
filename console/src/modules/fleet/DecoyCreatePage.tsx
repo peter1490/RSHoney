@@ -15,16 +15,18 @@ import {
   Badge,
   Button,
   Card,
+  ChangeError,
   EmptyState,
   Field,
+  KeyValues,
   Page,
   PageHeader,
   Select,
-  TextInput,
+  Stepper,
   Textarea,
+  TextInput,
 } from '@/components';
 import { formatInt } from '@/lib/format';
-import { ApprovalStatus, useFileApproval } from './approvals';
 import {
   useCheckPersona,
   useCreateDecoy,
@@ -34,19 +36,11 @@ import {
   useSensorLookup,
 } from './data';
 import { FidelityGate } from './FidelityGate';
-import { fleetPaths } from './paths';
 import { freeAddresses, personaLabel, sensorGroups, unusedPersonas } from './placement';
-import {
-  ChangeError,
-  ChannelBadge,
-  FleetNav,
-  KeyValues,
-  Stepper,
-  newTypedId,
-  parseList,
-  styles,
-} from './ui';
+import { ChannelBadge, FleetNav, newTypedId, parseList, styles } from './ui';
 import { EXPOSURE_CLASSES, EXPOSURE_CLASS_LABEL, isInternetFacing } from './vocab';
+import { paths } from '@/app/paths';
+import { ApprovalStatus, useFileApproval } from '@/components/approval';
 
 const STEPS = ['Profile', 'Persona', 'Placement', 'Review'] as const;
 
@@ -126,7 +120,7 @@ export function DecoyCreatePage() {
   const decoys = useDecoyLookup();
   const create = useCreateDecoy();
   const check = useCheckPersona();
-  const approval = useFileApproval();
+  const approval = useFileApproval(['approvals', 'fleet']);
   const [step, setStep] = useState(0);
   const [draft, setDraft] = useState<Draft>(EMPTY);
   const [findings, setFindings] = useState<PersonaFinding[] | null>(null);
@@ -216,8 +210,8 @@ export function DecoyCreatePage() {
       title="New decoy"
       description="A decoy starts as a draft: nothing answers until it is deployed."
       breadcrumbs={[
-        { label: 'Fleet', to: link(fleetPaths.decoys) },
-        { label: 'Decoys', to: link(fleetPaths.decoys) },
+        { label: 'Fleet', to: link(paths.fleet) },
+        { label: 'Decoys', to: link(paths.fleet) },
         { label: 'New decoy' },
       ]}
     />
@@ -240,8 +234,8 @@ export function DecoyCreatePage() {
         <Card title="Draft created">
           <div className={styles.stack} role="status" aria-label="Decoy created">
             <p style={{ margin: 0 }}>
-              <Link to={link(fleetPaths.decoy(created.id))}>{created.spec.name ?? created.id}</Link>{' '}
-              was created as a draft, {EXPOSURE_CLASS_LABEL[created.spec.exposure].toLowerCase()}.
+              <Link to={link(paths.decoy(created.id))}>{created.spec.name ?? created.id}</Link> was
+              created as a draft, {EXPOSURE_CLASS_LABEL[created.spec.exposure].toLowerCase()}.
               Deploy it from its page.
             </p>
             {filed && <ApprovalStatus approval={filed} />}
@@ -340,8 +334,8 @@ export function DecoyCreatePage() {
                 />
               </Field>
               <p className={styles.small} style={{ margin: 0 }}>
-                <Link to={link(fleetPaths.personas)}>Personas</Link> are created and edited on their
-                own page.
+                <Link to={link(paths.personas)}>Personas</Link> are created and edited on their own
+                page.
               </p>
               <PersonaCheck findings={findings} pending={check.isPending} error={check.error} />
             </>

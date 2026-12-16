@@ -5,7 +5,7 @@
  *   import type { SessionSummary } from '@/api/schemas';
  */
 
-export { ApiError, isApiError, type ApiErrorCode } from './errors';
+export { ApiError, fieldErrorsOf, fieldProblemsOf, isApiError, type ApiErrorCode } from './errors';
 export {
   OPERATIONS,
   operation,

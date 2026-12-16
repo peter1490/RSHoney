@@ -32,8 +32,8 @@ import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { ActorsNav } from './ActorsNav';
 import { useActorExport, useActorSearch, useListFields, type ActorSearch } from './data';
-import { actorPaths } from './paths';
 import styles from './actors.module.css';
+import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'last_seen', desc: true };
 
@@ -252,9 +252,7 @@ export function ActorsPage() {
             defaultSort={DEFAULT_SORT}
             manualSort
             loading={result.isPending}
-            onRowActivate={(a) =>
-              navigate(withGlobalParams(actorPaths.actor(a.id), location.search))
-            }
+            onRowActivate={(a) => navigate(withGlobalParams(paths.actor(a.id), location.search))}
             rowTone={(a) => (a.review_required ? 'warning' : null)}
             height={520}
             countSuffix={suffix}

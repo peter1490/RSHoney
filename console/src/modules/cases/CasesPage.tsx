@@ -6,14 +6,15 @@ import type { CaseRow, CaseStatus } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useOperationAccess } from '@/auth';
 import {
+  Banner,
   Button,
   ButtonGroup,
+  describeError,
   EmptyState,
   ErrorState,
   MenuButton,
   Page,
   PageHeader,
-  describeError,
   useToast,
 } from '@/components';
 import { DataTable, QueryBar, useTableUrlState, type SortState } from '@/investigation';
@@ -24,9 +25,9 @@ import { CASE_STATUSES } from './catalog';
 import { CASE_COLUMNS } from './columns';
 import { useCaseExport, useCaseFields, useCaseList, type CaseSearch } from './data';
 import { NewCaseDialog } from './NewCaseDialog';
-import { casePaths, parseAttach } from './paths';
-import { Banner, ITEM_KIND_LABEL, STATUS_LABEL } from './ui';
+import { ITEM_KIND_LABEL, STATUS_LABEL } from './ui';
 import styles from './cases.module.css';
+import { paths, parseAttach } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'updated_at', desc: true };
 type StatusFilter = CaseStatus | 'all' | 'active';
@@ -82,7 +83,7 @@ export function CasesPage() {
   const open = (c: CaseRow) =>
     navigate(
       withGlobalParams(
-        attach ? casePaths.caseWithItem(c.id, attach.kind, attach.ref) : casePaths.case(c.id),
+        attach ? paths.caseWithItem(c.id, attach.kind, attach.ref) : paths.case(c.id),
         location.search,
       ),
     );
@@ -230,7 +231,7 @@ export function CasesPage() {
           onClose={() => setCreating(false)}
           onCreated={(id) => {
             setCreating(false);
-            navigate(withGlobalParams(casePaths.case(id), location.search));
+            navigate(withGlobalParams(paths.case(id), location.search));
           }}
         />
       )}

@@ -18,7 +18,6 @@ import { downloadFile, safeFileName, toJson } from '@/lib/export';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useFactSheet } from './data';
 import { FindingPath } from './WorldPage';
-import { worldPaths } from './paths';
 import styles from './world.module.css';
 
 /**
@@ -114,7 +113,7 @@ export function FactSheetPage() {
               <dt>World</dt>
               <dd>
                 {w?.world ? (
-                  <Link to={worldPaths.world(w.world)}>{w.organisation ?? w.reference}</Link>
+                  <Link to={paths.worldDetail(w.world)}>{w.organisation ?? w.reference}</Link>
                 ) : (
                   <span>
                     {w?.reference ?? '—'} <Badge tone="danger">No registered world</Badge>

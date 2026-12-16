@@ -5,17 +5,26 @@ import type { PublicationSummary } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
 import { useOperationAccess } from '@/auth';
-import { Button, Card, ErrorState, Page, PageHeader, Skeleton, useToast } from '@/components';
+import {
+  Button,
+  Card,
+  ConfirmDialog,
+  ErrorState,
+  KeyValues,
+  Page,
+  PageHeader,
+  Skeleton,
+  useToast,
+} from '@/components';
+import { ApprovalNeeded } from '@/components/approval';
 import { formatInt, formatTimestamp } from '@/lib/format';
-import { ConfirmDialog } from './ConfirmDialog';
 import {
   useChangedSince,
   useDesiredStatePreview,
   usePublishDesiredState,
   usePublishedDesiredState,
 } from './data';
-import { fleetPaths } from './paths';
-import { FleetNav, KeyValues, LifecycleBadge, PermissionLine, styles } from './ui';
+import { FleetNav, LifecycleBadge, PermissionLine, styles } from './ui';
 
 /**
  * The signed desired state (docs/02 §3): what is published to the sensors and farm nodes, what
@@ -159,26 +168,26 @@ export function DesiredStatePage() {
           <ul className={styles.list} aria-label="Changed objects">
             {(decoys.data?.items ?? []).map((d) => (
               <li key={d.id}>
-                Decoy <Link to={link(fleetPaths.decoy(d.id))}>{d.spec.name ?? d.id}</Link>{' '}
+                Decoy <Link to={link(paths.decoy(d.id))}>{d.spec.name ?? d.id}</Link>{' '}
                 <LifecycleBadge state={d.spec.lifecycle} /> changed{' '}
                 {formatTimestamp(d.meta.updated_at)} by {d.meta.updated_by}
               </li>
             ))}
             {(sensors.data?.items ?? []).map((s) => (
               <li key={s.id}>
-                Sensor <Link to={link(fleetPaths.sensor(s.id))}>{s.spec.name}</Link> changed{' '}
+                Sensor <Link to={link(paths.sensor(s.id))}>{s.spec.name}</Link> changed{' '}
                 {formatTimestamp(s.meta.updated_at)} by {s.meta.updated_by}
               </li>
             ))}
             {(farm.data?.items ?? []).map((n) => (
               <li key={n.id}>
-                Farm node <Link to={link(fleetPaths.farmNode(n.id))}>{n.spec.name}</Link> changed{' '}
+                Farm node <Link to={link(paths.farmNode(n.id))}>{n.spec.name}</Link> changed{' '}
                 {formatTimestamp(n.meta.updated_at)} by {n.meta.updated_by}
               </li>
             ))}
             {(pools.data?.items ?? []).map((t) => (
               <li key={t.id}>
-                Twin pool <Link to={link(fleetPaths.twinPool(t.id))}>{t.spec.name}</Link> changed{' '}
+                Twin pool <Link to={link(paths.twinPool(t.id))}>{t.spec.name}</Link> changed{' '}
                 {formatTimestamp(t.meta.updated_at)} by {t.meta.updated_by}
               </li>
             ))}
@@ -212,15 +221,7 @@ export function DesiredStatePage() {
           />
           <PermissionLine decision={access} />
           {isApiError(publish.error) && publish.error.isApprovalRequired && (
-            <p className={styles.notice} style={{ margin: 0 }}>
-              The API asks for a second approver for this publication.
-              {publish.error.approvalId ? (
-                <>
-                  {' '}
-                  <Link to={link(paths.approval(publish.error.approvalId))}>Open the request</Link>.
-                </>
-              ) : null}
-            </p>
+            <ApprovalNeeded approvalId={publish.error.approvalId} what="this publication" />
           )}
         </ConfirmDialog>
       )}

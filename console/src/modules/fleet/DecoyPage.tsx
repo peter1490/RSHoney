@@ -3,10 +3,19 @@ import { useMemo, useState } from 'react';
 import type { ExposureClass, KillSwitch, DecoyView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
-import { Badge, Card, ErrorState, Field, Page, PageHeader, Select, Skeleton } from '@/components';
+import {
+  Badge,
+  Card,
+  ErrorState,
+  Field,
+  KeyValues,
+  Page,
+  PageHeader,
+  Select,
+  Skeleton,
+} from '@/components';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { quoteValue } from '@/lib/query';
-import { ApprovalRequest, ApprovalStatus } from './approvals';
 import {
   useApprovalsFor,
   useDecoy,
@@ -16,17 +25,9 @@ import {
   useProfileVersion,
 } from './data';
 import { DecoyActions } from './DecoyActions';
-import { fleetPaths } from './paths';
-import {
-  BurnBadge,
-  ChannelBadge,
-  ExposureBadge,
-  FleetNav,
-  KeyValues,
-  LifecycleBadge,
-  styles,
-} from './ui';
+import { BurnBadge, ChannelBadge, ExposureBadge, FleetNav, LifecycleBadge, styles } from './ui';
 import { EXPOSURE_CLASS_LABEL, SCOPE_LABEL, isInternetFacing } from './vocab';
+import { ApprovalRequest, ApprovalStatus } from '@/components/approval';
 
 const APPROVAL_SCOPE_LABEL: Record<string, string> = {
   deploy: 'Deployment',
@@ -84,7 +85,7 @@ export function DecoyPage() {
       <Page>
         <PageHeader
           title="Decoy"
-          breadcrumbs={[{ label: 'Fleet', to: link(fleetPaths.decoys) }, { label: id }]}
+          breadcrumbs={[{ label: 'Fleet', to: link(paths.fleet) }, { label: id }]}
         />
         <ErrorState error={resource.error} onRetry={() => void resource.refetch()} />
       </Page>
@@ -100,8 +101,8 @@ export function DecoyPage() {
       <PageHeader
         title={title}
         breadcrumbs={[
-          { label: 'Fleet', to: link(fleetPaths.decoys) },
-          { label: 'Decoys', to: link(fleetPaths.decoys) },
+          { label: 'Fleet', to: link(paths.fleet) },
+          { label: 'Decoys', to: link(paths.fleet) },
           { label: title },
         ]}
         meta={
@@ -117,7 +118,7 @@ export function DecoyPage() {
             etag={etag}
             covering={covering}
             onReload={() => void resource.refetch()}
-            onDeleted={() => navigate(link(fleetPaths.decoys))}
+            onDeleted={() => navigate(link(paths.fleet))}
           />
         }
       />
@@ -131,8 +132,8 @@ export function DecoyPage() {
           <ul className={styles.list}>
             {covering.map((k) => (
               <li key={k.id}>
-                <Link to={link(fleetPaths.killSwitch(k.id))}>{SCOPE_LABEL[k.scope]}</Link> engaged
-                by {k.engaged_by} at {formatTimestamp(k.engaged_at)}: <span>{k.reason}</span>
+                <Link to={link(paths.killSwitch(k.id))}>{SCOPE_LABEL[k.scope]}</Link> engaged by{' '}
+                {k.engaged_by} at {formatTimestamp(k.engaged_at)}: <span>{k.reason}</span>
               </li>
             ))}
           </ul>
@@ -318,7 +319,7 @@ function PersonaCard({ id }: { id: string }) {
           items={[
             [
               'Name',
-              <Link key="n" to={withGlobalParams(fleetPaths.persona(id), location.search)}>
+              <Link key="n" to={withGlobalParams(paths.persona(id), location.search)}>
                 {p.spec.persona}
               </Link>,
             ],
@@ -354,7 +355,7 @@ function ProfileBindingView({
       <p className={styles.row} style={{ margin: 0 }}>
         <Link
           className="mono"
-          to={withGlobalParams(fleetPaths.profileVersion(profile), location.search)}
+          to={withGlobalParams(paths.profileVersion(profile), location.search)}
         >
           {profile}
         </Link>
@@ -395,6 +396,7 @@ function ExposureRequest({ decoyId, current }: { decoyId: string; current: Expos
           />
         </Field>
         <ApprovalRequest
+          invalidates={['approvals', 'fleet']}
           key={target}
           kind="decoy.exposure"
           objectId={decoyId}

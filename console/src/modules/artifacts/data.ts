@@ -13,7 +13,7 @@ import {
   useDownloadHref,
 } from '@/api';
 import type { ArchiveRequest, ArtifactWithAnalysis, ShareRequest } from '@/api/schemas';
-import type { ListSearch } from '../credentials/data';
+import type { ListSearch } from '@/investigation';
 
 /** Rows per page (the API accepts up to 500). */
 export const ARTIFACT_PAGE_SIZE = 100;

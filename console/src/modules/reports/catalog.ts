@@ -4,7 +4,7 @@
  * default sorts. The console reads the real catalogs from the API at run time.
  */
 
-import type { FieldCatalog, FieldDef } from '@/api/schemas';
+import type { FieldCatalog, FieldDef, ReportKind } from '@/api/schemas';
 
 const f = (
   name: string,
@@ -26,6 +26,18 @@ export const REPORT_KINDS = [
   'vulnerability',
   'actor',
 ] as const;
+
+/** The kind named by `new=` in a URL (`paths.newReport`), or null. */
+export function parseNewKind(raw: string | null): ReportKind | null {
+  return raw && (REPORT_KINDS as readonly string[]).includes(raw) ? (raw as ReportKind) : null;
+}
+
+/** A subject named in a URL: bounded, printable, or null (the API checks it against the kind). */
+export function parseSubject(raw: string | null): string | null {
+  const s = raw?.trim() ?? '';
+  return s.length > 0 && s.length <= 64 && /^[A-Za-z0-9._-]+$/.test(s) ? s : null;
+}
+
 export const REPORT_FORMATS = ['html', 'markdown', 'pdf', 'json'] as const;
 export const CADENCES = ['daily', 'weekly', 'monthly'] as const;
 export const WEEKDAYS = [
