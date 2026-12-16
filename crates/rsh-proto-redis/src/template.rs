@@ -1,5 +1,9 @@
 //! Persona text templates: literal text with `{name}` or `{name:N}` placeholders and `{{` /
 //! `}}` escapes. Unknown names are rejected when the persona is validated.
+//!
+//! `N` is the length of `rand_hex` / `rand_digits` (at most 64), the upper bound of `rand_int`,
+//! and for every other placeholder the most characters of its value kept. `{dyn.NAME}` names a
+//! persona dynamic value.
 
 use std::fmt;
 
@@ -40,7 +44,63 @@ pub const KNOWN: &[&str] = &[
     "unix_time_ms",
     "rand_hex",
     "rand_digits",
+    "rand_int",
+    "name",
+    "name_upper",
+    "unix_time_us",
+    "lru_clock",
+    "start_time",
+    "monitor_time",
+    "monitor_args",
+    "age",
+    "idle",
+    "cmd",
+    "qbuf",
+    "qbuf_free",
+    "argv_mem",
+    "tot_mem",
+    "rbs",
+    "rbp",
+    "tot_net_in",
+    "tot_net_out",
+    "tot_cmds",
+    "read_events",
+    "pipeline_sum",
+    "pipeline_cnt",
+    "multi",
+    "sub",
+    "psub",
+    "ssub",
+    "lib_name",
+    "lib_ver",
+    "client_flags",
+    "total_error_replies",
+    "auth_failures",
+    "multi_mem",
+    "calls",
+    "usec",
+    "usec_per_call",
+    "rejected",
+    "failed",
+    "count",
+    "p50",
+    "p99",
+    "p999",
+    "master_host",
+    "master_port",
 ];
+
+/// Placeholders whose argument is a length, not a clip.
+const RANDOM: &[&str] = &["rand_hex", "rand_digits"];
+
+fn known(name: &str) -> bool {
+    KNOWN.contains(&name)
+        || name.strip_prefix("dyn.").is_some_and(|n| {
+            !n.is_empty()
+                && n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Part {
@@ -104,11 +164,14 @@ impl Template {
                         ),
                         None => (name, None),
                     };
-                    if !KNOWN.contains(&n.as_str()) {
+                    if !known(&n) {
                         return Err(err(&format!("unknown placeholder `{n}`")));
                     }
-                    if arg.is_some_and(|a| a > 64) {
+                    if RANDOM.contains(&n.as_str()) && arg.is_some_and(|a| a > 64) {
                         return Err(err("placeholder argument over 64"));
+                    }
+                    if arg.is_some_and(|a| a > 1 << 20) {
+                        return Err(err("placeholder argument over 2^20"));
                     }
                     if !lit.is_empty() {
                         parts.push(Part::Lit(std::mem::take(&mut lit)));
@@ -131,6 +194,14 @@ impl Template {
     /// Template text as written.
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    /// Placeholder names, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.parts.iter().filter_map(|p| match p {
+            Part::Var(n, _) => Some(n.as_str()),
+            Part::Lit(_) => None,
+        })
     }
 
     /// Renders with `lookup(name, arg)`; unresolved placeholders render empty.

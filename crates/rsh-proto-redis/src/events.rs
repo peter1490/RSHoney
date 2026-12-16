@@ -34,7 +34,20 @@ pub struct Arg {
     pub sha256: Option<String>,
 }
 
+/// Text of an argument withheld from events because it is a secret.
+pub const REDACTED: &str = "[redacted]";
+
 impl Arg {
+    /// A secret of `len` bytes, withheld: only its length is kept.
+    pub fn redacted(len: usize) -> Self {
+        Self {
+            len,
+            text: Some(REDACTED.to_owned()),
+            hex: None,
+            sha256: None,
+        }
+    }
+
     /// Records `bytes`, keeping at most `max` of them.
     pub fn new(bytes: &[u8], max: usize) -> Self {
         let kept = bytes.get(..max.min(bytes.len())).unwrap_or(&[]);

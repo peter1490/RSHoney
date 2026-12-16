@@ -177,6 +177,69 @@ pub struct Counters {
     pub misses: AtomicU64,
 }
 
+/// Calls of one command since the store started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommandStat {
+    /// Calls executed.
+    pub calls: u64,
+    /// Modelled microseconds spent.
+    pub usec: u64,
+    /// Calls refused before execution.
+    pub rejected: u64,
+    /// Executed calls that answered an error.
+    pub failed: u64,
+}
+
+/// Per-command and per-error statistics, bounded by the caller's limits.
+#[derive(Debug, Default)]
+pub struct Stats {
+    inner: Mutex<StatsInner>,
+}
+
+#[derive(Debug, Default)]
+struct StatsInner {
+    commands: HashMap<String, CommandStat>,
+    errors: BTreeMap<String, u64>,
+    error_total: u64,
+}
+
+impl Stats {
+    /// Updates `name`'s statistics; a new name is added only below `max_names`.
+    pub fn command(&self, name: &str, max_names: usize, f: impl FnOnce(&mut CommandStat)) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(c) = g.commands.get_mut(name) {
+            f(c);
+        } else if g.commands.len() < max_names {
+            let mut c = CommandStat::default();
+            f(&mut c);
+            g.commands.insert(name.to_owned(), c);
+        }
+    }
+
+    /// Counts one error reply with `code`; a new code is tracked only below `max_codes`.
+    pub fn error(&self, code: &str, max_codes: usize) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.error_total = g.error_total.saturating_add(1);
+        if let Some(n) = g.errors.get_mut(code) {
+            *n = n.saturating_add(1);
+        } else if g.errors.len() < max_codes {
+            g.errors.insert(code.to_owned(), 1);
+        }
+    }
+
+    /// Statistics of `name`.
+    pub fn command_stat(&self, name: &str) -> Option<CommandStat> {
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.commands.get(name).copied()
+    }
+
+    /// Error counts by code, and the total of error replies.
+    pub fn errors(&self) -> (BTreeMap<String, u64>, u64) {
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        (g.errors.clone(), g.error_total)
+    }
+}
+
 /// Seed, overlays and counters shared by every connection to one decoy.
 #[derive(Debug)]
 pub struct Store {
@@ -184,6 +247,7 @@ pub struct Store {
     overlays: Mutex<HashMap<String, Overlay>>,
     limits: StoreLimits,
     started_ms: u64,
+    stats: Stats,
     /// `INFO` counters.
     pub counters: Counters,
 }
@@ -258,6 +322,7 @@ impl Store {
             overlays: Mutex::new(HashMap::new()),
             limits,
             started_ms: unix_ms(now),
+            stats: Stats::default(),
             counters: Counters::default(),
         })
     }
@@ -276,6 +341,7 @@ impl Store {
             overlays: Mutex::new(HashMap::new()),
             limits,
             started_ms: unix_ms(now),
+            stats: Stats::default(),
             counters: Counters::default(),
         }
     }
@@ -283,6 +349,11 @@ impl Store {
     /// Creation time, Unix milliseconds.
     pub fn started_ms(&self) -> u64 {
         self.started_ms
+    }
+
+    /// Command and error statistics.
+    pub fn stats(&self) -> &Stats {
+        &self.stats
     }
 
     /// Runs `f` on `principal`'s view at `now_ms`.

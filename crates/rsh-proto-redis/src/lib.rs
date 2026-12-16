@@ -39,7 +39,8 @@ use rsh_base::{ConnInfo, Env, Io};
 use serde::{Deserialize, Serialize};
 
 pub use events::{
-    AnomalyKind, Arg, AuthForm, ClientInfoSource, EndReason, Outcome, RedisEvent, RedisEventKind,
+    AnomalyKind, Arg, AuthForm, ClientInfoSource, EndReason, Outcome, REDACTED, RedisEvent,
+    RedisEventKind,
 };
 pub use handler::{
     DiscardSink, EventLog, MemorySink, NullObserver, PersistMeta, PersistOutcome, PersistWriter,

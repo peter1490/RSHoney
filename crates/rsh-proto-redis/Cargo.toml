@@ -8,8 +8,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = { workspace = true }
 bytes = { workspace = true }
 hex = { workspace = true }
+# Decompresses the captured command table carried by a persona (pure Rust, MIT/Zlib/Apache-2.0).
+miniz_oxide = "0.9.1"
 rsh-base = { workspace = true }
 serde = { workspace = true }
 serde_yaml_ng = { workspace = true }
@@ -22,6 +25,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+regex = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 # Interoperability with a maintained Rust Redis client.

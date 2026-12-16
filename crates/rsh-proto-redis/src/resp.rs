@@ -243,6 +243,29 @@ pub enum ProtoError {
     /// Malformed value (value parser only).
     #[error("malformed value")]
     Malformed,
+    /// `redis` dialect: no CR within the inline limit after `*`.
+    #[error("too big mbulk count string")]
+    MbulkCountTooBig,
+    /// `redis` dialect: no CR within the inline limit after `$`.
+    #[error("too big bulk count string")]
+    BulkCountTooBig,
+}
+
+/// Request framing rules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireDialect {
+    /// Strict framing: header lines end at LF, a bulk payload must be followed by CRLF, a line
+    /// longer than `max_inline_len` is refused even when complete.
+    #[default]
+    Strict,
+    /// The Redis server's own rules: multibulk and bulk headers end at the first CR (the
+    /// search stops at a NUL byte, and the byte after the CR is skipped unchecked); the two
+    /// bytes after a bulk payload are skipped unchecked; lengths follow `string2ll` (no sign
+    /// `+`, no leading zero, at most 20 characters); an inline request ends at the first LF
+    /// (the search stops at a NUL byte, so such a request never completes); the inline,
+    /// multibulk-count and bulk-count limits apply only while no terminator has arrived.
+    Redis,
 }
 
 /// One client request.
@@ -293,6 +316,142 @@ fn parse_integer(s: &[u8]) -> Option<i64> {
         return None;
     }
     std::str::from_utf8(s).ok()?.parse().ok()
+}
+
+/// Parses one request with the given framing rules. `Ok(None)`: more input needed.
+pub fn parse_request_with(
+    buf: &[u8],
+    limits: &Limits,
+    wire: WireDialect,
+) -> Result<Option<Request>, ProtoError> {
+    match wire {
+        WireDialect::Strict => parse_request(buf, limits),
+        WireDialect::Redis => parse_redis(buf, limits),
+    }
+}
+
+/// `strchr(s, c)` on a C string: the first `c` before any NUL byte.
+fn find_c(buf: &[u8], from: usize, c: u8) -> Option<usize> {
+    let hay = buf.get(from..)?;
+    let p = hay.iter().position(|&b| b == c || b == 0)?;
+    (hay.get(p) == Some(&c)).then_some(from + p)
+}
+
+/// Redis `string2ll`: optional `-`, no leading zero (but `0`), fewer than 21 characters.
+fn string2ll(s: &[u8]) -> Option<i64> {
+    if s.is_empty() || s.len() >= 21 {
+        return None;
+    }
+    if s == b"0" {
+        return Some(0);
+    }
+    let (neg, digits) = match s.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, s),
+    };
+    match digits.first() {
+        Some(b'1'..=b'9') => {}
+        _ => return None,
+    }
+    let mut v: u64 = 0;
+    for &d in digits {
+        if !d.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add(u64::from(d - b'0'))?;
+    }
+    if neg {
+        if v > i64::MAX.unsigned_abs() + 1 {
+            return None;
+        }
+        Some(0i64.checked_sub_unsigned(v).unwrap_or(i64::MIN))
+    } else {
+        i64::try_from(v).ok()
+    }
+}
+
+fn parse_redis(buf: &[u8], limits: &Limits) -> Result<Option<Request>, ProtoError> {
+    let Some(&first) = buf.first() else {
+        return Ok(None);
+    };
+    if first != b'*' {
+        return parse_redis_inline(buf, limits);
+    }
+    let Some(cr) = find_c(buf, 0, b'\r') else {
+        if buf.len() > limits.max_inline_len {
+            return Err(ProtoError::MbulkCountTooBig);
+        }
+        return Ok(None);
+    };
+    if cr.saturating_add(2) > buf.len() {
+        return Ok(None);
+    }
+    let n = string2ll(buf.get(1..cr).unwrap_or(&[]))
+        .filter(|&n| usize::try_from(n).map_or(n <= 0, |u| u <= limits.max_multibulk_len))
+        .ok_or(ProtoError::InvalidMultibulkLength)?;
+    let mut pos = cr + 2;
+    if n <= 0 {
+        return Ok(Some(Request {
+            args: Vec::new(),
+            inline: false,
+            raw_len: pos,
+        }));
+    }
+    let n = usize::try_from(n).map_err(|_| ProtoError::InvalidMultibulkLength)?;
+    let mut args = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        let Some(cr) = find_c(buf, pos, b'\r') else {
+            if buf.len().saturating_sub(pos) > limits.max_inline_len {
+                return Err(ProtoError::BulkCountTooBig);
+            }
+            return Ok(None);
+        };
+        if cr.saturating_add(2) > buf.len() {
+            return Ok(None);
+        }
+        let b = buf.get(pos).copied().unwrap_or(0);
+        if b != b'$' {
+            return Err(ProtoError::ExpectedDollar { got: b });
+        }
+        let len = string2ll(buf.get(pos + 1..cr).unwrap_or(&[]))
+            .and_then(|l| usize::try_from(l).ok())
+            .filter(|&l| l <= limits.max_bulk_len)
+            .ok_or(ProtoError::InvalidBulkLength)?;
+        let start = cr + 2;
+        let end = start
+            .checked_add(len)
+            .ok_or(ProtoError::InvalidBulkLength)?;
+        if end.saturating_add(2) > buf.len() {
+            return Ok(None);
+        }
+        args.push(Bytes::copy_from_slice(buf.get(start..end).unwrap_or(&[])));
+        pos = end + 2;
+    }
+    Ok(Some(Request {
+        args,
+        inline: false,
+        raw_len: pos,
+    }))
+}
+
+fn parse_redis_inline(buf: &[u8], limits: &Limits) -> Result<Option<Request>, ProtoError> {
+    let Some(eol) = find_c(buf, 0, b'\n') else {
+        if buf.len() > limits.max_inline_len {
+            return Err(ProtoError::InlineTooBig);
+        }
+        return Ok(None);
+    };
+    let line = buf.get(..eol).unwrap_or(&[]);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let args = split_args(line)?;
+    if args.len() > limits.max_multibulk_len {
+        return Err(ProtoError::InvalidMultibulkLength);
+    }
+    Ok(Some(Request {
+        args,
+        inline: true,
+        raw_len: eol + 1,
+    }))
 }
 
 /// Parses one request from the start of `buf`. `Ok(None)`: more input needed.
@@ -390,6 +549,11 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// C `isspace`.
+fn c_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
 /// Splits an inline line into arguments: whitespace separated, with `"…"` (backslash escapes
 /// `\n \r \t \b \a \\ \" \xHH`) and `'…'` (only `\'`) quoting. A closing quote must be followed
 /// by whitespace or the end of the line.
@@ -398,7 +562,7 @@ pub fn split_args(line: &[u8]) -> Result<Vec<Bytes>, ProtoError> {
     let mut i = 0;
     let n = line.len();
     loop {
-        while i < n && line.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+        while i < n && line.get(i).is_some_and(|&b| c_space(b)) {
             i += 1;
         }
         if i >= n {
@@ -442,7 +606,7 @@ pub fn split_args(line: &[u8]) -> Result<Vec<Bytes>, ProtoError> {
                     return Err(ProtoError::UnbalancedQuotes);
                 }
                 if c == b'"' {
-                    if line.get(i + 1).is_some_and(|b| !b.is_ascii_whitespace()) {
+                    if line.get(i + 1).is_some_and(|&b| !c_space(b)) {
                         return Err(ProtoError::UnbalancedQuotes);
                     }
                     i += 1;
@@ -457,7 +621,7 @@ pub fn split_args(line: &[u8]) -> Result<Vec<Bytes>, ProtoError> {
                     continue;
                 }
                 if c == b'\'' {
-                    if line.get(i + 1).is_some_and(|b| !b.is_ascii_whitespace()) {
+                    if line.get(i + 1).is_some_and(|&b| !c_space(b)) {
                         return Err(ProtoError::UnbalancedQuotes);
                     }
                     i += 1;

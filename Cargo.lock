@@ -5559,6 +5559,7 @@ name = "rsh-proto-smb"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "aes-gcm",
  "bytes",
  "cmac",
  "hex",
@@ -5568,6 +5569,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "proptest",
  "rsh-base",
+ "rsh-proto-ntlm",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -5589,7 +5591,9 @@ dependencies = [
  "lettre",
  "md-5 0.11.0",
  "proptest",
+ "rcgen",
  "rsh-base",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -5597,6 +5601,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
 ]

@@ -17,7 +17,7 @@ use crate::events::{
 };
 use crate::handler::{PersistMeta, PersistOutcome, RedisHandler};
 use crate::keyspace::{Data, Entry, View, glob_match, unix_ms};
-use crate::persona::{CommandSpec, IntSpec, RedisPersona, ReplySpec};
+use crate::persona::{CommandSpec, IntSpec, RedisPersona, ReplySpec, StatsKind};
 use crate::rdb::{self, RdbHeader};
 use crate::resp::{self, ProtoError, Value};
 use crate::template::Template;
@@ -144,6 +144,53 @@ fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+/// Bytes as template text: valid UTF-8 kept, every other byte mapped to a private-use
+/// character that [`crate::persona::unraw`] turns back into the byte, so replies echo
+/// attacker bytes exactly.
+pub(crate) fn raw_text(b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len());
+    for chunk in b.utf8_chunks() {
+        out.push_str(chunk.valid());
+        for &x in chunk.invalid() {
+            out.push(char::from_u32(0xE000 + u32::from(x)).unwrap_or('?'));
+        }
+    }
+    out
+}
+
+/// At most `n` bytes of template text, counted as the bytes they stand for.
+fn clip_raw(s: &str, n: usize) -> String {
+    let b = crate::persona::unraw(s);
+    if b.len() <= n {
+        return s.to_owned();
+    }
+    raw_text(b.get(..n).unwrap_or(&[]))
+}
+
+/// Redis `sdscatrepr`: the argument quoted, with C escapes for everything not printable.
+fn repr(b: &[u8]) -> String {
+    let mut s = String::from("\"");
+    for &c in b {
+        match c {
+            b'\\' => s.push_str("\\\\"),
+            b'"' => s.push_str("\\\""),
+            b'\n' => s.push_str("\\n"),
+            b'\r' => s.push_str("\\r"),
+            b'\t' => s.push_str("\\t"),
+            0x07 => s.push_str("\\a"),
+            0x08 => s.push_str("\\b"),
+            0x20..=0x7e => s.push(char::from(c)),
+            _ => s.push_str(&format!("\\x{c:02x}")),
+        }
+    }
+    s.push('"');
+    s
+}
+
+fn has_flag(flags: &[String], f: &str) -> bool {
+    flags.iter().any(|x| x.eq_ignore_ascii_case(f))
+}
+
 fn upper(b: &[u8]) -> String {
     String::from_utf8_lossy(b).to_ascii_uppercase()
 }
@@ -220,8 +267,83 @@ fn io_reason(e: &std::io::Error) -> EndReason {
     }
 }
 
+/// Positions (in `argv[1..]`) of arguments that carry a secret.
+/// Configuration parameters whose value is a password: withheld from events like other secrets.
+fn secret_config(param: &[u8]) -> bool {
+    param.eq_ignore_ascii_case(b"requirepass") || param.eq_ignore_ascii_case(b"masterauth")
+}
+
+fn secret_positions(argv: &[Bytes]) -> Vec<usize> {
+    let name = upper(arg(argv, 0));
+    let rest = argv.get(1..).unwrap_or(&[]);
+    let is = |i: usize, w: &str| {
+        rest.get(i)
+            .is_some_and(|a| a.eq_ignore_ascii_case(w.as_bytes()))
+    };
+    match name.as_str() {
+        "AUTH" => match rest.len() {
+            1 => vec![0],
+            2 => vec![1],
+            n => (0..n).collect(),
+        },
+        "HELLO" => {
+            let mut v = Vec::new();
+            let mut i = 1;
+            while i < rest.len() {
+                if is(i, "AUTH") {
+                    v.push(i + 2);
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            v
+        }
+        "MIGRATE" => {
+            let mut v = Vec::new();
+            for i in 0..rest.len() {
+                if is(i, "AUTH") {
+                    v.push(i + 1);
+                } else if is(i, "AUTH2") {
+                    v.push(i + 2);
+                }
+            }
+            v
+        }
+        "ACL" if is(0, "SETUSER") => (2..rest.len())
+            .filter(|&i| {
+                rest.get(i)
+                    .and_then(|a| a.first())
+                    .is_some_and(|c| matches!(c, b'>' | b'<' | b'#' | b'!'))
+            })
+            .collect(),
+        "CONFIG" if is(0, "SET") => (1..rest.len())
+            .step_by(2)
+            .filter(|&i| rest.get(i).is_some_and(|p| secret_config(p)))
+            .map(|i| i + 1)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Commands that run immediately inside `MULTI` instead of being queued.
 const MULTI_IMMEDIATE: &[&str] = &["exec", "discard", "multi", "quit", "reset"];
+
+/// Distinct command names the statistics track (more than any command table has).
+const STATS_MAX_NAMES: usize = 4096;
+
+/// Highest value of the bucket holding `v` in a latency histogram of `digits` significant
+/// decimal digits and unit 1 (the value a percentile reports).
+fn hdr_highest(v: u64, digits: u32) -> u64 {
+    let largest = 10u64.saturating_pow(digits.min(5)).saturating_mul(2);
+    // Sub-bucket count: the power of two at or above `largest`.
+    let sbc_mag = 64 - (largest.saturating_sub(1)).leading_zeros();
+    let mask = (1u64 << sbc_mag.min(62)) - 1;
+    let pow2ceiling = 64 - (v | mask).leading_zeros();
+    let bucket = pow2ceiling.saturating_sub(sbc_mag);
+    let lowest = (v >> bucket) << bucket;
+    lowest.saturating_add((1u64 << bucket.min(62)) - 1)
+}
 
 pub(crate) struct Session {
     io: BoxedIo,
@@ -253,7 +375,28 @@ pub(crate) struct Session {
     config: Vec<(String, String)>,
     scripts: Vec<(String, Bytes)>,
     lastsave: Option<i64>,
+    /// Master named by this connection's `REPLICAOF` (never contacted).
+    replica_of: Option<(String, String)>,
     st: Stats,
+    /// Reads that delivered data.
+    reads: u64,
+    /// Reads that delivered at least one command.
+    pipe_cnt: u64,
+    /// Largest reply written so far.
+    max_reply: u64,
+    /// Largest reply written after the client model's peak reset.
+    max_reply_late: u64,
+    /// Peak-reset window `max_reply_late` belongs to.
+    peak_window: u64,
+    /// Monotonic time of the last read.
+    last_read: Duration,
+    /// The command being answered: raw request size, argument count and bytes, full name.
+    cur_raw_len: usize,
+    cur_argc: usize,
+    cur_argv_mem: usize,
+    /// While `EXEC` runs its queue: the number of queued commands and their argument bytes.
+    exec_queue: Option<(usize, usize)>,
+    cur_cmd: String,
 }
 
 impl Session {
@@ -302,7 +445,19 @@ impl Session {
             config: Vec::new(),
             scripts: Vec::new(),
             lastsave: None,
+            replica_of: None,
             st: Stats::default(),
+            reads: 0,
+            pipe_cnt: 0,
+            max_reply: 0,
+            max_reply_late: 0,
+            peak_window: 0,
+            last_read: started,
+            cur_raw_len: 0,
+            cur_argc: 0,
+            cur_argv_mem: 0,
+            exec_queue: None,
+            cur_cmd: String::new(),
             p,
         }
     }
@@ -397,6 +552,25 @@ impl Session {
         Arg::new(b, self.p.limits.max_recorded_arg)
     }
 
+    /// Arguments of a command (`argv` without the name) as recorded in events, with every
+    /// secret replaced by [`Arg::redacted`]: the credential itself is reported once, in the
+    /// `Credential` event.
+    fn rec_cmd_args(&self, argv: &[Bytes]) -> Vec<Arg> {
+        let rest = argv.get(1..).unwrap_or(&[]);
+        let secret = secret_positions(argv);
+        rest.iter()
+            .take(self.p.limits.max_recorded_args)
+            .enumerate()
+            .map(|(i, a)| {
+                if secret.contains(&i) {
+                    Arg::redacted(a.len())
+                } else {
+                    self.rec(a)
+                }
+            })
+            .collect()
+    }
+
     fn rec_all(&self, args: &[Bytes]) -> Vec<Arg> {
         args.iter()
             .take(self.p.limits.max_recorded_args)
@@ -439,10 +613,305 @@ impl Session {
     }
 
     fn lookup(&self, vars: &[(&str, String)], name: &str, a: Option<usize>) -> Option<String> {
+        let v = self.lookup_raw(vars, name, a)?;
+        Some(match a {
+            Some(n) if !matches!(name, "rand_hex" | "rand_digits" | "rand_int") => clip_raw(&v, n),
+            _ => v,
+        })
+    }
+
+    fn now_us(&self) -> u64 {
+        u64::try_from(
+            self.env
+                .now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros(),
+        )
+        .unwrap_or(u64::MAX)
+    }
+
+    fn rand_u64(&self) -> u64 {
+        u64::from_le_bytes(rsh_base::random_array::<8>(self.env.as_ref()))
+    }
+
+    fn dyn_value(&self, name: &str) -> Option<String> {
+        let d = self.p.dynamic_values.iter().find(|d| d.name == name)?;
+        let store = self.h.store();
+        let c = &store.counters;
+        let secs = self.now_ms().saturating_sub(store.started_ms()) / 1000;
+        let keys = if d.per_key > 0 { self.total_keys() } else { 0 };
+        let jitter = if d.jitter > 0 {
+            self.rand_u64() % d.jitter.saturating_add(1)
+        } else {
+            0
+        };
+        let v = i128::from(d.base)
+            + i128::from(d.per_second) * i128::from(secs)
+            + i128::from(d.per_command) * i128::from(c.commands.load(Ordering::Relaxed))
+            + i128::from(d.per_connection) * i128::from(c.connections.load(Ordering::Relaxed))
+            + i128::from(d.per_key) * i128::from(keys)
+            + i128::from(jitter)
+            + if d.from_start {
+                i128::from(self.start_secs())
+            } else {
+                0
+            };
+        Some(if d.human {
+            human_bytes(u64::try_from(v.max(0)).unwrap_or(u64::MAX))
+        } else if d.scale > 0 {
+            let div = 10i128.checked_pow(d.scale.min(18)).unwrap_or(1);
+            let sign = if v < 0 { "-" } else { "" };
+            let a = v.abs();
+            format!(
+                "{sign}{}.{:0w$}",
+                a / div,
+                a % div,
+                w = usize::try_from(d.scale.min(18)).unwrap_or(0)
+            )
+        } else {
+            v.to_string()
+        })
+    }
+
+    /// Server start, Unix seconds: the store's creation minus the persona's uptime offset.
+    fn start_secs(&self) -> u64 {
+        (self.h.store().started_ms() / 1000).saturating_sub(self.p.dynamics.uptime_offset_secs)
+    }
+
+    fn age_ms(&self) -> u64 {
+        u64::try_from(
+            self.env
+                .monotonic()
+                .saturating_sub(self.started)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX)
+    }
+
+    /// Reply buffer size and peak, per the client model.
+    fn reply_buffer(&self) -> (u64, u64) {
+        let cm = &self.p.client_model;
+        if cm.reply_buffer_initial == 0 {
+            return (cm.reply_buffer, self.max_reply.min(cm.reply_buffer));
+        }
+        let age = self.age_ms();
+        let rbs = if age < cm.shrink_ms {
+            cm.reply_buffer_initial
+        } else {
+            cm.reply_buffer
+        };
+        let rbp = match self.peak_window_now() {
+            None => cm.reply_buffer_initial,
+            Some(w) if w == self.peak_window => self.max_reply_late.min(rbs),
+            Some(_) => 0,
+        };
+        (rbs, rbp)
+    }
+
+    /// Peak-reset window of the connection's current age (`None` before the first reset).
+    fn peak_window_now(&self) -> Option<u64> {
+        let cm = &self.p.client_model;
+        let since = self.age_ms().checked_sub(cm.peak_reset_ms)?;
+        Some(since.checked_div(cm.peak_period_ms).unwrap_or(0))
+    }
+
+    // Statistics ------------------------------------------------------------------------------
+
+    /// Counts the error replies among `replies` (and inside arrays, as `EXEC` answers them).
+    fn count_errors(&self, replies: &[Reply]) {
+        let Some(st) = &self.p.stats else {
+            return;
+        };
+        fn walk(v: &Value, out: &mut Vec<Bytes>) {
+            match v {
+                Value::Error(t) | Value::BulkError(t) => out.push(t.clone()),
+                Value::Array(items) => items.iter().for_each(|i| walk(i, out)),
+                _ => {}
+            }
+        }
+        let mut errs = Vec::new();
+        for r in replies {
+            match r {
+                Reply::V(v) => walk(v, &mut errs),
+                Reply::Raw(b) if b.first() == Some(&b'-') => {
+                    let line = b.split(|&c| c == b'\r').next().unwrap_or(&[]);
+                    errs.push(Bytes::copy_from_slice(line.get(1..).unwrap_or(&[])));
+                }
+                Reply::Raw(_) => {}
+            }
+        }
+        for e in errs {
+            self.h
+                .store()
+                .stats()
+                .error(&error_code(&e), st.max_error_codes);
+        }
+    }
+
+    /// Records one executed call of `full` (`config|get`) and whether it failed.
+    fn stat_call(&self, full: &str, failed: bool) {
+        let Some(st) = &self.p.stats else {
+            return;
+        };
+        let usec = st
+            .commands
+            .iter()
+            .find(|c| c.name == full)
+            .and_then(|c| c.usec.checked_div(c.calls))
+            .unwrap_or(st.default_usec);
+        self.h.store().stats().command(full, STATS_MAX_NAMES, |c| {
+            c.calls = c.calls.saturating_add(1);
+            c.usec = c.usec.saturating_add(usec);
+            if failed {
+                c.failed = c.failed.saturating_add(1);
+            }
+        });
+    }
+
+    /// Records one call of `full` refused before execution.
+    fn stat_reject(&self, full: &str) {
+        if self.p.stats.is_none() {
+            return;
+        }
+        self.h.store().stats().command(full, STATS_MAX_NAMES, |c| {
+            c.rejected = c.rejected.saturating_add(1)
+        });
+    }
+
+    /// Full lower-case name (`config|get`) of a resolvable command.
+    fn full_name(p: &RedisPersona, args: &[Bytes]) -> Option<String> {
+        let spec = Self::resolve(p, &upper(args.first()?))?;
+        let canon = spec.name.to_ascii_lowercase();
+        if spec.subcommands.is_empty() {
+            return Some(canon);
+        }
+        let sub = upper(args.get(1)?);
+        let s = spec
+            .subcommands
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&sub))?;
+        Some(format!("{canon}|{}", s.name.to_ascii_lowercase()))
+    }
+
+    /// Statistics lines of one `INFO` section.
+    fn stats_lines(&self, kind: StatsKind) -> Vec<String> {
+        let Some(st) = &self.p.stats else {
+            return Vec::new();
+        };
+        let live = self.h.store().stats();
+        let mut out = Vec::new();
+        if kind == StatsKind::Errors {
+            let (errs, _) = live.errors();
+            let mut all: std::collections::BTreeMap<String, u64> = errs;
+            for (code, n) in &st.errors {
+                let e = all.entry(code.clone()).or_insert(0);
+                *e = e.saturating_add(*n);
+            }
+            for (code, n) in all {
+                let v: Vars = vec![("name", code), ("count", n.to_string())];
+                out.push(self.render(&st.error_line, &v));
+            }
+            return out;
+        }
+        let names: Vec<String> = match self.p.table() {
+            Some(t) => t.list.iter().map(|(n, _)| n.clone()).collect(),
+            None => self
+                .p
+                .commands
+                .iter()
+                .flat_map(|c| {
+                    let base = c.name.to_ascii_lowercase();
+                    std::iter::once(base.clone()).chain(
+                        c.subcommands
+                            .iter()
+                            .map(move |s| format!("{base}|{}", s.name.to_ascii_lowercase())),
+                    )
+                })
+                .collect(),
+        };
+        for name in names {
+            let base = st.commands.iter().find(|c| c.name == name);
+            let own = live
+                .command_stat(&name.to_ascii_lowercase())
+                .unwrap_or_default();
+            let calls = own.calls.saturating_add(base.map_or(0, |b| b.calls));
+            let usec = own.usec.saturating_add(base.map_or(0, |b| b.usec));
+            let rejected = own.rejected.saturating_add(base.map_or(0, |b| b.rejected));
+            let failed = own.failed.saturating_add(base.map_or(0, |b| b.failed));
+            match kind {
+                StatsKind::Commands if calls > 0 || rejected > 0 || failed > 0 => {
+                    let per_call = if calls == 0 {
+                        "0.00".to_owned()
+                    } else {
+                        let hundredths = u128::from(usec) * 100 * 2 / u128::from(calls);
+                        let r = hundredths.div_ceil(2);
+                        format!("{}.{:02}", r / 100, r % 100)
+                    };
+                    let v: Vars = vec![
+                        ("name", name),
+                        ("calls", calls.to_string()),
+                        ("usec", usec.to_string()),
+                        ("usec_per_call", per_call),
+                        ("rejected", rejected.to_string()),
+                        ("failed", failed.to_string()),
+                    ];
+                    out.push(self.render(&st.command_line, &v));
+                }
+                StatsKind::Latency if calls > 0 => {
+                    let (p50, p99, p999) = match base.and_then(|b| b.latency.clone()) {
+                        Some(l) => l,
+                        None => {
+                            let per = usec.checked_div(calls).unwrap_or(0);
+                            let q = hdr_highest(per.saturating_mul(1000), st.latency_digits);
+                            let t = format!("{}.{:03}", q / 1000, q % 1000);
+                            (t.clone(), t.clone(), t)
+                        }
+                    };
+                    let v: Vars = vec![("name", name), ("p50", p50), ("p99", p99), ("p999", p999)];
+                    out.push(self.render(&st.latency_line, &v));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn client_flags(&self) -> String {
+        let letters = &self.p.client_model.flag_letters;
+        let get = |k: &str| {
+            letters
+                .iter()
+                .find(|(s, _)| s == k)
+                .map(|(_, l)| l.clone())
+                .unwrap_or_default()
+        };
+        let mut s = String::new();
+        if self.monitor {
+            s.push_str(&get("monitor"));
+        }
+        if self.subscribed() > 0 || !self.shard.is_empty() {
+            s.push_str(&get("pubsub"));
+        }
+        if self.multi.is_some() || self.exec_queue.is_some() {
+            s.push_str(&get("multi"));
+        }
+        if s.is_empty() {
+            s = get("normal");
+        }
+        s
+    }
+
+    fn lookup_raw(&self, vars: &[(&str, String)], name: &str, a: Option<usize>) -> Option<String> {
         if let Some((_, v)) = vars.iter().find(|(k, _)| *k == name) {
             return Some(v.clone());
         }
+        if let Some(d) = name.strip_prefix("dyn.") {
+            return self.dyn_value(d);
+        }
         let p = &self.p;
+        let cm = &p.client_model;
+        let secs_since = |t: Duration| self.env.monotonic().saturating_sub(t).as_secs().to_string();
         let c = &self.h.store().counters;
         Some(match name {
             "version" => p.server.version.clone(),
@@ -479,12 +948,115 @@ impl Session {
                 .base_connections
                 .saturating_add(c.connections.load(Ordering::Relaxed))
                 .to_string(),
-            "keyspace_hits" => c.hits.load(Ordering::Relaxed).to_string(),
-            "keyspace_misses" => c.misses.load(Ordering::Relaxed).to_string(),
+            "keyspace_hits" => p
+                .dynamics
+                .base_keyspace_hits
+                .saturating_add(c.hits.load(Ordering::Relaxed))
+                .to_string(),
+            "keyspace_misses" => p
+                .dynamics
+                .base_keyspace_misses
+                .saturating_add(c.misses.load(Ordering::Relaxed))
+                .to_string(),
             "unix_time" => (self.now_ms() / 1000).to_string(),
             "unix_time_ms" => self.now_ms().to_string(),
             "rand_hex" => self.random_text(a.unwrap_or(8), false),
             "rand_digits" => self.random_text(a.unwrap_or(8), true),
+            "rand_int" => {
+                let hi = u64::try_from(a.unwrap_or(9)).unwrap_or(u64::MAX);
+                (self.rand_u64() % hi.saturating_add(1)).to_string()
+            }
+            "unix_time_us" => self.now_us().to_string(),
+            "lru_clock" => ((self.now_ms() / 1000) & 0x00FF_FFFF).to_string(),
+            "start_time" => self.start_secs().to_string(),
+            "monitor_time" => {
+                let us = self.now_us();
+                format!("{}.{:06}", us / 1_000_000, us % 1_000_000)
+            }
+            "age" => secs_since(self.started),
+            "idle" => secs_since(self.last_read),
+            "cmd" => self.cur_cmd.clone(),
+            "qbuf" => self.cur_raw_len.to_string(),
+            "qbuf_free" => cm
+                .query_buffer
+                .saturating_sub(u64::try_from(self.cur_raw_len).unwrap_or(u64::MAX))
+                .to_string(),
+            "argv_mem" => self.cur_argv_mem.to_string(),
+            "tot_mem" => {
+                let argc = u64::try_from(self.cur_argc).unwrap_or(u64::MAX);
+                let mem = u64::try_from(self.cur_argv_mem).unwrap_or(u64::MAX);
+                cm.mem_base
+                    .saturating_add(mem)
+                    .saturating_add(cm.mem_per_arg.saturating_mul(argc))
+                    .saturating_add(self.reply_buffer().0.saturating_sub(cm.reply_buffer))
+                    .saturating_add(if self.subscribed() > 0 || !self.shard.is_empty() {
+                        cm.mem_subscribed
+                    } else {
+                        0
+                    })
+                    .to_string()
+            }
+            "rbs" => self.reply_buffer().0.to_string(),
+            "rbp" => self.reply_buffer().1.to_string(),
+            "tot_net_in" => self.st.bytes_in.to_string(),
+            "tot_net_out" => self.st.bytes_out.to_string(),
+            "tot_cmds" => self.st.commands.saturating_sub(1).to_string(),
+            "read_events" => self.reads.to_string(),
+            "pipeline_sum" => self.st.commands.to_string(),
+            "pipeline_cnt" => self.pipe_cnt.to_string(),
+            "multi" => match (&self.exec_queue, &self.multi) {
+                (Some((n, _)), _) => n.to_string(),
+                (None, Some(q)) => q.len().to_string(),
+                (None, None) => "-1".to_owned(),
+            },
+            "multi_mem" => match (&self.exec_queue, &self.multi) {
+                (Some((_, m)), _) => m.to_string(),
+                (None, Some(q)) => q
+                    .iter()
+                    .map(|c| c.iter().map(Bytes::len).sum::<usize>())
+                    .sum::<usize>()
+                    .to_string(),
+                (None, None) => "0".to_owned(),
+            },
+            "sub" => self.channels.len().to_string(),
+            "psub" => self.patterns.len().to_string(),
+            "ssub" => self.shard.len().to_string(),
+            "lib_name" => self.lib_name.as_deref().map(raw_text).unwrap_or_default(),
+            "lib_ver" => self.lib_ver.as_deref().map(raw_text).unwrap_or_default(),
+            "client_flags" => self.client_flags(),
+            "auth_failures" => {
+                // Rejected credentials: the error-statistics count of the persona's own
+                // `wrongpass` reply code (baseline plus this decoy's replies).
+                let code = match &p.auth.wrongpass {
+                    ReplySpec::Error(t) => error_code(t.source().as_bytes()),
+                    _ => return Some("0".to_owned()),
+                };
+                let base: u64 = p.stats.as_ref().map_or(0, |s| {
+                    s.errors
+                        .iter()
+                        .filter(|(c, _)| *c == code)
+                        .map(|(_, n)| *n)
+                        .sum()
+                });
+                let live = self
+                    .h
+                    .store()
+                    .stats()
+                    .errors()
+                    .0
+                    .get(&code)
+                    .copied()
+                    .unwrap_or(0);
+                base.saturating_add(live).to_string()
+            }
+            "total_error_replies" => {
+                let base: u64 = p
+                    .stats
+                    .as_ref()
+                    .map_or(0, |s| s.errors.iter().map(|(_, n)| *n).sum());
+                base.saturating_add(self.h.store().stats().errors().1)
+                    .to_string()
+            }
             _ => return None,
         })
     }
@@ -510,25 +1082,53 @@ impl Session {
     /// `{command}`, `{subcommand}`, `{arg}` and `{args}` for an error about `args`.
     fn cmd_vars(&self, command: &str, args: &[Bytes]) -> Vars {
         let f = &self.p.errors.args_format;
-        let clip = |b: &[u8]| -> String { lossy(b).chars().take(f.max_len).collect() };
+        // With a shared budget the server clips bytes (`%.*s`); otherwise characters.
+        let clip = |b: &[u8], n: usize| -> String {
+            if f.max_total.is_some() {
+                raw_text(b.get(..n.min(b.len())).unwrap_or(&[]))
+            } else {
+                raw_text(b).chars().take(n).collect()
+            }
+        };
         let mut rendered = String::new();
+        let mut used = 0usize;
         for a in args.iter().skip(1).take(f.max_items) {
-            let v: Vars = vec![("arg", clip(a))];
-            rendered.push_str(&self.render(&f.item, &v));
+            let n = match f.max_total {
+                Some(t) if used >= t => break,
+                Some(t) => (t - used).min(f.max_len),
+                None => f.max_len,
+            };
+            let v: Vars = vec![("arg", clip(a, n))];
+            let item = self.render(&f.item, &v);
+            used = used.saturating_add(crate::persona::unraw(&item).len());
+            rendered.push_str(&item);
         }
+        let name = args.first().map(|n| raw_text(n)).unwrap_or_default();
         vec![
             ("command", command.to_owned()),
             (
                 "subcommand",
-                args.get(1).map(|s| clip(s)).unwrap_or_default(),
+                args.get(1).map(|s| clip(s, f.max_len)).unwrap_or_default(),
             ),
-            ("arg", args.get(1).map(|s| clip(s)).unwrap_or_default()),
+            (
+                "arg",
+                args.get(1).map(|s| clip(s, f.max_len)).unwrap_or_default(),
+            ),
             ("args", rendered),
+            ("name_upper", name.to_ascii_uppercase()),
+            ("name", name),
         ]
     }
 
     fn err(&self, spec: &ReplySpec, command: &str, args: &[Bytes]) -> Reply {
         let vars = self.cmd_vars(command, args);
+        self.build(spec, &vars)
+    }
+
+    /// [`Self::err`] with extra variables taking precedence.
+    fn err_with(&self, spec: &ReplySpec, command: &str, args: &[Bytes], extra: Vars) -> Reply {
+        let mut vars = extra;
+        vars.extend(self.cmd_vars(command, args));
         self.build(spec, &vars)
     }
 
@@ -676,6 +1276,8 @@ impl Session {
             .st
             .bytes_in
             .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        self.reads = self.reads.saturating_add(1);
+        self.last_read = self.env.monotonic();
         self.buf
             .extend_from_slice(self.rbuf.get(..n).unwrap_or(&[]));
         self.st.peak = self.st.peak.max(self.buf.len());
@@ -722,13 +1324,25 @@ impl Session {
             if self.buf.is_empty() {
                 return None;
             }
-            match resp::parse_request(&self.buf, &limits) {
+            match resp::parse_request_with(&self.buf, &limits, self.p.protocol.wire) {
                 Ok(None) => return None,
                 Ok(Some(req)) => {
                     let _ = self.buf.split_to(req.raw_len.min(self.buf.len()));
                     if req.args.is_empty() {
                         continue;
                     }
+                    if index == 0 {
+                        self.pipe_cnt = self.pipe_cnt.saturating_add(1);
+                    } else if index.is_multiple_of(self.p.limits.max_pipeline.max(1)) {
+                        // Pipeline depth bound: write what is answered, let others run.
+                        if let Err(e) = self.flush().await {
+                            return Some(e);
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    self.cur_raw_len = req.raw_len;
+                    self.cur_argc = req.args.len();
+                    self.cur_argv_mem = req.args.iter().map(Bytes::len).sum();
                     if req.inline && !self.p.protocol.inline {
                         self.anomaly(AnomalyKind::InlineRefused, lossy(arg(&req.args, 0)));
                         return Some(self.protocol_error(ProtoError::InvalidMultibulkLength, &[]));
@@ -767,13 +1381,24 @@ impl Session {
         let pe = &self.p.errors.protocol;
         let (spec, vars): (&ReplySpec, Vars) = match &e {
             ProtoError::InvalidBulkLength => (&pe.invalid_bulk_length, vec![]),
-            ProtoError::ExpectedDollar { got } => (
-                &pe.expected_dollar,
-                vec![("arg", char::from(*got).to_string())],
-            ),
+            ProtoError::ExpectedDollar { got } => {
+                (&pe.expected_dollar, vec![("arg", raw_text(&[*got]))])
+            }
             ProtoError::UnbalancedQuotes => (&pe.unbalanced_quotes, vec![]),
             ProtoError::InlineTooBig => (&pe.inline_too_big, vec![]),
             ProtoError::BadTerminator => (&pe.bad_terminator, vec![]),
+            ProtoError::MbulkCountTooBig => (
+                pe.mbulk_count_too_big
+                    .as_ref()
+                    .unwrap_or(&pe.invalid_multibulk_length),
+                vec![],
+            ),
+            ProtoError::BulkCountTooBig => (
+                pe.bulk_count_too_big
+                    .as_ref()
+                    .unwrap_or(&pe.invalid_bulk_length),
+                vec![],
+            ),
             _ => (&pe.invalid_multibulk_length, vec![]),
         };
         let r = self.build(spec, &vars);
@@ -791,6 +1416,16 @@ impl Session {
         if tmp.len() > self.p.limits.max_output_buffer {
             return Err(EndReason::OutputLimit);
         }
+        let len = u64::try_from(tmp.len()).unwrap_or(u64::MAX);
+        self.max_reply = self.max_reply.max(len);
+        if let Some(w) = self.peak_window_now() {
+            if w != self.peak_window {
+                self.peak_window = w;
+                self.max_reply_late = 0;
+            }
+            self.max_reply_late = self.max_reply_late.max(len);
+        }
+        self.count_errors(replies);
         self.out.extend_from_slice(&tmp);
         Ok(())
     }
@@ -858,19 +1493,24 @@ impl Session {
                 hex::encode(name.get(..name.len().min(32)).unwrap_or(&[])),
             );
         }
+        self.cur_cmd = up.to_ascii_lowercase();
         let done = if p
             .protocol
             .close_commands
             .iter()
             .any(|c| c.eq_ignore_ascii_case(&up))
         {
+            if p.protocol.close_commands_drop_replies {
+                self.out.clear();
+            }
             Done {
                 replies: vec![],
                 outcome: Outcome::Silent,
                 end: Some(EndReason::PolicyClose),
                 miss: false,
             }
-        } else if self.monitor && up != "QUIT" && up != "RESET" {
+        } else if self.monitor && p.replies.monitor_feed.is_none() && up != "QUIT" && up != "RESET"
+        {
             Done {
                 replies: vec![],
                 outcome: Outcome::Silent,
@@ -893,7 +1533,7 @@ impl Session {
         self.emit(RedisEventKind::Command {
             index,
             name: self.rec(&name),
-            args: self.rec_all(args.get(1..).unwrap_or(&[])),
+            args: self.rec_cmd_args(&args),
             argc: args.len().saturating_sub(1),
             inline,
             pipelined,
@@ -913,14 +1553,21 @@ impl Session {
             return self.reject(r);
         }
         let Some(spec) = Self::resolve(p, up) else {
-            let r = self.err(&p.errors.unknown_command, &lossy(arg(args, 0)), args);
+            let spec = match &p.errors.unknown_command_no_args {
+                Some(s) if args.len() == 1 => s,
+                _ => &p.errors.unknown_command,
+            };
+            let r = self.err(spec, &raw_text(arg(args, 0)), args);
             return self.reject(r);
         };
         let canon = spec.name.to_ascii_lowercase();
         if !arity_ok(spec.arity, args.len()) {
+            self.stat_reject(&canon);
             let r = self.err(&p.errors.wrong_arity, &canon, args);
             return self.reject(r);
         }
+        let mut full = canon.clone();
+        let mut flags = &spec.flags;
         if !spec.subcommands.is_empty()
             && let Some(sub) = args.get(1)
         {
@@ -936,15 +1583,44 @@ impl Session {
                 }
                 Some(s) if !arity_ok(s.arity, args.len()) => {
                     let full = format!("{canon}|{}", s.name.to_ascii_lowercase());
+                    self.stat_reject(&full);
                     let r = self.err(&p.errors.wrong_arity, &full, args);
                     return self.reject(r);
                 }
-                Some(_) => {}
+                Some(s) => {
+                    full = format!("{canon}|{}", s.name.to_ascii_lowercase());
+                    if !s.flags.is_empty() {
+                        flags = &s.flags;
+                    }
+                }
             }
+        }
+        self.cur_cmd.clone_from(&full);
+        if let Some(pc) = p
+            .protected
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&full) || c.name.eq_ignore_ascii_case(&canon))
+        {
+            self.protected_attempt(&canon, args);
+            self.stat_reject(&full);
+            let r = self.err(&pc.reply, &canon, args);
+            return self.reject(r);
         }
         let canon_up = canon.to_ascii_uppercase();
         if !p.auth.noauth_before_lookup && self.needs_auth(&canon_up) {
+            self.stat_reject(&full);
             let r = self.err(&p.auth.noauth, &canon, args);
+            return self.reject(r);
+        }
+        if self.monitor
+            && p.replies.monitor_feed.is_some()
+            && let Some(spec) = &p.errors.monitor_keyspace
+            && ["readonly", "write", "may_replicate"]
+                .iter()
+                .any(|f| has_flag(flags, f))
+        {
+            self.stat_reject(&full);
+            let r = self.err(spec, &canon, args);
             return self.reject(r);
         }
         if self.proto < 3
@@ -955,6 +1631,7 @@ impl Session {
                 .iter()
                 .any(|c| c.eq_ignore_ascii_case(&canon_up))
         {
+            self.stat_reject(&full);
             let r = self.err(&p.errors.pubsub_context, &canon, args);
             return Done::reply(r);
         }
@@ -976,7 +1653,37 @@ impl Session {
                 ..Done::reply(self.build(&p.replies.queued, &[]))
             };
         }
-        self.exec(&canon, args).await
+        let feed = self.monitor
+            && !has_flag(flags, "skip_monitor")
+            && !has_flag(flags, "admin")
+            && !matches!(canon.as_str(), "monitor" | "quit" | "reset");
+        let mut done = self.exec(&canon, args).await;
+        self.stat_call(&full, matches!(done.outcome, Outcome::Error { .. }));
+        if feed
+            && self.monitor
+            && let Some(t) = &p.replies.monitor_feed
+        {
+            let a: Vec<String> = args.iter().map(|x| repr(x)).collect();
+            let vars: Vars = vec![("monitor_args", a.join(" "))];
+            let line = crate::persona::unraw(&self.render(t, &vars));
+            done.replies
+                .push(Reply::V(Value::Simple(Bytes::from(line))));
+        }
+        done
+    }
+
+    /// Events for a command refused as protected: the attempt is still evidence.
+    fn protected_attempt(&mut self, canon: &str, args: &[Bytes]) {
+        let sub = upper(arg(args, 1));
+        if canon == "module" && (sub == "LOAD" || sub == "LOADEX") {
+            self.emit(RedisEventKind::ModuleLoad {
+                subcommand: sub,
+                path: self.rec(arg(args, 2)),
+                args: self.rec_all(args.get(3..).unwrap_or(&[])),
+            });
+        } else {
+            self.admin(&canon.to_ascii_uppercase(), args);
+        }
     }
 
     fn find_recorded<'p>(
@@ -1011,7 +1718,7 @@ impl Session {
         self.st.misses = self.st.misses.saturating_add(1);
         self.emit(RedisEventKind::Miss {
             command: up,
-            args: self.rec_all(args.get(1..).unwrap_or(&[])),
+            args: self.rec_cmd_args(args),
         });
         let r = self.err(&p.miss, canon, args);
         Done {
@@ -1097,7 +1804,13 @@ impl Session {
             "lastsave" => Done::reply(int(self
                 .lastsave
                 .unwrap_or_else(|| self.int_spec(&p.replies.lastsave)))),
-            "role" => Done::reply(self.build(&p.replies.role, &[])),
+            "role" => match (&self.replica_of, &p.replies.role_replica) {
+                (Some((h, port)), Some(spec)) => {
+                    let v: Vars = vec![("master_host", h.clone()), ("master_port", port.clone())];
+                    Done::reply(self.build(spec, &v))
+                }
+                _ => Done::reply(self.build(&p.replies.role, &[])),
+            },
             "save" | "bgsave" => {
                 self.persist(&up);
                 let spec = if canon == "save" {
@@ -1202,7 +1915,7 @@ impl Session {
     fn admin(&mut self, up: &str, args: &[Bytes]) {
         self.emit(RedisEventKind::Admin {
             command: up.to_owned(),
-            args: self.rec_all(args.get(1..).unwrap_or(&[])),
+            args: self.rec_cmd_args(args),
         });
     }
 
@@ -1215,6 +1928,9 @@ impl Session {
     }
 
     fn ping(&mut self, args: &[Bytes]) -> Done {
+        if args.len() > 2 {
+            return Done::reply(self.err(&self.p.errors.wrong_arity, "ping", args));
+        }
         if self.proto < 3 && (self.subscribed() > 0 || !self.shard.is_empty()) {
             let vars: Vars = vec![("arg", lossy(arg(args, 1)))];
             let r = match self.build(&self.p.replies.pubsub_ping, &vars) {
@@ -1277,9 +1993,22 @@ impl Session {
             workstation: self.client_name.as_deref().map(lossy),
             secret,
         };
-        let h = Arc::clone(&self.h);
-        let conn = self.conn.clone();
-        let decision = h.auth_policy().check(&conn, SERVICE, &cred).await;
+        let nopass = user.is_some()
+            && self
+                .p
+                .auth
+                .nopass_users
+                .iter()
+                .any(|u| u.as_bytes() == user.unwrap_or_default());
+        let decision = if nopass {
+            AuthDecision::Accept {
+                principal: username.clone(),
+            }
+        } else {
+            let h = Arc::clone(&self.h);
+            let conn = self.conn.clone();
+            h.auth_policy().check(&conn, SERVICE, &cred).await
+        };
         self.st.credentials = self.st.credentials.saturating_add(1);
         self.emit(RedisEventKind::Credential {
             credential: cred,
@@ -1334,7 +2063,14 @@ impl Session {
                     ver = u8::try_from(n).unwrap_or(2);
                 }
                 Some(_) => return Done::reply(self.err(&p.protocol.noproto, "hello", args)),
-                None => return Done::reply(self.err(&p.errors.not_integer, "hello", args)),
+                None => {
+                    let spec = p
+                        .protocol
+                        .version_not_integer
+                        .as_ref()
+                        .unwrap_or(&p.errors.not_integer);
+                    return Done::reply(self.err(spec, "hello", args));
+                }
             }
         }
         let mut creds = None;
@@ -1342,14 +2078,21 @@ impl Session {
         let mut i = 2;
         while i < args.len() {
             let opt = upper(arg(args, i));
-            if opt == "AUTH" && i + 2 < args.len() {
+            let more = args.len() - i - 1;
+            if opt == "AUTH" && more >= 2 {
                 creds = Some((arg(args, i + 1).to_vec(), arg(args, i + 2).to_vec()));
                 i += 3;
-            } else if opt == "SETNAME" && i + 1 < args.len() {
-                name = Some(Bytes::copy_from_slice(arg(args, i + 1)));
+            } else if opt == "SETNAME" && more >= 1 {
+                let n = Bytes::copy_from_slice(arg(args, i + 1));
+                if !Self::valid_client_name(&n) {
+                    return Done::reply(self.err(&p.errors.client_name, "hello", args));
+                }
+                name = Some(n);
                 i += 2;
             } else {
-                return Done::reply(self.err(&p.errors.syntax, "hello", args));
+                let spec = p.protocol.hello_syntax.as_ref().unwrap_or(&p.errors.syntax);
+                let vars: Vars = vec![("arg", raw_text(arg(args, i)))];
+                return Done::reply(self.err_with(spec, "hello", args, vars));
             }
         }
         if let Some((u, pw)) = &creds
@@ -1361,9 +2104,6 @@ impl Session {
             return Done::reply(self.err(&p.auth.hello_noauth, "hello", args));
         }
         if let Some(n) = &name {
-            if !Self::valid_client_name(n) {
-                return Done::reply(self.err(&p.errors.client_name, "hello", args));
-            }
             self.client_name = (!n.is_empty()).then(|| n.clone());
         }
         self.proto = ver;
@@ -1451,6 +2191,17 @@ impl Session {
     }
 
     fn flush_cmd(&mut self, canon: &str, args: &[Bytes]) -> Done {
+        let mode_ok = match args.len() {
+            1 => true,
+            2 => {
+                let m = arg(args, 1);
+                m.eq_ignore_ascii_case(b"ASYNC") || m.eq_ignore_ascii_case(b"SYNC")
+            }
+            _ => false,
+        };
+        if !mode_ok {
+            return Done::reply(self.err(&self.p.errors.syntax, canon, args));
+        }
         self.admin(&canon.to_ascii_uppercase(), args);
         let (db, all) = (self.db, canon == "flushall");
         let dbs = self.p.server.databases;
@@ -1464,10 +2215,59 @@ impl Session {
         Done::reply(self.ok())
     }
 
+    /// Keys of `db` in hash-table order: `(table size, [(bucket, key)])` sorted by bucket,
+    /// then chain position. Without a persona layout: one bucket per key in byte order.
+    fn table_order(&self, db: u32) -> (u64, Vec<(u64, Bytes)>) {
+        let keys = self.view(|v| v.keys(db));
+        let Some(l) = &self.p.keyspace_layout else {
+            let n = u64::try_from(keys.len()).unwrap_or(u64::MAX);
+            return (
+                n.max(1),
+                keys.into_iter()
+                    .enumerate()
+                    .map(|(i, k)| (u64::try_from(i).unwrap_or(u64::MAX), k))
+                    .collect(),
+            );
+        };
+        let count = u64::try_from(keys.len()).unwrap_or(u64::MAX);
+        let mut size = l.table_size.max(1);
+        while count > size.saturating_mul(l.max_load) && size < 1 << 32 {
+            size = size.saturating_mul(2);
+        }
+        let hash = |k: &[u8]| -> u64 {
+            let d = Sha256::digest(k);
+            u64::from_le_bytes(d.get(..8).and_then(|b| b.try_into().ok()).unwrap_or([0; 8]))
+        };
+        let grow = size / l.table_size.max(1);
+        let mut placed: Vec<(u64, usize, Bytes)> = keys
+            .into_iter()
+            .map(|k| {
+                let known = l.buckets.iter().filter(|b| b.db == db).find_map(|b| {
+                    b.keys
+                        .iter()
+                        .position(|x| x.as_bytes() == &k[..])
+                        .map(|pos| (b.bucket, pos))
+                });
+                let h = hash(&k);
+                match known {
+                    // Higher bits of a grown table: from the key hash.
+                    Some((b, pos)) => (
+                        b + l.table_size * ((h >> 32) % grow.max(1)),
+                        pos.saturating_add(1),
+                        k,
+                    ),
+                    None => (h & (size - 1), 0, k),
+                }
+            })
+            .collect();
+        placed.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+        (size, placed.into_iter().map(|(b, _, k)| (b, k)).collect())
+    }
+
     fn keys(&mut self, args: &[Bytes]) -> Done {
         let db = self.db;
         let pat = arg(args, 1).to_vec();
-        let keys = self.view(|v| v.keys(db));
+        let keys: Vec<Bytes> = self.table_order(db).1.into_iter().map(|(_, k)| k).collect();
         Done::reply(Reply::V(Value::Array(
             keys.into_iter()
                 .filter(|k| glob_match(&pat, k, false))
@@ -1504,25 +2304,51 @@ impl Session {
             i += 2;
         }
         let db = self.db;
-        let (next, found) = self.view(|v| {
-            let keys = v.keys(db);
+        let (next, sampled) = if self.p.keyspace_layout.is_some() {
+            // The server's reverse-binary cursor over the buckets: at least one bucket, then
+            // more while fewer than COUNT keys were seen, at most COUNT×10 more buckets.
+            let (size, order) = self.table_order(db);
+            let mask = size - 1;
+            let mut v = cursor;
+            let mut out = Vec::new();
+            let mut budget = u64::try_from(cnt).unwrap_or(u64::MAX).saturating_mul(10);
+            loop {
+                let b = v & mask;
+                out.extend(
+                    order
+                        .iter()
+                        .filter(|(x, _)| *x == b)
+                        .map(|(_, k)| k.clone()),
+                );
+                v |= !mask;
+                v = v.reverse_bits().wrapping_add(1).reverse_bits();
+                if v == 0 || out.len() >= cnt || budget == 0 {
+                    break;
+                }
+                budget -= 1;
+            }
+            (v, out)
+        } else {
+            let keys = self.view(|v| v.keys(db));
             let start = usize::try_from(cursor)
                 .unwrap_or(usize::MAX)
                 .min(keys.len());
             let end = start.saturating_add(cnt).min(keys.len());
             let next = if end >= keys.len() { 0 } else { end };
-            let found: Vec<Bytes> = keys
-                .get(start..end)
-                .unwrap_or(&[])
-                .iter()
+            (
+                u64::try_from(next).unwrap_or(0),
+                keys.get(start..end).unwrap_or(&[]).to_vec(),
+            )
+        };
+        let found: Vec<Bytes> = self.view(|v| {
+            sampled
+                .into_iter()
                 .filter(|k| pat.as_deref().is_none_or(|pt| glob_match(pt, k, false)))
                 .filter(|k| {
                     ty.as_deref()
                         .is_none_or(|t| v.get(db, k).is_some_and(|e| e.data.type_name() == t))
                 })
-                .cloned()
-                .collect();
-            (next, found)
+                .collect()
         });
         Done::reply(Reply::V(Value::Array(vec![
             Value::Bulk(Bytes::from(next.to_string())),
@@ -2288,7 +3114,8 @@ impl Session {
                 .map(|a| lossy(a).to_ascii_lowercase())
                 .collect()
         };
-        let all = wanted.iter().any(|w| w == "all" || w == "everything");
+        let everything = wanted.iter().any(|w| w == "everything");
+        let all = everything || wanted.iter().any(|w| w == "all");
         let default = wanted.iter().any(|w| w == "default");
         let needs_keyspace = p.info.sections.iter().any(|s| s.keyspace);
         let dbs = p.server.databases;
@@ -2311,7 +3138,17 @@ impl Session {
                 .default_sections
                 .iter()
                 .any(|d| d.eq_ignore_ascii_case(&sec.name));
-            if !(all || wanted.contains(&lname) || (default && in_default)) {
+            let by_all = if sec.module {
+                everything
+                    || wanted.iter().any(|w| w == "modules")
+                    || sec
+                        .module_name
+                        .as_ref()
+                        .is_some_and(|m| wanted.contains(&m.to_ascii_lowercase()))
+            } else {
+                all
+            };
+            if !(by_all || wanted.contains(&lname) || (default && in_default)) {
                 continue;
             }
             let hv: Vars = vec![("arg", sec.name.clone())];
@@ -2320,6 +3157,18 @@ impl Session {
             for l in &sec.lines {
                 s.push_str(&self.render(l, &[]));
                 s.push_str("\r\n");
+            }
+            if let Some(kind) = sec.stats {
+                for line in self.stats_lines(kind) {
+                    s.push_str(&line);
+                    s.push_str("\r\n");
+                }
+            }
+            if let Some(ks) = &sec.keysizes {
+                for line in self.keysizes(ks) {
+                    s.push_str(&line);
+                    s.push_str("\r\n");
+                }
             }
             if sec.keyspace {
                 for (db, keys, expires) in &counts {
@@ -2335,6 +3184,72 @@ impl Session {
             parts.push(s);
         }
         Done::reply(self.text_reply(parts.join("\r\n")))
+    }
+
+    /// Key-size distribution lines of every non-empty database.
+    fn keysizes(&self, ks: &crate::persona::KeysizesSpec) -> Vec<String> {
+        let dbs = self.p.server.databases;
+        let per_db: Vec<(u32, Vec<Entry>)> = self.view(|v| {
+            (0..dbs)
+                .map(|d| {
+                    let keys = v.keys(d);
+                    (d, keys.iter().filter_map(|k| v.get(d, k)).collect())
+                })
+                .filter(|(_, e): &(u32, Vec<Entry>)| !e.is_empty())
+                .collect()
+        });
+        let label = |floor: u64| -> String {
+            let mut n = floor;
+            let mut unit = 0usize;
+            while n >= 1024 && n.is_multiple_of(1024) && unit < ks.units.len() {
+                n /= 1024;
+                unit += 1;
+            }
+            match unit.checked_sub(1).and_then(|u| ks.units.get(u)) {
+                Some(u) => format!("{n}{u}"),
+                None => n.to_string(),
+            }
+        };
+        let mut out = Vec::new();
+        for (db, entries) in per_db {
+            for k in &ks.kinds {
+                let mut bins: std::collections::BTreeMap<u64, u64> =
+                    std::collections::BTreeMap::new();
+                for e in &entries {
+                    let size = match (&e.data, k.kind.as_str()) {
+                        (Data::Str(b), "string") => b.len(),
+                        (Data::List(l), "list") => l.len(),
+                        (Data::Set(m), "set") => m.len(),
+                        (Data::Hash(h), "hash") => h.len(),
+                        _ => continue,
+                    };
+                    let size = u64::try_from(size).unwrap_or(u64::MAX);
+                    let floor = if size == 0 {
+                        0
+                    } else {
+                        1u64 << (63 - size.leading_zeros())
+                    };
+                    *bins.entry(floor).or_insert(0) += 1;
+                }
+                if bins.is_empty() {
+                    continue;
+                }
+                let rendered: Vec<String> = bins
+                    .iter()
+                    .map(|(f, n)| {
+                        let v: Vars = vec![("arg", label(*f)), ("keys", n.to_string())];
+                        self.render(&ks.bin, &v)
+                    })
+                    .collect();
+                let v: Vars = vec![
+                    ("db", db.to_string()),
+                    ("arg", k.label.clone()),
+                    ("args", rendered.join(&ks.separator)),
+                ];
+                out.push(self.render(&ks.line, &v));
+            }
+        }
+        out
     }
 
     fn command_entry(&self, c: &CommandSpec) -> Value {
@@ -2363,7 +3278,70 @@ impl Session {
         Value::Array(v)
     }
 
+    /// `COMMAND` family answered from the captured table.
+    fn command_from_table(&mut self, canon: &str, args: &[Bytes]) -> Option<Done> {
+        let p = Arc::clone(&self.p);
+        let t = p.table()?;
+        let names = || args.iter().skip(2).map(|n| lossy(n).to_ascii_lowercase());
+        Some(match args.get(1).map(|s| upper(s)).as_deref() {
+            None => Done::reply(Reply::V(Value::Array(t.entries.clone()))),
+            Some("COUNT") => Done::reply(count(t.entries.len())),
+            Some("LIST") => {
+                let filter = match (args.get(2).map(|s| upper(s)), args.get(3), args.get(4)) {
+                    (None, _, _) => None,
+                    (Some(f), Some(kind), Some(val)) if f == "FILTERBY" && args.len() == 5 => {
+                        Some((upper(kind), val.clone()))
+                    }
+                    _ => return Some(Done::reply(self.err(&p.errors.syntax, canon, args))),
+                };
+                let keep = |name: &str, e: &Value| match &filter {
+                    None => true,
+                    Some((k, v)) if k == "ACLCAT" => {
+                        let want = format!("@{}", lossy(v)).to_ascii_lowercase();
+                        match e {
+                            Value::Array(f) => f.get(6).is_some_and(|c| match c {
+                                Value::Array(x) | Value::Set(x) => x.iter().any(|y| {
+                                    matches!(y, Value::Simple(b) | Value::Bulk(b)
+                                        if b.eq_ignore_ascii_case(want.as_bytes()))
+                                }),
+                                _ => false,
+                            }),
+                            _ => false,
+                        }
+                    }
+                    Some((k, v)) if k == "PATTERN" => glob_match(v, name.as_bytes(), true),
+                    Some(_) => false,
+                };
+                Done::reply(Reply::V(Value::Array(
+                    t.list
+                        .iter()
+                        .filter(|(n, e)| keep(n, e))
+                        .map(|(n, _)| Value::Bulk(Bytes::from(n.clone())))
+                        .collect(),
+                )))
+            }
+            Some("INFO") if args.len() == 2 => {
+                Done::reply(Reply::V(Value::Array(t.entries.clone())))
+            }
+            Some("INFO") => Done::reply(Reply::V(Value::Array(
+                names()
+                    .map(|n| t.by_name.get(&n).cloned().unwrap_or(Value::Null))
+                    .collect(),
+            ))),
+            Some("DOCS") if args.len() == 2 => Done::reply(Reply::V(Value::Map(t.docs.clone()))),
+            Some("DOCS") => Done::reply(Reply::V(Value::Map(
+                names()
+                    .filter_map(|n| t.docs_by_name.get(&n).cloned())
+                    .collect(),
+            ))),
+            _ => return None,
+        })
+    }
+
     fn command(&mut self, canon: &str, args: &[Bytes]) -> Done {
+        if let Some(d) = self.command_from_table(canon, args) {
+            return d;
+        }
         let p = Arc::clone(&self.p);
         let visible = |c: &&CommandSpec| {
             !p.renamed
@@ -2418,12 +3396,33 @@ impl Session {
         match upper(arg(args, 1)).as_str() {
             "GET" => {
                 let mut pairs = Vec::new();
+                let mut seen: BTreeSet<String> = BTreeSet::new();
+                if p.config_echo_exact_name {
+                    // Exact names first, answered with the name as sent; then patterns.
+                    for a in args.iter().skip(2) {
+                        if a.iter().any(|b| matches!(b, b'*' | b'?' | b'[')) {
+                            continue;
+                        }
+                        if let Some(c) = p
+                            .config
+                            .iter()
+                            .find(|c| c.name.as_bytes().eq_ignore_ascii_case(a))
+                            && seen.insert(c.name.clone())
+                        {
+                            let v = self.config_value(&c.name).unwrap_or_default();
+                            pairs.push((bulk(a.clone()), bulk(Bytes::from(v))));
+                        }
+                    }
+                }
                 for c in &p.config {
-                    if args
-                        .iter()
-                        .skip(2)
-                        .any(|pat| glob_match(&pat.to_ascii_lowercase(), c.name.as_bytes(), true))
+                    if !seen.contains(&c.name)
+                        && args.iter().skip(2).any(|pat| {
+                            (!p.config_echo_exact_name
+                                || pat.iter().any(|b| matches!(b, b'*' | b'?' | b'[')))
+                                && glob_match(&pat.to_ascii_lowercase(), c.name.as_bytes(), true)
+                        })
                     {
+                        seen.insert(c.name.clone());
                         let v = self.config_value(&c.name).unwrap_or_default();
                         pairs.push((bulk(Bytes::from(c.name.clone())), bulk(Bytes::from(v))));
                     }
@@ -2446,6 +3445,7 @@ impl Session {
                     let param = p.config.iter().find(|c| c.name.eq_ignore_ascii_case(&name));
                     let verdict = match param {
                         None => Some(&p.errors.config_unknown),
+                        Some(c) if c.set_error.is_some() => c.set_error.as_ref(),
                         Some(c) if !c.settable => Some(&p.errors.config_immutable),
                         Some(_) if name == "dir" => p
                             .persistence
@@ -2461,14 +3461,18 @@ impl Session {
                     };
                     self.emit(RedisEventKind::ConfigSet {
                         param: self.rec(&k),
-                        value: self.rec(&v),
+                        value: if secret_config(&k) {
+                            Arg::redacted(v.len())
+                        } else {
+                            self.rec(&v)
+                        },
                         accepted: verdict.is_none() && refusal.is_none(),
                     });
                     match verdict {
                         Some(spec) if refusal.is_none() => {
                             let vars: Vars = vec![
-                                ("param", lossy(&k)),
-                                ("arg", lossy(&v)),
+                                ("param", raw_text(&k)),
+                                ("arg", raw_text(&v)),
                                 ("command", "config|set".into()),
                             ];
                             refusal = Some(self.build(spec, &vars));
@@ -2526,7 +3530,15 @@ impl Session {
                         self.lib_ver = Some(v.clone());
                         (None, Some(self.rec(&v)))
                     }
-                    _ => return Done::reply(self.err(&p.errors.syntax, "client|setinfo", args)),
+                    _ => {
+                        let spec = p
+                            .errors
+                            .unrecognized_option
+                            .as_ref()
+                            .unwrap_or(&p.errors.syntax);
+                        let vars: Vars = vec![("arg", raw_text(arg(args, 2)))];
+                        return Done::reply(self.err_with(spec, "client|setinfo", args, vars));
+                    }
                 };
                 self.emit(RedisEventKind::ClientInfo {
                     source: ClientInfoSource::SetInfo,
@@ -2544,10 +3556,62 @@ impl Session {
             }
             "KILL" => {
                 self.admin("CLIENT KILL", args);
-                self.miss(canon, args)
+                self.client_kill(canon, args)
             }
             _ => self.miss(canon, args),
         }
+    }
+
+    /// `CLIENT KILL addr` and `CLIENT KILL <filter> <value> ...`: the only client this
+    /// connection can see is itself.
+    fn client_kill(&mut self, canon: &str, args: &[Bytes]) -> Done {
+        let p = Arc::clone(&self.p);
+        let me = format!("{}:{}", self.conn.peer.ip(), self.conn.peer.port());
+        if args.len() == 3 {
+            let Some(none) = &p.errors.no_such_client else {
+                return self.miss(canon, args);
+            };
+            if arg(args, 2) == me.as_bytes() {
+                return Done::reply(self.ok()).closing(EndReason::Quit);
+            }
+            return Done::reply(self.err(none, canon, args));
+        }
+        let filters = args.get(2..).unwrap_or(&[]);
+        if !filters.len().is_multiple_of(2) {
+            return Done::reply(self.err(&p.errors.syntax, canon, args));
+        }
+        let (mut matches, mut skipme) = (true, true);
+        for f in filters.chunks(2) {
+            let (k, v) = (upper(arg(f, 0)), arg(f, 1));
+            match k.as_str() {
+                "ID" => match parse_int(v) {
+                    Some(n) if n > 0 => {
+                        matches &= u64::try_from(n).ok() == Some(self.client_id);
+                    }
+                    _ => return self.miss(canon, args),
+                },
+                "ADDR" => matches &= v == me.as_bytes(),
+                "LADDR" => {
+                    let l = format!("{}:{}", self.conn.local.ip(), self.conn.local.port());
+                    matches &= v == l.as_bytes();
+                }
+                "USER" => {
+                    let u = self
+                        .user
+                        .clone()
+                        .unwrap_or_else(|| p.auth.default_user.clone());
+                    matches &= v == u.as_bytes();
+                }
+                "TYPE" | "MAXAGE" => {}
+                "SKIPME" if v.eq_ignore_ascii_case(b"yes") => skipme = true,
+                "SKIPME" if v.eq_ignore_ascii_case(b"no") => skipme = false,
+                _ => return Done::reply(self.err(&p.errors.syntax, canon, args)),
+            }
+        }
+        if matches && !skipme {
+            return Done::reply(int(1)).closing(EndReason::Quit);
+        }
+        Done::reply(int(0))
     }
 
     fn replicaof(&mut self, up: &str, args: &[Bytes]) -> Done {
@@ -2555,7 +3619,11 @@ impl Session {
         let (host, port) = (arg(args, 1), arg(args, 2));
         let reset = host.eq_ignore_ascii_case(b"NO") && port.eq_ignore_ascii_case(b"ONE");
         if !reset && !parse_int(port).is_some_and(|n| (0..=65_535).contains(&n)) {
-            return Done::reply(self.err(&p.errors.not_integer, &up.to_ascii_lowercase(), args));
+            let spec = match (&p.errors.invalid_master_port, parse_int(port)) {
+                (Some(s), None) => s,
+                _ => &p.errors.not_integer,
+            };
+            return Done::reply(self.err(spec, &up.to_ascii_lowercase(), args));
         }
         self.emit(RedisEventKind::ReplicationRequest {
             command: up.to_owned(),
@@ -2563,6 +3631,7 @@ impl Session {
             port: self.rec(port),
             reset,
         });
+        self.replica_of = (!reset).then(|| (raw_text(host), raw_text(port)));
         let spec = if reset {
             &p.replies.replicaof_no_one
         } else {
@@ -2842,7 +3911,15 @@ impl Session {
         }
         let mut results = Vec::new();
         let mut end = None;
+        let queued_mem = queue
+            .iter()
+            .map(|c| c.iter().map(Bytes::len).sum::<usize>())
+            .sum::<usize>();
+        self.exec_queue = Some((queue.len(), queued_mem));
         for q in queue {
+            // `CLIENT INFO` inside the transaction shows the queued command being run.
+            self.cur_argc = q.len();
+            self.cur_argv_mem = q.iter().map(Bytes::len).sum();
             let name = q.first().map(|n| upper(n)).unwrap_or_default();
             let Some(spec) = Self::resolve(&p, &name) else {
                 continue;
@@ -2853,12 +3930,16 @@ impl Session {
                 "auth" => self.auth(&q).await,
                 _ => self.exec_sync(&c, &q),
             };
+            if let Some(full) = Self::full_name(&p, &q) {
+                self.stat_call(&full, matches!(d.outcome, Outcome::Error { .. }));
+            }
             results.extend(d.replies);
             if d.end.is_some() {
                 end = d.end;
                 break;
             }
         }
+        self.exec_queue = None;
         let mut d = Done::reply(self.agg_array(results));
         d.end = end;
         d
@@ -2936,8 +4017,27 @@ impl Session {
     }
 }
 
+/// The error-statistics code of an error text: its first word when a space occurs within the
+/// first 32 bytes, otherwise `ERR` (as the reference counts `errorstat_*`).
+fn error_code(e: &[u8]) -> String {
+    let head = e.get(..e.len().min(32)).unwrap_or(&[]);
+    match head.iter().position(|&c| c == b' ') {
+        Some(n) => raw_text(head.get(..n).unwrap_or(&[])),
+        None => "ERR".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn latency_buckets_match_the_reference() {
+        // Values seen in the reference's `latency_percentiles_usec_*` lines.
+        for (usec, shown) in [(1, 1003), (2, 2007), (3, 3007), (31, 31103), (24, 24063)] {
+            assert_eq!(super::hdr_highest(usec * 1000, 2), shown);
+        }
+        assert_eq!(super::hdr_highest(100, 2), 100);
+    }
+
     use super::*;
 
     #[test]
