@@ -177,7 +177,8 @@ describe('shell', () => {
     await user.keyboard('/');
     await user.type(screen.getByRole('combobox', { name: 'Search text' }), 'fleet');
     await user.click(screen.getByRole('option', { name: /^Fleet/ }));
-    expect(router.state.location.pathname).toBe('/fleet');
+    // The module's pages are loaded on demand: the location changes once the page is in.
+    await waitFor(() => expect(router.state.location.pathname).toBe('/fleet'));
   });
 
   it('collapses the sidebar, switches theme and signs out', async () => {
