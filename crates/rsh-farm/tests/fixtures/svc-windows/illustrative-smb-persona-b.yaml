@@ -1,0 +1,246 @@
+# UNVERIFIED — not captured from a reference system.
+#
+# Engine persona B of the farm's SMB tests: persona A (a copy of rsh-proto-smb's
+# illustrative-windows-file-server.yaml) with another name, GUID, dialect set, signing
+# requirement and share remark, so that two descriptors give two different wire answers.
+# Do not ship it as a product profile.
+
+identity:
+  netbios_name: FS-STORE-077
+  domain: RETAIL
+  dns_name: fs-store-077.retail.example
+  server_guid: 9b1e07d2-6c4a-4f3e-8d25-1a0c7e93b6f4
+  boot_time_unix_secs: 1766203920        # 2025-12-20T04:12:00Z
+  clock_offset_secs: 0
+  native_os: Windows Server 2019 Standard 17763
+  native_lan_manager: Windows Server 2019 Standard 6.3
+  primary_domain: RETAIL
+  platform_id: 500
+  version_major: 10
+  version_minor: 0
+  server_type: 0x00009003
+  server_comment: ""
+
+transport:
+  netbios_session_request:
+    action: accept
+    called_names: ["*SMBSERVER", "FS-STORE-077"]
+    reject_error_code: 0x82
+
+smb1:
+  upgrade_wildcard: true
+  upgrade_2002: true
+  fallback:
+    action: close
+
+negotiate:
+  dialects:
+    - { dialect: 0x02FF, capabilities: 0x00000007, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+    - { dialect: 0x0202, capabilities: 0x00000001, max_transact_size: 65536, max_read_size: 65536, max_write_size: 65536 }
+    - { dialect: 0x0210, capabilities: 0x00000007, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+    - { dialect: 0x0300, capabilities: 0x0000002F, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+    - { dialect: 0x0302, capabilities: 0x0000002F, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+  selection: highest_common
+  security_mode: 0x0003
+  # SPNEGO negTokenInit2: NEGOEX, NTLMSSP, hint "not_defined_in_RFC4178@please_ignore".
+  security_blob: >-
+    605406062b0601050502a04a3048a01a3018060a2b06010401823702021e060a2b06010401823702020a
+    a32a3028a0261b246e6f745f646566696e65645f696e5f5246433431373840706c656173655f69676e6f7265
+  server_start_time: zero
+  contexts:
+    - { type: preauth_integrity, hash_algorithms: [1], salt_length: 32 }
+    - { type: encryption, ciphers: [2, 1, 4, 3], on_no_common: zero }
+    - { type: signing, algorithms: [1, 0], on_no_common: omit }
+
+session:
+  allow_anonymous: true
+  guest_fallback: false
+  accept_token: a1073005a0030a0100
+  session_id: { start: 0x0000100000000001, step: 4, random_mask: 0x00000FF000000000 }
+  sign_final_response_min_dialect: 0x0300
+
+tree:
+  tree_id: { start: 1, step: 4 }
+  strict_name_checking: false
+  server_names: []
+
+shares:
+  - name: IPC$
+    kind: pipe
+    srvsvc_type: 0x80000003
+    remark: Remote IPC
+    listed: true
+    flags: 0x00000030
+    capabilities: 0
+    access: { anonymous: 0x001F00A9, guest: 0x001F00A9, authenticated: 0x001F01FF }
+  - name: ADMIN$
+    kind: disk
+    srvsvc_type: 0x80000000
+    remark: Remote Admin
+    listed: true
+    flags: 0
+    capabilities: 0
+    access: { anonymous: null, guest: null, authenticated: null }
+    volume: &volume
+      label: ""
+      serial_number: 0x5A3C9E12
+      creation_time_unix_secs: 1700000000
+      supports_objects: true
+      fs_name: NTFS
+      fs_attributes: 0x00C706FF
+      max_component_name_length: 255
+      total_allocation_units: 26214144
+      available_allocation_units: 13107072
+      sectors_per_allocation_unit: 8
+      bytes_per_sector: 512
+      device_type: 7
+      device_characteristics: 0x00000020
+      sector_size_information: [512, 512, 512, 512, 11, 0, 0]
+      volume_id: 0x5A3C9E12
+  - name: C$
+    kind: disk
+    srvsvc_type: 0x80000000
+    remark: Default share
+    listed: true
+    flags: 0
+    capabilities: 0
+    access: { anonymous: null, guest: null, authenticated: null }
+    volume: *volume
+  - name: Public
+    kind: disk
+    srvsvc_type: 0x00000000
+    remark: Shared documents
+    listed: true
+    flags: 0x00000000
+    capabilities: 0
+    access: { anonymous: 0x001200A9, guest: 0x001200A9, authenticated: 0x001F01FF }
+    writable: true
+    volume: *volume
+    security_descriptor: >-
+      010004801400000024000000000000003000000001020000000000052000000020020000010100000000000512
+      000000020034000200000000031400a900120001010000000000010000000000031800ff011f00010200000000
+      00052000000020020000
+  - name: Finance
+    kind: disk
+    srvsvc_type: 0x00000000
+    remark: Finance - restricted
+    listed: true
+    flags: 0x00000000
+    capabilities: 0
+    access: { anonymous: null, guest: null, authenticated: 0x001200A9 }
+    volume: *volume
+
+files:
+  persistent_id: { start: 0x0000000000000011, step: 4 }
+  volatile_id: { start: 0x0000000000000025, step: 4, random_mask: 0x00000FF000000000 }
+  dot_entries: true
+  dot_entries_at_root: true
+  oplock_level: 0
+  answer_maximal_access_context: true
+  answer_query_on_disk_id_context: true
+  default_stream_name: "::$DATA"
+  alignment_requirement: 0
+  mode: 0
+  pipe_open: { allocation_size: 4096, end_of_file: 0, attributes: 0x00000080 }
+  pipe_maximal_access: 0x0012019F
+
+pipes:
+  - name: srvsvc
+    service: srvsvc
+    interfaces: [{ uuid: 4b324fc8-1670-01d3-1278-5a47bf6ee188, version_major: 3, version_minor: 0 }]
+  - name: wkssvc
+    service: wkssvc
+    interfaces: [{ uuid: 6bffd098-a112-3610-9833-46c3f87e345a, version_major: 1, version_minor: 0 }]
+  - name: lsarpc
+    service: generic
+    interfaces: [{ uuid: 12345778-1234-abcd-ef00-0123456789ab, version_major: 0, version_minor: 0 }]
+  - name: samr
+    service: generic
+    interfaces: [{ uuid: 12345778-1234-abcd-ef00-0123456789ac, version_major: 1, version_minor: 0 }]
+
+rpc:
+  max_xmit_frag: 4280
+  max_recv_frag: 4280
+  assoc_group_id: { start: 0x00001000, step: 1, random_mask: 0x0000F0F0 }
+  secondary_address: '\PIPE\{pipe}'
+  reject_reason_transfer_syntax: 2
+  reject_reason_abstract_syntax: 1
+  bind_time_features: 3
+  bind_nak_reason: 0
+  fault_flags: 0x23
+  fault_op_range: 0x1C010002
+  fault_unimplemented: 0x00000005
+  fault_bad_stub: 0x000006F7
+  fault_unknown_context: 0x1C00001A
+  referent_base: 0x00020000
+  referent_step: 4
+  werr_invalid_level: 124
+  werr_access_denied: 5
+  werr_net_name_not_found: 2310
+  admin_levels: [2, 102, 502]
+
+ioctl:
+  validate_negotiate: { action: respond }
+  validate_negotiate_311: { action: respond }
+  statuses:
+    - { ctl_code: 0x00060194, status: 0xC0000225 }   # FSCTL_DFS_GET_REFERRALS
+    - { ctl_code: 0x000601B0, status: 0xC0000225 }   # FSCTL_DFS_GET_REFERRALS_EX
+    - { ctl_code: 0x001401FC, status: 0xC00000BB }   # FSCTL_QUERY_NETWORK_INTERFACE_INFO
+  default_status: 0xC0000010
+
+credits:
+  negotiate_grant: 1
+  min_grant: 1
+  max_grant: 512
+  max_outstanding: 8192
+
+status:
+  logon_failure: 0xC000006D
+  auth_malformed: 0xC000000D
+  user_session_deleted: 0xC0000203
+  network_name_deleted: 0xC00000C9
+  file_closed: 0xC0000128
+  bad_network_name: 0xC00000CC
+  access_denied: 0xC0000022
+  invalid_parameter: 0xC000000D
+  not_supported: 0xC00000BB
+  invalid_device_request: 0xC0000010
+  invalid_info_class: 0xC0000003
+  info_length_mismatch: 0xC0000004
+  buffer_too_small: 0xC0000023
+  object_name_not_found: 0xC0000034
+  object_path_not_found: 0xC000003A
+  object_name_invalid: 0xC0000033
+  object_path_syntax_bad: 0xC000003B
+  object_name_collision: 0xC0000035
+  not_a_directory: 0xC0000103
+  file_is_a_directory: 0xC00000BA
+  directory_not_empty: 0xC0000101
+  end_of_file: 0xC0000011
+  no_such_file: 0xC000000F
+  no_more_files: 0x80000006
+  write_refused: 0xC0000022
+  disk_full: 0xC000007F
+  pipe_empty: 0xC00000D9
+  privilege_not_held: 0xC0000061
+  insufficient_resources: 0xC000009A
+  request_not_accepted: 0xC00000D0
+  no_common_dialect: 0xC00000BB
+  lock_not_granted: 0xC0000055
+  invalid_oplock_protocol: 0xC00000E3
+  unexpected_io_error: 0xC00000E9
+
+limits:
+  max_frame_bytes: 8392704
+  idle_timeout_secs: 900
+  max_connection_secs: 28800
+  max_requests: 1000000
+  max_compound: 32
+  max_sessions: 16
+  max_trees: 64
+  max_opens: 1024
+  max_auth_legs: 6
+  max_directory_entries: 10000
+  max_pipe_buffer: 1048576
+  max_event_bytes: 4096
+  max_pending_notifies: 64

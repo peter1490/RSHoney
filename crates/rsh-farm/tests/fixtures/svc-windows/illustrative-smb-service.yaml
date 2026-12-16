@@ -1,0 +1,91 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative SMB service descriptor of the farm's Windows tests (descriptor kind `smb`,
+# named after the profile). The error choices below are plausible for a Windows file server,
+# not evidence.
+persona: illustrative-smb-persona-a
+ntlm_persona: illustrative-ntlm-fs-store
+shares:
+  Public:
+    manifest: illustrative-share-public
+    config:
+      fs_id: illustrative-public
+      world_mode: private
+      quota:
+        max_bytes: 1048576
+        max_files: 64
+        max_file_size: 262144
+        max_nodes: 1024
+        bytes_error: no_space
+        files_error: no_space
+        file_size_error: no_space
+      ttl: { idle_secs: 604800 }
+      persist: { write_through: false, min_interval_secs: 0 }
+      new_entries:
+        umask: "0000"
+        file_mode: "0666"
+        dir_mode: "0777"
+        symlink_mode: "0777"
+        uid: 0
+        gid: 0
+        file_attributes: 32
+        dir_attributes: 16
+        modify_attributes: 32
+      limits:
+        max_input_path_bytes: 4096
+        max_read_len: 65536
+        max_generated_size: 65536
+        max_generated_cache_bytes: 262144
+        blob_cache_bytes: 262144
+        max_resident_worlds: 64
+        max_symlink_target_len: 1024
+  Finance:
+    manifest: illustrative-share-finance
+    config:
+      fs_id: illustrative-finance
+      world_mode: private
+      quota:
+        max_bytes: 1048576
+        max_files: 64
+        max_file_size: 262144
+        max_nodes: 1024
+        bytes_error: no_space
+        files_error: no_space
+        file_size_error: no_space
+      ttl: { idle_secs: 604800 }
+      persist: { write_through: false, min_interval_secs: 0 }
+      new_entries:
+        umask: "0000"
+        file_mode: "0666"
+        dir_mode: "0777"
+        symlink_mode: "0777"
+        uid: 0
+        gid: 0
+        file_attributes: 32
+        dir_attributes: 16
+        modify_attributes: 32
+      limits:
+        max_input_path_bytes: 4096
+        max_read_len: 65536
+        max_generated_size: 65536
+        max_generated_cache_bytes: 262144
+        blob_cache_bytes: 262144
+        max_resident_worlds: 64
+        max_symlink_target_len: 1024
+errors:
+  invalid_name: not_found
+  reserved_name: not_found
+  name_too_long: not_found
+  path_too_long: path_not_found
+  no_such_drive: path_not_found
+  too_many_symlinks: not_found
+  invalid_argument: access_denied
+  busy: access_denied
+  not_permitted: access_denied
+  quota_exceeded: no_space
+  file_too_large: no_space
+  io: io
+limits:
+  event_queue: 1024
+  max_events: 2000
+  max_stored_file_bytes: 262144
+  max_stored_files: 16

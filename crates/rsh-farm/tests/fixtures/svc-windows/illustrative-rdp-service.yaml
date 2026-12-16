@@ -1,0 +1,24 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative RDP service descriptor of the farm's Windows tests (descriptor kind `rdp`, named
+# after the profile). The engine persona is rsh-proto-rdp's illustrative NLA fixture; the relay
+# bounds are plausible, not evidence.
+persona: illustrative-windows-server-nla
+tls:
+  tls_persona: illustrative-modern
+  certificate: rdp
+ntlm_persona: illustrative-ntlm-fs-store
+after_auth:
+  action: twin
+  service: rdp
+  remember_actors: 4096
+  relay:
+    max_duration_ms: 3600000
+    idle_timeout_ms: 900000
+    max_bytes_to_twin: 67108864
+    max_bytes_from_twin: 1073741824
+    chunk_size: 16384
+    connect_timeout_ms: 5000
+    shutdown_timeout_ms: 2000
+limits:
+  event_queue: 1024
+  max_events: 500

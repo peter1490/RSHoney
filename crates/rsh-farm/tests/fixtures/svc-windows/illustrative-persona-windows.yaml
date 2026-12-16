@@ -1,0 +1,39 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative decoy persona for the farm's Windows service tests (smb, rdp): a fictional store
+# file server with two honey accounts. The bundle binding the tests reuse belongs to the gateway
+# profile, so only the host identity, certificate and accounts matter here. Nothing here was
+# observed.
+persona: fs-store-012
+host:
+  hostname: fs-store-012
+  fqdn: fs-store-012.retail.example
+os:
+  family: windows
+  name: Illustrative Windows Server
+  version: "10.0.17763"
+timezone: UTC
+install_date: 2025-09-14T09:00:00Z
+last_boot: 2025-12-20T04:12:00Z
+certificates:
+  - id: rdp
+    template: illustrative-chain-rsa
+    subject_cn: fs-store-012.retail.example
+    subject_alt_names: [fs-store-012.retail.example]
+    not_before: 2026-01-01T00:00:00Z
+    not_after: 2030-01-01T00:00:00Z
+accounts:
+  - username: svc_backup
+    domain: RETAIL
+    password: Autumn-Backup-2026
+    role: service
+    honey: true
+    services: [smb, rdp]
+  - username: jdoe
+    password: Illustrative-Pass-1
+    role: user
+    honey: true
+    services: [smb]
+facts:
+  host:
+    name: fs-store-012
+    boot_time: "2025-12-20T04:12:00Z"

@@ -1,0 +1,37 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative tree of the "Finance" share of the farm's SMB tests, written by hand. No drive
+# letter: paths start at the share root.
+rules:
+  flavor: windows
+  case_sensitive: false
+  dotdot: lexical
+  max_component_len: 255
+  max_path_len: 260
+  max_depth: 64
+  max_symlink_hops: 31
+  drives: []
+  reserved_names: [CON, PRN, AUX, NUL, COM1, COM2, COM3, COM4, LPT1, LPT2, LPT3]
+  reserved_names_with_extension: true
+  strip_trailing_dots_spaces: true
+  strip_default_stream: true
+  short_names: true
+  dir_link_count: one
+  block_size: 4096
+defaults:
+  file_mode: "0644"
+  dir_mode: "0755"
+  symlink_mode: "0777"
+  uid: 0
+  gid: 0
+  owner: 'RETAIL\Finance'
+  file_attributes: [archive]
+  dir_attributes: []
+  mtime: "2025-12-01T17:40:00Z"
+  dir_size: 0
+  first_inode: 5
+entries:
+  - path: '\Budget\Forecast 2026.csv'
+    type: file
+    content: { inline: "store;quarter;revenue\r\n012;Q1;1250000\r\n" }
+    honeytoken: { id: ht-finance-forecast, kind: document }

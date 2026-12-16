@@ -1,0 +1,125 @@
+# `smb` service
+
+SMB2/3 file server decoy for the farm node, backed by `rsh-proto-smb`. Feature `svc-windows`,
+protocols `smb` and `netbios-ssn` over TCP. The engine does the protocol; this service supplies
+what a decoy needs around it: personas from the catalogue, NTLM/SPNEGO through the decoy's honey
+accounts, file shares backed by `rsh-vfs` with a private overlay per actor, captured uploads,
+honeytokens and telemetry.
+
+## Public API
+
+```rust
+pub fn service() -> Arc<dyn Service>;                         // registry entry
+pub struct SmbService;                                        // name "smb"
+pub struct SmbInstance;                                       // one surface of one decoy version
+impl SmbInstance { pub fn build(ctx: &DecoyContext<'_>) -> Result<Self, String>; }
+pub mod descriptor { SmbDescriptor, ShareSpec, ErrorMap, FsErrorKind, ServiceLimits,
+                     PERSONA_KIND = "smb-persona", MANIFEST_KIND = "vfs-manifest" }
+pub const DESCRIPTOR_KIND: &str = "smb";
+```
+
+`common` (crate-private) holds the pieces the RDP service shares: descriptor loading, the NTLM
+factory, the bounded engine-to-bus bridge, the per-session event budget, credential, anomaly
+and object helpers.
+
+## Descriptor reference
+
+`descriptor("smb", <profile name>)`, YAML or JSON, unknown fields refused. Annotated example
+(the test fixture `tests/fixtures/svc-windows/illustrative-smb-service.yaml`):
+
+```yaml
+persona: illustrative-smb-persona-a     # descriptor kind smb-persona (rsh_proto_smb::SmbPersona):
+                                        # dialects, security mode, GUID, blob, shares and their
+                                        # access per session kind, pipes, statuses, engine limits
+ntlm_persona: illustrative-ntlm-fs-store  # catalogue ntlm_personas: SESSION_SETUP challenges
+shares:                                 # one entry per reachable disk share of the persona
+  Public:
+    manifest: illustrative-share-public # descriptor kind vfs-manifest: windows flavour, drives: []
+    config: { ... }                     # rsh_vfs::VfsConfig: world_mode (private|shared),
+                                        # read_only, quota (+ which error each quota gives),
+                                        # ttl, persist, new_entries, host-protection limits
+    providers: {}                       # content providers the manifest names (templates)
+errors:                                 # VFS errors with no single SMB meaning -> engine error
+  invalid_name: not_found               # one of: not_found, path_not_found, not_a_directory,
+  reserved_name: not_found              #   is_a_directory, already_exists, not_empty,
+  name_too_long: not_found              #   access_denied, read_only, no_space, io
+  path_too_long: path_not_found         # (each engine error maps to a status of the persona's
+  no_such_drive: path_not_found         #  status table)
+  too_many_symlinks: not_found
+  invalid_argument: access_denied
+  busy: access_denied
+  not_permitted: access_denied
+  quota_exceeded: no_space
+  file_too_large: no_space
+  io: io
+limits:                                 # bounds around the engine, invisible to clients
+  event_queue: 1024                     # engine events queued; past it dropped and counted
+  max_events: 2000                      # events per session; past it dropped and counted
+  max_stored_file_bytes: 262144         # bytes of one written file kept in the recording
+  max_stored_files: 16                  # written files stored per session
+```
+
+Build rules (a failed rule refuses the decoy version with a message naming the document):
+the descriptor, the engine persona, the NTLM persona and every manifest must exist and parse;
+the persona must validate; every share of the descriptor must be a disk share of the persona;
+every disk share some session kind may reach (any non-null `access`) must have a filesystem.
+Warnings (reported by `--check`): no account accepts `smb` while anonymous and guest are off;
+the persona's NetBIOS name is not the decoy persona's host name; a writable share on a
+read-only filesystem.
+
+Limits come from documents, never from code: frame size, compound depth, sessions, trees, opens,
+directory entries, pipe buffers, connection lifetime and idle time from the engine persona's
+`limits`; written bytes, files and size of one file from the share's `config.quota`; read
+chunk and path lengths from `config.limits` and the manifest's rules.
+
+## Events
+
+| Dataset | When | Content |
+|---|---|---|
+| `rshoney.smb` `NEGOTIATE` | SMB2 negotiate | dialects offered, dialect selected, client GUID, signing required, capabilities, client start time, contexts (type and hex), request hex (first 1 KiB), `request_object` (the stored request) |
+| `rshoney.smb` `SMB1_NEGOTIATE`, `SMB1_SESSION_SETUP`, `NETBIOS_SESSION_REQUEST` | SMB1 and port-139 material | dialect strings, outcome, native OS and LAN manager, NetBIOS names |
+| `rshoney.credential` | every authentication attempt | user, domain, workstation, NTLM scheme, response material in cracking-tool form, result, principal, `honey_account`, `outcome` (anonymous/guest/authenticated/rejected), `wrapper` (ntlm/spnego), `signing`; failed exchanges with `failure` |
+| `rshoney.smb` `TREE_CONNECT` | every tree connect | share, UNC as sent, server name, accepted, status |
+| `rshoney.smb` `CREATE`, `READ`, `WRITE`, `QUERY_DIRECTORY`, `SET_INFO`, `CLOSE`, `IOCTL` | file activity | share, path, status (hex NTSTATUS), access, disposition, offsets, lengths, first 64 bytes written; repeated operations on one path reported once |
+| `rshoney.smb` `CREATE` (`pipe`), `RPC_BIND`, `RPC` | named pipes | pipe, interfaces, operation (`NetrShareEnum`…), level and arguments, result |
+| `rshoney.file` | close of a file the client wrote | name, path, size, SHA-256 of the whole content, `rshoney.artifact` (origin `upload`, via `smb`, stored object) |
+| `rshoney.honeytoken` | first open and first read of a manifest honey file per session | token id and kind, value hash, `planted_in` `smb:\\share\path`, access |
+| `rshoney.anomaly` | engine anomalies; VFS path anomalies (`vfs_path`) | code, detail, excerpt hex |
+| `rshoney.smb` `SESSION_SUMMARY` | end of the connection | sessions (account used), shares, files opened, bytes, requests, anomalies, end reason; also a recording note `smb_summary` |
+
+Written content is stored in the recording (`BodyRole::Upload`) and never executed or
+interpreted. Attacker paths reach only the virtual filesystem: the engine refuses `.`/`..`,
+leading separators, streams other than `::$DATA`, forbidden characters, long components and
+deep paths; the VFS applies the manifest's reserved names, trailing dot and space stripping,
+length and depth limits. A UNC path naming another server is answered from the local shares.
+The service names no socket, file or process API (tested).
+
+## Verified and not verified
+
+Verified by tests (raw SMB2 client built byte by byte, real NTLMv2 from `rsh-proto-ntlm`'s
+client): negotiate answers from the persona and two personas answer differently; NTLMv2 honey
+login, wrong password and unknown account all emit credential events; anonymous access per
+share; listings, reads, honeytokens; writes stay in the actor's overlay and are stored; hostile
+paths stay inside the share; descriptor limits; srvsvc share enumeration; cancellation; arbitrary
+bytes (proptest) end every session.
+
+macOS `smbutil` (a real client) runs when installed; the test skips when it cannot reach the
+decoy. Against the honey account it negotiates SMB 3.1.1, completes NTLMv2 (the decoy's signed
+SESSION_SETUP answer is accepted) and tree-connects `IPC$`. It then disconnects before opening
+`srvsvc`, so `smbutil view` lists nothing. Its guest login and `-a` anonymous login are refused
+too. Both failures happen inside `rsh-proto-smb`, not in this service, and are not diagnosed.
+
+Not verified against a real Windows server: every fixture (`illustrative-*`) is written from
+documentation and memory; the error map choices (which status a reserved name or a quota gives)
+are plausible, not observed. No Windows, Samba or impacket client was run against the service.
+
+## Gaps
+
+* Overlays live in the VFS's resident worlds only: they survive sessions of one decoy version
+  but not a reload or restart (`StateOverlayStore` is in the ssh module, behind `svc-shell`).
+* Signed and encrypted sessions are the engine's: SMB3 encryption is not supported by the
+  engine (transform headers are anomalies).
+* Directory change notifications, oplocks/leases, byte-range locks and DFS referrals are what
+  the engine offers (status answers from the persona).
+* Status names in events are hex codes, not `STATUS_*` names.
+* macOS `smbutil` share listing and anonymous logon fail in the engine (see above).
