@@ -1,0 +1,1254 @@
+/**
+ * UNVERIFIED — not captured from a reference system.
+ *
+ * Mock of the `fleet` API module over the store of `mockStore.ts`. It reproduces the refusals
+ * the pages depend on, as the Rust handlers decide them (crates/rsh-api/src/modules/fleet):
+ * lifecycle transitions the state machine refuses (`policy_violation`), activation under an
+ * engaged kill switch (`conflict`), `approval_required` for any change that widens a decoy to
+ * the internet or touches egress, twin policy or recorded approvals, stale `If-Match` (412),
+ * `in_use` deletions, immutable profile bundles, and the desired-state validation before a
+ * publication. Rotation, kill switches and template activation republish the desired state.
+ *
+ * `pullDesiredState` and `pullKillSwitches` are called by nodes only: the mock transport has no
+ * node principal (every caller is a person, refused before any handler), so their handlers are
+ * built here (`nodeDocuments`) but not registered.
+ */
+
+import { decidePermission } from '@/api/access';
+import {
+  checkIfMatch,
+  defineMock,
+  iso,
+  listPage,
+  problem,
+  typedId,
+  type ListSpec,
+  type MockPrincipal,
+} from '@/api/mock/kit';
+import { whoAmIFor } from '@/api/mock/mockTransport';
+import type * as S from '@/api/schemas';
+import {
+  DECOY_CATALOG,
+  FARM_NODE_CATALOG,
+  KILL_SWITCH_CATALOG,
+  NODE_CREDENTIAL_CATALOG,
+  PERSONA_CATALOG,
+  PROFILE_VERSION_CATALOG,
+  SENSOR_CATALOG,
+  TEMPLATE_CATALOG,
+  TWIN_POOL_CATALOG,
+} from './catalog';
+import {
+  assemble,
+  createFleetStore,
+  validateState,
+  type FleetStore,
+  type Table,
+  type View,
+} from './mockStore';
+import { canTransition, isDeployedState, isExposedState, isInternetFacing } from './vocab';
+
+const DAY = 86_400_000;
+/** Longest node credential lifetime (the API's default configuration is not published). */
+export const NODE_CREDENTIAL_MAX_DAYS = 90;
+/** Overlap of a rotated credential (`DEFAULT_ROTATION_OVERLAP` and its maximum, fleet/mod.rs). */
+export const ROTATION_OVERLAP_SECONDS = 3600;
+export const MAX_ROTATION_OVERLAP_SECONDS = 7 * 86_400;
+
+const NAME = /^[A-Za-z0-9._-]{1,64}$/;
+
+function invalid(field: string, message: string): never {
+  problem('validation_failed', message, { errors: [{ location: 'body', field, message }] });
+}
+
+function approvalRequired(kind: string, what: string): never {
+  problem(
+    'approval_required',
+    `${what} needs a second approver: POST /api/v1/approvals with kind \`${kind}\``,
+    { requiredPermission: kind === 'decoy.exposure' ? 'decoys.expose' : 'policy.change' },
+  );
+}
+
+/** Stable JSON of a value with null and undefined fields dropped (comparisons of policies). */
+function canonical(value: unknown): string {
+  return JSON.stringify(value, (_k, v: unknown) => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(v).sort()) {
+        const x = (v as Record<string, unknown>)[k];
+        if (x !== null && x !== undefined) out[k] = x;
+      }
+      return out;
+    }
+    return v;
+  });
+}
+
+const DEFAULT_EGRESS: S.EgressPolicy = { mode: 'deny_all' };
+const egressOf = (d: S.Decoy) => canonical(d.egress ?? DEFAULT_EGRESS);
+const twinOf = (d: S.Decoy) => canonical(d.twin_policy?.enabled ? d.twin_policy : null);
+
+function meta<T>(v: View<T>) {
+  return v.meta;
+}
+
+const metaFields = <T>() => ({
+  created_at: (v: View<T>) => meta(v).created_at,
+  created_by: (v: View<T>) => meta(v).created_by,
+  updated_at: (v: View<T>) => meta(v).updated_at,
+  updated_by: (v: View<T>) => meta(v).updated_by,
+});
+
+const DECOY_SPEC: ListSpec<S.DecoyView> = {
+  catalog: DECOY_CATALOG,
+  fields: {
+    id: (v) => v.spec.id,
+    name: (v) => v.spec.name ?? null,
+    persona: (v) => v.spec.persona,
+    profile: (v) => v.spec.profiles.map((p) => p.profile),
+    protocol: (v) => v.spec.profiles.flatMap((p) => p.surfaces.map((s) => s.protocol)),
+    port: (v) => v.spec.profiles.flatMap((p) => p.surfaces.map((s) => s.port)),
+    address: (v) => v.spec.addresses,
+    sensor_group: (v) => v.spec.sensor_group,
+    exposure: (v) => v.spec.exposure,
+    lifecycle: (v) => v.spec.lifecycle,
+    label: (v) => Object.values(v.spec.labels ?? {}),
+    ...metaFields<S.Decoy>(),
+  },
+  freeText: (v) => [v.spec.name ?? '', v.spec.id],
+  id: (v) => v.id,
+};
+
+const SENSOR_SPEC: ListSpec<S.SensorView> = {
+  catalog: SENSOR_CATALOG,
+  fields: {
+    id: (v) => v.spec.id,
+    name: (v) => v.spec.name,
+    group: (v) => v.spec.group,
+    provider: (v) => v.spec.provider ?? null,
+    region: (v) => v.spec.region ?? null,
+    address: (v) => v.spec.addresses,
+    state: (v) => v.spec.state,
+    ...metaFields<S.Sensor>(),
+  },
+  freeText: (v) => [v.spec.name],
+  id: (v) => v.id,
+};
+
+const FARM_SPEC: ListSpec<S.FarmNodeView> = {
+  catalog: FARM_NODE_CATALOG,
+  fields: {
+    name: (v) => v.spec.name,
+    region: (v) => v.spec.region ?? null,
+    max_sessions: (v) => v.spec.max_sessions,
+    state: (v) => v.spec.state,
+    ...metaFields<S.FarmNode>(),
+  },
+  freeText: (v) => [v.spec.name],
+  id: (v) => v.id,
+};
+
+const POOL_SPEC: ListSpec<S.TwinPoolSpecView> = {
+  catalog: TWIN_POOL_CATALOG,
+  fields: {
+    name: (v) => v.spec.name,
+    image: (v) => v.spec.image,
+    hypervisor: (v) => v.spec.hypervisor,
+    profile: (v) => v.spec.profile ?? null,
+    max_size: (v) => v.spec.max_size,
+    dressed: (v) => v.spec.dressed ?? false,
+    ...metaFields<S.TwinPoolSpec>(),
+  },
+  freeText: (v) => [v.spec.name],
+  id: (v) => v.id,
+};
+
+const PERSONA_SPEC: ListSpec<S.PersonaView> = {
+  catalog: PERSONA_CATALOG,
+  fields: {
+    id: (v) => v.id,
+    persona: (v) => v.spec.persona,
+    timezone: (v) => v.spec.timezone,
+    ...metaFields<S.Persona>(),
+  },
+  freeText: (v) => [v.spec.persona],
+  id: (v) => v.id,
+};
+
+const VERSION_SPEC: ListSpec<S.ProfileVersionView> = {
+  catalog: PROFILE_VERSION_CATALOG,
+  fields: {
+    profile: (v) => v.spec.profile,
+    channel: (v) => v.spec.channel,
+    bundle_sha256: (v) => v.spec.bundle_sha256,
+    signed_by: (v) => v.spec.signed_by ?? null,
+    ...metaFields<S.ProfileVersion>(),
+  },
+  freeText: (v) => [v.spec.profile],
+  id: (v) => v.id,
+};
+
+const CREDENTIAL_SPEC: ListSpec<S.NodeCredentialView> = {
+  catalog: NODE_CREDENTIAL_CATALOG,
+  fields: {
+    id: (c) => c.id,
+    node_kind: (c) => c.node.kind,
+    sensor_id: (c) => (c.node.kind === 'sensor' ? c.node.sensor_id : null),
+    farm_node: (c) => (c.node.kind === 'farm_node' ? c.node.name : null),
+    created_at: (c) => c.created_at,
+    expires_at: (c) => c.expires_at,
+    revoked_at: (c) => c.revoked_at ?? null,
+  },
+  freeText: () => [],
+  id: (c) => c.id,
+};
+
+const SWITCH_SPEC: ListSpec<S.KillSwitch> = {
+  catalog: KILL_SWITCH_CATALOG,
+  fields: {
+    id: (k) => k.id,
+    scope: (k) => k.scope,
+    target: (k) => k.target ?? null,
+    state: (k) => k.state,
+    engaged_by: (k) => k.engaged_by,
+    engaged_at: (k) => k.engaged_at,
+    reason: (k) => k.reason,
+  },
+  freeText: (k) => [k.reason],
+  id: (k) => k.id,
+};
+
+const TEMPLATE_SPEC: ListSpec<S.CampaignTemplate> = {
+  catalog: TEMPLATE_CATALOG,
+  fields: {
+    name: (t) => t.name,
+    profile: (t) => t.profile,
+    exposure: (t) => t.exposure,
+    sensor_group: (t) => t.placements.map((p) => p.sensor_group),
+    duration_days: (t) => t.duration_days ?? null,
+    description: (t) => t.description ?? '',
+  },
+  freeText: (t) => [t.name],
+  id: (t) => t.name,
+};
+
+function found<T>(table: Table<T>, id: string, what: string): View<T> {
+  const v = table.get(id);
+  if (!v) problem('not_found', `no such ${what}`);
+  return v;
+}
+
+/** The answer of a read or a change of a revisioned object. */
+function ok<T>(v: View<T>) {
+  return { status: 200 as const, body: v, etag: v.meta.etag };
+}
+function created<T>(v: View<T>) {
+  return { status: 201 as const, body: v, etag: v.meta.etag };
+}
+const noContent = { status: 204 as const, body: undefined };
+
+function holds(principal: MockPrincipal | null, p: S.Permission, now: number): boolean {
+  return principal ? decidePermission(whoAmIFor(principal, now), p, now).allowed : false;
+}
+
+/** Signs the published state for one audience (illustrative signature, not Ed25519). */
+function signedDocument(store: FleetStore, kind: string, payload: unknown): S.SignedDocument {
+  const text = JSON.stringify(payload);
+  let h = 0;
+  for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) >>> 0;
+  return {
+    key_id: store.publication?.keyId ?? 'fleet-signing-key-1',
+    kind,
+    payload: text,
+    signature: h.toString(16).padStart(8, '0').repeat(16),
+  };
+}
+
+/**
+ * Node pulls (`pullDesiredState`, `pullKillSwitches`). Not registered: only farm nodes and
+ * sensors call them, and the mock has no node principal.
+ */
+export function nodeDocuments(store: FleetStore) {
+  return {
+    desiredState: (audience: string): S.SignedDocument => {
+      const pub = store.publication;
+      if (!pub) problem('not_found', 'no published desired state');
+      const group = audience.startsWith('group:') ? audience.slice(6) : null;
+      const state: S.DesiredState = group
+        ? {
+            ...pub.state,
+            decoys: (pub.state.decoys ?? []).filter((d) => d.sensor_group === group),
+            sensors: (pub.state.sensors ?? []).filter((s) => s.group === group),
+            farm_nodes: [],
+            twin_pools: [],
+          }
+        : pub.state;
+      return signedDocument(store, 'rshoney.desired-state.v1', state);
+    },
+    killSwitches: (): S.SignedDocument =>
+      signedDocument(store, 'rshoney.kill-switches.v1', {
+        switches: [...store.killSwitches.values()].filter((k) => k.state === 'engaged'),
+      }),
+  };
+}
+
+export default defineMock((ctx) => {
+  const store = createFleetStore(ctx);
+  const who = (p: MockPrincipal | null) => p?.id ?? 'unknown';
+
+  // --- Desired state -----------------------------------------------------------------------
+
+  const publish = (by: string): S.PublicationSummary => {
+    const at = store.tick();
+    const generation = (store.publication?.generation ?? 0) + 1;
+    const groups = [...new Set(store.sensors.specs().map((s) => s.group))].sort();
+    store.publication = {
+      generation,
+      issuedAt: at,
+      issuedBy: by,
+      keyId: store.publication?.keyId ?? 'fleet-signing-key-1',
+      audiences: ['farm', ...groups.map((g) => `group:${g}`)],
+      state: assemble(store, generation, at),
+    };
+    return summary();
+  };
+  const summary = (): S.PublicationSummary => {
+    const p = store.publication;
+    if (!p) problem('not_found', 'no published desired state');
+    return {
+      generation: p.generation,
+      issued_at: iso(p.issuedAt),
+      issued_by: p.issuedBy,
+      key_id: p.keyId,
+      audiences: [...p.audiences],
+    };
+  };
+  /** Refuses (`policy_violation`) when the state would not validate with `decoys` applied. */
+  const ensurePublishable = (decoys: S.Decoy[]) => {
+    const state = assemble(store, 0, ctx.now);
+    const ids = new Set(decoys.map((d) => d.id));
+    state.decoys = [
+      ...(state.decoys ?? []).filter((d) => !ids.has(d.id)),
+      ...decoys.filter((d) => isDeployedState(d.lifecycle)),
+    ];
+    const findings = validateState(state);
+    if (findings.length > 0)
+      problem(
+        'policy_violation',
+        'the desired state would not validate after this change; nothing was changed',
+        {
+          errors: findings.slice(0, 200).map((f) => ({
+            location: 'body' as const,
+            field: f.path,
+            message: `${f.code}: ${f.message}`,
+          })),
+        },
+      );
+  };
+
+  // --- Decoys ------------------------------------------------------------------------------
+
+  const switchCovering = (d: S.Decoy): S.KillSwitch | undefined =>
+    [...store.killSwitches.values()].find(
+      (k) =>
+        k.state === 'engaged' &&
+        (k.scope === 'global' ||
+          (k.scope === 'decoy' && k.target === d.id) ||
+          (k.scope === 'sensor_group' && k.target === d.sensor_group)),
+    );
+
+  const checkReferences = (d: S.Decoy) => {
+    if (!store.personas.get(d.persona)) invalid('persona', 'no such persona');
+    d.profiles.forEach((b, i) => {
+      const v = store.versions.get(b.profile);
+      if (!v) invalid(`profiles.${i}.profile`, 'no such profile version');
+      if (v.spec.channel === 'withdrawn')
+        invalid(`profiles.${i}.profile`, 'this version is withdrawn');
+    });
+  };
+
+  const validateDecoy = (d: S.Decoy) => {
+    const errors: S.FieldProblem[] = [];
+    if ((d.name ?? '').length > 200)
+      errors.push({ location: 'body', field: 'name', message: 'at most 200 characters' });
+    if (d.addresses.length > 256)
+      errors.push({ location: 'body', field: 'addresses', message: 'at most 256 addresses' });
+    if (Object.keys(d.labels ?? {}).length > 64)
+      errors.push({ location: 'body', field: 'labels', message: 'at most 64 labels' });
+    if (errors.length > 0) problem('validation_failed', errors[0]?.message, { errors });
+  };
+
+  // --- Generic resources -------------------------------------------------------------------
+
+  const nameOk = (name: string) => {
+    if (!NAME.test(name)) invalid('name', '1–64 characters of letters, digits, `.`, `_`, `-`');
+  };
+
+  const replaceIn = <T>(
+    table: Table<T>,
+    req: { path: { id: string }; ifMatch: string | null; principal: MockPrincipal | null },
+    spec: T,
+    key: string,
+    what: string,
+    check?: (next: T, old: T) => void,
+  ) => {
+    const cur = found(table, req.path.id, what);
+    checkIfMatch(req, cur.meta.etag);
+    if (key !== cur.id) invalid('id', 'the identifier cannot change');
+    check?.(spec, cur.spec);
+    return ok(table.put(cur.id, spec, who(req.principal), store.tick()));
+  };
+
+  const deleteIn = <T>(
+    table: Table<T>,
+    req: { path: { id: string }; ifMatch: string | null },
+    what: string,
+    inUse?: (id: string) => string | null,
+  ) => {
+    const cur = found(table, req.path.id, what);
+    checkIfMatch(req, cur.meta.etag);
+    const reason = inUse?.(cur.id);
+    if (reason) problem('in_use', reason);
+    table.delete(cur.id);
+    return noContent;
+  };
+
+  const createIn = <T>(table: Table<T>, key: string, spec: T, by: string) => {
+    if (table.get(key)) problem('already_exists', 'an object with this identity already exists');
+    return created(table.put(key, spec, by, store.tick()));
+  };
+
+  // --- Health ------------------------------------------------------------------------------
+
+  const HEALTH_POLICY: S.HealthPolicy = {
+    min_sessions_for_share: 20,
+    node_stale_after_minutes: 10,
+    scanner_only_share_permille: 950,
+    silent_after_hours: 24,
+  };
+  const BURN_RANK: Record<S.BurnStatus, number> = {
+    burned: 0,
+    suspected: 1,
+    quiet: 2,
+    ok: 3,
+    not_exposed: 4,
+  };
+  const NODE_RANK: Record<S.NodeHealthStatus, number> = {
+    down: 0,
+    stale: 1,
+    lagging: 2,
+    unknown: 3,
+    ok: 4,
+  };
+
+  const burnOf = (d: S.Decoy): { burn: S.BurnStatus; reasons: string[] } => {
+    if (!isExposedState(d.lifecycle)) return { burn: 'not_exposed', reasons: [] };
+    const t = store.decoyTelemetry.get(d.id);
+    const reasons: string[] = [];
+    if (d.lifecycle === 'burned') reasons.push('marked burned');
+    if (t && t.tags.length > 0) reasons.push(`tagged as a honeypot: ${t.tags.join(', ')}`);
+    if (reasons.length > 0) return { burn: 'burned', reasons };
+    if (t && t.sessions24h >= HEALTH_POLICY.min_sessions_for_share) {
+      const share = Math.floor((Math.min(t.scanner24h, t.sessions24h) * 1000) / t.sessions24h);
+      if (share >= HEALTH_POLICY.scanner_only_share_permille) {
+        const r = [`scanner traffic only (${share}‰ of ${t.sessions24h} sessions)`];
+        if (t.degraded24h > 0) r.push(`${t.degraded24h} degraded answers`);
+        return { burn: 'suspected', reasons: r };
+      }
+    }
+    const last = t?.lastSession ?? null;
+    if (last === null || ctx.now - last >= HEALTH_POLICY.silent_after_hours * 3_600_000)
+      return {
+        burn: 'quiet',
+        reasons: [`no session for ${HEALTH_POLICY.silent_after_hours} hours or more`],
+      };
+    return { burn: 'ok', reasons: [] };
+  };
+
+  const nodeStatus = (
+    state: S.NodeState,
+    key: string,
+  ): { status: S.NodeHealthStatus; reasons: string[]; telemetry: S.NodeTelemetry | null } => {
+    const t = store.nodeTelemetry.get(key);
+    const telemetry: S.NodeTelemetry | null = t
+      ? {
+          active_sessions: t.active,
+          applied_generation: t.applied,
+          error: t.error,
+          last_report_at: t.lastReport === null ? null : iso(t.lastReport),
+        }
+      : null;
+    if (state === 'down') return { status: 'down', reasons: ['declared down'], telemetry };
+    if (!t) return { status: 'unknown', reasons: ['no telemetry'], telemetry };
+    if (t.error) return { status: 'down', reasons: [`error: ${t.error}`], telemetry };
+    if (
+      t.lastReport === null ||
+      ctx.now - t.lastReport >= HEALTH_POLICY.node_stale_after_minutes * 60_000
+    )
+      return {
+        status: 'stale',
+        reasons: [`no report for ${HEALTH_POLICY.node_stale_after_minutes} minutes or more`],
+        telemetry,
+      };
+    const g = store.publication?.generation;
+    if (g !== undefined && (t.applied === null || t.applied < g))
+      return {
+        status: 'lagging',
+        reasons: [`applied generation ${t.applied ?? 'none'} of ${g}`],
+        telemetry,
+      };
+    return { status: 'ok', reasons: [], telemetry };
+  };
+
+  const health = (): S.FleetHealth => {
+    const decoys: S.DecoyBurnHealth[] = store.decoys
+      .specs()
+      .filter((d) => d.lifecycle !== 'retired')
+      .map((d) => {
+        const { burn, reasons } = burnOf(d);
+        const t = store.decoyTelemetry.get(d.id);
+        return {
+          id: d.id,
+          name: d.name ?? null,
+          burn,
+          reasons,
+          exposure: d.exposure,
+          lifecycle: d.lifecycle,
+          sensor_group: d.sensor_group,
+          telemetry: t
+            ? {
+                sessions_24h: t.sessions24h,
+                scanner_sessions_24h: t.scanner24h,
+                degraded_answers_24h: t.degraded24h,
+                last_session_at: t.lastSession === null ? null : iso(t.lastSession),
+                honeypot_tags: [...t.tags],
+              }
+            : null,
+        };
+      })
+      .sort((a, b) => BURN_RANK[a.burn] - BURN_RANK[b.burn] || a.id.localeCompare(b.id));
+    const nodes: S.NodeHealth[] = [
+      ...store.sensors
+        .specs()
+        .filter((s) => s.state !== 'retired')
+        .map((s): S.NodeHealth => {
+          const n = nodeStatus(s.state, s.id);
+          return {
+            id: s.id,
+            kind: 'sensor',
+            name: s.name,
+            group: s.group,
+            state: s.state,
+            status: n.status,
+            reasons: n.reasons,
+            telemetry: n.telemetry,
+          };
+        }),
+      ...store.farmNodes
+        .specs()
+        .filter((f) => f.state !== 'retired')
+        .map((f): S.NodeHealth => {
+          const n = nodeStatus(f.state, f.name);
+          return {
+            id: f.name,
+            kind: 'farm_node',
+            name: f.name,
+            state: f.state,
+            status: n.status,
+            reasons: n.reasons,
+            telemetry: n.telemetry,
+          };
+        }),
+    ].sort((a, b) => NODE_RANK[a.status] - NODE_RANK[b.status] || a.id.localeCompare(b.id));
+    const count = (b: S.BurnStatus) => decoys.filter((d) => d.burn === b).length;
+    return {
+      generated_at: iso(ctx.now),
+      telemetry_at: iso(ctx.now - 60_000),
+      published_generation: store.publication?.generation ?? null,
+      policy: HEALTH_POLICY,
+      decoys,
+      nodes,
+      truncated: false,
+      totals: {
+        decoys: decoys.length,
+        exposed: decoys.filter((d) => isExposedState(d.lifecycle)).length,
+        burned: count('burned'),
+        suspected: count('suspected'),
+        quiet: count('quiet'),
+        nodes: nodes.length,
+        nodes_degraded: nodes.filter((n) => n.status !== 'ok').length,
+      },
+    };
+  };
+
+  // --- Personas ----------------------------------------------------------------------------
+
+  const redact = (v: View<S.Persona>, p: MockPrincipal | null): View<S.Persona> =>
+    holds(p, 'deception.manage', ctx.now)
+      ? v
+      : {
+          ...v,
+          spec: {
+            ...v.spec,
+            accounts: (v.spec.accounts ?? []).map((a) =>
+              a.password ? { ...a, password: '[redacted]' } : a,
+            ),
+          },
+        };
+
+  const checkPersona = (p: S.Persona): S.PersonaFinding[] => {
+    const out: S.PersonaFinding[] = [];
+    const install = Date.parse(p.install_date);
+    const boot = Date.parse(p.last_boot);
+    if (boot < install)
+      out.push({
+        code: 'boot_before_install',
+        severity: 'error',
+        path: 'last_boot',
+        message: 'the last boot is before the installation',
+      });
+    if (install > ctx.now)
+      out.push({
+        code: 'install_in_future',
+        severity: 'error',
+        path: 'install_date',
+        message: 'the installation date is in the future',
+      });
+    if (boot > ctx.now)
+      out.push({
+        code: 'boot_in_future',
+        severity: 'error',
+        path: 'last_boot',
+        message: 'the last boot is in the future',
+      });
+    const release = p.os.release_date ? Date.parse(p.os.release_date) : null;
+    if (release !== null && release > install)
+      out.push({
+        code: 'installed_before_release',
+        severity: 'warning',
+        path: 'os.release_date',
+        message: 'the system was installed before this version was released',
+      });
+    if (p.host.netbios_name && p.host.netbios_name.length > 15)
+      out.push({
+        code: 'netbios_too_long',
+        severity: 'error',
+        path: 'host.netbios_name',
+        message: 'NetBIOS names have at most 15 characters',
+      });
+    (p.certificates ?? []).forEach((c, i) => {
+      if (c.self_signed && Date.parse(c.not_before) < install)
+        out.push({
+          code: 'certificate_before_install',
+          severity: 'warning',
+          path: `certificates.${i}.not_before`,
+          message: 'a self-signed certificate is older than the installation',
+        });
+    });
+    return out;
+  };
+
+  // --- Kill switches -----------------------------------------------------------------------
+
+  const engage = (body: S.EngageKillSwitch, by: string): S.KillSwitch => {
+    const reason = body.reason.trim();
+    if (reason.length === 0 || reason.length > 1000)
+      invalid('reason', 'give a reason of 1 to 1000 characters');
+    const needsTarget = body.scope !== 'twin_farm' && body.scope !== 'global';
+    const target = body.target?.trim() || null;
+    if (needsTarget !== (target !== null))
+      invalid('target', needsTarget ? 'required for this scope' : 'not allowed for this scope');
+    if (target && target.length > 128) invalid('target', 'at most 128 characters');
+    const decoyKeys: string[] = [];
+    const sensorKeys: string[] = [];
+    const farmKeys: string[] = [];
+    switch (body.scope) {
+      case 'session':
+        if (!/^ses_[0-7][0-9a-hjkmnp-tv-z]{25}$/.test(target ?? ''))
+          invalid('target', 'not a session identifier');
+        break;
+      case 'decoy':
+        // The API answers not_found, which engageKillSwitch does not declare: field error here.
+        if (!store.decoys.get(target ?? '')) invalid('target', 'no such decoy');
+        decoyKeys.push(target ?? '');
+        break;
+      case 'sensor':
+        if (!store.sensors.get(target ?? '')) invalid('target', 'no such sensor');
+        sensorKeys.push(target ?? '');
+        break;
+      case 'sensor_group':
+        decoyKeys.push(
+          ...store.decoys
+            .values()
+            .filter((v) => v.spec.sensor_group === target)
+            .map((v) => v.id),
+        );
+        break;
+      case 'twin_farm':
+        farmKeys.push(...store.farmNodes.values().map((v) => v.id));
+        break;
+      case 'global':
+        decoyKeys.push(...store.decoys.values().map((v) => v.id));
+        farmKeys.push(...store.farmNodes.values().map((v) => v.id));
+        break;
+    }
+    const affected: string[] = [];
+    const at = store.tick();
+    for (const k of decoyKeys) {
+      const v = store.decoys.get(k);
+      if (v && (isExposedState(v.spec.lifecycle) || v.spec.lifecycle === 'approved')) {
+        store.decoys.put(k, { ...v.spec, lifecycle: 'paused' }, by, at);
+        affected.push(`decoy:${k}`);
+      }
+    }
+    const down = (s: S.NodeState) => s === 'active' || s === 'provisioning' || s === 'draining';
+    for (const k of sensorKeys) {
+      const v = store.sensors.get(k);
+      if (v && down(v.spec.state)) {
+        store.sensors.put(k, { ...v.spec, state: 'down' }, by, at);
+        affected.push(`sensor:${k}`);
+      }
+    }
+    for (const k of farmKeys) {
+      const v = store.farmNodes.get(k);
+      if (v && down(v.spec.state)) {
+        store.farmNodes.put(k, { ...v.spec, state: 'down' }, by, at);
+        affected.push(`farm_node:${k}`);
+      }
+    }
+    const k: S.KillSwitch = {
+      id: typedId(store.rng, 'ksw'),
+      scope: body.scope,
+      target,
+      reason,
+      state: 'engaged',
+      engaged_by: by,
+      engaged_at: iso(at),
+      affected,
+    };
+    store.killSwitches.set(k.id, k);
+    publish(by);
+    return k;
+  };
+
+  // --- Node credentials --------------------------------------------------------------------
+
+  const issue = (node: S.NodeRef, body: S.NewNodeCredential, by: string) => {
+    const days = body.ttl_days ?? NODE_CREDENTIAL_MAX_DAYS;
+    if (days < 1 || days > NODE_CREDENTIAL_MAX_DAYS)
+      invalid('ttl_days', `1 to ${NODE_CREDENTIAL_MAX_DAYS} days`);
+    const id = typedId(store.rng, 'ncr');
+    const at = store.tick();
+    const view: S.NodeCredentialView = {
+      id,
+      node,
+      created_at: iso(at),
+      created_by: by,
+      expires_at: iso(at + days * DAY),
+      last_used_at: null,
+      revoked_at: null,
+      etag: `"ncr-${id.slice(4, 12)}-1"`,
+    };
+    store.credentials.set(id, { view, revision: 1 });
+    const body201: S.IssuedNodeCredential = {
+      id,
+      node,
+      expires_at: view.expires_at,
+      token: `rshn_${id}.${store.rng.id(40)}`,
+    };
+    return { status: 201 as const, body: body201 };
+  };
+
+  // --- Templates ---------------------------------------------------------------------------
+
+  const applyTemplate = (name: string, body: S.ApplyTemplate, by: string): S.AppliedCampaign => {
+    const tpl = store.templates.get(name);
+    if (!tpl) problem('not_found', 'no such campaign template');
+    const reason = body.reason.trim();
+    if (reason.length === 0 || reason.length > 1000)
+      invalid('reason', 'give a reason of 1 to 1000 characters');
+    const prefix = body.name_prefix ?? tpl.name;
+    if (!/^[A-Za-z0-9._-]{1,48}$/.test(prefix))
+      invalid('name_prefix', '1–48 characters of letters, digits, `.`, `_`, `-`');
+    const total = tpl.placements.reduce((n, p) => n + p.count, 0);
+    if (body.personas.length !== total) invalid('personas', `one persona per decoy: ${total}`);
+    const internet = isInternetFacing(tpl.exposure);
+    const activate = body.activate ?? false;
+    if (internet && activate)
+      approvalRequired(
+        'decoy.exposure',
+        'internet exposure (apply without `activate`, then file one request per decoy)',
+      );
+    const live = store.decoys.specs().filter((d) => d.lifecycle !== 'retired');
+    const seen = new Set<string>();
+    body.personas.forEach((p, i) => {
+      if (seen.has(p)) invalid(`personas.${i}`, 'listed twice: every decoy needs its own persona');
+      seen.add(p);
+      if (live.some((d) => d.persona === p))
+        invalid(`personas.${i}`, 'another decoy uses this persona');
+      if (!store.personas.get(p)) invalid(`personas.${i}`, 'no such persona');
+    });
+    const version = store.versions.get(tpl.profile);
+    if (!version)
+      problem(
+        'policy_violation',
+        `the template's profile version ${tpl.profile} is not registered`,
+      );
+    const channel = version.spec.channel;
+    if (channel === 'withdrawn')
+      problem('policy_violation', `the template's profile version ${tpl.profile} is withdrawn`);
+    if (activate && channel === 'development')
+      problem(
+        'policy_violation',
+        'a campaign deploys a `canary` or `fleet` version, not a `development` one',
+      );
+    const groups = [...new Set(tpl.placements.map((p) => p.sensor_group))];
+    const given = body.addresses ?? {};
+    for (const g of Object.keys(given))
+      if (!groups.includes(g))
+        invalid(
+          `addresses.${g.slice(0, 64)}`,
+          'no placement of the template uses this sensor group',
+        );
+    const used = new Set(live.flatMap((d) => d.addresses));
+    const pools = new Map<string, string[]>();
+    for (const g of groups) {
+      const owned = store.sensors
+        .specs()
+        .filter((s) => s.group === g && s.state !== 'retired')
+        .flatMap((s) => s.addresses);
+      const list = given[g];
+      if (list) {
+        list.forEach((a, i) => {
+          if (list.indexOf(a) !== i) invalid(`addresses.${g}.${i}`, 'listed twice');
+          if (!owned.includes(a))
+            invalid(`addresses.${g}.${i}`, 'no sensor of this group owns this address');
+          if (used.has(a)) invalid(`addresses.${g}.${i}`, 'another decoy uses this address');
+        });
+        pools.set(g, [...list]);
+      } else pools.set(g, [...new Set(owned.filter((a) => !used.has(a)))]);
+    }
+    const per = tpl.addresses_per_decoy ?? 1;
+    const short: S.FieldProblem[] = [];
+    for (const g of groups) {
+      const need = tpl.placements
+        .filter((p) => p.sensor_group === g)
+        .reduce((n, p) => n + p.count * per, 0);
+      const have = pools.get(g)?.length ?? 0;
+      if (have < need)
+        short.push({
+          location: 'body',
+          field: `addresses.${g}`,
+          message: `sensor group \`${g}\` has ${have} free addresses; the template needs ${need}`,
+        });
+    }
+    if (short.length > 0)
+      problem('policy_violation', 'not enough free addresses', { errors: short });
+
+    const campaign = typedId(store.rng, 'cmp');
+    const exposure: S.ExposureClass = internet ? 'lab' : tpl.exposure;
+    const decoys: S.Decoy[] = [];
+    const personas = [...body.personas];
+    for (const p of tpl.placements) {
+      const pool = pools.get(p.sensor_group) ?? [];
+      for (let n = 0; n < p.count; n++) {
+        decoys.push({
+          id: typedId(store.rng, 'dcy'),
+          name: `${prefix}-${decoys.length + 1}`,
+          persona: personas.shift() ?? '',
+          profiles: [
+            {
+              profile: tpl.profile,
+              surfaces: tpl.surfaces,
+              vuln_packs: body.vuln_packs ?? tpl.vuln_packs ?? [],
+            },
+          ],
+          addresses: pool.splice(0, per),
+          sensor_group: p.sensor_group,
+          exposure,
+          lifecycle: activate ? 'active' : 'draft',
+          labels: { ...(tpl.labels ?? {}), 'rsh.campaign': campaign, 'rsh.template': tpl.name },
+          egress: { mode: 'deny_all' },
+          approvals: [],
+        });
+      }
+    }
+    if (activate) ensurePublishable(decoys);
+    const at = store.tick();
+    const views = decoys.map((d) => store.decoys.put(d.id, d, by, at));
+    return {
+      campaign,
+      template: tpl.name,
+      decoys: views,
+      approvals_needed: internet
+        ? views.map((v) => ({
+            decoy: v.id,
+            kind: 'decoy.exposure',
+            change: { exposure: tpl.exposure },
+          }))
+        : [],
+      profile_channel: channel,
+      ...(activate ? { publication: publish(by) } : {}),
+    };
+  };
+
+  return {
+    catalogs: {
+      listDecoys: DECOY_CATALOG,
+      listSensors: SENSOR_CATALOG,
+      listFarmNodes: FARM_NODE_CATALOG,
+      listTwinPools: TWIN_POOL_CATALOG,
+      listPersonas: PERSONA_CATALOG,
+      listProfileVersions: PROFILE_VERSION_CATALOG,
+      listNodeCredentials: NODE_CREDENTIAL_CATALOG,
+      listKillSwitches: KILL_SWITCH_CATALOG,
+      listCampaignTemplates: TEMPLATE_CATALOG,
+    },
+    handlers: {
+      // Decoys
+      listDecoys: (req) => listPage(req, store.decoys.values(), DECOY_SPEC),
+      getDecoy: (req) => ok(found(store.decoys, req.path.id, 'decoy')),
+      createDecoy: (req) => {
+        const d = req.body;
+        validateDecoy(d);
+        if (d.lifecycle !== 'draft') invalid('lifecycle', 'a new decoy starts in `draft`');
+        if (isInternetFacing(d.exposure)) approvalRequired('decoy.exposure', 'internet exposure');
+        if (egressOf(d) !== canonical(DEFAULT_EGRESS))
+          approvalRequired('decoy.egress_policy', 'an egress policy other than deny-all');
+        if (d.twin_policy?.enabled) approvalRequired('decoy.twin_policy', 'twin promotion');
+        if ((d.approvals ?? []).length > 0)
+          invalid('approvals', 'approvals are recorded by the approval flow');
+        checkReferences(d);
+        return createIn(store.decoys, d.id, d, who(req.principal));
+      },
+      replaceDecoy: (req) => {
+        const d = req.body;
+        return replaceIn(store.decoys, req, d, d.id, 'decoy', (next, old) => {
+          validateDecoy(next);
+          if (next.exposure !== old.exposure && isInternetFacing(next.exposure))
+            approvalRequired('decoy.exposure', 'internet exposure');
+          if (egressOf(next) !== egressOf(old))
+            approvalRequired('decoy.egress_policy', 'an egress policy change');
+          if (twinOf(next) !== twinOf(old))
+            approvalRequired('decoy.twin_policy', 'a twin policy change');
+          if (canonical(next.approvals ?? []) !== canonical(old.approvals ?? []))
+            invalid('approvals', 'approvals are recorded by the approval flow');
+          if (next.lifecycle !== old.lifecycle)
+            invalid('lifecycle', 'use POST /api/v1/decoys/{id}/lifecycle');
+          checkReferences(next);
+        });
+      },
+      setDecoyLifecycle: (req) => {
+        const cur = found(store.decoys, req.path.id, 'decoy');
+        checkIfMatch(req, cur.meta.etag);
+        const from = cur.spec.lifecycle;
+        const to = req.body.state;
+        if (!(to === 'active' || to === 'paused' || to === 'retired') || !canTransition(from, to))
+          problem('policy_violation', `cannot go from \`${from}\` to \`${to}\``);
+        if (to === 'active') {
+          const k = switchCovering(cur.spec);
+          if (k) problem('conflict', `kill switch ${k.id} covers this decoy`);
+        }
+        return ok(
+          store.decoys.put(
+            cur.id,
+            { ...cur.spec, lifecycle: to },
+            who(req.principal),
+            store.tick(),
+          ),
+        );
+      },
+      rotateDecoy: (req) => {
+        const cur = found(store.decoys, req.path.id, 'decoy');
+        checkIfMatch(req, cur.meta.etag);
+        const old = cur.spec;
+        const body = req.body;
+        if (!['active', 'burned', 'paused', 'rotating'].includes(old.lifecycle))
+          problem(
+            'policy_violation',
+            `a \`${old.lifecycle}\` decoy cannot be rotated (active, burned, paused or rotating only)`,
+          );
+        const reason = body.reason.trim();
+        if (reason.length === 0 || reason.length > 1000)
+          invalid('reason', 'give a reason of 1 to 1000 characters');
+        const errors: S.FieldProblem[] = [];
+        if (body.addresses.length === 0 || body.addresses.length > 256)
+          errors.push({ location: 'body', field: 'addresses', message: '1 to 256 addresses' });
+        body.addresses.forEach((a, i) => {
+          if (body.addresses.indexOf(a) !== i)
+            errors.push({ location: 'body', field: `addresses.${i}`, message: 'listed twice' });
+          else if (old.addresses.includes(a))
+            errors.push({
+              location: 'body',
+              field: `addresses.${i}`,
+              message:
+                'a current address: rotation moves the decoy away from every current address',
+            });
+        });
+        if (body.persona === old.persona)
+          errors.push({
+            location: 'body',
+            field: 'persona',
+            message: 'rotation needs a new persona',
+          });
+        const g = body.sensor_group;
+        if (g !== null && g !== undefined && (g.length === 0 || g.length > 64))
+          errors.push({ location: 'body', field: 'sensor_group', message: '1 to 64 characters' });
+        if (errors.length > 0) problem('validation_failed', errors[0]?.message, { errors });
+        const exposure = body.exposure ?? old.exposure;
+        if (exposure !== old.exposure && isInternetFacing(exposure))
+          approvalRequired('decoy.exposure', 'internet exposure');
+        if (isInternetFacing(exposure) && body.addresses.length > old.addresses.length)
+          problem(
+            'policy_violation',
+            'an internet-facing decoy rotates to at most as many addresses as it has: more addresses widen its exposure',
+          );
+        if (!store.personas.get(body.persona)) invalid('persona', 'no such persona');
+        const next: S.Decoy = {
+          ...old,
+          addresses: [...body.addresses],
+          persona: body.persona,
+          sensor_group: g ?? old.sensor_group,
+          exposure,
+          lifecycle: old.lifecycle === 'paused' ? 'paused' : 'rotating',
+        };
+        if (isExposedState(next.lifecycle)) {
+          const k = switchCovering(next);
+          if (k) problem('conflict', `kill switch ${k.id} covers this decoy`);
+        }
+        ensurePublishable([next]);
+        const by = who(req.principal);
+        const v = store.decoys.put(cur.id, next, by, store.tick());
+        const publication = publish(by);
+        const rotation: S.DecoyRotation = {
+          decoy: v,
+          previous: {
+            addresses: [...old.addresses],
+            persona: old.persona,
+            sensor_group: old.sensor_group,
+            exposure: old.exposure,
+            lifecycle: old.lifecycle,
+          },
+          publication,
+        };
+        return { status: 200, body: rotation, etag: v.meta.etag };
+      },
+      deleteDecoy: (req) => {
+        const cur = found(store.decoys, req.path.id, 'decoy');
+        if (cur.spec.lifecycle !== 'draft' && cur.spec.lifecycle !== 'retired')
+          problem('conflict', 'retire the decoy before deleting it');
+        return deleteIn(store.decoys, req, 'decoy');
+      },
+
+      // Desired state
+      getPublishedDesiredState: () => ({ status: 200, body: summary() }),
+      previewDesiredState: () => {
+        const generation = (store.publication?.generation ?? 0) + 1;
+        const state = assemble(store, generation, ctx.now);
+        return {
+          status: 200,
+          body: {
+            state,
+            findings: validateState(state),
+            published_generation: store.publication?.generation ?? null,
+          },
+        };
+      },
+      publishDesiredState: (req) => {
+        const findings = validateState(assemble(store, 0, ctx.now));
+        if (findings.length > 0)
+          problem(
+            'policy_violation',
+            'the desired state does not validate; nothing was published',
+            {
+              errors: findings.slice(0, 200).map((f) => ({
+                location: 'body' as const,
+                field: f.path,
+                message: `${f.code}: ${f.message}`,
+              })),
+            },
+          );
+        return { status: 201, body: publish(who(req.principal)) };
+      },
+
+      // Sensors
+      listSensors: (req) => listPage(req, store.sensors.values(), SENSOR_SPEC),
+      getSensor: (req) => ok(found(store.sensors, req.path.id, 'sensor')),
+      createSensor: (req) => createIn(store.sensors, req.body.id, req.body, who(req.principal)),
+      replaceSensor: (req) => replaceIn(store.sensors, req, req.body, req.body.id, 'sensor'),
+      deleteSensor: (req) => deleteIn(store.sensors, req, 'sensor'),
+      issueSensorCredential: (req) => {
+        const s = found(store.sensors, req.path.id, 'sensor');
+        return issue({ kind: 'sensor', sensor_id: s.spec.id }, req.body, who(req.principal));
+      },
+
+      // Farm nodes
+      listFarmNodes: (req) => listPage(req, store.farmNodes.values(), FARM_SPEC),
+      getFarmNode: (req) => ok(found(store.farmNodes, req.path.id, 'farm node')),
+      createFarmNode: (req) => {
+        nameOk(req.body.name);
+        return createIn(store.farmNodes, req.body.name, req.body, who(req.principal));
+      },
+      replaceFarmNode: (req) =>
+        replaceIn(store.farmNodes, req, req.body, req.body.name, 'farm node', (n) =>
+          nameOk(n.name),
+        ),
+      deleteFarmNode: (req) => deleteIn(store.farmNodes, req, 'farm node'),
+      issueFarmNodeCredential: (req) => {
+        const n = found(store.farmNodes, req.path.id, 'farm node');
+        return issue({ kind: 'farm_node', name: n.id }, req.body, who(req.principal));
+      },
+
+      // Twin pools
+      listTwinPools: (req) => listPage(req, store.twinPools.values(), POOL_SPEC),
+      getTwinPool: (req) => ok(found(store.twinPools, req.path.id, 'twin pool')),
+      createTwinPool: (req) => {
+        nameOk(req.body.name);
+        return createIn(store.twinPools, req.body.name, req.body, who(req.principal));
+      },
+      replaceTwinPool: (req) =>
+        replaceIn(store.twinPools, req, req.body, req.body.name, 'twin pool', (n) =>
+          nameOk(n.name),
+        ),
+      deleteTwinPool: (req) =>
+        deleteIn(store.twinPools, req, 'twin pool', (name) =>
+          store.decoys.specs().some((d) => d.twin_policy?.enabled && d.twin_policy.pool === name)
+            ? 'a decoy promotes to this pool'
+            : null,
+        ),
+
+      // Node credentials
+      listNodeCredentials: (req) =>
+        listPage(
+          req,
+          [...store.credentials.values()].map((c) => c.view),
+          CREDENTIAL_SPEC,
+        ),
+      rotateNodeCredential: (req) => {
+        const rec = store.credentials.get(req.path.id);
+        if (!rec) problem('not_found', 'no such node credential');
+        checkIfMatch(req, rec.view.etag);
+        const old = rec.view;
+        const at = store.tick();
+        if (old.revoked_at || at >= Date.parse(old.expires_at) || old.replaced_by)
+          problem(
+            'conflict',
+            'only a live credential that was not rotated yet rotates; issue a new one',
+          );
+        const overlap = req.body.overlap_seconds ?? ROTATION_OVERLAP_SECONDS;
+        if (overlap < 0 || overlap > MAX_ROTATION_OVERLAP_SECONDS)
+          invalid('overlap_seconds', `0 to ${MAX_ROTATION_OVERLAP_SECONDS}`);
+        const issued = issue(old.node, { ttl_days: req.body.ttl_days }, who(req.principal));
+        const revision = rec.revision + 1;
+        store.credentials.set(old.id, {
+          revision,
+          view: {
+            ...old,
+            replaced_by: issued.body.id,
+            ...(overlap === 0
+              ? { revoked_at: iso(at) }
+              : { expires_at: iso(Math.min(Date.parse(old.expires_at), at + overlap * 1000)) }),
+            etag: `"ncr-${old.id.slice(4, 12)}-${revision}"`,
+          },
+        });
+        return { status: 201 as const, body: { ...issued.body, replaces: old.id } };
+      },
+      revokeNodeCredential: (req) => {
+        const rec = store.credentials.get(req.path.id);
+        if (!rec) problem('not_found', 'no such node credential');
+        checkIfMatch(req, rec.view.etag);
+        if (!rec.view.revoked_at) {
+          const revision = rec.revision + 1;
+          store.credentials.set(rec.view.id, {
+            revision,
+            view: {
+              ...rec.view,
+              revoked_at: iso(store.tick()),
+              etag: `"ncr-${rec.view.id.slice(4, 12)}-${revision}"`,
+            },
+          });
+        }
+        return noContent;
+      },
+
+      // Personas
+      listPersonas: (req) =>
+        listPage(
+          req,
+          store.personas.values().map((v) => redact(v, req.principal)),
+          PERSONA_SPEC,
+        ),
+      getPersona: (req) => {
+        const v = redact(found(store.personas, req.path.id, 'persona'), req.principal);
+        return ok(v);
+      },
+      createPersona: (req) => {
+        const p = { ...req.body, id: req.body.id ?? typedId(store.rng, 'prs') };
+        if (p.persona.trim() === '') invalid('persona', 'required');
+        return createIn(store.personas, p.id, p, who(req.principal));
+      },
+      replacePersona: (req) =>
+        replaceIn(store.personas, req, req.body, req.body.id ?? '', 'persona', (p) => {
+          if (p.persona.trim() === '') invalid('persona', 'required');
+        }),
+      deletePersona: (req) =>
+        deleteIn(store.personas, req, 'persona', (id) =>
+          store.decoys.specs().some((d) => d.persona === id) ? 'a decoy uses this persona' : null,
+        ),
+      checkPersona: (req) => {
+        const v = found(store.personas, req.path.id, 'persona');
+        return { status: 200, body: checkPersona(v.spec) };
+      },
+
+      // Profile versions
+      listProfileVersions: (req) => listPage(req, store.versions.values(), VERSION_SPEC),
+      getProfileVersion: (req) => ok(found(store.versions, req.path.id, 'profile version')),
+      registerProfileVersion: (req) => {
+        if ((req.body.notes ?? '').length > 2000) invalid('notes', 'at most 2000 characters');
+        if (req.body.channel !== 'development')
+          problem(
+            'policy_violation',
+            'a version is registered in `development`; promote it with `promoteProfileVersion`',
+          );
+        return createIn(store.versions, req.body.profile, req.body, who(req.principal));
+      },
+      replaceProfileVersion: (req) =>
+        replaceIn(store.versions, req, req.body, req.body.profile, 'profile version', (n, o) => {
+          if (n.bundle_sha256 !== o.bundle_sha256)
+            problem(
+              'policy_violation',
+              'a registered version is immutable; register a new version',
+            );
+          if (n.channel !== o.channel && (n.channel !== 'withdrawn' || o.channel === 'withdrawn'))
+            problem(
+              'policy_violation',
+              'the channel changes here only to `withdrawn`; promote with `promoteProfileVersion`',
+            );
+          if ((n.notes ?? '').length > 2000) invalid('notes', 'at most 2000 characters');
+        }),
+      deleteProfileVersion: (req) =>
+        deleteIn(store.versions, req, 'profile version', (ref) =>
+          store.decoys.specs().some((d) => d.profiles.some((b) => b.profile === ref))
+            ? 'a decoy uses this profile version'
+            : null,
+        ),
+
+      // Kill switches
+      listKillSwitches: (req) => listPage(req, [...store.killSwitches.values()], SWITCH_SPEC),
+      getKillSwitch: (req) => {
+        const k = store.killSwitches.get(req.path.id);
+        if (!k) problem('not_found', 'no such kill switch');
+        return { status: 200, body: k };
+      },
+      engageKillSwitch: (req) => ({ status: 201, body: engage(req.body, who(req.principal)) }),
+
+      // Health and templates
+      getFleetHealth: () => ({ status: 200, body: health() }),
+      listCampaignTemplates: (req) => listPage(req, [...store.templates.values()], TEMPLATE_SPEC),
+      applyCampaignTemplate: (req) => ({
+        status: 201,
+        body: applyTemplate(req.path.id, req.body, who(req.principal)),
+      }),
+    },
+  };
+});
