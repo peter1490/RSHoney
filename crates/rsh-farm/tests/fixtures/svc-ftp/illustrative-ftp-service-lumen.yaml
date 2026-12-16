@@ -1,0 +1,50 @@
+# UNVERIFIED — not captured from a reference system
+#
+# FTP service descriptor (second variant) for the farm's tests: the invented
+# "Lumen NAS" engine persona (rsh-proto-ftp fixture, no TLS), the illustrative tree,
+# passive listeners handed any peer (the persona does not check, as its product would).
+persona: illustrative-lumen
+filesystem:
+  manifest: illustrative-ftp-tree
+  config:
+    fs_id: illustrative-ftp
+    world_mode: private
+    read_only: false
+    quota:
+      max_bytes: 262144
+      max_files: 64
+      max_file_size: 131072
+      max_nodes: 512
+      bytes_error: no_space
+      files_error: no_space
+      file_size_error: file_too_large
+    ttl: { idle_secs: 604800 }
+    persist: { write_through: false, min_interval_secs: 0 }
+    new_entries:
+      umask: "0022"
+      file_mode: "0666"
+      dir_mode: "0777"
+      symlink_mode: "0777"
+      uid: 1000
+      gid: 1000
+      owner: alice
+      group: alice
+      file_attributes: 0
+      dir_attributes: 0
+      modify_attributes: 0
+    limits:
+      max_input_path_bytes: 4096
+      max_read_len: 262144
+      max_generated_size: 65536
+      max_generated_cache_bytes: 262144
+      blob_cache_bytes: 262144
+      max_resident_worlds: 64
+      max_symlink_target_len: 1024
+data:
+  any_peer: true
+  wait_ms: 30000
+  max_listeners: 2
+capture:
+  max_upload_bytes: 32768
+  event_queue: 1024
+  max_details_per_command: 16
