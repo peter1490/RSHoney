@@ -1,0 +1,45 @@
+# UNVERIFIED — not captured from a reference system
+# Illustrative persona for the farm's tds tests: a fictional SQL Server host with the honey
+# login `sa`, a reporting login that is also valid for integrated (NTLM) logins, and an
+# account that only Redis accepts. The bundle binding the tests reuse belongs to the gateway
+# profile, so only the host identity, accounts and free facts matter here. Nothing here was
+# observed.
+persona: sql-01
+host:
+  hostname: sql-01
+  fqdn: sql-01.corp.example
+os:
+  family: windows
+  name: Illustrative Server OS
+  version: "10.0"
+timezone: UTC
+install_date: 2025-08-01T08:00:00Z
+last_boot: 2026-03-02T05:00:00Z
+certificates:
+  - id: db
+    template: illustrative-chain-rsa
+    subject_cn: sql-01.corp.example
+    subject_alt_names: [sql-01.corp.example]
+    not_before: 2026-01-01T00:00:00Z
+    not_after: 2030-01-01T00:00:00Z
+accounts:
+  - username: sa
+    password: Tds-Honey-2026!
+    role: administrator
+    honey: true
+    services: [tds]
+  - username: reporting
+    password: Rpt-Honey-2026
+    role: user
+    honey: true
+    services: [tds]
+  - username: default
+    password: Kv-Honey-2026
+    role: user
+    honey: true
+    services: [redis]
+facts:
+  host:
+    name: SQL-01
+  sql:
+    machine: sql-01-node

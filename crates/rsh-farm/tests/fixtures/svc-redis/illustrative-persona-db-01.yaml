@@ -1,0 +1,42 @@
+# UNVERIFIED — not captured from a reference system
+# Illustrative persona for the farm's redis tests: a fictional database host with one honey
+# account for Redis (the default user) and one that only TDS accepts. The bundle binding the
+# tests reuse belongs to the gateway profile, so only the host identity, accounts and free
+# facts matter here. Nothing here was observed.
+persona: db-01
+host:
+  hostname: db-01
+  fqdn: db-01.corp.example
+os:
+  family: linux
+  name: Illustrative DB OS
+  version: "5.4"
+timezone: UTC
+install_date: 2025-08-01T08:00:00Z
+last_boot: 2026-03-02T05:00:00Z
+certificates:
+  - id: db
+    template: illustrative-chain-rsa
+    subject_cn: db-01.corp.example
+    subject_alt_names: [db-01.corp.example]
+    not_before: 2026-01-01T00:00:00Z
+    not_after: 2030-01-01T00:00:00Z
+accounts:
+  - username: default
+    password: Kv-Honey-2026
+    role: user
+    honey: true
+    services: [redis]
+  - username: sa
+    password: Tds-Honey-2026!
+    role: administrator
+    honey: true
+    services: [tds]
+facts:
+  host:
+    name: db-01
+    boot_time: "2026-03-02T05:00:00Z"
+  kernel:
+    release: "Linux 5.4.0-illustrative x86_64"
+  kv:
+    executable: /opt/illustrative-kv/bin/kv-server

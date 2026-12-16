@@ -1,0 +1,177 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Copy of rsh-proto-tds's illustrative "alpha" persona for the farm's tds tests, with the
+# server and machine names taken from the decoy's facts (${fact:…} placeholders the service
+# fills at build time). Every value is invented: version bytes, product name, error numbers,
+# states, classes and texts describe no real server.
+identity:
+  server_name: "${fact:server_name}"
+  instance: ALPHA
+  machine_name: "${fact:machine_name}"
+
+framing:
+  initial_packet_size: 4096
+  spid_min: 51
+  spid_max: 51
+  prelogin_spid: zero
+  login_spid: zero
+  session_spid: session
+  packet_id: per_message
+  first_packet_id: 1
+
+prelogin:
+  response:
+    - { token: 0, value: { hex: "09 09 0909 0000" } }   # version
+    - { token: 1, value: encryption }
+    - { token: 2, value: { hex: "00" } }                # instance: empty
+    - { token: 3, value: { hex: "" } }                  # thread id: empty
+    - { token: 4, value: { hex: "00" } }                # MARS off
+  max_options: 32
+  on_malformed: { close: true }
+  on_repeat: { close: true }
+  legacy_login: { close: true }
+  unexpected: { close: true }
+
+encryption:
+  answers:
+    - { client: 0, answer: 0, mode: login_only }
+    - { client: 1, answer: 1, mode: full }
+    - { client: 2, answer: 2, mode: none }
+    - { client: 3, answer: 1, mode: full }
+  otherwise: { answer: 2, mode: none }
+  mask_client_cert_bit: true
+
+tls:
+  handshake_packet_type: 0x12
+  handshake_packet_size: 4096
+  strict: disabled
+  strict_violation: { close: true }
+
+login:
+  malformed:
+    tokens:
+      - error: { number: 60010, state: 1, class: 20, message: "Alpha: the login packet is malformed.", server: "{server}", procedure: "", line: 0 }
+      - done: { status: 2, curcmd: 0, rowcount: 0 }
+    close: true
+  versions:
+    - { min_client: 0x74000004, answer: 0x74000004 }
+    - { min_client: 0x730B0003, answer: 0x730B0003 }
+    - { min_client: 0x730A0003, answer: 0x730A0003 }
+    - { min_client: 0x72090002, answer: 0x72090002 }
+  login_ack: { interface: 1, prog_name: "Alpha Illustrative Server", prog_version: "09090909" }
+  success:
+    - env_change: { type: 1, new: "{database}", old: "" }
+    - info: { number: 60001, state: 1, class: 0, message: "Alpha: database context is now '{database}'.", server: "{server}", procedure: "", line: 1 }
+    - env_change_bytes: { type: 7, new: { hex: "0904d00034" }, old: empty }
+    - env_change: { type: 2, new: "{language}", old: "" }
+    - info: { number: 60002, state: 1, class: 0, message: "Alpha: language is now {language}.", server: "{server}", procedure: "", line: 1 }
+    - login_ack
+    - feature_ext_ack
+    - env_change: { type: 4, new: "{packet_size}", old: "{old_packet_size}" }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  default_database: alphadb
+  databases: [alphadb, appdb, scratch]
+  database_case_insensitive: true
+  language: alpha_english
+  packet_size: { min: 512, max: 32767, zero_means: 4096, clamp: true }
+  failures:
+    unknown_user: &login_failed
+      tokens:
+        - error: { number: 60100, state: 1, class: 14, message: "Alpha: login refused for '{user}'.", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+      logged_state: 5
+    wrong_password:
+      tokens:
+        - error: { number: 60100, state: 1, class: 14, message: "Alpha: login refused for '{user}'.", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+      logged_state: 8
+    empty_user: *login_failed
+    integrated_rejected: *login_failed
+    integrated_unavailable:
+      tokens:
+        - error: { number: 60101, state: 1, class: 14, message: "Alpha: integrated login is not available.", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    fedauth_rejected: *login_failed
+    fedauth_unavailable:
+      tokens:
+        - error: { number: 60102, state: 1, class: 14, message: "Alpha: federated login is not available.", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    unknown_database:
+      tokens:
+        - error: { number: 60110, state: 1, class: 11, message: "Alpha: cannot open database '{requested_database}'.", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    unsupported_version:
+      tokens:
+        - error: { number: 60111, state: 1, class: 20, message: "Alpha: client version not supported.", server: "{server}", procedure: "", line: 0 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    bad_packet_size: *login_failed
+  sspi: { enabled: false, max_legs: 3 }
+
+session:
+  use_database:
+    - env_change: { type: 1, new: "{database}", old: "{old_database}" }
+    - info: { number: 60001, state: 1, class: 0, message: "Alpha: database context is now '{database}'.", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  use_unknown_database:
+    - error: { number: 60110, state: 1, class: 16, message: "Alpha: database '{requested_database}' does not exist.", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 0, rowcount: 0 }
+  set_batch:
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  begin_transaction:
+    - env_change_bytes: { type: 8, new: transaction, old: empty }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  commit_transaction:
+    - env_change_bytes: { type: 9, new: empty, old: transaction }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  rollback_transaction:
+    - env_change_bytes: { type: 10, new: empty, old: transaction }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  tm_begin:
+    - env_change_bytes: { type: 8, new: transaction, old: empty }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  tm_commit:
+    - env_change_bytes: { type: 9, new: empty, old: transaction }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  tm_rollback:
+    - env_change_bytes: { type: 10, new: empty, old: transaction }
+    - done: { status: 0, curcmd: 0, rowcount: 0 }
+  attention:
+    - done: { status: 32, curcmd: 0, rowcount: 0 }
+  reset_ack:
+    - env_change_bytes: { type: 18, new: empty, old: empty }
+  miss:
+    - error: { number: 60200, state: 1, class: 16, message: "Alpha: the statement could not be processed.", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 0, rowcount: 0 }
+  malformed:
+    tokens:
+      - error: { number: 60201, state: 1, class: 20, message: "Alpha: malformed request.", server: "{server}", procedure: "", line: 0 }
+      - done: { status: 2, curcmd: 0, rowcount: 0 }
+    close: true
+  unexpected: { close: true }
+
+limits:
+  max_packet_len: 32767
+  max_message_bytes: 1048576
+  max_messages: 1000
+  max_input_bytes: 16777216
+  max_rpc_calls: 16
+  max_rpc_params: 64
+  max_value_bytes: 65536
+  max_headers: 8
+  max_features: 16
+  max_event_text: 4096
+
+timeouts:
+  login_secs: 30
+  idle_secs: 600
+  session_secs: 3600
+  write_secs: 30
+  tls_handshake_secs: 15
+
+pacing: {}
