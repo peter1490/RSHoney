@@ -1411,12 +1411,26 @@
               "null"
             ]
           },
+          "decoy_exposure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExposureClass"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Exposure class of the decoy that raised it, as the pipeline computed it (W3).\nRead-only: set by the pipeline, kept through every analyst change."
+          },
           "decoy_id": {
             "description": "Decoy.",
             "type": [
               "string",
               "null"
             ]
+          },
+          "exposure_correlation": {
+            "description": "Exposure correlation (W1): the organisation's own assets affected by what the alert is\nabout (products, versions, owners), as the pipeline computed it; open shape, bounded by\nthe writer. Read-only."
           },
           "id": {
             "$ref": "#/components/schemas/AlertId",
@@ -1860,6 +1874,17 @@
               "null"
             ]
           },
+          "decoy_exposure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExposureClass"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Exposure class of the decoy that raised it, as the pipeline computed it (W3).\nRead-only: set by the pipeline, kept through every analyst change."
+          },
           "decoy_id": {
             "description": "Decoy.",
             "type": [
@@ -1870,6 +1895,9 @@
           "etag": {
             "description": "Entity tag.",
             "type": "string"
+          },
+          "exposure_correlation": {
+            "description": "Exposure correlation (W1): the organisation's own assets affected by what the alert is\nabout (products, versions, owners), as the pipeline computed it; open shape, bounded by\nthe writer. Read-only."
           },
           "id": {
             "$ref": "#/components/schemas/AlertId",
@@ -8952,6 +8980,17 @@
           "title": {
             "description": "Title as packaged (scrubbed unless internals were kept).",
             "type": "string"
+          },
+          "tlp": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Tlp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "TLP 2.0 marking, as requested."
           }
         },
         "required": [
@@ -11942,6 +11981,17 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "tlp": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Tlp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "TLP 2.0 marking, when the creator set one."
           }
         },
         "required": [
@@ -12107,6 +12157,17 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "tlp": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Tlp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "TLP 2.0 marking, when the creator set one."
           }
         },
         "required": [
@@ -15526,6 +15587,21 @@
         ],
         "type": "string"
       },
+      "Lagged": {
+        "description": "`event: lagged` — events dropped because this subscriber read too slowly.",
+        "properties": {
+          "dropped": {
+            "description": "Events dropped since the previous `lagged` event.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dropped"
+        ],
+        "type": "object"
+      },
       "LayerScore": {
         "additionalProperties": false,
         "description": "One layer (`score@1` component): `bytes`, `tools`, `timing`, `fingerprints`, `detectors`,\n`consistency`.",
@@ -17044,6 +17120,18 @@
             "description": "Title (1–300 characters).",
             "type": "string"
           },
+          "tlp": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Tlp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "TLP 2.0 marking of the disclosure (optional)."
+          },
           "unaffected_builds": {
             "default": [],
             "description": "Builds where it did not (at most 100).",
@@ -17192,6 +17280,18 @@
               "string",
               "null"
             ]
+          },
+          "tlp": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Tlp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "TLP 2.0 marking of what the feed carries (optional; shown on the feed and its entries)."
           }
         },
         "required": [
@@ -20237,6 +20337,17 @@
             },
             "type": "array",
             "uniqueItems": true
+          },
+          "tlp": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Tlp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "TLP 2.0 marking, the feed's at publication (read-only)."
           },
           "updated_at": {
             "$ref": "#/components/schemas/Timestamp",
@@ -24577,6 +24688,19 @@
         ],
         "type": "object"
       },
+      "StreamExpired": {
+        "description": "`event: expired` — the last event of a stream: the caller's credential expired.",
+        "properties": {
+          "reason": {
+            "description": "Why the stream ended: `credential_expired`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
       "SubmitReport": {
         "description": "The outcome of a publication request.",
         "properties": {
@@ -27104,6 +27228,16 @@
         ],
         "type": "object"
       },
+      "VulnId": {
+        "description": "A vulnerability identifier: letters, digits, `-`, `_`, `.`, `:`.",
+        "examples": [
+          "CVE-2024-3400"
+        ],
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9._:-]{1,64}$",
+        "type": "string"
+      },
       "WebhookEvent": {
         "description": "Events a subscription receives.\n\n* `alert.raised`: An alert was raised.\n* `alert.updated`: An alert changed state.\n* `honeytoken.tripped`: A honeytoken tripped.\n* `artifact.captured`: A new artifact was captured.\n* `fidelity.event`: A fidelity event (miss surge, drift).\n* `ping`: Test delivery.",
         "enum": [
@@ -28133,11 +28267,12 @@
         "operationId": "listActors",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -29121,11 +29256,12 @@
             }
           },
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -29924,11 +30060,12 @@
         "operationId": "listApiKeys",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -30763,11 +30900,12 @@
         "operationId": "listAuditRecords",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -31199,11 +31337,12 @@
         "operationId": "listBackups",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -31848,11 +31987,12 @@
         "operationId": "listAdminChanges",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -33350,11 +33490,12 @@
         "operationId": "listGrants",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -34188,11 +34329,12 @@
         "operationId": "listIntegrations",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -35301,11 +35443,12 @@
         "operationId": "listLicences",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -36941,11 +37084,12 @@
         "operationId": "listAlerts",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -38384,11 +38528,12 @@
         "operationId": "listAllowEntries",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -38848,15 +38993,16 @@
     },
     "/api/v1/approvals": {
       "get": {
-        "description": "Requires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver); refined by the request.",
+        "description": "Requires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver), `credentials.cleartext` (intel with a named grant, admin with a named grant), `evidence.download` (analyst, intel, detection, deception, admin), `deception.manage` (deception, admin), `feeds.publish` (analyst, intel, admin), `intel.write` (intel, admin), `admin.manage` (admin); refined by the request.",
         "operationId": "listApprovals",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -39086,7 +39232,13 @@
           "kind": "any_of",
           "permissions": [
             "decoys.expose",
-            "policy.change"
+            "policy.change",
+            "credentials.cleartext",
+            "evidence.download",
+            "deception.manage",
+            "feeds.publish",
+            "intel.write",
+            "admin.manage"
           ]
         },
         "x-rsh-audit": "none",
@@ -39113,7 +39265,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Validates the change against the object's current revision and files a pending request. People only (API keys cannot request). The permission depends on the kind: `decoys.expose` for exposure and kill-switch release, `policy.change` for egress and twin policy.\n\nRequires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver); refined by the request.",
+        "description": "Validates the change against the object's current revision and files a pending request. People only (API keys cannot request). The permission depends on the kind, and both persons must hold it: `decoys.expose` for `decoy.exposure` and `killswitch.release`; `policy.change` for `decoy.egress_policy` and `decoy.twin_policy`; `credentials.cleartext` for `credentials.validity_check`; `evidence.download` for `artifact.sharing`; `deception.manage` for `profile.gate_override`; `feeds.publish` for `feed.external_publication`; `intel.write` for `intel.disclosure`; `admin.manage` for `admin.sso_change`, `admin.retention_below_floor` and `admin.audit_forwarding_off`. `x-rsh-access` lists them all; holding one that is not the kind's own is refused with `forbidden`.\n\nRequires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver), `credentials.cleartext` (intel with a named grant, admin with a named grant), `evidence.download` (analyst, intel, detection, deception, admin), `deception.manage` (deception, admin), `feeds.publish` (analyst, intel, admin), `intel.write` (intel, admin), `admin.manage` (admin); refined by the request.",
         "operationId": "createApproval",
         "requestBody": {
           "content": {
@@ -39302,7 +39454,13 @@
           "kind": "any_of",
           "permissions": [
             "decoys.expose",
-            "policy.change"
+            "policy.change",
+            "credentials.cleartext",
+            "evidence.download",
+            "deception.manage",
+            "feeds.publish",
+            "intel.write",
+            "admin.manage"
           ]
         },
         "x-rsh-audit": "write",
@@ -39333,7 +39491,7 @@
     },
     "/api/v1/approvals/{id}": {
       "get": {
-        "description": "Requires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver); refined by the request.",
+        "description": "Requires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver), `credentials.cleartext` (intel with a named grant, admin with a named grant), `evidence.download` (analyst, intel, detection, deception, admin), `deception.manage` (deception, admin), `feeds.publish` (analyst, intel, admin), `intel.write` (intel, admin), `admin.manage` (admin); refined by the request.",
         "operationId": "getApproval",
         "parameters": [
           {
@@ -39485,7 +39643,13 @@
           "kind": "any_of",
           "permissions": [
             "decoys.expose",
-            "policy.change"
+            "policy.change",
+            "credentials.cleartext",
+            "evidence.download",
+            "deception.manage",
+            "feeds.publish",
+            "intel.write",
+            "admin.manage"
           ]
         },
         "x-rsh-audit": "none",
@@ -39510,7 +39674,7 @@
     },
     "/api/v1/approvals/{id}/approve": {
       "post": {
-        "description": "The requester can never approve their own request; API keys cannot approve.\n\nRequires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver); refined by the request.",
+        "description": "The requester can never approve their own request; API keys cannot approve.\n\nRequires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver), `credentials.cleartext` (intel with a named grant, admin with a named grant), `evidence.download` (analyst, intel, detection, deception, admin), `deception.manage` (deception, admin), `feeds.publish` (analyst, intel, admin), `intel.write` (intel, admin), `admin.manage` (admin); refined by the request.",
         "operationId": "approveApproval",
         "parameters": [
           {
@@ -39704,7 +39868,13 @@
           "kind": "any_of",
           "permissions": [
             "decoys.expose",
-            "policy.change"
+            "policy.change",
+            "credentials.cleartext",
+            "evidence.download",
+            "deception.manage",
+            "feeds.publish",
+            "intel.write",
+            "admin.manage"
           ]
         },
         "x-rsh-audit": "write",
@@ -39738,7 +39908,7 @@
     },
     "/api/v1/approvals/{id}/cancel": {
       "post": {
-        "description": "Requires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver); refined by the request.",
+        "description": "Requires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver), `credentials.cleartext` (intel with a named grant, admin with a named grant), `evidence.download` (analyst, intel, detection, deception, admin), `deception.manage` (deception, admin), `feeds.publish` (analyst, intel, admin), `intel.write` (intel, admin), `admin.manage` (admin); refined by the request.",
         "operationId": "cancelApproval",
         "parameters": [
           {
@@ -39892,7 +40062,13 @@
           "kind": "any_of",
           "permissions": [
             "decoys.expose",
-            "policy.change"
+            "policy.change",
+            "credentials.cleartext",
+            "evidence.download",
+            "deception.manage",
+            "feeds.publish",
+            "intel.write",
+            "admin.manage"
           ]
         },
         "x-rsh-audit": "write",
@@ -39920,7 +40096,7 @@
     },
     "/api/v1/approvals/{id}/execute": {
       "post": {
-        "description": "By the requester or the approver, before expiry. Fails with `approval_stale` when the object changed since the request.\n\nRequires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver); refined by the request.",
+        "description": "By the requester or the approver, before expiry. Fails with `approval_stale` when the object changed since the request.\n\nRequires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver), `credentials.cleartext` (intel with a named grant, admin with a named grant), `evidence.download` (analyst, intel, detection, deception, admin), `deception.manage` (deception, admin), `feeds.publish` (analyst, intel, admin), `intel.write` (intel, admin), `admin.manage` (admin); refined by the request.",
         "operationId": "executeApproval",
         "parameters": [
           {
@@ -40084,7 +40260,13 @@
           "kind": "any_of",
           "permissions": [
             "decoys.expose",
-            "policy.change"
+            "policy.change",
+            "credentials.cleartext",
+            "evidence.download",
+            "deception.manage",
+            "feeds.publish",
+            "intel.write",
+            "admin.manage"
           ]
         },
         "x-rsh-audit": "write",
@@ -40116,7 +40298,7 @@
     },
     "/api/v1/approvals/{id}/reject": {
       "post": {
-        "description": "Requires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver); refined by the request.",
+        "description": "Requires one of `decoys.expose` (deception with a second approver, admin with a second approver), `policy.change` (admin with a second approver), `credentials.cleartext` (intel with a named grant, admin with a named grant), `evidence.download` (analyst, intel, detection, deception, admin), `deception.manage` (deception, admin), `feeds.publish` (analyst, intel, admin), `intel.write` (intel, admin), `admin.manage` (admin); refined by the request.",
         "operationId": "rejectApproval",
         "parameters": [
           {
@@ -40310,7 +40492,13 @@
           "kind": "any_of",
           "permissions": [
             "decoys.expose",
-            "policy.change"
+            "policy.change",
+            "credentials.cleartext",
+            "evidence.download",
+            "deception.manage",
+            "feeds.publish",
+            "intel.write",
+            "admin.manage"
           ]
         },
         "x-rsh-audit": "write",
@@ -40348,11 +40536,12 @@
         "operationId": "listArtifacts",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -41276,7 +41465,7 @@
     },
     "/api/v1/assist/actors/{id}": {
       "get": {
-        "description": "Requires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
+        "description": "The time range (`from`, `to`) is at most 90 days; without `from` it is the 90 days before `to` (or now). An unknown value answers an empty activity, not `not_found`. Every call is audited.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
         "operationId": "assistGetActor",
         "parameters": [
           {
@@ -41364,16 +41553,6 @@
             },
             "description": "Forbidden: `forbidden`."
           },
-          "404": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Not found: `not_found`."
-          },
           "414": {
             "content": {
               "application/problem+json": {
@@ -41420,7 +41599,7 @@
                 }
               }
             },
-            "description": "Internal error: `internal`."
+            "description": "Internal error: `internal`, `audit_missing`."
           },
           "503": {
             "content": {
@@ -41456,7 +41635,7 @@
             "data.read"
           ]
         },
-        "x-rsh-audit": "none",
+        "x-rsh-audit": "sensitive_read",
         "x-rsh-error-codes": [
           "invalid_parameter",
           "invalid_time_range",
@@ -41466,9 +41645,9 @@
           "invalid_token",
           "token_expired",
           "forbidden",
-          "not_found",
           "rate_limited",
           "internal",
+          "audit_missing",
           "unavailable",
           "audit_unavailable",
           "overloaded",
@@ -41479,7 +41658,7 @@
     },
     "/api/v1/assist/addresses/{ip}": {
       "get": {
-        "description": "Requires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
+        "description": "The time range (`from`, `to`) is at most 90 days; without `from` it is the 90 days before `to` (or now). An unknown value answers an empty activity, not `not_found`. Every call is audited.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
         "operationId": "assistLookupAddress",
         "parameters": [
           {
@@ -41568,16 +41747,6 @@
             },
             "description": "Forbidden: `forbidden`."
           },
-          "404": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Not found: `not_found`."
-          },
           "414": {
             "content": {
               "application/problem+json": {
@@ -41624,7 +41793,7 @@
                 }
               }
             },
-            "description": "Internal error: `internal`."
+            "description": "Internal error: `internal`, `audit_missing`."
           },
           "503": {
             "content": {
@@ -41660,7 +41829,7 @@
             "data.read"
           ]
         },
-        "x-rsh-audit": "none",
+        "x-rsh-audit": "sensitive_read",
         "x-rsh-error-codes": [
           "invalid_parameter",
           "invalid_time_range",
@@ -41670,9 +41839,9 @@
           "invalid_token",
           "token_expired",
           "forbidden",
-          "not_found",
           "rate_limited",
           "internal",
+          "audit_missing",
           "unavailable",
           "audit_unavailable",
           "overloaded",
@@ -41683,7 +41852,7 @@
     },
     "/api/v1/assist/exploits/{vuln}": {
       "get": {
-        "description": "Requires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
+        "description": "The time range (`from`, `to`) is at most 90 days; without `from` it is the 90 days before `to` (or now). An unknown value answers an empty activity, not `not_found`. Every call is audited.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
         "operationId": "assistExploitActivity",
         "parameters": [
           {
@@ -41692,7 +41861,7 @@
             "name": "vuln",
             "required": true,
             "schema": {
-              "type": "string"
+              "$ref": "#/components/schemas/VulnId"
             }
           },
           {
@@ -41771,16 +41940,6 @@
             },
             "description": "Forbidden: `forbidden`."
           },
-          "404": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Not found: `not_found`."
-          },
           "414": {
             "content": {
               "application/problem+json": {
@@ -41827,7 +41986,7 @@
                 }
               }
             },
-            "description": "Internal error: `internal`."
+            "description": "Internal error: `internal`, `audit_missing`."
           },
           "503": {
             "content": {
@@ -41863,7 +42022,7 @@
             "data.read"
           ]
         },
-        "x-rsh-audit": "none",
+        "x-rsh-audit": "sensitive_read",
         "x-rsh-error-codes": [
           "invalid_parameter",
           "invalid_time_range",
@@ -41873,9 +42032,9 @@
           "invalid_token",
           "token_expired",
           "forbidden",
-          "not_found",
           "rate_limited",
           "internal",
+          "audit_missing",
           "unavailable",
           "audit_unavailable",
           "overloaded",
@@ -41886,34 +42045,19 @@
     },
     "/api/v1/assist/sessions": {
       "get": {
-        "description": "Same filter grammar and fields as `searchSessions`; compact rows.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
+        "description": "Same filter grammar and fields as `searchSessions`; compact rows, JSON pages only (no export). The time range is at most 90 days; without `from` it is the 90 days before `to` (or now). Every call is audited.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
         "operationId": "assistSearchSessions",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
-              ]
-            }
-          },
-          {
-            "description": "`json` (default), `csv` or `jsonl`. CSV and JSON lines stream every matching row.",
-            "in": "query",
-            "name": "format",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/ExportFormat"
-                },
-                {
-                  "type": "null"
-                }
               ]
             }
           },
@@ -41996,23 +42140,9 @@
                 "schema": {
                   "$ref": "#/components/schemas/AssistSessionPage"
                 }
-              },
-              "application/x-ndjson": {
-                "schema": {
-                  "$ref": "#/components/schemas/AssistSession"
-                }
-              },
-              "text/csv": {}
-            },
-            "description": "A page of results (`format=json`), or every matching row streamed as CSV (`format=csv`) or JSON lines (`format=jsonl`).",
-            "headers": {
-              "x-export-row-limit": {
-                "description": "On exports: the most rows the export returns.",
-                "schema": {
-                  "type": "string"
-                }
               }
-            }
+            },
+            "description": "A page of results."
           },
           "400": {
             "content": {
@@ -42090,7 +42220,7 @@
                 }
               }
             },
-            "description": "Internal error: `internal`."
+            "description": "Internal error: `internal`, `audit_missing`."
           },
           "503": {
             "content": {
@@ -42126,7 +42256,7 @@
             "data.read"
           ]
         },
-        "x-rsh-audit": "none",
+        "x-rsh-audit": "sensitive_read",
         "x-rsh-error-codes": [
           "invalid_parameter",
           "invalid_filter",
@@ -42141,6 +42271,7 @@
           "forbidden",
           "rate_limited",
           "internal",
+          "audit_missing",
           "unavailable",
           "audit_unavailable",
           "overloaded",
@@ -42529,11 +42660,12 @@
         "operationId": "listCampaigns",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -42963,11 +43095,12 @@
         "operationId": "listCases",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -44674,11 +44807,12 @@
         "operationId": "listCorpora",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -44940,11 +45074,12 @@
         "operationId": "listCredentialAttempts",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -45772,11 +45907,12 @@
         "operationId": "listDirectoryMatches",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -46038,11 +46174,12 @@
         "operationId": "listHoneyCredentials",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -46304,11 +46441,12 @@
         "operationId": "listCredentialPatterns",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -46570,11 +46708,12 @@
         "operationId": "listValidityChecks",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -47551,11 +47690,12 @@
         "operationId": "listDecoys",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -49897,11 +50037,12 @@
         "operationId": "listRuleDrafts",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -51570,11 +51711,12 @@
         "operationId": "listKnownScanners",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -52684,11 +52826,12 @@
         "operationId": "listMaintenanceWindows",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -53798,11 +53941,12 @@
         "operationId": "listNotificationRoutes",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -54912,11 +55056,12 @@
         "operationId": "listAlertRules",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -56239,11 +56384,12 @@
         "operationId": "listDisclosures",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -57144,11 +57290,12 @@
         "operationId": "listExploits",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -57747,11 +57894,12 @@
         "operationId": "listFarmNodes",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -59074,11 +59222,12 @@
         "operationId": "listFeeds",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -59997,11 +60146,12 @@
             }
           },
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -60819,11 +60969,12 @@
         "operationId": "listCampaignTemplates",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -61317,11 +61468,12 @@
         "operationId": "listHoneytokens",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -61932,11 +62084,12 @@
         "operationId": "listTokenTrips",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -63005,11 +63158,12 @@
         "operationId": "listKillSwitches",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -63632,11 +63786,12 @@
         "operationId": "listPins",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -64744,7 +64899,7 @@
     },
     "/api/v1/live/sessions": {
       "get": {
-        "description": "`text/event-stream`. Events: `session` (a `LiveEvent`), `lagged` (a `Lagged`: events dropped because the client read too slowly). Comments keep the connection alive. The stream ends when the credential expires.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
+        "description": "`text/event-stream`. Events: `session` (a `LiveEvent`), `lagged` (a `Lagged`: events dropped because the client read too slowly), and `expired` (a `StreamExpired`), the last event, when the credential expires. Comments keep the connection alive. `x-rsh-stream-events` gives each event's data schema.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
         "operationId": "streamSessions",
         "parameters": [
           {
@@ -64903,7 +65058,18 @@
           "timeout"
         ],
         "x-rsh-implemented": true,
-        "x-rsh-stream": true
+        "x-rsh-stream": true,
+        "x-rsh-stream-events": {
+          "expired": {
+            "$ref": "#/components/schemas/StreamExpired"
+          },
+          "lagged": {
+            "$ref": "#/components/schemas/Lagged"
+          },
+          "session": {
+            "$ref": "#/components/schemas/LiveEvent"
+          }
+        }
       }
     },
     "/api/v1/misses": {
@@ -64912,11 +65078,12 @@
         "operationId": "listMisses",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -65673,11 +65840,12 @@
         "operationId": "listNodeCredentials",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -66717,11 +66885,12 @@
         "operationId": "listNoveltyCandidates",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -67916,11 +68085,12 @@
         "operationId": "listPersonas",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -69370,11 +69540,12 @@
         "operationId": "listProfileVersions",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -70767,11 +70938,12 @@
         "operationId": "listProfiles",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -71436,11 +71608,12 @@
         "operationId": "listReportSchedules",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -71908,11 +72081,12 @@
         "operationId": "listReports",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -72550,11 +72724,12 @@
         "operationId": "listSavedSearches",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -73839,11 +74014,12 @@
         "operationId": "listSensors",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -75166,11 +75342,12 @@
         "operationId": "searchSessions",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -76073,11 +76250,12 @@
         "operationId": "listSuppressions",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -77187,11 +77365,12 @@
         "operationId": "listTwinPools",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -78301,11 +78480,12 @@
         "operationId": "listWebhooks",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
@@ -79765,11 +79945,12 @@
         "operationId": "listWorlds",
         "parameters": [
           {
-            "description": "Opaque cursor from `next_cursor`.",
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 2048,
               "type": [
                 "string",
                 "null"
