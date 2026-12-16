@@ -282,7 +282,17 @@ pub(crate) struct ListArgs {
 }
 
 /// Splits option words from the path according to the persona.
+#[cfg(test)]
 pub(crate) fn parse_list_args(arg: Option<&[u8]>, mode: ListFlags) -> ListArgs {
+    parse_list_args_with(arg, mode, "aAd")
+}
+
+/// Splits option words from the path, honouring only the option letters in `honoured`.
+pub(crate) fn parse_list_args_with(
+    arg: Option<&[u8]>,
+    mode: ListFlags,
+    honoured: &str,
+) -> ListArgs {
     let mut out = ListArgs {
         all: false,
         directory: false,
@@ -303,6 +313,9 @@ pub(crate) fn parse_list_args(arg: Option<&[u8]>, mode: ListFlags) -> ListArgs {
             let (word, tail) = trimmed.split_at(end);
             if mode == ListFlags::Honour {
                 for &b in word.iter().skip(1) {
+                    if !honoured.as_bytes().contains(&b) {
+                        continue;
+                    }
                     match b {
                         b'a' | b'A' => out.all = true,
                         b'd' => out.directory = true,
@@ -341,23 +354,28 @@ pub(crate) fn prepare(
     if !show_hidden {
         entries.retain(|e| e.name.first() != Some(&b'.'));
     }
-    match rules.sort {
-        SortOrder::Name => entries.sort_by(|a, b| a.name.cmp(&b.name)),
-        SortOrder::NameCaseInsensitive => entries.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.name.cmp(&b.name))
-        }),
-        SortOrder::DirsFirst => entries.sort_by(|a, b| {
-            b.meta
-                .is_dir()
-                .cmp(&a.meta.is_dir())
-                .then_with(|| a.name.cmp(&b.name))
-        }),
-        SortOrder::Stored => {}
+    if rules.sort != SortOrder::Stored {
+        entries.sort_by(|a, b| compare(rules, a, b));
     }
     entries
+}
+
+/// Order of two entries under `rules.sort` (`Stored` compares equal).
+pub(crate) fn compare(rules: &ListingRules, a: &DirEntry, b: &DirEntry) -> std::cmp::Ordering {
+    match rules.sort {
+        SortOrder::Name => a.name.cmp(&b.name),
+        SortOrder::NameCaseInsensitive => a
+            .name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.name.cmp(&b.name)),
+        SortOrder::DirsFirst => b
+            .meta
+            .is_dir()
+            .cmp(&a.meta.is_dir())
+            .then_with(|| a.name.cmp(&b.name)),
+        SortOrder::Stored => std::cmp::Ordering::Equal,
+    }
 }
 
 /// Sum of entry sizes in 1024-byte blocks, as `total` lines show it.
@@ -470,6 +488,12 @@ mod tests {
             link_arrow: " -> ".into(),
             missing: None,
             nlst_prefix: false,
+            argument: crate::persona::ListArgument::Path,
+            honoured_flags: None,
+            dot_entries_sorted: false,
+            dot_filter_implies_all: false,
+            classify: None,
+            unreadable: None,
         }
     }
 

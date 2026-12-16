@@ -27,6 +27,9 @@
 //! | `{bytes}` | bytes moved by the last transfer |
 //! | `{facts}` | enabled MLST facts, `type;size;` style |
 //! | `{target}` | the active-mode target `ip:port` |
+//! | `{type_word}`, `{control_word}`, `{data_word}` | session-state words of `STAT` (`commands.stat.words`) |
+//! | `{client_count}` | concurrent clients, from [`crate::FtpHandler::client_count`] |
+//! | `{umask}` | the session's `SITE UMASK` value, C `%#o` style (`0`, `022`, `0777`) |
 //! | `{rand_hex:N}`, `{rand_HEX:N}` | N random hexadecimal digits, lower or upper case |
 //! | `{rand_alnum:N}`, `{rand_digits:N}` | N random alphanumeric characters or digits |
 //! | `{uuid}`, `{UUID}` | a random version-4 UUID, lower or upper case |
@@ -87,6 +90,11 @@ enum Var {
     Bytes,
     Facts,
     Target,
+    TypeWord,
+    ControlWord,
+    DataWord,
+    ClientCount,
+    Umask,
     RandHex(u8),
     RandHexUpper(u8),
     RandAlnum(u8),
@@ -229,6 +237,11 @@ fn parse_var(name: &str) -> Result<Var, String> {
         "bytes" => no_arg(Var::Bytes),
         "facts" => no_arg(Var::Facts),
         "target" => no_arg(Var::Target),
+        "type_word" => no_arg(Var::TypeWord),
+        "control_word" => no_arg(Var::ControlWord),
+        "data_word" => no_arg(Var::DataWord),
+        "client_count" => no_arg(Var::ClientCount),
+        "umask" => no_arg(Var::Umask),
         "uuid" => no_arg(Var::Uuid),
         "UUID" => no_arg(Var::UuidUpper),
         "rand_hex" => Ok(Var::RandHex(len(arg)?)),
@@ -293,6 +306,11 @@ pub(crate) struct RenderContext<'a> {
     pub bytes: Option<u64>,
     pub facts: Option<&'a str>,
     pub target: Option<&'a str>,
+    pub type_word: Option<&'a str>,
+    pub control_word: Option<&'a str>,
+    pub data_word: Option<&'a str>,
+    pub client_count: Option<u32>,
+    pub umask: Option<u32>,
 }
 
 impl<'a> RenderContext<'a> {
@@ -323,6 +341,11 @@ impl<'a> RenderContext<'a> {
             bytes: None,
             facts: None,
             target: None,
+            type_word: None,
+            control_word: None,
+            data_word: None,
+            client_count: None,
+            umask: None,
         }
     }
 
@@ -389,6 +412,21 @@ impl<'a> RenderContext<'a> {
             }
             Var::Facts => out.extend_from_slice(self.facts.unwrap_or("").as_bytes()),
             Var::Target => push_echo(self.target.map(str::as_bytes), false, out),
+            Var::TypeWord => out.extend_from_slice(self.type_word.unwrap_or("").as_bytes()),
+            Var::ControlWord => out.extend_from_slice(self.control_word.unwrap_or("").as_bytes()),
+            Var::DataWord => out.extend_from_slice(self.data_word.unwrap_or("").as_bytes()),
+            Var::ClientCount => {
+                let _ = write!(out, "{}", self.client_count.unwrap_or(1));
+            }
+            Var::Umask => {
+                // C `%#o`: a leading 0 unless the value is 0.
+                let v = self.umask.unwrap_or(0);
+                if v == 0 {
+                    out.push(b'0');
+                } else {
+                    let _ = write!(out, "0{v:o}");
+                }
+            }
             Var::RandHex(n) => push_random(self.env, n, b"0123456789abcdef", out),
             Var::RandHexUpper(n) => push_random(self.env, n, b"0123456789ABCDEF", out),
             Var::RandAlnum(n) => push_random(

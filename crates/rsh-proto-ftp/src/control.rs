@@ -34,6 +34,18 @@ pub(crate) enum StreamError {
     Shutdown,
 }
 
+/// How long a command line may be.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LineLimit {
+    /// Longest line.
+    pub max: usize,
+    /// `max` counts the terminator too.
+    pub with_terminator: bool,
+    /// An over-long line is returned as soon as the limit is exceeded (its unread rest stays
+    /// unread), instead of after its end.
+    pub immediate: bool,
+}
+
 /// One command line.
 #[derive(Debug, Clone)]
 pub(crate) struct Line {
@@ -186,14 +198,22 @@ impl Control {
         let _ = self.buf.split_to(n);
     }
 
-    /// Reads one line of at most `max` content bytes. Longer lines are consumed to their end
-    /// in bounded memory and returned truncated with `too_long` set.
+    /// Reads one line within `limit`. Longer lines are consumed to their end in bounded
+    /// memory (or cut at once with `limit.immediate`) and returned truncated with `too_long`
+    /// set.
     pub async fn read_line(
         &mut self,
-        max: usize,
+        limit: LineLimit,
         timeout: Duration,
         mode: LineEnding,
     ) -> Result<Line, StreamError> {
+        let max = limit.max;
+        // Buffered bytes without a terminator that prove the line too long.
+        let over = if limit.with_terminator {
+            max
+        } else {
+            max.saturating_add(2)
+        };
         let mut scanned = 0usize;
         let mut discarding = false;
         let mut kept: Vec<u8> = Vec::new();
@@ -211,7 +231,12 @@ impl Control {
                         length: dropped_total.saturating_add(content_len),
                     });
                 }
-                if content_len > max {
+                let too_long = if limit.with_terminator {
+                    raw.len() > max
+                } else {
+                    content_len > max
+                };
+                if too_long {
                     return Ok(Line {
                         content: content.get(..max).unwrap_or(&[]).to_vec(),
                         ending,
@@ -227,7 +252,18 @@ impl Control {
                 });
             }
             scanned = self.buf.len();
-            if self.buf.len() > max.saturating_add(1) {
+            if limit.immediate && !discarding && self.buf.len() >= over {
+                let length = self.buf.len();
+                let content = self.buf.get(..max.min(length)).unwrap_or(&[]).to_vec();
+                self.buf.clear();
+                return Ok(Line {
+                    content,
+                    ending: LineEndingSeen::Crlf,
+                    too_long: true,
+                    length,
+                });
+            }
+            if self.buf.len() >= over {
                 // Over-long: keep a prefix for the event, drop the rest, but keep a final CR
                 // that may start the CRLF.
                 let keep_tail = self.buf.last() == Some(&b'\r');
@@ -273,12 +309,25 @@ impl Control {
         self.eof = false;
     }
 
-    /// Flushes and shuts the write side, best effort.
-    pub async fn close(&mut self) {
+    /// Flushes and drops the transport without shutting it down, so a TLS stream ends
+    /// without `close_notify` (the socket still closes).
+    pub async fn close_without_shutdown(&mut self) {
+        let _ = self.flush().await;
+        self.io = None;
+    }
+
+    /// Flushes and shuts the write side, best effort, then holds the transport for `release`
+    /// before dropping it (the gap between the FIN and the reset the OS sends when input is
+    /// left unread).
+    pub async fn close(&mut self, release: Duration) {
         let _ = self.flush().await;
         if let Some(io) = self.io.as_mut() {
             let _ = tokio::time::timeout(self.write_timeout, io.shutdown()).await;
+            if !release.is_zero() {
+                tokio::time::sleep(release).await;
+            }
         }
+        self.io = None;
     }
 }
 

@@ -213,6 +213,85 @@ pub(crate) fn parse_eprt(arg: &[u8]) -> Result<SocketAddr, EprtError> {
     Ok(SocketAddr::new(ip, port))
 }
 
+/// `|proto|address|port|` read field by field, as servers built on C `atoi` do (see
+/// [`crate::EprtParse::Lenient`]).
+pub(crate) fn parse_eprt_lenient(arg: &[u8]) -> Result<SocketAddr, EprtError> {
+    let (before, rest) = split_once(arg, b'|');
+    if !before.is_empty() {
+        return Err(EprtError::Syntax);
+    }
+    let (proto, rest) = split_once(rest, b'|');
+    if atoi(proto) != 1 {
+        return Err(EprtError::Protocol);
+    }
+    let (addr, rest) = split_once(rest, b'|');
+    let ip = parse_dotted_quad(addr).ok_or(EprtError::Syntax)?;
+    let (port, rest) = split_once(rest, b'|');
+    if !rest.is_empty() || port.is_empty() {
+        return Err(EprtError::Syntax);
+    }
+    let port = u16::try_from(atoi(port)).map_err(|_| EprtError::Syntax)?;
+    Ok(SocketAddr::new(IpAddr::V4(ip), port))
+}
+
+/// The bytes before the first `sep` and those after it (empty when absent).
+fn split_once(v: &[u8], sep: u8) -> (&[u8], &[u8]) {
+    match v.iter().position(|&b| b == sep) {
+        Some(i) => (
+            v.get(..i).unwrap_or_default(),
+            v.get(i.saturating_add(1)..).unwrap_or_default(),
+        ),
+        None => (v, &[]),
+    }
+}
+
+/// C `atoi`: leading whitespace, an optional sign, then digits; 0 when there are none.
+/// Saturates instead of overflowing.
+fn atoi(v: &[u8]) -> i64 {
+    let mut it = v
+        .iter()
+        .copied()
+        .skip_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+        .peekable();
+    let negative = match it.peek() {
+        Some(b'-') => {
+            it.next();
+            true
+        }
+        Some(b'+') => {
+            it.next();
+            false
+        }
+        _ => false,
+    };
+    let n = it.take_while(u8::is_ascii_digit).fold(0i64, |acc, b| {
+        acc.saturating_mul(10)
+            .saturating_add(i64::from(b.wrapping_sub(b'0')))
+    });
+    if negative { n.saturating_neg() } else { n }
+}
+
+/// Four decimal numbers from 0 to 255 separated by dots (leading zeros allowed).
+fn parse_dotted_quad(v: &[u8]) -> Option<Ipv4Addr> {
+    let mut out = [0u8; 4];
+    let mut parts = v.split(|&b| b == b'.');
+    for slot in &mut out {
+        let p = parts.next()?;
+        if p.is_empty() || !p.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let n = p.iter().fold(0u32, |acc, &b| {
+            acc.saturating_mul(10)
+                .saturating_add(u32::from(b.wrapping_sub(b'0')))
+        });
+        *slot = u8::try_from(n).ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Ipv4Addr::from(out))
+}
+
 /// Argument of `EPSV`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EpsvArg {
@@ -250,6 +329,7 @@ mod tests {
             telnet: TelnetHandling::Strip,
             skip_extra_spaces: skip,
             trim_trailing_whitespace: trim,
+            strip_trailing_crs: false,
             pipelining: PipeliningRules {
                 extra_input: ExtraInput::Process,
                 flush: FlushPolicy::EachReply,
@@ -319,6 +399,55 @@ mod tests {
             assert_eq!(r.cleaned.as_slice(), *cleaned, "{input:?}");
             assert_eq!(r.sequences.len(), *n, "{input:?}");
             assert_eq!(r.reply.as_slice(), *reply, "{input:?}");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn eprt_lenient_never_panics(
+            arg in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..200),
+        ) {
+            let _ = parse_eprt_lenient(&arg);
+        }
+
+        #[test]
+        fn eprt_lenient_reads_well_formed(a: u8, b: u8, c: u8, d: u8, port: u16) {
+            let arg = format!("|1|{a}.{b}.{c}.{d}|{port}|");
+            let want: std::net::SocketAddr = format!("{a}.{b}.{c}.{d}:{port}").parse().unwrap();
+            proptest::prop_assert_eq!(parse_eprt_lenient(arg.as_bytes()), Ok(want));
+        }
+    }
+
+    #[test]
+    fn eprt_lenient_table() {
+        use std::net::SocketAddr;
+        let ok = |a: &str, want: &str| {
+            assert_eq!(
+                parse_eprt_lenient(a.as_bytes()),
+                Ok(want.parse::<SocketAddr>().unwrap()),
+                "{a}"
+            );
+        };
+        ok("|1|10.0.0.1|2000|", "10.0.0.1:2000");
+        ok("|1|10.0.0.1|2000", "10.0.0.1:2000");
+        ok("|01|010.0.0.1|80|", "10.0.0.1:80");
+        ok("| 1|10.0.0.1|0|", "10.0.0.1:0");
+        ok("|1|10.0.0.1|2000abc|", "10.0.0.1:2000");
+        for (a, e) in [
+            ("", EprtError::Protocol),
+            ("||10.0.0.1|2000|", EprtError::Protocol),
+            ("|2|::1|2000|", EprtError::Protocol),
+            ("|x|10.0.0.1|2000|", EprtError::Protocol),
+            ("junk", EprtError::Syntax),
+            ("x|1|10.0.0.1|2000|", EprtError::Syntax),
+            ("|1|10.0.0|2000|", EprtError::Syntax),
+            ("|1|10.0.0.256|2000|", EprtError::Syntax),
+            ("|1|10.0.0.1||", EprtError::Syntax),
+            ("|1|10.0.0.1|2000|x", EprtError::Syntax),
+            ("|1|10.0.0.1|65536|", EprtError::Syntax),
+            ("|1|10.0.0.1|-1|", EprtError::Syntax),
+        ] {
+            assert_eq!(parse_eprt_lenient(a.as_bytes()), Err(e), "{a}");
         }
     }
 

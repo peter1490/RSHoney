@@ -1,8 +1,11 @@
 //! The caller's side of a connection: telemetry and the services the engine needs.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use rsh_base::{AuthPolicy, BoxFuture, ConnInfo, RejectAll, TlsUpgrader};
+use rsh_base::{
+    AuthPolicy, BoxFuture, BoxedIo, ConnInfo, RejectAll, TlsSummary, TlsUpgrader, UpgradeError,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::data::{DataChannelProvider, NoDataChannels};
@@ -28,6 +31,75 @@ pub trait FtpHandler: Send + Sync + 'static {
     /// Resolves when the engine should stop. Must be level-triggered (a fresh call after the
     /// signal resolves at once).
     fn shutdown_signal(&self) -> BoxFuture<'_, ()>;
+    /// The Unix identity of `principal`, for personas with `unix_permissions`. Default: none
+    /// (no permission bits are enforced).
+    fn unix_identity(&self, _conn: &ConnInfo, _principal: &str) -> Option<UnixIdentity> {
+        None
+    }
+    /// Number of clients connected when this session started (`{client_count}`). Default: 1.
+    fn client_count(&self, _conn: &ConnInfo) -> u32 {
+        1
+    }
+    /// TLS upgrader for protected data connections that also reports session resumption.
+    /// Default: none; data connections then use [`FtpHandler::tls_upgrader`] and resumption
+    /// is unknown, so the persona's `tls.data_not_resumed` check never fires.
+    fn data_tls_upgrader(&self) -> Option<&dyn DataTlsUpgrader> {
+        None
+    }
+}
+
+/// A completed data-connection TLS handshake.
+pub struct UpgradedData {
+    /// The protected stream.
+    pub io: BoxedIo,
+    /// Negotiated parameters.
+    pub summary: TlsSummary,
+    /// Whether the client resumed an earlier session (`None`: unknown).
+    pub resumed: Option<bool>,
+}
+
+/// Server side of a data-connection TLS handshake that says whether the client resumed an
+/// earlier session (products such as vsFTPd refuse data connections that do not reuse the
+/// control connection's session).
+pub trait DataTlsUpgrader: Send + Sync + 'static {
+    /// Performs the handshake on `io`, a data connection of the control connection `conn`.
+    fn upgrade_data<'a>(
+        &'a self,
+        io: BoxedIo,
+        conn: &'a ConnInfo,
+    ) -> BoxFuture<'a, Result<UpgradedData, UpgradeError>>;
+}
+
+/// A user and its groups, for Unix permission checks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnixIdentity {
+    /// User id; 0 bypasses every check, as for root.
+    pub uid: u32,
+    /// Primary group id.
+    pub gid: u32,
+    /// Supplementary group ids.
+    #[serde(default)]
+    pub groups: Vec<u32>,
+}
+
+impl UnixIdentity {
+    /// Whether `mode` grants the permission `bit` (4 read, 2 write, 1 execute or search) to
+    /// this identity on a node owned by `uid`:`gid`.
+    pub fn allows(&self, mode: u32, uid: u32, gid: u32, bit: u32) -> bool {
+        if self.uid == 0 {
+            // Root needs one execute bit to execute, nothing else.
+            return bit != 1 || mode & 0o111 != 0;
+        }
+        let shift = if self.uid == uid {
+            6
+        } else if self.gid == gid || self.groups.contains(&gid) {
+            3
+        } else {
+            0
+        };
+        (mode >> shift) & bit != 0
+    }
 }
 
 /// Receives events.
@@ -97,6 +169,8 @@ pub struct FtpServices {
     data: Arc<dyn DataChannelProvider>,
     sink: Arc<dyn UploadSink>,
     shutdown: CancellationToken,
+    identities: Arc<BTreeMap<String, UnixIdentity>>,
+    data_tls: Option<Arc<dyn DataTlsUpgrader>>,
 }
 
 impl FtpServices {
@@ -111,7 +185,21 @@ impl FtpServices {
             data: Arc::new(NoDataChannels),
             sink: Arc::new(NullUploadSink),
             shutdown: CancellationToken::new(),
+            identities: Arc::new(BTreeMap::new()),
+            data_tls: None,
         }
+    }
+
+    /// Sets the data-connection upgrader (see [`FtpHandler::data_tls_upgrader`]).
+    pub fn with_data_tls(mut self, t: Arc<dyn DataTlsUpgrader>) -> Self {
+        self.data_tls = Some(t);
+        self
+    }
+
+    /// Unix identities of principals (see [`FtpHandler::unix_identity`]).
+    pub fn with_unix_identities(mut self, ids: BTreeMap<String, UnixIdentity>) -> Self {
+        self.identities = Arc::new(ids);
+        self
     }
 
     /// Serves each principal its own overlay from `registry`.
@@ -181,5 +269,11 @@ impl FtpHandler for FtpServices {
     }
     fn shutdown_signal(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.shutdown.cancelled())
+    }
+    fn unix_identity(&self, _conn: &ConnInfo, principal: &str) -> Option<UnixIdentity> {
+        self.identities.get(principal).cloned()
+    }
+    fn data_tls_upgrader(&self) -> Option<&dyn DataTlsUpgrader> {
+        self.data_tls.as_deref()
     }
 }

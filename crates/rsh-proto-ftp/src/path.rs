@@ -264,6 +264,7 @@ mod tests {
             } else {
                 DotDotAboveRoot::Clamp
             },
+            tilde_home: false,
         }
     }
 

@@ -5,6 +5,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use rsh_base::BoxedIo;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,7 +19,7 @@ use crate::events::{
 use crate::fs::{FileWriter, FsError, WriteMode};
 use crate::listing::{self, MlsKind};
 use crate::path::{self, FtpPath};
-use crate::persona::{AsciiDownload, AsciiUpload, OverCap, TransferReplies};
+use crate::persona::{AsciiDownload, AsciiUpload, ListArgument, OverCap, TransferReplies};
 use crate::reply::Reply;
 use crate::session::{DataSetup, Extra, Flow, Session, XferType, peer_matches, stream_end};
 use crate::template::RenderContext;
@@ -30,6 +32,32 @@ struct Watch {
     stopped: bool,
     /// The control connection ended during the transfer; the session ends after it.
     end: Option<EndReason>,
+    /// Next periodic stall check (`timeouts.data_stall_periodic`).
+    next_check: Option<Instant>,
+    /// Data moved since the previous periodic check.
+    progress: bool,
+}
+
+/// Why the data connection could not be used.
+pub(crate) enum OpenFail {
+    /// Send this reply; the session goes on.
+    Reply(Reply),
+    /// Close the control connection without a reply.
+    Close(String),
+}
+
+fn open_fail(r: Result<Reply, String>) -> OpenFail {
+    match r {
+        Ok(reply) => OpenFail::Reply(reply),
+        Err(error) => OpenFail::Close(error),
+    }
+}
+
+/// An accepted (or dialled) data connection, before any TLS.
+pub(crate) struct Connected {
+    io: BoxedIo,
+    peer: Option<SocketAddr>,
+    direction: DataDirection,
 }
 
 /// Result of one watched data operation.
@@ -144,6 +172,15 @@ impl Session {
     /// transfer command) is examined first. Returns an abort request when it is `ABOR`.
     fn start_watch(&mut self) -> (Watch, Option<Ended>) {
         let mut w = Watch::default();
+        if self.persona.timeouts.data_stall_periodic {
+            let period = Duration::from_secs(self.persona.timeouts.data_stall_secs);
+            w.next_check = Some(Instant::now() + period);
+        }
+        if !self.persona.transfer.watch_abor {
+            // Commands wait in the buffer until the transfer ends.
+            w.stopped = true;
+            return (w, None);
+        }
         let s = self.control_signal(Ok(()));
         let abort = self
             .apply_signal(s, &mut w)
@@ -151,24 +188,52 @@ impl Session {
         (w, abort)
     }
 
+    /// When the stall timer fires next: the periodic check, or `data_stall_secs` from now.
+    fn stall_deadline(&self, w: &Watch) -> Instant {
+        let stall = Duration::from_secs(self.persona.timeouts.data_stall_secs);
+        w.next_check.unwrap_or_else(|| Instant::now() + stall)
+    }
+
+    /// The stall timer fired: `true` when the transfer stalled. A periodic check that saw
+    /// progress re-arms itself.
+    fn stall_fired(&self, w: &mut Watch) -> bool {
+        let Some(at) = w.next_check else {
+            return true;
+        };
+        if !w.progress {
+            return true;
+        }
+        w.progress = false;
+        w.next_check = Some(at + Duration::from_secs(self.persona.timeouts.data_stall_secs));
+        false
+    }
+
     /// Writes `chunk` to the data connection while watching the control connection.
     async fn write_watched(&mut self, data: &mut BoxedIo, chunk: &[u8], w: &mut Watch) -> Step<()> {
-        let stall = Duration::from_secs(self.persona.timeouts.data_stall_secs);
         let handler = Arc::clone(&self.handler);
         let mut shutdown = handler.shutdown_signal();
-        let write = data.write_all(chunk);
-        tokio::pin!(write);
-        let sleep = tokio::time::sleep(stall);
+        let mut off = 0usize;
+        let sleep = tokio::time::sleep_until(self.stall_deadline(w));
         tokio::pin!(sleep);
         loop {
+            let Some(rest) = chunk.get(off..).filter(|r| !r.is_empty()) else {
+                return Step::Done(());
+            };
             tokio::select! {
                 biased;
                 () = &mut shutdown => return Step::Shutdown,
-                r = &mut write => {
-                    return match r {
-                        Ok(()) => Step::Done(()),
-                        Err(e) => Step::Broken(e.to_string()),
-                    };
+                r = data.write(rest) => {
+                    match r {
+                        Ok(0) => return Step::Broken("write returned zero".into()),
+                        Ok(n) => {
+                            off = off.saturating_add(n);
+                            w.progress = true;
+                            if w.next_check.is_none() {
+                                sleep.as_mut().reset(self.stall_deadline(w));
+                            }
+                        }
+                        Err(e) => return Step::Broken(e.to_string()),
+                    }
                 }
                 r = self.ctl.read_once(), if !w.stopped => {
                     let s = self.control_signal(r);
@@ -176,7 +241,12 @@ impl Session {
                         return Step::Abort { raw, ending };
                     }
                 }
-                () = &mut sleep => return Step::Stalled,
+                () = &mut sleep => {
+                    if self.stall_fired(w) {
+                        return Step::Stalled;
+                    }
+                    sleep.as_mut().reset(self.stall_deadline(w));
+                }
             }
         }
     }
@@ -188,10 +258,9 @@ impl Session {
         buf: &mut [u8],
         w: &mut Watch,
     ) -> Step<usize> {
-        let stall = Duration::from_secs(self.persona.timeouts.data_stall_secs);
         let handler = Arc::clone(&self.handler);
         let mut shutdown = handler.shutdown_signal();
-        let sleep = tokio::time::sleep(stall);
+        let sleep = tokio::time::sleep_until(self.stall_deadline(w));
         tokio::pin!(sleep);
         loop {
             // A data read is cancel-safe, so it is rebuilt each round.
@@ -200,7 +269,10 @@ impl Session {
                 () = &mut shutdown => return Step::Shutdown,
                 r = data.read(buf) => {
                     return match r {
-                        Ok(n) => Step::Done(n),
+                        Ok(n) => {
+                            w.progress = true;
+                            Step::Done(n)
+                        }
                         Err(e) => Step::Broken(e.to_string()),
                     };
                 }
@@ -210,28 +282,46 @@ impl Session {
                         return Step::Abort { raw, ending };
                     }
                 }
-                () = &mut sleep => return Step::Stalled,
+                () = &mut sleep => {
+                    if self.stall_fired(w) {
+                        return Step::Stalled;
+                    }
+                    sleep.as_mut().reset(self.stall_deadline(w));
+                }
             }
         }
     }
 
     /// Establishes the data connection prepared by `PASV`/`EPSV`/`PORT`/`EPRT`, with the peer
-    /// check and the TLS upgrade. On failure returns the reply to send.
-    async fn open_data(&mut self, setup: DataSetup) -> Result<BoxedIo, Reply> {
+    /// check (no TLS yet). On failure returns the reply to send.
+    async fn connect_data(&mut self, setup: DataSetup) -> Result<Connected, OpenFail> {
+        self.connect_data_inner(setup).await.map_err(open_fail)
+    }
+
+    /// Protects a connected data connection when `PROT P` is in force.
+    async fn secure_data(&mut self, c: Connected) -> Result<BoxedIo, OpenFail> {
+        self.secure_data_inner(c).await.map_err(open_fail)
+    }
+
+    /// `Err(Ok(reply))` to reply, `Err(Err(error))` to close silently.
+    async fn connect_data_inner(
+        &mut self,
+        setup: DataSetup,
+    ) -> Result<Connected, Result<Reply, String>> {
         let p = Arc::clone(&self.persona);
         let connect = Duration::from_secs(p.timeouts.data_connect_secs);
         let handler = Arc::clone(&self.handler);
         let (io, peer, direction) = match setup {
-            DataSetup::None => return Err(p.transfer.no_data_connection.clone()),
+            DataSetup::None => return Err(Ok(p.transfer.no_data_connection.clone())),
             DataSetup::Passive { mut listener } => {
                 match tokio::time::timeout(connect, listener.accept()).await {
                     Err(_) => {
                         self.data_event(DataDirection::Passive, None, DataOutcome::Timeout, false);
-                        return Err(p.transfer.cant_open.clone());
+                        return Err(Ok(p.transfer.cant_open.clone()));
                     }
                     Ok(Err(_)) => {
                         self.data_event(DataDirection::Passive, None, DataOutcome::Failed, false);
-                        return Err(p.transfer.cant_open.clone());
+                        return Err(Ok(p.transfer.cant_open.clone()));
                     }
                     Ok(Ok((io, peer))) => {
                         if p.passive.check_peer && !peer_matches(peer.ip(), self.conn.peer.ip()) {
@@ -249,7 +339,7 @@ impl Session {
                                 ),
                                 None,
                             );
-                            return Err(p.passive.bad_peer.clone());
+                            return Err(Ok(p.passive.bad_peer.clone()));
                         }
                         (io, Some(peer), DataDirection::Passive)
                     }
@@ -270,7 +360,7 @@ impl Session {
                             DataOutcome::Refused,
                             false,
                         );
-                        return Err(p.transfer.cant_open.clone());
+                        return Err(Ok(p.transfer.cant_open.clone()));
                     }
                     Ok(Err(_)) => {
                         self.data_event(
@@ -279,7 +369,7 @@ impl Session {
                             DataOutcome::Failed,
                             false,
                         );
-                        return Err(p.transfer.cant_open.clone());
+                        return Err(Ok(p.transfer.cant_open.clone()));
                     }
                     Err(_) => {
                         self.data_event(
@@ -288,34 +378,66 @@ impl Session {
                             DataOutcome::Timeout,
                             false,
                         );
-                        return Err(p.transfer.cant_open.clone());
+                        return Err(Ok(p.transfer.cant_open.clone()));
                     }
                 }
             }
         };
+        Ok(Connected {
+            io,
+            peer,
+            direction,
+        })
+    }
+
+    async fn secure_data_inner(&mut self, c: Connected) -> Result<BoxedIo, Result<Reply, String>> {
+        let Connected {
+            io,
+            peer,
+            direction,
+        } = c;
+        let p = Arc::clone(&self.persona);
+        let handler = Arc::clone(&self.handler);
         if !self.prot_private {
             self.data_event(direction, peer, DataOutcome::Established, false);
             return Ok(io);
         }
-        let tls_failed = p.tls.as_ref().map_or_else(
-            || p.transfer.cant_open.clone(),
-            |t| t.data_tls_failed.clone(),
-        );
-        let Some(up) = handler.tls_upgrader() else {
+        let tls_failed: Result<Reply, String> = match &p.tls {
+            Some(t) if t.data_tls_failed_close => {
+                Err("data-connection TLS handshake failed".into())
+            }
+            Some(t) => Ok(t.data_tls_failed.clone()),
+            None => Ok(p.transfer.cant_open.clone()),
+        };
+        let hs = Duration::from_secs(p.timeouts.tls_handshake_secs);
+        let done = if let Some(up) = handler.data_tls_upgrader() {
+            match tokio::time::timeout(hs, up.upgrade_data(io, &self.conn)).await {
+                Ok(Ok(u)) => Some((u.io, u.resumed)),
+                _ => None,
+            }
+        } else if let Some(up) = handler.tls_upgrader() {
+            match tokio::time::timeout(hs, up.upgrade(io, &self.conn)).await {
+                Ok(Ok((io, _))) => Some((io, None)),
+                _ => None,
+            }
+        } else {
             self.data_event(direction, peer, DataOutcome::Failed, false);
             return Err(tls_failed);
         };
-        let hs = Duration::from_secs(p.timeouts.tls_handshake_secs);
-        match tokio::time::timeout(hs, up.upgrade(io, &self.conn)).await {
-            Ok(Ok((io, _))) => {
-                self.data_event(direction, peer, DataOutcome::Established, true);
-                Ok(io)
-            }
-            _ => {
-                self.data_event(direction, peer, DataOutcome::Failed, true);
-                Err(tls_failed)
-            }
+        let Some((mut io, resumed)) = done else {
+            self.data_event(direction, peer, DataOutcome::Failed, true);
+            return Err(tls_failed);
+        };
+        if resumed == Some(false)
+            && let Some(r) = p.tls.as_ref().and_then(|t| t.data_not_resumed.clone())
+        {
+            self.data_event(direction, peer, DataOutcome::Failed, true);
+            let wt = Duration::from_secs(p.limits.write_timeout_secs);
+            let _ = tokio::time::timeout(wt, io.shutdown()).await;
+            return Err(Ok(r));
         }
+        self.data_event(direction, peer, DataOutcome::Established, true);
+        Ok(io)
     }
 
     fn data_event(
@@ -349,18 +471,50 @@ impl Session {
         if before && let Flow::Close(r) = self.reply(opening, x).await {
             return Err(Flow::Close(r));
         }
-        let io = match self.open_data(setup).await {
-            Ok(io) => io,
-            Err(r) => return Err(self.reply(&r, x).await),
+        let connected = match self.connect_data(setup).await {
+            Ok(c) => c,
+            Err(f) => return Err(self.open_failed(f, x).await),
         };
+        let late = self.prot_private
+            && self
+                .persona
+                .tls
+                .as_ref()
+                .is_some_and(|t| t.data_handshake_after_mark);
         let opening = replies.already_open.as_ref().unwrap_or(opening);
-        if !before && let Flow::Close(r) = self.reply(opening, x).await {
-            return Err(Flow::Close(r));
-        }
+        let io = if late {
+            if !before && let Flow::Close(r) = self.reply(opening, x).await {
+                return Err(Flow::Close(r));
+            }
+            if let Err(e) = self.ctl.flush().await {
+                return Err(Flow::Close(stream_end(e)));
+            }
+            match self.secure_data(connected).await {
+                Ok(io) => io,
+                Err(f) => return Err(self.open_failed(f, x).await),
+            }
+        } else {
+            let io = match self.secure_data(connected).await {
+                Ok(io) => io,
+                Err(f) => return Err(self.open_failed(f, x).await),
+            };
+            if !before && let Flow::Close(r) = self.reply(opening, x).await {
+                return Err(Flow::Close(r));
+            }
+            io
+        };
         if let Err(e) = self.ctl.flush().await {
             return Err(Flow::Close(stream_end(e)));
         }
         Ok(io)
+    }
+
+    /// Sends the reply for a data connection that could not be opened, or closes.
+    async fn open_failed(&mut self, f: OpenFail, x: &Extra<'_>) -> Flow {
+        match f {
+            OpenFail::Reply(r) => self.reply(&r, x).await,
+            OpenFail::Close(error) => Flow::Close(EndReason::TlsFailed { error }),
+        }
     }
 
     /// Closes the data connection and sends the replies for how the transfer ended.
@@ -407,9 +561,18 @@ impl Session {
                     None => self.reply(&p.transfer.aborted, x).await,
                 }
             }
-            Ended::Broken | Ended::Stalled => {
+            Ended::Broken => {
                 drop(data);
                 self.reply(&p.transfer.aborted, x).await
+            }
+            Ended::Stalled => {
+                drop(data);
+                let r = p
+                    .transfer
+                    .stall_reply
+                    .as_ref()
+                    .unwrap_or(&p.transfer.aborted);
+                self.reply(r, x).await
             }
             Ended::OverCap(r) => {
                 drop(data);
@@ -460,8 +623,21 @@ impl Session {
         if let Some(r) = self.transfer_precheck() {
             return self.reply(&r, &x).await;
         }
+        let mut unreadable = false;
         let built = match verb {
             "MLSD" => self.mlsd_body(arg).await,
+            _ if p.listing.argument == ListArgument::DirectoryOrFilter => {
+                let l = self.filtered_listing(arg, verb == "LIST", false).await;
+                unreadable = !l.opened;
+                let eol = p.listing.line_ending.bytes();
+                let mut body = Vec::new();
+                for line in &l.lines {
+                    body.extend_from_slice(line);
+                    body.extend_from_slice(eol);
+                }
+                let n = u32::try_from(l.lines.len()).unwrap_or(u32::MAX);
+                Ok((body, n, l.dir))
+            }
             "NLST" => self.nlst_body(arg).await,
             _ => self.list_body(arg).await,
         };
@@ -469,12 +645,15 @@ impl Session {
             Ok(b) => b,
             Err(r) => return self.reply(&r, &x).await,
         };
-        let replies = match verb {
+        let mut replies = match verb {
             "MLSD" => p.mlst.as_ref().map(|m| m.mlsd.clone()),
             "NLST" => p.transfer.nlst.clone(),
             _ => None,
         }
         .unwrap_or_else(|| p.transfer.list.clone());
+        if unreadable && let Some(r) = &p.listing.unreadable {
+            replies.complete = r.clone();
+        }
         let shown = target.as_ref().map(|t| self.display(t)).unwrap_or_default();
         let x = Extra {
             path: Some(&shown),
@@ -520,7 +699,11 @@ impl Session {
         arg: Option<&[u8]>,
     ) -> Result<(Vec<u8>, u32, Option<FtpPath>), Reply> {
         let p = Arc::clone(&self.persona);
-        let args = listing::parse_list_args(arg, p.listing.flags);
+        let args = listing::parse_list_args_with(
+            arg,
+            p.listing.flags,
+            p.listing.honoured_flags.as_deref().unwrap_or("aAd"),
+        );
         let target = self.resolve_listing(args.path.as_deref());
         let lines = match &target {
             Some(t) => {
@@ -550,7 +733,11 @@ impl Session {
         arg: Option<&[u8]>,
     ) -> Result<(Vec<u8>, u32, Option<FtpPath>), Reply> {
         let p = Arc::clone(&self.persona);
-        let args = listing::parse_list_args(arg, p.listing.flags);
+        let args = listing::parse_list_args_with(
+            arg,
+            p.listing.flags,
+            p.listing.honoured_flags.as_deref().unwrap_or("aAd"),
+        );
         let target = self.resolve_listing(args.path.as_deref());
         let fs = self.fs();
         let meta = match (&target, &fs) {
@@ -729,6 +916,9 @@ impl Session {
                 .clone()
                 .unwrap_or_else(|| p.transfer.not_found.clone());
             return self.reply(&r, &x).await;
+        }
+        if !self.may(&meta, 4) || !self.may_reach(fs.as_ref(), &target).await {
+            return self.reply(&p.transfer.not_found, &x).await;
         }
         let x = Extra {
             size: Some(meta.size),

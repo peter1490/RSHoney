@@ -8,18 +8,18 @@ use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret, ConnInfo, Env, 
 use tokio::time::Instant;
 
 use crate::command::{self, EprtError, EpsvArg};
-use crate::control::{Control, EXCERPT, Line, StreamError};
+use crate::control::{Control, EXCERPT, Line, LineLimit, StreamError};
 use crate::data::{AddressFamily, PassiveListener, PassiveRequest, pasv_tuple};
 use crate::events::{
     AnomalyKind, EndReason, FsOp, FtpEvent, FtpEventKind, LineEndingSeen, TlsOutcome,
 };
 use crate::fs::{FileKind, FsError, FtpFileSystem};
-use crate::handler::FtpHandler;
+use crate::handler::{FtpHandler, UnixIdentity};
 use crate::listing::{self, MlsKind};
 use crate::path::{self, FtpPath, PathShape};
 use crate::persona::{
-    AfterAuthInput, Announce, AnonymousPassword, EmptyArgument, ExtraInput, FlushPolicy,
-    FtpPersona, KNOWN_VERBS, MlstPath, OkFail, OverLongLine, format_unix,
+    AfterAuthInput, Announce, AnonymousPassword, EmptyArgument, EprtParse, ExtraInput, FlushPolicy,
+    FtpPersona, KNOWN_VERBS, ListArgument, MlstPath, OkFail, OverLongLine, format_unix,
 };
 use crate::reply::Reply;
 use crate::template::RenderContext;
@@ -121,6 +121,16 @@ pub(crate) struct Session {
     pub bytes_uploaded: u64,
     pub active_targets: Vec<SocketAddr>,
     pub anonymous: bool,
+    /// Refusals sent by the pre-login gate.
+    pub pre_rejections: u32,
+    /// `SITE UMASK` value.
+    pub umask: u32,
+    /// Unix identity of the principal, when permissions are enforced.
+    pub unix: Option<UnixIdentity>,
+    /// Home directory of the principal (full path).
+    pub home: FtpPath,
+    /// Clients connected when the session started.
+    pub client_count: u32,
 }
 
 impl Session {
@@ -153,6 +163,13 @@ impl Session {
         let tls = conn.tls.clone();
         let prot_private =
             tls.is_some() && persona.tls.as_ref().is_some_and(|t| t.implicit_private);
+        let umask = persona
+            .commands
+            .site
+            .as_ref()
+            .and_then(|s| s.umask.as_ref())
+            .map_or(0, |u| u.initial);
+        let client_count = handler.client_count(&conn);
         Self {
             conn,
             persona,
@@ -192,6 +209,11 @@ impl Session {
             bytes_uploaded: 0,
             active_targets: Vec::new(),
             anonymous: false,
+            pre_rejections: 0,
+            umask,
+            unix: None,
+            home: FtpPath::root(),
+            client_count,
         }
     }
 
@@ -242,7 +264,33 @@ impl Session {
 
     pub(crate) fn render(&self, r: &Reply, x: &Extra<'_>) -> Vec<u8> {
         let cwd = self.display(&self.cwd);
+        let words = self
+            .persona
+            .commands
+            .stat
+            .as_ref()
+            .and_then(|s| s.words.as_ref());
         let ctx = RenderContext {
+            type_word: words.map(|w| match self.xtype {
+                XferType::Ascii => w.ascii.as_str(),
+                XferType::Image => w.binary.as_str(),
+            }),
+            control_word: words.map(|w| {
+                if self.tls.is_some() {
+                    w.control_tls.as_str()
+                } else {
+                    w.control_plain.as_str()
+                }
+            }),
+            data_word: words.map(|w| {
+                if self.prot_private {
+                    w.data_private.as_str()
+                } else {
+                    w.data_clear.as_str()
+                }
+            }),
+            client_count: Some(self.client_count),
+            umask: Some(self.umask),
             user: self.user_raw.as_deref(),
             principal: self.principal(),
             cwd: Some(&cwd),
@@ -313,7 +361,13 @@ impl Session {
         self.emit(FtpEventKind::SessionStart { tls });
         let reason = self.serve().await;
         self.emit(FtpEventKind::SessionEnd(reason.clone()));
-        self.ctl.close().await;
+        let close_notify = self.persona.tls.as_ref().is_none_or(|t| t.close_notify);
+        if self.tls.is_some() && !close_notify {
+            self.ctl.close_without_shutdown().await;
+        } else {
+            let release = Duration::from_micros(self.persona.timeouts.close_release_us);
+            self.ctl.close(release).await;
+        }
         let elapsed = self.env.monotonic().saturating_sub(self.start);
         FtpSummary {
             end_reason: reason,
@@ -371,11 +425,13 @@ impl Session {
     async fn next_command(&mut self) -> Flow {
         let p = Arc::clone(&self.persona);
         let timeout = self.read_timeout();
-        match self
-            .ctl
-            .read_line(p.limits.line_max, timeout, p.wire.line_ending)
-            .await
-        {
+        let limit = LineLimit {
+            max: p.limits.line_max,
+            with_terminator: p.limits.line_max_includes_terminator,
+            immediate: p.limits.over_long_line_immediate
+                && matches!(p.limits.over_long_line, OverLongLine::Disconnect { .. }),
+        };
+        match self.ctl.read_line(limit, timeout, p.wire.line_ending).await {
             Ok(line) => self.handle_line(line).await,
             Err(StreamError::Timeout) => {
                 let now = Instant::now();
@@ -408,8 +464,13 @@ impl Session {
         }
     }
 
-    async fn handle_line(&mut self, line: Line) -> Flow {
+    async fn handle_line(&mut self, mut line: Line) -> Flow {
         let p = Arc::clone(&self.persona);
+        if p.wire.strip_trailing_crs && !line.too_long {
+            while line.content.last() == Some(&b'\r') {
+                line.content.pop();
+            }
+        }
         self.commands = self.commands.saturating_add(1);
         self.replies_this_cmd.clear();
         self.path_anomaly_sent = false;
@@ -477,15 +538,17 @@ impl Session {
                     "verb is not printable ASCII",
                     Some(&parsed.verb_raw),
                 );
-                let r = if self.logged_in() {
-                    p.replies.unknown_command.clone()
-                } else {
-                    p.pre_login
-                        .unknown
-                        .clone()
-                        .unwrap_or_else(|| p.replies.unknown_command.clone())
-                };
-                break 'cmd self.reply(&r, &Extra::default()).await;
+                if self.logged_in() {
+                    break 'cmd self
+                        .reply(&p.replies.unknown_command, &Extra::default())
+                        .await;
+                }
+                let r = p
+                    .pre_login
+                    .unknown
+                    .clone()
+                    .unwrap_or_else(|| p.replies.unknown_command.clone());
+                break 'cmd self.pre_login_refusal(&r, &Extra::default()).await;
             };
             let verb = p.aliases.get(&verb).cloned().unwrap_or(verb);
             verb_for_event.clone_from(&verb);
@@ -543,14 +606,26 @@ impl Session {
         flow
     }
 
+    /// Sends a pre-login refusal, or `pre_login.too_many` once `max_rejections` were sent.
+    async fn pre_login_refusal(&mut self, r: &Reply, x: &Extra<'_>) -> Flow {
+        let p = Arc::clone(&self.persona);
+        if let Some(max) = p.pre_login.max_rejections
+            && self.pre_rejections >= max
+        {
+            return self
+                .reply_then_close(p.pre_login.too_many.as_ref(), EndReason::PolicyClose)
+                .await;
+        }
+        self.pre_rejections = self.pre_rejections.saturating_add(1);
+        self.reply(r, x).await
+    }
+
     async fn dispatch(&mut self, verb: &str, arg: Option<&[u8]>) -> Flow {
         let p = Arc::clone(&self.persona);
         let known = KNOWN_VERBS.contains(&verb);
-        if !self.logged_in()
-            && verb != "USER"
-            && verb != "PASS"
-            && !p.pre_login.allowed.iter().any(|v| v == verb)
-        {
+        let allowed = p.pre_login.allowed.iter().any(|v| v == verb)
+            && !(self.tls.is_some() && p.pre_login.plain_only.iter().any(|v| v == verb));
+        if !self.logged_in() && verb != "USER" && verb != "PASS" && !allowed {
             let r = if known {
                 p.pre_login.reply.clone()
             } else {
@@ -564,7 +639,15 @@ impl Session {
                 command: Some(verb),
                 ..Extra::default()
             };
-            return self.reply(&r, &x).await;
+            return self.pre_login_refusal(&r, &x).await;
+        }
+        if let Some(r) = p.gated_commands.get(verb) {
+            let x = Extra {
+                arg,
+                command: Some(verb),
+                ..Extra::default()
+            };
+            return self.reply(r, &x).await;
         }
         if !known {
             let x = Extra {
@@ -645,6 +728,17 @@ impl Session {
                     command: Some(&sub),
                     ..Extra::default()
                 };
+                if sub == "UMASK"
+                    && let Some(u) = &s.umask
+                {
+                    return match rest {
+                        None => self.reply(&u.show, &x).await,
+                        Some(v) => {
+                            self.umask = parse_octal_prefix(v) & 0o777;
+                            self.reply(&u.set, &x).await
+                        }
+                    };
+                }
                 let r = s.commands.get(&sub).unwrap_or(&s.unknown);
                 self.reply(r, &x).await
             }
@@ -662,10 +756,17 @@ impl Session {
                 let Some(r) = &c.rest else {
                     return Flow::Continue;
                 };
-                let n = arg
+                let mut n = arg
                     .and_then(|a| std::str::from_utf8(a).ok())
                     .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
                     .and_then(|s| s.parse::<u64>().ok());
+                if let Some(max) = r.lenient_max_digits {
+                    let digits = arg.map_or(0, <[u8]>::len);
+                    if digits > max as usize {
+                        n = Some(0);
+                    }
+                    n = Some(n.unwrap_or(0));
+                }
                 match n {
                     Some(n) => {
                         self.rest = n;
@@ -707,7 +808,9 @@ impl Session {
                 let Some(a) = &c.abor else {
                     return Flow::Continue;
                 };
-                self.data = DataSetup::None;
+                if !a.idle_keeps_data {
+                    self.data = DataSetup::None;
+                }
                 self.reply(&a.idle, &x).await
             }
             "OPTS" => self.cmd_opts(arg).await,
@@ -733,7 +836,7 @@ impl Session {
                 let Some(t) = &p.tls else {
                     return Flow::Continue;
                 };
-                if self.tls.is_none() || !self.pbsz {
+                if self.tls.is_none() || (t.prot_requires_pbsz && !self.pbsz) {
                     return self.reply(&t.prot_before_pbsz, &x).await;
                 }
                 let level = arg.map(<[u8]>::to_ascii_uppercase);
@@ -780,6 +883,16 @@ impl Session {
     async fn cmd_user(&mut self, arg: Option<&[u8]>) -> Flow {
         let p = Arc::clone(&self.persona);
         let Some(name) = arg else {
+            // A product that takes a missing name as an empty one answers like `USER <name>`.
+            if let Some(r) = &p.login.user_without_argument {
+                if !self.logged_in() {
+                    self.login = LoginState::None;
+                    return self.reply(r, &Extra::default()).await;
+                }
+                if let Some(r) = &p.login.user_after_login {
+                    return self.reply(r, &Extra::default()).await;
+                }
+            }
             let r = p
                 .replies
                 .missing_argument
@@ -788,6 +901,11 @@ impl Session {
             return self.reply(r, &Extra::default()).await;
         };
         if self.logged_in() {
+            if let Some(r) = &p.login.same_user_after_login
+                && self.user_raw.as_deref() == Some(name)
+            {
+                return self.reply(r, &Extra::default()).await;
+            }
             if let Some(r) = &p.login.user_after_login {
                 return self.reply(r, &Extra::default()).await;
             }
@@ -796,6 +914,17 @@ impl Session {
         }
         let anonymous = self.is_anonymous_name(name);
         self.user_raw = Some(name.to_vec());
+        if let Some(t) = &p.tls
+            && self.tls.is_some()
+            && let Some(refused) = &t.refused_users
+            && refused
+                .names
+                .iter()
+                .any(|n| n.as_bytes().eq_ignore_ascii_case(name))
+        {
+            self.login = LoginState::None;
+            return self.reply(&refused.reply, &Extra::default()).await;
+        }
         if let Some(t) = &p.tls
             && t.require_before_login
             && self.tls.is_none()
@@ -886,6 +1015,15 @@ impl Session {
                     (Some(a), true) => &a.bad_password,
                     _ => &p.login.failed,
                 };
+                if let Some(d) = &p.login.failed_delay {
+                    let delay = d.pick(self.env.as_ref());
+                    if !delay.is_zero() {
+                        if let Err(e) = self.ctl.flush().await {
+                            return Flow::Close(stream_end(e));
+                        }
+                        tokio::time::sleep(delay).await;
+                    }
+                }
                 if let Flow::Close(reason) = self.reply(r, &Extra::default()).await {
                     return Flow::Close(reason);
                 }
@@ -949,6 +1087,12 @@ impl Session {
                 (root, home, p.login.writable, Vec::new())
             }
         };
+        self.unix = if p.unix_permissions {
+            self.handler.unix_identity(&self.conn, &principal)
+        } else {
+            None
+        };
+        self.home = cwd.clone();
         self.fs = Some(fs);
         self.root = root;
         self.cwd = cwd;
@@ -991,11 +1135,62 @@ impl Session {
                 EmptyArgument::Invalid => Err(PathFail::Invalid),
             };
         };
-        let r = path::resolve(&self.cwd, &self.root, a, &p.paths, p.limits.max_path_bytes);
+        let expanded = self.tilde(a);
+        let r = path::resolve(
+            &self.cwd,
+            &self.root,
+            &expanded,
+            &p.paths,
+            p.limits.max_path_bytes,
+        );
         if !r.shapes.is_empty() {
             self.path_anomaly(&r.shapes, a);
         }
         r.path.ok_or(PathFail::Invalid)
+    }
+
+    /// Applies `paths.tilde_home`: `~` and `~/...` start at the home directory.
+    fn tilde(&self, a: &[u8]) -> Vec<u8> {
+        let home_relative = a == b"~" || a.starts_with(b"~/");
+        if self.persona.paths.tilde_home && self.logged_in() && home_relative {
+            let mut out = self.display(&self.home);
+            if out.last() == Some(&b'/') {
+                out.pop();
+            }
+            out.extend_from_slice(a.get(1..).unwrap_or_default());
+            if out.is_empty() {
+                out.push(b'/');
+            }
+            out
+        } else {
+            a.to_vec()
+        }
+    }
+
+    /// Whether the session may use permission `bit` (4 read, 2 write, 1 search) on a node.
+    /// Always true when permissions are not enforced.
+    pub(crate) fn may(&self, meta: &crate::fs::FileMeta, bit: u32) -> bool {
+        match &self.unix {
+            None => true,
+            Some(id) => id.allows(meta.mode, meta.uid, meta.gid, bit),
+        }
+    }
+
+    /// Whether every directory above `path` grants search permission (the path can be
+    /// reached). Always true when permissions are not enforced.
+    pub(crate) async fn may_reach(&mut self, fs: &dyn FtpFileSystem, path: &FtpPath) -> bool {
+        if self.unix.is_none() {
+            return true;
+        }
+        let mut cur = FtpPath::root();
+        for c in path.components() {
+            match fs.stat(&cur).await {
+                Ok(m) if m.is_dir() && self.may(&m, 1) => {}
+                _ => return false,
+            }
+            cur = cur.join(c);
+        }
+        true
     }
 
     pub(crate) fn path_anomaly(&mut self, shapes: &[PathShape], raw: &[u8]) {
@@ -1037,7 +1232,15 @@ impl Session {
             Err(f) => return self.path_fail(f, &r.fail, &x).await,
         };
         let ok = match self.fs() {
-            Some(fs) => fs.stat(&target).await.is_ok_and(|m| m.is_dir()),
+            Some(fs) => {
+                let meta = fs.stat(&target).await;
+                match meta {
+                    Ok(m) if m.is_dir() => {
+                        self.may(&m, 1) && self.may_reach(fs.as_ref(), &target).await
+                    }
+                    _ => false,
+                }
+            }
             None => false,
         };
         let shown = self.display(&target);
@@ -1192,7 +1395,7 @@ impl Session {
         let target = self.resolve_arg(arg).map_err(Some)?;
         let fs = self.fs().ok_or(None)?;
         match fs.stat(&target).await {
-            Ok(m) if !m.is_dir() => Ok((target, m)),
+            Ok(m) if !m.is_dir() && self.may_reach(fs.as_ref(), &target).await => Ok((target, m)),
             _ => Err(None),
         }
     }
@@ -1287,6 +1490,14 @@ impl Session {
             ..Extra::default()
         };
         let upper = arg.map(<[u8]>::to_ascii_uppercase).unwrap_or_default();
+        if o.utf8_exact {
+            if upper == b"UTF8 ON" {
+                return self.reply(&o.utf8_on, &x).await;
+            }
+            if p.mlst.is_none() || !upper.starts_with(b"MLST") {
+                return self.reply(&o.unknown, &x).await;
+            }
+        }
         let words: Vec<&[u8]> = upper
             .split(|&b| b == b' ')
             .filter(|w| !w.is_empty())
@@ -1346,7 +1557,14 @@ impl Session {
         if arg.is_none() || !self.logged_in() {
             return self.reply(&s.general, &x).await;
         }
-        let args = listing::parse_list_args(arg, p.listing.flags);
+        if p.listing.argument == ListArgument::DirectoryOrFilter {
+            return self.stat_filtered(arg).await;
+        }
+        let args = listing::parse_list_args_with(
+            arg,
+            p.listing.flags,
+            p.listing.honoured_flags.as_deref().unwrap_or("aAd"),
+        );
         let target = match args.path.as_deref() {
             Some(a) => {
                 let r = path::resolve(&self.cwd, &self.root, a, &p.paths, p.limits.max_path_bytes);
@@ -1375,19 +1593,55 @@ impl Session {
             return self.reply(nf, &x).await;
         }
         let (lines, entries) = lines.unwrap_or_default();
+        self.send_stat_listing(&lines, entries, target, &x);
+        Flow::Continue
+    }
+
+    /// `STAT <path>` with `listing.argument: directory_or_filter`.
+    async fn stat_filtered(&mut self, arg: Option<&[u8]>) -> Flow {
+        let all = self
+            .persona
+            .commands
+            .stat
+            .as_ref()
+            .is_some_and(|s| s.path_all);
+        let l = self.filtered_listing(arg, true, all).await;
+        let shown = l.dir.as_ref().map(|t| self.display(t)).unwrap_or_default();
+        let x = Extra {
+            arg,
+            path: Some(&shown),
+            ..Extra::default()
+        };
+        let entries = l.lines.len();
+        self.send_stat_listing(&l.lines, entries, l.dir, &x);
+        Flow::Continue
+    }
+
+    /// Queues a `STAT <path>` reply around listing lines and records it.
+    fn send_stat_listing(
+        &mut self,
+        lines: &[Vec<u8>],
+        entries: usize,
+        target: Option<FtpPath>,
+        x: &Extra<'_>,
+    ) {
+        let p = Arc::clone(&self.persona);
+        let Some(s) = &p.commands.stat else {
+            return;
+        };
         let eol = p.wire.reply_line_ending.bytes();
         let mut out = format!("{:03}-", s.path_code).into_bytes();
-        out.extend(self.render_template(&s.path_first, &x));
+        out.extend(self.render_template(&s.path_first, x));
         out.extend_from_slice(eol);
         let mut bytes = 0u64;
-        for l in &lines {
+        for l in lines {
             out.extend_from_slice(s.path_line_prefix.as_bytes());
             out.extend_from_slice(l);
             out.extend_from_slice(eol);
             bytes = bytes.saturating_add(l.len() as u64);
         }
         out.extend(format!("{:03} ", s.path_code).into_bytes());
-        out.extend(self.render_template(&s.path_last, &x));
+        out.extend(self.render_template(&s.path_last, x));
         out.extend_from_slice(eol);
         self.queue_raw(&out, s.path_code);
         self.listings = self.listings.saturating_add(1);
@@ -1397,7 +1651,6 @@ impl Session {
             entries: u32::try_from(entries).unwrap_or(u32::MAX),
             bytes,
         });
-        Flow::Continue
     }
 
     pub(crate) fn render_template(&self, t: &crate::template::Template, x: &Extra<'_>) -> Vec<u8> {
@@ -1551,6 +1804,11 @@ impl Session {
             arg,
             ..Extra::default()
         };
+        if self.logged_in()
+            && let Some(r) = &t.auth_after_login
+        {
+            return self.reply(r, &x).await;
+        }
         if self.tls.is_some() {
             return self.reply(&t.already_active, &x).await;
         }
@@ -1610,7 +1868,8 @@ impl Session {
                 self.ctl.set_io(io);
                 self.tls = Some(summary.clone());
                 self.conn.tls = Some(summary.clone());
-                if mech == "SSL" && t.ssl_implies_private {
+                if (mech == "SSL" && t.ssl_implies_private) || t.private_mechanisms.contains(&mech)
+                {
                     self.pbsz = true;
                     self.prot_private = true;
                 }
@@ -1671,7 +1930,11 @@ impl Session {
                 EpsvArg::Protocol(_) => return self.reply(&pr.epsv_bad_protocol, &x).await,
                 EpsvArg::Bad => {
                     self.anomaly(AnomalyKind::BadAddressArgument, "bad EPSV argument", arg);
-                    return self.reply(&p.replies.syntax_error, &x).await;
+                    let r = pr
+                        .epsv_bad_argument
+                        .as_ref()
+                        .unwrap_or(&p.replies.syntax_error);
+                    return self.reply(r, &x).await;
                 }
                 EpsvArg::None => {}
             }
@@ -1735,12 +1998,19 @@ impl Session {
             a.eprt.as_ref()
         };
         let Some(ok) = ok else { return Flow::Continue };
-        if self.epsv_all {
+        let eprt = verb == "EPRT";
+        if self.epsv_all && !(eprt && p.passive.epsv_all_allows_eprt) {
             return self.reply(&p.passive.after_epsv_all, &x).await;
         }
-        let parsed = match (verb, arg) {
-            ("PORT", Some(arg)) => command::parse_port(arg).ok_or(EprtError::Syntax),
-            ("EPRT", Some(arg)) => command::parse_eprt(arg),
+        if a.clear_setup_first {
+            self.data = DataSetup::None;
+        }
+        let parsed = match (verb, arg, a.eprt_parse) {
+            ("PORT", Some(arg), _) => command::parse_port(arg).ok_or(EprtError::Syntax),
+            ("EPRT", arg, EprtParse::Lenient) => {
+                command::parse_eprt_lenient(arg.unwrap_or_default())
+            }
+            ("EPRT", Some(arg), EprtParse::Strict) => command::parse_eprt(arg),
             _ => Err(EprtError::Syntax),
         };
         let target = match parsed {
@@ -1751,10 +2021,12 @@ impl Session {
                     &format!("bad {verb} argument"),
                     arg,
                 );
-                let r = if e == EprtError::Protocol {
-                    &a.eprt_bad_protocol
-                } else {
-                    &a.bad_syntax
+                let r = match (e, eprt) {
+                    (EprtError::Protocol, _) => &a.eprt_bad_protocol,
+                    (EprtError::Syntax, true) => {
+                        a.eprt_bad_syntax.as_ref().unwrap_or(&a.bad_syntax)
+                    }
+                    (EprtError::Syntax, false) => &a.bad_syntax,
                 };
                 return self.reply(r, &x).await;
             }
@@ -1798,11 +2070,26 @@ impl Session {
             ..x
         };
         if let Some(r) = refusal {
+            let r = match (&a.eprt_refused, eprt) {
+                (Some(e), true) => e,
+                _ => r,
+            };
             return self.reply(r, &x).await;
         }
         self.data = DataSetup::Active { target };
         self.reply(ok, &x).await
     }
+}
+
+/// The leading octal digits of `v` (C `strtoul`-like, no sign or space), 0 if none.
+/// Overflow wraps; only the low bits matter to the caller.
+fn parse_octal_prefix(v: &[u8]) -> u32 {
+    v.iter()
+        .take_while(|b| (b'0'..=b'7').contains(b))
+        .fold(0u32, |acc, &b| {
+            acc.wrapping_shl(3)
+                .wrapping_add(u32::from(b.wrapping_sub(b'0')))
+        })
 }
 
 /// An IPv4-mapped IPv6 address compared as IPv4.
@@ -1825,5 +2112,41 @@ pub(crate) fn stream_end(e: StreamError) -> EndReason {
         StreamError::Io(error) => EndReason::Io { error },
         StreamError::InputLimit => EndReason::InputLimit,
         StreamError::Shutdown => EndReason::Shutdown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_octal_prefix;
+
+    #[test]
+    fn octal_prefix_table() {
+        // As vsftpd 3.0.5 answered SITE UMASK (masked with 0o777 by the caller).
+        for (arg, want) in [
+            (&b"22"[..], 0o22),
+            (b"abc", 0),
+            (b"0777", 0o777),
+            (b"12345", 0o12345),
+            (b"18", 0o1),
+            (b"8", 0),
+            (b" ", 0),
+            (b"", 0),
+        ] {
+            assert_eq!(parse_octal_prefix(arg), want, "{arg:?}");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn octal_prefix_never_panics(
+            arg in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..64),
+        ) {
+            let _ = parse_octal_prefix(&arg);
+        }
+
+        #[test]
+        fn octal_prefix_reads_octal(v in 0u32..0o1000) {
+            proptest::prop_assert_eq!(parse_octal_prefix(format!("{v:o}x9").as_bytes()), v);
+        }
     }
 }

@@ -29,6 +29,7 @@
 mod command;
 mod control;
 mod data;
+mod dirlist;
 mod events;
 mod fs;
 mod handler;
@@ -59,19 +60,23 @@ pub use fs::{
     OverlayFs, OverlayLimits, OverlayRegistry, SeedDefaults, SeedEntry, SeedKind, SeedTime,
     WriteMode,
 };
-pub use handler::{EventLog, FtpHandler, FtpObserver, FtpServices, NullObserver};
+pub use handler::{
+    DataTlsUpgrader, EventLog, FtpHandler, FtpObserver, FtpServices, NullObserver, UnixIdentity,
+    UpgradedData,
+};
 pub use listing::{LineFormat, list_date, long_line, mode_string};
 pub use path::{FtpPath, PathShape};
 pub use persona::{
     AborReplies, ActiveRules, AfterAuthInput, Announce, AnonymousPassword, AnonymousRules,
-    AsciiDownload, AsciiUpload, CommandReplies, DateFormat, DelayRange, DotDotAboveRoot,
-    EmptyArgument, ExtraInput, Fact, FactSpec, FeatReplies, FlushPolicy, FtpPersona,
-    GeneralReplies, Greeting, HelpReplies, HiddenFiles, Identity, KNOWN_VERBS, Limits, LineEnding,
-    ListFlags, ListingRules, LoginRules, MdtmReplies, MlstPath, MlstRules, OkFail, OptsReplies,
-    OverCap, OverLongLine, ParamReplies, PassiveRules, PathRules, PermValues, PersonaError,
-    PipeliningRules, PortRange, PreLogin, RestReplies, RntoReplies, SiteReplies, SizeReplies,
-    SortOrder, StatReplies, TelnetHandling, Timeouts, TlsRules, TransferReplies, TransferRules,
-    TypeReplies, TypeValues, WireRules,
+    AsciiDownload, AsciiUpload, ClassifyMarks, CommandReplies, DateFormat, DelayRange,
+    DotDotAboveRoot, EmptyArgument, EprtParse, ExtraInput, Fact, FactSpec, FeatReplies,
+    FlushPolicy, FtpPersona, GeneralReplies, Greeting, HelpReplies, HiddenFiles, Identity,
+    KNOWN_VERBS, Limits, LineEnding, ListArgument, ListFlags, ListingRules, LoginRules,
+    MdtmReplies, MlstPath, MlstRules, OkFail, OptsReplies, OverCap, OverLongLine, ParamReplies,
+    PassiveRules, PathRules, PermValues, PersonaError, PipeliningRules, PortRange, PreLogin,
+    RefusedUsers, RestReplies, RntoReplies, SiteReplies, SizeReplies, SortOrder, StatReplies,
+    StatWords, TelnetHandling, Timeouts, TlsRules, TransferReplies, TransferRules, TypeReplies,
+    TypeValues, UmaskRules, WireRules,
 };
 pub use reply::{Continuation, Reply, ReplyLineEnding};
 pub use template::{MAX_ECHO_BYTES, Template, TemplateError};

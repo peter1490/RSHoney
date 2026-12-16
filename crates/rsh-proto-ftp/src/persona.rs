@@ -92,6 +92,22 @@ pub struct FtpPersona {
     /// Extra verbs answered with a fixed reply. They take precedence over built-in commands.
     #[serde(default)]
     pub custom_commands: BTreeMap<String, Reply>,
+    /// Verbs answered with a fixed reply once past the pre-login gate (unlike
+    /// `custom_commands`, which are answered before it). They take precedence over built-in
+    /// commands, so a known verb listed here does nothing else (e.g. `REIN` answered `502`
+    /// without resetting the session).
+    #[serde(default)]
+    pub gated_commands: BTreeMap<String, Reply>,
+    /// Unix permission bits of the filesystem are enforced for sessions whose principal has a
+    /// Unix identity ([`crate::FtpHandler::unix_identity`]): search permission on every
+    /// directory of a path, read permission to open a file or list a directory. Default:
+    /// not enforced.
+    #[serde(default)]
+    pub unix_permissions: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Host identity.
@@ -224,6 +240,10 @@ pub struct WireRules {
     pub trim_trailing_whitespace: bool,
     /// Pipelining.
     pub pipelining: PipeliningRules,
+    /// Every CR before the LF is removed (`NOOP\r\r\n` is `NOOP`). Default: only the CR of
+    /// the CR LF terminator.
+    #[serde(default)]
+    pub strip_trailing_crs: bool,
 }
 
 /// The connection banner.
@@ -260,10 +280,19 @@ pub enum OverLongLine {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
-    /// Longest command line, terminator excluded.
+    /// Longest command line, terminator excluded (see `line_max_includes_terminator`).
     pub line_max: usize,
+    /// `line_max` counts the whole line, CR and LF included (servers reading into a fixed
+    /// buffer). Default: the terminator is not counted.
+    #[serde(default)]
+    pub line_max_includes_terminator: bool,
     /// Behaviour for an over-long line.
     pub over_long_line: OverLongLine,
+    /// An over-long line is acted on as soon as the limit is exceeded, without waiting for its
+    /// end. Only meaningful with `over_long_line: disconnect`. Default: the rest of the line
+    /// is read first.
+    #[serde(default)]
+    pub over_long_line_immediate: bool,
     /// Arguments longer than this are reported as an anomaly (and still processed).
     pub argument_anomaly_len: usize,
     /// Failed logins allowed on one connection. Absent: no limit.
@@ -299,8 +328,27 @@ pub struct Timeouts {
     pub data_connect_secs: u64,
     /// A transfer with no progress for this long is aborted.
     pub data_stall_secs: u64,
+    /// The stall check runs every `data_stall_secs` from the start of the transfer and fires
+    /// when no data moved since the previous check (an alarm that is re-armed while data
+    /// flows): a transfer that stops is aborted between one and two periods later. Default:
+    /// exactly `data_stall_secs` after the last progress.
+    #[serde(default)]
+    pub data_stall_periodic: bool,
     /// TLS handshake on the control or data connection.
     pub tls_handshake_secs: u64,
+    /// Microseconds between shutting the write side of the control connection (the FIN of
+    /// the close) and releasing the socket. Input still unread at release makes the
+    /// operating system send a reset, so this is the gap between the FIN and the RST that
+    /// follows a close with input pending; a client that reads within the gap sees the FIN
+    /// first. The runtime timer may round it up to the next millisecond. Not applied when a
+    /// TLS session ends without `close_notify` (the socket is released at once). Default 0:
+    /// released at once.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub close_release_us: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// Replies not tied to one command.
@@ -346,6 +394,18 @@ pub struct PreLogin {
     /// Reply to unknown verbs before login. Absent: `replies.unknown_command`.
     #[serde(default)]
     pub unknown: Option<Reply>,
+    /// Verbs of `allowed` that are allowed only while the control connection is plain text
+    /// (e.g. `AUTH`); under TLS they get `reply`.
+    #[serde(default)]
+    pub plain_only: Vec<String>,
+    /// Number of `reply`/`unknown` refusals tolerated before login. The next refusal is
+    /// replaced by `too_many`. Absent: no limit.
+    #[serde(default)]
+    pub max_rejections: Option<u32>,
+    /// Reply that replaces the refusal once `max_rejections` is reached (usually closing).
+    /// Absent: the connection closes silently.
+    #[serde(default)]
+    pub too_many: Option<Reply>,
 }
 
 /// A random delay range in milliseconds.
@@ -356,18 +416,44 @@ pub struct DelayRange {
     pub min_ms: u64,
     /// Longest delay.
     pub max_ms: u64,
+    /// Number of uniform draws averaged (0 or 1: uniform over the range; more concentrate
+    /// the delays around the middle, as Linux-PAM's randomised fail delay does with 3).
+    /// At most [`DelayRange::MAX_DRAWS`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub draws: u32,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 impl DelayRange {
+    /// Largest accepted `draws`.
+    pub const MAX_DRAWS: u32 = 16;
+
     pub(crate) fn pick(&self, env: &dyn rsh_base::Env) -> Duration {
         let span = self.max_ms.saturating_sub(self.min_ms);
-        let r = u64::from_le_bytes(rsh_base::random_array::<8>(env));
-        let extra = if span == 0 {
-            0
-        } else {
-            r % span.saturating_add(1)
-        };
+        if span == 0 {
+            return Duration::from_millis(self.min_ms);
+        }
+        let draws = self.draws.clamp(1, Self::MAX_DRAWS);
+        let mut sum: u128 = 0;
+        for _ in 0..draws {
+            let r = u64::from_le_bytes(rsh_base::random_array::<8>(env));
+            sum = sum.saturating_add(u128::from(r % span.saturating_add(1)));
+        }
+        let extra = u64::try_from(sum / u128::from(draws)).unwrap_or(span);
         Duration::from_millis(self.min_ms.saturating_add(extra))
+    }
+
+    fn check(&self, path: &str) -> Result<(), PersonaError> {
+        if self.min_ms > self.max_ms || self.max_ms > 600_000 || self.draws > Self::MAX_DRAWS {
+            return Err(perr(
+                path,
+                "min_ms must not exceed max_ms, max_ms at most 600000, draws at most 16",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -403,6 +489,17 @@ pub struct LoginRules {
     pub missing_home: Option<Reply>,
     /// Authenticated users may change the filesystem (in their private overlay).
     pub writable: bool,
+    /// Extra time before a failed-login reply, on top of `check_delay`. Absent: none.
+    #[serde(default)]
+    pub failed_delay: Option<DelayRange>,
+    /// Reply to `USER` without an argument; no user is kept, so a following `PASS` gets
+    /// `pass_without_user`. Absent: `replies.missing_argument` or `replies.syntax_error`.
+    #[serde(default)]
+    pub user_without_argument: Option<Reply>,
+    /// Reply to `USER` naming the logged-in user again (exact bytes); the session stays
+    /// logged in. Absent: `user_after_login` applies.
+    #[serde(default)]
+    pub same_user_after_login: Option<Reply>,
 }
 
 /// Password rule for anonymous login.
@@ -501,6 +598,45 @@ pub struct TlsRules {
     pub implicit_private: bool,
     /// `AUTH SSL` implies `PROT P` (some legacy products).
     pub ssl_implies_private: bool,
+    /// Further `AUTH` mechanisms (upper case) that imply `PROT P`, e.g. `TLS-P`.
+    #[serde(default)]
+    pub private_mechanisms: Vec<String>,
+    /// `PROT` needs a `PBSZ` first. Default: true. If false, `PROT` only needs TLS.
+    #[serde(default = "yes")]
+    pub prot_requires_pbsz: bool,
+    /// Reply to `AUTH` once logged in. Absent: `AUTH` is processed.
+    #[serde(default)]
+    pub auth_after_login: Option<Reply>,
+    /// User names (compared case-insensitively) refused by `USER` while TLS is active; the
+    /// user is forgotten. Absent: none.
+    #[serde(default)]
+    pub refused_users: Option<RefusedUsers>,
+    /// A TLS-protected control connection ends with a TLS `close_notify`. Default: true.
+    #[serde(default = "yes")]
+    pub close_notify: bool,
+    /// When the data-connection handshake fails, the control connection closes without a
+    /// reply instead of sending `data_tls_failed`.
+    #[serde(default)]
+    pub data_tls_failed_close: bool,
+    /// The data-connection handshake starts after the preliminary reply (`150`), once the
+    /// connection is accepted, instead of before it.
+    #[serde(default)]
+    pub data_handshake_after_mark: bool,
+    /// Reply to a data-connection handshake that completed without resuming an earlier
+    /// session (the data connection is closed first). Needs a caller that reports resumption
+    /// ([`crate::FtpHandler::data_tls_upgrader`]); `None` accepts any handshake.
+    #[serde(default)]
+    pub data_not_resumed: Option<Reply>,
+}
+
+/// User names refused under TLS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefusedUsers {
+    /// The names, compared ASCII-case-insensitively.
+    pub names: Vec<String>,
+    /// The reply to `USER`.
+    pub reply: Reply,
 }
 
 /// How an empty path argument is understood.
@@ -533,6 +669,9 @@ pub struct PathRules {
     pub empty_argument: EmptyArgument,
     /// `..` above the root.
     pub dotdot_above_root: DotDotAboveRoot,
+    /// A path that is `~` or starts with `~/` starts at the user's home directory.
+    #[serde(default)]
+    pub tilde_home: bool,
 }
 
 /// Sort order of listings.
@@ -613,6 +752,60 @@ pub struct ListingRules {
     pub missing: Option<Reply>,
     /// `NLST dir` prefixes names with the argument (`dir/name`).
     pub nlst_prefix: bool,
+    /// How the argument of `LIST`, `NLST` and `STAT <path>` is understood. Default: `path`.
+    #[serde(default)]
+    pub argument: ListArgument,
+    /// Option letters honoured by `flags: honour` (among `a`, `A`, `d`, `r`, `t`, `F`,
+    /// `l`). Absent: `a`, `A` and `d`.
+    #[serde(default)]
+    pub honoured_flags: Option<String>,
+    /// `.` and `..` (listed with `-a` when `dot_entries` is set) are sorted with the other
+    /// entries instead of coming first.
+    #[serde(default)]
+    pub dot_entries_sorted: bool,
+    /// With `argument: directory_or_filter`, a filter starting with `.` implies `-a`.
+    #[serde(default)]
+    pub dot_filter_implies_all: bool,
+    /// Marks appended by `-F`. Absent: none.
+    #[serde(default)]
+    pub classify: Option<ClassifyMarks>,
+    /// Completion reply of a listing whose directory cannot be opened (missing or not
+    /// readable), with `argument: directory_or_filter`. Absent: the usual completion.
+    #[serde(default)]
+    pub unreadable: Option<Reply>,
+}
+
+/// How a listing argument is understood.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListArgument {
+    /// Option words (per `flags`), then a path: a directory lists its entries, a file lists
+    /// itself, anything else is missing.
+    #[default]
+    Path,
+    /// One option word, only when the argument starts with `-` (the rest, after one space,
+    /// is the operand). The operand is a directory to list; if it cannot be opened, it is a
+    /// directory (the part before its last `/`, the current directory without `/`) and a
+    /// glob filter (`*`, `?`, `{a,b}`) on the entry names (the part after it).
+    DirectoryOrFilter,
+}
+
+/// Marks appended to names by `-F`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassifyMarks {
+    /// Directory, in long listings.
+    #[serde(default)]
+    pub long_dir: String,
+    /// Symbolic link, in long listings (after the target).
+    #[serde(default)]
+    pub long_symlink: String,
+    /// Directory, in name lists.
+    #[serde(default)]
+    pub name_dir: String,
+    /// Symbolic link, in name lists.
+    #[serde(default)]
+    pub name_symlink: String,
 }
 
 /// An MLST fact the engine can produce (RFC 3659 §7).
@@ -790,6 +983,13 @@ pub struct PassiveRules {
     pub check_peer: bool,
     /// Reply when another address connected (the transfer fails).
     pub bad_peer: Reply,
+    /// `EPSV` with an argument that is neither a number nor `ALL`. Absent:
+    /// `replies.syntax_error`.
+    #[serde(default)]
+    pub epsv_bad_argument: Option<Reply>,
+    /// `EPRT` stays allowed after `EPSV ALL` (only `PASV` and `PORT` get `after_epsv_all`).
+    #[serde(default)]
+    pub epsv_all_allows_eprt: bool,
 }
 
 /// `PORT` and `EPRT`.
@@ -813,6 +1013,34 @@ pub struct ActiveRules {
     /// Reply when the target port is below 1024. Absent: accepted.
     #[serde(default)]
     pub refuse_privileged: Option<Reply>,
+    /// `PORT` and `EPRT` discard any pending `PASV`/`PORT` setup before parsing their
+    /// argument, so a refused one leaves no data connection prepared.
+    #[serde(default)]
+    pub clear_setup_first: bool,
+    /// How `EPRT` arguments are parsed. Default: `strict`.
+    #[serde(default)]
+    pub eprt_parse: EprtParse,
+    /// Malformed `EPRT` argument. Absent: `bad_syntax`.
+    #[serde(default)]
+    pub eprt_bad_syntax: Option<Reply>,
+    /// `EPRT` refused by `refuse_foreign` or `refuse_privileged`. Absent: those replies.
+    #[serde(default)]
+    pub eprt_refused: Option<Reply>,
+}
+
+/// `EPRT` argument parsing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EprtParse {
+    /// RFC 2428: any delimiter, exactly four fields, protocol 1 or 2, a valid address and a
+    /// port from 1 to 65535.
+    #[default]
+    Strict,
+    /// `|` only, checked field by field: anything before the first `|` is a syntax error;
+    /// the protocol is read like C `atoi` (an empty argument is a protocol error); the IPv4
+    /// address is four decimal numbers; the port is `atoi` of a non-empty field up to
+    /// 65535; the trailing `|` is optional.
+    Lenient,
 }
 
 /// Replies around one kind of transfer.
@@ -907,6 +1135,14 @@ pub struct TransferRules {
     pub ascii_download: AsciiDownload,
     /// ASCII uploads.
     pub ascii_upload: AsciiUpload,
+    /// The control connection is read during a transfer so that `ABOR` interrupts it.
+    /// Default: true. If false, commands wait until the transfer ends.
+    #[serde(default = "yes")]
+    pub watch_abor: bool,
+    /// Reply when the stall timeout fires (`close: true` to end the session). Absent:
+    /// `aborted`.
+    #[serde(default)]
+    pub stall_reply: Option<Reply>,
 }
 
 /// `FEAT`.
@@ -948,6 +1184,31 @@ pub struct StatReplies {
     /// `STAT` of a missing path. Absent: first and last lines only.
     #[serde(default)]
     pub not_found: Option<Reply>,
+    /// `STAT <path>` lists as with `-a`.
+    #[serde(default)]
+    pub path_all: bool,
+    /// Words for `{type_word}`, `{control_word}` and `{data_word}`. Absent: they render
+    /// empty.
+    #[serde(default)]
+    pub words: Option<StatWords>,
+}
+
+/// Session-state words of the `STAT` reply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatWords {
+    /// `{type_word}` in TYPE A.
+    pub ascii: String,
+    /// `{type_word}` in TYPE I.
+    pub binary: String,
+    /// `{control_word}` on a plain control connection.
+    pub control_plain: String,
+    /// `{control_word}` under TLS.
+    pub control_tls: String,
+    /// `{data_word}` with clear data connections.
+    pub data_clear: String,
+    /// `{data_word}` with `PROT P`.
+    pub data_private: String,
 }
 
 /// `SITE`.
@@ -960,6 +1221,22 @@ pub struct SiteReplies {
     pub unknown: Reply,
     /// `SITE` without argument.
     pub missing_arg: Reply,
+    /// `SITE UMASK`. Absent: an ordinary entry of `commands` (or unknown).
+    #[serde(default)]
+    pub umask: Option<UmaskRules>,
+}
+
+/// `SITE UMASK [octal]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UmaskRules {
+    /// Value at session start.
+    pub initial: u32,
+    /// Reply without argument (`{umask}`).
+    pub show: Reply,
+    /// Reply after setting (`{umask}`): the leading octal digits of the argument (0 if none),
+    /// masked with 0777.
+    pub set: Reply,
 }
 
 /// A command that succeeds or fails.
@@ -1019,6 +1296,10 @@ pub struct RestReplies {
     pub ok: Reply,
     /// Not a non-negative number.
     pub bad: Reply,
+    /// An argument that is absent, not all digits, or longer than this many digits is taken
+    /// as 0 and accepted, instead of getting `bad`. Absent: strict parsing.
+    #[serde(default)]
+    pub lenient_max_digits: Option<u32>,
 }
 
 /// `TYPE`.
@@ -1056,6 +1337,9 @@ pub struct AborReplies {
     pub aborted: Reply,
     /// Second reply when a transfer was aborted (226).
     pub success: Reply,
+    /// `ABOR` with no transfer keeps a pending `PASV`/`PORT` setup.
+    #[serde(default)]
+    pub idle_keeps_data: bool,
 }
 
 /// `OPTS`.
@@ -1069,6 +1353,10 @@ pub struct OptsReplies {
     pub utf8_off: Option<Reply>,
     /// Anything else (and `OPTS MLST` when MLST is absent).
     pub unknown: Reply,
+    /// Only `UTF8 ON` (any case, one space) is `utf8_on`; `UTF8`, `UTF-8 ON` and other
+    /// spellings are `unknown`.
+    #[serde(default)]
+    pub utf8_exact: bool,
 }
 
 /// Per-command replies. An absent block means "not implemented".
@@ -1279,17 +1567,29 @@ impl FtpPersona {
         if let Some(v) = t.login_secs {
             check_range("timeouts.login_secs", v, 1, 86_400)?;
         }
+        check_range(
+            "timeouts.close_release_us",
+            t.close_release_us,
+            0,
+            10_000_000,
+        )?;
         check_range("greeting.delay_ms", self.greeting.delay_ms, 0, 600_000)?;
-        let d = &self.login.check_delay;
-        if d.min_ms > d.max_ms || d.max_ms > 600_000 {
-            return Err(perr(
-                "login.check_delay",
-                "min_ms must not exceed max_ms, max_ms at most 600000",
-            ));
-        }
+        self.login.check_delay.check("login.check_delay")?;
 
         for (i, v) in self.pre_login.allowed.iter().enumerate() {
             check_verb(&format!("pre_login.allowed[{i}]"), v)?;
+        }
+        for (i, v) in self.pre_login.plain_only.iter().enumerate() {
+            check_verb(&format!("pre_login.plain_only[{i}]"), v)?;
+        }
+        if let Some(m) = self.pre_login.max_rejections {
+            check_range("pre_login.max_rejections", u64::from(m), 1, 1 << 16)?;
+        }
+        if let Some(d) = &self.login.failed_delay {
+            d.check("login.failed_delay")?;
+        }
+        for verb in self.gated_commands.keys() {
+            check_verb(&format!("gated_commands.{verb}"), verb)?;
         }
         for (alias, target) in &self.aliases {
             check_verb(&format!("aliases.{alias}"), alias)?;
@@ -1312,7 +1612,7 @@ impl FtpPersona {
             if tls.mechanisms.is_empty() {
                 return Err(perr("tls.mechanisms", "at least one mechanism"));
             }
-            for m in &tls.mechanisms {
+            for m in tls.mechanisms.iter().chain(&tls.private_mechanisms) {
                 check_verb("tls.mechanisms", m)?;
             }
         }
@@ -1344,6 +1644,21 @@ impl FtpPersona {
         if li.dir_size_text.contains(['\r', '\n']) || li.link_arrow.contains(['\r', '\n']) {
             return Err(perr("listing", "texts must not contain CR or LF"));
         }
+        if let Some(f) = &li.honoured_flags
+            && let Some(c) = f.chars().find(|c| !"aAdrtFl".contains(*c))
+        {
+            return Err(perr(
+                "listing.honoured_flags",
+                format!("unknown flag {c:?} (a, A, d, r, t, F, l)"),
+            ));
+        }
+        if let Some(c) = &li.classify
+            && [&c.long_dir, &c.long_symlink, &c.name_dir, &c.name_symlink]
+                .iter()
+                .any(|m| m.contains(['\r', '\n']))
+        {
+            return Err(perr("listing.classify", "marks must not contain CR or LF"));
+        }
         if let Some(stat) = &self.commands.stat {
             check_range(
                 "commands.stat.path_code",
@@ -1354,6 +1669,39 @@ impl FtpPersona {
             if stat.path_line_prefix.contains(['\r', '\n']) {
                 return Err(perr("commands.stat.path_line_prefix", "contains CR or LF"));
             }
+            if let Some(w) = &stat.words
+                && [
+                    &w.ascii,
+                    &w.binary,
+                    &w.control_plain,
+                    &w.control_tls,
+                    &w.data_clear,
+                    &w.data_private,
+                ]
+                .iter()
+                .any(|m| m.contains(['\r', '\n']))
+            {
+                return Err(perr(
+                    "commands.stat.words",
+                    "words must not contain CR or LF",
+                ));
+            }
+        }
+        if let Some(u) = self.commands.site.as_ref().and_then(|s| s.umask.as_ref()) {
+            check_range(
+                "commands.site.umask.initial",
+                u64::from(u.initial),
+                0,
+                0o777,
+            )?;
+        }
+        if let Some(d) = self
+            .commands
+            .rest
+            .as_ref()
+            .and_then(|r| r.lenient_max_digits)
+        {
+            check_range("commands.rest.lenient_max_digits", u64::from(d), 1, 19)?;
         }
         if let Some(m) = &self.commands.mdtm {
             check_time_format(&m.format).map_err(|e| perr("commands.mdtm.format", e))?;
@@ -1452,6 +1800,7 @@ impl FtpPersona {
         opt(f, "replies.shutdown", &r.shutdown);
         f("pre_login.reply", &self.pre_login.reply);
         opt(f, "pre_login.unknown", &self.pre_login.unknown);
+        opt(f, "pre_login.too_many", &self.pre_login.too_many);
         let l = &self.login;
         f("login.user_ok", &l.user_ok);
         f("login.logged_in", &l.logged_in);
@@ -1461,6 +1810,8 @@ impl FtpPersona {
         opt(f, "login.user_after_login", &l.user_after_login);
         opt(f, "login.limit_reply", &l.limit_reply);
         opt(f, "login.missing_home", &l.missing_home);
+        opt(f, "login.user_without_argument", &l.user_without_argument);
+        opt(f, "login.same_user_after_login", &l.same_user_after_login);
         if let Some(a) = &self.anonymous {
             f("anonymous.user_ok", &a.user_ok);
             f("anonymous.bad_password", &a.bad_password);
@@ -1486,8 +1837,14 @@ impl FtpPersona {
                 f(&format!("tls.{p}"), r);
             }
             opt(f, "tls.ccc", &t.ccc);
+            opt(f, "tls.auth_after_login", &t.auth_after_login);
+            opt(f, "tls.data_not_resumed", &t.data_not_resumed);
+            if let Some(r) = &t.refused_users {
+                f("tls.refused_users.reply", &r.reply);
+            }
         }
         opt(f, "listing.missing", &self.listing.missing);
+        opt(f, "listing.unreadable", &self.listing.unreadable);
         if let Some(m) = &self.mlst {
             f("mlst.not_found", &m.not_found);
             f("mlst.mlsd_not_dir", &m.mlsd_not_dir);
@@ -1503,6 +1860,7 @@ impl FtpPersona {
         f("passive.after_epsv_all", &p.after_epsv_all);
         f("passive.unavailable", &p.unavailable);
         f("passive.bad_peer", &p.bad_peer);
+        opt(f, "passive.epsv_bad_argument", &p.epsv_bad_argument);
         let a = &self.active;
         opt(f, "active.port", &a.port);
         opt(f, "active.eprt", &a.eprt);
@@ -1510,6 +1868,8 @@ impl FtpPersona {
         f("active.eprt_bad_protocol", &a.eprt_bad_protocol);
         opt(f, "active.refuse_foreign", &a.refuse_foreign);
         opt(f, "active.refuse_privileged", &a.refuse_privileged);
+        opt(f, "active.eprt_bad_syntax", &a.eprt_bad_syntax);
+        opt(f, "active.eprt_refused", &a.eprt_refused);
         let t = &self.transfer;
         tr(f, "transfer.list", &t.list);
         if let Some(n) = &t.nlst {
@@ -1529,6 +1889,7 @@ impl FtpPersona {
         f("transfer.not_found", &t.not_found);
         opt(f, "transfer.is_directory", &t.is_directory);
         f("transfer.upload_denied", &t.upload_denied);
+        opt(f, "transfer.stall_reply", &t.stall_reply);
         if let OverCap::Abort { reply } = &t.over_cap {
             f("transfer.over_cap.reply", reply);
         }
@@ -1554,6 +1915,10 @@ impl FtpPersona {
             }
             f("commands.site.unknown", &x.unknown);
             f("commands.site.missing_arg", &x.missing_arg);
+            if let Some(u) = &x.umask {
+                f("commands.site.umask.show", &u.show);
+                f("commands.site.umask.set", &u.set);
+            }
         }
         opt(f, "commands.pwd", &c.pwd);
         okfail(f, "commands.cwd", &c.cwd);
@@ -1608,6 +1973,9 @@ impl FtpPersona {
         for (k, r) in &self.custom_commands {
             f(&format!("custom_commands.{k}"), r);
         }
+        for (k, r) in &self.gated_commands {
+            f(&format!("gated_commands.{k}"), r);
+        }
     }
 }
 
@@ -1631,4 +1999,52 @@ fn check_verb(path: &str, v: &str) -> Result<(), PersonaError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod delay_tests {
+    use super::DelayRange;
+
+    proptest::proptest! {
+        #[test]
+        fn picks_stay_in_range(
+            min in 0u64..10_000,
+            span in 0u64..10_000,
+            draws in 0u32..=DelayRange::MAX_DRAWS,
+            seed: u64,
+        ) {
+            let env = rsh_base::TestEnv::new(0, seed);
+            let d = DelayRange { min_ms: min, max_ms: min + span, draws };
+            for _ in 0..8 {
+                let ms = u64::try_from(d.pick(&env).as_millis()).unwrap();
+                proptest::prop_assert!(ms >= min && ms <= min + span);
+            }
+        }
+    }
+
+    #[test]
+    fn more_draws_concentrate() {
+        let env = rsh_base::TestEnv::new(0, 3);
+        let spread = |draws: u32| {
+            let d = DelayRange {
+                min_ms: 0,
+                max_ms: 1000,
+                draws,
+            };
+            let mut v: Vec<u128> = (0..2000).map(|_| d.pick(&env).as_millis()).collect();
+            v.sort_unstable();
+            v[1900] - v[100]
+        };
+        assert!(spread(3) < spread(1) * 3 / 4);
+    }
+
+    #[test]
+    fn too_many_draws_rejected() {
+        let d = DelayRange {
+            min_ms: 0,
+            max_ms: 1,
+            draws: DelayRange::MAX_DRAWS + 1,
+        };
+        assert!(d.check("x").is_err());
+    }
 }

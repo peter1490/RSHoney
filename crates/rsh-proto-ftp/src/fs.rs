@@ -138,6 +138,12 @@ pub trait FtpFileSystem: Send + Sync + 'static {
         dir: &'a FtpPath,
         max: usize,
     ) -> BoxFuture<'a, Result<Vec<DirEntry>, FsError>>;
+    /// The names of `dir` in the order `readdir` returns them, `.` and `..` included, when
+    /// the filesystem keeps one. Default: none (ties in time-sorted listings then follow
+    /// [`FtpFileSystem::list`]'s order, `.` and `..` last).
+    fn directory_order<'a>(&'a self, _dir: &'a FtpPath) -> BoxFuture<'a, Option<Vec<Vec<u8>>>> {
+        Box::pin(ready(None))
+    }
     /// Up to `len` bytes of the file `path` from `offset` (empty at or past the end).
     fn read<'a>(
         &'a self,
@@ -207,6 +213,7 @@ pub struct MemoryFs {
     nodes: BTreeMap<FtpPath, Node>,
     children: BTreeMap<FtpPath, BTreeSet<Vec<u8>>>,
     case_insensitive: bool,
+    orders: BTreeMap<FtpPath, Vec<Vec<u8>>>,
 }
 
 /// Defaults applied to seeded entries.
@@ -305,7 +312,8 @@ pub struct SeedEntry {
     /// Hexadecimal content of a file.
     #[serde(default)]
     pub content_hex: Option<String>,
-    /// Size of a synthetic file (content generated from `pattern`, default zero bytes).
+    /// Size of a synthetic file (content generated from `pattern`, default zero bytes), or
+    /// the size a directory reports (default 4096).
     #[serde(default)]
     pub size: Option<u64>,
     /// Pattern of a synthetic file.
@@ -335,6 +343,10 @@ pub struct SeedEntry {
     /// Overrides the link count (default 1 for files, 2 + subdirectories for directories).
     #[serde(default)]
     pub nlink: Option<u32>,
+    /// Directories: the names `readdir` returns, in its order, `.` and `..` included, for
+    /// listings that keep it (`ls -t` ties). Names left out follow, by name.
+    #[serde(default)]
+    pub order: Option<Vec<String>>,
 }
 
 /// A seeded tree, as YAML or JSON.
@@ -369,9 +381,6 @@ impl MemoryFs {
         let mut fs = MemoryFs::new(seed.case_insensitive, base.clone());
         for e in &seed.entries {
             let path = FtpPath::parse(&e.path);
-            if path.is_root() {
-                return Err(format!("entry {:?}: cannot redefine /", e.path));
-            }
             let mut meta = base.clone();
             if let Some(m) = &e.mode {
                 meta.mode = m.bits()?;
@@ -394,7 +403,12 @@ impl MemoryFs {
                 meta.mtime = t.secs()?;
             }
             let content = match e.kind {
-                SeedKind::Dir => None,
+                SeedKind::Dir => {
+                    if let Some(size) = e.size {
+                        meta.size = size;
+                    }
+                    None
+                }
                 SeedKind::Symlink => {
                     let t = e
                         .target
@@ -445,6 +459,27 @@ impl MemoryFs {
             if let Some(n) = e.nlink {
                 meta.nlink = n;
             }
+            if let Some(order) = &e.order {
+                if e.kind != SeedKind::Dir {
+                    return Err(format!(
+                        "entry {:?}: only directories have an order",
+                        e.path
+                    ));
+                }
+                let key = fs.key(&path);
+                fs.orders
+                    .insert(key, order.iter().map(|n| n.as_bytes().to_vec()).collect());
+            }
+            if path.is_root() {
+                // An entry for `/` sets the root's own metadata.
+                if e.kind != SeedKind::Dir {
+                    return Err(format!("entry {:?}: / must be a directory", e.path));
+                }
+                if let Some(root) = fs.nodes.get_mut(&FtpPath::root()) {
+                    root.meta = meta;
+                }
+                continue;
+            }
             fs.insert(&path, meta, content, &base)?;
         }
         fs.fix_dir_links(
@@ -477,6 +512,7 @@ impl MemoryFs {
             nodes,
             children,
             case_insensitive,
+            orders: BTreeMap::new(),
         }
     }
 
@@ -667,6 +703,14 @@ impl MemoryFs {
 }
 
 impl FtpFileSystem for MemoryFs {
+    fn directory_order<'a>(&'a self, dir: &'a FtpPath) -> BoxFuture<'a, Option<Vec<Vec<u8>>>> {
+        let order = self
+            .lookup(dir)
+            .ok()
+            .and_then(|(key, _)| self.orders.get(&key).cloned());
+        Box::pin(ready(order))
+    }
+
     fn stat<'a>(&'a self, path: &'a FtpPath) -> BoxFuture<'a, Result<FileMeta, FsError>> {
         Box::pin(ready(self.lookup(path).map(|(_, n)| n.meta.clone())))
     }
@@ -911,6 +955,15 @@ impl OverlayFs {
 }
 
 impl FtpFileSystem for OverlayFs {
+    fn directory_order<'a>(&'a self, dir: &'a FtpPath) -> BoxFuture<'a, Option<Vec<Vec<u8>>>> {
+        Box::pin(async move {
+            if self.overlay_only(dir) {
+                return None;
+            }
+            self.base.directory_order(dir).await
+        })
+    }
+
     fn stat<'a>(&'a self, path: &'a FtpPath) -> BoxFuture<'a, Result<FileMeta, FsError>> {
         Box::pin(self.stat_inner(path))
     }
