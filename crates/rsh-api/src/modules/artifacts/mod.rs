@@ -19,7 +19,6 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http::StatusCode;
 use rsh_base::BoxFuture;
-use rsh_core::ids::{Id, IdKind};
 use rsh_core::ports::ObjectStore;
 use rsh_core::ports::memory::{MemoryObjectStore, ObjectStoreLimits};
 use rsh_core::{Sha256Digest, Timestamp};
@@ -37,7 +36,7 @@ use crate::etag::{IfMatch, etag};
 use crate::ids::ArchiveJobId;
 use crate::list::export::ListSource;
 use crate::list::{FieldSet, Filter, ListQuery, ListSpec, NoParams, PageOut, SortSpec};
-use crate::store::{MemoryRepository, Repository, Versioned};
+use crate::store::{Repository, Versioned};
 pub use model::{
     AnalysisLayer, ArchiveBuilder, ArchiveEncryption, ArchiveEntry, ArchiveError, ArchiveSpec,
     ArrivalKind, Artifact, ArtifactAnalysis, ArtifactCapability, ArtifactCatalog,
@@ -66,17 +65,7 @@ pub const MAX_PAGE_HISTORY: usize = 20;
 /// Indicators sent in one CTI bundle.
 pub const MAX_SHARED_INDICATORS: usize = 5000;
 
-/// Marker of artifact-share identifiers (`ash_`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ArtifactShareKind {}
-
-impl IdKind for ArtifactShareKind {
-    const PREFIX: &'static str = "ash";
-    const NAME: &'static str = "ArtifactShare";
-}
-
-/// Identifier of an artifact share (`ash_`).
-pub type ArtifactShareId = Id<ArtifactShareKind>;
+pub use crate::ids::ArtifactShareId;
 
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
@@ -84,12 +73,8 @@ pub fn register(r: &mut Registrar) {
     r.port(|| Arc::new(MemoryArtifactCatalog::default()) as Arc<dyn ArtifactCatalog>);
     r.port(|| Arc::new(MemorySampleVault::default()) as Arc<dyn SampleVault>);
     r.port(|| Arc::new(DevArchiveBuilder::new(env, MAX_ARCHIVE_BYTES)) as Arc<dyn ArchiveBuilder>);
-    r.port(|| {
-        Arc::new(MemoryRepository::<ArchiveJob>::new(100_000)) as Arc<dyn Repository<ArchiveJob>>
-    });
-    r.port(|| {
-        Arc::new(MemoryRepository::<ShareRecord>::new(100_000)) as Arc<dyn Repository<ShareRecord>>
-    });
+    r.repository::<ArchiveJob>("archive_job", 100_000);
+    r.repository::<ShareRecord>("share_record", 100_000);
     r.port(|| Arc::new(DisabledCtiSink) as Arc<dyn CtiSink>);
     r.port(|| Arc::new(ShareSettings::default()));
     r.port(|| {
@@ -259,8 +244,9 @@ pub struct ShareRecord {
     pub remote_reference: String,
 }
 
-/// The artifact page.
+/// The artifact page (schema `ArtifactWithAnalysis`: `ArtifactPage` is the list page).
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ArtifactWithAnalysis")]
 pub struct ArtifactPage {
     /// The artifact.
     #[serde(flatten)]

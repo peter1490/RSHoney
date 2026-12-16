@@ -218,7 +218,7 @@ pub fn register(r: &mut Registrar) {
         .stream(),
         stream,
     );
-    r.port(|| crate::modules::shared::memory_repo::<pins::Pin>(100_000));
+    r.resource_repository::<pins::Pin>(100_000);
     r.port(|| Arc::new(pins::MemoryPinNotifier::default()) as Arc<dyn pins::PinNotifier>);
     crate::modules::shared::crud::<pins::Pin, pins::Pin>(
         r,

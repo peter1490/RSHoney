@@ -1,0 +1,98 @@
+//! The integration tests, in one binary (`cargo test --test it`; one file's tests:
+//! `cargo test --test it mod_actors::`).
+//!
+//! Every suite runs twice: at the top level on the in-memory ports, and under `store::` on the
+//! `rsh-store` adapters (state, events and object stores on `rsh-store`'s in-memory doubles;
+//! the audit chain verified by the store at the end of every test). The backend is chosen by
+//! the copy of the harness a suite sees: `store::common` is the same file instantiated under
+//! `store::` (see `common::store_backend`). The contract checks and the property tests of the
+//! parsers do not depend on the backend and run once. `store::adapters` and `store::docker`
+//! hold what only the adapters do (Docker tests skip without Docker or a local image).
+
+// Each suite file is compiled twice on purpose, once per backend (see above).
+#![allow(clippy::duplicate_mod)]
+
+mod admin;
+mod auth;
+mod common;
+mod contract;
+mod detection;
+mod fleet;
+mod limits;
+mod matrix;
+mod mod_actors;
+mod mod_admin;
+mod mod_artifacts;
+mod mod_cases;
+mod mod_credentials;
+mod mod_detection;
+mod mod_exploits;
+mod mod_fleet;
+mod mod_honeytokens;
+mod mod_live;
+mod mod_overview;
+mod mod_profiles;
+mod mod_reports;
+mod mod_sessions;
+mod mod_sharing;
+mod mod_world;
+mod props;
+mod sessions;
+mod smoke;
+
+/// The same suites on the `rsh-store` adapters.
+mod store {
+    #[path = "../admin.rs"]
+    mod admin;
+    #[path = "../auth.rs"]
+    mod auth;
+    #[path = "../common/mod.rs"]
+    mod common;
+    #[path = "../detection.rs"]
+    mod detection;
+    #[path = "../fleet.rs"]
+    mod fleet;
+    #[path = "../limits.rs"]
+    mod limits;
+    #[path = "../matrix.rs"]
+    mod matrix;
+    #[path = "../mod_actors.rs"]
+    mod mod_actors;
+    #[path = "../mod_admin.rs"]
+    mod mod_admin;
+    #[path = "../mod_artifacts.rs"]
+    mod mod_artifacts;
+    #[path = "../mod_cases.rs"]
+    mod mod_cases;
+    #[path = "../mod_credentials.rs"]
+    mod mod_credentials;
+    #[path = "../mod_detection.rs"]
+    mod mod_detection;
+    #[path = "../mod_exploits.rs"]
+    mod mod_exploits;
+    #[path = "../mod_fleet.rs"]
+    mod mod_fleet;
+    #[path = "../mod_honeytokens.rs"]
+    mod mod_honeytokens;
+    #[path = "../mod_live.rs"]
+    mod mod_live;
+    #[path = "../mod_overview.rs"]
+    mod mod_overview;
+    #[path = "../mod_profiles.rs"]
+    mod mod_profiles;
+    #[path = "../mod_reports.rs"]
+    mod mod_reports;
+    #[path = "../mod_sessions.rs"]
+    mod mod_sessions;
+    #[path = "../mod_sharing.rs"]
+    mod mod_sharing;
+    #[path = "../mod_world.rs"]
+    mod mod_world;
+    #[path = "../sessions.rs"]
+    mod sessions;
+    #[path = "../smoke.rs"]
+    mod smoke;
+
+    mod adapters;
+    mod docker;
+}

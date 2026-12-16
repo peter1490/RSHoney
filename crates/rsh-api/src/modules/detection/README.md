@@ -52,4 +52,4 @@ Sigma field names are the RSHoney event schema's (`url.original`, `user_agent.or
 - Draft tests in memory cannot see bodies or files (YARA, `http.request_body`): they never pass
   until the lab tester implements the port.
 - Jobs complete synchronously in memory; the `Pending` path is typed but untested.
-- `DetectionJob` reuses `ContentJobId` (`cjb_`); a `djb_` kind would need `ids.rs`.
+- `DetectionJob` identifiers are `DetectionJobId` (`djb_`, in `src/ids.rs`).

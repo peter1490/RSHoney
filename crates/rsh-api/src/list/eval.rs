@@ -9,7 +9,7 @@ use std::net::IpAddr;
 
 use serde_json::Value;
 
-use crate::list::fields::{FieldSet, FieldType};
+use crate::list::fields::{FieldDef, FieldSet, FieldType};
 use crate::list::filter::{Filter, Predicate, parse_date};
 use crate::list::{CursorPos, ListQuery, SortSpec};
 
@@ -172,6 +172,34 @@ impl SortValue {
         Self::from_json(v, ty)
     }
 
+    /// The sort value of `field` in a row: enumerations sort in their declared order (for
+    /// severities, `informational < low < … < critical`), not alphabetically.
+    pub fn of_field(row: &Value, field: &FieldDef) -> Self {
+        let Some(v) = values_at(row, &field.pointer).into_iter().next() else {
+            return SortValue::Missing;
+        };
+        Self::from_json_field(v, field)
+    }
+
+    /// Interprets a JSON scalar (from a row or a cursor) as a value of `field`.
+    pub fn from_json_field(v: &Value, field: &FieldDef) -> Self {
+        let Some(values) = &field.values else {
+            return Self::from_json(v, field.ty);
+        };
+        match v {
+            // A cursor holds the position.
+            Value::Number(n) => n.as_f64().map(SortValue::Num).unwrap_or(SortValue::Missing),
+            Value::String(s) => {
+                let pos = values
+                    .iter()
+                    .position(|x| x.eq_ignore_ascii_case(s))
+                    .unwrap_or(values.len());
+                SortValue::Num(f64::from(u32::try_from(pos).unwrap_or(u32::MAX)))
+            }
+            _ => SortValue::Missing,
+        }
+    }
+
     /// Interprets a JSON scalar (from a row or a cursor) as `ty`.
     pub fn from_json(v: &Value, ty: FieldType) -> Self {
         match ty {
@@ -252,7 +280,7 @@ pub fn sort_key(
         .keys
         .iter()
         .map(|k| match set.at(k.field) {
-            Some(f) => SortValue::of(row, &f.pointer, f.ty),
+            Some(f) => SortValue::of_field(row, f),
             None => SortValue::Missing,
         })
         .collect();
@@ -286,7 +314,7 @@ pub fn cursor_key(pos: &CursorPos, set: &FieldSet, sort: &SortSpec) -> (Vec<Sort
         .iter()
         .enumerate()
         .map(|(i, k)| match (set.at(k.field), pos.keys.get(i)) {
-            (Some(f), Some(v)) if !v.is_null() => SortValue::from_json(v, f.ty),
+            (Some(f), Some(v)) if !v.is_null() => SortValue::from_json_field(v, f),
             _ => SortValue::Missing,
         })
         .collect();
@@ -384,6 +412,60 @@ mod tests {
             "2001:db8::".parse().unwrap(),
             32
         ));
+    }
+
+    #[test]
+    fn enumerations_sort_in_declared_order() {
+        let set = FieldSet::builder("/id")
+            .keyword("id", "/id", "Id.")
+            .enumeration(
+                "severity",
+                "/severity",
+                "Severity.",
+                ["informational", "low", "medium", "high", "critical"],
+            )
+            .sortable()
+            .build();
+        let sort = SortSpec::parse("-severity", &set).unwrap();
+        let rows: Vec<(String, Value)> = ["low", "critical", "informational", "high", "medium"]
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                (
+                    format!("r{i}"),
+                    json!({"id": format!("r{i}"), "severity": s}),
+                )
+            })
+            .collect();
+        let mut keyed: Vec<_> = rows
+            .iter()
+            .map(|(id, row)| (sort_key(row, &set, &sort, id), row["severity"].clone()))
+            .collect();
+        keyed.sort_by(|a, b| compare_keys(&a.0, &b.0, &sort));
+        let order: Vec<&str> = keyed.iter().filter_map(|(_, s)| s.as_str()).collect();
+        // Alphabetical would put `medium` before `low` and `critical` last.
+        assert_eq!(
+            order,
+            ["critical", "high", "medium", "low", "informational"]
+        );
+        // A cursor carries the position; an unknown value goes after the known ones.
+        let f = set.at(1).unwrap();
+        assert_eq!(
+            SortValue::from_json_field(&json!(4), f),
+            SortValue::Num(4.0)
+        );
+        assert_eq!(
+            SortValue::from_json_field(&json!("HIGH"), f),
+            SortValue::Num(3.0)
+        );
+        assert_eq!(
+            SortValue::from_json_field(&json!("bogus"), f),
+            SortValue::Num(5.0)
+        );
+        assert_eq!(
+            SortValue::from_json_field(&json!(true), f),
+            SortValue::Missing
+        );
     }
 
     #[test]

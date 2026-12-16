@@ -36,7 +36,7 @@ use crate::modules::sessions::model::SessionStore;
 use crate::modules::shared::repo_source;
 use crate::modules::sharing::check_text;
 use crate::modules::sharing::opsec::OpsecInventory;
-use crate::store::{MemoryRepository, Repository, StoreError, Versioned};
+use crate::store::{Repository, StoreError, Versioned};
 use model::*;
 use ports::{
     CaseToolSync, EvidenceItem, EvidenceJob, EvidencePackager, EvidenceRequest, MemoryCaseTool,
@@ -52,13 +52,34 @@ pub const MODULE: ModuleInfo = ModuleInfo {
     status: ModuleStatus::Complete,
 };
 
-/// Which cases exist (the case module or the external case tool).
+/// A case another module opens (a session action): it starts `open`, with its first item
+/// attached and `opened` and `item_added` on its timeline. The caller validates the text and
+/// audits the change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenCase {
+    /// Identifier chosen by the caller (named in its audit record).
+    pub id: CaseId,
+    /// Title (1–300 characters).
+    pub title: String,
+    /// Description.
+    pub description: Option<String>,
+    /// First item: kind and referenced object.
+    pub item: Option<(CaseItemKind, String)>,
+    /// Who opens it.
+    pub by: String,
+    /// When.
+    pub at: Timestamp,
+}
+
+/// Which cases exist, and opening one (the case module or the external case tool).
 pub trait CaseDirectory: Send + Sync + 'static {
     /// Whether `id` names an open case.
     fn exists(&self, id: CaseId) -> BoxFuture<'_, Result<bool, String>>;
+    /// Opens a case; returns its identifier.
+    fn create(&self, case: OpenCase) -> BoxFuture<'_, Result<CaseId, String>>;
 }
 
-/// In-memory [`CaseDirectory`].
+/// In-memory [`CaseDirectory`] (bounded).
 #[derive(Default)]
 pub struct MemoryCaseDirectory {
     /// Known cases.
@@ -69,18 +90,29 @@ impl CaseDirectory for MemoryCaseDirectory {
     fn exists(&self, id: CaseId) -> BoxFuture<'_, Result<bool, String>> {
         Box::pin(async move { Ok(self.cases.read().contains(&id)) })
     }
+    fn create(&self, case: OpenCase) -> BoxFuture<'_, Result<CaseId, String>> {
+        Box::pin(async move {
+            let mut c = self.cases.write();
+            if c.len() >= 100_000 {
+                return Err("case directory full".into());
+            }
+            c.insert(case.id);
+            Ok(case.id)
+        })
+    }
 }
 
 /// [`CaseDirectory`] over the case repository (the default): a case exists while it is not
 /// closed.
 pub struct RepoCaseDirectory {
     repo: Arc<dyn Repository<Case>>,
+    env: Arc<dyn rsh_base::Env>,
 }
 
 impl RepoCaseDirectory {
-    /// A directory over `repo`.
-    pub fn new(repo: Arc<dyn Repository<Case>>) -> Self {
-        Self { repo }
+    /// A directory over `repo` (`env` names the items it attaches).
+    pub fn new(repo: Arc<dyn Repository<Case>>, env: Arc<dyn rsh_base::Env>) -> Self {
+        Self { repo, env }
     }
 }
 
@@ -93,6 +125,59 @@ impl CaseDirectory for RepoCaseDirectory {
                 Ok(None) => Ok(false),
                 Err(e) => Err(e.to_string()),
             }
+        })
+    }
+    fn create(&self, case: OpenCase) -> BoxFuture<'_, Result<CaseId, String>> {
+        Box::pin(async move {
+            let title = case.title.trim();
+            let n = title.chars().count();
+            if n == 0 || n > 300 || title.chars().any(char::is_control) {
+                return Err("a case title has 1 to 300 characters".into());
+            }
+            let mut c = Case {
+                id: case.id,
+                title: title.to_owned(),
+                description: case
+                    .description
+                    .map(|d| crate::error::clip(d.trim(), 20_000)),
+                status: CaseStatus::Open,
+                severity: None,
+                assignee: None,
+                tags: BTreeSet::new(),
+                items: Vec::new(),
+                timeline: Vec::new(),
+                timeline_truncated: false,
+                external: None,
+                resolution: None,
+                closed_at: None,
+                created_by: case.by.clone(),
+                created_at: case.at,
+                updated_by: case.by.clone(),
+                updated_at: case.at,
+            };
+            c.record(case.at, &case.by, "opened", None);
+            if let Some((kind, ref_id)) = case.item {
+                c.items.push(CaseItem {
+                    id: CaseItemId::generate(self.env.as_ref()),
+                    kind,
+                    ref_id: Some(ref_id.clone()),
+                    note_id: None,
+                    text: None,
+                    added_by: case.by.clone(),
+                    added_at: case.at,
+                });
+                c.record(
+                    case.at,
+                    &case.by,
+                    "item_added",
+                    Some(format!("{} {ref_id}", kind.as_str())),
+                );
+            }
+            self.repo
+                .insert(&case.id.to_string(), c)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(case.id)
         })
     }
 }
@@ -207,12 +292,10 @@ pub struct SyncResult {
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
     let cases =
-        r.port(|| Arc::new(MemoryRepository::<Case>::new(100_000)) as Arc<dyn Repository<Case>>);
-    r.port(|| Arc::new(RepoCaseDirectory::new(cases)) as Arc<dyn CaseDirectory>);
-    r.port(|| {
-        Arc::new(MemoryRepository::<EvidenceExport>::new(100_000))
-            as Arc<dyn Repository<EvidenceExport>>
-    });
+        r.repository::<Case>("case", 100_000);
+    let env = r.env();
+    r.port(|| Arc::new(RepoCaseDirectory::new(cases, env)) as Arc<dyn CaseDirectory>);
+    r.repository::<EvidenceExport>("evidence_export", 100_000);
     r.port(|| Arc::new(MemoryCaseTool::default()) as Arc<dyn CaseToolSync>);
     r.port(|| Arc::new(MemoryEvidencePackager::default()) as Arc<dyn EvidencePackager>);
 
@@ -445,7 +528,7 @@ async fn create_case(ctx: Ctx, ApiJson(body): ApiJson<NewCase>) -> Result<Respon
     };
     case.record(now, &by, "opened", None);
     let key = case.id.to_string();
-    ctx.audit(AuditEvent::object("case", &key).after(&head(&case)))
+    ctx.audit_write(AuditEvent::object("case", &key).after(&head(&case)))
         .await?;
     let v = CaseView::of(repo(&ctx)?.insert(&key, case).await?);
     Ok(tagged(StatusCode::CREATED, &v.etag.clone(), &v))
@@ -560,7 +643,7 @@ async fn update_case(
     if !apply_update(&mut next, body, ctx.now(), &ctx.principal().id)? {
         return Err(ApiError::invalid_field("body", "nothing to change"));
     }
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("case", &key)
             .before(&head(&cur.value))
             .after(&head(&next)),
@@ -677,7 +760,7 @@ async fn add_item(
     };
     next.record(now, &by, "item_added", Some(detail));
     let key = id.to_string();
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("case", &key)
             .after(&item)
             .action("cases.item.add"),

@@ -35,10 +35,10 @@ use crate::etag::{IfMatch, RecordMeta, etag};
 use crate::ids::{KillSwitchId, NodeCredentialId};
 use crate::list::{FieldSet, ListSpec, NoParams};
 use crate::modules::shared::{
-    Resource, Stored, View, crud, delete_resource, get_resource, list_resources, load, memory_repo,
+    Resource, Stored, View, crud, delete_resource, get_resource, list_resources, load,
     repo_of, repo_source,
 };
-use crate::store::{MemoryRepository, Repository};
+use crate::store::{Repository, StoreError};
 use model::{
     KillSwitch, KillSwitchNotifier, LocalSigner, MemoryNotifier, ProfileVersion, Published, Signer,
     kill_switch_fields,
@@ -60,16 +60,14 @@ const DEPLOY: Access = Access::Permission(Permission::DeployInternal);
 
 /// Registers the routes, ports and approval executors.
 pub fn register(r: &mut Registrar) {
-    r.port(|| memory_repo::<Decoy>(100_000));
-    r.port(|| memory_repo::<Sensor>(10_000));
-    r.port(|| memory_repo::<FarmNode>(10_000));
-    r.port(|| memory_repo::<TwinPoolSpec>(1_000));
-    r.port(|| memory_repo::<Persona>(100_000));
-    r.port(|| memory_repo::<ProfileVersion>(100_000));
-    r.port(|| Arc::new(MemoryRepository::<Published>::new(16)) as Arc<dyn Repository<Published>>);
-    r.port(|| {
-        Arc::new(MemoryRepository::<KillSwitch>::new(100_000)) as Arc<dyn Repository<KillSwitch>>
-    });
+    r.resource_repository::<Decoy>(100_000);
+    r.resource_repository::<Sensor>(10_000);
+    r.resource_repository::<FarmNode>(10_000);
+    r.resource_repository::<TwinPoolSpec>(1_000);
+    r.resource_repository::<Persona>(100_000);
+    r.resource_repository::<ProfileVersion>(100_000);
+    r.repository::<Published>("published", 16);
+    r.repository::<KillSwitch>("kill_switch", 100_000);
     let env = r.env();
     r.port(|| Arc::new(LocalSigner::generate(env.as_ref())) as Arc<dyn Signer>);
     r.port(|| Arc::new(MemoryNotifier::default()) as Arc<dyn KillSwitchNotifier>);
@@ -197,7 +195,7 @@ pub fn register(r: &mut Registrar) {
             "List profile versions",
             "Register a profile version",
             "Get a profile version (`name@version`)",
-            "Change a profile version's channel or notes",
+            "Change a profile version's notes, or withdraw it",
             "Delete an unused profile version",
         ],
         Permission::Read,
@@ -207,10 +205,7 @@ pub fn register(r: &mut Registrar) {
     credential_routes(r);
     desired_state_routes(r);
     kill_switch_routes(r);
-    r.port(|| {
-        Arc::new(MemoryRepository::<templates::CampaignTemplate>::new(1_000))
-            as Arc<dyn Repository<templates::CampaignTemplate>>
-    });
+    r.repository::<templates::CampaignTemplate>("campaign_template", 1_000);
     r.port(|| Arc::new(health::MemoryTelemetry::default()) as Arc<dyn health::FleetTelemetry>);
     r.port(|| Arc::new(health::HealthPolicy::default()));
     r.add(
@@ -469,7 +464,7 @@ async fn create_decoy(ctx: Ctx, ApiJson(d): ApiJson<Decoy>) -> Result<Response, 
         spec: d,
         meta: RecordMeta::new(ctx.now(), &ctx.principal().id),
     };
-    ctx.audit(AuditEvent::object("decoy", &key).after(&stored))
+    ctx.audit_write(AuditEvent::object("decoy", &key).after(&stored))
         .await?;
     let v = repo.insert(&key, stored).await?;
     let out = View::of("decoy", &key, &v);
@@ -532,7 +527,7 @@ async fn replace_decoy(
         meta: cur.value.meta.clone(),
     };
     next.meta.touch(ctx.now(), &ctx.principal().id);
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("decoy", &key)
             .before(&cur.value)
             .after(&next),
@@ -587,7 +582,7 @@ async fn set_lifecycle(
     let mut next = cur.value.clone();
     next.spec.lifecycle = to;
     next.meta.touch(ctx.now(), &ctx.principal().id);
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("decoy", &key)
             .before(&cur.value)
             .after(&next)
@@ -681,6 +676,27 @@ pub struct IssuedNodeCredential {
     pub token: String,
     /// Expiry.
     pub expires_at: Timestamp,
+    /// The credential this one replaces (rotation).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<NodeCredentialId>,
+}
+
+/// Longest overlap of a rotated credential with its replacement.
+pub const MAX_ROTATION_OVERLAP: std::time::Duration = std::time::Duration::from_secs(7 * 86_400);
+/// Default overlap: time for the node to install the new token.
+pub const DEFAULT_ROTATION_OVERLAP: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Request to rotate a node credential.
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RotateNodeCredential {
+    /// Lifetime of the new credential in days (default and maximum from configuration).
+    #[serde(default)]
+    pub ttl_days: Option<u32>,
+    /// How long the old credential keeps working, in seconds (default 3600, at most 7 days;
+    /// 0 revokes it at once).
+    #[serde(default)]
+    pub overlap_seconds: Option<u64>,
 }
 
 /// A node credential as listed (never the secret).
@@ -702,6 +718,9 @@ pub struct NodeCredentialView {
     /// Revocation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<Timestamp>,
+    /// The credential that replaced this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<NodeCredentialId>,
     /// Entity tag.
     pub etag: String,
 }
@@ -725,10 +744,7 @@ fn credential_fields() -> &'static FieldSet {
 }
 
 fn credential_routes(r: &mut Registrar) {
-    r.port(|| {
-        Arc::new(MemoryRepository::<NodeCredentialRecord>::new(10_000))
-            as Arc<dyn Repository<NodeCredentialRecord>>
-    });
+    r.repository::<NodeCredentialRecord>("node_credential_record", 10_000);
     r.add(
         Op::post(
             "/api/v1/sensors/{id}/credentials",
@@ -774,6 +790,26 @@ fn credential_routes(r: &mut Registrar) {
         .no_content("Revoked."),
         revoke_credential,
     );
+    r.add(
+        Op::post(
+            "/api/v1/node-credentials/{id}/rotate",
+            "rotateNodeCredential",
+            DEPLOY,
+        )
+        .summary("Rotate a node credential: a new token for the same node (shown once)")
+        .describe(
+            "The old credential keeps working for `overlap_seconds` (default one hour, at most \
+             seven days; 0 revokes it at once) so the node can install the new token, then \
+             expires. A credential rotates once; a revoked or expired one cannot rotate. Nodes \
+             cannot rotate their own credential.",
+        )
+        .path_param::<NodeCredentialId>("id", "Credential identifier.")
+        .if_match()
+        .body::<RotateNodeCredential>()
+        .ok::<IssuedNodeCredential>(201, "The new credential, with its token.")
+        .error(ErrorCode::Conflict),
+        rotate_credential,
+    );
 }
 
 fn cred_view(id: &str, revision: u64, c: NodeCredentialRecord) -> NodeCredentialView {
@@ -786,13 +822,13 @@ fn cred_view(id: &str, revision: u64, c: NodeCredentialRecord) -> NodeCredential
         expires_at: c.expires_at,
         last_used_at: c.last_used_at,
         revoked_at: c.revoked_at,
+        replaced_by: c.replaced_by,
     }
 }
 
-async fn issue(ctx: &Ctx, node: NodeRef, body: NewNodeCredential) -> Result<Response, ApiError> {
+fn credential_ttl(ctx: &Ctx, ttl_days: Option<u32>) -> Result<std::time::Duration, ApiError> {
     let max = ctx.config().node_credential_max_lifetime;
-    let ttl = body
-        .ttl_days
+    let ttl = ttl_days
         .map(|d| std::time::Duration::from_secs(u64::from(d).saturating_mul(86_400)))
         .unwrap_or(max);
     if ttl.is_zero() || ttl > max {
@@ -801,20 +837,113 @@ async fn issue(ctx: &Ctx, node: NodeRef, body: NewNodeCredential) -> Result<Resp
             format!("1 to {} days", max.as_secs() / 86_400),
         ));
     }
-    let id = NodeCredentialId::generate(ctx.env());
+    Ok(ttl)
+}
+
+/// A new credential record for `node` and its secret.
+fn new_credential(
+    ctx: &Ctx,
+    node: NodeRef,
+    ttl: std::time::Duration,
+) -> Result<(NodeCredentialRecord, String), ApiError> {
     let secret = new_secret(ctx.env());
     let now = ctx.now();
     let rec = NodeCredentialRecord {
-        id,
-        node: node.clone(),
+        id: NodeCredentialId::generate(ctx.env()),
+        node,
         secret_sha256: hash_secret(&secret),
         created_at: now,
         created_by: ctx.principal().id.clone(),
         expires_at: now.checked_add(ttl).ok_or_else(ApiError::internal)?,
         last_used_at: None,
         revoked_at: None,
+        replaced_by: None,
     };
-    ctx.audit(
+    Ok((rec, secret))
+}
+
+async fn rotate_credential(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(id): ApiPath<NodeCredentialId>,
+    ApiJson(body): ApiJson<RotateNodeCredential>,
+) -> Result<Response, ApiError> {
+    let repo = ctx.port::<dyn Repository<NodeCredentialRecord>>()?;
+    let key = id.to_string();
+    let cur = repo
+        .get(&key)
+        .await?
+        .ok_or_else(|| ApiError::not_found("node credential"))?;
+    if_match.check(&etag("node_credential", &key, cur.revision))?;
+    let now = ctx.now();
+    let old = &cur.value;
+    if old.revoked_at.is_some() || now >= old.expires_at || old.replaced_by.is_some() {
+        return Err(ApiError::new(ErrorCode::Conflict).detail(
+            "only a live credential that was not rotated yet rotates; issue a new one",
+        ));
+    }
+    let overlap = body
+        .overlap_seconds
+        .map_or(DEFAULT_ROTATION_OVERLAP, std::time::Duration::from_secs);
+    if overlap > MAX_ROTATION_OVERLAP {
+        return Err(ApiError::invalid_field(
+            "overlap_seconds",
+            format!("0 to {}", MAX_ROTATION_OVERLAP.as_secs()),
+        ));
+    }
+    let ttl = credential_ttl(&ctx, body.ttl_days)?;
+    let (rec, secret) = new_credential(&ctx, old.node.clone(), ttl)?;
+    let new_id = rec.id;
+    let mut prev = old.clone();
+    prev.replaced_by = Some(new_id);
+    if overlap.is_zero() {
+        prev.revoked_at = Some(now);
+    } else {
+        let until = now.checked_add(overlap).ok_or_else(ApiError::internal)?;
+        prev.expires_at = prev.expires_at.min(until);
+    }
+    // The old credential first: of two concurrent rotations, one only gets past this point.
+    ctx.audit_write(
+        AuditEvent::object("node_credential", id)
+            .action("node_credential.supersede")
+            .detail(json!({
+                "node": prev.node.label(),
+                "replaced_by": new_id,
+                "expires_at": prev.expires_at,
+                "revoked": prev.revoked_at.is_some(),
+            })),
+    )
+    .await?;
+    match repo.update(&key, cur.revision, prev).await {
+        Ok(_) => {}
+        Err(StoreError::Conflict { .. }) => {
+            return Err(ApiError::new(ErrorCode::Conflict)
+                .detail("the credential changed meanwhile; read it again"));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    ctx.audit_write(
+        AuditEvent::object("node_credential", new_id)
+            .action("node_credential.rotate")
+            .detail(json!({"node": rec.node.label(), "replaces": id, "expires_at": rec.expires_at})),
+    )
+    .await?;
+    let out = IssuedNodeCredential {
+        id: new_id,
+        node: rec.node.clone(),
+        token: format_token(NODE_TOKEN_PREFIX, &new_id.to_string(), &secret),
+        expires_at: rec.expires_at,
+        replaces: Some(id),
+    };
+    repo.insert(&new_id.to_string(), rec).await?;
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+async fn issue(ctx: &Ctx, node: NodeRef, body: NewNodeCredential) -> Result<Response, ApiError> {
+    let ttl = credential_ttl(ctx, body.ttl_days)?;
+    let (rec, secret) = new_credential(ctx, node.clone(), ttl)?;
+    let id = rec.id;
+    ctx.audit_write(
         AuditEvent::object("node_credential", id)
             .detail(json!({"node": node.label(), "expires_at": rec.expires_at})),
     )
@@ -828,6 +957,7 @@ async fn issue(ctx: &Ctx, node: NodeRef, body: NewNodeCredential) -> Result<Resp
         node,
         token: format_token(NODE_TOKEN_PREFIX, &id.to_string(), &secret),
         expires_at,
+        replaces: None,
     };
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
@@ -873,7 +1003,7 @@ async fn revoke_credential(
     }
     let mut next = cur.value.clone();
     next.revoked_at = Some(ctx.now());
-    ctx.audit(AuditEvent::object("node_credential", id).detail(json!({"node": next.node.label()})))
+    ctx.audit_write(AuditEvent::object("node_credential", id).detail(json!({"node": next.node.label()})))
         .await?;
     repo.update(&key, cur.revision, next).await?;
     Ok(StatusCode::NO_CONTENT.into_response())

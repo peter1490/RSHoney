@@ -32,8 +32,8 @@ use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
 use crate::etag::{IfMatch, RecordMeta, etag};
 use crate::ids::{ContentJobId, WorldId};
 use crate::list::{ListSpec, NoParams};
-use crate::modules::shared::{Resource, Stored, View, list_resources, load, memory_repo, repo_of};
-use crate::store::{MemoryRepository, Repository, StoreError, Versioned};
+use crate::modules::shared::{Resource, Stored, View, list_resources, load, repo_of};
+use crate::store::{Repository, StoreError, Versioned};
 use check::Rules;
 use model::{
     ContentJob, ContentJobState, FactAccount, FactAddress, FactCertificate, FactContentRoot,
@@ -59,10 +59,8 @@ const SCAN: usize = 100_000;
 
 /// Registers the routes and ports.
 pub fn register(r: &mut Registrar) {
-    r.port(|| memory_repo::<WorldDefinition>(10_000));
-    r.port(|| {
-        Arc::new(MemoryRepository::<WorldCheck>::new(10_000)) as Arc<dyn Repository<WorldCheck>>
-    });
+    r.resource_repository::<WorldDefinition>(10_000);
+    r.repository::<WorldCheck>("world_check", 10_000);
     r.port(|| Arc::new(WorldPolicy::default()));
     r.port(|| Arc::new(RecordedChecker) as Arc<dyn WorldChecker>);
     r.port(|| Arc::new(MemoryContentQueue::default()) as Arc<dyn ContentQueue>);
@@ -379,7 +377,7 @@ async fn create_world(
         spec: def,
         meta: RecordMeta::new(ctx.now(), &ctx.principal().id),
     };
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("world", &key)
             .after(&stored)
             .detail(json!({"warnings": e.findings.len()})),
@@ -416,7 +414,7 @@ async fn replace_world(
         meta: cur.value.meta.clone(),
     };
     next.meta.touch(ctx.now(), &ctx.principal().id);
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("world", &key)
             .before(&cur.value)
             .after(&next),

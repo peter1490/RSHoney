@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 81ecd82e5c00e608b6129ced90033c66714bd294d8f46c2313ade56cc7a9650d # shrinks to sessions = [(0, [Ev { after_secs: 3600, ip: "203.0.113.1", port: 22, decoy: "dcy-edge-a", url: "/login", ua: "curl/8.5.0", vuln: None, stage: None, alert: None }])], sort = "-started_at"

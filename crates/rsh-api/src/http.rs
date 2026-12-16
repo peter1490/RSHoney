@@ -81,15 +81,20 @@ pub async fn edge(State(state): State<AppState>, req: Request, next: Next) -> Re
         ("x-content-type-options", "nosniff"),
         ("x-frame-options", "DENY"),
         ("referrer-policy", "no-referrer"),
-        (
-            "content-security-policy",
-            "default-src 'none'; frame-ancestors 'none'",
-        ),
         ("cross-origin-resource-policy", "same-origin"),
         ("cross-origin-opener-policy", "same-origin"),
         ("permissions-policy", "()"),
     ] {
         h.insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+    }
+    // A handler may set a stricter policy (downloads add `sandbox`); the default applies
+    // otherwise.
+    let csp = HeaderName::from_static("content-security-policy");
+    if !h.contains_key(&csp) {
+        h.insert(
+            csp,
+            HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
+        );
     }
     if !h.contains_key(CACHE_CONTROL) {
         h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));

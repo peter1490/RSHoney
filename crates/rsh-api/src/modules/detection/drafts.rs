@@ -22,7 +22,7 @@ use crate::app::{ApiJson, ApiPath, Ctx, ListReq, tagged};
 use crate::audit::AuditEvent;
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
 use crate::etag::{IfMatch, etag};
-use crate::ids::{ContentJobId, RuleDraftId};
+use crate::ids::{DetectionJobId, RuleDraftId};
 use crate::list::export::ListSource;
 use crate::list::{FieldSet, ListQuery, PageOut};
 use crate::macros::api_enum;
@@ -176,7 +176,7 @@ pub struct DraftSpec {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DraftTestRef {
     /// Job.
-    pub job: ContentJobId,
+    pub job: DetectionJobId,
     /// Definition revision tested.
     pub definition_revision: u64,
     /// State of the job when last seen.
@@ -190,7 +190,7 @@ pub struct DraftTestRef {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DraftExportRef {
     /// Job.
-    pub job: ContentJobId,
+    pub job: DetectionJobId,
     /// Definition revision exported.
     pub definition_revision: u64,
     /// SHA-256 of the exported text.
@@ -588,7 +588,7 @@ pub async fn create_draft(
         export: None,
     };
     rendered(&record)?;
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object(KIND, id)
             .after(&record)
             .action("draftRule"),
@@ -629,7 +629,7 @@ pub(super) async fn replace(
     next.updated_at = ctx.now();
     next.updated_by = ctx.principal().id.clone();
     rendered(&next)?;
-    ctx.audit(AuditEvent::object(KIND, id).before(&cur.value).after(&next))
+    ctx.audit_write(AuditEvent::object(KIND, id).before(&cur.value).after(&next))
         .await?;
     let v = view(
         repo(&ctx)?
@@ -646,7 +646,7 @@ pub(super) async fn delete(
 ) -> Result<Response, ApiError> {
     let cur = load(&ctx, id).await?;
     if_match.check(&etag(KIND, &id.to_string(), cur.revision))?;
-    ctx.audit(AuditEvent::object(KIND, id).before(&cur.value))
+    ctx.audit_write(AuditEvent::object(KIND, id).before(&cur.value))
         .await?;
     repo(&ctx)?.delete(&id.to_string(), cur.revision).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -707,7 +707,7 @@ pub(super) async fn test(
         },
         result,
     });
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object(KIND, id)
             .before(&cur.value)
             .after(&next)

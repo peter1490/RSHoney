@@ -34,10 +34,13 @@ r.add(
   matrix test compares the two tables.
 - **Audit.** It is inferred from the method: `GET` and `HEAD` are not audited, every other
   method is a write. Use `.audit_read()` for sensitive reads (clear text, evidence, the audit log) and
-  `.no_audit()` only for pure computations that store nothing. The handler must call
-  `ctx.audit(AuditEvent::object(kind, id).before(&old).after(&new)).await?` **before**
-  committing. If it forgets, the middleware answers `500 audit_missing`. If the audit log
-  fails, `?` turns that into `503 audit_unavailable` and nothing is written.
+  `.no_audit()` only for pure computations that store nothing. Before a repository write, call
+  `ctx.audit_write(AuditEvent::object(kind, id).before(&old).after(&new)).await?`: on the
+  state store the record commits in the same transaction as the next repository write (on a
+  non-transactional log it is written at once). Before an effect outside the state store (a
+  message sent, an external engine), call `ctx.audit(..)` (written immediately) or
+  `ctx.flush_audit()`. If the handler forgets, the middleware answers `500 audit_missing`; if
+  the audit log fails, the operation fails with `503 audit_unavailable`.
 - **Lists.** Use `.list::<Row, Extra>(ListSpec { fields, default_sort })` with a `FieldSet`
   whose pointers address the serialized row, then `ctx.list(req, source)` in the handler.
   Filtering, sorting, cursors, the field catalog and CSV/JSONL export come with it.
@@ -53,34 +56,43 @@ r.add(
   defaults with `ApiBuilder::with_port`. For plain revisioned records, use
   `Repository<V>` and the `crud::<R, _>()` helper in `modules/shared.rs` (implement
   `Resource`).
-- **Two-person changes.** Implement `ApprovalExecutor` for the change kind and register it
-  with `r.approval_executor(kind, Arc::new(..))`.
-  The `approvals` module runs the flow (request, approval by someone else, expiry, single
-  execution) and calls `prepare` and `execute`.
+- **Repositories.** `r.repository::<V>("collection", capacity)` returns the repository on the
+  configured backend (memory, or `rsh-store` documents); registering the same type twice
+  returns the same instance, so two modules can share one (sessions and cases share `case`;
+  sessions and sharing share `allow_entry`, `feed` and the publication engine).
+  `r.existing::<P>()` reads a port without creating it.
+- **Two-person changes.** Add (or reuse) an `ApprovalKind` with its matrix permission,
+  implement `ApprovalExecutor` and register it with `r.approval_executor(kind, Arc::new(..))`.
+  `Approvals` runs the flow (request, approval by a different person, expiry, single
+  execution by the requester or the approver) and calls `prepare` and `execute`; `execute`
+  must refuse a stale object (`approval_stale`) and `audit_write` with the approval id.
+  A module may keep its own routes and view over the framework's requests, as
+  `admin/changes.rs` does. `Approvals::authorise` reuses the route's decision and accepts a
+  named-grant decision.
 
 A contract-only operation uses `r.stub(op)` and answers `501 not_implemented` with
-`module: <name>`. To complete it, change `r.stub(op)` to `r.add(op, handler)`, set
-`status` to `Partial` or `Complete`, regenerate the contract
-(`RSH_UPDATE_SCHEMAS=1 cargo test --test contract`), and add a test file under `tests/`
-that runs real calls through `Contract::check`.
+`module: <name>` (after authentication). No built-in operation is contract-only now; the unit
+test `app::tests::contract_only_operations_answer_501_naming_their_module` keeps the path
+exercised. To complete one, change `r.stub(op)` to `r.add(op, handler)`, set `status`,
+regenerate the contract (`RSH_UPDATE_SCHEMAS=1 cargo test --test it contract::`), and add a
+file under `tests/it/` (declared in `tests/it/main.rs`, at the top level and under `store`)
+that runs real calls through `Contract::check`. Run it with `cargo test --test it <file>::`.
+
+Generic types need a schema name per instance (`#[schemars(rename = "{T}Page")]`); the
+builder refuses two different types under one schema name.
 
 ## Remaining work, by module
 
-| Module | Status | Not implemented yet (operation ids) | Ports it needs |
-|---|---|---|---|
-| overview | contract | getOverview, globalSearch | SessionStore aggregations, alert repository, token trips, fleet health, exposure correlation |
-| actors | contract | listActors, getActor, updateActor, mergeActors, splitActor, listCampaigns, getCampaign | Actor store (attribution clusters), campaign store, SessionStore |
-| exploits | contract | listExploits, getExploit, getExposure, listNoveltyCandidates, triageNoveltyCandidate | Exploit statistics store, exposure correlation (inventory, attack-surface platform, scanner), novelty-candidate store |
-| artifacts | contract | listArtifacts, getArtifact, createArtifactArchive, shareArtifact | Artifact store (metadata, analysis), ObjectStore, archive builder, CTI sink |
-| honeytokens | contract | listHoneytokens, createHoneytoken, getHoneytoken, getHoneytokenGraph, listTokenTrips | Honeytoken and placement repositories, trip store, SecretBox |
-| world | contract | listWorlds, createWorld, getWorld, replaceWorld, checkWorld, generateWorldContent, getPersonaFactSheet | World repository, content-generation job queue, persona repository |
-| profiles | contract | listProfiles, getFidelityScorecard, getProfileDiff, listCorpora, listMisses, replayMiss, closeMiss, promoteProfileVersion, setDecoyVulnPacks | Profile registry (bundles, signatures), fidelity-lab port, corpus store, miss store |
-| sharing | contract | listFeeds, createFeed, getFeed, listFeedEntries, addFeedEntries, listAllowEntries, createAllowEntry, listDisclosures, createDisclosure | Feed and feed-entry stores, allow-list repository, publication engine, disclosure store |
-| reports | contract | listReports, createReport, getReport, listReportSchedules, createReportSchedule | Report store, renderer, schedule repository |
-| cases | contract | listCases, createCase, getCase, updateCase, addCaseItem, exportCaseEvidence, syncCase | Case repository, `CaseDirectory` (exists), case-tool sync port, ObjectStore for evidence bundles |
-| fleet | partial | rotateDecoy, getFleetHealth, listCampaignTemplates, applyCampaignTemplate | Health telemetry store, rotation scheduler, template repository |
-| sessions | partial | runSessionAction, getSessionReplay | Replay store (HTTP exchanges, terminal streams), lab-replay queue, blocking feed |
-| detection | partial | rule drafts (list, draft, export, test), known scanners, maintenance windows, notification routes, alert rules | Rule-draft store, rule test runner, scanner list repository, routing repository |
-| credentials | partial | listCredentialPatterns, listDirectoryMatches, listHoneyCredentials, checkCredentialValidity | Pattern aggregation over CredentialStore, directory-match port (hashed comparison against the corporate directory), honey-credential repository |
-| live | partial | pinForNotification | Pin repository, notifier |
-| admin | partial | integrations, retention, licences, backups, SSO settings | Integration repository, retention policy store, backup runner, licence inventory |
+Every operation is implemented. What remains is storage depth and library adapters:
+
+| Module | Remaining |
+|---|---|
+| credentials | Validity checks keep a module-local two-person flow (`ApprovalKind::CredentialValidityCheck` exists) |
+| artifacts | Sharing keeps a module-local two-person flow (`ArtifactSharing`); `ArchiveBuilder`/`SampleVault` adapters on rsh-malware |
+| profiles | Gate overrides keep a module-local flow (`ProfileGateOverride`) |
+| sharing | External feed publication and disclosures keep module-local flows (`ExternalFeedPublication`, `Disclosure`); `PublicationEngine` and `DisclosurePackager` adapters on rsh-publish |
+| cases | `EvidencePackager` adapter on rsh-publish; typed rows for cases and items |
+| honeytokens | `TokenMinter` adapter on rsh-honeytoken; typed rows for honeytokens and trips |
+| world | `WorldChecker` adapter on rsh-world |
+| overview, live | Aggregations and tail on `EventStore` (read through the session store today) |
+| fleet, detection, sessions, admin | Typed rows where `rsh-store` has tables (decoys, sensors, personas, profile versions, alerts, suppressions, saved searches, integrations) |

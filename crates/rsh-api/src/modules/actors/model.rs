@@ -4,7 +4,6 @@
 
 use std::net::IpAddr;
 
-use rsh_core::ids::Id;
 use rsh_core::vocab::{AttackStage, Severity, SourceClass};
 use rsh_core::{ActorId, CampaignId, SessionId, Timestamp};
 use schemars::JsonSchema;
@@ -13,19 +12,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::error::ApiError;
 use crate::macros::api_enum;
 
-/// Identifier kinds defined by this module.
-pub mod kind {
-    /// An analyst operation on actors (`aop_`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-    pub enum ActorOperation {}
-    impl rsh_core::ids::IdKind for ActorOperation {
-        const PREFIX: &'static str = "aop";
-        const NAME: &'static str = "ActorOperation";
-    }
-}
-
 /// Identifier of an analyst operation on actors (`aop_`).
-pub type ActorOpId = Id<kind::ActorOperation>;
+pub type ActorOpId = crate::ids::ActorOperationId;
 
 /// Longest actor name, characters.
 pub const MAX_NAME: usize = 200;

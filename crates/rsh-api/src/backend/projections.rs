@@ -1,0 +1,227 @@
+//! Typed projections: the API's records that have a counterpart table in `rsh-store` keep that
+//! table in step, in the same transaction as the record itself. The API reads its own record
+//! (lossless, in the generic form); the typed rows are what the rest of the platform reads
+//! (retention and erasure jobs, other components, SQL), with foreign keys to `users`.
+//!
+//! | API record | Table | Notes |
+//! |---|---|---|
+//! | `ApiKeyRecord` | `api_keys` | `prefix` = key id, `key_hash` = hex SHA-256, `scopes` = roles, owner → `users` |
+//! | `Grant` (named grant) | `named_grants` | active grants only (revoked → row removed); one row per (user, permission): a second concurrent grant for the same pair stays in the API record only |
+//! | `ApprovalRequest` | `approvals` | `payload` = the full API request; `executing`/`executed`/`failed` are stored as `approved` (the decision), the execution state is in `payload` |
+//!
+//! Principals become `users` rows (`username` = principal id, `auth_provider = rsh-api`),
+//! created in the same change set the first time they are referenced.
+
+use rsh_base::BoxFuture;
+use rsh_core::ids::Id;
+use rsh_store::state::model::{
+    ApiKey, Approval, ApprovalStatus as SApproval, NamedGrant, kind as sk,
+};
+use rsh_store::state::value::SqlValue;
+use rsh_store::state::{Cond, Entity, ListQuery as StateQuery, Op, TableSpec};
+use uuid::Uuid;
+
+use super::clean_text;
+use super::docs::{Projection, Projector};
+use crate::auth::apikey::ApiKeyRecord;
+use crate::authz::approvals::{ApprovalRequest, ApprovalStatus};
+use crate::authz::grants::Grant;
+
+type R<T> = Result<T, rsh_store::StoreError>;
+
+fn upsert<E: Entity>(table: &'static TableSpec, existing: Option<i64>, record: &E) -> Op {
+    match existing {
+        Some(rev) => Op::Update {
+            table,
+            id: record.id().uuid(),
+            expected_revision: rev,
+            values: record.to_row(),
+        },
+        None => Op::Insert {
+            table,
+            id: record.id().uuid(),
+            values: record.to_row(),
+        },
+    }
+}
+
+async fn delete_if_present(p: &Projector<'_>, table: &'static TableSpec, id: Uuid) -> R<Vec<Op>> {
+    Ok(match p.row(table, id).await? {
+        Some(row) if row.meta.deleted_at.is_none() => vec![Op::Delete {
+            table,
+            id,
+            expected_revision: row.meta.revision,
+        }],
+        _ => Vec::new(),
+    })
+}
+
+fn uuid_of<K: rsh_core::ids::IdKind>(key: &str) -> Option<Uuid> {
+    key.parse::<Id<K>>().ok().map(|i| i.uuid())
+}
+
+fn integrity(e: impl std::fmt::Display) -> rsh_store::StoreError {
+    rsh_store::StoreError::Integrity(e.to_string())
+}
+
+/// `ApiKeyRecord` → `api_keys`.
+pub struct ApiKeyProjection;
+
+impl Projection<ApiKeyRecord> for ApiKeyProjection {
+    fn ops<'a>(
+        &'a self,
+        p: &'a Projector<'a>,
+        key: &'a str,
+        value: Option<&'a ApiKeyRecord>,
+    ) -> BoxFuture<'a, R<Vec<Op>>> {
+        Box::pin(async move {
+            let Some(uuid) = uuid_of::<crate::ids::kind::ApiKey>(key) else {
+                return Ok(Vec::new());
+            };
+            let Some(v) = value else {
+                return delete_if_present(p, ApiKey::TABLE, uuid).await;
+            };
+            let existing = p.row(ApiKey::TABLE, uuid).await?.map(|r| r.meta.revision);
+            let (user, create) = p.user(&v.owner).await?;
+            let record = ApiKey {
+                id: Id::<sk::ApiKey>::from_uuid(uuid).map_err(integrity)?,
+                user_id: user,
+                name: clean_text(&v.name, 256),
+                prefix: v.id.to_string(),
+                key_hash: hex::encode(v.secret_sha256.0),
+                scopes: v.roles.iter().map(|r| r.as_str().to_owned()).collect(),
+                expires_at: Some(v.expires_at),
+                last_used_at: v.last_used_at,
+                revoked_at: v.revoked_at,
+            };
+            let mut ops: Vec<Op> = create.into_iter().collect();
+            ops.push(upsert(ApiKey::TABLE, existing, &record));
+            Ok(ops)
+        })
+    }
+}
+
+/// `Grant` → `named_grants` (active grants).
+pub struct GrantProjection;
+
+impl Projection<Grant> for GrantProjection {
+    fn ops<'a>(
+        &'a self,
+        p: &'a Projector<'a>,
+        key: &'a str,
+        value: Option<&'a Grant>,
+    ) -> BoxFuture<'a, R<Vec<Op>>> {
+        Box::pin(async move {
+            let Some(uuid) = uuid_of::<crate::ids::kind::Grant>(key) else {
+                return Ok(Vec::new());
+            };
+            let v = match value {
+                Some(v) if v.revoked_at.is_none() => v,
+                _ => return delete_if_present(p, NamedGrant::TABLE, uuid).await,
+            };
+            let existing = p
+                .row(NamedGrant::TABLE, uuid)
+                .await?
+                .map(|r| r.meta.revision);
+            let mut ops = Vec::new();
+            let (user, create) = p.user(&v.principal).await?;
+            ops.extend(create);
+            if existing.is_none() {
+                // One row per (user, permission): another active grant keeps the slot.
+                let q = StateQuery::new(1)
+                    .when(Cond::Eq("user_id".into(), SqlValue::Uuid(user.uuid())))
+                    .when(Cond::Eq(
+                        "grant_name".into(),
+                        SqlValue::Text(v.permission.as_str().into()),
+                    ));
+                if !p
+                    .state
+                    .list_rows(NamedGrant::TABLE, &q)
+                    .await?
+                    .rows
+                    .is_empty()
+                {
+                    return Ok(ops);
+                }
+            }
+            let granted_by = if v.created_by.starts_with("user:") && v.created_by != v.principal {
+                let (u, create) = p.user(&v.created_by).await?;
+                ops.extend(create);
+                Some(u)
+            } else {
+                None
+            };
+            let record = NamedGrant {
+                id: Id::<sk::NamedGrant>::from_uuid(uuid).map_err(integrity)?,
+                user_id: user,
+                grant_name: v.permission.as_str().into(),
+                granted_by,
+                approval_id: None,
+                expires_at: Some(v.expires_at),
+            };
+            ops.push(upsert(NamedGrant::TABLE, existing, &record));
+            Ok(ops)
+        })
+    }
+}
+
+/// `ApprovalRequest` → `approvals`.
+pub struct ApprovalProjection;
+
+fn status_of(s: ApprovalStatus) -> SApproval {
+    match s {
+        ApprovalStatus::Pending => SApproval::Pending,
+        ApprovalStatus::Rejected => SApproval::Rejected,
+        ApprovalStatus::Cancelled => SApproval::Cancelled,
+        ApprovalStatus::Expired => SApproval::Expired,
+        ApprovalStatus::Approved
+        | ApprovalStatus::Executing
+        | ApprovalStatus::Executed
+        | ApprovalStatus::Failed => SApproval::Approved,
+    }
+}
+
+impl Projection<ApprovalRequest> for ApprovalProjection {
+    fn ops<'a>(
+        &'a self,
+        p: &'a Projector<'a>,
+        key: &'a str,
+        value: Option<&'a ApprovalRequest>,
+    ) -> BoxFuture<'a, R<Vec<Op>>> {
+        Box::pin(async move {
+            let Some(uuid) = uuid_of::<crate::ids::kind::Approval>(key) else {
+                return Ok(Vec::new());
+            };
+            let Some(v) = value else {
+                return delete_if_present(p, Approval::TABLE, uuid).await;
+            };
+            let existing = p.row(Approval::TABLE, uuid).await?.map(|r| r.meta.revision);
+            let mut ops = Vec::new();
+            let (requested_by, create) = p.user(&v.requested_by).await?;
+            ops.extend(create);
+            let decided_by = match &v.decided_by {
+                Some(d) => {
+                    let (u, create) = p.user(d).await?;
+                    ops.extend(create);
+                    Some(u)
+                }
+                None => None,
+            };
+            let payload = super::clean_json(serde_json::to_value(v).map_err(integrity)?);
+            let record = Approval {
+                id: Id::<sk::Approval>::from_uuid(uuid).map_err(integrity)?,
+                action: v.kind.as_str().into(),
+                subject: clean_text(&v.object_id, 512),
+                reason: clean_text(&v.reason, 4096),
+                requested_by,
+                status: status_of(v.status),
+                decided_by,
+                decided_at: v.decided_at,
+                expires_at: v.expires_at,
+                payload,
+            };
+            ops.push(upsert(Approval::TABLE, existing, &record));
+            Ok(ops)
+        })
+    }
+}

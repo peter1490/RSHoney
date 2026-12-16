@@ -676,6 +676,38 @@
         "pattern": "^aop_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
       },
+      "ActorOperationPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/ActorOperation"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "ActorReport": {
         "description": "An actor's activity.",
         "properties": {
@@ -864,6 +896,38 @@
           "updated_at",
           "revision",
           "etag"
+        ],
+        "type": "object"
+      },
+      "ActorSummaryPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/ActorSummary"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -1196,6 +1260,38 @@
           "expires_at",
           "revision",
           "etag"
+        ],
+        "type": "object"
+      },
+      "AdminChangeViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/AdminChangeView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -1614,6 +1710,61 @@
         ],
         "type": "object"
       },
+      "AlertRuleView": {
+        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/AlertRule",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "AlertRuleViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/AlertRuleView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "AlertStatus": {
         "description": "Triage state of an alert.\n\n* `open`: New.\n* `acknowledged`: Someone is on it.\n* `closed`: Done.",
         "enum": [
@@ -1792,6 +1943,38 @@
         ],
         "type": "object"
       },
+      "AlertViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/AlertView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "AllowCategory": {
         "description": "Why an address or a name is on the allow-list.\n\n* `research_scanner`: A known research scanner.\n* `content_delivery`: A content-delivery network.\n* `shared_egress`: A large shared egress point (cloud NAT, mobile carrier, corporate proxy).\n* `own_organisation`: The organisation's own addresses and names.\n* `partner`: A partner's addresses and names.\n* `operator`: Anything else the operator declared.",
         "enum": [
@@ -1889,6 +2072,38 @@
           "created_at",
           "revision",
           "etag"
+        ],
+        "type": "object"
+      },
+      "AllowViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/AllowView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -2281,6 +2496,38 @@
         ],
         "type": "object"
       },
+      "ApiKeyViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/ApiKeyView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "AppliedCampaign": {
         "description": "Outcome of `applyCampaignTemplate`.",
         "properties": {
@@ -2298,7 +2545,7 @@
           "decoys": {
             "description": "Decoys created.",
             "items": {
-              "$ref": "#/components/schemas/View3"
+              "$ref": "#/components/schemas/DecoyView"
             },
             "type": "array"
           },
@@ -2424,12 +2671,20 @@
         "type": "string"
       },
       "ApprovalKind": {
-        "description": "What a two-person request changes.\n\n* `decoy.exposure`: Expose a decoy to the internet (`decoys.expose`).\n* `decoy.egress_policy`: Change a decoy's egress policy (`policy.change`).\n* `decoy.twin_policy`: Change a decoy's twin-qualification policy (`policy.change`).\n* `killswitch.release`: Release an engaged kill switch (`decoys.expose`).",
+        "description": "What a two-person request changes.\n\n* `decoy.exposure`: Expose a decoy to the internet (`decoys.expose`).\n* `decoy.egress_policy`: Change a decoy's egress policy (`policy.change`).\n* `decoy.twin_policy`: Change a decoy's twin-qualification policy (`policy.change`).\n* `killswitch.release`: Release an engaged kill switch (`decoys.expose`).\n* `credentials.validity_check`: Check captured credentials against the directory (`credentials.cleartext`).\n* `artifact.sharing`: Send an artifact to a sharing partner (`evidence.download`).\n* `profile.gate_override`: Promote a profile past its fidelity gate (`deception.manage`).\n* `feed.external_publication`: Publish to an external blocking feed (`feeds.publish`).\n* `intel.disclosure`: Disclose a vulnerability or campaign to a third party (`intel.write`).\n* `admin.sso_change`: Change the single sign-on settings (`admin.manage`).\n* `admin.retention_below_floor`: Set a retention period below its documented floor (`admin.manage`).\n* `admin.audit_forwarding_off`: Stop forwarding the audit log (`admin.manage`).",
         "enum": [
           "decoy.exposure",
           "decoy.egress_policy",
           "decoy.twin_policy",
-          "killswitch.release"
+          "killswitch.release",
+          "credentials.validity_check",
+          "artifact.sharing",
+          "profile.gate_override",
+          "feed.external_publication",
+          "intel.disclosure",
+          "admin.sso_change",
+          "admin.retention_below_floor",
+          "admin.audit_forwarding_off"
         ],
         "type": "string"
       },
@@ -2608,6 +2863,38 @@
           "effective_status",
           "revision",
           "etag"
+        ],
+        "type": "object"
+      },
+      "ApprovalViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -3340,7 +3627,189 @@
         "type": "string"
       },
       "ArtifactPage": {
-        "description": "The artifact page.",
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/Artifact"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "ArtifactPersistence": {
+        "description": "A persistence action (`rsh_malware::extract::PersistenceAction`, without its excerpt).",
+        "properties": {
+          "kind": {
+            "description": "Kind (`cron`, `systemd`, `registry_run`…).",
+            "type": "string"
+          },
+          "layer": {
+            "description": "Layer.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rule": {
+            "description": "Rule that matched.",
+            "type": "string"
+          },
+          "target": {
+            "description": "File, unit or key affected.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "rule",
+          "layer"
+        ],
+        "type": "object"
+      },
+      "ArtifactShareId": {
+        "description": "ArtifactShare identifier: `ash_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
+        "pattern": "^ash_[0-7][0-9a-hjkmnp-tv-z]{25}$",
+        "type": "string"
+      },
+      "ArtifactSighting": {
+        "description": "One observation of an artifact (`rsh_malware::Provenance`).",
+        "properties": {
+          "channel": {
+            "$ref": "#/components/schemas/ArrivalKind",
+            "description": "How it arrived."
+          },
+          "channel_detail": {
+            "description": "Protocol, URL, command excerpt, message identifier or derivation, by channel\n(attacker-controlled text; display only).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decoy_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DecoyId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Decoy it was captured on."
+          },
+          "observed_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When it was observed."
+          },
+          "original_name": {
+            "description": "Name the attacker gave it (lossy UTF-8; display only).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_sha256": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Sha256Digest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Parent artifact, for derived ones."
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Session it was captured in."
+          },
+          "source_ip": {
+            "description": "Source address.",
+            "format": "ip",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "observed_at",
+          "channel"
+        ],
+        "type": "object"
+      },
+      "ArtifactSignature": {
+        "description": "A signature match (`rsh_malware::signature::SignatureMatch`, without offsets).",
+        "properties": {
+          "engine": {
+            "description": "Engine.",
+            "type": "string"
+          },
+          "family": {
+            "description": "Family the rule names.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "layer": {
+            "description": "Layer.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rule": {
+            "description": "Rule.",
+            "type": "string"
+          },
+          "tags": {
+            "default": [],
+            "description": "Rule tags.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "engine",
+          "rule",
+          "layer"
+        ],
+        "type": "object"
+      },
+      "ArtifactWithAnalysis": {
+        "description": "The artifact page (schema `ArtifactWithAnalysis`: `ArtifactPage` is the list page).",
         "properties": {
           "analysis": {
             "anyOf": [
@@ -3551,156 +4020,6 @@
         ],
         "type": "object"
       },
-      "ArtifactPersistence": {
-        "description": "A persistence action (`rsh_malware::extract::PersistenceAction`, without its excerpt).",
-        "properties": {
-          "kind": {
-            "description": "Kind (`cron`, `systemd`, `registry_run`…).",
-            "type": "string"
-          },
-          "layer": {
-            "description": "Layer.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "rule": {
-            "description": "Rule that matched.",
-            "type": "string"
-          },
-          "target": {
-            "description": "File, unit or key affected.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "kind",
-          "rule",
-          "layer"
-        ],
-        "type": "object"
-      },
-      "ArtifactShareId": {
-        "description": "ArtifactShare identifier: `ash_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
-        "pattern": "^ash_[0-7][0-9a-hjkmnp-tv-z]{25}$",
-        "type": "string"
-      },
-      "ArtifactSighting": {
-        "description": "One observation of an artifact (`rsh_malware::Provenance`).",
-        "properties": {
-          "channel": {
-            "$ref": "#/components/schemas/ArrivalKind",
-            "description": "How it arrived."
-          },
-          "channel_detail": {
-            "description": "Protocol, URL, command excerpt, message identifier or derivation, by channel\n(attacker-controlled text; display only).",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "decoy_id": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/DecoyId"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Decoy it was captured on."
-          },
-          "observed_at": {
-            "$ref": "#/components/schemas/Timestamp",
-            "description": "When it was observed."
-          },
-          "original_name": {
-            "description": "Name the attacker gave it (lossy UTF-8; display only).",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "parent_sha256": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Sha256Digest"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Parent artifact, for derived ones."
-          },
-          "session_id": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/SessionId"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Session it was captured in."
-          },
-          "source_ip": {
-            "description": "Source address.",
-            "format": "ip",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "observed_at",
-          "channel"
-        ],
-        "type": "object"
-      },
-      "ArtifactSignature": {
-        "description": "A signature match (`rsh_malware::signature::SignatureMatch`, without offsets).",
-        "properties": {
-          "engine": {
-            "description": "Engine.",
-            "type": "string"
-          },
-          "family": {
-            "description": "Family the rule names.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "layer": {
-            "description": "Layer.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "rule": {
-            "description": "Rule.",
-            "type": "string"
-          },
-          "tags": {
-            "default": [],
-            "description": "Rule tags.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "engine",
-          "rule",
-          "layer"
-        ],
-        "type": "object"
-      },
       "Assign": {
         "additionalProperties": false,
         "description": "Assignment.",
@@ -3810,6 +4129,38 @@
           "id",
           "started_at",
           "transaction_count"
+        ],
+        "type": "object"
+      },
+      "AssistSessionPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/AssistSession"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -4176,6 +4527,38 @@
         "pattern": "^aud_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
       },
+      "AuditRecordPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/AuditRecord"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "AuthConfig": {
         "description": "How clients sign in (no password login: OpenID Connect or API keys).",
         "properties": {
@@ -4506,6 +4889,38 @@
           "updated_at",
           "revision",
           "etag"
+        ],
+        "type": "object"
+      },
+      "BackupViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/BackupView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -4947,6 +5362,38 @@
         ],
         "type": "object"
       },
+      "CampaignSummaryPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/CampaignSummary"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "CampaignTemplate": {
         "additionalProperties": false,
         "description": "A campaign template.",
@@ -5021,6 +5468,38 @@
           "surfaces",
           "exposure",
           "placements"
+        ],
+        "type": "object"
+      },
+      "CampaignTemplatePage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/CampaignTemplate"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -5457,6 +5936,38 @@
         ],
         "type": "object"
       },
+      "CandidateSummaryPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/CandidateSummary"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "Capture": {
         "additionalProperties": true,
         "description": "`rshoney.capture`.",
@@ -5847,6 +6358,38 @@
           "updated_at",
           "revision",
           "etag"
+        ],
+        "type": "object"
+      },
+      "CaseRowPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/CaseRow"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -6699,6 +7242,38 @@
         ],
         "type": "object"
       },
+      "CorpusSetPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/CorpusSet"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "Count": {
         "description": "A value and how many sessions had it.",
         "properties": {
@@ -6917,6 +7492,38 @@
         "description": "CredentialAttempt identifier: `cra_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^cra_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
+      },
+      "CredentialAttemptPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/CredentialAttempt"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
       },
       "CredentialDetail": {
         "additionalProperties": true,
@@ -7177,6 +7784,38 @@
           "attempts",
           "distinct_users",
           "distinct_secrets"
+        ],
+        "type": "object"
+      },
+      "CredentialPatternPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/CredentialPattern"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -7599,7 +8238,7 @@
         "description": "A decoy change and the publication that carries it to the nodes.",
         "properties": {
           "decoy": {
-            "$ref": "#/components/schemas/View3",
+            "$ref": "#/components/schemas/DecoyView",
             "description": "The decoy after the change."
           },
           "publication": {
@@ -7679,7 +8318,7 @@
         "description": "Outcome of a rotation.",
         "properties": {
           "decoy": {
-            "$ref": "#/components/schemas/View3",
+            "$ref": "#/components/schemas/DecoyView",
             "description": "The decoy after the change."
           },
           "previous": {
@@ -7756,6 +8395,61 @@
             "type": "integer"
           }
         },
+        "type": "object"
+      },
+      "DecoyView": {
+        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/Decoy",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "DecoyViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/DecoyView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
         "type": "object"
       },
       "Delivery": {
@@ -7927,6 +8621,11 @@
           "findings"
         ],
         "type": "object"
+      },
+      "DetectionJobId": {
+        "description": "DetectionJob identifier: `djb_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
+        "pattern": "^djb_[0-7][0-9a-hjkmnp-tv-z]{25}$",
+        "type": "string"
       },
       "DetonationState": {
         "description": "State of a sandbox run (`rsh_malware::DetonationStatus`, plus \"never submitted\").\n\n* `not_submitted`: Not submitted to a sandbox.\n* `queued`: Accepted, not started.\n* `running`: Running.\n* `completed`: Finished; the report is available.\n* `failed`: The run failed.",
@@ -8114,6 +8813,38 @@
         ],
         "type": "object"
       },
+      "DirectoryMatchRowPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/DirectoryMatchRow"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "DisclosureId": {
         "description": "Disclosure identifier: `dsc_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^dsc_[0-7][0-9a-hjkmnp-tv-z]{25}$",
@@ -8239,6 +8970,38 @@
           "effective_state",
           "revision",
           "etag"
+        ],
+        "type": "object"
+      },
+      "DisclosureViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/DisclosureView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -8460,7 +9223,7 @@
             "type": "integer"
           },
           "job": {
-            "$ref": "#/components/schemas/ContentJobId",
+            "$ref": "#/components/schemas/DetectionJobId",
             "description": "Job."
           },
           "receipt": {
@@ -8619,7 +9382,7 @@
             "type": "integer"
           },
           "job": {
-            "$ref": "#/components/schemas/ContentJobId",
+            "$ref": "#/components/schemas/DetectionJobId",
             "description": "Job."
           },
           "result": {
@@ -8832,6 +9595,38 @@
           "rendered",
           "revision",
           "etag"
+        ],
+        "type": "object"
+      },
+      "DraftViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/DraftView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -10099,6 +10894,38 @@
         ],
         "type": "object"
       },
+      "ExploitSummaryPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/ExploitSummary"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "ExportFormat": {
         "description": "Response format of a list endpoint.",
         "oneOf": [
@@ -10950,6 +11777,61 @@
         ],
         "type": "object"
       },
+      "FarmNodeView": {
+        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/FarmNode",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "FarmNodeViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/FarmNodeView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "FeedDetail": {
         "description": "A feed with its entry count and delivery state.",
         "properties": {
@@ -11243,6 +12125,38 @@
           "effective_publication",
           "revision",
           "etag"
+        ],
+        "type": "object"
+      },
+      "FeedViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/FeedView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -12232,6 +13146,38 @@
         ],
         "type": "object"
       },
+      "GrantViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/GrantView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "GraphEdge": {
         "description": "An edge of a token graph.",
         "properties": {
@@ -12649,6 +13595,38 @@
         ],
         "type": "object"
       },
+      "HoneyCredentialPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/HoneyCredential"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "HoneytokenAction": {
         "description": "Honeytoken event type.",
         "oneOf": [
@@ -12911,187 +13889,6 @@
         },
         "type": "object"
       },
-      "HoneytokenDetail2": {
-        "description": "A token with its placements.",
-        "properties": {
-          "campaign": {
-            "description": "Planting campaign.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "class": {
-            "$ref": "#/components/schemas/TokenClass",
-            "description": "Family of the minted value."
-          },
-          "created_at": {
-            "$ref": "#/components/schemas/Timestamp",
-            "description": "Creation time."
-          },
-          "created_by": {
-            "description": "Creator.",
-            "type": "string"
-          },
-          "decoys": {
-            "default": [],
-            "description": "Decoys it is planted on (denormalised from the placements).",
-            "items": {
-              "$ref": "#/components/schemas/DecoyId"
-            },
-            "type": "array"
-          },
-          "description": {
-            "description": "What it is for.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "descriptor": {
-            "description": "Minter descriptor the value was minted from (a kind id of `rsh-honeytoken`).",
-            "type": "string"
-          },
-          "etag": {
-            "description": "Entity tag (send it in `If-Match`).",
-            "type": "string"
-          },
-          "expires_at": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Timestamp"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Expiry of the token (no trips are expected after it)."
-          },
-          "id": {
-            "$ref": "#/components/schemas/HoneytokenId",
-            "description": "Identifier."
-          },
-          "key_id": {
-            "description": "Minting key (`rsh_honeytoken::KeyId`).",
-            "format": "uint16",
-            "maximum": 65535,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "kind": {
-            "$ref": "#/components/schemas/HoneytokenKind",
-            "description": "Kind (docs/05 §2.8)."
-          },
-          "last_trip_at": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Timestamp"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Most recent trip."
-          },
-          "minter_placement": {
-            "description": "Placement number inside the minter (`rsh_honeytoken::PlacementId`).",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "name": {
-            "description": "Name given by its creator.",
-            "type": "string"
-          },
-          "placements": {
-            "description": "Placements, oldest first.",
-            "items": {
-              "$ref": "#/components/schemas/Placement"
-            },
-            "type": "array"
-          },
-          "placements_truncated": {
-            "description": "More placements exist than returned.",
-            "type": "boolean"
-          },
-          "registry_id": {
-            "description": "Registry identifier of the minted value (`rsh_honeytoken::RegistryRecord::token_id`).",
-            "type": "string"
-          },
-          "revision": {
-            "description": "Store revision.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "state": {
-            "$ref": "#/components/schemas/TokenState",
-            "description": "State."
-          },
-          "tags": {
-            "default": [],
-            "description": "Tags.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "trip_count": {
-            "description": "Trips recorded.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "updated_at": {
-            "$ref": "#/components/schemas/Timestamp",
-            "description": "Last change."
-          },
-          "updated_by": {
-            "description": "Last changer.",
-            "type": "string"
-          },
-          "username": {
-            "description": "User name of a credential token (planted in clear on purpose; the secret is not here).",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "value_hash": {
-            "description": "Keyed hash of the value: equal values give equal hashes, without the value.",
-            "type": "string"
-          },
-          "value_length": {
-            "description": "Length of the value, in characters.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "id",
-          "name",
-          "kind",
-          "descriptor",
-          "class",
-          "state",
-          "value_hash",
-          "value_length",
-          "registry_id",
-          "minter_placement",
-          "key_id",
-          "created_at",
-          "created_by",
-          "updated_at",
-          "updated_by",
-          "revision",
-          "etag",
-          "placements",
-          "placements_truncated",
-          "trip_count"
-        ],
-        "type": "object"
-      },
       "HoneytokenId": {
         "description": "Honeytoken identifier: `tok_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^tok_[0-7][0-9a-hjkmnp-tv-z]{25}$",
@@ -13302,6 +14099,219 @@
           "updated_by",
           "revision",
           "etag"
+        ],
+        "type": "object"
+      },
+      "HoneytokenViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/HoneytokenView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "HoneytokenWithPlacements": {
+        "description": "A token with its placements (schema `HoneytokenWithPlacements`: `HoneytokenDetail` is the\nevent dataset's).",
+        "properties": {
+          "campaign": {
+            "description": "Planting campaign.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "class": {
+            "$ref": "#/components/schemas/TokenClass",
+            "description": "Family of the minted value."
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Creation time."
+          },
+          "created_by": {
+            "description": "Creator.",
+            "type": "string"
+          },
+          "decoys": {
+            "default": [],
+            "description": "Decoys it is planted on (denormalised from the placements).",
+            "items": {
+              "$ref": "#/components/schemas/DecoyId"
+            },
+            "type": "array"
+          },
+          "description": {
+            "description": "What it is for.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "descriptor": {
+            "description": "Minter descriptor the value was minted from (a kind id of `rsh-honeytoken`).",
+            "type": "string"
+          },
+          "etag": {
+            "description": "Entity tag (send it in `If-Match`).",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Expiry of the token (no trips are expected after it)."
+          },
+          "id": {
+            "$ref": "#/components/schemas/HoneytokenId",
+            "description": "Identifier."
+          },
+          "key_id": {
+            "description": "Minting key (`rsh_honeytoken::KeyId`).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/HoneytokenKind",
+            "description": "Kind (docs/05 §2.8)."
+          },
+          "last_trip_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Most recent trip."
+          },
+          "minter_placement": {
+            "description": "Placement number inside the minter (`rsh_honeytoken::PlacementId`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "Name given by its creator.",
+            "type": "string"
+          },
+          "placements": {
+            "description": "Placements, oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/Placement"
+            },
+            "type": "array"
+          },
+          "placements_truncated": {
+            "description": "More placements exist than returned.",
+            "type": "boolean"
+          },
+          "registry_id": {
+            "description": "Registry identifier of the minted value (`rsh_honeytoken::RegistryRecord::token_id`).",
+            "type": "string"
+          },
+          "revision": {
+            "description": "Store revision.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/TokenState",
+            "description": "State."
+          },
+          "tags": {
+            "default": [],
+            "description": "Tags.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "trip_count": {
+            "description": "Trips recorded.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Last change."
+          },
+          "updated_by": {
+            "description": "Last changer.",
+            "type": "string"
+          },
+          "username": {
+            "description": "User name of a credential token (planted in clear on purpose; the secret is not here).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value_hash": {
+            "description": "Keyed hash of the value: equal values give equal hashes, without the value.",
+            "type": "string"
+          },
+          "value_length": {
+            "description": "Length of the value, in characters.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "descriptor",
+          "class",
+          "state",
+          "value_hash",
+          "value_length",
+          "registry_id",
+          "minter_placement",
+          "key_id",
+          "created_at",
+          "created_by",
+          "updated_at",
+          "updated_by",
+          "revision",
+          "etag",
+          "placements",
+          "placements_truncated",
+          "trip_count"
         ],
         "type": "object"
       },
@@ -13937,6 +14947,38 @@
         ],
         "type": "object"
       },
+      "IntegrationViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/IntegrationView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "IssuedNodeCredential": {
         "description": "A node credential, shown once.",
         "properties": {
@@ -13951,6 +14993,17 @@
           "node": {
             "$ref": "#/components/schemas/NodeRef",
             "description": "Node."
+          },
+          "replaces": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NodeCredentialId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The credential this one replaces (rotation)."
           },
           "token": {
             "description": "The bearer token. Shown once; store it on the node.",
@@ -14079,7 +15132,7 @@
             "type": "string"
           },
           "id": {
-            "$ref": "#/components/schemas/ContentJobId",
+            "$ref": "#/components/schemas/DetectionJobId",
             "description": "Identifier."
           },
           "kind": {
@@ -14229,6 +15282,38 @@
         "pattern": "^ksw_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
       },
+      "KillSwitchPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/KillSwitch"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "KillSwitchScope": {
         "description": "What a kill switch stops.\n\n* `session`: One session (one-shot: terminated, nothing to release).\n* `decoy`: One decoy (paused).\n* `sensor`: One sensor (marked down; its decoys stop answering).\n* `sensor_group`: Every decoy of a sensor group (paused).\n* `twin_farm`: The twin farm (farm nodes marked down).\n* `global`: Everything (every decoy paused, every farm node down).",
         "enum": [
@@ -14310,6 +15395,61 @@
         "description": "KnownScanner identifier: `ksc_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^ksc_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
+      },
+      "KnownScannerView": {
+        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/KnownScanner",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "KnownScannerViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/KnownScannerView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
       },
       "LabJob": {
         "additionalProperties": false,
@@ -14615,6 +15755,61 @@
         "description": "Licence identifier: `lic_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^lic_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
+      },
+      "LicenceView": {
+        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/Licence",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "LicenceViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/LicenceView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
       },
       "LifecycleChange": {
         "additionalProperties": false,
@@ -14938,6 +16133,61 @@
         "description": "MaintenanceWindow identifier: `mnt_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^mnt_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
+      },
+      "MaintenanceWindowView": {
+        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/MaintenanceWindow",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "MaintenanceWindowViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/MaintenanceWindowView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
       },
       "ManifestFile": {
         "additionalProperties": false,
@@ -15339,6 +16589,38 @@
           "status",
           "revision",
           "etag"
+        ],
+        "type": "object"
+      },
+      "MissViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/MissView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -16286,6 +17568,17 @@
             "$ref": "#/components/schemas/NodeRef",
             "description": "Node."
           },
+          "replaced_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NodeCredentialId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The credential that replaced this one."
+          },
           "revoked_at": {
             "anyOf": [
               {
@@ -16305,6 +17598,38 @@
           "created_by",
           "expires_at",
           "etag"
+        ],
+        "type": "object"
+      },
+      "NodeCredentialViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/NodeCredentialView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -16614,6 +17939,61 @@
         "description": "NotificationRoute identifier: `rte_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^rte_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
+      },
+      "NotificationRouteView": {
+        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/NotificationRoute",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "NotificationRouteViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/NotificationRouteView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
       },
       "NotifyReason": {
         "description": "Why an alert is notified (`notify_on` of `rsh-alert`).\n\n* `opened`: The alert opened.\n* `renotified`: A re-notification fell due.\n* `updated`: The alert changed.\n* `closed`: The alert closed.",
@@ -17232,1702 +18612,6 @@
         ],
         "type": "object"
       },
-      "Page": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/ApprovalView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page10": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/CredentialAttempt"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page11": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/CredentialPattern"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page12": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/DirectoryMatchRow"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page13": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/HoneyCredential"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page14": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/ValidityCheckView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page15": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/Artifact"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page16": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/HoneytokenView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page17": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/TokenTrip"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page18": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/View3"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page19": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/View4"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page2": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/View"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page20": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/View5"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page21": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/View6"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page22": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/View7"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page23": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/View8"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page24": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/NodeCredentialView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page25": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/KillSwitch"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page26": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/CampaignTemplate"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page27": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/View9"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page28": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/ProfileSummary"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page29": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/CorpusSet"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page3": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/SessionSummary"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page30": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/MissView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page31": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/AlertView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page32": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/View10"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page33": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/WebhookView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page34": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/View11"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page35": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/View12"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page36": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/View13"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page37": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/View14"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page38": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/DraftView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page39": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/CaseRow"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page4": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/View2"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page40": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/FeedView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page41": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/PublishedEntry"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page42": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/AllowView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page43": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/DisclosureView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page44": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/ReportView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page45": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/ScheduleView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page46": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/ApiKeyView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page47": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/GrantView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page48": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/AuditRecord"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page49": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/IntegrationView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page5": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/ActorSummary"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page50": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/AdminChangeView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page51": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/BackupView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page52": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/View15"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page53": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/AssistSession"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page6": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/ActorOperation"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page7": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/CampaignSummary"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page8": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/ExploitSummary"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page9": {
-        "description": "A page of a list endpoint.",
-        "properties": {
-          "items": {
-            "description": "Rows.",
-            "items": {
-              "$ref": "#/components/schemas/CandidateSummary"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "description": "Pass as `cursor` to get the next page; absent on the last page.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "total": {
-            "description": "Number of matching rows, when known.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
       "PasswordKind": {
         "description": "Which password protects an archive.\n\n* `conventional`: The conventional `infected`.\n* `custom`: The one given in the request (not stored, not echoed).",
         "enum": [
@@ -19447,6 +19131,61 @@
         ],
         "type": "object"
       },
+      "PersonaView": {
+        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/Persona",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "PersonaViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/PersonaView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "Pin": {
         "additionalProperties": false,
         "description": "A pin.",
@@ -19545,6 +19284,61 @@
           "actor"
         ],
         "type": "string"
+      },
+      "PinView": {
+        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/Pin",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "PinViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/PinView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
       },
       "Placement": {
         "description": "Where a token is planted.",
@@ -19660,12 +19454,13 @@
         "type": "object"
       },
       "PrincipalKind": {
-        "description": "Kind of caller.\n\n* `anonymous`: No credentials.\n* `user`: A person authenticated by the identity provider.\n* `api_key`: An API key.\n* `node`: A sensor or farm node.",
+        "description": "Kind of caller.\n\n* `anonymous`: No credentials.\n* `user`: A person authenticated by the identity provider.\n* `api_key`: An API key.\n* `node`: A sensor or farm node.\n* `system`: A platform component (retention job, pipeline stage). Never authenticated through",
         "enum": [
           "anonymous",
           "user",
           "api_key",
-          "node"
+          "node",
+          "system"
         ],
         "type": "string"
       },
@@ -20052,6 +19847,38 @@
         ],
         "type": "object"
       },
+      "ProfileSummaryPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/ProfileSummary"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "ProfileVersion": {
         "additionalProperties": false,
         "description": "A registered profile version.",
@@ -20087,6 +19914,61 @@
           "profile",
           "bundle_sha256",
           "channel"
+        ],
+        "type": "object"
+      },
+      "ProfileVersionView": {
+        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/ProfileVersion",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "ProfileVersionViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/ProfileVersionView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -20149,7 +20031,7 @@
             "description": "Channel entered (or requested)."
           },
           "version": {
-            "$ref": "#/components/schemas/View8",
+            "$ref": "#/components/schemas/ProfileVersionView",
             "description": "The version (after the promotion, or unchanged while pending)."
           }
         },
@@ -20391,6 +20273,38 @@
           "published_at",
           "published_by",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "PublishedEntryPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/PublishedEntry"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -20993,6 +20907,38 @@
         ],
         "type": "object"
       },
+      "ReportViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/ReportView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "ResponseBlock": {
         "additionalProperties": true,
         "description": "`rshoney.response`.",
@@ -21452,6 +21398,33 @@
           "persona",
           "reason"
         ],
+        "type": "object"
+      },
+      "RotateNodeCredential": {
+        "additionalProperties": false,
+        "description": "Request to rotate a node credential.",
+        "properties": {
+          "overlap_seconds": {
+            "default": null,
+            "description": "How long the old credential keeps working, in seconds (default 3600, at most 7 days;\n0 revokes it at once).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ttl_days": {
+            "default": null,
+            "description": "Lifetime of the new credential in days (default and maximum from configuration).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "RouteChannel": {
@@ -22089,6 +22062,61 @@
         "pattern": "^svs_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
       },
+      "SavedSearchView": {
+        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/SavedSearch",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "SavedSearchViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/SavedSearchView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "ScheduleView": {
         "description": "A schedule as served.",
         "properties": {
@@ -22200,6 +22228,38 @@
           "created_at",
           "revision",
           "etag"
+        ],
+        "type": "object"
+      },
+      "ScheduleViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/ScheduleView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -22618,6 +22678,61 @@
         "description": "Sensor identifier: `sns_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^sns_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
+      },
+      "SensorView": {
+        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/Sensor",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "SensorViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/SensorView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
       },
       "SessionAction": {
         "description": "Session actions.\n\n* `replay_in_lab`: Replay in the lab against the reference system (`deception.manage` or `cases.write`).\n* `draft_rule`: Draft a detection rule from the session (`detection.write`).\n* `open_case`: Open a case with the session as evidence (`cases.write`).\n* `block_source`: Block the source through the blocking feed, within the guard rails (`feeds.publish`).\n* `watch`: Be notified of further activity: a pin (`data.read`).\n* `end_session`: End the running session (`killswitch.trigger`).\n* `hand_over_to_twin`: Hand the session over to a high-interaction twin, as the decoy's twin policy allows",
@@ -23248,6 +23363,38 @@
           "started_at",
           "transaction_count",
           "credential_count"
+        ],
+        "type": "object"
+      },
+      "SessionSummaryPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/SessionSummary"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -24576,6 +24723,61 @@
         ],
         "type": "string"
       },
+      "SuppressionView": {
+        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/Suppression",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "SuppressionViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/SuppressionView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "Surface": {
         "additionalProperties": false,
         "description": "A listening surface of a profile on a decoy.",
@@ -25277,6 +25479,38 @@
         "pattern": "^trp_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
       },
+      "TokenTripPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/TokenTrip"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "TransactionBlock": {
         "additionalProperties": true,
         "description": "`rshoney.transaction`.",
@@ -25723,6 +25957,61 @@
           "idle_timeout_seconds",
           "max_session_seconds",
           "limits"
+        ],
+        "type": "object"
+      },
+      "TwinPoolSpecView": {
+        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/TwinPoolSpec",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "TwinPoolSpecViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/TwinPoolSpecView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -26410,6 +26699,38 @@
         ],
         "type": "object"
       },
+      "ValidityCheckViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/ValidityCheckView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "ValidityDecision": {
         "additionalProperties": false,
         "description": "A decision on a request.",
@@ -26715,351 +27036,6 @@
         ],
         "type": "object"
       },
-      "View": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
-        "properties": {
-          "id": {
-            "description": "Identifier.",
-            "type": "string"
-          },
-          "meta": {
-            "$ref": "#/components/schemas/ViewMeta",
-            "description": "Revision, entity tag, creation and change."
-          },
-          "spec": {
-            "$ref": "#/components/schemas/Pin",
-            "description": "Specification."
-          }
-        },
-        "required": [
-          "id",
-          "spec",
-          "meta"
-        ],
-        "type": "object"
-      },
-      "View10": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
-        "properties": {
-          "id": {
-            "description": "Identifier.",
-            "type": "string"
-          },
-          "meta": {
-            "$ref": "#/components/schemas/ViewMeta",
-            "description": "Revision, entity tag, creation and change."
-          },
-          "spec": {
-            "$ref": "#/components/schemas/Suppression",
-            "description": "Specification."
-          }
-        },
-        "required": [
-          "id",
-          "spec",
-          "meta"
-        ],
-        "type": "object"
-      },
-      "View11": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
-        "properties": {
-          "id": {
-            "description": "Identifier.",
-            "type": "string"
-          },
-          "meta": {
-            "$ref": "#/components/schemas/ViewMeta",
-            "description": "Revision, entity tag, creation and change."
-          },
-          "spec": {
-            "$ref": "#/components/schemas/AlertRule",
-            "description": "Specification."
-          }
-        },
-        "required": [
-          "id",
-          "spec",
-          "meta"
-        ],
-        "type": "object"
-      },
-      "View12": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
-        "properties": {
-          "id": {
-            "description": "Identifier.",
-            "type": "string"
-          },
-          "meta": {
-            "$ref": "#/components/schemas/ViewMeta",
-            "description": "Revision, entity tag, creation and change."
-          },
-          "spec": {
-            "$ref": "#/components/schemas/NotificationRoute",
-            "description": "Specification."
-          }
-        },
-        "required": [
-          "id",
-          "spec",
-          "meta"
-        ],
-        "type": "object"
-      },
-      "View13": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
-        "properties": {
-          "id": {
-            "description": "Identifier.",
-            "type": "string"
-          },
-          "meta": {
-            "$ref": "#/components/schemas/ViewMeta",
-            "description": "Revision, entity tag, creation and change."
-          },
-          "spec": {
-            "$ref": "#/components/schemas/MaintenanceWindow",
-            "description": "Specification."
-          }
-        },
-        "required": [
-          "id",
-          "spec",
-          "meta"
-        ],
-        "type": "object"
-      },
-      "View14": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
-        "properties": {
-          "id": {
-            "description": "Identifier.",
-            "type": "string"
-          },
-          "meta": {
-            "$ref": "#/components/schemas/ViewMeta",
-            "description": "Revision, entity tag, creation and change."
-          },
-          "spec": {
-            "$ref": "#/components/schemas/KnownScanner",
-            "description": "Specification."
-          }
-        },
-        "required": [
-          "id",
-          "spec",
-          "meta"
-        ],
-        "type": "object"
-      },
-      "View15": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
-        "properties": {
-          "id": {
-            "description": "Identifier.",
-            "type": "string"
-          },
-          "meta": {
-            "$ref": "#/components/schemas/ViewMeta",
-            "description": "Revision, entity tag, creation and change."
-          },
-          "spec": {
-            "$ref": "#/components/schemas/Licence",
-            "description": "Specification."
-          }
-        },
-        "required": [
-          "id",
-          "spec",
-          "meta"
-        ],
-        "type": "object"
-      },
-      "View2": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
-        "properties": {
-          "id": {
-            "description": "Identifier.",
-            "type": "string"
-          },
-          "meta": {
-            "$ref": "#/components/schemas/ViewMeta",
-            "description": "Revision, entity tag, creation and change."
-          },
-          "spec": {
-            "$ref": "#/components/schemas/SavedSearch",
-            "description": "Specification."
-          }
-        },
-        "required": [
-          "id",
-          "spec",
-          "meta"
-        ],
-        "type": "object"
-      },
-      "View3": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
-        "properties": {
-          "id": {
-            "description": "Identifier.",
-            "type": "string"
-          },
-          "meta": {
-            "$ref": "#/components/schemas/ViewMeta",
-            "description": "Revision, entity tag, creation and change."
-          },
-          "spec": {
-            "$ref": "#/components/schemas/Decoy",
-            "description": "Specification."
-          }
-        },
-        "required": [
-          "id",
-          "spec",
-          "meta"
-        ],
-        "type": "object"
-      },
-      "View4": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
-        "properties": {
-          "id": {
-            "description": "Identifier.",
-            "type": "string"
-          },
-          "meta": {
-            "$ref": "#/components/schemas/ViewMeta",
-            "description": "Revision, entity tag, creation and change."
-          },
-          "spec": {
-            "$ref": "#/components/schemas/Sensor",
-            "description": "Specification."
-          }
-        },
-        "required": [
-          "id",
-          "spec",
-          "meta"
-        ],
-        "type": "object"
-      },
-      "View5": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
-        "properties": {
-          "id": {
-            "description": "Identifier.",
-            "type": "string"
-          },
-          "meta": {
-            "$ref": "#/components/schemas/ViewMeta",
-            "description": "Revision, entity tag, creation and change."
-          },
-          "spec": {
-            "$ref": "#/components/schemas/FarmNode",
-            "description": "Specification."
-          }
-        },
-        "required": [
-          "id",
-          "spec",
-          "meta"
-        ],
-        "type": "object"
-      },
-      "View6": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
-        "properties": {
-          "id": {
-            "description": "Identifier.",
-            "type": "string"
-          },
-          "meta": {
-            "$ref": "#/components/schemas/ViewMeta",
-            "description": "Revision, entity tag, creation and change."
-          },
-          "spec": {
-            "$ref": "#/components/schemas/TwinPoolSpec",
-            "description": "Specification."
-          }
-        },
-        "required": [
-          "id",
-          "spec",
-          "meta"
-        ],
-        "type": "object"
-      },
-      "View7": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
-        "properties": {
-          "id": {
-            "description": "Identifier.",
-            "type": "string"
-          },
-          "meta": {
-            "$ref": "#/components/schemas/ViewMeta",
-            "description": "Revision, entity tag, creation and change."
-          },
-          "spec": {
-            "$ref": "#/components/schemas/Persona",
-            "description": "Specification."
-          }
-        },
-        "required": [
-          "id",
-          "spec",
-          "meta"
-        ],
-        "type": "object"
-      },
-      "View8": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
-        "properties": {
-          "id": {
-            "description": "Identifier.",
-            "type": "string"
-          },
-          "meta": {
-            "$ref": "#/components/schemas/ViewMeta",
-            "description": "Revision, entity tag, creation and change."
-          },
-          "spec": {
-            "$ref": "#/components/schemas/ProfileVersion",
-            "description": "Specification."
-          }
-        },
-        "required": [
-          "id",
-          "spec",
-          "meta"
-        ],
-        "type": "object"
-      },
-      "View9": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
-        "properties": {
-          "id": {
-            "description": "Identifier.",
-            "type": "string"
-          },
-          "meta": {
-            "$ref": "#/components/schemas/ViewMeta",
-            "description": "Revision, entity tag, creation and change."
-          },
-          "spec": {
-            "$ref": "#/components/schemas/WorldDefinition",
-            "description": "Specification."
-          }
-        },
-        "required": [
-          "id",
-          "spec",
-          "meta"
-        ],
-        "type": "object"
-      },
       "ViewMeta": {
         "description": "Metadata of a resource as served: stored metadata plus revision and entity tag.",
         "properties": {
@@ -27251,6 +27227,38 @@
           "created_at",
           "created_by",
           "etag"
+        ],
+        "type": "object"
+      },
+      "WebhookViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/WebhookView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -27632,6 +27640,61 @@
           "people",
           "sites",
           "reference_time"
+        ],
+        "type": "object"
+      },
+      "WorldDefinitionView": {
+        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/WorldDefinition",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "WorldDefinitionViewPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/WorldDefinitionView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -28187,7 +28250,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page5"
+                  "$ref": "#/components/schemas/ActorSummaryPage"
                 }
               },
               "application/x-ndjson": {
@@ -29162,7 +29225,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page6"
+                  "$ref": "#/components/schemas/ActorOperationPage"
                 }
               },
               "application/x-ndjson": {
@@ -29965,7 +30028,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page46"
+                  "$ref": "#/components/schemas/ApiKeyViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -30804,7 +30867,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page48"
+                  "$ref": "#/components/schemas/AuditRecordPage"
                 }
               },
               "application/x-ndjson": {
@@ -31240,7 +31303,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page51"
+                  "$ref": "#/components/schemas/BackupViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -31889,7 +31952,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page50"
+                  "$ref": "#/components/schemas/AdminChangeViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -33391,7 +33454,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page47"
+                  "$ref": "#/components/schemas/GrantViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -34229,7 +34292,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page49"
+                  "$ref": "#/components/schemas/IntegrationViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -35342,12 +35405,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page52"
+                  "$ref": "#/components/schemas/LicenceViewPage"
                 }
               },
               "application/x-ndjson": {
                 "schema": {
-                  "$ref": "#/components/schemas/View15"
+                  "$ref": "#/components/schemas/LicenceView"
                 }
               },
               "text/csv": {}
@@ -35515,7 +35578,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View15"
+                  "$ref": "#/components/schemas/LicenceView"
                 }
               }
             },
@@ -35928,7 +35991,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View15"
+                  "$ref": "#/components/schemas/LicenceView"
                 }
               }
             },
@@ -36121,7 +36184,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View15"
+                  "$ref": "#/components/schemas/LicenceView"
                 }
               }
             },
@@ -36982,7 +37045,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page31"
+                  "$ref": "#/components/schemas/AlertViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -38425,7 +38488,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page42"
+                  "$ref": "#/components/schemas/AllowViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -38893,7 +38956,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page"
+                  "$ref": "#/components/schemas/ApprovalViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -40389,7 +40452,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page15"
+                  "$ref": "#/components/schemas/ArtifactPage"
                 }
               },
               "application/x-ndjson": {
@@ -40565,7 +40628,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ArtifactPage"
+                  "$ref": "#/components/schemas/ArtifactWithAnalysis"
                 }
               }
             },
@@ -41931,7 +41994,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page53"
+                  "$ref": "#/components/schemas/AssistSessionPage"
                 }
               },
               "application/x-ndjson": {
@@ -42570,7 +42633,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page7"
+                  "$ref": "#/components/schemas/CampaignSummaryPage"
                 }
               },
               "application/x-ndjson": {
@@ -43004,7 +43067,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page39"
+                  "$ref": "#/components/schemas/CaseRowPage"
                 }
               },
               "application/x-ndjson": {
@@ -44715,7 +44778,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page29"
+                  "$ref": "#/components/schemas/CorpusSetPage"
                 }
               },
               "application/x-ndjson": {
@@ -44981,7 +45044,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page10"
+                  "$ref": "#/components/schemas/CredentialAttemptPage"
                 }
               },
               "application/x-ndjson": {
@@ -45813,7 +45876,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page12"
+                  "$ref": "#/components/schemas/DirectoryMatchRowPage"
                 }
               },
               "application/x-ndjson": {
@@ -46079,7 +46142,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page13"
+                  "$ref": "#/components/schemas/HoneyCredentialPage"
                 }
               },
               "application/x-ndjson": {
@@ -46345,7 +46408,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page11"
+                  "$ref": "#/components/schemas/CredentialPatternPage"
                 }
               },
               "application/x-ndjson": {
@@ -46611,7 +46674,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page14"
+                  "$ref": "#/components/schemas/ValidityCheckViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -47592,12 +47655,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page18"
+                  "$ref": "#/components/schemas/DecoyViewPage"
                 }
               },
               "application/x-ndjson": {
                 "schema": {
-                  "$ref": "#/components/schemas/View3"
+                  "$ref": "#/components/schemas/DecoyView"
                 }
               },
               "text/csv": {}
@@ -47765,7 +47828,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View3"
+                  "$ref": "#/components/schemas/DecoyView"
                 }
               }
             },
@@ -48179,7 +48242,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View3"
+                  "$ref": "#/components/schemas/DecoyView"
                 }
               }
             },
@@ -48372,7 +48435,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View3"
+                  "$ref": "#/components/schemas/DecoyView"
                 }
               }
             },
@@ -48636,7 +48699,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View3"
+                  "$ref": "#/components/schemas/DecoyView"
                 }
               }
             },
@@ -49938,7 +50001,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page38"
+                  "$ref": "#/components/schemas/DraftViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -51344,7 +51407,7 @@
             "name": "id",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/ContentJobId"
+              "$ref": "#/components/schemas/DetectionJobId"
             }
           }
         ],
@@ -51611,12 +51674,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page37"
+                  "$ref": "#/components/schemas/KnownScannerViewPage"
                 }
               },
               "application/x-ndjson": {
                 "schema": {
-                  "$ref": "#/components/schemas/View14"
+                  "$ref": "#/components/schemas/KnownScannerView"
                 }
               },
               "text/csv": {}
@@ -51784,7 +51847,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View14"
+                  "$ref": "#/components/schemas/KnownScannerView"
                 }
               }
             },
@@ -52197,7 +52260,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View14"
+                  "$ref": "#/components/schemas/KnownScannerView"
                 }
               }
             },
@@ -52390,7 +52453,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View14"
+                  "$ref": "#/components/schemas/KnownScannerView"
                 }
               }
             },
@@ -52725,12 +52788,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page36"
+                  "$ref": "#/components/schemas/MaintenanceWindowViewPage"
                 }
               },
               "application/x-ndjson": {
                 "schema": {
-                  "$ref": "#/components/schemas/View13"
+                  "$ref": "#/components/schemas/MaintenanceWindowView"
                 }
               },
               "text/csv": {}
@@ -52898,7 +52961,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View13"
+                  "$ref": "#/components/schemas/MaintenanceWindowView"
                 }
               }
             },
@@ -53311,7 +53374,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View13"
+                  "$ref": "#/components/schemas/MaintenanceWindowView"
                 }
               }
             },
@@ -53504,7 +53567,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View13"
+                  "$ref": "#/components/schemas/MaintenanceWindowView"
                 }
               }
             },
@@ -53839,12 +53902,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page35"
+                  "$ref": "#/components/schemas/NotificationRouteViewPage"
                 }
               },
               "application/x-ndjson": {
                 "schema": {
-                  "$ref": "#/components/schemas/View12"
+                  "$ref": "#/components/schemas/NotificationRouteView"
                 }
               },
               "text/csv": {}
@@ -54012,7 +54075,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View12"
+                  "$ref": "#/components/schemas/NotificationRouteView"
                 }
               }
             },
@@ -54425,7 +54488,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View12"
+                  "$ref": "#/components/schemas/NotificationRouteView"
                 }
               }
             },
@@ -54618,7 +54681,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View12"
+                  "$ref": "#/components/schemas/NotificationRouteView"
                 }
               }
             },
@@ -54953,12 +55016,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page34"
+                  "$ref": "#/components/schemas/AlertRuleViewPage"
                 }
               },
               "application/x-ndjson": {
                 "schema": {
-                  "$ref": "#/components/schemas/View11"
+                  "$ref": "#/components/schemas/AlertRuleView"
                 }
               },
               "text/csv": {}
@@ -55126,7 +55189,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View11"
+                  "$ref": "#/components/schemas/AlertRuleView"
                 }
               }
             },
@@ -55539,7 +55602,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View11"
+                  "$ref": "#/components/schemas/AlertRuleView"
                 }
               }
             },
@@ -55732,7 +55795,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View11"
+                  "$ref": "#/components/schemas/AlertRuleView"
                 }
               }
             },
@@ -56280,7 +56343,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page43"
+                  "$ref": "#/components/schemas/DisclosureViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -57185,7 +57248,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page8"
+                  "$ref": "#/components/schemas/ExploitSummaryPage"
                 }
               },
               "application/x-ndjson": {
@@ -57788,12 +57851,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page20"
+                  "$ref": "#/components/schemas/FarmNodeViewPage"
                 }
               },
               "application/x-ndjson": {
                 "schema": {
-                  "$ref": "#/components/schemas/View5"
+                  "$ref": "#/components/schemas/FarmNodeView"
                 }
               },
               "text/csv": {}
@@ -57961,7 +58024,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View5"
+                  "$ref": "#/components/schemas/FarmNodeView"
                 }
               }
             },
@@ -58374,7 +58437,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View5"
+                  "$ref": "#/components/schemas/FarmNodeView"
                 }
               }
             },
@@ -58567,7 +58630,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View5"
+                  "$ref": "#/components/schemas/FarmNodeView"
                 }
               }
             },
@@ -59115,7 +59178,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page40"
+                  "$ref": "#/components/schemas/FeedViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -60038,7 +60101,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page41"
+                  "$ref": "#/components/schemas/PublishedEntryPage"
                 }
               },
               "application/x-ndjson": {
@@ -60860,7 +60923,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page26"
+                  "$ref": "#/components/schemas/CampaignTemplatePage"
                 }
               },
               "application/x-ndjson": {
@@ -61358,7 +61421,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page16"
+                  "$ref": "#/components/schemas/HoneytokenViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -61973,7 +62036,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page17"
+                  "$ref": "#/components/schemas/TokenTripPage"
                 }
               },
               "application/x-ndjson": {
@@ -62149,7 +62212,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HoneytokenDetail2"
+                  "$ref": "#/components/schemas/HoneytokenWithPlacements"
                 }
               }
             },
@@ -63046,7 +63109,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page25"
+                  "$ref": "#/components/schemas/KillSwitchPage"
                 }
               },
               "application/x-ndjson": {
@@ -63673,12 +63736,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page2"
+                  "$ref": "#/components/schemas/PinViewPage"
                 }
               },
               "application/x-ndjson": {
                 "schema": {
-                  "$ref": "#/components/schemas/View"
+                  "$ref": "#/components/schemas/PinView"
                 }
               },
               "text/csv": {}
@@ -63846,7 +63909,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View"
+                  "$ref": "#/components/schemas/PinView"
                 }
               }
             },
@@ -64260,7 +64323,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View"
+                  "$ref": "#/components/schemas/PinView"
                 }
               }
             },
@@ -64453,7 +64516,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View"
+                  "$ref": "#/components/schemas/PinView"
                 }
               }
             },
@@ -64953,7 +65016,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page30"
+                  "$ref": "#/components/schemas/MissViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -65714,7 +65777,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page24"
+                  "$ref": "#/components/schemas/NodeCredentialViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -66050,6 +66113,261 @@
           "token_expired",
           "forbidden",
           "not_found",
+          "precondition_failed",
+          "precondition_required",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/node-credentials/{id}/rotate": {
+      "post": {
+        "description": "The old credential keeps working for `overlap_seconds` (default one hour, at most seven days; 0 revokes it at once) so the node can install the new token, then expires. A credential rotates once; a revoked or expired one cannot rotate. Nodes cannot rotate their own credential.\n\nRequires `decoys.deploy_internal` (deception, admin).",
+        "operationId": "rotateNodeCredential",
+        "parameters": [
+          {
+            "description": "Credential identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/NodeCredentialId"
+            }
+          },
+          {
+            "description": "The ETag of the revision being changed (`*` for any).",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateNodeCredential"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedNodeCredential"
+                }
+              }
+            },
+            "description": "The new credential, with its token."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`, `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition failed: `precondition_failed`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "428": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition required: `precondition_required`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Rotate a node credential: a new token for the same node (shown once)",
+        "tags": [
+          "fleet"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "decoys.deploy_internal"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
           "precondition_failed",
           "precondition_required",
           "rate_limited",
@@ -66516,7 +66834,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page9"
+                  "$ref": "#/components/schemas/CandidateSummaryPage"
                 }
               },
               "application/x-ndjson": {
@@ -67702,12 +68020,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page22"
+                  "$ref": "#/components/schemas/PersonaViewPage"
                 }
               },
               "application/x-ndjson": {
                 "schema": {
-                  "$ref": "#/components/schemas/View7"
+                  "$ref": "#/components/schemas/PersonaView"
                 }
               },
               "text/csv": {}
@@ -67875,7 +68193,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View7"
+                  "$ref": "#/components/schemas/PersonaView"
                 }
               }
             },
@@ -68288,7 +68606,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View7"
+                  "$ref": "#/components/schemas/PersonaView"
                 }
               }
             },
@@ -68481,7 +68799,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View7"
+                  "$ref": "#/components/schemas/PersonaView"
                 }
               }
             },
@@ -69156,12 +69474,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page23"
+                  "$ref": "#/components/schemas/ProfileVersionViewPage"
                 }
               },
               "application/x-ndjson": {
                 "schema": {
-                  "$ref": "#/components/schemas/View8"
+                  "$ref": "#/components/schemas/ProfileVersionView"
                 }
               },
               "text/csv": {}
@@ -69329,7 +69647,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View8"
+                  "$ref": "#/components/schemas/ProfileVersionView"
                 }
               }
             },
@@ -69742,7 +70060,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View8"
+                  "$ref": "#/components/schemas/ProfileVersionView"
                 }
               }
             },
@@ -69935,7 +70253,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View8"
+                  "$ref": "#/components/schemas/ProfileVersionView"
                 }
               }
             },
@@ -70121,7 +70439,7 @@
             "bearer": []
           }
         ],
-        "summary": "Change a profile version's channel or notes",
+        "summary": "Change a profile version's notes, or withdraw it",
         "tags": [
           "fleet"
         ],
@@ -70553,7 +70871,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page28"
+                  "$ref": "#/components/schemas/ProfileSummaryPage"
                 }
               },
               "application/x-ndjson": {
@@ -71222,7 +71540,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page45"
+                  "$ref": "#/components/schemas/ScheduleViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -71694,7 +72012,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page44"
+                  "$ref": "#/components/schemas/ReportViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -72336,12 +72654,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page4"
+                  "$ref": "#/components/schemas/SavedSearchViewPage"
                 }
               },
               "application/x-ndjson": {
                 "schema": {
-                  "$ref": "#/components/schemas/View2"
+                  "$ref": "#/components/schemas/SavedSearchView"
                 }
               },
               "text/csv": {}
@@ -72509,7 +72827,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View2"
+                  "$ref": "#/components/schemas/SavedSearchView"
                 }
               }
             },
@@ -72923,7 +73241,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View2"
+                  "$ref": "#/components/schemas/SavedSearchView"
                 }
               }
             },
@@ -73116,7 +73434,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View2"
+                  "$ref": "#/components/schemas/SavedSearchView"
                 }
               }
             },
@@ -73625,12 +73943,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page19"
+                  "$ref": "#/components/schemas/SensorViewPage"
                 }
               },
               "application/x-ndjson": {
                 "schema": {
-                  "$ref": "#/components/schemas/View4"
+                  "$ref": "#/components/schemas/SensorView"
                 }
               },
               "text/csv": {}
@@ -73798,7 +74116,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View4"
+                  "$ref": "#/components/schemas/SensorView"
                 }
               }
             },
@@ -74211,7 +74529,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View4"
+                  "$ref": "#/components/schemas/SensorView"
                 }
               }
             },
@@ -74404,7 +74722,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View4"
+                  "$ref": "#/components/schemas/SensorView"
                 }
               }
             },
@@ -74952,7 +75270,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page3"
+                  "$ref": "#/components/schemas/SessionSummaryPage"
                 }
               },
               "application/x-ndjson": {
@@ -75859,12 +76177,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page32"
+                  "$ref": "#/components/schemas/SuppressionViewPage"
                 }
               },
               "application/x-ndjson": {
                 "schema": {
-                  "$ref": "#/components/schemas/View10"
+                  "$ref": "#/components/schemas/SuppressionView"
                 }
               },
               "text/csv": {}
@@ -76032,7 +76350,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View10"
+                  "$ref": "#/components/schemas/SuppressionView"
                 }
               }
             },
@@ -76445,7 +76763,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View10"
+                  "$ref": "#/components/schemas/SuppressionView"
                 }
               }
             },
@@ -76638,7 +76956,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View10"
+                  "$ref": "#/components/schemas/SuppressionView"
                 }
               }
             },
@@ -76973,12 +77291,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page21"
+                  "$ref": "#/components/schemas/TwinPoolSpecViewPage"
                 }
               },
               "application/x-ndjson": {
                 "schema": {
-                  "$ref": "#/components/schemas/View6"
+                  "$ref": "#/components/schemas/TwinPoolSpecView"
                 }
               },
               "text/csv": {}
@@ -77146,7 +77464,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View6"
+                  "$ref": "#/components/schemas/TwinPoolSpecView"
                 }
               }
             },
@@ -77559,7 +77877,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View6"
+                  "$ref": "#/components/schemas/TwinPoolSpecView"
                 }
               }
             },
@@ -77752,7 +78070,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View6"
+                  "$ref": "#/components/schemas/TwinPoolSpecView"
                 }
               }
             },
@@ -78087,7 +78405,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page33"
+                  "$ref": "#/components/schemas/WebhookViewPage"
                 }
               },
               "application/x-ndjson": {
@@ -79551,12 +79869,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Page27"
+                  "$ref": "#/components/schemas/WorldDefinitionViewPage"
                 }
               },
               "application/x-ndjson": {
                 "schema": {
-                  "$ref": "#/components/schemas/View9"
+                  "$ref": "#/components/schemas/WorldDefinitionView"
                 }
               },
               "text/csv": {}
@@ -79738,7 +80056,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View9"
+                  "$ref": "#/components/schemas/WorldDefinitionView"
                 }
               }
             },
@@ -80142,7 +80460,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/View9"
+                  "$ref": "#/components/schemas/WorldDefinitionView"
                 }
               }
             },

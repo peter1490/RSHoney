@@ -1,5 +1,7 @@
 //! Two-person approval (◐ in the matrix): exposing a decoy to the internet, changing egress or
-//! twin policy, releasing a kill switch.
+//! twin policy, releasing a kill switch, and the module changes that need a second person
+//! (credential validity checks, artifact sharing, profile gate overrides, external feed
+//! publication, disclosures, single sign-on, retention below the floor, audit forwarding).
 //!
 //! 1. A person holding the kind's permission **requests** a change; the change is validated
 //!    against the current object and bound to its revision. The request expires.
@@ -43,6 +45,22 @@ api_enum! {
         TwinPolicy => "decoy.twin_policy",
         /// Release an engaged kill switch (`decoys.expose`).
         KillSwitchRelease => "killswitch.release",
+        /// Check captured credentials against the directory (`credentials.cleartext`).
+        CredentialValidityCheck => "credentials.validity_check",
+        /// Send an artifact to a sharing partner (`evidence.download`).
+        ArtifactSharing => "artifact.sharing",
+        /// Promote a profile past its fidelity gate (`deception.manage`).
+        ProfileGateOverride => "profile.gate_override",
+        /// Publish to an external blocking feed (`feeds.publish`).
+        ExternalFeedPublication => "feed.external_publication",
+        /// Disclose a vulnerability or campaign to a third party (`intel.write`).
+        Disclosure => "intel.disclosure",
+        /// Change the single sign-on settings (`admin.manage`).
+        SsoChange => "admin.sso_change",
+        /// Set a retention period below its documented floor (`admin.manage`).
+        RetentionBelowFloor => "admin.retention_below_floor",
+        /// Stop forwarding the audit log (`admin.manage`).
+        AuditForwardingOff => "admin.audit_forwarding_off",
     }
 }
 
@@ -54,6 +72,14 @@ impl ApprovalKind {
                 Permission::ExposeDecoy
             }
             ApprovalKind::EgressPolicy | ApprovalKind::TwinPolicy => Permission::PolicyChange,
+            ApprovalKind::CredentialValidityCheck => Permission::CleartextPasswords,
+            ApprovalKind::ArtifactSharing => Permission::Download,
+            ApprovalKind::ProfileGateOverride => Permission::DeceptionManage,
+            ApprovalKind::ExternalFeedPublication => Permission::FeedsPublish,
+            ApprovalKind::Disclosure => Permission::IntelWrite,
+            ApprovalKind::SsoChange
+            | ApprovalKind::RetentionBelowFloor
+            | ApprovalKind::AuditForwardingOff => Permission::AdminManage,
         }
     }
 
@@ -63,7 +89,7 @@ impl ApprovalKind {
             ApprovalKind::DecoyExposure => Some(ApprovalScope::Exposure),
             ApprovalKind::EgressPolicy => Some(ApprovalScope::Egress),
             ApprovalKind::TwinPolicy => Some(ApprovalScope::TwinPolicy),
-            ApprovalKind::KillSwitchRelease => None,
+            _ => None,
         }
     }
 }
@@ -248,15 +274,34 @@ impl Approvals {
         })
     }
 
-    async fn authorise(ctx: &Ctx, kind: ApprovalKind) -> Result<(), ApiError> {
+    /// Checks that the caller may request, decide or execute a change of `kind`: a person (never
+    /// an API key or a node) holding the kind's permission directly, through a named grant, or
+    /// as a two-person permission. A decision the route already made on that permission is
+    /// reused (no second check, no second audit record); otherwise the permission is decided now.
+    pub async fn authorise(ctx: &Ctx, kind: ApprovalKind) -> Result<Decision, ApiError> {
+        let p = kind.permission();
         if !ctx.principal().is_human() {
             return Err(ApiError::new(ErrorCode::HumanRequired)
                 .detail("two-person changes are requested and approved by people, not API keys")
-                .permission(kind.permission()));
+                .permission(p));
         }
-        match ctx.require(kind.permission()).await? {
-            Decision::TwoPerson(_) | Decision::Direct(_) => Ok(()),
-            _ => Err(ApiError::forbidden(kind.permission())),
+        let decision = if ctx.req.decision.permission() == Some(p) {
+            ctx.req.decision.clone()
+        } else {
+            ctx.require(p).await?
+        };
+        Self::accepts(decision, p)
+    }
+
+    /// Whether `decision` lets a person take part in a change needing `permission`.
+    pub fn accepts(decision: Decision, permission: Permission) -> Result<Decision, ApiError> {
+        match &decision {
+            Decision::TwoPerson(q) | Decision::Direct(q) | Decision::Granted(q, _)
+                if *q == permission =>
+            {
+                Ok(decision)
+            }
+            _ => Err(ApiError::forbidden(permission)),
         }
     }
 
@@ -317,7 +362,7 @@ impl Approvals {
             executed_at: None,
             failure: None,
         };
-        ctx.audit(
+        ctx.audit_write(
             AuditEvent::object("approval", req.id)
                 .after(&req)
                 .approval(req.id)
@@ -358,7 +403,7 @@ impl Approvals {
         next.decided_by = Some(me.clone());
         next.decided_at = Some(now);
         next.decision_comment = comment.map(|c| crate::error::clip(c.trim(), 1000));
-        ctx.audit(
+        ctx.audit_write(
             AuditEvent::object("approval", id)
                 .before(req)
                 .after(&next)
@@ -395,7 +440,7 @@ impl Approvals {
         }
         let mut next = req.clone();
         next.status = ApprovalStatus::Cancelled;
-        ctx.audit(
+        ctx.audit_write(
             AuditEvent::object("approval", id)
                 .before(req)
                 .after(&next)
@@ -435,7 +480,7 @@ impl Approvals {
         claimed.status = ApprovalStatus::Executing;
         claimed.executed_by = Some(me.clone());
         claimed.executed_at = Some(now);
-        ctx.audit(
+        ctx.audit_write(
             AuditEvent::object("approval", id)
                 .before(&req)
                 .after(&claimed)

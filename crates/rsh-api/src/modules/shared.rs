@@ -32,6 +32,7 @@ pub struct Stored<S> {
 /// A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is
 /// also the stored shape, so filters and exports agree.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
+#[schemars(rename = "{S}View")]
 pub struct View<S> {
     /// Identifier.
     pub id: String,
@@ -88,6 +89,10 @@ pub trait Resource: Clone + Serialize + DeserializeOwned + Send + Sync + 'static
     fn prepare_new(&mut self, _ctx: &Ctx) {}
     /// Checks a resource before it is written.
     fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
+        Ok(())
+    }
+    /// Checks a new resource (fields a creation may not set).
+    fn check_new(&self, _ctx: &Ctx) -> Result<(), ApiError> {
         Ok(())
     }
     /// Checks a change from `old` (fields that need another permission or an approval).
@@ -198,6 +203,7 @@ pub async fn create_resource<R: Resource>(
     ApiJson(mut spec): ApiJson<R>,
 ) -> Result<Response, ApiError> {
     spec.prepare_new(&ctx);
+    spec.check_new(&ctx)?;
     spec.validate(&ctx)?;
     let key = spec.key();
     let repo = repo_of::<R>(&ctx)?;
@@ -208,7 +214,7 @@ pub async fn create_resource<R: Resource>(
         spec,
         meta: RecordMeta::new(ctx.now(), &ctx.principal().id),
     };
-    ctx.audit(AuditEvent::object(R::KIND, &key).after(&stored))
+    ctx.audit_write(AuditEvent::object(R::KIND, &key).after(&stored))
         .await?;
     let v = repo.insert(&key, stored).await?;
     let out = view(&ctx, &key, &v);
@@ -237,7 +243,7 @@ pub async fn replace_resource<R: Resource>(
         meta: current.value.meta.clone(),
     };
     next.meta.touch(ctx.now(), &ctx.principal().id);
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object(R::KIND, &key)
             .before(&current.value)
             .after(&next),
@@ -259,7 +265,7 @@ pub async fn delete_resource<R: Resource>(
     let current = load_for_write::<R>(&ctx, &key).await?;
     if_match.check(&etag(R::KIND, &key, current.revision))?;
     R::before_delete(&ctx, &key).await?;
-    ctx.audit(AuditEvent::object(R::KIND, &key).before(&current.value))
+    ctx.audit_write(AuditEvent::object(R::KIND, &key).before(&current.value))
         .await?;
     repo_of::<R>(&ctx)?.delete(&key, current.revision).await?;
     Ok(StatusCode::NO_CONTENT.into_response())

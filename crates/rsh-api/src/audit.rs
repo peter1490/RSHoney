@@ -11,8 +11,8 @@
 //! and audited.
 
 use std::collections::BTreeSet;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
 use rsh_base::BoxFuture;
@@ -309,6 +309,22 @@ pub struct AuditError(pub String);
 pub trait AuditLog: Send + Sync + 'static {
     /// Appends a record. Must be durable when it returns `Ok`.
     fn append(&self, entry: AuditEntry) -> BoxFuture<'_, Result<AuditRecord, AuditError>>;
+    /// Whether records can be committed in the same transaction as the state write they
+    /// describe ([`Ctx::audit_write`](crate::app::Ctx::audit_write) then stages them in the
+    /// request's [`AuditUnit`] and the state repositories commit them with their write).
+    fn transactional(&self) -> bool {
+        false
+    }
+    /// Appends several records, in order (records staged by a request and not committed by a
+    /// state write). Fails as a whole when one append fails.
+    fn append_many(&self, entries: Vec<AuditEntry>) -> BoxFuture<'_, Result<(), AuditError>> {
+        Box::pin(async move {
+            for e in entries {
+                self.append(e).await?;
+            }
+            Ok(())
+        })
+    }
     /// One page of records matching `query` (fields of [`audit_fields`]).
     fn list<'a>(
         &'a self,
@@ -316,6 +332,57 @@ pub trait AuditLog: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<PageOut<AuditRecord>, AuditError>>;
     /// One record.
     fn get<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<AuditRecord>, AuditError>>;
+}
+
+tokio::task_local! {
+    static UNIT: Arc<AuditUnit>;
+}
+
+/// The audit records of one request that wait to be committed together with the request's
+/// state write (same transaction). Staged by [`Ctx::audit_write`](crate::app::Ctx::audit_write)
+/// when the audit log is [`AuditLog::transactional`]; taken by the state repositories when they
+/// write; whatever is left when the handler returns is appended by the operation middleware
+/// (success) or dropped in favour of the failure record (error).
+#[derive(Default)]
+pub struct AuditUnit {
+    staged: Mutex<Vec<AuditEntry>>,
+}
+
+impl AuditUnit {
+    /// Stages a record.
+    pub fn stage(&self, entry: AuditEntry) {
+        self.staged.lock().push(entry);
+    }
+
+    /// Takes every staged record (a state write commits them).
+    pub fn take(&self) -> Vec<AuditEntry> {
+        std::mem::take(&mut *self.staged.lock())
+    }
+
+    /// Puts records back in front (the write that took them failed).
+    pub fn restore(&self, mut entries: Vec<AuditEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut staged = self.staged.lock();
+        entries.append(&mut staged);
+        *staged = entries;
+    }
+
+    /// Whether nothing is staged.
+    pub fn is_empty(&self) -> bool {
+        self.staged.lock().is_empty()
+    }
+
+    /// The unit of the current request, if the caller runs inside one.
+    pub fn current() -> Option<Arc<AuditUnit>> {
+        UNIT.try_with(Arc::clone).ok()
+    }
+
+    /// Runs `f` with `unit` as the current unit.
+    pub async fn scope<F: std::future::Future>(unit: Arc<AuditUnit>, f: F) -> F::Output {
+        UNIT.scope(unit, f).await
+    }
 }
 
 /// Filterable fields of the audit log.

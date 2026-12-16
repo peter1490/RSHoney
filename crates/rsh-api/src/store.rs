@@ -50,6 +50,19 @@ pub enum StoreError {
     /// The backend is unavailable.
     #[error("backend unavailable: {0}")]
     Unavailable(String),
+    /// The audit records staged with the write could not be written: nothing was written.
+    #[error("audit log unavailable: {0}")]
+    AuditUnavailable(String),
+    /// The request would read more than the configured bound of the backend.
+    #[error("too broad: {0}")]
+    TooBroad(String),
+    /// The backend refused the query derived from the request (filter too large, value out of
+    /// range); the caller can fix it.
+    #[error("query refused: {0}")]
+    InvalidQuery(String),
+    /// The time range of the request is longer than the backend allows.
+    #[error("time range refused: {0}")]
+    InvalidTimeRange(String),
 }
 
 impl From<StoreError> for ApiError {
@@ -65,6 +78,17 @@ impl From<StoreError> for ApiError {
             StoreError::Unavailable(m) => {
                 tracing::error!(error = %m, "store unavailable");
                 ApiError::unavailable()
+            }
+            StoreError::AuditUnavailable(m) => {
+                tracing::error!(error = %m, "audit write failed with the state write; action refused");
+                ApiError::new(ErrorCode::AuditUnavailable).retry_after(5)
+            }
+            StoreError::TooBroad(m) => ApiError::new(ErrorCode::Unavailable).detail(format!(
+                "the query reads more than this deployment allows ({m}); narrow the filter or the time range"
+            )),
+            StoreError::InvalidQuery(m) => ApiError::new(ErrorCode::InvalidFilter).detail(m),
+            StoreError::InvalidTimeRange(m) => {
+                ApiError::new(ErrorCode::InvalidTimeRange).detail(m)
             }
         }
     }

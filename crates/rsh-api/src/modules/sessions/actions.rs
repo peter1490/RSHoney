@@ -48,6 +48,7 @@ use crate::modules::detection::drafts::{DraftFormat, DraftSource, DraftSpec, cre
 use crate::modules::detection::routing::{Cidr, KnownScanner, cidr_contains, parse_cidr};
 use crate::modules::live::pins::{Pin, PinTargetKind, create_pin};
 use crate::modules::shared::Stored;
+use crate::modules::sharing::model::{AllowEntry, AllowKind};
 use crate::store::Repository;
 
 /// Default lifetime of a blocking entry.
@@ -219,6 +220,39 @@ pub trait CaseOpener: Send + Sync + 'static {
     fn open(&self, req: CaseOpenRequest, id: CaseId) -> BoxFuture<'_, Result<CaseId, String>>;
 }
 
+/// [`CaseOpener`] over the cases module's [`CaseDirectory`]: the case is stored with the
+/// session as its first item (the default).
+pub struct DirectoryCaseOpener {
+    directory: Arc<dyn crate::modules::cases::CaseDirectory>,
+}
+
+impl DirectoryCaseOpener {
+    /// An opener over `directory`.
+    pub fn new(directory: Arc<dyn crate::modules::cases::CaseDirectory>) -> Self {
+        Self { directory }
+    }
+}
+
+impl CaseOpener for DirectoryCaseOpener {
+    fn open(&self, req: CaseOpenRequest, id: CaseId) -> BoxFuture<'_, Result<CaseId, String>> {
+        Box::pin(async move {
+            self.directory
+                .create(crate::modules::cases::OpenCase {
+                    id,
+                    title: req.title,
+                    description: req.reason,
+                    item: Some((
+                        crate::modules::cases::model::CaseItemKind::Session,
+                        req.session.to_string(),
+                    )),
+                    by: req.opened_by,
+                    at: req.at,
+                })
+                .await
+        })
+    }
+}
+
 /// In-memory [`CaseOpener`] (bounded).
 #[derive(Default)]
 pub struct MemoryCaseOpener {
@@ -279,6 +313,109 @@ pub trait BlockingFeed: Send + Sync + 'static {
         &self,
         entry: BlockEntry,
     ) -> BoxFuture<'_, Result<Result<BlockEntry, BlockRefusal>, String>>;
+}
+
+/// Confidence of an address an analyst blocks from a session with an exploit stage of at least
+/// `trigger` (assumed; the publication engine keeps the highest of merged candidates).
+pub const OPERATOR_BLOCK_CONFIDENCE: u8 = 90;
+
+/// [`BlockingFeed`] over the sharing module (the default): the address goes to the oldest
+/// active internal blocking feed that carries addresses, through the publication engine, which
+/// runs its guard rails again (protected ranges, allow-list, evidence, caps). Without such a
+/// feed the entry is refused with `no_feed`.
+pub struct PublicationBlockingFeed {
+    feeds: Arc<dyn Repository<crate::modules::sharing::model::Feed>>,
+    engine: Arc<dyn crate::modules::sharing::ports::PublicationEngine>,
+    env: Arc<dyn rsh_base::Env>,
+}
+
+impl PublicationBlockingFeed {
+    /// A feed over the sharing module's `feeds` and `engine`.
+    pub fn new(
+        feeds: Arc<dyn Repository<crate::modules::sharing::model::Feed>>,
+        engine: Arc<dyn crate::modules::sharing::ports::PublicationEngine>,
+        env: Arc<dyn rsh_base::Env>,
+    ) -> Self {
+        Self { feeds, engine, env }
+    }
+}
+
+impl BlockingFeed for PublicationBlockingFeed {
+    fn add(
+        &self,
+        entry: BlockEntry,
+    ) -> BoxFuture<'_, Result<Result<BlockEntry, BlockRefusal>, String>> {
+        use crate::modules::sharing::model::{
+            Audience, Candidate, EvidenceRef, ExploitStage, FeedPurpose, FeedSourceClass,
+            Indicator, IndicatorKind, PublicationState,
+        };
+        Box::pin(async move {
+            let now = Timestamp::now(self.env.as_ref());
+            let feeds = self
+                .feeds
+                .scan(MAX_GUARD_SCAN)
+                .await
+                .map_err(|e| e.to_string())?;
+            let feed = feeds
+                .into_iter()
+                .map(|(_, v)| v.value)
+                .filter(|f| {
+                    f.purpose == FeedPurpose::Blocking
+                        && f.audience == Audience::Internal
+                        && f.effective_publication(now) == PublicationState::Active
+                        && f.kinds.contains(&IndicatorKind::Address)
+                })
+                .min_by(|a, b| (a.created_at, a.id).cmp(&(b.created_at, b.id)));
+            let Some(feed) = feed else {
+                return Ok(Err(BlockRefusal {
+                    code: "no_feed".into(),
+                    message: "no active internal blocking feed carries addresses; create one \
+                              in sharing"
+                        .into(),
+                }));
+            };
+            let stage = entry.stage.as_str().parse::<ExploitStage>().ok();
+            let candidate = Candidate {
+                indicator: Indicator {
+                    kind: IndicatorKind::Address,
+                    value: entry.address.to_string(),
+                    algorithm: None,
+                    method: None,
+                },
+                confidence: OPERATOR_BLOCK_CONFIDENCE,
+                first_seen: entry.first_seen,
+                last_seen: entry.last_seen,
+                expires: Some(entry.expires_at),
+                source_class: FeedSourceClass::Unknown,
+                tags: BTreeSet::new(),
+                evidence: entry
+                    .sessions
+                    .iter()
+                    .map(|s| EvidenceRef {
+                        session_id: s.to_string(),
+                        observed_at: entry.last_seen,
+                        stage,
+                        honey_credential: false,
+                        vulns: Vec::new(),
+                    })
+                    .collect(),
+            };
+            let report = self
+                .engine
+                .publish(&feed, std::slice::from_ref(&candidate), &entry.added_by, now)
+                .await?;
+            if let Some(r) = report.rejected.first() {
+                return Ok(Err(BlockRefusal {
+                    code: r.reason.as_str().to_owned(),
+                    message: r.detail.clone(),
+                }));
+            }
+            if report.accepted.is_empty() {
+                return Err("the publication engine neither accepted nor refused".into());
+            }
+            Ok(Ok(entry))
+        })
+    }
 }
 
 /// In-memory [`BlockingFeed`]: merges by address (latest expiry wins), caps the entry count.
@@ -345,26 +482,42 @@ pub struct AllowHit {
     pub name: String,
 }
 
-/// Addresses never to block (production: the sharing allow-list plus the detection module's
-/// known scanners).
+/// Addresses never to block: the sharing module's allow-list (its `network` entries) plus the
+/// detection module's known scanners.
 pub trait AllowList: Send + Sync + 'static {
     /// The entry covering `ip` at `now`, if any.
     fn lookup(&self, ip: IpAddr, now: Timestamp)
     -> BoxFuture<'_, Result<Option<AllowHit>, String>>;
 }
 
-/// Default [`AllowList`]: the known scanners of the detection module and operator entries.
+/// Default [`AllowList`]: the sharing module's allow-list (the one `createAllowEntry` writes and
+/// the publication guard rails read), the detection module's known scanners, and entries added
+/// in process with [`MemoryAllowList::allow`].
 pub struct MemoryAllowList {
     scanners: Arc<dyn Repository<Stored<KnownScanner>>>,
-    /// Operator entries: network, reference, name.
+    shared: Option<Arc<dyn Repository<AllowEntry>>>,
+    /// In-process entries: network, reference, name.
     pub entries: Mutex<Vec<(Cidr, String, String)>>,
 }
 
 impl MemoryAllowList {
-    /// An allow-list over `scanners`.
+    /// An allow-list over `scanners` and in-process entries only.
     pub fn new(scanners: Arc<dyn Repository<Stored<KnownScanner>>>) -> Self {
         Self {
             scanners,
+            shared: None,
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// An allow-list over `scanners` and the sharing module's allow-list `shared`.
+    pub fn with_shared(
+        scanners: Arc<dyn Repository<Stored<KnownScanner>>>,
+        shared: Arc<dyn Repository<AllowEntry>>,
+    ) -> Self {
+        Self {
+            scanners,
+            shared: Some(shared),
             entries: Mutex::new(Vec::new()),
         }
     }
@@ -401,6 +554,29 @@ impl AllowList for MemoryAllowList {
                     reference: r.clone(),
                     name: n.clone(),
                 }));
+            }
+            if let Some(shared) = &self.shared {
+                let entries = shared
+                    .scan(MAX_GUARD_SCAN)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                for (_, v) in entries {
+                    let e = &v.value;
+                    if e.kind != AllowKind::Network {
+                        continue;
+                    }
+                    if parse_cidr(&e.value).is_some_and(|net| cidr_contains(net, ip)) {
+                        return Ok(Some(AllowHit {
+                            list: "allow_list".into(),
+                            reference: e.id.to_string(),
+                            name: if e.note.is_empty() {
+                                e.category.as_str().to_owned()
+                            } else {
+                                crate::error::clip(&e.note, 200)
+                            },
+                        }));
+                    }
+                }
             }
             let scanners = self
                 .scanners
@@ -805,7 +981,8 @@ async fn open_case(
         at: ctx.now(),
         reason,
     };
-    ctx.audit(audit_for(action, id, json!({ "case": case })))
+    // Staged: committed with the case on a transactional store.
+    ctx.audit_write(audit_for(action, id, json!({ "case": case })))
         .await?;
     let case = ctx
         .port::<dyn CaseOpener>()?
@@ -865,6 +1042,7 @@ async fn block_source(
         stage,
         added_by: ctx.principal().id.clone(),
     };
+    // Written before the publication (an effect outside the state store's transaction).
     ctx.audit(audit_for(
         action,
         id,

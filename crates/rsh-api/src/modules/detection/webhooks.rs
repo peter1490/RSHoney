@@ -300,7 +300,7 @@ pub(super) async fn create(
         secret: seal(&ctx, &secret).await?,
         hook: hook.clone(),
     };
-    ctx.audit(AuditEvent::object("webhook", id).after(&hook))
+    ctx.audit_write(AuditEvent::object("webhook", id).after(&hook))
         .await?;
     let v = repo(&ctx)?.insert(&id.to_string(), record).await?;
     let out = WebhookWithSecret {
@@ -338,7 +338,7 @@ pub(super) async fn replace(
     next.hook.events = spec.events;
     next.hook.min_severity = spec.min_severity;
     next.hook.enabled = spec.enabled.unwrap_or(cur.value.hook.enabled);
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("webhook", id)
             .before(&cur.value.hook)
             .after(&next.hook),
@@ -358,7 +358,7 @@ pub(super) async fn delete(
 ) -> Result<Response, ApiError> {
     let cur = load(&ctx, id).await?;
     if_match.check(&etag("webhook", &id.to_string(), cur.revision))?;
-    ctx.audit(AuditEvent::object("webhook", id).before(&cur.value.hook))
+    ctx.audit_write(AuditEvent::object("webhook", id).before(&cur.value.hook))
         .await?;
     repo(&ctx)?.delete(&id.to_string(), cur.revision).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -374,7 +374,7 @@ pub(super) async fn rotate(
     let secret = new_secret(ctx.env());
     let mut next = cur.value.clone();
     next.secret = seal(&ctx, &secret).await?;
-    ctx.audit(AuditEvent::object("webhook", id).action("detection.webhook.rotate_secret"))
+    ctx.audit_write(AuditEvent::object("webhook", id).action("detection.webhook.rotate_secret"))
         .await?;
     let v = repo(&ctx)?
         .update(&id.to_string(), cur.revision, next)

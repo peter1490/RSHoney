@@ -379,7 +379,7 @@ pub(super) async fn replace_retention(
         )));
     }
     let before = retention_view(cur.clone());
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object(RETENTION_KIND, CURRENT)
             .before(&before.settings)
             .after(&settings)

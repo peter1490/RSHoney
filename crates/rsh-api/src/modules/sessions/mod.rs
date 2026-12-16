@@ -24,7 +24,7 @@ use crate::error::{ApiError, ErrorCode};
 use crate::ids::SavedSearchId;
 use crate::list::export::ListSource;
 use crate::list::{FieldSet, ListQuery, ListSpec, NoParams, PageOut};
-use crate::modules::shared::{Resource, crud, memory_repo};
+use crate::modules::shared::{Resource, crud};
 use model::{
     MemorySessionStore, SessionRecord, SessionStore, SessionSummary, TransactionRecord,
     session_fields,
@@ -50,10 +50,18 @@ pub fn register(r: &mut Registrar) {
     r.port(|| {
         Arc::new(MemoryObjectStore::new(ObjectStoreLimits::default())) as Arc<dyn ObjectStore>
     });
+    // On the store backend, the `objects` table and the buckets answer first.
+    let index = r.existing::<crate::backend::objects::ObjectIndex>();
     r.port(move || {
-        Arc::new(objects::SessionObjectCatalog::new(sessions)) as Arc<dyn objects::ObjectCatalog>
+        let base: Arc<dyn objects::ObjectCatalog> =
+            Arc::new(objects::SessionObjectCatalog::new(sessions));
+        match index {
+            Some(ix) => Arc::new(crate::backend::objects::StoreObjectCatalog::new(ix, base))
+                as Arc<dyn objects::ObjectCatalog>,
+            None => base,
+        }
     });
-    r.port(|| memory_repo::<SavedSearch>(10_000));
+    r.resource_repository::<SavedSearch>(10_000);
     r.add(
         Op::get("/api/v1/sessions", "searchSessions", READ)
             .summary("Search sessions")
@@ -170,17 +178,39 @@ const ACTION_ACCESS: Access = Access::AnyOf(&[
 
 fn register_actions(r: &mut Registrar) {
     use crate::modules::detection::routing::KnownScanner;
-    let scanners = r.port(|| memory_repo::<KnownScanner>(10_000));
-    r.port(|| memory_repo::<rsh_core::fleet::Decoy>(100_000));
-    r.port(|| memory_repo::<crate::modules::live::pins::Pin>(100_000));
+    let scanners = r.resource_repository::<KnownScanner>(10_000);
+    r.resource_repository::<rsh_core::fleet::Decoy>(100_000);
+    r.resource_repository::<crate::modules::live::pins::Pin>(100_000);
+    // The sharing module's allow-list (same collection, whichever module registers first).
+    let shared_allow = r.repository::<crate::modules::sharing::model::AllowEntry>(
+        "allow_entry",
+        crate::modules::sharing::ports::MAX_ALLOW_ENTRIES,
+    );
     r.port(move || {
-        Arc::new(actions::MemoryAllowList::new(scanners)) as Arc<dyn actions::AllowList>
+        Arc::new(actions::MemoryAllowList::with_shared(scanners, shared_allow))
+            as Arc<dyn actions::AllowList>
     });
     r.port(|| {
         Arc::new(actions::MemoryLabReplayQueue::default()) as Arc<dyn actions::LabReplayQueue>
     });
-    r.port(|| Arc::new(actions::MemoryCaseOpener::default()) as Arc<dyn actions::CaseOpener>);
-    r.port(|| Arc::new(actions::MemoryBlockingFeed::default()) as Arc<dyn actions::BlockingFeed>);
+    // Cases opened from a session go to the cases module (same collection and directory,
+    // whichever module registers first).
+    let cases = r.repository::<crate::modules::cases::model::Case>("case", 100_000);
+    let env = r.env();
+    let directory = r.port(|| {
+        Arc::new(crate::modules::cases::RepoCaseDirectory::new(cases, env))
+            as Arc<dyn crate::modules::cases::CaseDirectory>
+    });
+    r.port(|| {
+        Arc::new(actions::DirectoryCaseOpener::new(directory)) as Arc<dyn actions::CaseOpener>
+    });
+    // Blocking goes through the sharing module's publication engine.
+    let (feeds, engine) = crate::modules::sharing::publication(r);
+    let env = r.env();
+    r.port(|| {
+        Arc::new(actions::PublicationBlockingFeed::new(feeds, engine, env))
+            as Arc<dyn actions::BlockingFeed>
+    });
     r.port(|| {
         Arc::new(actions::MemorySessionControl::default()) as Arc<dyn actions::SessionControl>
     });

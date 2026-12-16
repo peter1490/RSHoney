@@ -209,7 +209,7 @@ async fn change(
     if_match.check(&etag("alert", &key, cur.revision))?;
     let mut next = cur.value.clone();
     f(&mut next)?;
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("alert", id)
             .before(&cur.value)
             .after(&next)

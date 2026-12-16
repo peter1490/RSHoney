@@ -48,4 +48,4 @@ Types mirror `rsh-malware`: `Hashes`, `Provenance`/`ArrivalChannel`, `AnalysisRe
 - No operation yet to list archives or shares on their own, or to revoke an archive. Both are visible on the artifact page.
 - `ShareSettings` lives in a port. If the framework's `ApiConfig` gains a sharing section, it should move there.
 - The `ash` share id kind is local to this module. It should move to `crate::ids`.
-- A partner is the only approval that sharing requires. If a two-person approval is wanted, the framework's `ApprovalKind` needs a new variant.
+- A partner is the only approval that sharing requires. `ApprovalKind::ArtifactSharing` exists if a two-person approval is wanted. Partners come from `[[sharing.destinations]]` in the deployment configuration.

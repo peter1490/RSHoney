@@ -364,10 +364,30 @@ impl Resource for ProfileVersion {
         }
         Ok(())
     }
+    /// A version is registered in `development`: `canary` and `fleet` are reached only through
+    /// `promoteProfileVersion`, which holds the fidelity gate (and its two-person override).
+    fn check_new(&self, _ctx: &Ctx) -> Result<(), ApiError> {
+        if self.channel != ReleaseChannel::Development {
+            return Err(ApiError::new(ErrorCode::PolicyViolation).detail(
+                "a version is registered in `development`; promote it with `promoteProfileVersion`",
+            ));
+        }
+        Ok(())
+    }
+    /// The bundle never changes; the channel changes here only to `withdrawn` (promotion goes
+    /// through the fidelity gate, and a withdrawn version stays withdrawn).
     fn check_change(&self, old: &Self, _ctx: &Ctx) -> Result<(), ApiError> {
         if self.bundle_sha256 != old.bundle_sha256 {
             return Err(ApiError::new(ErrorCode::PolicyViolation)
                 .detail("a registered version is immutable; register a new version"));
+        }
+        if self.channel != old.channel
+            && (self.channel != ReleaseChannel::Withdrawn
+                || old.channel == ReleaseChannel::Withdrawn)
+        {
+            return Err(ApiError::new(ErrorCode::PolicyViolation).detail(
+                "the channel changes here only to `withdrawn`; promote with `promoteProfileVersion`",
+            ));
         }
         Ok(())
     }

@@ -62,6 +62,10 @@ pub struct NodeCredentialRecord {
     /// Revocation time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<Timestamp>,
+    /// The credential that replaced this one (rotation); it stays valid until its own
+    /// (shortened) expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<NodeCredentialId>,
 }
 
 /// Validates node credentials.

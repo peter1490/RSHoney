@@ -1,54 +1,53 @@
 //! `rsh-api`: the control-plane API server.
 //!
-//! This binary wires the in-memory ports: it is for development and demonstrations. Production
-//! wiring (PostgreSQL state store, ClickHouse events store, S3 object store, KMS secret box and
-//! signer) is the integration crate's job; it builds the same [`rsh_api::ApiBuilder`] with
-//! those ports.
+//! Configuration: a TOML file (`--config`, `RSH_API_CONFIG`), then the `RSH_*` variables of
+//! `deploy/dev/README.md`, then flags (see [`rsh_api::deploy`]). Secrets may come from files
+//! and always print as `[redacted]`.
+//!
+//! * default: serve on PostgreSQL, ClickHouse and S3 (refuses to start when a schema is behind:
+//!   run `--migrate` first);
+//! * `--check`: validate the configuration, print it (secrets redacted) and probe every store
+//!   and the identity provider read-only; exit 1 when something is wrong;
+//! * `--migrate`: apply the PostgreSQL migrations and the ClickHouse schema, create missing
+//!   buckets, then exit;
+//! * `--dev-memory-stores`: serve on `rsh-store`'s in-memory doubles (nothing persists);
+//!   refused unless asked.
+//!
+//! `/healthz` is liveness; `/readyz` reports the identity provider keys, the audit log and the
+//! `health()` of every store. SIGTERM or Ctrl-C stop accepting, then drain in-flight requests.
 
-use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use rsh_api::ApiBuilder;
 use rsh_api::auth::fetch::ReqwestFetcher;
 use rsh_api::auth::oidc::{OidcConfig, OidcVerifier, parse_role_map};
-use rsh_api::{ApiBuilder, ApiConfig};
+use rsh_api::backend::StoreBackend;
+use rsh_api::deploy::{DeployConfig, OpenStores};
 use rsh_base::{Env, SystemEnv};
 
-/// Command line (every option also reads an environment variable).
+/// Command line (the variables of `rsh_api::deploy::ENV_VARS` override the file; flags
+/// override both).
 #[derive(Parser, Debug)]
 #[command(name = "rsh-api", version, about = "RSHoney control-plane API")]
 struct Args {
-    /// Address to listen on.
-    #[arg(long, env = "RSH_API_LISTEN", default_value = "127.0.0.1:8081")]
-    listen: SocketAddr,
-    /// OIDC issuer URL (https, or http to a loopback host). Without it only API keys work.
-    #[arg(long, env = "RSH_OIDC_ISSUER")]
-    oidc_issuer: Option<String>,
-    /// Audience the API accepts in access tokens.
-    #[arg(long, env = "RSH_OIDC_AUDIENCE", default_value = "rsh-api")]
-    oidc_audience: String,
-    /// Claim holding the groups.
-    #[arg(long, env = "RSH_OIDC_GROUPS_CLAIM", default_value = "groups")]
-    oidc_groups_claim: String,
-    /// Group→role mapping, `group=role,group=role` (default: `rsh-<role>` for every role).
-    #[arg(long, env = "RSH_OIDC_ROLE_MAP")]
-    oidc_role_map: Option<String>,
-    /// Allowed CORS origins, comma-separated (default: none, CORS closed).
-    #[arg(long, env = "RSH_API_CORS_ORIGINS", value_delimiter = ',')]
-    cors_origins: Vec<String>,
-    /// Send `Strict-Transport-Security` (behind a TLS-terminating proxy).
-    #[arg(long, env = "RSH_API_HSTS")]
-    hsts: bool,
-    /// Largest request body, bytes.
-    #[arg(long, env = "RSH_API_MAX_BODY_BYTES", default_value_t = 1024 * 1024)]
-    max_body_bytes: usize,
-    /// Request time limit, seconds.
-    #[arg(long, env = "RSH_API_REQUEST_TIMEOUT_SECS", default_value_t = 30)]
-    request_timeout_secs: u64,
-    /// Log format: `json` or `text`.
-    #[arg(long, env = "RSH_LOG_FORMAT", default_value = "json")]
-    log_format: String,
+    /// Configuration file (TOML).
+    #[arg(long, env = "RSH_API_CONFIG")]
+    config: Option<PathBuf>,
+    /// Validate the configuration and probe the stores read-only, then exit.
+    #[arg(long, conflicts_with = "migrate")]
+    check: bool,
+    /// Apply the store schemas (PostgreSQL migrations, ClickHouse tables, buckets), then exit.
+    #[arg(long)]
+    migrate: bool,
+    /// Serve on in-memory stores: nothing persists (development only).
+    #[arg(long)]
+    dev_memory_stores: bool,
+    /// Address to listen on (overrides `RSH_API_LISTEN` and the file).
+    #[arg(long)]
+    listen: Option<std::net::SocketAddr>,
 }
 
 fn init_logs(format: &str) {
@@ -86,61 +85,182 @@ async fn shutdown_signal() {
     tracing::info!("shutdown requested");
 }
 
+fn load(args: &Args) -> Result<DeployConfig, String> {
+    let mut cfg = match &args.config {
+        Some(p) => DeployConfig::from_file(p).map_err(|e| e.to_string())?,
+        None => DeployConfig::default(),
+    };
+    cfg.apply_env(&DeployConfig::process_env())
+        .map_err(|e| e.to_string())?;
+    if let Some(l) = args.listen {
+        cfg.api.listen = l;
+    }
+    if args.dev_memory_stores {
+        cfg.dev.memory_stores = true;
+    }
+    cfg.resolve_secrets().map_err(|e| e.to_string())?;
+    cfg.validate().map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let args = Args::parse();
-    init_logs(&args.log_format);
-    match run(args).await {
+    let cfg = match load(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("rsh-api: {e}");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    init_logs(&cfg.api.log_format);
+    let result = if args.check {
+        check(&cfg).await
+    } else if args.migrate {
+        migrate(&cfg).await
+    } else {
+        serve(cfg).await
+    };
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(error = %e, "rsh-api stopped");
+            eprintln!("rsh-api: {e}");
             std::process::ExitCode::FAILURE
         }
     }
 }
 
-async fn run(args: Args) -> Result<(), String> {
-    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
-    let config = ApiConfig {
-        cors_origins: args
-            .cors_origins
-            .into_iter()
-            .filter(|o| !o.is_empty())
-            .collect(),
-        hsts: args.hsts,
-        max_body_bytes: args.max_body_bytes,
-        request_timeout: Duration::from_secs(args.request_timeout_secs.max(1)),
-        ..ApiConfig::default()
+fn oidc_verifier(
+    cfg: &DeployConfig,
+    env: Arc<dyn Env>,
+) -> Result<Option<Arc<OidcVerifier>>, String> {
+    let Some(o) = &cfg.oidc else {
+        return Ok(None);
     };
-    let mut builder = ApiBuilder::new(env.clone(), config.clone());
-    match &args.oidc_issuer {
-        Some(issuer) => {
-            let mut cfg = OidcConfig::new(issuer, &args.oidc_audience);
-            cfg.groups_claim = args.oidc_groups_claim.clone();
-            if let Some(map) = &args.oidc_role_map {
-                cfg.role_map =
-                    parse_role_map(map).map_err(|e| format!("RSH_OIDC_ROLE_MAP: {e}"))?;
+    let mut c = OidcConfig::new(&o.issuer, &o.audience);
+    c.groups_claim = o.groups_claim.clone();
+    c.console_client_id = o.console_client_id.clone();
+    c.cli_client_id = o.cli_client_id.clone();
+    if let Some(map) = &o.role_map {
+        c.role_map = parse_role_map(map).map_err(|e| format!("oidc.role_map: {e}"))?;
+    }
+    let fetcher = ReqwestFetcher::new(Duration::from_secs(10)).map_err(|e| e.to_string())?;
+    Ok(Some(Arc::new(OidcVerifier::new(c, Arc::new(fetcher), env))))
+}
+
+fn open(cfg: &DeployConfig, env: Arc<dyn Env>) -> Result<Option<OpenStores>, String> {
+    match &cfg.stores {
+        Some(s) => OpenStores::open(s, env.clone(), env)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
+}
+
+async fn check(cfg: &DeployConfig) -> Result<(), String> {
+    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    println!(
+        "# effective configuration (secrets redacted)\n{}",
+        cfg.redacted()
+    );
+    let mut failed = Vec::new();
+    if let Some(stores) = open(cfg, env.clone())? {
+        for (name, h) in stores.health().await {
+            let ok = h.is_healthy();
+            println!(
+                "{} {name}: reachable={} schema_current={} latency_ms={}{}",
+                if ok { "ok  " } else { "FAIL" },
+                h.reachable,
+                h.schema_current,
+                h.latency_ms,
+                h.detail.map(|d| format!(" ({d})")).unwrap_or_default()
+            );
+            if !ok {
+                failed.push(name);
             }
-            let fetcher =
-                ReqwestFetcher::new(Duration::from_secs(10)).map_err(|e| e.to_string())?;
-            let oidc = Arc::new(OidcVerifier::new(cfg, Arc::new(fetcher), env.clone()));
+        }
+    } else {
+        println!("ok   stores: in-memory doubles (development)");
+    }
+    if let Some(oidc) = oidc_verifier(cfg, env)? {
+        match oidc.refresh().await {
+            Ok(_) => println!("ok   identity provider keys"),
+            Err(e) => {
+                println!("FAIL identity provider keys: {e}");
+                failed.push("oidc".into());
+            }
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("not ready: {}", failed.join(", ")))
+    }
+}
+
+async fn migrate(cfg: &DeployConfig) -> Result<(), String> {
+    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let Some(stores) = open(cfg, env)? else {
+        return Err("--migrate needs real stores (the in-memory doubles have no schema)".into());
+    };
+    for line in stores.migrate().await.map_err(|e| e.to_string())? {
+        tracing::info!(step = %line, "migrated");
+        println!("{line}");
+    }
+    Ok(())
+}
+
+async fn serve(cfg: DeployConfig) -> Result<(), String> {
+    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let config = cfg.api_config();
+    let limits = cfg.limits.backend_limits();
+    let backend = match open(&cfg, env.clone())? {
+        Some(stores) => {
+            for (name, h) in stores.health().await {
+                if h.reachable && !h.schema_current {
+                    return Err(format!(
+                        "{name}: schema is not current; run `rsh-api --migrate` first"
+                    ));
+                }
+                if !h.reachable {
+                    tracing::warn!(store = %name, "store unreachable at start; readiness reports it until it answers");
+                }
+            }
+            Arc::new(stores.backend(env.clone(), limits))
+        }
+        None => {
+            tracing::warn!(
+                "development wiring: rsh-store's in-memory doubles and an ephemeral signing \
+                 key; everything is lost on exit"
+            );
+            Arc::new(StoreBackend::memory(env.clone()))
+        }
+    };
+    let mut builder = backend
+        .install(ApiBuilder::new(env.clone(), config.clone()))
+        .with_port::<rsh_api::modules::artifacts::model::ShareSettings>(Arc::new(
+            cfg.sharing.clone(),
+        ))
+        .with_port::<rsh_api::modules::credentials::validity::ValiditySettings>(Arc::new(
+            cfg.validity.settings(),
+        ));
+    match oidc_verifier(&cfg, env.clone())? {
+        Some(oidc) => {
             if let Err(e) = oidc.refresh().await {
                 tracing::warn!(error = %e, "identity provider unreachable at start; readiness reports it until it answers");
             }
             builder = builder.with_oidc(oidc);
         }
-        None => {
-            tracing::warn!("RSH_OIDC_ISSUER is not set: people cannot sign in, only API keys work")
-        }
+        None => tracing::warn!(
+            "no identity provider configured: people cannot sign in, only API keys and node \
+             tokens authenticate"
+        ),
     }
-    tracing::warn!(
-        "development wiring: in-memory state, events, objects, audit log and an ephemeral \
-         signing key; everything is lost on exit"
-    );
     let app = builder.build().map_err(|e| e.0)?;
-    let listener = tokio::net::TcpListener::bind(args.listen)
+    let listener = tokio::net::TcpListener::bind(cfg.api.listen)
         .await
-        .map_err(|e| format!("bind {}: {e}", args.listen))?;
+        .map_err(|e| format!("bind {}: {e}", cfg.api.listen))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     tracing::info!(listen = %local, "rsh-api listening");
     rsh_api::server::serve(listener, app.router(), &config, shutdown_signal())

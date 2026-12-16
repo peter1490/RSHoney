@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::app::{ApiPath, Ctx};
 use crate::error::ApiError;
-use crate::ids::{ContentJobId, RuleDraftId};
+use crate::ids::{DetectionJobId, RuleDraftId};
 use crate::list::ListQuery;
 use crate::macros::api_enum;
 use crate::modules::sessions::model::{SessionRecord, SessionStore, session_fields};
@@ -104,7 +104,7 @@ pub struct ExportReceipt {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DetectionJob {
     /// Identifier.
-    pub id: ContentJobId,
+    pub id: DetectionJobId,
     /// Kind.
     pub kind: JobKind,
     /// Draft or rule identifier.
@@ -167,7 +167,7 @@ pub enum Progress<T> {
 #[derive(Clone, Debug, Serialize)]
 pub struct DraftTestRequest {
     /// Job.
-    pub job: ContentJobId,
+    pub job: DetectionJobId,
     /// Draft.
     pub draft: RuleDraftId,
     /// Definition revision.
@@ -182,7 +182,7 @@ pub struct DraftTestRequest {
 #[derive(Clone, Debug, Serialize)]
 pub struct BacktestRequest {
     /// Job.
-    pub job: ContentJobId,
+    pub job: DetectionJobId,
     /// The rule (rsh-alert format).
     pub rule: AlertRule,
     /// Window start.
@@ -213,7 +213,7 @@ pub trait RuleTester: Send + Sync + 'static {
 #[derive(Clone, Debug, Serialize)]
 pub struct ExportRequest {
     /// Job.
-    pub job: ContentJobId,
+    pub job: DetectionJobId,
     /// Draft.
     pub draft: RuleDraftId,
     /// Format.
@@ -388,7 +388,7 @@ pub fn jobs(ctx: &Ctx) -> Result<Arc<dyn Repository<DetectionJob>>, ApiError> {
 /// A new queued job.
 pub fn new_job(ctx: &Ctx, kind: JobKind, object_id: &str, revision: u64) -> DetectionJob {
     DetectionJob {
-        id: ContentJobId::generate(ctx.env()),
+        id: DetectionJobId::generate(ctx.env()),
         kind,
         object_id: object_id.to_owned(),
         object_revision: revision,
@@ -423,7 +423,7 @@ pub fn accepted(job: DetectionJob) -> Response {
 
 pub(super) async fn get_job(
     ctx: Ctx,
-    ApiPath(id): ApiPath<ContentJobId>,
+    ApiPath(id): ApiPath<DetectionJobId>,
 ) -> Result<axum::Json<JobView>, ApiError> {
     let v = jobs(&ctx)?
         .get(&id.to_string())

@@ -208,7 +208,10 @@ fn parse<T: serde::de::DeserializeOwned>(v: &Value, p: &str) -> Option<T> {
     v.pointer(p).and_then(|x| T::deserialize(x).ok())
 }
 
-/// Builds a record from events (ordered by time); fields come from the first event that has them.
+/// Builds a record from events (ordered by time); fields come from the first event that has them,
+/// except the furthest stage and the severity (the highest `rshoney.alert.severity` of the
+/// session's events: a session no alert covers has none), and each transaction's request and
+/// response digests come from its event's `rshoney.capture`.
 pub fn record_from_events(
     id: SessionId,
     events: Vec<(TransactionId, Event)>,
@@ -268,6 +271,9 @@ pub fn record_from_events(
         if let Some(src) = parse::<ResponseSource>(&v, "/rshoney/response/source") {
             sources.insert(src);
         }
+        if let Some(sev) = parse::<Severity>(&v, "/rshoney/alert/severity") {
+            summary.severity = Some(summary.severity.map_or(sev, |m| m.max(sev)));
+        }
         if let Some(stage) = parse::<AttackStage>(&v, "/rshoney/attribution/stage") {
             summary.max_stage = Some(summary.max_stage.map_or(stage, |m| m.max(stage)));
         }
@@ -284,12 +290,16 @@ pub fn record_from_events(
     summary.vulns = vulns.into_iter().collect();
     let transactions = events
         .into_iter()
-        .map(|(tid, e)| TransactionRecord {
-            id: tid,
-            at: e.timestamp,
-            event: e,
-            request_sha256: None,
-            response_sha256: None,
+        .map(|(tid, e)| {
+            let capture = e.rshoney.capture.as_ref();
+            let digest = |s: Option<&String>| s.and_then(|s| s.parse::<Sha256Digest>().ok());
+            TransactionRecord {
+                id: tid,
+                at: e.timestamp,
+                request_sha256: digest(capture.and_then(|c| c.request_body_sha256.as_ref())),
+                response_sha256: digest(capture.and_then(|c| c.response_body_sha256.as_ref())),
+                event: e,
+            }
         })
         .collect();
     Some(SessionRecord {

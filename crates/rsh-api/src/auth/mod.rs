@@ -44,6 +44,9 @@ api_enum! {
         ApiKey => "api_key",
         /// A sensor or farm node.
         Node => "node",
+        /// A platform component (retention job, pipeline stage). Never authenticated through
+        /// the API; appears in audit records those components wrote to the shared chain.
+        System => "system",
     }
 }
 

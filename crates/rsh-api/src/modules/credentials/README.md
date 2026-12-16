@@ -46,5 +46,5 @@ Captured credential attempts, credential-intelligence patterns, attempted names 
 
 ## Gaps
 
-- The two-person flow is local to this module, because the framework's `ApprovalKind` is closed and its `authorise` refuses grant holders. A framework change is requested.
+- The two-person flow is still local to this module. The framework now has `ApprovalKind::CredentialValidityCheck` and an `authorise` that accepts grant holders; the flow should move onto it.
 - `MAX_DIRECTORY_SCAN` bounds the attempts considered; older attempts are not included.

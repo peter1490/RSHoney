@@ -43,6 +43,12 @@ pub struct Check {
     pub ok: bool,
 }
 
+/// Readiness checks a deployment adds (the stores' `health()`): injected as a port.
+pub trait ReadinessProbe: Send + Sync + 'static {
+    /// The checks, each passing or not.
+    fn checks(&self) -> rsh_base::BoxFuture<'_, Vec<Check>>;
+}
+
 /// Readiness.
 #[derive(Serialize, JsonSchema)]
 pub struct Readiness {
@@ -206,6 +212,9 @@ async fn ready(State(state): State<AppState>) -> Response {
         name: "audit_log".into(),
         ok: state.audit_log().list(&q).await.is_ok(),
     });
+    if let Some(probe) = state.port::<dyn ReadinessProbe>() {
+        checks.extend(probe.checks().await);
+    }
     let failing: Vec<&str> = checks.iter().filter(|c| !c.ok).map(|c| c.name.as_str()).collect();
     if !failing.is_empty() {
         return ApiError::unavailable()

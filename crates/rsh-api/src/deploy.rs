@@ -1,0 +1,844 @@
+//! Deployment configuration of the `rsh-api` binary: a TOML file, overridden by `RSH_*`
+//! environment variables, overridden by command-line flags. Secrets may come from files
+//! (`*_file` settings or `RSH_*_FILE` variables); every secret prints as `[redacted]`.
+//!
+//! ```toml
+//! [api]
+//! listen = "0.0.0.0:8081"
+//! cors_origins = ["https://console.example"]
+//! hsts = true
+//!
+//! [oidc]
+//! issuer = "https://sso.example/dex"
+//! audience = "rsh-api"
+//! groups_claim = "groups"
+//! role_map = "secops=analyst,secops-admins=admin"
+//!
+//! [stores]                      # rsh-store's StoreConfig, as is
+//! clickhouse.url = "http://clickhouse:8123"
+//! s3.endpoint = "http://rustfs:9000"
+//!
+//! [secrets]                     # secret values read from files
+//! database_url_file = "/run/secrets/rsh-database-url"
+//! clickhouse_password_file = "/run/secrets/rsh-clickhouse-password"
+//! s3_secret_access_key_file = "/run/secrets/rsh-s3-secret"
+//!
+//! [dev]
+//! memory_stores = false         # true: rsh-store's in-memory doubles (development only)
+//! ```
+//!
+//! Without a `[stores]` section or any store variable the binary refuses to start, unless the
+//! development switch asks for the in-memory doubles.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rsh_base::Env;
+use rsh_store::Secret;
+use rsh_store::config::StoreConfig;
+use rsh_store::events::{ClickHouseEventStore, EventStore};
+use rsh_store::health::HealthReport;
+use rsh_store::objects::{ObjectKind, ObjectStoreExt, S3ObjectStore};
+use rsh_store::state::{PgStateStore, StateStore};
+use serde::{Deserialize, Serialize};
+
+use crate::backend::objects::{Bucket, Buckets};
+use crate::backend::{BackendLimits, StoreBackend};
+
+/// Largest configuration or secret file read, bytes.
+const MAX_FILE_BYTES: u64 = 1 << 20;
+
+/// Why the configuration cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum DeployError {
+    /// The file could not be read or parsed.
+    #[error("configuration file {path}: {message}")]
+    File {
+        /// Path.
+        path: String,
+        /// Why.
+        message: String,
+    },
+    /// A setting is missing or unusable.
+    #[error("setting {name}: {message}")]
+    Invalid {
+        /// Setting (file key or variable).
+        name: String,
+        /// Why.
+        message: String,
+    },
+    /// A store could not be opened.
+    #[error("store: {0}")]
+    Store(String),
+}
+
+fn invalid(name: &str, message: impl Into<String>) -> DeployError {
+    DeployError::Invalid {
+        name: name.to_owned(),
+        message: message.into(),
+    }
+}
+
+/// `[api]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApiSection {
+    /// Address to listen on.
+    pub listen: SocketAddr,
+    /// Allowed CORS origins (none: CORS closed).
+    pub cors_origins: Vec<String>,
+    /// Send `Strict-Transport-Security` (behind a TLS-terminating proxy).
+    pub hsts: bool,
+    /// Largest request body, bytes.
+    pub max_body_bytes: usize,
+    /// Request time limit, seconds.
+    pub request_timeout_secs: u64,
+    /// Log format: `json` or `text`.
+    pub log_format: String,
+}
+
+impl Default for ApiSection {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], 8081)),
+            cors_origins: Vec::new(),
+            hsts: false,
+            max_body_bytes: 1024 * 1024,
+            request_timeout_secs: 30,
+            log_format: "json".into(),
+        }
+    }
+}
+
+/// `[oidc]`: the identity provider people sign in with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OidcSection {
+    /// Issuer URL (https, or http to a loopback host).
+    pub issuer: String,
+    /// Audience the API accepts in access tokens.
+    pub audience: String,
+    /// Claim holding the groups.
+    pub groups_claim: String,
+    /// Group→role mapping, `group=role,group=role` (default: `rsh-<role>` for every role).
+    pub role_map: Option<String>,
+    /// Console client id (authorization code with PKCE), published by `getAuthConfig`.
+    pub console_client_id: Option<String>,
+    /// Command-line client id, published by `getAuthConfig`.
+    pub cli_client_id: Option<String>,
+}
+
+impl Default for OidcSection {
+    fn default() -> Self {
+        Self {
+            issuer: String::new(),
+            audience: "rsh-api".into(),
+            groups_claim: "groups".into(),
+            role_map: None,
+            console_client_id: None,
+            cli_client_id: None,
+        }
+    }
+}
+
+/// `[secrets]`: secret values read from files (one value per file, trailing newline ignored).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecretFiles {
+    /// PostgreSQL URL (it holds the password).
+    pub database_url_file: Option<PathBuf>,
+    /// ClickHouse password.
+    pub clickhouse_password_file: Option<PathBuf>,
+    /// S3 secret access key.
+    pub s3_secret_access_key_file: Option<PathBuf>,
+}
+
+/// `[dev]`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DevSection {
+    /// Run on `rsh-store`'s in-memory doubles: nothing persists. Refused unless set.
+    pub memory_stores: bool,
+}
+
+/// `[limits]`: bounds of the store adapters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitsSection {
+    /// Most records read for one list request of a collection kept in the generic form.
+    pub max_collection_scan: usize,
+    /// Most audit records read for one filtered audit-log request.
+    pub max_audit_scan: usize,
+    /// Most distinct sessions considered for one session search page.
+    pub max_session_candidates: u32,
+    /// Most events read to assemble the sessions of one search page.
+    pub max_session_events: usize,
+    /// Window searched when a session search has no lower time bound, days.
+    pub default_session_window_days: u32,
+    /// Longest session, hours.
+    pub max_session_hours: u32,
+}
+
+impl Default for LimitsSection {
+    fn default() -> Self {
+        let d = BackendLimits::default();
+        Self {
+            max_collection_scan: d.max_collection_scan,
+            max_audit_scan: d.max_audit_scan,
+            max_session_candidates: d.max_session_candidates,
+            max_session_events: d.max_session_events,
+            default_session_window_days: u32::try_from(d.default_session_window.as_secs() / 86_400)
+                .unwrap_or(30),
+            max_session_hours: u32::try_from(d.max_session_duration.as_secs() / 3600)
+                .unwrap_or(168),
+        }
+    }
+}
+
+impl LimitsSection {
+    /// The adapter bounds.
+    pub fn backend_limits(&self) -> BackendLimits {
+        BackendLimits {
+            max_collection_scan: self.max_collection_scan.max(1),
+            max_audit_scan: self.max_audit_scan.max(1),
+            max_session_candidates: self.max_session_candidates.max(1),
+            max_session_events: self.max_session_events.max(1),
+            default_session_window: Duration::from_secs(
+                u64::from(self.default_session_window_days.max(1)).saturating_mul(86_400),
+            ),
+            max_session_duration: Duration::from_secs(
+                u64::from(self.max_session_hours.max(1)).saturating_mul(3600),
+            ),
+            ..BackendLimits::default()
+        }
+    }
+}
+
+/// Validity checking of captured credentials (decision D7): off unless switched on with the
+/// recorded approval.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ValiditySection {
+    /// Master switch (default off).
+    pub enabled: bool,
+    /// The recorded approval (`approver`, `approved_at` as an RFC 3339 string, `reference`);
+    /// required when enabled.
+    pub approval: Option<crate::modules::credentials::validity::ValidityApproval>,
+    /// Default lifetime of a request, seconds.
+    pub request_ttl_secs: u64,
+    /// Longest lifetime of a request, seconds.
+    pub max_ttl_secs: u64,
+}
+
+impl Default for ValiditySection {
+    fn default() -> Self {
+        let d = crate::modules::credentials::validity::ValiditySettings::default();
+        Self {
+            enabled: d.enabled,
+            approval: d.approval,
+            request_ttl_secs: d.request_ttl.as_secs(),
+            max_ttl_secs: d.max_ttl.as_secs(),
+        }
+    }
+}
+
+impl ValiditySection {
+    /// The settings the credentials module reads.
+    pub fn settings(&self) -> crate::modules::credentials::validity::ValiditySettings {
+        crate::modules::credentials::validity::ValiditySettings {
+            enabled: self.enabled,
+            approval: self.approval.clone(),
+            request_ttl: Duration::from_secs(self.request_ttl_secs),
+            max_ttl: Duration::from_secs(self.max_ttl_secs),
+        }
+    }
+}
+
+/// The whole deployment configuration.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeployConfig {
+    /// HTTP server.
+    pub api: ApiSection,
+    /// Identity provider (absent: only API keys and node tokens authenticate).
+    pub oidc: Option<OidcSection>,
+    /// The stores (`rsh-store`'s configuration).
+    pub stores: Option<StoreConfig>,
+    /// Secret values from files.
+    pub secrets: SecretFiles,
+    /// Adapter bounds.
+    pub limits: LimitsSection,
+    /// Development switches.
+    pub dev: DevSection,
+    /// Established sharing partners (`[[sharing.destinations]]`; none by default).
+    pub sharing: crate::modules::artifacts::model::ShareSettings,
+    /// Validity checking of captured credentials (off by default).
+    pub validity: ValiditySection,
+}
+
+/// Environment variables read (besides `RSH_*_FILE` for the three secrets).
+pub const ENV_VARS: &[&str] = &[
+    "RSH_API_LISTEN",
+    "RSH_API_CORS_ORIGINS",
+    "RSH_API_HSTS",
+    "RSH_API_MAX_BODY_BYTES",
+    "RSH_API_REQUEST_TIMEOUT_SECS",
+    "RSH_LOG_FORMAT",
+    "RSH_OIDC_ISSUER",
+    "RSH_OIDC_AUDIENCE",
+    "RSH_OIDC_GROUPS_CLAIM",
+    "RSH_OIDC_ROLE_MAP",
+    "RSH_API_DEV_MEMORY_STORES",
+    "RSH_CLICKHOUSE_URL",
+    "RSH_CLICKHOUSE_DATABASE",
+    "RSH_CLICKHOUSE_USER",
+    "RSH_CLICKHOUSE_PASSWORD",
+    "RSH_DATABASE_URL",
+    "RSH_S3_ENDPOINT",
+    "RSH_S3_REGION",
+    "RSH_S3_ACCESS_KEY_ID",
+    "RSH_S3_SECRET_ACCESS_KEY",
+];
+
+fn read_bounded(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    f.take(MAX_FILE_BYTES.saturating_add(1))
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+        return Err(format!("larger than {MAX_FILE_BYTES} bytes"));
+    }
+    Ok(text)
+}
+
+fn secret_file(name: &str, path: &Path) -> Result<Secret, DeployError> {
+    let text = read_bounded(path).map_err(|m| invalid(name, format!("{}: {m}", path.display())))?;
+    let value = text.trim_end_matches(['\n', '\r']).to_owned();
+    if value.is_empty() {
+        return Err(invalid(name, format!("{} is empty", path.display())));
+    }
+    Ok(Secret::new(value))
+}
+
+fn flag(name: &str, v: &str) -> Result<bool, DeployError> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" | "" => Ok(false),
+        _ => Err(invalid(name, "expects true or false")),
+    }
+}
+
+fn number<T: std::str::FromStr>(name: &str, v: &str) -> Result<T, DeployError> {
+    v.trim()
+        .parse()
+        .map_err(|_| invalid(name, "expects a whole number"))
+}
+
+impl DeployConfig {
+    /// Parses a configuration file.
+    pub fn from_file(path: &Path) -> Result<Self, DeployError> {
+        let file_err = |message: String| DeployError::File {
+            path: path.display().to_string(),
+            message,
+        };
+        let text = read_bounded(path).map_err(file_err)?;
+        toml::from_str(&text).map_err(|e| file_err(e.to_string()))
+    }
+
+    /// Applies the variables of `vars` (as [`ENV_VARS`] and `RSH_*_FILE` name them).
+    pub fn apply_env(&mut self, vars: &BTreeMap<String, String>) -> Result<(), DeployError> {
+        let get = |k: &str| vars.get(k).map(String::as_str);
+        if let Some(v) = get("RSH_API_LISTEN") {
+            self.api.listen = v
+                .trim()
+                .parse()
+                .map_err(|_| invalid("RSH_API_LISTEN", "expects host:port"))?;
+        }
+        if let Some(v) = get("RSH_API_CORS_ORIGINS") {
+            self.api.cors_origins = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(v) = get("RSH_API_HSTS") {
+            self.api.hsts = flag("RSH_API_HSTS", v)?;
+        }
+        if let Some(v) = get("RSH_API_MAX_BODY_BYTES") {
+            self.api.max_body_bytes = number("RSH_API_MAX_BODY_BYTES", v)?;
+        }
+        if let Some(v) = get("RSH_API_REQUEST_TIMEOUT_SECS") {
+            self.api.request_timeout_secs = number("RSH_API_REQUEST_TIMEOUT_SECS", v)?;
+        }
+        if let Some(v) = get("RSH_LOG_FORMAT") {
+            self.api.log_format = v.trim().to_owned();
+        }
+        let oidc_vars = [
+            "RSH_OIDC_ISSUER",
+            "RSH_OIDC_AUDIENCE",
+            "RSH_OIDC_GROUPS_CLAIM",
+            "RSH_OIDC_ROLE_MAP",
+        ];
+        if oidc_vars.iter().any(|k| vars.contains_key(*k)) {
+            let o = self.oidc.get_or_insert_with(OidcSection::default);
+            if let Some(v) = get("RSH_OIDC_ISSUER") {
+                o.issuer = v.trim().to_owned();
+            }
+            if let Some(v) = get("RSH_OIDC_AUDIENCE") {
+                o.audience = v.trim().to_owned();
+            }
+            if let Some(v) = get("RSH_OIDC_GROUPS_CLAIM") {
+                o.groups_claim = v.trim().to_owned();
+            }
+            if let Some(v) = get("RSH_OIDC_ROLE_MAP") {
+                o.role_map = Some(v.to_owned());
+            }
+        }
+        if let Some(v) = get("RSH_API_DEV_MEMORY_STORES") {
+            self.dev.memory_stores = flag("RSH_API_DEV_MEMORY_STORES", v)?;
+        }
+        for (k, field) in [
+            ("RSH_DATABASE_URL_FILE", 0),
+            ("RSH_CLICKHOUSE_PASSWORD_FILE", 1),
+            ("RSH_S3_SECRET_ACCESS_KEY_FILE", 2),
+        ] {
+            if let Some(v) = get(k) {
+                let p = Some(PathBuf::from(v));
+                match field {
+                    0 => self.secrets.database_url_file = p,
+                    1 => self.secrets.clickhouse_password_file = p,
+                    _ => self.secrets.s3_secret_access_key_file = p,
+                }
+            }
+        }
+        let store_vars = rsh_store::config::ENV_VARS;
+        if store_vars.iter().any(|k| vars.contains_key(*k)) {
+            let s = self.stores.get_or_insert_with(StoreConfig::default);
+            if let Some(v) = get("RSH_CLICKHOUSE_URL") {
+                s.clickhouse.url = v.to_owned();
+            }
+            if let Some(v) = get("RSH_CLICKHOUSE_DATABASE") {
+                s.clickhouse.database = v.to_owned();
+            }
+            if let Some(v) = get("RSH_CLICKHOUSE_USER") {
+                s.clickhouse.user = v.to_owned();
+            }
+            if let Some(v) = get("RSH_CLICKHOUSE_PASSWORD") {
+                s.clickhouse.password = Secret::new(v);
+            }
+            if let Some(v) = get("RSH_DATABASE_URL") {
+                s.postgres.url = Secret::new(v);
+            }
+            if let Some(v) = get("RSH_S3_ENDPOINT") {
+                s.s3.endpoint = v.to_owned();
+            }
+            if let Some(v) = get("RSH_S3_REGION") {
+                s.s3.region = v.to_owned();
+            }
+            if let Some(v) = get("RSH_S3_ACCESS_KEY_ID") {
+                s.s3.access_key_id = v.to_owned();
+            }
+            if let Some(v) = get("RSH_S3_SECRET_ACCESS_KEY") {
+                s.s3.secret_access_key = Secret::new(v);
+            }
+        }
+        Ok(())
+    }
+
+    /// The variables of the process environment this configuration reads.
+    pub fn process_env() -> BTreeMap<String, String> {
+        ENV_VARS
+            .iter()
+            .copied()
+            .chain([
+                "RSH_DATABASE_URL_FILE",
+                "RSH_CLICKHOUSE_PASSWORD_FILE",
+                "RSH_S3_SECRET_ACCESS_KEY_FILE",
+            ])
+            .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
+            .collect()
+    }
+
+    /// Reads the secret files into the store configuration.
+    pub fn resolve_secrets(&mut self) -> Result<(), DeployError> {
+        let files = self.secrets.clone();
+        let any = files.database_url_file.is_some()
+            || files.clickhouse_password_file.is_some()
+            || files.s3_secret_access_key_file.is_some();
+        if !any {
+            return Ok(());
+        }
+        let s = self.stores.get_or_insert_with(StoreConfig::default);
+        if let Some(p) = &files.database_url_file {
+            s.postgres.url = secret_file("secrets.database_url_file", p)?;
+        }
+        if let Some(p) = &files.clickhouse_password_file {
+            s.clickhouse.password = secret_file("secrets.clickhouse_password_file", p)?;
+        }
+        if let Some(p) = &files.s3_secret_access_key_file {
+            s.s3.secret_access_key = secret_file("secrets.s3_secret_access_key_file", p)?;
+        }
+        Ok(())
+    }
+
+    /// Checks what can be checked without a network.
+    pub fn validate(&self) -> Result<(), DeployError> {
+        if !matches!(self.api.log_format.as_str(), "json" | "text") {
+            return Err(invalid("api.log_format", "expects json or text"));
+        }
+        if self.api.max_body_bytes == 0 {
+            return Err(invalid("api.max_body_bytes", "must be positive"));
+        }
+        if let Some(o) = &self.oidc {
+            if o.issuer.trim().is_empty() {
+                return Err(invalid("oidc.issuer", "missing"));
+            }
+            let url = reqwest::Url::parse(&o.issuer)
+                .map_err(|e| invalid("oidc.issuer", e.to_string()))?;
+            let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+            if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+                return Err(invalid(
+                    "oidc.issuer",
+                    "must be https (http only to a loopback host)",
+                ));
+            }
+            if o.audience.trim().is_empty() {
+                return Err(invalid("oidc.audience", "missing"));
+            }
+            if let Some(m) = &o.role_map {
+                crate::auth::oidc::parse_role_map(m).map_err(|e| invalid("oidc.role_map", e))?;
+            }
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for (i, d) in self.sharing.destinations.iter().enumerate() {
+            let field = |f: &str| format!("sharing.destinations[{i}].{f}");
+            for (f, v) in [
+                ("id", &d.id),
+                ("name", &d.name),
+                ("kind", &d.kind),
+                ("approved_by", &d.approved_by),
+                ("reference", &d.reference),
+            ] {
+                if v.trim().is_empty() || v.chars().count() > 200 {
+                    return Err(invalid(&field(f), "1 to 200 characters"));
+                }
+            }
+            if d.id.chars().count() > 64 {
+                return Err(invalid(&field("id"), "at most 64 characters"));
+            }
+            if !ids.insert(d.id.trim()) {
+                return Err(invalid(&field("id"), "used twice"));
+            }
+        }
+        let v = &self.validity;
+        if v.request_ttl_secs == 0 || v.request_ttl_secs > v.max_ttl_secs {
+            return Err(invalid(
+                "validity.request_ttl_secs",
+                "positive, at most validity.max_ttl_secs",
+            ));
+        }
+        if v.enabled {
+            v.settings().require_enabled().map_err(|_| {
+                invalid(
+                    "validity.approval",
+                    "required (approver and reference) when enabled",
+                )
+            })?;
+        }
+        match (&self.stores, self.dev.memory_stores) {
+            (Some(_), true) => Err(invalid(
+                "dev.memory_stores",
+                "set together with a store configuration: choose one",
+            )),
+            (None, false) => Err(invalid(
+                "stores",
+                "no store configured: set RSH_DATABASE_URL, RSH_CLICKHOUSE_URL and RSH_S3_* \
+                 (or a [stores] section), or ask for the in-memory doubles with \
+                 --dev-memory-stores",
+            )),
+            (Some(s), false) => {
+                s.validate().map_err(|e| invalid("stores", e.to_string()))?;
+                if s.postgres.url.is_empty() {
+                    return Err(invalid("stores.postgres.url", "missing (RSH_DATABASE_URL)"));
+                }
+                Ok(())
+            }
+            (None, true) => Ok(()),
+        }
+    }
+
+    /// The effective configuration as TOML, every secret `[redacted]`.
+    pub fn redacted(&self) -> String {
+        toml::to_string_pretty(self).unwrap_or_else(|e| format!("# unprintable: {e}"))
+    }
+
+    /// The server settings of [`crate::ApiConfig`].
+    pub fn api_config(&self) -> crate::ApiConfig {
+        crate::ApiConfig {
+            cors_origins: self.api.cors_origins.clone(),
+            hsts: self.api.hsts,
+            max_body_bytes: self.api.max_body_bytes,
+            request_timeout: Duration::from_secs(self.api.request_timeout_secs.max(1)),
+            ..crate::ApiConfig::default()
+        }
+    }
+}
+
+/// The real stores of a configuration, opened (connection pools are lazy: nothing is written).
+pub struct OpenStores {
+    /// PostgreSQL.
+    pub state: Arc<PgStateStore>,
+    /// ClickHouse.
+    pub events: Arc<ClickHouseEventStore>,
+    /// The four buckets.
+    pub buckets: Vec<(ObjectKind, Arc<S3ObjectStore>)>,
+    /// The configuration they were opened with.
+    pub config: StoreConfig,
+}
+
+/// The bucket kinds, in [`Buckets`] order.
+pub const BUCKET_KINDS: [ObjectKind; 4] = [
+    ObjectKind::Capture,
+    ObjectKind::Artifact,
+    ObjectKind::Sample,
+    ObjectKind::Profile,
+];
+
+impl OpenStores {
+    /// Opens the stores of `cfg` (S3 request signing uses `wall`, the real clock).
+    pub fn open(
+        cfg: &StoreConfig,
+        env: Arc<dyn Env>,
+        wall: Arc<dyn Env>,
+    ) -> Result<Self, DeployError> {
+        let store = |e: rsh_store::StoreError| DeployError::Store(e.to_string());
+        let state = Arc::new(PgStateStore::connect(&cfg.postgres, env.clone()).map_err(store)?);
+        let events = Arc::new(
+            ClickHouseEventStore::new(cfg.clickhouse.clone(), cfg.retention.clone(), env)
+                .map_err(store)?,
+        );
+        let mut buckets = Vec::new();
+        for kind in BUCKET_KINDS {
+            buckets.push((
+                kind,
+                Arc::new(S3ObjectStore::new(&cfg.s3, kind, wall.clone()).map_err(store)?),
+            ));
+        }
+        Ok(Self {
+            state,
+            events,
+            buckets,
+            config: cfg.clone(),
+        })
+    }
+
+    /// Health of every store (read-only probes).
+    pub async fn health(&self) -> Vec<(String, HealthReport)> {
+        let mut out = vec![
+            ("postgres".to_owned(), self.state.health().await),
+            ("clickhouse".to_owned(), self.events.health().await),
+        ];
+        for (kind, b) in &self.buckets {
+            out.push((format!("s3:{kind}"), b.health().await));
+        }
+        out
+    }
+
+    /// Applies the PostgreSQL migrations, the ClickHouse schema and creates missing buckets.
+    pub async fn migrate(&self) -> Result<Vec<String>, DeployError> {
+        let store = |e: rsh_store::StoreError| DeployError::Store(e.to_string());
+        let mut done = Vec::new();
+        let report = rsh_store::state::migrate(&self.config.postgres)
+            .await
+            .map_err(store)?;
+        done.push(format!("postgres: {report:?}"));
+        let v = self.events.ensure_schema().await.map_err(store)?;
+        done.push(format!("clickhouse: schema {v:?}"));
+        for (kind, b) in &self.buckets {
+            let created = b.ensure_bucket().await.map_err(store)?;
+            done.push(format!(
+                "s3:{kind}: {}",
+                if created { "created" } else { "present" }
+            ));
+        }
+        Ok(done)
+    }
+
+    /// The API backend on these stores.
+    pub fn backend(&self, env: Arc<dyn Env>, limits: BackendLimits) -> StoreBackend {
+        let bucket = |i: usize| -> Arc<dyn Bucket> {
+            match self.buckets.get(i) {
+                Some((_, b)) => b.clone(),
+                None => self.buckets[0].1.clone(),
+            }
+        };
+        let state: Arc<dyn StateStore> = self.state.clone();
+        let events: Arc<dyn EventStore> = self.events.clone();
+        StoreBackend::new(
+            state,
+            events,
+            self.config.clickhouse.limits,
+            Buckets {
+                captures: bucket(0),
+                artifacts: bucket(1),
+                samples: bucket(2),
+                profiles: bucket(3),
+            },
+            env,
+            limits,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vars(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn file_then_environment() {
+        let mut c: DeployConfig = toml::from_str(
+            r#"
+            [api]
+            listen = "0.0.0.0:9000"
+            hsts = true
+            [oidc]
+            issuer = "https://sso.example/dex"
+            [stores.clickhouse]
+            url = "http://clickhouse:8123"
+            "#,
+        )
+        .unwrap();
+        c.apply_env(&vars(&[
+            ("RSH_API_LISTEN", "127.0.0.1:7000"),
+            ("RSH_DATABASE_URL", "postgres://rsh:hunter2@db/rsh"),
+            ("RSH_OIDC_AUDIENCE", "console"),
+        ]))
+        .unwrap();
+        assert_eq!(c.api.listen.port(), 7000);
+        assert!(c.api.hsts);
+        let o = c.oidc.as_ref().unwrap();
+        assert_eq!(o.issuer, "https://sso.example/dex");
+        assert_eq!(o.audience, "console");
+        let s = c.stores.as_ref().unwrap();
+        assert_eq!(s.clickhouse.url, "http://clickhouse:8123");
+        assert_eq!(s.postgres.url.expose(), "postgres://rsh:hunter2@db/rsh");
+        c.validate().unwrap();
+        // Secrets never print.
+        let shown = c.redacted();
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("[redacted]"), "{shown}");
+        assert!(!format!("{c:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn secrets_from_files() {
+        let dir = std::env::temp_dir().join(format!("rsh-api-deploy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("db");
+        std::fs::write(&p, "postgres://rsh:s3cr3t@db/rsh\n").unwrap();
+        let mut c = DeployConfig::default();
+        c.apply_env(&vars(&[("RSH_DATABASE_URL_FILE", p.to_str().unwrap())]))
+            .unwrap();
+        c.resolve_secrets().unwrap();
+        let s = c.stores.as_ref().unwrap();
+        assert_eq!(s.postgres.url.expose(), "postgres://rsh:s3cr3t@db/rsh");
+        assert!(!c.redacted().contains("s3cr3t"));
+        std::fs::write(&p, "").unwrap();
+        assert!(
+            c.resolve_secrets().is_err(),
+            "an empty secret file is refused"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sharing_partners_and_validity_checking() {
+        let mut c: DeployConfig = toml::from_str(
+            r#"
+            [dev]
+            memory_stores = true
+            [[sharing.destinations]]
+            id = "cert-eu"
+            name = "CERT-EU"
+            kind = "misp"
+            approved_by = "ciso"
+            approved_at = "2026-01-01T00:00:00Z"
+            reference = "AGR-12"
+            max_tlp = "amber"
+            [validity]
+            enabled = true
+            request_ttl_secs = 3600
+            [validity.approval]
+            approver = "dpo"
+            approved_at = "2026-01-02T00:00:00Z"
+            reference = "D7-2026"
+            "#,
+        )
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.sharing.destinations[0].id, "cert-eu");
+        let s = c.validity.settings();
+        assert!(s.require_enabled().is_ok());
+        assert_eq!(s.request_ttl, Duration::from_secs(3600));
+        // On without an approval, or a partner named twice, is refused.
+        c.validity.approval = None;
+        assert!(c.validate().is_err());
+        c.validity.enabled = false;
+        c.validate().unwrap();
+        let again = c.sharing.destinations[0].clone();
+        c.sharing.destinations.push(again);
+        assert!(c.validate().is_err());
+        // Off and empty by default.
+        let d = DeployConfig::default();
+        assert!(d.sharing.destinations.is_empty());
+        assert!(!d.validity.enabled);
+    }
+
+    #[test]
+    fn in_memory_stores_only_when_asked() {
+        let c = DeployConfig::default();
+        let e = c.validate().unwrap_err().to_string();
+        assert!(e.contains("--dev-memory-stores"), "{e}");
+        let mut c = DeployConfig::default();
+        c.apply_env(&vars(&[("RSH_API_DEV_MEMORY_STORES", "1")]))
+            .unwrap();
+        c.validate().unwrap();
+        c.apply_env(&vars(&[("RSH_DATABASE_URL", "postgres://x@db/rsh")]))
+            .unwrap();
+        assert!(c.validate().is_err(), "both at once is refused");
+    }
+
+    #[test]
+    fn bad_values_are_refused() {
+        for (k, v) in [
+            ("RSH_API_LISTEN", "nowhere"),
+            ("RSH_API_HSTS", "maybe"),
+            ("RSH_API_MAX_BODY_BYTES", "-1"),
+        ] {
+            let mut c = DeployConfig::default();
+            assert!(c.apply_env(&vars(&[(k, v)])).is_err(), "{k}={v}");
+        }
+        let mut c = DeployConfig::default();
+        c.dev.memory_stores = true;
+        c.apply_env(&vars(&[("RSH_OIDC_ISSUER", "http://sso.example")]))
+            .unwrap();
+        assert!(c.validate().is_err(), "plain http to a remote issuer");
+        assert!(
+            toml::from_str::<DeployConfig>("[api]\nlisten_on = 1\n").is_err(),
+            "unknown keys are refused"
+        );
+    }
+}

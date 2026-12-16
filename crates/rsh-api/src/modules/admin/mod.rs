@@ -43,7 +43,7 @@ use crate::ids::{ApiKeyId, ApprovalId, AuditRecordId, BackupId, GrantId, Integra
 use crate::list::export::ListSource;
 use crate::list::{ExportFormat, FieldSet, ListQuery, ListSpec, NoParams, PageOut};
 use crate::modules::shared::repo_source;
-use crate::store::{MemoryRepository, Repository, Versioned};
+use crate::store::{Repository, Versioned};
 use rsh_core::ports::SecretBox;
 use rsh_core::ports::memory::MemorySecretBox;
 
@@ -78,10 +78,7 @@ pub fn register(r: &mut Registrar) {
 fn integration_routes(r: &mut Registrar) {
     use integrations as i;
     let env = r.env();
-    r.port(|| {
-        Arc::new(MemoryRepository::<i::IntegrationRecord>::new(1_000))
-            as Arc<dyn Repository<i::IntegrationRecord>>
-    });
+    r.repository::<i::IntegrationRecord>("integration_record", 1_000);
     r.port(|| {
         Arc::new(MemorySecretBox::new(
             rsh_base::random_array(env.as_ref()),
@@ -171,13 +168,8 @@ fn integration_routes(r: &mut Registrar) {
 
 fn settings_routes(r: &mut Registrar) {
     use settings as s;
-    r.port(|| {
-        Arc::new(MemoryRepository::<s::RetentionRecord>::new(1))
-            as Arc<dyn Repository<s::RetentionRecord>>
-    });
-    r.port(|| {
-        Arc::new(MemoryRepository::<s::SsoRecord>::new(1)) as Arc<dyn Repository<s::SsoRecord>>
-    });
+    r.repository::<s::RetentionRecord>("retention_record", 1);
+    r.repository::<s::SsoRecord>("sso_record", 1);
     r.port(|| Arc::new(s::MemoryRetentionApplier::default()) as Arc<dyn s::RetentionApplier>);
     r.port(|| Arc::new(s::MemorySsoApplier::default()) as Arc<dyn s::SsoApplier>);
     r.add(
@@ -215,10 +207,9 @@ fn settings_routes(r: &mut Registrar) {
 
 fn change_routes(r: &mut Registrar) {
     use changes as c;
-    r.port(|| {
-        Arc::new(MemoryRepository::<c::AdminChangeRecord>::new(10_000))
-            as Arc<dyn Repository<c::AdminChangeRecord>>
-    });
+    for kind in c::KINDS {
+        r.approval_executor(kind, Arc::new(c::AdminChangeExecutor(kind)));
+    }
     let aid = "Change request identifier.";
     r.add(
         Op::get("/api/v1/admin/changes", "listAdminChanges", MANAGE)
@@ -337,12 +328,9 @@ fn change_routes(r: &mut Registrar) {
 
 fn backup_routes(r: &mut Registrar) {
     use backups as b;
-    r.port(|| {
-        Arc::new(MemoryRepository::<b::BackupRecord>::new(10_000))
-            as Arc<dyn Repository<b::BackupRecord>>
-    });
+    r.repository::<b::BackupRecord>("backup_record", 10_000);
     r.port(|| Arc::new(b::MemoryBackupRunner::default()) as Arc<dyn b::BackupRunner>);
-    r.port(|| crate::modules::shared::memory_repo::<b::Licence>(10_000));
+    r.resource_repository::<b::Licence>(10_000);
     r.add(
         Op::get("/api/v1/admin/backups", "listBackups", MANAGE)
             .summary("List backups")
@@ -703,7 +691,7 @@ async fn create_key(ctx: Ctx, ApiJson(body): ApiJson<NewApiKey>) -> Result<Respo
         },
         ctx.now(),
     );
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("api_key", id)
             .after(&view)
             .detail(json!({
@@ -754,7 +742,7 @@ async fn revoke_key(
     let mut next = cur.value.clone();
     next.revoked_at = Some(ctx.now());
     next.revoked_by = Some(ctx.principal().id.clone());
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("api_key", id)
             .before(&ApiKeyView::of(cur.clone(), ctx.now()))
             .after(&ApiKeyView::of(
@@ -920,7 +908,7 @@ async fn create_grant(ctx: Ctx, ApiJson(body): ApiJson<NewGrant>) -> Result<Resp
         revoked_at: None,
         revoked_by: None,
     };
-    ctx.audit(AuditEvent::object("grant", id).after(&grant).detail(json!({
+    ctx.audit_write(AuditEvent::object("grant", id).after(&grant).detail(json!({
         "principal": grant.principal,
         "permission": grant.permission,
         "expires_at": grant.expires_at,
@@ -960,7 +948,7 @@ async fn revoke_grant(
     let mut next = cur.value.clone();
     next.revoked_at = Some(ctx.now());
     next.revoked_by = Some(ctx.principal().id.clone());
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("grant", id)
             .before(&cur.value)
             .after(&next),

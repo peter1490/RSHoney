@@ -21,7 +21,6 @@ use axum::response::Response;
 use http::StatusCode;
 use rsh_base::BoxFuture;
 use rsh_core::event::SecretField;
-use rsh_core::ids::{Id, IdKind};
 use rsh_core::{SessionId, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -38,17 +37,7 @@ use crate::macros::api_enum;
 use crate::modules::shared::repo_source;
 use crate::store::{Repository, StoreError, Versioned};
 
-/// Marker of validity-check identifiers (`vck_`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ValidityCheckKind {}
-
-impl IdKind for ValidityCheckKind {
-    const PREFIX: &'static str = "vck";
-    const NAME: &'static str = "ValidityCheck";
-}
-
-/// Identifier of a validity-check request (`vck_`).
-pub type ValidityCheckId = Id<ValidityCheckKind>;
+pub use crate::ids::ValidityCheckId;
 
 const KIND: &str = "validity_check";
 
@@ -419,7 +408,7 @@ pub(super) async fn request(
         outcome: None,
         refusal: None,
     };
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object(KIND, check.id)
             .after(&check)
             .action("credentials.validity_check.request")
@@ -505,7 +494,7 @@ pub(super) async fn reject(
     next.decided_by = Some(ctx.principal().id.clone());
     next.decided_at = Some(ctx.now());
     next.decision_comment = clip_comment(d.comment)?;
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object(KIND, id)
             .before(&cur.value)
             .after(&next)

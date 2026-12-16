@@ -35,7 +35,7 @@ use crate::list::export::ListSource;
 use crate::list::{Filter, ListQuery, ListSpec, NoParams, PageOut};
 use crate::modules::credentials::honey::{HoneyCredential, HoneyCredentialStore};
 use crate::modules::shared::repo_source;
-use crate::store::{MemoryRepository, Repository, Versioned};
+use crate::store::{Repository, Versioned};
 pub use model::{
     DevMinter, Honeytoken, KeyStanding, MemoryTripStore, MintError, MintRequest, Minted,
     ObservedOn, Placement, PlacementMethod, StoredHoneytoken, TOKEN_VALUE_CONTEXT, TokenClass,
@@ -66,13 +66,8 @@ pub const MAX_GRAPH_NODES: usize = 1000;
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
     let env = r.env();
-    r.port(|| {
-        Arc::new(MemoryRepository::<StoredHoneytoken>::new(100_000))
-            as Arc<dyn Repository<StoredHoneytoken>>
-    });
-    r.port(|| {
-        Arc::new(MemoryRepository::<Placement>::new(1_000_000)) as Arc<dyn Repository<Placement>>
-    });
+    r.repository::<StoredHoneytoken>("stored_honeytoken", 100_000);
+    r.repository::<Placement>("placement", 1_000_000);
     r.port(|| Arc::new(MemoryTripStore::default()) as Arc<dyn TripStore>);
     let menv = env.clone();
     r.port(|| Arc::new(DevMinter::new(menv)) as Arc<dyn TokenMinter>);
@@ -211,8 +206,10 @@ impl HoneytokenView {
     }
 }
 
-/// A token with its placements.
+/// A token with its placements (schema `HoneytokenWithPlacements`: `HoneytokenDetail` is the
+/// event dataset's).
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "HoneytokenWithPlacements")]
 pub struct HoneytokenDetail {
     /// The token.
     #[serde(flatten)]
@@ -657,7 +654,7 @@ async fn create(ctx: Ctx, ApiJson(body): ApiJson<NewHoneytoken>) -> Result<Respo
         updated_at: now,
         updated_by: me,
     };
-    ctx.audit(AuditEvent::object(KIND, id).after(&token).detail(json!({
+    ctx.audit_write(AuditEvent::object(KIND, id).after(&token).detail(json!({
         "kind": token.kind.as_str(),
         "descriptor": token.descriptor,
         "registry_id": token.registry_id,
@@ -743,7 +740,7 @@ async fn update(
     }
     t.updated_at = ctx.now();
     t.updated_by = ctx.principal().id.clone();
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object(KIND, id)
             .before(&cur.value.token)
             .after(&next.token),

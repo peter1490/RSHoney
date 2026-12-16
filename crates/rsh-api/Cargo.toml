@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+# One integration-test binary (tests/it/main.rs) instead of one per file.
+autotests = false
 
 [lib]
 path = "src/lib.rs"
@@ -17,6 +19,8 @@ path = "src/main.rs"
 [dependencies]
 rsh-base = { workspace = true }
 rsh-core = { workspace = true }
+# Storage: PostgreSQL state store, ClickHouse events store, S3 objects (docs/05 §7).
+rsh-store = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
@@ -35,8 +39,10 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
 # Crate-specific dependencies (not in the workspace table). Pure Rust or ring, permissive licences.
 http = "1.4"
+ipnet = { version = "2.12", features = ["serde"] }
 http-body-util = "0.1.3"
 hyper = { version = "1.8", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.22", features = ["server-auto", "server-graceful", "tokio", "service"] }
@@ -46,6 +52,8 @@ rustls-platform-verifier = "0.7.1"
 schemars = "1.2.3"
 serde_path_to_error = "0.1.20"
 serde_urlencoded = "0.7.1"
+# Configuration file (TOML).
+toml = { version = "1.2.3", default-features = false, features = ["display", "parse", "serde", "std"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "catch-panic"] }
 
@@ -56,3 +64,7 @@ proptest = { workspace = true }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

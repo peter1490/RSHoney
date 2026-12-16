@@ -109,6 +109,16 @@ api_kinds! {
     TokenTrip / TokenTripId => "trp",
     /// An artifact archive job (`arc_`).
     ArchiveJob / ArchiveJobId => "arc",
+    /// A request to check captured credentials against the directory (`vck_`).
+    ValidityCheck / ValidityCheckId => "vck",
+    /// A share of an artifact with a partner (`ash_`).
+    ArtifactShare / ArtifactShareId => "ash",
+    /// A detection job: rule test, backtest or export (`djb_`).
+    DetectionJob / DetectionJobId => "djb",
+    /// A triage verdict on a novelty candidate (`nvd_`).
+    NoveltyVerdict / NoveltyVerdictId => "nvd",
+    /// An analyst operation on actors (`aop_`).
+    ActorOperation / ActorOperationId => "aop",
 }
 
 /// Prefix of an `rsh-api` identifier kind (for messages).

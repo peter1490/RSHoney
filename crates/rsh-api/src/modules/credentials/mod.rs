@@ -38,7 +38,7 @@ use crate::ids::{CredentialAttemptId, GrantId};
 use crate::list::eval::select;
 use crate::list::export::ListSource;
 use crate::list::{FieldSet, ListQuery, ListSpec, NoParams, PageOut};
-use crate::store::{MemoryRepository, Repository, StoreError};
+use crate::store::StoreError;
 
 /// Module description.
 pub const MODULE: ModuleInfo = ModuleInfo {
@@ -297,10 +297,7 @@ pub fn register(r: &mut Registrar) {
     });
     r.port(|| Arc::new(validity::ValiditySettings::default()));
     r.port(|| Arc::new(validity::RefusingValidityChecker) as Arc<dyn validity::ValidityChecker>);
-    r.port(|| {
-        Arc::new(MemoryRepository::<validity::ValidityCheck>::new(10_000))
-            as Arc<dyn Repository<validity::ValidityCheck>>
-    });
+    r.repository::<validity::ValidityCheck>("validity_check", 10_000);
     r.add(
         Op::get(
             "/api/v1/credentials/patterns",

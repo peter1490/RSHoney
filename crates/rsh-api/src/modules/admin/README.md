@@ -44,6 +44,7 @@ privacy review"); treating them as two-person floors is a design choice.
 
 ## Gaps
 
-- The change flow is module-local because `authz::approvals::ApprovalKind` is closed; adding
-  `sso_settings`, `retention` and `audit_forwarding` kinds there would unify the approval queue.
+- Changes run on the framework's approvals (kinds `admin.sso_change`,
+  `admin.retention_below_floor`, `admin.audit_forwarding_off`) and show in `/approvals`; the
+  `/admin/changes` routes keep their shape over them. `failure` now holds an error code.
 - SSO settings are stored here but `ApiConfig` has no OIDC section; the applier port is the seam.

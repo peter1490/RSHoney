@@ -59,10 +59,7 @@ Every write is audited before it is committed (`profiles.miss.replay`, `profiles
 
 ## Gaps
 
-- The override flow is module-local: `ApprovalKind` is closed (framework). It should become
-  `ApprovalKind::ProfileGateOverride` with a matrix row, so overrides show in `/approvals`.
-- `registerProfileVersion`/`replaceProfileVersion` (fleet CRUD) can still set any channel
-  directly; `tests/fleet.rs` relies on that. They should refuse channel changes other than
-  withdrawal once callers move to `promoteProfileVersion`.
+- The override flow is still module-local; `ApprovalKind::ProfileGateOverride` exists in the
+  framework and the flow should move onto it so overrides show in `/approvals`.
 - No `getMiss`; expired overrides are never purged; pack coherence (packs vs. product build)
   is left to the `rsh-profile` runtime.

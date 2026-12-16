@@ -3,120 +3,150 @@
 The HTTP API behind the console, the command line, automation and the nodes' desired-state
 pull (docs/05). Nothing is console-only. Authorization, audit and input handling are the core.
 
-Status: the framework, authentication, authorization, audit and the contract are complete.
-Fleet, sessions and alerts are implemented, and so are the assistant's read-only endpoints. The
-other modules are described in the contract and answer `501 not_implemented` with their module
-name. See [`MODULES.md`](MODULES.md) for how to complete a module.
+Status: all 19 modules are implemented (245 operations, no contract-only operation). The
+service runs on real storage through `rsh-store`: PostgreSQL (state and the hash-chained audit
+log), ClickHouse (events and sessions) and S3 (objects). Every suite runs on both the in-memory
+ports and the `rsh-store` adapters. See [`MODULES.md`](MODULES.md) for how a module is built.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `src/app.rs` | `ApiBuilder` (port injection), `App`, `Registrar`, the per-operation middleware, `Ctx` and the validating extractors (`ApiJson`, `ApiPath`, `ApiQuery`, `ListReq`, `IfMatch`) |
-| `src/http.rs` | Edge layer: request ids, URI and header limits, security headers, the access log; the token-bucket `RateLimiter` |
-| `src/server.rs` | `serve()`: HTTP/1.1 and HTTP/2, header-read timeout, bounded head buffer, connection cap, graceful shutdown |
-| `src/error.rs` | `ErrorCode` (stable codes), `ApiError`, RFC 9457 `Problem` |
-| `src/auth/` | OIDC resource server (`oidc.rs`, `jwt.rs`), JWKS fetch (`fetch.rs`), API keys (`apikey.rs`), node credentials (`node.rs`) |
-| `src/authz/` | The docs/05 §4 matrix as data (`mod.rs`), named grants (`grants.rs`), two-person approvals (`approvals.rs`) |
-| `src/audit.rs` | `AuditLog` port, hash-chained `MemoryAuditLog`, `AuditEvent` |
-| `src/list/` | Filter grammar (`filter.rs`), field catalogs (`fields.rs`), evaluation (`eval.rs`), CSV and JSON-lines export (`export.rs`), cursors and sorting (`mod.rs`) |
-| `src/contract/` | Operation registry (`Op`), OpenAPI 3.1 rendering (`openapi.rs`) |
-| `src/store.rs` | `Repository<V>` port (revisioned, optimistic concurrency) and `MemoryRepository` |
-| `src/modules/<name>/` | One directory per module, each with `MODULE` and `register()` |
-| `schemas/openapi.json` (repo root) | Generated contract; `RSH_UPDATE_SCHEMAS=1 cargo test --test contract` regenerates it |
+| `src/app.rs` | `ApiBuilder` (ports, repositories backend), `App`, `Registrar`, the per-operation middleware, `Ctx` (`audit`, `audit_write`, `flush_audit`) and the validating extractors |
+| `src/http.rs`, `src/server.rs` | Edge layer (request ids, limits, security headers; a handler's own CSP is kept), `serve()` with graceful shutdown |
+| `src/auth/` | OIDC resource server, API keys (`rshk_`), node credentials (`rshn_`) |
+| `src/authz/` | The docs/05 §4 matrix as data, named grants, two-person approvals (`approvals.rs`) |
+| `src/audit.rs` | `AuditLog` port (`transactional()`, `append_many`), `MemoryAuditLog`, the task-local `AuditUnit` |
+| `src/list/` | Filter grammar, field catalogs, evaluation (enumerations sort in declared order), export, cursors |
+| `src/contract/` | Operation registry, OpenAPI 3.1 rendering; the builder refuses two types under one schema name |
+| `src/store.rs` | `Repository<V>` port and `MemoryRepository` |
+| `src/backend/` | The `rsh-store` adapters (below) |
+| `src/deploy.rs`, `src/main.rs` | Deployment configuration and the binary |
+| `src/ids.rs` | Identifier kinds the API owns (`apv_`, `vck_`, `ash_`, `djb_`, `nvd_`, `aop_`…) |
+| `src/modules/<name>/` | One directory per module |
+| `schemas/openapi.json` (repo root) | Generated contract; `RSH_UPDATE_SCHEMAS=1 cargo test --test it contract::` regenerates it |
+
+## Storage adapters (`src/backend/`)
+
+`StoreBackend::new(state, events, query_limits, buckets, env, limits)` (or `::memory(env)` on
+`rsh-store`'s in-memory doubles) and `backend.install(ApiBuilder)` wire everything:
+
+| Adapter | Over | Notes |
+|---|---|---|
+| `DocRepository<V>` (`docs.rs`) | `StateStore` | Every module repository. Records are settings rows `api/<collection>/<key>` holding the API's JSON; revisions are the store's row revisions (ETags). A write and the audit records staged by `Ctx::audit_write` commit in one `ChangeSet`. |
+| Projections (`projections.rs`) | `api_keys`, `named_grants`, `approvals` | Typed rows kept in step with the document (secrets as hashes only). |
+| `StateAuditLog` (`audit.rs`) | `rsh-store`'s audit chain | One chain: the API's records and the store's own (`<table>.create`, shown as `system`). `verify()` runs `verify_audit`. A failing audit write fails the operation. |
+| `EventSessionStore` (`sessions.rs`) | `EventStore` | Session search, detail and export. The list language is translated to the typed `Filter` (a superset), then evaluated exactly in memory; never SQL text. Bounded by `BackendLimits` and `QueryLimits`. Severity is the highest `rshoney.alert.severity`. |
+| `BucketObjects`, `ObjectIndex`, `StoreObjectCatalog` (`objects.rs`) | S3 buckets (captures, artifacts, samples, profiles) and the `objects` table | The download rule (catalogued captures and samples never leave as files) holds on S3. |
+| `ReadinessProbe` | every store's `health()` | `/readyz` lists `state_store`, `events_store`, `objects_*`. |
+
+**Generic form.** Entities stored as documents (settings rows) rather than typed rows: every
+collection except API keys, named grants and approvals. Some have no table in `rsh-store`
+(allow-list entries, archive jobs, backups, campaign templates, corpora, detection jobs,
+disclosures, rule drafts, evidence exports, gate overrides, kill switches, misses, node
+credentials, placements, reports and schedules, retention and SSO settings, artifact shares,
+validity checks, webhooks, world checks, farm nodes, known scanners, twin pools, worlds, alert
+rules, licences, maintenance windows, notification routes, pins). Others have a table whose
+projection is not written yet (alerts, cases and items, decoys, sensors, personas, profile
+versions, feeds and published indicators, integrations, saved searches, suppressions,
+honeytokens, desired-state documents).
+
+## The binary
+
+```
+rsh-api [--config FILE] [--check] [--migrate] [--dev-memory-stores] [--listen ADDR]
+```
+
+The configuration comes from a TOML file (`--config` or `RSH_API_CONFIG`; at most 1 MiB, unknown
+keys refused), then the environment, then flags. Variables: `RSH_API_LISTEN` (default
+`127.0.0.1:8081`), `RSH_API_CORS_ORIGINS`, `RSH_API_HSTS`, `RSH_API_MAX_BODY_BYTES`,
+`RSH_API_REQUEST_TIMEOUT_SECS`, `RSH_LOG_FORMAT`, `RSH_OIDC_ISSUER`, `RSH_OIDC_AUDIENCE`,
+`RSH_OIDC_GROUPS_CLAIM`, `RSH_OIDC_ROLE_MAP`, `RSH_API_DEV_MEMORY_STORES`, and the store
+variables of `deploy/dev/README.md` (`RSH_DATABASE_URL`, `RSH_CLICKHOUSE_URL`,
+`RSH_CLICKHOUSE_DATABASE`, `RSH_CLICKHOUSE_USER`, `RSH_CLICKHOUSE_PASSWORD`, `RSH_S3_ENDPOINT`,
+`RSH_S3_REGION`, `RSH_S3_ACCESS_KEY_ID`, `RSH_S3_SECRET_ACCESS_KEY`). The three secrets can be
+read from files (`RSH_DATABASE_URL_FILE`, `RSH_CLICKHOUSE_PASSWORD_FILE`,
+`RSH_S3_SECRET_ACCESS_KEY_FILE`, or `[secrets]`); empty files are refused; secrets print as
+`[redacted]` and never appear in `Debug`.
+
+Sections: `[api]`, `[oidc]` (`issuer` https, or http to a loopback host; `audience`,
+`groups_claim`, `role_map`), `[stores]` (`rsh-store`'s `StoreConfig`), `[secrets]`, `[limits]`
+(adapter bounds), `[dev]`, `[[sharing.destinations]]` (established partners: `id`, `name`,
+`kind`, `approved_by`, `approved_at`, `reference`, `allows_samples`, `max_tlp`; none by
+default), `[validity]` (`enabled`, `request_ttl_secs`, `max_ttl_secs`, `[validity.approval]`
+with `approver`, `approved_at`, `reference`; off by default, refused on without an approval).
+
+- `--check` validates the configuration, prints it redacted and probes the stores and the
+  identity provider; it opens nothing for writing. Exit 1 on a failed probe, 2 on bad config.
+- `--migrate` applies the store schemas and exits. Serving never migrates; it refuses a
+  reachable store whose schema is not current.
+- Without a store configuration the binary refuses to start, unless `--dev-memory-stores`
+  (or `RSH_API_DEV_MEMORY_STORES=1`) asks for `rsh-store`'s in-memory doubles, which it logs.
+- `/healthz` is liveness; `/readyz` reflects the identity provider, the audit log and every
+  store's `health()`. SIGINT/SIGTERM drain connections within `shutdown_grace`.
 
 ## Public API
 
 ```rust
-let app: App = ApiBuilder::new(env: Arc<dyn Env>, config: ApiConfig)
-    .with_oidc(Arc::new(OidcVerifier::new(OidcConfig::new(issuer, "rsh-api"), fetcher, env)))
-    .with_port::<dyn SessionStore>(store)          // any port; in-memory defaults otherwise
-    .with_module(info, |r: &mut Registrar| { ... }) // deployment-specific operations
-    .build()?;
-app.router() -> axum::Router                        // all middleware included
-app.port::<P>() -> Option<Arc<P>>
+let backend = Arc::new(StoreBackend::new(state, events, query_limits, buckets, env.clone(), limits));
+let app: App = backend.install(ApiBuilder::new(env, config))
+    .with_oidc(oidc)
+    .with_port::<ShareSettings>(Arc::new(partners))   // any port; defaults otherwise
+    .build()?;                                         // BuildError on clashing schema names
 rsh_api::server::serve(listener, app.router(), &config, shutdown).await?;
-rsh_api::contract::openapi::{document(..), render(&doc)}
+rsh_api::deploy::{DeployConfig, OpenStores}            // configuration and store opening
 ```
-
-The binary (`src/main.rs`) reads `RSH_API_LISTEN` (default `127.0.0.1:8081`),
-`RSH_OIDC_ISSUER`, `RSH_OIDC_AUDIENCE` (`rsh-api`), `RSH_OIDC_GROUPS_CLAIM`,
-`RSH_OIDC_ROLE_MAP`, `RSH_API_CORS_ORIGINS`, `RSH_API_HSTS`, `RSH_API_MAX_BODY_BYTES`,
-`RSH_API_REQUEST_TIMEOUT_SECS` and `RSH_LOG_FORMAT`. It runs with in-memory ports and says
-so in its log.
-
-### Ports (all with in-memory implementations)
-
-| Port | Owner | Production adapter (not here) |
-|---|---|---|
-| `AuditLog` | `audit.rs` | Append-only store, hash chain kept |
-| `Repository<V>` | `store.rs` | Database table per resource (personas, decoys, sensors, grants, keys, alerts, suppressions, webhooks, saved searches…) |
-| `HttpFetcher` | `auth/fetch.rs` | `ReqwestFetcher` (rustls, platform verifier) is provided |
-| `SessionStore` | `sessions/model.rs` | Events store (ClickHouse) |
-| `rsh_core::ports::ObjectStore` | rsh-core | Object storage, content-addressed |
-| `CredentialStore` | `credentials/mod.rs` | Events store |
-| `rsh_core::ports::SecretBox` | rsh-core | KMS-backed field encryption |
-| `Signer` | `fleet/model.rs` | Signing service holding the fleet key (`LocalSigner` for tests) |
-| `KillSwitchNotifier` | `fleet/model.rs` | Paging and chat |
-| `WebhookSender` | `detection/webhooks.rs` | Outbound worker with its own egress policy |
-| `CaseDirectory` | `cases/mod.rs` | Case tool |
-| `LiveHub` (concrete) | `live/mod.rs` | Fed by the event pipeline |
 
 ## Behaviour reference
 
-- **Errors.** Every error is `application/problem+json` with a stable `code`, a fixed
-  `title`, the `request_id` and curated text only. Causes go to the log under the request
-  id. A panic becomes `500 internal` with no detail.
-- **Limits** (`ApiConfig`): body 1 MiB, headers 32 KiB and 100 fields, URI 8 KiB, header read
-  10 s, request 30 s, 256 concurrent requests (then `503 overloaded`), 1024 connections,
-  20 requests/s per principal (burst 200), 5/s per address for unauthenticated calls
-  (burst 30, checked before any token work). `429` and `503` carry `Retry-After`.
-- **Lists.** The parameters are `q`, `sort`, `cursor`, `limit` (1–500), `from`/`to` and
-  `format=json|csv|jsonl`. They are parsed against the operation's field catalog
-  (`GET /api/v1/fields/{operationId}`) into a typed tree and never into text. Filter limits:
-  4096 bytes, depth 32, 128 terms, 512 bytes per value, 8 wildcards. Cursors are keyset
-  positions bound to the query fingerprint. Exports stream every row up to
-  `list.max_export_rows`, are audited as `<operationId>.export`, and neutralise spreadsheet
-  formulas.
-- **Concurrency.** Every editable resource returns an `ETag`. Changes need `If-Match`
-  (`428` without it, `412` on mismatch).
-- **Authentication.** OIDC bearer tokens, checked for RS256/ES256/EdDSA, `iss`, `aud`, `exp`,
-  `nbf`, `iat` and skew. An unknown `kid` triggers a rate-limited refetch, and rotation follows
-  the key set. API keys are `rshk_…` (shown once, stored as a keyed hash, role-scoped, expiring,
-  last use tracked). Node credentials are `rshn_…` and reach node routes only. There is no
-  password login.
-- **Authorization.** The matrix is data. Every route declares one `Access`. Denials are
-  audited. A named-grant permission needs an active personal grant. Exposure, egress and
-  twin policy go through the two-person flow: request, approval by a different human holding
-  the role, expiry, single execution. API keys can neither use grants nor approve. Kill
-  switches can be engaged by every matrix role.
-- **Audit.** Each state change and each sensitive read is written through `AuditLog`
-  before the answer. If the write fails, the action fails (`503 audit_unavailable`). A
-  success without a record becomes `500 audit_missing`. Each record holds the actor, action,
-  route, object, permission and mode, grant or approval, source, request id, outcome, and
-  before/after digests. Records are hash-chained.
+- **Errors** are `application/problem+json` with a stable `code`; causes go to the log only.
+- **Lists** are parsed against the operation's field catalog into a typed tree; enumerations
+  (severities) sort in their declared order; cursors are keyset positions bound to the query.
+- **Authentication.** OIDC bearer tokens; API keys `rshk_…`; node tokens `rshn_…` (issue,
+  rotate with an overlap, revoke) reach node routes only and never stand in for a person.
+- **Authorization.** The matrix is data. Two-person changes run on `Approvals`: decoy exposure,
+  egress and twin policy, kill-switch release, and the administrative changes (SSO, retention
+  below the floor, audit forwarding off). `Approvals::authorise` reuses the route's decision
+  and accepts a named-grant decision.
+- **Audit.** Each write is audited exactly once, in the same transaction on the state store
+  (`audit_write`), before any outside effect otherwise (`audit`). A failed audit write fails
+  the operation (`503 audit_unavailable`); a success without a record is `500 audit_missing`.
+- **Profiles.** A version is registered in `development`; `canary` and `fleet` are reached
+  only through `promoteProfileVersion` (fidelity gate, two-person override); replacement
+  changes the channel only to `withdrawn`.
+- **Sessions.** `open_case` stores the case in the cases module (session attached);
+  `block_source` publishes to the oldest active internal blocking feed through the sharing
+  engine (`no_feed` without one); the guard reads the sharing allow-list and known scanners.
+
+## Tests
+
+One binary: `cargo test --test it` (one file: `cargo test --test it mod_actors::`; the store
+copy: `cargo test --test it store::`). Every suite runs twice, on the in-memory ports and under
+`store::` on the `rsh-store` adapters over `rsh-store`'s in-memory doubles, with the audit
+chain verified by `verify_audit` after each test. `store::adapters` holds the adapter-only
+tests (search equals the in-memory evaluator, hostile fields, values and cursors, transactional
+audit, secrets at rest, the download rule on buckets, readiness). `store::docker` runs against
+real PostgreSQL and RustFS (local images by digest, ephemeral ports, containers removed; skipped
+without Docker, without the image, or with `RSH_API_SKIP_DOCKER`); the ClickHouse test is
+opt-in (`RSH_API_DOCKER_CLICKHOUSE=1`, about 1 GB).
 
 ## Verified vs assumed
 
-Verified in tests:
-- the matrix matches the docs/05 §4 table (parsed from the markdown);
-- every route answers every role as the matrix says;
-- responses validate against the declared schemas;
-- the document parses as OpenAPI 3.1 and its schemas meta-validate offline.
+Verified in tests: the matrix matches docs/05 §4; every route answers every role as the matrix
+says, on both backends; responses validate against the declared schemas; the contract parses
+as OpenAPI 3.1; PostgreSQL migration, writes, audit chain and S3 round trips (Docker test).
 
-Assumed (not checked against a real system):
-- Dex's token shape: the `groups` claim and the `rsh-<role>` group names come from
-  `deploy/dev/dex/config.yaml`;
-- the console's paths, which are themselves marked "ASSUMED" in `console/src/api/http/httpApi.ts`;
-- every example value in the contract is invented (documentation addresses, `example.test`).
+Assumed: Dex's token shape (`deploy/dev/dex/config.yaml`); the console's paths; example values;
+the confidence (90) of an analyst-blocked address; the ClickHouse session search on a real
+server (the opt-in test has not run on this machine).
 
 ## Known gaps
 
-- Production adapters for every port. This crate has in-memory ones only.
-- Ten modules are contract-only and five are partial (see `MODULES.md`).
-- The console calls `/auth/me` and `/search/{dataset}/fields`. This API serves
-  `/api/v1/auth/whoami` and `/api/v1/fields/{operationId}`.
-- The OIDC group `rsh-grant-cleartext-passwords` in the Dex config is not mapped. Named
-  grants are created through `/api/v1/admin/grants`.
-- Alerts are raised through the `Repository<Alert>` port (by the detection pipeline). No
-  public route creates them.
+- Projections for the entities listed under "Generic form" that have an `rsh-store` table.
+- Aggregation and tail ports on `EventStore` are not wired; overview and live read through the
+  session store and the live hub.
+- Two-person flows still module-local (their kinds exist in `ApprovalKind`): credential
+  validity checks, artifact sharing, profile gate overrides, external feed publication,
+  disclosures.
+- Library adapters (rsh-honeytoken, rsh-malware, rsh-world, rsh-publish) are not written; the
+  in-memory ports stand in.

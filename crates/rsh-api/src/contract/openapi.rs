@@ -281,6 +281,36 @@ fn operation(op: &OperationSpec, g: &mut SchemaGenerator) -> Value {
     Value::Object(o)
 }
 
+/// Schema names the generator had to disambiguate because two different types declared the
+/// same name. schemars keeps the first under `Name` and suffixes the next ones `Name2`, `Name3`…
+/// in order, so a name counts as a clash when `Name` and every `Name2`…`Name{n-1}` exist too.
+/// The builder refuses a contract with any.
+pub fn schema_name_clashes(doc: &Value) -> Vec<String> {
+    let Some(Value::Object(schemas)) = doc.pointer("/components/schemas") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for name in schemas.keys() {
+        let base = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        let Some(suffix) = name.get(base.len()..) else {
+            continue;
+        };
+        if base.is_empty() || suffix.starts_with('0') {
+            continue;
+        }
+        let Ok(n) = suffix.parse::<u32>() else {
+            continue;
+        };
+        if n >= 2
+            && schemas.contains_key(base)
+            && (2..n).all(|k| schemas.contains_key(&format!("{base}{k}")))
+        {
+            out.push(format!("{base} ({name})"));
+        }
+    }
+    out
+}
+
 /// The OpenAPI 3.1 document.
 pub fn document(
     ops: &[Arc<OperationSpec>],
@@ -430,4 +460,43 @@ pub fn render(doc: &Value) -> String {
     let mut s = serde_json::to_string_pretty(&Sorted(doc)).unwrap_or_default();
     s.push('\n');
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod first {
+        /// One type.
+        #[derive(schemars::JsonSchema)]
+        #[allow(dead_code)]
+        pub struct Thing {
+            pub x: u8,
+        }
+    }
+    mod second {
+        /// Another type under the same name.
+        #[derive(schemars::JsonSchema)]
+        #[allow(dead_code)]
+        pub struct Thing {
+            pub y: String,
+        }
+    }
+
+    #[test]
+    fn same_name_different_types_is_a_clash() {
+        let mut g = generator();
+        g.subschema_for::<first::Thing>();
+        g.subschema_for::<second::Thing>();
+        g.subschema_for::<first::Thing>();
+        let defs: Map<String, Value> = g.take_definitions(true);
+        let doc = json!({"components": {"schemas": defs}});
+        assert_eq!(schema_name_clashes(&doc), ["Thing (Thing2)"]);
+        // Digits that are part of a name are not a clash.
+        let doc =
+            json!({"components": {"schemas": {"Sha": {}, "Sha256": {}, "Md": {}, "Md5": {}}}});
+        assert!(schema_name_clashes(&doc).is_empty());
+        let doc = json!({"components": {"schemas": {"Page": {}, "Page2": {}, "Page3": {}}}});
+        assert_eq!(schema_name_clashes(&doc).len(), 2);
+    }
 }

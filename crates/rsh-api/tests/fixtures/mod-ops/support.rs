@@ -18,7 +18,7 @@ use rsh_core::vocab::AttackStage;
 use rsh_core::{SessionId, Timestamp, TransactionId};
 use serde_json::{Value, json};
 
-use crate::common::{Harness, START, relaxed};
+use super::common::{Harness, START, relaxed};
 
 /// Decoy identifier the synthetic sessions name (a valid `dcy_` identifier).
 pub fn decoy() -> String {
@@ -197,7 +197,7 @@ pub fn enc(q: &str) -> String {
 }
 
 /// Identifiers of a list page.
-pub fn ids(r: &crate::common::Resp) -> Vec<String> {
+pub fn ids(r: &super::common::Resp) -> Vec<String> {
     r.json["items"]
         .as_array()
         .unwrap_or_else(|| panic!("no items: {}", r.text()))

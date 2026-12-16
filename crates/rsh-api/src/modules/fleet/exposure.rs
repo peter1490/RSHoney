@@ -123,7 +123,7 @@ pub async fn commit(
     let mut next = cur.value.clone();
     next.spec = spec;
     next.meta.touch(ctx.now(), &ctx.principal().id);
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("decoy", key)
             .before(&cur.value)
             .after(&next)

@@ -498,7 +498,7 @@ pub(super) async fn create(
         revision: 1,
         value: rec.clone(),
     });
-    ctx.audit(AuditEvent::object(KIND, id).after(&preview).detail(json!({
+    ctx.audit_write(AuditEvent::object(KIND, id).after(&preview).detail(json!({
         "name": preview.name,
         "kind": preview.kind.as_str(),
         "forward_audit": preview.forward_audit,
@@ -559,7 +559,7 @@ pub(super) async fn replace(
         revision: cur.revision.saturating_add(1),
         value: next.clone(),
     });
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object(KIND, id)
             .before(&IntegrationView::of(&cur))
             .after(&after)
@@ -583,7 +583,7 @@ pub(super) async fn delete(
     if cur.value.forwarding() {
         return Err(approval_needed("Deleting"));
     }
-    ctx.audit(AuditEvent::object(KIND, id).before(&IntegrationView::of(&cur)))
+    ctx.audit_write(AuditEvent::object(KIND, id).before(&IntegrationView::of(&cur)))
         .await?;
     repo(&ctx)?.delete(&id.to_string(), cur.revision).await?;
     Ok(StatusCode::NO_CONTENT.into_response())

@@ -42,8 +42,8 @@ use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::{AllowEntryId, DisclosureId, FeedId};
 use crate::list::{ListSpec, NoParams};
-use crate::modules::shared::{memory_repo, repo_source};
-use crate::store::{MemoryRepository, Repository, Versioned};
+use crate::modules::shared::repo_source;
+use crate::store::{Repository, Versioned};
 use guard::{GuardPolicy, canonical_allow_value};
 use model::*;
 use opsec::{FleetOpsecInventory, OpsecInventory, authorise_internals, filter_for};
@@ -251,22 +251,19 @@ impl DisclosureView {
     }
 }
 
-/// Registers the routes.
-pub fn register(r: &mut Registrar) {
-    r.port(|| Arc::new(MemoryRepository::<Feed>::new(10_000)) as Arc<dyn Repository<Feed>>);
-    let allow = r.port(|| {
-        Arc::new(MemoryRepository::<AllowEntry>::new(100_000)) as Arc<dyn Repository<AllowEntry>>
-    });
-    r.port(|| {
-        Arc::new(MemoryRepository::<Disclosure>::new(10_000)) as Arc<dyn Repository<Disclosure>>
-    });
-    let decoys = r.port(|| memory_repo::<Decoy>(100_000));
-    let sensors = r.port(|| memory_repo::<Sensor>(10_000));
-    let personas = r.port(|| memory_repo::<Persona>(100_000));
+/// The feed repository and the publication engine (with the allow-list and the opsec inventory
+/// it reads), registered once whichever module asks first: the sessions module's blocking action
+/// publishes through the same engine.
+pub fn publication(r: &mut Registrar) -> (Arc<dyn Repository<Feed>>, Arc<dyn PublicationEngine>) {
+    let feeds = r.repository::<Feed>("feed", 10_000);
+    let allow = r.repository::<AllowEntry>("allow_entry", ports::MAX_ALLOW_ENTRIES);
+    let decoys = r.resource_repository::<Decoy>(100_000);
+    let sensors = r.resource_repository::<Sensor>(10_000);
+    let personas = r.resource_repository::<Persona>(100_000);
     let inventory = r.port(|| {
         Arc::new(FleetOpsecInventory::new(decoys, sensors, personas)) as Arc<dyn OpsecInventory>
     });
-    r.port(|| {
+    let engine = r.port(|| {
         Arc::new(MemoryPublicationEngine::new(
             allow,
             inventory,
@@ -274,6 +271,13 @@ pub fn register(r: &mut Registrar) {
             1_000_000,
         )) as Arc<dyn PublicationEngine>
     });
+    (feeds, engine)
+}
+
+/// Registers the routes.
+pub fn register(r: &mut Registrar) {
+    publication(r);
+    r.repository::<Disclosure>("disclosure", 10_000);
     r.port(|| Arc::new(MemoryDisclosurePackager::default()) as Arc<dyn DisclosurePackager>);
     r.port(|| Arc::new(HoldingDisclosureChannel::default()) as Arc<dyn DisclosureChannel>);
 
@@ -572,7 +576,7 @@ async fn create_feed(ctx: Ctx, ApiJson(body): ApiJson<NewFeed>) -> Result<Respon
     if feed.audience == Audience::External {
         ev = ev.detail(json!({"two_person": "requested", "recipient": feed.recipient}));
     }
-    ctx.audit(ev).await?;
+    ctx.audit_write(ev).await?;
     let v = feeds(&ctx)?.insert(&key, feed).await?;
     detail(&ctx, v, StatusCode::CREATED).await
 }
@@ -605,7 +609,7 @@ async fn decide_feed(
         TwoPersonVerdict::Reject => PublicationState::Rejected,
     };
     next.approval = Some(decided);
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("feed", &key)
             .before(&cur.value)
             .after(&next)
@@ -727,7 +731,7 @@ async fn create_allow(
         created_at: ctx.now(),
     };
     let key = entry.id.to_string();
-    ctx.audit(AuditEvent::object("allow_entry", &key).after(&entry))
+    ctx.audit_write(AuditEvent::object("allow_entry", &key).after(&entry))
         .await?;
     let v = AllowView::of(allow_repo(&ctx)?.insert(&key, entry).await?);
     Ok(tagged(StatusCode::CREATED, &v.etag.clone(), &v))
@@ -842,7 +846,7 @@ async fn create_disclosure(
         approval,
     };
     let key = id.to_string();
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("disclosure", &key)
             .after(&d)
             .detail(json!({
@@ -918,7 +922,7 @@ async fn decide_disclosure(
                 delivered.delivery_detail = Some("the disclosure channel failed".to_owned());
             }
         }
-        ctx.audit(
+        ctx.audit_write(
             AuditEvent::object("disclosure", &key)
                 .before(&v.value)
                 .after(&delivered)

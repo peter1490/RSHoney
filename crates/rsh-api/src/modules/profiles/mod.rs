@@ -41,7 +41,7 @@ use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
 use crate::modules::fleet::exposure::{self, DecoyChange};
 use crate::modules::fleet::model::{ProfileVersion, ReleaseChannel};
 use crate::modules::shared::{Resource, Stored, View, load, repo_of, repo_source};
-use crate::store::{MemoryRepository, Repository, StoreError, Versioned};
+use crate::store::{Repository, StoreError, Versioned};
 use model::{
     BundleRecord, CloseMiss, CorpusSet, DiffQuery, GateOverride, GateStatus, LabJob, LabJobState,
     Miss, MissClosure, MissResolution, MissStats, MissStatus, MissView, OverrideInput,
@@ -73,13 +73,9 @@ pub const MAX_PACKS: usize = 64;
 pub fn register(r: &mut Registrar) {
     r.port(|| Arc::new(MemoryProfileRegistry::default()) as Arc<dyn ProfileRegistry>);
     r.port(|| Arc::new(MemoryLab::default()) as Arc<dyn FidelityLab>);
-    r.port(|| {
-        Arc::new(MemoryRepository::<CorpusSet>::new(10_000)) as Arc<dyn Repository<CorpusSet>>
-    });
-    r.port(|| Arc::new(MemoryRepository::<Miss>::new(100_000)) as Arc<dyn Repository<Miss>>);
-    r.port(|| {
-        Arc::new(MemoryRepository::<GateOverride>::new(10_000)) as Arc<dyn Repository<GateOverride>>
-    });
+    r.repository::<CorpusSet>("corpus_set", 10_000);
+    r.repository::<Miss>("miss", 100_000);
+    r.repository::<GateOverride>("gate_override", 10_000);
 
     r.add(
         Op::get("/api/v1/profiles", "listProfiles", READ)
@@ -767,7 +763,7 @@ async fn close_miss(
         closed_by: ctx.principal().id.clone(),
         closed_at: ctx.now(),
     });
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("miss", &key)
             .before(m)
             .after(&next)
@@ -1033,7 +1029,7 @@ async fn request_override(
         approved_at: None,
         comment: None,
     };
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("gate_override", ov.id)
             .after(&ov)
             .approval(ov.id)
@@ -1128,7 +1124,7 @@ async fn execute_override(
     claimed.approved_by = Some(ctx.principal().id.clone());
     claimed.approved_at = Some(now);
     claimed.comment = comment.map(str::to_owned);
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("gate_override", id)
             .before(ov)
             .after(&claimed)

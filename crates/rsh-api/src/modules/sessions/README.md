@@ -62,9 +62,9 @@ are audited as `failed` by the framework. Tests: `downloads_never_hand_a_browser
 | Port | Default | Production |
 |---|---|---|
 | `dyn LabReplayQueue` | `MemoryLabReplayQueue` | `rsh-lab` replay jobs (lab network only) |
-| `dyn CaseOpener` | `MemoryCaseOpener` | cases module store (needs a create method on `CaseDirectory`) or the external case tool |
-| `dyn BlockingFeed` | `MemoryBlockingFeed` (merge by address, cap) | sharing module `PublicationEngine` over `rsh_publish::FeedCompiler` (applies its guard rails again) |
-| `dyn AllowList` | `MemoryAllowList` (detection known scanners + operator entries) | sharing allow-list + known scanners |
+| `dyn CaseOpener` | `DirectoryCaseOpener` over the cases module's `CaseDirectory::create` (session attached) | the external case tool |
+| `dyn BlockingFeed` | `PublicationBlockingFeed`: the oldest active internal blocking feed carrying addresses, through the sharing module's `PublicationEngine` (`no_feed` without one); `MemoryBlockingFeed` for tests | `PublicationEngine` over `rsh_publish::FeedCompiler` |
+| `dyn AllowList` | `MemoryAllowList::with_shared`: the sharing allow-list (`network` entries), known scanners, in-process entries | same |
 | `dyn SessionControl` | `MemorySessionControl` (every session runs until ended through it) | farm/sensor control channel; `rsh-twin` for hand-over |
 | `dyn ObjectCatalog` | `SessionObjectCatalog` (registered kinds, else a scan of at most 10,000 sessions × 1,000 transactions of the session store) | object metadata kept by `rsh-store` when the recorder and workers store an object (kind, producer) |
 | `dyn ReplaySource` | `MemoryReplaySource` (recorded frames, else rebuilt from transactions and object-store bodies) | `rsh-recorder` plaintext streams, notes and bodies |

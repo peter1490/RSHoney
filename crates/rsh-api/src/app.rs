@@ -25,7 +25,8 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::audit::{
-    AuditActor, AuditEntry, AuditEvent, AuditLog, AuditOutcome, AuditRecord, MemoryAuditLog,
+    AuditActor, AuditEntry, AuditEvent, AuditLog, AuditOutcome, AuditRecord, AuditUnit,
+    MemoryAuditLog,
 };
 use crate::auth::apikey::{ApiKeyRecord, ApiKeys};
 use crate::auth::node::{NodeCredentialRecord, NodeCredentials};
@@ -144,6 +145,18 @@ pub struct Registrar {
     webhooks: Vec<WebhookSpec>,
     executors: HashMap<ApprovalKind, Arc<dyn ApprovalExecutor>>,
     errors: Vec<String>,
+    repos: RepoBackend,
+    collections: HashMap<&'static str, TypeId>,
+}
+
+/// Where the repositories the modules register live.
+#[derive(Clone, Default)]
+pub enum RepoBackend {
+    /// In process ([`MemoryRepository`]): tests and development.
+    #[default]
+    Memory,
+    /// The state store, in the generic form ([`crate::backend::docs::DocRepository`]).
+    State(Arc<crate::backend::StateShared>),
 }
 
 fn filter_of(m: &http::Method) -> Option<MethodFilter> {
@@ -164,6 +177,11 @@ impl Registrar {
     pub fn config(&self) -> Arc<ApiConfig> {
         self.config.clone()
     }
+    /// A port injected or registered so far, without a default.
+    pub fn existing<P: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<P>> {
+        self.ports.get::<P>()
+    }
+
     /// The injected port `P`, or `default()` (an in-memory implementation) if none was
     /// injected. Either way the port is shared with other modules and tests.
     pub fn port<P: ?Sized + Send + Sync + 'static>(
@@ -177,6 +195,66 @@ impl Registrar {
         self.ports.insert(p.clone());
         p
     }
+    /// The repository of `V` named `collection`: the injected one, else one on the configured
+    /// backend (state store or memory) holding at most `capacity` records.
+    pub fn repository<V>(
+        &mut self,
+        collection: &'static str,
+        capacity: usize,
+    ) -> Arc<dyn Repository<V>>
+    where
+        V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+    {
+        self.repository_with::<V>(collection, capacity, None)
+    }
+
+    /// [`Registrar::repository`] with a typed projection kept in step on the state store.
+    pub fn repository_with<V>(
+        &mut self,
+        collection: &'static str,
+        capacity: usize,
+        projection: Option<Arc<dyn crate::backend::docs::Projection<V>>>,
+    ) -> Arc<dyn Repository<V>>
+    where
+        V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+    {
+        if let Some(p) = self.ports.get::<dyn Repository<V>>() {
+            return p;
+        }
+        let ty = TypeId::of::<V>();
+        if let Some(prev) = self.collections.insert(collection, ty)
+            && prev != ty
+        {
+            self.errors.push(format!(
+                "collection `{collection}` is used by two record types"
+            ));
+        }
+        let repo: Arc<dyn Repository<V>> = match &self.repos {
+            RepoBackend::Memory => Arc::new(MemoryRepository::<V>::new(capacity)),
+            RepoBackend::State(shared) => {
+                let mut d = crate::backend::docs::DocRepository::<V>::new(
+                    shared.clone(),
+                    collection,
+                    capacity,
+                );
+                if let Some(p) = projection {
+                    d = d.with_projection(p);
+                }
+                Arc::new(d)
+            }
+        };
+        self.ports.insert(repo.clone());
+        repo
+    }
+
+    /// The repository of the resource `R` (collection `R::KIND`).
+    pub fn resource_repository<R: crate::modules::shared::Resource>(
+        &mut self,
+        capacity: usize,
+    ) -> Arc<dyn Repository<crate::modules::shared::Stored<R>>> {
+        self.repository::<crate::modules::shared::Stored<R>>(R::KIND, capacity)
+    }
+
     /// Publishes a service for handlers (`ctx.port::<P>()`).
     pub fn provide<P: ?Sized + Send + Sync + 'static>(&mut self, value: Arc<P>) {
         self.ports.insert(value);
@@ -229,6 +307,7 @@ pub struct ApiBuilder {
     ports: PortMap,
     oidc: Option<Arc<OidcVerifier>>,
     extra: Vec<(ModuleInfo, ExtraModule)>,
+    repos: RepoBackend,
 }
 
 /// Registration function of a module added with [`ApiBuilder::with_module`].
@@ -254,7 +333,14 @@ impl ApiBuilder {
             ports: PortMap::default(),
             oidc: None,
             extra: Vec::new(),
+            repos: RepoBackend::Memory,
         }
+    }
+
+    /// Keeps every repository the modules register on this backend (default: memory).
+    pub fn with_repositories(mut self, repos: RepoBackend) -> Self {
+        self.repos = repos;
+        self
     }
 
     /// Registers one more module after the built-in registry (integration crates adding
@@ -294,24 +380,25 @@ impl ApiBuilder {
             webhooks: Vec::new(),
             executors: HashMap::new(),
             errors: Vec::new(),
+            repos: self.repos,
+            collections: HashMap::new(),
         };
         let audit: Arc<dyn AuditLog> =
             r.port(|| Arc::new(MemoryAuditLog::default()) as Arc<dyn AuditLog>);
-        let keys = r.port(|| {
-            Arc::new(MemoryRepository::<ApiKeyRecord>::new(10_000))
-                as Arc<dyn Repository<ApiKeyRecord>>
-        });
-        let nodes = r.port(|| {
-            Arc::new(MemoryRepository::<NodeCredentialRecord>::new(10_000))
-                as Arc<dyn Repository<NodeCredentialRecord>>
-        });
-        let grants = r.port(|| {
-            Arc::new(MemoryRepository::<Grant>::new(10_000)) as Arc<dyn Repository<Grant>>
-        });
-        let approvals_repo = r.port(|| {
-            Arc::new(MemoryRepository::<ApprovalRequest>::new(10_000))
-                as Arc<dyn Repository<ApprovalRequest>>
-        });
+        use crate::backend::projections as proj;
+        let keys = r.repository_with::<ApiKeyRecord>(
+            "api_key",
+            10_000,
+            Some(Arc::new(proj::ApiKeyProjection)),
+        );
+        let nodes = r.repository::<NodeCredentialRecord>("node_credential", 10_000);
+        let grants =
+            r.repository_with::<Grant>("grant", 10_000, Some(Arc::new(proj::GrantProjection)));
+        let approvals_repo = r.repository_with::<ApprovalRequest>(
+            "approval",
+            10_000,
+            Some(Arc::new(proj::ApprovalProjection)),
+        );
         crate::modules::register_all(&mut r);
         for (info, register) in self.extra {
             r.begin(info);
@@ -369,6 +456,14 @@ impl ApiBuilder {
             webhooks: r.webhooks,
             contract: OnceLock::new(),
         }));
+        // Two different types under one schema name would make the contract lie: refused.
+        let clashes = crate::contract::openapi::schema_name_clashes(state.contract());
+        if !clashes.is_empty() {
+            return Err(BuildError(format!(
+                "schema names used by more than one type: {}",
+                clashes.join(", ")
+            )));
+        }
         let mut router: Router<AppState> = Router::new();
         for (spec, mr) in routes {
             let layered = mr.layer(from_fn_with_state((state.clone(), spec.clone()), operation));
@@ -567,6 +662,41 @@ impl Ctx {
                 Err(ApiError::new(ErrorCode::AuditUnavailable).retry_after(5))
             }
         }
+    }
+
+    /// Records a change that the very next state write commits (same transaction when the
+    /// audit log is [`AuditLog::transactional`] and the write goes to a state repository;
+    /// otherwise the record is written now, as [`Ctx::audit`] does). Use it only when nothing
+    /// but that repository write follows: a record still staged when the handler returns is
+    /// appended then, and an outside effect before it would not be covered in time.
+    pub async fn audit_write(&self, ev: AuditEvent) -> Result<(), ApiError> {
+        if self.state.audit_log().transactional()
+            && let Some(unit) = AuditUnit::current()
+        {
+            unit.stage(self.entry(ev, AuditOutcome::Success));
+            self.req.audited.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        self.audit(ev).await.map(|_| ())
+    }
+
+    /// Writes the records staged by [`Ctx::audit_write`] now (before an outside effect).
+    pub async fn flush_audit(&self) -> Result<(), ApiError> {
+        let Some(unit) = AuditUnit::current() else {
+            return Ok(());
+        };
+        let staged = unit.take();
+        if staged.is_empty() {
+            return Ok(());
+        }
+        self.state
+            .audit_log()
+            .append_many(staged)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "audit write failed; action refused");
+                ApiError::new(ErrorCode::AuditUnavailable).retry_after(5)
+            })
     }
 
     async fn audit_outcome(
@@ -863,7 +993,8 @@ async fn operation(
         return resp;
     }
     req.extensions_mut().insert(rctx.clone());
-    let fut = next.run(req);
+    let unit = Arc::new(AuditUnit::default());
+    let fut = AuditUnit::scope(unit.clone(), next.run(req));
     let mut resp = if spec.stream {
         fut.await
     } else {
@@ -874,6 +1005,18 @@ async fn operation(
                 .into_response(),
         }
     };
+    // Records staged for a state write that did not take them: appended on success (the
+    // answer is not sent until they are durable), dropped on failure (the failure record
+    // below says what happened).
+    let staged = unit.take();
+    if !staged.is_empty()
+        && resp.status().is_success()
+        && let Err(e) = state.audit_log().append_many(staged).await
+    {
+        tracing::error!(error = %e, operation = spec.id, "audit write failed; answer withheld");
+        let e = ApiError::new(ErrorCode::AuditUnavailable).retry_after(5);
+        resp = e.into_response();
+    }
     if spec.audit != AuditPolicy::None {
         let audited = rctx.audited.load(Ordering::SeqCst);
         let status = resp.status();
@@ -903,4 +1046,81 @@ async fn operation(
     }
     resp.extensions_mut().insert(info);
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authz::Access;
+    use crate::contract::{ModuleInfo, ModuleStatus, Op};
+    use axum::body::Body;
+    use http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    /// Every built-in operation is implemented, so this keeps the contract-only path (an
+    /// operation the contract describes before a module serves it) exercised: it answers 501
+    /// `not_implemented` naming its module, after authentication, and says so in the contract.
+    #[tokio::test]
+    async fn contract_only_operations_answer_501_naming_their_module() {
+        let env: Arc<dyn Env> = Arc::new(rsh_base::TestEnv::new(1_767_225_600, 7));
+        let info = ModuleInfo {
+            name: "later",
+            title: "Later",
+            description: "Test-only module with a contract-only operation.",
+            status: ModuleStatus::Contract,
+        };
+        let app = ApiBuilder::new(env, ApiConfig::default())
+            .with_module(info, |r| {
+                r.stub(
+                    Op::get("/api/v1/later/thing", "getLaterThing", Access::Public)
+                        .summary("A thing served later")
+                        .ok::<serde_json::Value>(200, "The thing."),
+                );
+                r.stub(
+                    Op::get(
+                        "/api/v1/later/secret",
+                        "getLaterSecret",
+                        Access::Permission(crate::authz::Permission::Read),
+                    )
+                    .summary("A protected thing served later")
+                    .ok::<serde_json::Value>(200, "The thing."),
+                );
+            })
+            .build()
+            .expect("build");
+        let call = |path: &'static str| {
+            let router = app.router();
+            async move {
+                let resp = router
+                    .oneshot(Request::get(path).body(Body::empty()).expect("request"))
+                    .await
+                    .expect("infallible");
+                let status = resp.status();
+                let body = resp.into_body().collect().await.expect("body").to_bytes();
+                let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                (status, json)
+            }
+        };
+        let (status, body) = call("/api/v1/later/thing").await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+        assert_eq!(body["code"], "not_implemented");
+        assert!(body.to_string().contains("later"), "{body}");
+        assert!(body.to_string().contains("getLaterThing"), "{body}");
+        // Authentication still comes first.
+        let (status, body) = call("/api/v1/later/secret").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        let doc = app.state().contract();
+        let op = &doc["paths"]["/api/v1/later/thing"]["get"];
+        assert_eq!(op["x-rsh-implemented"], false);
+        assert!(op["responses"]["501"].is_object(), "{op}");
+        let spec = app
+            .state()
+            .operations()
+            .iter()
+            .find(|o| o.id == "getLaterThing")
+            .cloned()
+            .expect("registered");
+        assert!(!spec.implemented);
+    }
 }

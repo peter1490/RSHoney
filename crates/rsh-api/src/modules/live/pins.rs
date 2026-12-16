@@ -164,7 +164,7 @@ pub async fn create_pin(ctx: &Ctx, mut pin: Pin) -> Result<View<Pin>, ApiError> 
         spec: pin,
         meta: RecordMeta::new(ctx.now(), &ctx.principal().id),
     };
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object(Pin::KIND, &key)
             .after(&stored)
             .action("pinForNotification"),

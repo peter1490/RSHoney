@@ -33,7 +33,7 @@ use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
 use crate::modules::shared::repo_source;
 use crate::modules::sharing::check_text;
 use crate::modules::sharing::opsec::{OpsecInventory, authorise_internals};
-use crate::store::{MemoryRepository, Repository, Versioned};
+use crate::store::{Repository, Versioned};
 use model::*;
 use render::{JobStatus, MemoryReportRenderer, RenderJob, RenderState, ReportRenderer, next_run};
 
@@ -88,11 +88,8 @@ impl ScheduleView {
 
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
-    r.port(|| Arc::new(MemoryRepository::<Report>::new(100_000)) as Arc<dyn Repository<Report>>);
-    r.port(|| {
-        Arc::new(MemoryRepository::<ReportSchedule>::new(1_000))
-            as Arc<dyn Repository<ReportSchedule>>
-    });
+    r.repository::<Report>("report", 100_000);
+    r.repository::<ReportSchedule>("report_schedule", 1_000);
     r.port(|| Arc::new(MemoryReportRenderer::default()) as Arc<dyn ReportRenderer>);
     r.add(
         Op::get("/api/v1/reports", "listReports", READ)
@@ -462,7 +459,7 @@ async fn create_schedule(
         created_at: now,
     };
     let key = schedule.id.to_string();
-    ctx.audit(AuditEvent::object("report_schedule", &key).after(&schedule))
+    ctx.audit_write(AuditEvent::object("report_schedule", &key).after(&schedule))
         .await?;
     let v = ScheduleView::of(schedules(&ctx)?.insert(&key, schedule).await?);
     Ok(tagged(StatusCode::CREATED, &v.etag.clone(), &v))

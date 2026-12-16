@@ -483,7 +483,7 @@ pub async fn apply(
             spec: d,
             meta: RecordMeta::new(ctx.now(), &ctx.principal().id),
         };
-        ctx.audit(
+        ctx.audit_write(
             AuditEvent::object("decoy", &key)
                 .after(&stored)
                 .action("fleet.campaign.apply")

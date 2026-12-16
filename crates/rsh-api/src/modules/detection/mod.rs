@@ -23,10 +23,9 @@ use crate::authz::{Access, Permission};
 use crate::contract::openapi::WebhookSpec as HookDoc;
 use crate::contract::{ModuleInfo, ModuleStatus, Op, schema_of};
 use crate::error::ErrorCode;
-use crate::ids::{ContentJobId, RuleDraftId, WebhookId};
+use crate::ids::{DetectionJobId, RuleDraftId, WebhookId};
 use crate::list::{ListSpec, NoParams};
 use crate::modules::shared::crud;
-use crate::store::{MemoryRepository, Repository};
 use alerts::{Alert, AlertView, Assign, Close, LinkCase, Suppression, alert_fields};
 use webhooks::{
     AlertEventPayload, MemorySender, WebhookRecord, WebhookSender, WebhookView, WebhookWithSecret,
@@ -51,11 +50,8 @@ const ADMIN: Access = Access::Permission(Permission::AdminManage);
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
     let env = r.env();
-    r.port(|| Arc::new(MemoryRepository::<Alert>::new(1_000_000)) as Arc<dyn Repository<Alert>>);
-    r.port(|| {
-        Arc::new(MemoryRepository::<WebhookRecord>::new(1_000))
-            as Arc<dyn Repository<WebhookRecord>>
-    });
+    r.repository::<Alert>("alert", 1_000_000);
+    r.repository::<WebhookRecord>("webhook_record", 1_000);
     r.port(|| Arc::new(MemorySender::default()) as Arc<dyn WebhookSender>);
     r.port(|| {
         Arc::new(MemorySecretBox::new(
@@ -64,7 +60,7 @@ pub fn register(r: &mut Registrar) {
             env.clone(),
         )) as Arc<dyn SecretBox>
     });
-    r.port(|| crate::modules::shared::memory_repo::<Suppression>(10_000));
+    r.resource_repository::<Suppression>(10_000);
 
     let id = "Alert identifier.";
     r.add(
@@ -264,18 +260,12 @@ fn register_content(r: &mut Registrar) {
     r.port(|| Arc::new(rules::StructuralRuleValidator) as Arc<dyn rules::RuleValidator>);
     r.port(|| Arc::new(jobs::MemoryRuleTester::new(sessions)) as Arc<dyn jobs::RuleTester>);
     r.port(|| Arc::new(jobs::MemoryRuleRepository::default()) as Arc<dyn jobs::RuleRepository>);
-    r.port(|| {
-        Arc::new(MemoryRepository::<jobs::DetectionJob>::new(100_000))
-            as Arc<dyn Repository<jobs::DetectionJob>>
-    });
-    r.port(|| {
-        Arc::new(MemoryRepository::<drafts::DraftRecord>::new(100_000))
-            as Arc<dyn Repository<drafts::DraftRecord>>
-    });
-    r.port(|| crate::modules::shared::memory_repo::<rules::AlertRule>(10_000));
-    r.port(|| crate::modules::shared::memory_repo::<routing::NotificationRoute>(1_000));
-    r.port(|| crate::modules::shared::memory_repo::<routing::MaintenanceWindow>(10_000));
-    r.port(|| crate::modules::shared::memory_repo::<routing::KnownScanner>(10_000));
+    r.repository::<jobs::DetectionJob>("detection_job", 100_000);
+    r.repository::<drafts::DraftRecord>("draft_record", 100_000);
+    r.resource_repository::<rules::AlertRule>(10_000);
+    r.resource_repository::<routing::NotificationRoute>(1_000);
+    r.resource_repository::<routing::MaintenanceWindow>(10_000);
+    r.resource_repository::<routing::KnownScanner>(10_000);
 
     crud::<rules::AlertRule, rules::AlertRule>(
         r,
@@ -467,7 +457,7 @@ fn register_content(r: &mut Registrar) {
     r.add(
         Op::get("/api/v1/detection/jobs/{id}", "getDetectionJob", READ)
             .summary("Get a detection job (draft test, export or back-test)")
-            .path_param::<ContentJobId>("id", "Job identifier.")
+            .path_param::<DetectionJobId>("id", "Job identifier.")
             .ok::<jobs::JobView>(200, "The job."),
         jobs::get_job,
     );

@@ -38,8 +38,7 @@ use crate::macros::api_enum;
 use crate::modules::artifacts::model::ArtifactCatalog;
 
 /// Content-Security-Policy the handler sets on every download: nothing loads, nothing runs, and
-/// the document is sandboxed. The edge layer currently replaces it with its own
-/// `default-src 'none'; frame-ancestors 'none'` (still nothing loads or runs).
+/// the document is sandboxed (the edge layer keeps a policy a handler set).
 pub const DOWNLOAD_CSP: &str = "default-src 'none'; sandbox; frame-ancestors 'none'";
 /// Sessions examined by the default catalog's fallback lookup.
 pub const MAX_LOOKUP_SESSIONS: usize = 10_000;

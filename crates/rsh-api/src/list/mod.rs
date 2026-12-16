@@ -212,8 +212,9 @@ impl<T> PageOut<T> {
     }
 }
 
-/// A page of a list endpoint.
+/// A page of a list endpoint (schema `<Item>Page`).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
+#[schemars(rename = "{T}Page")]
 pub struct Page<T> {
     /// Rows.
     pub items: Vec<T>,

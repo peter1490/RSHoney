@@ -199,7 +199,7 @@ pub async fn publish(ctx: &Ctx) -> Result<Published, ApiError> {
         key_id: ctx.port::<dyn Signer>()?.key_id(),
         documents,
     };
-    ctx.audit(
+    ctx.audit_write(
         AuditEvent::object("desired_state", state.generation)
             .action("fleet.desired_state.publish")
             .after(&state)
@@ -636,7 +636,8 @@ impl DecoyChangeExecutor {
                 d.twin_policy = c.twin_policy;
                 Ok(format!("change twin policy of decoy {}", d.id))
             }
-            ApprovalKind::KillSwitchRelease => Err(ApiError::internal()),
+            // Registered only for the three decoy kinds.
+            _ => Err(ApiError::internal()),
         }
     }
 }
