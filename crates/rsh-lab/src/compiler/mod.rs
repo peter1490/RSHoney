@@ -30,10 +30,10 @@ use bytes::Bytes;
 use indexmap::IndexMap;
 use rsh_base::Env;
 use rsh_profile::spec::{
-    ActionSpec, ConditionSpec, DistributionSpec, EventSpec, FidelityGateSpec, FlowScopeSpec,
-    FlowSpec, FlowStateSpec, FlowVarSpec, LatencySpec, LimitsSpec, MatchSpec, MissSpec,
-    PROFILE_FORMAT, ProductSpec, ProfileSpec, RouteFileSpec, RouteSpec, SetActionSpec, SourceSpec,
-    SurfaceSpec, TransitionSpec, TransportSpec, VariableSpec,
+    ActionSpec, BeforeBodySpec, ConditionSpec, DistributionSpec, EventSpec, FidelityGateSpec,
+    FlowScopeSpec, FlowSpec, FlowStateSpec, FlowVarSpec, LatencySpec, LimitsSpec, MatchSpec,
+    MissSpec, PROFILE_FORMAT, ProductSpec, ProfileSpec, RouteFileSpec, RouteSpec, SetActionSpec,
+    SourceSpec, SurfaceSpec, TransitionSpec, TransportSpec, VariableSpec,
 };
 use rsh_profile::{
     Bundle, ByteLit, DecoyConfig, LoadOptions, MemoryStateStore, Runtime, RuntimeDeps,
@@ -178,6 +178,24 @@ pub(crate) struct RouteOut {
     pub cand: usize,
     pub tier: String,
     pub key: String,
+    /// Everything that makes the route but its latency class: routes equal on this and
+    /// answered at different speeds are kept apart while request features can tell them apart.
+    pub answer_sig: String,
+}
+
+/// The latency class a route answering `answer` takes for a member of class `latency`: classes
+/// merged because no request feature separates them resolve to one of them. `alias` maps
+/// `"{answer}\n{class}"` to the class it was merged into; it has no cycle (a class is only ever
+/// merged into a class that is not merged itself), and the walk is bounded by its size anyway.
+fn merged_latency(alias: &HashMap<String, String>, answer: &str, latency: &str) -> String {
+    let mut cur = latency.to_owned();
+    for _ in 0..=alias.len() {
+        match alias.get(&format!("{answer}\n{cur}")) {
+            Some(next) if *next != cur => cur.clone_from(next),
+            _ => break,
+        }
+    }
+    cur
 }
 
 fn ident(s: &str) -> String {
@@ -446,10 +464,41 @@ pub(crate) fn distribution(mut v: Vec<u64>) -> Option<DistributionSpec> {
     }
 }
 
-fn latency(probes: &[ProbeIr<'_>], used: &BTreeSet<String>) -> LatencySpec {
+/// Name of the pooled latency class of several merged classes: `pool.` and the classes in
+/// order, or (beyond the length limit) the first class and a digest of the list.
+fn pooled_class(classes: &BTreeSet<String>) -> String {
+    let joined: Vec<&str> = classes.iter().map(String::as_str).collect();
+    let name = format!("pool.{}", joined.join("."));
+    if name.len() <= 120 {
+        return name;
+    }
+    let digest = crate::util::sha256_hex(joined.join("\n").as_bytes());
+    let first: String = joined
+        .first()
+        .copied()
+        .unwrap_or("c")
+        .chars()
+        .take(80)
+        .collect();
+    format!("pool.{first}.{}", digest.get(..16).unwrap_or(&digest))
+}
+
+fn latency(
+    probes: &[ProbeIr<'_>],
+    used: &BTreeSet<String>,
+    pools: &BTreeMap<String, BTreeSet<String>>,
+) -> LatencySpec {
     let mut samples: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for p in probes {
         let class = plan::latency_class(&p.model.route_class);
+        for (name, members) in pools {
+            if used.contains(name) && members.contains(&class) {
+                samples
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(probe_samples(p));
+            }
+        }
         if !used.contains(&class) {
             continue;
         }
@@ -563,6 +612,10 @@ pub async fn compile(
     let mut flow_report;
     let mut proposals;
     let mut attempt = 0;
+    // Latency classes of one answer that no request feature tells apart: each maps to the
+    // class it was merged into (see `merged_latency`).
+    let mut latency_alias: HashMap<String, String> = HashMap::new();
+    let mut latency_notes: Vec<String> = Vec::new();
     loop {
         attempt += 1;
         let live: Vec<usize> = (0..cands.len())
@@ -584,7 +637,7 @@ pub async fn compile(
                     event: ev.clone(),
                 })
                 .collect();
-            let spec = RouteSpec {
+            let mut spec = RouteSpec {
                 id: ident(&format!("{}.{}.{}", p.set, p.model.probe, c.exchange)),
                 layer: None,
                 matcher,
@@ -606,15 +659,22 @@ pub async fn compile(
                     p.runs.first().map_or("", |r| r.run.run.as_str()),
                     c.exchange
                 )),
+                before_body: c.before_body.map(|body| BeforeBodySpec { body }),
             };
-            let sig = format!(
-                "{}\n{}\n{}\n{}\n{:?}",
+            let answer_sig = format!(
+                "{}\n{}\n{}\n{}\n{:?}\n{}",
                 c.key.id(),
                 yaml(&spec.response),
                 yaml(&spec.vars),
                 yaml(&spec.when),
-                c.sets
+                c.sets,
+                yaml(&spec.before_body)
             );
+            // The reference's response time belongs to the request: the same answer given at
+            // different speeds is two routes, unless no request feature separates them.
+            let latency = merged_latency(&latency_alias, &answer_sig, &c.latency);
+            let sig = format!("{answer_sig}\n{latency}");
+            spec.latency = Some(latency);
             if let Some(&ri) = sigs.get(&sig) {
                 routes[ri].members.push((c.probe, c.exchange));
                 cand_route.insert((c.probe, c.exchange), ri);
@@ -628,6 +688,7 @@ pub async fn compile(
                 cand: ci,
                 tier: c.key.tier().into(),
                 key: c.key.id(),
+                answer_sig,
             });
         }
         // Unique identifiers.
@@ -652,9 +713,49 @@ pub async fn compile(
             &mut flow_states,
             &mut fr,
         );
+        // Routes that differ only by latency and that no request feature separates are one
+        // route after all: compile again with those two latency classes merged.
+        let mut merged = false;
+        for (ri, twin, _) in &conflicts {
+            let (Some(a), Some(b)) = (routes.get(*ri), twin.and_then(|t| routes.get(t))) else {
+                continue;
+            };
+            let (Some(la), Some(lb)) = (a.spec.latency.as_deref(), b.spec.latency.as_deref())
+            else {
+                continue;
+            };
+            if a.answer_sig != b.answer_sig {
+                continue;
+            }
+            let ra = merged_latency(&latency_alias, &a.answer_sig, la);
+            let rb = merged_latency(&latency_alias, &a.answer_sig, lb);
+            if ra != rb {
+                let member = |r: &RouteOut| {
+                    r.members
+                        .first()
+                        .and_then(|&(pi, k)| {
+                            probes
+                                .get(pi)
+                                .map(|p| format!("{}/{}#{k}", p.set, p.model.probe))
+                        })
+                        .unwrap_or_default()
+                };
+                latency_notes.push(format!(
+                    "latency class {ra} merged into {rb}: the same answer, and no request feature tells {} from {}",
+                    member(a),
+                    member(b)
+                ));
+                latency_alias.insert(format!("{}\n{ra}", a.answer_sig), rb);
+                merged = true;
+            }
+        }
+        if merged {
+            attempt -= 1;
+            continue;
+        }
         if !conflicts.is_empty() {
             let mut errs = Vec::new();
-            for (ri, msg) in &conflicts {
+            for (ri, _, msg) in &conflicts {
                 for &(pi, _) in &routes[*ri].members {
                     failed_probes.insert(pi);
                     if let Some(p) = probes.get(pi) {
@@ -778,11 +879,27 @@ pub async fn compile(
                 transitions,
             }]
         };
+        // A route whose members belong to several latency classes (merged because no request
+        // feature tells them apart) answers with the pooled samples of all of them.
+        let mut pools: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for r in &mut routes {
+            let classes: BTreeSet<String> = r
+                .members
+                .iter()
+                .filter_map(|&(pi, _)| probes.get(pi))
+                .map(|p| plan::latency_class(&p.model.route_class))
+                .collect();
+            if classes.len() > 1 && r.spec.latency.is_some() {
+                let name = pooled_class(&classes);
+                r.spec.latency = Some(name.clone());
+                pools.insert(name, classes);
+            }
+        }
         let used: BTreeSet<String> = routes
             .iter()
             .filter_map(|r| r.spec.latency.clone())
             .collect();
-        let lat = latency(&probes, &used);
+        let lat = latency(&probes, &used, &pools);
         for r in &mut routes {
             if r.spec
                 .latency
@@ -1100,6 +1217,7 @@ pub async fn compile(
                 failed_probes.len()
             ));
         }
+        warnings.extend(latency_notes.iter().cloned());
         let report = CompileReport {
             schema: COMPILE_SCHEMA.into(),
             profile: profile_id.clone(),
@@ -1269,6 +1387,11 @@ pub fn route_key(r: &RouteSpec) -> String {
             "{} {}",
             String::from_utf8_lossy(e.method.as_bytes()),
             String::from_utf8_lossy(e.target.as_bytes())
+        ),
+        MatchSpec::ExactRendered(e) => format!(
+            "{} {}",
+            String::from_utf8_lossy(e.method.as_bytes()),
+            yaml(&e.target).trim()
         ),
         MatchSpec::Parametric(p) => format!(
             "{:?} {}",

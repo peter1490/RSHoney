@@ -8,11 +8,13 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use rsh_http::{
-    ConnPolicy, Exchange, Parsed, Request, Unparseable, UnparseableCause, parse_request,
+    Anomaly, ConnPolicy, Exchange, Parsed, Request, RequestHead, Unparseable, UnparseableCause,
+    parse_request,
 };
 use rsh_profile::HttpRequestView;
 
 use crate::capture::model::ProbeRun;
+use crate::capture::view::RunView;
 use crate::util::find;
 
 /// Body bytes kept in a request view (the runtime inspects at most its own limit).
@@ -106,6 +108,32 @@ pub fn view_of_request(r: &Request) -> HttpRequestView {
     }
 }
 
+/// View of a request head whose body has not been read (the engine's `before_body` call):
+/// the same view as [`view_of_request`] with an empty body.
+pub fn view_of_head(head: &RequestHead, anomalies: &[Anomaly]) -> HttpRequestView {
+    let mut names = Vec::new();
+    for a in anomalies {
+        push_unique(&mut names, anomaly_name(a));
+    }
+    HttpRequestView {
+        method: head.method.0.clone(),
+        target: head.target.0.clone(),
+        version: head
+            .version
+            .as_ref()
+            .map(|v| v.0.clone())
+            .unwrap_or_default(),
+        headers: head
+            .headers
+            .iter()
+            .map(|h| (h.name.0.clone(), h.value.0.clone()))
+            .collect(),
+        body: Bytes::new(),
+        body_length: 0,
+        anomalies: names,
+    }
+}
+
 /// First two whitespace-delimited tokens of the first line (bounded).
 fn tokens(raw: &[u8]) -> (Range<usize>, Range<usize>) {
     let line_end = raw
@@ -175,6 +203,22 @@ pub fn send_bounds(run: &ProbeRun) -> Vec<usize> {
         }
     }
     out
+}
+
+/// Offsets, in the rx bytes of `step`, where a response to a `HEAD` request of the run starts
+/// ([`crate::segment::SegmentOptions::bodiless`]).
+pub fn bodiless_in_step(r: &RunView, step: usize) -> Vec<usize> {
+    let (ex, _) = split_exchanges(&r.tx, &send_bounds(&r.run), &ConnPolicy::default());
+    if !ex.iter().any(|e| e.view.method.as_ref() == b"HEAD") {
+        return Vec::new();
+    }
+    let methods: Vec<&[u8]> = ex.iter().map(|e| e.view.method.as_ref()).collect();
+    let range = r.step_rx_range(step);
+    crate::segment::head_answers(&r.rx, &methods)
+        .into_iter()
+        .filter(|o| range.contains(o))
+        .map(|o| o - range.start)
+        .collect()
 }
 
 /// Splits a run's transmitted bytes into requests, as the engine would read them. `bounds`

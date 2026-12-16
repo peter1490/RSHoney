@@ -43,9 +43,20 @@ fn absolute(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// `p` relative to `base` when it lies under it, else as given. Both are absolute here.
+fn relative_to(p: &Path, base: Option<&Path>) -> PathBuf {
+    base.and_then(|b| p.strip_prefix(b).ok())
+        .filter(|r| !r.as_os_str().is_empty())
+        .map_or_else(|| p.to_path_buf(), Path::to_path_buf)
+}
+
 impl SourcesFile {
-    /// Records `sources` (paths made absolute when they exist).
+    /// Records `sources`. Paths under the working directory are recorded relative to it (a
+    /// bundle compiled at the root of a checkout names `lab/out/...`, nothing of the machine);
+    /// others are made absolute when they exist.
     pub fn of(sources: &[Source], cfg: &CompilerConfig) -> Self {
+        let cwd = std::env::current_dir().ok().map(|d| absolute(&d));
+        let portable = |p: &Path| relative_to(&absolute(p), cwd.as_deref());
         Self {
             schema: SOURCES_SCHEMA.into(),
             config: cfg.clone(),
@@ -55,8 +66,8 @@ impl SourcesFile {
                     set: s.analysis.corpus.set.clone(),
                     version: s.analysis.corpus.version,
                     sha256: s.analysis.corpus.sha256.clone(),
-                    analysis: s.analysis_path.as_deref().map(absolute).unwrap_or_default(),
-                    captures: s.capture_dirs.iter().map(|d| absolute(d)).collect(),
+                    analysis: s.analysis_path.as_deref().map(portable).unwrap_or_default(),
+                    captures: s.capture_dirs.iter().map(|d| portable(d)).collect(),
                 })
                 .collect(),
         }
@@ -342,4 +353,32 @@ pub fn markdown(r: &LearnReport) -> String {
         r.unchanged, r.replayed
     ));
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::relative_to;
+
+    #[test]
+    fn sources_under_the_working_directory_are_relative() {
+        let base = Path::new("/work/checkout");
+        assert_eq!(
+            relative_to(Path::new("/work/checkout/lab/out/a.json"), Some(base)),
+            PathBuf::from("lab/out/a.json")
+        );
+        assert_eq!(
+            relative_to(Path::new("/elsewhere/a.json"), Some(base)),
+            PathBuf::from("/elsewhere/a.json")
+        );
+        assert_eq!(
+            relative_to(base, Some(base)),
+            PathBuf::from("/work/checkout")
+        );
+        assert_eq!(
+            relative_to(Path::new("/x/a.json"), None),
+            PathBuf::from("/x/a.json")
+        );
+    }
 }

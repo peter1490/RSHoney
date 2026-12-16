@@ -34,6 +34,12 @@ pub enum BodyAction {
         plan: ResponsePlan,
         drain_body: bool,
     },
+    /// Answer now with this final plan, then read and discard the body by its framing
+    /// (bounded by the body timeout and the body limits, reported as
+    /// [`HttpEvent::BodyDrained`]) before applying the plan's `after`, whatever it is: a
+    /// closing plan closes once the body is drained, or once the client stops sending or the
+    /// body timeout fires. With `After::KeepAlive` this is `Respond { drain_body: true }`.
+    RespondThenDrain { plan: ResponsePlan },
 }
 
 impl BodyAction {

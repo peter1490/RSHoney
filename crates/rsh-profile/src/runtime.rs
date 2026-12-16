@@ -21,9 +21,9 @@ use crate::model::{
     CompiledVar, FramingTemplate, HeaderTemplate, HttpTemplate, RouteKey,
 };
 use crate::plan::{
-    Annotations, ChunkPlan, CredentialAttempt, Framing, HandoffDescriptor, HoneytokenEmission,
-    HttpMessage, MatchTier, Miss, MissReason, Outcome, PlannedHeader, PlannedMessage, ResponsePlan,
-    ResponseSource, StateChange, VulnAnnotation, parse_status_code,
+    Annotations, ChunkPlan, CredentialAttempt, EarlyAnswer, Framing, HandoffDescriptor,
+    HoneytokenEmission, HttpMessage, MatchTier, Miss, MissReason, Outcome, PlannedHeader,
+    PlannedMessage, ResponsePlan, ResponseSource, StateChange, VulnAnnotation, parse_status_code,
 };
 use crate::render::{AuthSummary, RenderCtx, RenderEnv, ScopeIds, StateTtls, fact_is_scalar};
 use crate::request::{HttpRequestView, RequestParts, parse_basic};
@@ -135,6 +135,8 @@ pub struct Runtime {
     exact: HashMap<(usize, Vec<u8>, Vec<u8>), Vec<usize>>,
     parametric: Vec<Vec<usize>>,
     class: Vec<Vec<usize>>,
+    /// Some route answers before the body (`before_body`).
+    early: bool,
 }
 
 impl fmt::Debug for Runtime {
@@ -279,6 +281,22 @@ impl Runtime {
         let mut exact: HashMap<(usize, Vec<u8>, Vec<u8>), Vec<usize>> = HashMap::new();
         let mut parametric = vec![Vec::new(); c.layers.len()];
         let mut class = vec![Vec::new(); c.layers.len()];
+        // Targets rendered from facts (`exact_rendered`): no request, no state.
+        let ids = ScopeIds {
+            decoy: config.decoy_id.clone(),
+            profile: bundle.id().to_owned(),
+            ..ScopeIds::default()
+        };
+        let render_env = RenderEnv {
+            env: deps.env.as_ref(),
+            facts: &config.facts,
+            vars: &c.vars,
+            encoders: &c.encoders,
+            honeytokens: &c.honeytokens,
+            honeytoken_source: None,
+            limits: &c.limits,
+        };
+        let mut unrendered = Vec::new();
         for i in order {
             let r = &c.routes[i];
             match &r.key {
@@ -286,6 +304,18 @@ impl Runtime {
                     .entry((r.layer, method.clone(), target.clone()))
                     .or_default()
                     .push(i),
+                RouteKey::ExactRendered { method, target } => {
+                    match RenderCtx::new(render_env, &ids).render(target) {
+                        Ok(t) => exact
+                            .entry((r.layer, method.clone(), t))
+                            .or_default()
+                            .push(i),
+                        Err(e) => unrendered.push((
+                            format!("target of route `{}` ({e})", r.id),
+                            crate::error::Location::default(),
+                        )),
+                    }
+                }
                 RouteKey::Parametric { .. } => {
                     if let Some(v) = parametric.get_mut(r.layer) {
                         v.push(i);
@@ -298,7 +328,12 @@ impl Runtime {
                 }
             }
         }
+        if !unrendered.is_empty() {
+            return Err(InstantiateError::MissingFacts(unrendered));
+        }
+        let early = c.routes.iter().any(|r| r.before_body.is_some());
         Ok(Runtime {
+            early,
             decoy_id: config.decoy_id,
             facts: config.facts,
             pack_enabled,
@@ -692,6 +727,65 @@ impl Runtime {
                 .or(c.miss_fallback),
             near,
         }
+    }
+
+    /// The answer to a request whose head is complete and whose body has not been read, when
+    /// the route it selects answers before the body (`before_body`, FORMAT.md §4.6).
+    ///
+    /// `request` carries the head; its body and body length are ignored. Routes are selected
+    /// as by [`Runtime::respond`], with conditions evaluated on an empty body and as if no
+    /// credential was presented; credentials are extracted only once a route answers early.
+    /// `None`: read the body, then call [`Runtime::respond`]. Never has side effects when it
+    /// returns `None`.
+    pub async fn respond_before_body(
+        &self,
+        request: &HttpRequestView,
+        ctx: &RequestContext<'_>,
+    ) -> Option<EarlyAnswer> {
+        if !self.early {
+            return None;
+        }
+        let c = self.compiled();
+        let limits = &c.limits;
+        let head = HttpRequestView {
+            body: Bytes::new(),
+            body_length: 0,
+            ..request.clone()
+        };
+        let parts = RequestParts::new(
+            &head,
+            limits.max_headers,
+            limits.max_inspect_body,
+            limits.max_fields,
+        );
+        let ids = self.scope_ids(Some(ctx.conn), ctx.actor);
+        let now = unix_seconds(self.deps.env.as_ref());
+        let pre = self.load_flows(&ids, now).await.ok()?;
+        let input = EvalInput {
+            req: &parts,
+            conn: ctx.conn,
+            params: &[],
+            flows: &pre,
+            auth: &[],
+        };
+        let Selection::Found {
+            route,
+            tier,
+            source,
+            params,
+        } = self.select(&input)
+        else {
+            return None;
+        };
+        let body = c.routes.get(route)?.before_body?;
+        let extracted = self.extract_credentials(&parts, ctx.conn, &pre).await;
+        let plan = self
+            .answer(
+                route, tier, source, params, &parts, ctx, &ids, &pre, &extracted, now,
+            )
+            .await
+            .ok()?;
+        Some(EarlyAnswer { plan, body })
     }
 
     /// Answers one request.

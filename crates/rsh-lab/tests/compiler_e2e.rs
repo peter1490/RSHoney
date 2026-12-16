@@ -166,6 +166,32 @@ async fn faithful_round_trip_passes_the_gate() {
         b.report.sets,
         b.diffs.iter().map(|d| &d.timing).collect::<Vec<_>>()
     );
+    // One floor, measured through the rig, and one replica capture per repetition; the
+    // calibration captures are not left behind.
+    let reps = usize::try_from(build_opts(&corpus, root).reps).unwrap();
+    assert_eq!(b.report.floors_us.len(), reps);
+    assert_eq!(b.report.sets[0].rep_captures.len(), reps);
+    assert!(!root.join("replica-captures").join(".calibration").exists());
+    // Each repetition's floor is corrected by the overhead the replica's own answers showed
+    // (warm-up and earlier repetitions); the warm-up capture is discarded.
+    assert_eq!(b.report.floor_corrections_us.len(), reps);
+    assert_eq!(b.report.residuals_us.len(), reps);
+    assert!(
+        b.report.residuals_us.iter().all(|r| r.abs() < 20_000),
+        "{:?}",
+        b.report.residuals_us
+    );
+    assert!(!root.join("replica-captures").join(".warmup").exists());
+    // Every timing class whose answers were paired reports its residual.
+    assert!(!b.report.residuals_by_class_us.is_empty());
+    assert!(
+        b.report
+            .residuals_by_class_us
+            .values()
+            .all(|(n, m)| *n > 0 && m.abs() < 20_000),
+        "{:?}",
+        b.report.residuals_by_class_us
+    );
 }
 
 const FAMILY: &str = r#"  - id: doc-alpha
@@ -275,6 +301,9 @@ async fn generalisation_accepted_when_it_holds() {
     };
     assert_eq!(tier("miss-git"), "class");
     assert_eq!(tier("doc-delta"), "parametric");
+    // The `/docs/{p}` documents are answered by the parametric route, not the class rule: no
+    // exception.
+    assert!(class.exceptions.is_empty(), "{:?}", class.exceptions);
     // Over TCP through the engine.
     let out = root.join("bundle");
     write_bundle(&c, &out).unwrap();
@@ -793,4 +822,292 @@ async fn drift_detects_each_change_class() {
     );
     let md = rsh_lab::compiler::drift::markdown(&behaviour);
     assert!(md.contains("behavioural-change"));
+}
+
+const EARLY: &str = r#"  - id: get-root
+    steps:
+      - send: 'GET / HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: post-withheld-body
+    steps:
+      - send: 'POST / HTTP/1.1\r\nHost: {{target.host}}\r\nContent-Length: 9\r\nExpect: 100-continue\r\n\r\n'
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000 }
+      - send: 'name=test'
+      - recv: { until: close, timeout_ms: 5000 }
+"#;
+
+/// A reference that answers before the body: the route answers on the head, and the body's
+/// fate (drained before the close, or the connection closed at once) comes from the captures.
+async fn early_answer_round_trip(drain: bool) {
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let env = ShiftEnv::new();
+    let corpus = common::write_set(root, "early", EARLY);
+    let s = common::start_early(env.clone(), drain).await;
+    let t = common::write_target(root, "early", "A", s.addr, "web-e01");
+    let dirs = vec![
+        cap(
+            root,
+            &corpus,
+            &t,
+            ConditionKind::Immediate,
+            "immediate",
+            5,
+            env.clone(),
+        )
+        .await,
+    ];
+    let an = analyze(&Captures::load(&dirs).unwrap(), &AnalyzeOptions::default()).unwrap();
+    assert!(an.verdict.ok, "{:#?}", an.issues);
+    let path = root.join("analysis.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&an).unwrap()).unwrap();
+    let src = Source::load(&path, &dirs).unwrap();
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let c = compile(std::slice::from_ref(&src), &config(), sys.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let routes: String = c
+        .files
+        .iter()
+        .filter(|(k, _)| k.starts_with("routes/"))
+        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+        .collect();
+    let fate = if drain { "drain" } else { "ignore" };
+    assert!(
+        routes.contains(&format!("before_body:\n    body: {fate}"))
+            || routes.contains(&format!("before_body: {{ body: {fate} }}")),
+        "{routes}"
+    );
+    assert_eq!(routes.matches("before_body").count(), 1, "{routes}");
+    let out = root.join("bundle");
+    write_bundle(&c, &out).unwrap();
+    let b = build(
+        &out,
+        std::slice::from_ref(&src),
+        &build_opts(&corpus, &root.join("replica")),
+        sys,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        b.report.verdict,
+        GateVerdict::Pass,
+        "{:#?}\n{:#?}",
+        b.report,
+        b.diffs.iter().map(|d| &d.probes).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_answer_with_drained_body() {
+    early_answer_round_trip(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_answer_with_ignored_body() {
+    early_answer_round_trip(false).await;
+}
+
+const TIMED: &str = r#"  - id: plain
+    tags: ["class:fast"]
+    steps:
+      - send: 'GET / HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: plain-again
+    tags: ["class:fast-again"]
+    steps:
+      - send: 'GET / HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: flagged
+    tags: ["class:slow"]
+    steps:
+      - send: 'GET / HTTP/1.1\r\nHost: {{target.host}}\r\nX-Slow: 1\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+"#;
+
+/// The same answer given at two speeds to two kinds of request is two routes, each with its
+/// latency class; identical requests in two classes stay one route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answers_given_at_different_speeds_keep_their_latency() {
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let env = ShiftEnv::new();
+    let corpus = common::write_set(root, "timed", TIMED);
+    let s = common::start_timed(env.clone()).await;
+    let t = common::write_target(root, "timed", "A", s.addr, "web-t01");
+    let dirs = vec![
+        cap(
+            root,
+            &corpus,
+            &t,
+            ConditionKind::Immediate,
+            "immediate",
+            10,
+            env.clone(),
+        )
+        .await,
+    ];
+    let an = analyze(&Captures::load(&dirs).unwrap(), &AnalyzeOptions::default()).unwrap();
+    assert!(an.verdict.ok, "{:#?}", an.issues);
+    let path = root.join("analysis.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&an).unwrap()).unwrap();
+    let src = Source::load(&path, &dirs).unwrap();
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let c = compile(std::slice::from_ref(&src), &config(), sys.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let routes: String = c
+        .files
+        .iter()
+        .filter(|(k, _)| k.starts_with("routes/"))
+        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+        .collect();
+    assert_eq!(routes.matches("latency: slow").count(), 1, "{routes}");
+    // The identical requests of two classes are one route, answering with both classes'
+    // samples pooled.
+    assert_eq!(
+        routes.matches("latency: pool.fast.fast-again").count(),
+        1,
+        "identical requests stay one route: {routes}"
+    );
+    assert_eq!(routes.matches("latency:").count(), 2, "{routes}");
+    assert!(
+        c.report
+            .warnings
+            .iter()
+            .any(|w| w.contains("latency class fast") && w.contains("merged")),
+        "{:?}",
+        c.report.warnings
+    );
+    let out = root.join("bundle");
+    write_bundle(&c, &out).unwrap();
+    let b = build(
+        &out,
+        std::slice::from_ref(&src),
+        &build_opts(&corpus, &root.join("replica")),
+        sys,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        b.report.verdict,
+        GateVerdict::Pass,
+        "{:#?}\n{:#?}",
+        b.report,
+        b.diffs
+            .iter()
+            .map(|d| (&d.timing, &d.timing_procedure))
+            .collect::<Vec<_>>()
+    );
+}
+
+const MIXED: &str = r#"  - id: miss-a
+    tags: ["class:miss"]
+    steps:
+      - send: 'GET /gone-a?z=1 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: miss-b
+    tags: ["class:miss"]
+    steps:
+      - send: 'GET /gone-b?z=2 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: miss-c
+    tags: ["class:miss"]
+    steps:
+      - send: 'GET /gone-c?z=3 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: miss-d
+    tags: ["class:miss"]
+    steps:
+      - send: 'GET /gone-d?z=4 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: mixed-x1
+    tags: ["class:mixed"]
+    steps:
+      - send: 'GET /docs/x?v=1 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: mixed-x2
+    tags: ["class:mixed"]
+    steps:
+      - send: 'GET /docs/x?v=2 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: mixed-x3
+    tags: ["class:mixed"]
+    steps:
+      - send: 'GET /docs/x?v=3 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: mixed-x4
+    tags: ["class:mixed"]
+    steps:
+      - send: 'GET /docs/x?v=4 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: mixed-m1
+    tags: ["class:mixed"]
+    steps:
+      - send: 'GET /lost-1?v=1 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: mixed-m2
+    tags: ["class:mixed"]
+    steps:
+      - send: 'GET /lost-2?v=2 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: docs-y
+    steps:
+      - send: 'GET /docs/y?k=1 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+"#;
+
+/// A family answered two ways is proposed again per path; the more specific rule takes
+/// precedence over a broader one accepted before it; a broad rule lists the probes it would
+/// mispredict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_family_answered_two_ways_is_proposed_per_path() {
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let env = ShiftEnv::new();
+    let corpus = common::write_set(root, "mixed", MIXED);
+    let s = common::start_family_mode(env.clone(), None, common::FamilyMode::QueryIgnored).await;
+    let t = common::write_target(root, "mixed", "A", s.addr, "web-f01");
+    let c = cap(
+        root,
+        &corpus,
+        &t,
+        ConditionKind::Immediate,
+        "immediate",
+        4,
+        env.clone(),
+    )
+    .await;
+    let dirs = vec![c];
+    let an = analyze(&Captures::load(&dirs).unwrap(), &AnalyzeOptions::default()).unwrap();
+    assert!(an.verdict.ok, "{:#?}", an.issues);
+    let path = root.join("mixed-analysis.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&an).unwrap()).unwrap();
+    let src = Source::load(&path, &dirs).unwrap();
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let c = compile(std::slice::from_ref(&src), &config(), sys)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let props = &c.report.proposals;
+    let find = |f: &str| {
+        props
+            .iter()
+            .find(|p| p.kind == "class" && p.family == f)
+            .unwrap_or_else(|| panic!("no proposal {f}: {props:#?}"))
+    };
+    let miss = find("miss");
+    assert!(miss.accepted, "{miss:#?}");
+    let whole = find("mixed");
+    assert!(!whole.accepted, "{whole:#?}");
+    let part = find("mixed path /docs/x");
+    assert!(part.accepted, "{part:#?}");
+    assert_eq!(part.members.len(), 4);
+    // The /lost-<n> members are one per path: no part of their own.
+    assert_eq!(props.iter().filter(|p| p.kind == "class").count(), 3);
+    // The part rule comes before the broader rule accepted earlier.
+    let pos = |id: &str| c.routes.iter().position(|r| r.id == id).unwrap();
+    assert!(pos(&part.route) < pos(&miss.route), "{:#?}", c.routes);
+    // `/docs/y?k=1` keeps its exact route; the broad rule would answer it with a 404.
+    assert_eq!(miss.exceptions, vec!["mixed/docs-y#0".to_owned()]);
+    assert!(part.exceptions.is_empty());
 }

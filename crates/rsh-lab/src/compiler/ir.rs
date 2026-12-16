@@ -147,6 +147,7 @@ pub fn instantiate(
         window: model.window,
         datagrams: None,
         force_generic: model.protocol == Protocol::Generic,
+        bodiless: crate::compiler::request::bodiless_in_step(run, model.step),
     };
     let seg = segment(data, &opts);
     if seg.messages.len() != model.messages.len() {

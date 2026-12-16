@@ -15,6 +15,40 @@ fn flow_names_have_no_dots_and_are_bounded() {
 }
 
 #[test]
+fn merged_latency_classes_resolve_per_answer() {
+    let mut alias = HashMap::new();
+    assert_eq!(merged_latency(&alias, "a", "fast-again"), "fast-again");
+    alias.insert("a\nfast-again".to_owned(), "fast".to_owned());
+    alias.insert("a\nfast".to_owned(), "quick".to_owned());
+    // Chains resolve to their end; other answers and other classes are untouched.
+    assert_eq!(merged_latency(&alias, "a", "fast-again"), "quick");
+    assert_eq!(merged_latency(&alias, "a", "slow"), "slow");
+    assert_eq!(merged_latency(&alias, "b", "fast-again"), "fast-again");
+    // A cycle (never built by the compiler) still ends.
+    alias.insert("a\nquick".to_owned(), "fast-again".to_owned());
+    let _ = merged_latency(&alias, "a", "fast");
+}
+
+#[test]
+fn empty_request_tokens_are_keyed_by_an_exact_class_rule() {
+    let key = crate::compiler::plan::KeyPlan::Exact {
+        method: b"GET".to_vec(),
+        target: Vec::new(),
+    };
+    let (m, conds) = key.matcher();
+    assert!(matches!(m, MatchSpec::Class(ref c) if c.validated));
+    assert_eq!(conds.len(), 2);
+    assert!(
+        matches!(&conds[1], ConditionSpec::Target(t) if t.equals.as_ref().is_some_and(|e| e.0.is_empty()))
+    );
+    let key = crate::compiler::plan::KeyPlan::Exact {
+        method: b"GET".to_vec(),
+        target: b"/".to_vec(),
+    };
+    assert!(matches!(key.matcher(), (MatchSpec::Exact(_), ref c) if c.is_empty()));
+}
+
+#[test]
 fn route_ids_are_sanitised() {
     assert_eq!(ident("e2e-http.get-root.0"), "e2e-http.get-root.0");
     assert_eq!(ident("/odd id"), "r-odd-id");
@@ -85,6 +119,7 @@ fn route(id: &str, target: &str, status: &str) -> RouteSpec {
         stage: None,
         handoff: false,
         evidence: None,
+        before_body: None,
     }
 }
 

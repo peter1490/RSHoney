@@ -94,11 +94,23 @@ fn round3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
 
+/// Longest decimal token read as a number (zero padding included).
+const MAX_DECIMAL_LEN: usize = 64;
+
+/// A decimal token as a number; zero padding is allowed (`00000000000000000054`).
 fn parse_u64(v: &[u8]) -> Option<u64> {
-    if v.is_empty() || v.len() > 19 || !v.iter().all(u8::is_ascii_digit) {
+    if v.is_empty() || v.len() > MAX_DECIMAL_LEN || !v.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    std::str::from_utf8(v).ok()?.parse().ok()
+    let start = v
+        .iter()
+        .position(|&b| b != b'0')
+        .unwrap_or(v.len().saturating_sub(1));
+    let digits = v.get(start..)?;
+    if digits.len() > 20 {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 fn length_class(obs: &[Obs<'_>]) -> Option<FieldClass> {
@@ -613,4 +625,21 @@ pub fn classify(obs: &[Obs<'_>], opts: &ClassifyOptions) -> FieldClass {
 
 fn random_class_guard(obs: &[Obs<'_>]) -> bool {
     partial_reflection(obs).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_u64;
+
+    #[test]
+    fn decimal_tokens_may_be_zero_padded() {
+        assert_eq!(parse_u64(b"00000000000000000054"), Some(54));
+        assert_eq!(parse_u64(b"0000"), Some(0));
+        assert_eq!(parse_u64(b"18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_u64(b"18446744073709551616"), None);
+        assert_eq!(parse_u64(b"123456789012345678901"), None);
+        assert_eq!(parse_u64(&[b'0'; 65]), None);
+        assert_eq!(parse_u64(b""), None);
+        assert_eq!(parse_u64(b"12a"), None);
+    }
 }

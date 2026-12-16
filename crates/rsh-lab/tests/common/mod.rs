@@ -275,6 +275,9 @@ pub enum FamilyMode {
     RandomEtag,
     /// `Server` moves after `Content-Type` (header order).
     HeaderOrder,
+    /// The query is ignored: `/docs/x?a=1` is the document `x`, and a 404 reflects the path
+    /// without its query.
+    QueryIgnored,
 }
 
 /// A server with path families: `/docs/<name>` documents, everything else a 404 that reflects
@@ -301,9 +304,14 @@ pub async fn start_family_mode(
             let special = special.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
-                let Some((_, path, _)) = read_request(&mut sock, &mut buf).await else {
+                let Some((_, mut path, _)) = read_request(&mut sock, &mut buf).await else {
                     return;
                 };
+                if mode == FamilyMode::QueryIgnored
+                    && let Some(q) = path.find('?')
+                {
+                    path.truncate(q);
+                }
                 tokio::time::sleep(Duration::from_micros(1_500)).await;
                 let date = http_date(env.now());
                 let etag = if mode == FamilyMode::RandomEtag {
@@ -446,6 +454,94 @@ pub async fn start_canonical(env: Arc<ShiftEnv>, canonical: &str, node: &str) ->
                 );
                 let resp = response("200 OK", &date, &extra, "ok\n", true);
                 let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    Server { addr, task }
+}
+
+/// A server that refuses `POST` on the head (`405`, `Connection: close`) without reading the
+/// body, and answers `GET` after a complete request. With `drain`, it reads and discards the
+/// declared body before closing; without, it closes at once.
+pub async fn start_early(env: Arc<ShiftEnv>, drain: bool) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let env = env.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let end = loop {
+                    if let Some(e) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break e + 4;
+                    }
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let date = http_date(env.now());
+                let resp = if head.starts_with("POST ") {
+                    response("405 Not Allowed", &date, "", "<h1>405</h1>\n", true)
+                } else {
+                    response("200 OK", &date, "", "<h1>hello</h1>\n", true)
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+                if drain {
+                    let mut got = buf.len() - end;
+                    while got < len {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => got += n,
+                        }
+                    }
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    Server { addr, task }
+}
+
+/// A server that gives the same answer to every request, after 30 ms when the request has an
+/// `X-Slow` header and 2 ms otherwise. One response per connection, then FIN.
+pub async fn start_timed(env: Arc<ShiftEnv>) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let env = env.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16 * 1024 {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let slow = buf.windows(8).any(|w| w == b"X-Slow: ");
+                tokio::time::sleep(Duration::from_millis(if slow { 30 } else { 2 })).await;
+                let date = http_date(env.now());
+                let resp = response("200 OK", &date, "", "<h1>same</h1>\n", true);
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
                 let _ = sock.shutdown().await;
             });
         }

@@ -1,0 +1,7 @@
+body{font-family:Helvetica,Arial,sans-serif;margin:0;color:#222}
+.top{background:#1f4e79;color:#fff;padding:12px 24px;display:flex;justify-content:space-between}
+.top a{color:#fff;text-decoration:none;margin-left:12px}
+.brand{font-weight:bold;font-size:20px}
+main{max-width:960px;margin:24px auto;padding:0 24px}
+.prices td,.prices th{border-bottom:1px solid #ddd;padding:6px 12px;text-align:left}
+footer{border-top:3px solid #c8102e;padding:12px 24px;font-size:13px;color:#555}

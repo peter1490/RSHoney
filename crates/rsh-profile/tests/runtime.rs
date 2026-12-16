@@ -1123,3 +1123,166 @@ fn respond_future_is_send_and_runtime_is_sync() {
     let text = h.runtime.render_text("motd", &text_req);
     assert_send(&text);
 }
+
+// --- Targets rendered from persona facts ---------------------------------------------------------
+
+const RENDERED_ROUTE: &str = r#"
+  - id: absolute-root
+    layer: webserver
+    match: { exact_rendered: { method: GET, target: "http://${fact.host.name}/" } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Length, "0"]
+"#;
+
+fn with_rendered_route(route: &str) -> String {
+    let routes = std::fs::read_to_string(fixture_dir().join("routes/webserver.yaml"))
+        .expect("fixture readable");
+    format!("{}\n{route}", routes.trim_end())
+}
+
+#[tokio::test]
+async fn exact_rendered_targets_are_built_from_facts() {
+    let routes = with_rendered_route(RENDERED_ROUTE);
+    let bundle = load_edited(&[("routes/webserver.yaml", Some(&routes))]);
+    let h = Harness::build(bundle, &[], 7);
+    // The fact `host.name` is `gw-edge-01`: the target is indexed as rendered.
+    let p = h.answer(&get("http://gw-edge-01/")).await;
+    assert_eq!(p.annotations.route_id, "absolute-root");
+    assert_eq!(p.annotations.tier, MatchTier::Exact);
+    // Any other authority is not this route.
+    match h.send(&get("http://gw-edge-02/")).await {
+        Outcome::Answer(p) => assert_ne!(p.annotations.route_id, "absolute-root"),
+        Outcome::Miss(_) => {}
+    }
+    // The literal template is never a target.
+    match h.send(&get("http://${fact.host.name}/")).await {
+        Outcome::Answer(p) => assert_ne!(p.annotations.route_id, "absolute-root"),
+        Outcome::Miss(_) => {}
+    }
+}
+
+#[tokio::test]
+async fn exact_rendered_targets_read_facts_only() {
+    for (target, needle) in [
+        ("http://${server_name}/", "exact_rendered.target"),
+        ("http://${req.header.host}/", "exact_rendered.target"),
+    ] {
+        let route = RENDERED_ROUTE.replace("http://${fact.host.name}/", target);
+        let routes = with_rendered_route(&route);
+        let err = load_error(&[("routes/webserver.yaml", Some(&routes))]);
+        assert!(err.to_string().contains(needle), "{target}: {err}");
+    }
+    // A fact the decoy lacks is refused at instantiation.
+    let routes = with_rendered_route(&RENDERED_ROUTE.replace("host.name", "host.fqdn"));
+    let bundle = load_edited(&[("routes/webserver.yaml", Some(&routes))]);
+    let env: Arc<dyn Env> = Arc::new(TestEnv::new(T0, 1));
+    let deps = RuntimeDeps::new(env.clone(), Arc::new(MemoryStateStore::new(env, 100)));
+    let cfg = DecoyConfig {
+        decoy_id: "d".into(),
+        facts: facts(),
+        enabled_packs: vec![],
+        state_ttls: Default::default(),
+    };
+    match Runtime::new(bundle, cfg, deps) {
+        Err(InstantiateError::MissingFacts(list)) => {
+            assert!(
+                list.iter().any(|(p, _)| p.contains("host.fqdn")),
+                "{list:?}"
+            );
+        }
+        other => panic!("expected missing facts, got {other:?}"),
+    }
+}
+
+// --- Answers before the body -------------------------------------------------------------------
+
+const EARLY_ROUTES: &str = r#"
+  - id: early-refusal
+    layer: webserver
+    match: { exact: { method: POST, target: /upload } }
+    before_body: {}
+    response:
+      status: HTTP/1.1 405 Not Allowed
+      headers:
+        - [Content-Length, "0"]
+      connection: close
+  - id: early-desync
+    layer: webserver
+    match: { exact: { method: PUT, target: /upload } }
+    before_body: { body: ignore }
+    response:
+      status: HTTP/1.1 400 Bad Request
+      headers:
+        - [Content-Length, "0"]
+"#;
+
+fn post(target: &str, body: &str) -> rsh_profile::HttpRequestView {
+    let mut v =
+        rsh_profile::HttpRequestView::new("POST", Bytes::copy_from_slice(target.as_bytes()))
+            .with_header("Host", "gw.example.test")
+            .with_header("Content-Length", body.len().to_string());
+    v.body = Bytes::copy_from_slice(body.as_bytes());
+    v.body_length = body.len() as u64;
+    v
+}
+
+#[tokio::test]
+async fn before_body_routes_answer_on_the_head() {
+    let routes = with_rendered_route(EARLY_ROUTES);
+    let bundle = load_edited(&[("routes/webserver.yaml", Some(&routes))]);
+    let h = Harness::build(bundle, &[], 7);
+    let ctx = rsh_profile::RequestContext {
+        conn: &h.conn,
+        actor: None,
+    };
+    let early = h
+        .runtime
+        .respond_before_body(&post("/upload", ""), &ctx)
+        .await
+        .expect("an early answer");
+    assert_eq!(early.plan.annotations.route_id, "early-refusal");
+    assert_eq!(early.body, rsh_profile::spec::BodyFate::Drain);
+    assert_eq!(early.plan.connection, ConnectionDisposition::Close);
+
+    let mut put = post("/upload", "");
+    put.method = Bytes::from_static(b"PUT");
+    let early = h.runtime.respond_before_body(&put, &ctx).await.unwrap();
+    assert_eq!(early.body, rsh_profile::spec::BodyFate::Ignore);
+
+    // Other routes wait for the body; the complete request is answered as usual.
+    assert!(
+        h.runtime
+            .respond_before_body(&post("/api/login", "a=b"), &ctx)
+            .await
+            .is_none()
+    );
+    // The same early route also answers a complete request.
+    assert_eq!(
+        h.answer(&post("/upload", "x=1")).await.annotations.route_id,
+        "early-refusal"
+    );
+}
+
+#[tokio::test]
+async fn bundles_without_before_body_never_answer_early() {
+    let h = Harness::new(&[]);
+    let ctx = rsh_profile::RequestContext {
+        conn: &h.conn,
+        actor: None,
+    };
+    assert!(
+        h.runtime
+            .respond_before_body(&post("/login.html", ""), &ctx)
+            .await
+            .is_none()
+    );
+}
+
+#[test]
+fn before_body_rejects_unknown_fates() {
+    let routes = with_rendered_route(&EARLY_ROUTES.replace("ignore", "maybe"));
+    let err = load_error(&[("routes/webserver.yaml", Some(&routes))]);
+    assert!(err.to_string().contains("before_body"), "{err}");
+}

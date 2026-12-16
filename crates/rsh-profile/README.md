@@ -32,6 +32,9 @@ match outcome {
     Outcome::Answer(plan) => { plan.wire_bytes(); plan.delay; plan.connection; plan.annotations; }
     Outcome::Miss(miss) => { miss.reason; miss.degraded; miss.near; miss.credentials; }
 }
+// A head whose body is not read yet (engine `before_body` hook): `Some` when the selected
+// route has `before_body` (FORMAT.md §7.7); then the body is drained or ignored.
+let early: Option<EarlyAnswer> = rt.respond_before_body(&head_view, &ctx).await;  // { plan, body: BodyFate }
 rt.render_text("ssh_banner", &TextRequest { conn, actor, inputs }).await?;   // banners
 rt.seeded_files("pack-id", Some(&conn), Some(actor)).await?;                 // VFS content
 
@@ -109,5 +112,11 @@ lossless JSON round trip). After editing the fixture, regenerate its manifest wi
 - **HTTP/2**: the request view is HTTP/1-shaped; an h2 engine has to map pseudo-headers.
 - **Timing**: one target delay per answer; no per-chunk pacing or first-byte/last-byte split.
 - **Exact keys** include the raw target; virtual hosts are expressed with `when` conditions.
+  `exact_rendered` keys render their target from persona facts once per decoy (absolute-form
+  and authority-form targets naming the decoy's own host).
+- **Answers before the body** (`before_body`) are selected on the head alone: `body`
+  conditions see an empty body and `auth` conditions see no credential. A product whose early
+  answer depends on the body or on credentials cannot be expressed. The farm's HTTP/1 adapter
+  does not call `respond_before_body` yet: there, a `before_body` route answers after the body.
 - Seeded content and texts are rendered on every call (no cache).
 - Signature algorithms are delegated to the caller's `SignatureVerifier`.

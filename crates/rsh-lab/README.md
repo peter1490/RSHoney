@@ -167,9 +167,11 @@ the compile with the field and the probe named (`--partial` drops such probes an
 7. **build** loads the bundle with the real loader, serves it with the real `Runtime` behind
    the real rsh-http engine on an ephemeral loopback port, replays the corpus with the capture
    rig, and runs the existing differ and gate. The per-probe report gives the tier (exact,
-   parametric, class, failed) and the first differing byte of each failure. Before the replay it
-   measures the replica's own floor latency (median of 32 exchanges) and subtracts it from
-   planned delays.
+   parametric, class, failed) and the first differing byte of each failure. Before each
+   repetition it measures the replica's floor through the capture rig itself (median of 32
+   calibration exchanges, minus their fixed delay) for the report, and subtracts from planned
+   delays the floor the replica's real answers showed (first byte measured minus target delay
+   plus the floor in use; median over a discarded warm-up repetition and the earlier ones).
 8. **learn** recompiles from the recorded sources plus new captures and reports routes added,
    removed, changed and generalised; with `--corpus` it re-runs the gate over the whole corpus.
    **drift** diffs fresh reference captures against the bundle's sources and classifies every
@@ -182,8 +184,12 @@ the compile with the field and the probe named (`--partial` drops such probes an
   normalisation: status line, header names, order, casing and values, body, framing, and
   connection outcome. Every generated value is validated against its class (date format and
   offset, alphabet and length, counter monotonicity, randomness across runs, computed lengths).
-- Per route class, response times are not distinguishable from the reference by a
-  two-sample Kolmogorov–Smirnov test at `--timing-alpha`.
+- Response times (first byte, per route class) pass one family of tests at a family-wise
+  false-alarm rate of `--timing-alpha` (FORMATS.md §3): an exact two-sample
+  Kolmogorov–Smirnov test per class that can reach the level with its sample sizes, plus a
+  van Elteren stratified rank-sum test over every class, with Holm's step-down adjustment.
+  The report states, per class, the test, the samples on each side, the adjusted p-value and
+  the smallest KS distance that would have failed it.
 - The bundle loads with `Bundle::load_dir` and has complete provenance and no leftover
   reference literal.
 
@@ -195,9 +201,12 @@ the compile with the field and the probe named (`--partial` drops such probes an
   consistency: reported `not measured` and waived for this gate.
 - Behaviour with the decoy's real persona: the replay uses the illustrative persona unless
   `--persona` is given.
-- Timing: one KS test per class without multiple-comparison correction, so with many classes
-  a false failure is likely at the default 0.05 (tests use 0.001). Latency was captured
-  client-side, so the lab's loopback round trip is part of the compiled distribution.
+- Timing equality. A passing timing family means no difference was detected at the sample
+  sizes used: with 10 runs per probe a single-probe class only catches a KS distance of about
+  0.9 on its own, and the omnibus test a consistent shift of about 0.05–0.1 in P(candidate
+  slower) across all classes; smaller or class-specific differences can pass. Latency was
+  captured client-side, so the lab's loopback round trip is part of the compiled
+  distribution.
 - Behaviour under load, after long uptime, or across connections beyond the proven flows.
 - Requests with a known key but unseen headers: they get the key's default route (the last of
   its decision list), which is the reference's answer to *some* request with that key.
@@ -212,17 +221,32 @@ the compile with the field and the probe named (`--partial` drops such probes an
   servers (`tests/rig.rs`), including FIN, RST, client close, timeouts.
 - Compiler, verified: `tests/docker_nginx.rs` compiles a bundle from captures of a real
   `nginx:1.30.9-alpine` container (exact routes, a class rule accepted by hold-out, HEAD,
-  malformed requests, keep-alive) and the build gate passes against it; the lab reference
-  `nginx-1.30.9` (corpus `http-core` v1, variant A, 5 runs) was compiled and gated through
-  the CLI on 2026-12-15: of 176 probes, 147 compiled (139 exact, 8 by an accepted `webdav`
-  class rule), 19 skipped (TLS, no `recv` step), 10 failed at compile with a reason (6
-  absolute/authority-form targets holding `{{target.host}}`, the 120-request pipeline, a HEAD
-  inside a pipeline, a multipart range boundary, and an answer before the request body). The
-  replay (157 TCP probes) gave byte parity 148/157: 8 of the 9 byte failures had not compiled,
-  the ninth was `post-expect-100` (compiled at that run, rejected by the compiler since), and
-  `pipeline-120` matched although its compile was refused. 106 of 107 timing classes passed
-  (`range` failed, p = 1.6e-5, candidate median 1080 µs vs 815 µs); the gate therefore
-  failed, as it must for a partial bundle. The other compiler tests use synthetic servers in `tests/common`.
+  malformed requests, keep-alive) and the build gate passes against it. The other compiler
+  tests use synthetic servers in `tests/common`.
+- Lab references, verified through the CLI (10 reference runs per probe, corpus `http-core`
+  v1, variant A; bundles, reports and the commands in `profiles/`): nginx 1.30.9 and nginx
+  1.28.3 each compile **without `--partial`** (176 probes: 157 TCP probes compiled, 154 exact
+  and 3 by the accepted class rule `notfound@GET`; the 19 TLS probes are skipped) and **pass
+  the build gate**: byte parity 157/157, 98 timing classes tested (exact KS, Holm at 5 %), none
+  failed, and the van Elteren omnibus test passes (figures in `profiles/README.md`). 1.28.3
+  was compiled with no code change; its differences from 1.30.9 (Host with userinfo or a bad
+  port, CONNECT, many ranges, `Server`) come from the captures alone.
+- Generalisation, verified on nginx 1.30.9 `http-class` (233 probes, partial compile): five
+  class rules accepted on held-out probes (`notfound@GET` 92 trained / 48 held out,
+  `header@GET` 11 / 6, `autoindex` 4 / 2, `query path /` 6 / 3, `limits path /` 3 / 1): 176
+  probes answered by a class rule, 61 routes instead of 211; `notfound@GET` lists 22
+  exceptions (percent-encoded paths nginx normalises). One probe dropped (`q-16k`: a request
+  line beyond the engine's 16 KiB limit).
+- Timing, measured: the `range` class (14 probes, 140 samples, the gate's most sensitive class
+  test, critical KS distance 0.243) was the replica's closest call. Before the floor was
+  measured on the replica's own answers, its median was 601–636 µs against 629 µs (1.30.9)
+  and 667 µs (1.28.3), with D between 0.14 and 0.24, and it failed once at D = 0.243
+  (adjusted p = 0.049). In the published gates: 648 and 652 µs, D 0.129 and 0.086. The
+  replica answers `host-empty` 1.8–2.5 ms after its target (the runtime's work on an empty
+  `Host` exceeds the sampled latency); its 10-vs-10 class test cannot see this. Two reference sessions of the same nginx 1.30.9 range probes, six
+  hours apart, differ by D = 0.393 (median 628 → 727 µs): the reference varies more between
+  sessions than the replica differs from it, and the gate's 5 % false-alarm rate holds only for
+  a replay in the conditions of the capture.
 - Not verified: the image tags in `tools/tools.yaml` (chosen offline; pull and pin by digest
   before use); nmap XML parsing is tested on a hand-written report only; KS thresholds and
   the 120 s window for constant dates are engineering choices; the end-to-end test servers
@@ -245,15 +269,34 @@ the compile with the field and the probe named (`--partial` drops such probes an
   need a per-target rule.
 - Compiler: no layers (docs/03 §4.4 c); no generator for enumerated values, variable-length
   random values, binary random bytes, or history-conditioned values without a proven
-  setter; `{{target.host}}` in an absolute-form or authority-form target has no route form;
-  responses that depend on a request count (nginx `keepalive_requests`) or on a client half
-  close are not expressible; a HEAD answer inside a pipeline is not segmented as such; the
-  connection policy holds only the keep-alive idle timeout; latency includes the lab's
-  loopback round trip.
+  setter; responses that depend on a request count (nginx `keepalive_requests`) or on a
+  client half close are not expressible; early answers (`before_body`) are derived only when
+  the reference answers on the head and the body arrives in a later send burst; interim 1xx
+  responses have no runtime form; the connection policy holds only the keep-alive idle
+  timeout; latency includes the lab's loopback round trip.
 - Corpus format v1 limits the compiler: no variables captured from an earlier response, no
   persona-fact placeholders (probes that send the reference's own values cannot be
   discriminated without leaking them), no computed lengths, no marker for probes that need a
   fresh server.
+- Compiler limits met on nginx 1.30.9 `http-malformed` and `http-class` (probes dropped by a
+  partial compile, each with its reason in the compile report): the engine's request limits
+  are its own defaults, not derived from captures (request line 16 KiB where nginx stops near
+  8 KiB; header-size limits), so oversized lines and headers do not compile; an invalid request
+  line that nginx rejects on its first bytes is answered by the engine only at the line end
+  ("responses for 0 requests"); the raw version token (`HTTP/1.01`, `http/1.1`) is not in the
+  request view, so version variants conflict; `{{target.addr}}` inside an absolute URI and two
+  placeholders in one path segment have no route pattern.
+- Class rules generalise over the request-line dimensions their members vary in; header lines
+  are never conditions. Exceptions (probes a rule would answer differently) are reported, not
+  excluded: an unseen request shaped like an exception gets the rule's answer.
+- Timing: one floor for all answers. `residuals_by_class_us` shows the classes whose answers
+  cost the replica more or less than the floor; there is no per-class floor. The gate compares
+  one replica session with one reference session; the reference's session-to-session drift is
+  not modelled.
+- Corpus: `half-close-after-request` has no `recv` step (the answer is read during the linger)
+  and is skipped. No probe was added to `http-core` v1: the published profiles are bound to
+  its SHA-256, so new probes (bad framing, slow or partial requests, unknown header families)
+  belong in a v2 with fresh captures.
 - Persona variants that serve different site content (lab `nginx-1.30.9` B) cannot be analysed
   together with A: the differing bodies are content, not facts. Compile from one variant; a
   content pack per persona is outside this crate.

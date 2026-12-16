@@ -18,10 +18,14 @@ use crate::analysis::model::{
 };
 use crate::capture::model::CorpusRef;
 use crate::capture::view::{CaptureMeta, Captures, RunView};
+use crate::compiler::request::bodiless_in_step;
 use crate::corpus::TransportKind;
 use crate::recognise::{DateFormat, find_dates, shannon, year_of};
 use crate::segment::{Framing, Message, Protocol, SegmentOptions, Unit, UnitMeta, segment};
-use crate::stats::{ks_two_sample, median_u64};
+use crate::stats::{
+    holm_adjust, ks_critical_d, ks_min_p, ks_two_sample, median_u64, van_elteren,
+    van_elteren_detectable,
+};
 use crate::template::{MPart, match_parts};
 use crate::util::{ByteString, escape_bytes};
 
@@ -140,6 +144,60 @@ pub struct TimingClass {
     pub p_value: Option<f64>,
     /// `None`: not enough samples for a verdict.
     pub passed: Option<bool>,
+    /// What was tested: `ks-exact`, `ks-asymptotic`, or why the class was not tested.
+    #[serde(default)]
+    pub test: String,
+    /// Holm-adjusted p-value (the class fails when it is below the family level).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p_adjusted: Option<f64>,
+    /// Smallest p-value the test can give with these sample sizes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f64>,
+    /// Smallest KS distance that fails this class at the strictest Holm step (`α / family`);
+    /// absent when no distance can (the class can only fail through the omnibus test).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critical_d: Option<f64>,
+}
+
+/// The stratified omnibus timing test.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OmnibusTiming {
+    /// `van-elteren`: stratified Wilcoxon rank-sum over route classes.
+    pub test: String,
+    pub strata: usize,
+    pub z: f64,
+    pub p_value: f64,
+    pub p_adjusted: f64,
+    /// Pooled estimate of P(candidate slower than reference).
+    pub superiority: f64,
+    /// `|P(candidate slower) − ½|` detected with 80 % power at the strictest Holm step.
+    pub detectable_shift: f64,
+    pub passed: bool,
+}
+
+/// How the timing verdict was reached (FORMATS.md §3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TimingProcedure {
+    /// `holm`: Holm–Bonferroni step-down over every test of the family.
+    pub method: String,
+    /// Family-wise level: the probability that the gate fails a candidate whose timing is
+    /// distributed exactly like the reference is at most this.
+    pub alpha: f64,
+    /// Tests in the family (classes tested plus the omnibus test).
+    pub family: usize,
+    /// Classes tested alone (members of the family).
+    pub classes_tested: usize,
+    /// Classes covered by the omnibus test only: too few samples on a side, or a smallest
+    /// attainable p-value above `class_level` (Tarone's rule).
+    pub classes_untested: usize,
+    /// Fewest samples per side for a per-class test.
+    pub min_samples: usize,
+    /// Tarone's level `alpha / K`: a class enters the family only when its smallest
+    /// attainable p-value is at most this. Depends on sample sizes alone.
+    #[serde(default)]
+    pub class_level: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omnibus: Option<OmnibusTiming>,
 }
 
 /// A candidate capture used.
@@ -166,8 +224,11 @@ pub struct DiffReport {
     pub byte_parity: Parity,
     pub probes: Vec<ProbeDiff>,
     pub timing: Vec<TimingClass>,
-    /// All classes with a verdict passed; `None` when no class had enough samples.
+    /// Every test of the timing family passed after the Holm adjustment; `None` when nothing
+    /// could be tested.
     pub timing_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_procedure: Option<TimingProcedure>,
 }
 
 /// Renders a template for humans: literals escaped, fields as `⟨description⟩`.
@@ -876,6 +937,7 @@ fn compare_response(
         window: resp.window,
         datagrams: (transport == TransportKind::Udp).then(|| rs.run.chunk_ranges(resp.step)),
         force_generic: resp.protocol == Protocol::Generic,
+        bodiless: bodiless_in_step(rs.run, resp.step),
     };
     let seg = segment(data, &opts);
     match resp.protocol {
@@ -1149,26 +1211,7 @@ pub fn diff(an: &Analysis, cand: &Captures, opts: &DiffOptions) -> DiffReport {
                 .extend(r.response_us.iter().copied());
         }
     }
-    let mut timing = Vec::new();
-    for (class, rv) in &ref_timing {
-        let cv = cand_timing.get(class).cloned().unwrap_or_default();
-        let enough = rv.len() >= opts.timing_min_samples && cv.len() >= opts.timing_min_samples;
-        let a: Vec<f64> = rv.iter().map(|&x| x as f64).collect();
-        let b: Vec<f64> = cv.iter().map(|&x| x as f64).collect();
-        let ks = if enough { ks_two_sample(&a, &b) } else { None };
-        timing.push(TimingClass {
-            class: class.clone(),
-            reference_n: rv.len(),
-            candidate_n: cv.len(),
-            reference_median_us: median_u64(rv),
-            candidate_median_us: median_u64(&cv),
-            ks_d: ks.map(|k| k.d),
-            p_value: ks.map(|k| k.p_value),
-            passed: ks.map(|k| k.p_value >= opts.timing_alpha),
-        });
-    }
-    let verdicts: Vec<bool> = timing.iter().filter_map(|t| t.passed).collect();
-    let timing_passed = (!verdicts.is_empty()).then(|| verdicts.iter().all(|&b| b));
+    let (timing, timing_passed, timing_procedure) = timing_family(&ref_timing, &cand_timing, opts);
     DiffReport {
         schema: DIFF_SCHEMA.to_owned(),
         tool: format!("rsh-lab {}", env!("CARGO_PKG_VERSION")),
@@ -1199,7 +1242,144 @@ pub fn diff(an: &Analysis, cand: &Captures, opts: &DiffOptions) -> DiffReport {
         probes,
         timing,
         timing_passed,
+        timing_procedure,
     }
+}
+
+/// Timing verdict over route classes (docs/03 §10–§11, FORMATS.md §3):
+///
+/// 1. each class with at least `timing_min_samples` samples per side gets a two-sided
+///    two-sample KS test (exact distribution when feasible);
+/// 2. every class with samples on both sides is a stratum of one van Elteren test, which sees a
+///    shift common to many classes even when each has too few samples to show it;
+/// 3. Holm–Bonferroni over the family (classes tested + omnibus) at `timing_alpha`: the gate's
+///    family-wise false-alarm rate is at most `timing_alpha` under any dependence.
+pub fn timing_family(
+    ref_timing: &BTreeMap<String, Vec<u64>>,
+    cand_timing: &BTreeMap<String, Vec<u64>>,
+    opts: &DiffOptions,
+) -> (Vec<TimingClass>, Option<bool>, Option<TimingProcedure>) {
+    let alpha = opts.timing_alpha;
+    let mut timing = Vec::new();
+    let mut ks_of = Vec::new();
+    let mut strata = Vec::new();
+    for (class, rv) in ref_timing {
+        let cv = cand_timing.get(class).cloned().unwrap_or_default();
+        let a: Vec<f64> = rv.iter().map(|&x| x as f64).collect();
+        let b: Vec<f64> = cv.iter().map(|&x| x as f64).collect();
+        let enough = rv.len() >= opts.timing_min_samples.max(1)
+            && cv.len() >= opts.timing_min_samples.max(1);
+        let ks = if enough { ks_two_sample(&a, &b) } else { None };
+        if !a.is_empty() && !b.is_empty() {
+            strata.push((a, b));
+        }
+        ks_of.push(ks);
+        timing.push(TimingClass {
+            class: class.clone(),
+            reference_n: rv.len(),
+            candidate_n: cv.len(),
+            reference_median_us: median_u64(rv),
+            candidate_median_us: median_u64(&cv),
+            ks_d: ks.map(|k| k.d),
+            p_value: ks.map(|k| k.p_value),
+            passed: None,
+            test: match ks {
+                Some(k) if k.exact => "ks-exact".into(),
+                Some(_) => "ks-asymptotic".into(),
+                None => format!(
+                    "not tested: fewer than {} samples per side (omnibus only)",
+                    opts.timing_min_samples.max(1)
+                ),
+            },
+            p_adjusted: None,
+            min_p: None,
+            critical_d: None,
+        });
+    }
+    let omni = van_elteren(&strata);
+    // Tarone's rule: a class enters the family only when its test can reach the strictest
+    // level at all. `min_p` depends on the sample sizes alone, so the family is fixed before
+    // any timing is looked at and Holm over it keeps the family-wise rate at most `alpha`.
+    let min_ps: Vec<Option<f64>> = ks_of
+        .iter()
+        .map(|k| k.map(|k| ks_min_p(k.n, k.m)))
+        .collect();
+    let omni_n = usize::from(omni.is_some());
+    let mut k_star = 1usize;
+    loop {
+        let level = alpha / k_star as f64;
+        let m = min_ps.iter().flatten().filter(|&&p| p <= level).count() + omni_n;
+        if m <= k_star {
+            break;
+        }
+        k_star += 1;
+    }
+    let in_family: Vec<bool> = min_ps
+        .iter()
+        .map(|p| p.is_some_and(|p| p <= alpha / k_star as f64))
+        .collect();
+    // The family: classes in it, then the omnibus test.
+    let mut pvals: Vec<f64> = ks_of
+        .iter()
+        .zip(&in_family)
+        .filter_map(|(k, &f)| k.filter(|_| f).map(|k| k.p_value))
+        .collect();
+    if let Some(o) = &omni {
+        pvals.push(o.p_value);
+    }
+    let family = pvals.len();
+    if family == 0 {
+        return (timing, None, None);
+    }
+    let adjusted = holm_adjust(&pvals);
+    let strictest = alpha / family as f64;
+    let mut it = adjusted.iter();
+    let mut all_pass = true;
+    for ((t, ks), &f) in timing.iter_mut().zip(&ks_of).zip(&in_family) {
+        let Some(k) = ks else { continue };
+        t.min_p = Some(ks_min_p(k.n, k.m));
+        if !f {
+            t.test = format!(
+                "{} computed, not in the family: its smallest p ({:.2e}) cannot reach {:.2e} \
+                 (omnibus only)",
+                t.test,
+                ks_min_p(k.n, k.m),
+                alpha / k_star as f64
+            );
+            continue;
+        }
+        let adj = it.next().copied().unwrap_or(1.0);
+        t.p_adjusted = Some(adj);
+        t.passed = Some(adj > alpha);
+        all_pass &= adj > alpha;
+        t.critical_d = ks_critical_d(k.n, k.m, strictest);
+    }
+    let omnibus = omni.map(|o| {
+        let adj = it.next().copied().unwrap_or(1.0);
+        all_pass &= adj > alpha;
+        OmnibusTiming {
+            test: "van-elteren".into(),
+            strata: o.strata,
+            z: o.z,
+            p_value: o.p_value,
+            p_adjusted: adj,
+            superiority: o.superiority,
+            detectable_shift: van_elteren_detectable(o.information, strictest, 0.8),
+            passed: adj > alpha,
+        }
+    });
+    let tested = in_family.iter().filter(|&&f| f).count();
+    let procedure = TimingProcedure {
+        method: "holm".into(),
+        alpha,
+        family,
+        classes_tested: tested,
+        classes_untested: timing.len() - tested,
+        min_samples: opts.timing_min_samples.max(1),
+        class_level: alpha / k_star as f64,
+        omnibus,
+    };
+    (timing, Some(all_pass), Some(procedure))
 }
 
 #[cfg(test)]

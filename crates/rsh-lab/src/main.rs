@@ -458,15 +458,34 @@ fn compile_markdown(r: &CompileReport) -> String {
             .join(", ")
     ));
     if !r.proposals.is_empty() {
-        s.push_str("| proposal | family | members | accepted | reason |\n|---|---|---|---|---|\n");
+        s.push_str(
+            "| proposal | family | members | accepted | reason | exceptions |\n|---|---|---|---|---|---|\n",
+        );
         for p in &r.proposals {
+            let exceptions = if p.exceptions.is_empty() {
+                String::new()
+            } else {
+                let shown: Vec<&str> = p.exceptions.iter().take(5).map(String::as_str).collect();
+                let more = p.exceptions.len().saturating_sub(shown.len());
+                format!(
+                    "{}: {}{}",
+                    p.exceptions.len(),
+                    shown.join(", "),
+                    if more > 0 {
+                        format!(", +{more}")
+                    } else {
+                        String::new()
+                    }
+                )
+            };
             s.push_str(&format!(
-                "| {} | `{}` | {} | {} | {} |\n",
+                "| {} | `{}` | {} | {} | {} | {} |\n",
                 p.kind,
                 p.family,
                 p.members.len(),
                 p.accepted,
-                p.reason.replace('|', "\\|")
+                p.reason.replace('|', "\\|"),
+                exceptions.replace('|', "\\|")
             ));
         }
         s.push('\n');

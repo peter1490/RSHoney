@@ -137,16 +137,43 @@ A matching issue gets `explained: <note>`; an unclassified field it covers becom
 
 ## 3. Diff — `rsh-lab/diff@1`
 
-`{schema, tool, corpus, reference: [capture ids], reference_ok, candidate: [{id, ref, variant, runs}], byte_parity: {passed, failed, total, ratio}, probes: [ProbeDiff], timing: [TimingClass], timing_passed}`
+`{schema, tool, corpus, reference: [capture ids], reference_ok, candidate: [{id, ref, variant, runs}], byte_parity: {passed, failed, total, ratio}, probes: [ProbeDiff], timing: [TimingClass], timing_passed, timing_procedure?}`
 
 `ProbeDiff` = `{probe, route_class, passed, runs, checks: {<check>: {passed, findings}}, findings: [Finding]}`
 with checks `structure`, `status-line`, `header-names`, `header-values`, `body`, `framing`,
 `outcome`, `variables`. `Finding` = `{check, step?, run?, segment?, field?, message, expected?, actual?}`;
 `expected`/`actual` are escaped excerpts from the first differing byte (`\r`, `\n`, `\xNN`).
 
-`TimingClass` = `{class, reference_n, candidate_n, reference_median_us, candidate_median_us, ks_d?, p_value?, passed?}`;
-`passed` is null when either side has fewer than `--timing-min-samples` (default 3) samples.
-`timing_passed` is null when no class had a verdict.
+`TimingClass` = `{class, reference_n, candidate_n, reference_median_us, candidate_median_us, ks_d?, p_value?, passed?, test, p_adjusted?, min_p?, critical_d?}`.
+
+**Timing procedure** (`timing_procedure` = `{method: "holm", alpha, family, classes_tested,
+classes_untested, min_samples, class_level, omnibus?}`). Response times (first byte) are
+grouped by route class; the gate is one family of tests with a family-wise false-alarm rate of
+at most `alpha` (`--timing-alpha`, default 0.05), whatever the dependence between tests:
+
+1. **Per class**: a two-sample Kolmogorov–Smirnov test, exact (lattice-path count, ties
+   handled by the step function; `test: ks-exact`) when `n·m ≤ 4·10⁶`, asymptotic otherwise
+   (`ks-asymptotic`). A class with fewer than `min_samples` (`--timing-min-samples`, default 3)
+   samples on a side is not tested alone.
+2. **Family** (Tarone's rule): the smallest attainable KS p-value depends only on `n` and `m`
+   (`min_p`; 5 vs 5: 7.9·10⁻³, 10 vs 10: 1.1·10⁻⁵). A class enters the family only when
+   `min_p ≤ class_level = alpha / K`, with `K` the smallest integer such that at most `K` tests
+   qualify. The family is fixed by sample sizes before any timing is looked at; classes left
+   out are reported (`test` says why) and covered by the omnibus test.
+3. **Omnibus** (`omnibus` = `{test: "van-elteren", strata, z, p_value, p_adjusted, superiority,
+   detectable_shift, passed}`): van Elteren's stratified Wilcoxon rank-sum test over every
+   class with samples on both sides (weights `1/(n+m+1)`, mid-ranks, tie-corrected variance).
+   It detects a consistent shift spread over many small classes that no class test can.
+   `superiority` is the pooled estimate of P(candidate slower than reference);
+   `detectable_shift` the `|P − ½|` it detects with 80 % power at `alpha / family`.
+4. **Holm–Bonferroni** step-down over the family (classes in it, plus the omnibus test):
+   `p_adjusted` per test; a test fails when `p_adjusted ≤ alpha`. `timing_passed` is true when
+   no test of the family fails, null when the family is empty.
+
+`critical_d` is the smallest KS distance that fails the class at the strictest Holm step
+(`alpha / family`): what the class can detect with its sample sizes. At 10 runs per probe (10
+vs 10 per single-probe class) and a family near 100, `critical_d` is 0.9: a class test only
+catches gross differences, and finer ones are the omnibus test's job.
 
 ## 4. Tool parity — `rsh-lab/tools@1`
 
@@ -202,7 +229,7 @@ hidden sidecar `.lab/` that the runtime does not load:
 | `.lab/provenance.json` | `rsh-lab/provenance@1` | origin of every byte of every route and blob |
 | `.lab/compile.json` | `rsh-lab/compile@1` | per-probe tier, proposals, flows, required facts, errors |
 | `.lab/coverage.json` | `rsh-lab/coverage@1` | coverage report (also summarised in `coverage.yaml`) |
-| `.lab/sources.json` | `rsh-lab/sources@1` | analyses, capture directories and configuration used |
+| `.lab/sources.json` | `rsh-lab/sources@1` | analyses, capture directories and configuration used (paths under the working directory of the compile are recorded relative to it, so a bundle compiled at the checkout root names no machine path) |
 | `.lab/persona-illustrative.yaml` | — | the reference's own fact values, for lab replays only |
 
 An output directory is replaced only if it is empty or holds an earlier compiler output
@@ -243,31 +270,56 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
 ### What is compiled from what
 
 - **Probes compiled**: TCP probes that send at least one complete request and have a `recv`
-  step. A response that arrives before the client has sent the whole request (an early answer
-  to a withheld body) is an error: the engine hands complete requests to the runtime. Skipped (reported, not measured, not replayed by `build`): `tls` and `udp` probes,
+  step. A response that arrives after the request head and before the client has sent the
+  rest of the body (in every run) compiles to a `before_body` route (rsh-profile FORMAT.md
+  §7.7): its request features are those of an empty body, and the body's fate comes from the
+  server's close: a FIN before the client sends the rest, in at least one run, is `ignore`
+  (a server that waits for the body cannot close before it is sent; a later FIN in other runs
+  is a delayed close); a FIN after it in every run (or a kept-alive connection) is `drain`. A response before the head is complete, or early in some
+  runs only, is an error. Skipped (reported, not measured, not replayed by `build`): `tls` and `udp` probes,
   raw TCP to a TLS service (the corpus uses `transport: tls` on it, or its target definition
   sets `sni`), and probes without a `recv` step (no response observed). Requests are parsed
   with only the bytes of their send burst (consecutive `send` steps), so `pipelined-data` is
   flagged only when the engine would see it.
-- **Routes**: one per distinct (raw method, raw target, response, connection fate) of a probe
-  exchange, keyed exactly. A target that holds a corpus placeholder (`{{rand.alnum:12}}`)
+- **Routes**: one per distinct (raw method, raw target, response, connection fate, latency
+  class) of a probe exchange, keyed exactly. The latency class is part of the route: the same
+  answer given at different speeds to requests a feature can tell apart is two routes, each
+  timed like its own requests. When no request feature (nor the connection's history) tells
+  two of them apart (in either direction), their latency classes are merged: one route, whose
+  latency class `pool.<a>.<b>…` holds the samples of every merged class; the compile report
+  lists each merge with the two requests no feature tells apart. A target that holds a corpus placeholder (`{{rand.alnum:12}}`)
   compiles to a parametric route whose parameter is constrained to the placeholder's alphabet
-  and length; `{{target.host}}` in an absolute-form authority has no route form (error).
+  and length. A target whose only placeholders are `{{target.host}}` (absolute-form
+  `http://{{target.host}}/x`, authority-form `{{target.host}}:443`) compiles to an
+  `exact_rendered` route, its target rendered from the `canonical_host` fact; every run must
+  rebuild the same target and the host must be UTF-8.
 - **Routes sharing a key** form a decision list (route `priority`). The compiler repeatedly
   puts first a route whose every member has a conjunction of request features, held in every
-  run of the member and in no run of the remaining routes (version, anomaly, header present
-  or absent, header value, header value pattern, body, header count; greedy, simplest first).
+  run of the member and in no run of the remaining routes (version, anomaly present or
+  absent, header present or absent, header value, header value pattern, body, header count;
+  greedy, simplest first).
   The last route is the key's default and gets no condition. A header value that holds a
   placeholder expansion becomes a pattern of its literal bytes (`Host: {{target.host}}:abc`
-  → `(?-u)^.*\x3Aabc$`). Features whose value holds a reference-specific value are not used
+  → `(?-u)^.*\x3Aabc$`). Whether a header-value condition holds for a request of another
+  route is decided on that request's value, as the runtime decides it (a pattern holds for
+  values other than the one it was made from). Features whose value holds a reference-specific value are not used
   (a condition cannot compare with a fact). Routes no feature separates are told apart by the
   route that answered the previous request on the connection (a `session` flow state);
-  failing that, the smallest of them is dropped and reported with the route it cannot be told
-  from, and the rest are separated again.
+  failing that, one is dropped and reported with the route it cannot be told from (the
+  smallest that has a twin no feature tells apart in either direction, else the smallest), and
+  the rest are separated again.
+- **Empty request tokens**: an exchange whose method or request-target is empty (a malformed
+  request line) cannot have an `exact` key; it is keyed by a validated `class` rule whose `when`
+  requires that exact method and target (`validation: captured exactly…`). Its tier in the
+  reports stays `exact`.
 - **Responses**: status line, header lines in captured order and casing, body, and framing
   (`content-length`, `chunked` with captured chunk sizes, `close`, none). A complete head whose
   framing announces a body of which no byte arrives (the answer to `HEAD`) compiles with
-  `send_body: false`; a partly received body is an error. Constant segments become
+  `send_body: false`; a partly received body is an error. Responses are matched to the
+  requests of their connection in order (interim 1xx responses answer none), so an answer to
+  a `HEAD` inside a pipeline ends at its head and the next response starts after it
+  (`segment::head_answers`). Up to 256 messages per response are segmented; bytes beyond form
+  one trailing unit. Constant segments become
   literals; constant bodies above `inline_body_max` become blobs, deduplicated by SHA-256. A
   literal `Content-Length` equal to a body that holds generated fields becomes
   `${body.length}`.
@@ -279,7 +331,7 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
 | `time` | `clock` with the captured format (verified by re-rendering every example), zone and fraction digits; offset rounded to the format's resolution |
 | `epoch` | `clock` with a Unix format in the observed unit (s, ms, µs) |
 | `elapsed` | `uptime` since fact `instance.boot_unix`, in the observed unit (1, 100, 1000 or 10⁶ per second) |
-| `counter` | `counter` (decoy scope) starting at the exemplar value, observed step, base 10 or 16, width and case |
+| `counter` | `counter` (decoy scope) starting at the exemplar value, observed step, base 10 or 16, width and case (zero-padded decimal tokens of any width, such as a 20-digit multipart boundary, are read as numbers) |
 | `random` | `random` characters with the observed alphabet and length; GUIDs and padded base64 as such; fixed characters kept as literals; a variable length is an error |
 | `persona` | `fact: <path>` with the observed transform as a filter (`lower`, `upper`, hex, base64, URL encoding); first-label transforms read a derived `<fact>_first_label` fact; list facts read the matching index; the fact is listed under `required_facts` |
 | `client` | an expression on the request (`req.peer_ip`, `req.local_port`, the located header, target, path or query part) with its transform; a `target.host` that cannot be located in the request reads the `canonical_host` fact |
@@ -305,17 +357,52 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
 ### Generalisation
 
 A proposal (class rule for a `class:<x>` family, parametric route for single-request probes
-that differ in one path segment) is built from a training subset (members ordered by the
+that differ in one path segment) is built from a training subset. A `class:<x>` family whose
+members use several request methods or versions is proposed once per (method, version), as
+`<x>@<METHOD>` (`@<version>` appended unless HTTP/1.1, `@no-version` without one): a rule
+carries its members' shared method and version, so a HEAD among GETs is its own rule. Each
+proposal is built from a training subset (members ordered by the
 SHA-256 of their label; the last `round(n × holdout)` are held out). It is accepted only if
 
 1. every member's response, in generalised form, is the same (else the counter-example names the
    first differing byte of two members), and
 2. the bundle with the proposal, served by the real `Runtime`, predicts each held-out member:
-   its rendered response passes the differ against the member's reference runs.
+   its rendered response passes the differ against the member's reference runs, reproduces
+   every member, and still predicts the held-out members of every proposal accepted before it
+   (a new rule must not take an earlier rule's requests).
 
-Class rules carry the members' shared method and version, and exclude malformed requests when
-every member is well formed. Rejected proposals keep their exact routes and are reported with
-the counter-example.
+A `class:` family that is rejected and spans several request paths is proposed again per path
+(`<x> path <path>`, route `class.<set>.<x>.p<sha256(path)[..8]>`), for each path with at least
+`min_members` members: a query family that mixes an existing page with missing ones gives a
+rule for the existing page's queries.
+
+**Precedence.** The runtime answers with the first validated class rule whose conditions hold.
+A class rule is placed before every class rule that is less specific: one that names no path
+(or target) when it names one, else one with fewer conditions other than anomaly exclusions.
+A rule for one path thus precedes a rule for any path, whatever order they were accepted in.
+
+**Exceptions** (`exceptions` in the proposal report, at most 64, and the compile report's last
+column). After all proposals, every probe outside the accepted families whose route is exact is
+asked of a runtime holding only the generalised routes (parametric routes, then class rules in
+precedence order). A probe a class rule would answer, and whose reference answer has another
+generalised form, is an exception of that rule: it keeps its exact route, and requests of its
+shape that the corpus does not contain get the rule's answer, which is wrong for them. Exceptions
+do not reject a rule (an existing page among missing ones is an exception of the not-found
+rule by construction); they say where the rule stops being evidence.
+
+A class rule generalises only over the request-line dimensions its members vary in, the ones
+its held-out members test. Every dimension all members share becomes a condition: `method`,
+`path` (the path part of the target, as the runtime splits it), the query (`query_present:
+false` when no member has one; `query_present: true` and `query` equal to the shared query
+when all have the same one) and `version`; the rule excludes every anomaly label (`not:
+anomaly:`) seen on any request of the compile that none of its members has (at most 64), and
+the parse anomalies `unparseable`, `bad-version` and `missing-host` when every member is well
+formed: a rule trained on well-formed headers does not answer a malformed one. Six directory
+listings of `/downloads/?<sort option>` thus give a rule for `/downloads/` with any query, not
+for every GET, and fifty missing `/<random>.<ext>` pages give a rule for any path without a
+query. Header lines are not conditions: a class rule's evidence about headers is whatever its
+members' headers were (a family that varies headers tests that). Rejected proposals keep their
+exact routes and are reported with the counter-example.
 
 ### Provenance — `rsh-lab/provenance@1`
 
@@ -341,7 +428,7 @@ than template expressions, or a blob byte is not covered by equal capture bytes.
 
 ### Compile report — `rsh-lab/compile@1`
 
-`{schema, profile, digest, routes, probes: [{set, probe, tier: exact|parametric|class|failed|skipped, routes, errors}], proposals: [{kind, family, route, members, trained, held_out, accepted, reason}], flows: [{kind: history|issued-value|connection-policy, detail}], unproven, required_facts: [{path, note}], warnings, errors: [{set, probe, field?, message}]}`.
+`{schema, profile, digest, routes, probes: [{set, probe, tier: exact|parametric|class|failed|skipped, routes, errors}], proposals: [{kind, family, route, members, trained, held_out, accepted, reason, exceptions?}], flows: [{kind: history|issued-value|connection-policy, detail}], unproven, required_facts: [{path, note}], warnings, errors: [{set, probe, field?, message}]}`.
 Skip reasons start with `not compiled: `.
 `unproven` lists sequences that look stateful (a response differs by connection history or by
 an earlier request) but cannot be compiled to a proven flow.
@@ -351,10 +438,25 @@ an earlier request) but cannot be compiled to a proven flow.
 `rsh-lab build` loads the bundle with `Bundle::load_dir`, serves it with the real `Runtime`
 behind the real rsh-http engine on `127.0.0.1:0`, replays each corpus with the capture rig,
 then runs the differ and the gate per set.
-`{schema, bundle, bundle_digest, replica, floor_us, sets: [{set, captures, probes, byte_parity, timing, verdict, components}], probes: [{set, probe, tier, compiled, first_difference?}], skipped, not_measured, answers, misses, verdict}`.
+`{schema, bundle, bundle_digest, replica, floor_us, floors_us, floor_corrections_us, residuals_us, residuals_by_class_us: {<class>: [answers, median µs]}, sets: [{set, captures, rep_captures, probes, byte_parity, timing, verdict, components}], probes: [{set, probe, tier, compiled, first_difference?}], skipped, not_measured, answers, misses, verdict}`.
 `tier` is `exact`, `parametric`, `class` or `failed`; `first_difference` is the differ's first
-finding. `floor_us` is the replica's own response time measured before the replay and
-subtracted from planned delays. Non-TCP probes are listed in `skipped`. `tools`,
+finding. Each repetition is a capture of its own (`rep_captures`), preceded by a floor
+calibration through the capture rig itself: 32 runs of a one-request probe against the replica
+in calibration mode (a fixed reply padded to 2 ms, runtime bypassed); the floor is their median
+first-byte time minus 2 ms, i.e. the overhead the rig sees on top of a padded fixed answer.
+`floors_us` lists them; `floor_us` is their median. The calibration captures are deleted once
+read. Real answers carry an overhead of their own (a longer request to parse, a rendered
+response to write), and 32 fixed exchanges are a noisy estimate under a fluctuating host load,
+so the floor actually used is measured on the real answers: the replica notes the target delay
+of the first answer on every connection and, after each repetition, pairs it with the
+first-byte time the rig measured on that connection. `first byte − target + floor in use` is
+the floor that answer had; each repetition uses the median of these samples over the warm-up
+and the earlier repetitions. The warm-up repetition (captured and discarded) runs on the rig
+floor. `floor_corrections_us` is, per repetition, the floor in use minus the rig floor;
+`residuals_us` the median `first byte − target` (0: the replica met its targets), and
+`residuals_by_class_us` the same per timing class over all repetitions: a class far from 0 is
+one whose answers cost the replica more or less than the floor. The floor
+uses only the replica's own targets and measurements, never the reference's. Non-TCP probes are listed in `skipped`. `tools`,
 `fingerprints`, `detectors` and `consistency` are `not_measured` and waived for this gate.
 
 ### Sources, learn and drift

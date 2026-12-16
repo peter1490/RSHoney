@@ -128,7 +128,11 @@ pub fn coverage(
                     .insert(label.clone());
             }
             for rm in &pm.responses {
-                let seg = segment(r0.step_rx(rm.step), &SegmentOptions::default());
+                let opts = SegmentOptions {
+                    bodiless: crate::compiler::request::bodiless_in_step(r0, rm.step),
+                    ..SegmentOptions::default()
+                };
+                let seg = segment(r0.step_rx(rm.step), &opts);
                 for m in &seg.messages {
                     if let Some(st) = &m.status {
                         let line = r0.step_rx(rm.step).get(st.range.clone()).unwrap_or(&[]);

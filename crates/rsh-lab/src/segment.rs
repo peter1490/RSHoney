@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 
 /// Body or generic responses longer than this are not split into lines.
 pub const MAX_LINES: usize = 20_000;
+/// Most HTTP messages read from one response (as many as requests read from one run,
+/// [`crate::compiler::request::MAX_EXCHANGES`]); bytes after the last one form one trailing
+/// unit.
+pub const MAX_HTTP_MESSAGES: usize = 256;
 
 /// Segmentation family of a response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -82,6 +86,10 @@ pub struct SegmentOptions {
     pub datagrams: Option<Vec<Range<usize>>>,
     /// Use the generic segmenter even for HTTP-looking data.
     pub force_generic: bool,
+    /// Offsets (in the segmented data) where a response to a `HEAD` request starts: its head
+    /// declares a body that is never sent, so what follows the head is the next message
+    /// ([`head_answers`]).
+    pub bodiless: Vec<usize>,
 }
 
 /// `true` when the bytes look like text (few control characters).
@@ -205,8 +213,9 @@ fn status_code(line: &[u8]) -> Option<u16> {
     std::str::from_utf8(code).ok()?.parse().ok()
 }
 
-/// Parses one HTTP message starting at `p`; returns it and the offset after it.
-fn http_message(data: &[u8], p: usize) -> (Message, usize) {
+/// Parses one HTTP message starting at `p`; returns it and the offset after it. A `bodiless`
+/// message (the answer to `HEAD`) ends with its head whatever its framing headers say.
+fn http_message(data: &[u8], p: usize, bodiless: bool) -> (Message, usize) {
     let mut m = Message {
         status: None,
         headers: Vec::new(),
@@ -274,6 +283,20 @@ fn http_message(data: &[u8], p: usize) -> (Message, usize) {
     let no_body = matches!(code, Some(100..=199 | 204 | 304));
     if no_body {
         m.framing = Framing::NoBody;
+        return (m, q);
+    }
+    if bodiless {
+        // A head that announces a body that never comes, as a lone answer to HEAD reads.
+        m.framing = if chunked || content_length.is_some() {
+            if let Some((_, idx)) = content_length
+                && let Some((_, u)) = m.headers.get_mut(idx)
+            {
+                u.meta = UnitMeta::ContentLength { body_len: 0 };
+            }
+            Framing::Incomplete
+        } else {
+            Framing::NoBody
+        };
         return (m, q);
     }
     if chunked {
@@ -361,6 +384,40 @@ fn chunked_units(data: &[u8], start: usize) -> (Vec<Unit>, usize, bool) {
     }
 }
 
+/// Start offsets, in `rx`, of the responses that answer `HEAD` requests. Responses are
+/// matched to `methods` (the requests of the connection, in order) as a client reads them: an
+/// interim 1xx response answers no request, every other response answers the next one.
+pub fn head_answers(rx: &[u8], methods: &[&[u8]]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut p = 0usize;
+    let mut next_req = 0usize;
+    let mut n = 0usize;
+    while p < rx.len() && n < MAX_HTTP_MESSAGES {
+        if !rx.get(p..).is_some_and(|d| d.starts_with(b"HTTP/")) {
+            break;
+        }
+        let head = methods.get(next_req).is_some_and(|m| *m == b"HEAD");
+        let (m, next) = http_message(rx, p, head);
+        let interim = m
+            .status
+            .as_ref()
+            .and_then(|u| status_code(rx.get(u.range.clone()).unwrap_or(&[])))
+            .is_some_and(|c| (100..200).contains(&c));
+        if !interim {
+            if head {
+                out.push(p);
+            }
+            next_req = next_req.saturating_add(1);
+        }
+        n += 1;
+        if next <= p {
+            break;
+        }
+        p = next;
+    }
+    out
+}
+
 /// Segments one response.
 pub fn segment(data: &[u8], opts: &SegmentOptions) -> Segmented {
     if data.is_empty() {
@@ -372,7 +429,7 @@ pub fn segment(data: &[u8], opts: &SegmentOptions) -> Segmented {
     if data.starts_with(b"HTTP/") && !opts.force_generic {
         let mut messages = Vec::new();
         let mut p = 0usize;
-        while p < data.len() && messages.len() < 64 {
+        while p < data.len() && messages.len() < MAX_HTTP_MESSAGES {
             if !data.get(p..).is_some_and(|d| d.starts_with(b"HTTP/")) {
                 // Trailing bytes that are not a message.
                 messages.push(Message {
@@ -384,12 +441,22 @@ pub fn segment(data: &[u8], opts: &SegmentOptions) -> Segmented {
                 });
                 break;
             }
-            let (m, next) = http_message(data, p);
+            let (m, next) = http_message(data, p, opts.bodiless.contains(&p));
             messages.push(m);
             if next <= p {
                 break;
             }
             p = next;
+        }
+        if p < data.len() && messages.len() >= MAX_HTTP_MESSAGES {
+            // Over the message cap: the rest is kept, unparsed.
+            messages.push(Message {
+                status: None,
+                headers: Vec::new(),
+                eoh: None,
+                body: generic_units(data, p..data.len(), opts),
+                framing: Framing::None,
+            });
         }
         return Segmented {
             protocol: Protocol::Http,
@@ -480,6 +547,54 @@ mod tests {
         assert_eq!(m.body[0].meta, UnitMeta::ChunkSize { data_len: 5 });
         assert_eq!(text(d, &m.body[1]), b"hello");
         assert_eq!(s.messages[1].framing, Framing::NoBody);
+    }
+
+    #[test]
+    fn long_pipelines_are_segmented_whole() {
+        let one = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let data = one.repeat(120);
+        let s = segment(&data, &SegmentOptions::default());
+        assert_eq!(s.messages.len(), 120);
+        assert!(
+            s.messages
+                .iter()
+                .all(|m| m.framing == Framing::ContentLength)
+        );
+        // Over the cap, the rest is one trailing unit: no byte is dropped.
+        let data = one.repeat(MAX_HTTP_MESSAGES + 3);
+        let s = segment(&data, &SegmentOptions::default());
+        assert_eq!(s.messages.len(), MAX_HTTP_MESSAGES + 1);
+        let covered: usize = s.all_ranges().iter().map(|r| r.len()).sum();
+        assert_eq!(covered, data.len());
+    }
+
+    #[test]
+    fn head_answers_end_at_their_head() {
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n";
+        let get = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let interim = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let data = [&head[..], interim, get].concat();
+        // HEAD then GET: the interim answers no request.
+        let offsets = head_answers(&data, &[b"HEAD", b"GET"]);
+        assert_eq!(offsets, vec![0]);
+        let opts = SegmentOptions {
+            bodiless: offsets,
+            ..SegmentOptions::default()
+        };
+        let s = segment(&data, &opts);
+        assert_eq!(s.messages.len(), 3);
+        assert_eq!(s.messages[0].framing, Framing::Incomplete);
+        assert!(s.messages[0].body.is_empty());
+        assert_eq!(s.messages[1].framing, Framing::NoBody);
+        assert_eq!(s.messages[2].framing, Framing::ContentLength);
+        assert_eq!(text(&data, &s.messages[2].body[0]), b"ok");
+        // Without the request methods the HEAD answer swallows what follows.
+        let blind = segment(&data, &SegmentOptions::default());
+        assert_eq!(blind.messages.len(), 2);
+        // GET then HEAD: the second final response is the bodiless one.
+        let data = [&get[..], head].concat();
+        assert_eq!(head_answers(&data, &[b"GET", b"HEAD"]), vec![get.len()]);
+        assert!(head_answers(&data, &[b"GET"]).is_empty());
     }
 
     #[test]

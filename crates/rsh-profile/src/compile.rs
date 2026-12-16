@@ -1710,7 +1710,43 @@ pub(crate) fn compile(
             };
             // Key.
             let mut params: Option<Vec<String>> = None;
+            let mut key_sources: Vec<Source> = Vec::new();
             let key = match &r.matcher {
+                MatchSpec::ExactRendered(e) => {
+                    let el = l.child("match").child("exact_rendered");
+                    if e.method.0.is_empty() {
+                        cx.diags.err(el.child("method"), "method is not empty");
+                        continue;
+                    }
+                    // Persona facts and literals only: the target is rendered once per decoy.
+                    let names = Names {
+                        vars: &[],
+                        encoders: Rc::clone(&cx.encoders),
+                        honeytokens: &[],
+                        flows: None,
+                        params: None,
+                        allow_req: false,
+                        allow_body_len: false,
+                        allow_input: false,
+                    };
+                    let target = match compile_template(&e.target, &names) {
+                        Ok(t) => t,
+                        Err(m) => {
+                            cx.diags.err(el.child("target"), m);
+                            continue;
+                        }
+                    };
+                    key_sources = collect_sources(|f| target.walk(f));
+                    if !key_sources.iter().all(|s| matches!(s, Source::Fact(_))) {
+                        cx.diags
+                            .err(el.child("target"), "the target may only read persona facts");
+                        continue;
+                    }
+                    RouteKey::ExactRendered {
+                        method: e.method.0.clone(),
+                        target,
+                    }
+                }
                 MatchSpec::Exact(e) => {
                     if e.method.0.is_empty() || e.target.0.is_empty() {
                         cx.diags.err(
@@ -1874,7 +1910,8 @@ pub(crate) fn compile(
             {
                 cx.diags.err(l.child("signature"), "invalid signature id");
             }
-            let sources = collect_sources(|f| walk_response(&response, &packs, f));
+            let mut sources = collect_sources(|f| walk_response(&response, &packs, f));
+            sources.extend(key_sources);
             route_sources.push((sources, l.clone()));
             route_ids.insert(r.id.clone(), routes.len());
             routes.push(CompiledRoute {
@@ -1894,6 +1931,7 @@ pub(crate) fn compile(
                 evidence: r.evidence.clone(),
                 order,
                 stateful_vars: Vec::new(),
+                before_body: r.before_body.map(|b| b.body),
             });
         }
     }

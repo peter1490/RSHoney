@@ -209,6 +209,8 @@ struct PostFlags {
     framing_lost: bool,
     /// Read and discard a body of this framing before the next request.
     drain: Option<BodyFraming>,
+    /// Drain before any `after`, closing ones included.
+    drain_first: bool,
 }
 
 struct WriteOutcome {
@@ -494,7 +496,7 @@ impl<I: Io> Engine<'_, I> {
                 .handler
                 .before_body(self.conn, &ph.head, &so_far, &info)
                 .await;
-            match action {
+            let early = match action {
                 BodyAction::Read { interim } => {
                     if !interim.is_empty() {
                         let plan = ResponsePlan {
@@ -513,29 +515,33 @@ impl<I: Io> Engine<'_, I> {
                             return Flow::End(reason);
                         }
                     }
+                    None
                 }
-                BodyAction::Respond { plan, drain_body } => {
-                    let mut body = RequestBody::empty(framing);
-                    body.complete = !wants_body;
-                    let request = Request {
-                        head: ph.head,
-                        body,
-                        anomalies: ph.sink.finish(),
-                        timing,
-                        expect_continue: ph.expect_continue,
-                    };
-                    // Without draining, what follows the head is parsed as the next request.
-                    let flags = PostFlags {
-                        force_close: None,
-                        framing_lost: framing == BodyFraming::Invalid,
-                        drain: (wants_body && drain_body).then_some(framing),
-                    };
-                    let ex = Exchange::Request(Box::new(request));
-                    let how = How::Given(Box::new(plan), PlanSource::BeforeBody);
-                    return self
-                        .answer(index, last_allowed, ex, how, flags, stats)
-                        .await;
-                }
+                BodyAction::Respond { plan, drain_body } => Some((plan, drain_body, false)),
+                BodyAction::RespondThenDrain { plan } => Some((plan, true, true)),
+            };
+            if let Some((plan, drain_body, drain_first)) = early {
+                let mut body = RequestBody::empty(framing);
+                body.complete = !wants_body;
+                let request = Request {
+                    head: ph.head,
+                    body,
+                    anomalies: ph.sink.finish(),
+                    timing,
+                    expect_continue: ph.expect_continue,
+                };
+                // Without draining, what follows the head is parsed as the next request.
+                let flags = PostFlags {
+                    force_close: None,
+                    framing_lost: framing == BodyFraming::Invalid,
+                    drain: (wants_body && drain_body).then_some(framing),
+                    drain_first,
+                };
+                let ex = Exchange::Request(Box::new(request));
+                let how = How::Given(Box::new(plan), PlanSource::BeforeBody);
+                return self
+                    .answer(index, last_allowed, ex, how, flags, stats)
+                    .await;
             }
         }
 
@@ -707,6 +713,14 @@ impl<I: Io> Engine<'_, I> {
         flags: PostFlags,
         stats: &mut Stats,
     ) -> Flow {
+        let mut flags = flags;
+        if flags.drain_first
+            && !matches!(after, After::KeepAlive | After::TakeOver)
+            && let Some(framing) = flags.drain.take()
+        {
+            // The plan's own end applies once the body is gone, however the drain ended.
+            let _ = self.drain(input.index, framing, stats).await;
+        }
         match after {
             After::KeepAlive => {
                 if let Some(reason) = flags.force_close {

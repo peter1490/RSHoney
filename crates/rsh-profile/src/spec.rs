@@ -968,6 +968,10 @@ pub struct RouteFileSpec {
 pub enum MatchSpec {
     /// Raw method and raw request-target, byte for byte.
     Exact(ExactMatchSpec),
+    /// Raw method and a request-target rendered once per decoy from persona facts
+    /// (`${fact.*}` with filters, nothing request-dependent), then matched byte for byte like
+    /// `exact`. For targets that hold the decoy's own name (`http://<host>/`, `<host>:80`).
+    ExactRendered(ExactRenderedMatchSpec),
     /// Path pattern with `{name}` segments and an optional trailing `{name*}`.
     Parametric(ParametricMatchSpec),
     /// A rule over a family of requests, selected by `when`.
@@ -980,6 +984,15 @@ pub enum MatchSpec {
 pub struct ExactMatchSpec {
     pub method: ByteLit,
     pub target: ByteLit,
+}
+
+/// Exact key whose target is rendered from persona facts when the profile is instantiated.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExactRenderedMatchSpec {
+    pub method: ByteLit,
+    /// Template of the request-target: literals and `${fact.<path>}` expressions only.
+    pub target: TemplateSource,
 }
 
 /// Parametric key.
@@ -1061,6 +1074,32 @@ pub struct RouteSpec {
     /// Capture reference this route was compiled from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
+    /// Answer as soon as the request head is complete, before its body is read (FORMAT.md
+    /// §4.6). Absent: the route answers complete requests only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_body: Option<BeforeBodySpec>,
+}
+
+/// An answer given before the request body is read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BeforeBodySpec {
+    /// What becomes of the unread body.
+    #[serde(default)]
+    pub body: BodyFate,
+}
+
+/// What becomes of a request body after an answer given before it was read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyFate {
+    /// Read by its framing and discarded; the route's connection disposition applies once
+    /// it is gone (a closing route closes after the body, or at the body timeout).
+    #[default]
+    Drain,
+    /// Not read: a closing route closes at once; on a kept-alive connection what follows the
+    /// head is parsed as the next request.
+    Ignore,
 }
 
 /// Response template.

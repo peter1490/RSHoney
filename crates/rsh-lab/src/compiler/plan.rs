@@ -6,16 +6,20 @@ use std::ops::Range;
 use indexmap::IndexMap;
 use rsh_http::ConnPolicy;
 use rsh_profile::ByteLit;
+use rsh_profile::TemplateSource;
 use rsh_profile::spec::{
-    BytesMatchSpec, ConditionSpec, ConnectionSpec, ExactMatchSpec, FieldCondSpec, FieldFromSpec,
-    MatchSpec, ParametricMatchSpec, VariableSpec,
+    BodyFate, BytesMatchSpec, ClassMatchSpec, ConditionSpec, ConnectionSpec, ExactMatchSpec,
+    ExactRenderedMatchSpec, FieldCondSpec, FieldFromSpec, MatchSpec, ParametricMatchSpec,
+    VariableSpec,
 };
 
 use crate::analysis::model::{Analysis, FieldClass, IssueKind, ProbeModel, StateSource};
 use crate::capture::model::{Dir, ExpansionRecord, OutcomeKind, Party, ProbeRun};
 use crate::capture::view::{CaptureMeta, Captures, RunView};
 use crate::compiler::emit::{Emitted, FieldExpr, emit};
-use crate::compiler::generate::{FactNeed, GenInput, Generated, Namer, Place, RunReq, generate};
+use crate::compiler::generate::{
+    CANONICAL_HOST_FACT, FactNeed, GenInput, Generated, Namer, Place, RunReq, generate,
+};
 use crate::compiler::ir::{MsgIr, instantiate};
 use crate::compiler::request::{ExchangeView, send_bounds, split_exchanges};
 use crate::corpus::TransportKind;
@@ -59,12 +63,25 @@ pub struct ParamPlan {
     pub values: Vec<Vec<u8>>,
 }
 
+/// `validation` of the class rule that keys a request with an empty method or target.
+pub const EMPTY_TOKEN_VALIDATION: &str =
+    "captured exactly: request line with an empty method or target";
+
 /// How a route is keyed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyPlan {
     Exact {
         method: Vec<u8>,
         target: Vec<u8>,
+    },
+    /// The request-target held `{{target.host}}` (absolute-form or authority-form): an exact
+    /// key whose target is rendered from the `canonical_host` fact when the profile is
+    /// instantiated. `parts` are literal bytes (`Some`) and host positions (`None`); `host` is
+    /// the reference's value (illustrative persona).
+    Rendered {
+        method: Vec<u8>,
+        parts: Vec<Option<Vec<u8>>>,
+        host: String,
     },
     /// The request-target held placeholders: a parametric route constrained to the
     /// placeholders' alphabets and lengths.
@@ -83,6 +100,15 @@ impl KeyPlan {
             KeyPlan::Exact { method, target } => {
                 format!("exact {} {}", hex::encode(method), hex::encode(target))
             }
+            KeyPlan::Rendered { method, parts, .. } => format!(
+                "rendered {} {}",
+                hex::encode(method),
+                parts
+                    .iter()
+                    .map(|p| p.as_ref().map_or_else(|| "{host}".to_owned(), hex::encode))
+                    .collect::<Vec<_>>()
+                    .join(".")
+            ),
             KeyPlan::Param {
                 method,
                 path,
@@ -102,18 +128,55 @@ impl KeyPlan {
     /// `exact` or `parametric`.
     pub fn tier(&self) -> &'static str {
         match self {
-            KeyPlan::Exact { .. } => "exact",
+            KeyPlan::Exact { .. } | KeyPlan::Rendered { .. } => "exact",
             KeyPlan::Param { .. } => "parametric",
+        }
+    }
+
+    /// Persona facts the key reads, with the reference's value.
+    pub fn facts(&self) -> Vec<FactNeed> {
+        match self {
+            KeyPlan::Rendered { host, .. } => vec![FactNeed {
+                path: CANONICAL_HOST_FACT.into(),
+                value: serde_json::Value::from(host.clone()),
+                note: "host name the reference names without reading it from the request".into(),
+            }],
+            _ => Vec::new(),
         }
     }
 
     /// Match key and the conditions the parameters impose.
     pub fn matcher(&self) -> (MatchSpec, Vec<ConditionSpec>) {
         match self {
+            // A request line with an empty method or target (malformed input) has no exact
+            // key: a validated class rule requires that exact method and target instead.
+            KeyPlan::Exact { method, target } if method.is_empty() || target.is_empty() => {
+                let equals = |b: &[u8]| BytesMatchSpec {
+                    equals: Some(ByteLit(b.to_vec())),
+                    ..BytesMatchSpec::default()
+                };
+                (
+                    MatchSpec::Class(ClassMatchSpec {
+                        validated: true,
+                        validation: Some(EMPTY_TOKEN_VALIDATION.into()),
+                    }),
+                    vec![
+                        ConditionSpec::Method(equals(method)),
+                        ConditionSpec::Target(equals(target)),
+                    ],
+                )
+            }
             KeyPlan::Exact { method, target } => (
                 MatchSpec::Exact(ExactMatchSpec {
                     method: ByteLit(method.clone()),
                     target: ByteLit(target.clone()),
+                }),
+                Vec::new(),
+            ),
+            KeyPlan::Rendered { method, parts, .. } => (
+                MatchSpec::ExactRendered(ExactRenderedMatchSpec {
+                    method: ByteLit(method.clone()),
+                    target: rendered_target(parts),
                 }),
                 Vec::new(),
             ),
@@ -177,6 +240,9 @@ pub struct ProbeIr<'a> {
     pub idle_gap_us: Option<u64>,
     /// Exchanges the reference processed (later ones were never read).
     pub reachable: usize,
+    /// Exchanges the reference answered on the head, before the body arrived, with what
+    /// became of the body.
+    pub early: Vec<Option<BodyFate>>,
 }
 
 impl ProbeIr<'_> {
@@ -283,6 +349,76 @@ fn target_expansions<'r>(
     Ok(out)
 }
 
+/// Template of a rendered target: literal parts as bytes (no interpolation), host positions as
+/// `${fact.canonical_host}`.
+pub fn rendered_target(parts: &[Option<Vec<u8>>]) -> TemplateSource {
+    TemplateSource::Parts(
+        parts
+            .iter()
+            .map(|p| match p {
+                Some(b) => TemplateSource::Bytes(b.clone()),
+                None => TemplateSource::Text(format!("${{fact.{CANONICAL_HOST_FACT}}}")),
+            })
+            .collect(),
+    )
+}
+
+/// The rendered key of a target whose only placeholders are `{{target.host}}`, or `None` when
+/// it holds another placeholder.
+fn rendered_key(
+    runs: &[&RunView],
+    exchanges: &[Vec<ExchangeView>],
+    k: usize,
+    exps0: &[(Range<usize>, &ExpansionRecord)],
+    target0: &[u8],
+    method: &[u8],
+) -> Result<Option<KeyPlan>, String> {
+    if exps0.iter().any(|(_, x)| x.expr != "target.host") {
+        return Ok(None);
+    }
+    let mut parts: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut pos = 0usize;
+    let mut host: Option<Vec<u8>> = None;
+    for (r, _) in exps0 {
+        if r.start > pos {
+            parts.push(Some(target0.get(pos..r.start).unwrap_or(&[]).to_vec()));
+        }
+        parts.push(None);
+        let v = target0.get(r.clone()).unwrap_or(&[]).to_vec();
+        if host.as_ref().is_some_and(|h| *h != v) {
+            return Err("{{target.host}} has two values in one request-target".into());
+        }
+        host = Some(v);
+        pos = r.end;
+    }
+    if pos < target0.len() {
+        parts.push(Some(target0.get(pos..).unwrap_or(&[]).to_vec()));
+    }
+    let Some(host) = host else { return Ok(None) };
+    // Every run sends the same method and the same target around the same host.
+    for (r, ex) in runs.iter().zip(exchanges) {
+        let Some(e) = ex.get(k) else {
+            return Err(format!("run {} has fewer requests", r.run.run));
+        };
+        let mut rebuilt = Vec::new();
+        for p in &parts {
+            rebuilt.extend_from_slice(p.as_deref().unwrap_or(&host));
+        }
+        if e.view.method.as_ref() != method || e.view.target.as_ref() != rebuilt.as_slice() {
+            return Err(format!(
+                "request {k} differs between runs around {{{{target.host}}}} (run {})",
+                r.run.run
+            ));
+        }
+    }
+    let host = String::from_utf8(host).map_err(|_| "target host value is not text".to_owned())?;
+    Ok(Some(KeyPlan::Rendered {
+        method: method.to_vec(),
+        parts,
+        host,
+    }))
+}
+
 fn build_key(
     runs: &[&RunView],
     exchanges: &[Vec<ExchangeView>],
@@ -294,6 +430,9 @@ fn build_key(
     let exps0 = target_expansions(r0, e0)?;
     let method = e0.view.method.to_vec();
     let target0 = e0.view.target.to_vec();
+    if let Some(key) = rendered_key(runs, exchanges, k, &exps0, &target0, &method)? {
+        return Ok(key);
+    }
     if exps0.is_empty() {
         for (r, ex) in runs.iter().zip(exchanges) {
             let Some(e) = ex.get(k) else {
@@ -584,29 +723,39 @@ pub fn prepare<'a>(
             ),
         ));
     }
-    // The engine hands a request to the runtime once it is complete (body included); a
-    // reference that answers before the client has sent the rest has no runtime form.
+    // The engine hands a request to the runtime once it is complete, unless a route answers
+    // on the head (`before_body`): a reference that answers after the head and before the
+    // client has sent the body compiles to such a route. An answer before the head is
+    // complete has no runtime form.
+    let mut early = vec![false; n_ex];
     for (k, m) in msgs.iter().enumerate() {
-        let early = runs.iter().zip(&exchanges).any(|(r, ex)| {
-            let Some(e) = ex.get(k) else { return false };
-            let last = e.tx.end.saturating_sub(1);
-            r.run.steps.iter().any(|s| {
-                s.tx.is_some_and(|[a, b]| {
-                    let (a, b) = (
-                        usize::try_from(a).unwrap_or(usize::MAX),
-                        usize::try_from(b).unwrap_or(usize::MAX),
-                    );
-                    a <= last && last < b && s.index > m.step
-                })
-            })
-        });
-        if early {
-            errs.push(err(
+        let mut seen = [false; 2];
+        for (r, ex) in runs.iter().zip(&exchanges) {
+            let Some(e) = ex.get(k) else { continue };
+            match answered_early(r, e, m.step) {
+                Early::No => seen[0] = true,
+                Early::AfterHead => seen[1] = true,
+                Early::BeforeHead => {
+                    errs.push(err(
+                        None,
+                        format!(
+                            "request {k}: the reference answers before the request head is complete (no runtime form)"
+                        ),
+                    ));
+                    break;
+                }
+            }
+        }
+        match seen {
+            [true, true] => errs.push(err(
                 None,
-                format!(
-                    "request {k}: the reference answers before the request is complete (the engine waits for the whole request, body included)"
-                ),
-            ));
+                format!("request {k}: the reference answers before the body in some runs only"),
+            )),
+            [_, e] => {
+                if let Some(slot) = early.get_mut(k) {
+                    *slot = e;
+                }
+            }
         }
     }
     let mut keys = Vec::new();
@@ -667,6 +816,44 @@ pub fn prepare<'a>(
             "the probe sends no complete request".into(),
         )]);
     }
+    // What became of the body of an early answer: a server that closes after the exchange
+    // either closes before the client sends the rest (`ignore`) or once it has (`drain`).
+    let mut fates_of_body: Vec<Option<BodyFate>> = vec![None; n_ex];
+    for (k, slot) in fates_of_body.iter_mut().enumerate() {
+        if !early.get(k).copied().unwrap_or(false) {
+            continue;
+        }
+        if !matches!(
+            fates.get(k),
+            Some(ConnectionSpec::Close | ConnectionSpec::Reset)
+        ) {
+            *slot = Some(BodyFate::Drain);
+            continue;
+        }
+        let mut seen = [false; 2];
+        for (r, ex) in runs.iter().zip(&exchanges) {
+            let Some(sent) = ex.get(k).and_then(|e| rest_sent_at(r, e)) else {
+                continue;
+            };
+            seen[usize::from(r.run.outcome.t_us >= sent)] = true;
+        }
+        // A server that waits for the body never closes before the body is sent: one run
+        // where it did proves `ignore`, and runs where its close came later only show a close
+        // delayed past the client's send (a loaded host), not a wait.
+        *slot = Some(if seen[0] {
+            BodyFate::Ignore
+        } else {
+            BodyFate::Drain
+        });
+    }
+    // An early route is selected on the head: its request features are those of an empty body.
+    let mut exchanges = exchanges;
+    for ex in &mut exchanges {
+        for (e, _) in ex.iter_mut().zip(&early).filter(|(_, e)| **e) {
+            e.view.body = bytes::Bytes::new();
+            e.view.body_length = 0;
+        }
+    }
     Ok(ProbeIr {
         src,
         set,
@@ -679,7 +866,62 @@ pub fn prepare<'a>(
         fates,
         idle_gap_us: idle_gap,
         reachable,
+        early: fates_of_body,
     })
+}
+
+/// When the client started sending the last byte of request `e` (µs from connection start).
+fn rest_sent_at(r: &RunView, e: &ExchangeView) -> Option<u64> {
+    let last = e.tx.end.checked_sub(1)?;
+    r.run.steps.iter().find_map(|s| {
+        let [a, b] = s.tx?;
+        let (a, b) = (
+            usize::try_from(a).unwrap_or(usize::MAX),
+            usize::try_from(b).unwrap_or(usize::MAX),
+        );
+        (a <= last && last < b).then_some(s.t_start_us)
+    })
+}
+
+/// When the reference answered a request, relative to the client's sending of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Early {
+    /// After the whole request was sent (or in the same send burst).
+    No,
+    /// After the head was sent, before the rest of the body.
+    AfterHead,
+    /// Before the head was complete.
+    BeforeHead,
+}
+
+/// Classifies the answer received at step `answer_step` to the request `e` of run `r`.
+fn answered_early(r: &RunView, e: &ExchangeView, answer_step: usize) -> Early {
+    let step_of = |off: usize| {
+        r.run.steps.iter().find_map(|s| {
+            let [a, b] = s.tx?;
+            let (a, b) = (
+                usize::try_from(a).unwrap_or(usize::MAX),
+                usize::try_from(b).unwrap_or(usize::MAX),
+            );
+            (a <= off && off < b).then_some(s.index)
+        })
+    };
+    let last = e.tx.end.saturating_sub(1);
+    if step_of(last).is_none_or(|s| s < answer_step) {
+        return Early::No;
+    }
+    let bytes = r.tx.get(e.tx.clone()).unwrap_or(&[]);
+    let head_len = [&b"\r\n\r\n"[..], b"\n\n", b"\n\r\n"]
+        .iter()
+        .filter_map(|t| crate::util::find(bytes, t).map(|i| i.saturating_add(t.len())))
+        .min()
+        .unwrap_or(bytes.len());
+    let head_last = e.tx.start.saturating_add(head_len).saturating_sub(1);
+    if step_of(head_last).is_some_and(|s| s < answer_step) {
+        Early::AfterHead
+    } else {
+        Early::BeforeHead
+    }
 }
 
 /// A route before identifiers, conditions and generalisation.
@@ -697,6 +939,8 @@ pub struct Cand {
     pub sets: Vec<(String, String, String)>,
     pub emitted: Emitted,
     pub exprs: HashMap<String, FieldExpr>,
+    /// The reference answered on the head, before the body arrived (`before_body`).
+    pub before_body: Option<BodyFate>,
 }
 
 fn place_of(segment: &str) -> Place {
@@ -791,7 +1035,7 @@ pub async fn cands_of(
                     .iter()
                     .filter_map(|pp| pp.values.get(ri).map(|v| (pp.name.clone(), v.clone())))
                     .collect(),
-                KeyPlan::Exact { .. } => Vec::new(),
+                KeyPlan::Exact { .. } | KeyPlan::Rendered { .. } => Vec::new(),
             })
             .collect();
         let reqs: Vec<RunReq<'_>> = p
@@ -811,7 +1055,7 @@ pub async fn cands_of(
         let mut exprs: HashMap<String, FieldExpr> = HashMap::new();
         let mut vars = IndexMap::new();
         let mut profile_vars = Vec::new();
-        let mut facts = Vec::new();
+        let mut facts = key.facts();
         let mut ok = true;
         if let Some(m) = msg {
             for part in m.parts() {
@@ -940,6 +1184,7 @@ pub async fn cands_of(
                 sets: Vec::new(),
                 emitted,
                 exprs,
+                before_body: p.early.get(k).copied().flatten(),
             }),
             Err(e) => errs.push(err(None, format!("request {k}: {e}"))),
         }
@@ -963,6 +1208,9 @@ pub struct Feature {
     /// Sort rank (simpler first).
     pub rank: u8,
     pub label: String,
+    /// For a header-presence feature: the header's value as the request holds it, so that a
+    /// value condition of another route (a pattern in particular) can be evaluated on it.
+    pub header_value: Option<Vec<u8>>,
 }
 
 /// Request features usable to tell routes with the same key apart: version, anomalies,
@@ -1022,12 +1270,14 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
         }),
         rank: 0,
         label: format!("version {}", String::from_utf8_lossy(&e.view.version)),
+        header_value: None,
     });
     for a in &e.view.anomalies {
         out.push(Feature {
             cond: ConditionSpec::Anomaly(a.clone()),
             rank: 1,
             label: format!("anomaly {a}"),
+            header_value: None,
         });
     }
     let req = run.tx.get(e.tx.clone()).unwrap_or(&[]);
@@ -1043,6 +1293,7 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
             }),
             rank: 2,
             label: format!("header {}", String::from_utf8_lossy(n)),
+            header_value: Some(v.to_vec()),
         });
         // Value: only when no placeholder expansion falls inside the header line.
         let line_off = crate::util::find(req, n).map(|o| e.tx.start + o);
@@ -1068,6 +1319,7 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
                     String::from_utf8_lossy(n),
                     String::from_utf8_lossy(v)
                 ),
+                header_value: None,
             });
         } else if let Some(re) = line_off.and_then(|o| value_pattern(run, o + n.len(), v)) {
             out.push(Feature {
@@ -1084,6 +1336,7 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
                 }),
                 rank: 3,
                 label: format!("header {} ~ {re}", String::from_utf8_lossy(n)),
+                header_value: None,
             });
         }
     }
@@ -1099,6 +1352,7 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
             }),
             rank: 4,
             label: format!("body of {} bytes", e.view.body.len()),
+            header_value: None,
         });
     }
     out.push(Feature {
@@ -1108,6 +1362,7 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
         }),
         rank: 5,
         label: format!("{} header lines", e.view.headers.len()),
+        header_value: None,
     });
     out
 }
