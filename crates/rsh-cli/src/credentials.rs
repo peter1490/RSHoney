@@ -1,0 +1,229 @@
+//! The bearer credential (an API key `rshk_…`, or any access token the API accepts).
+//!
+//! It comes from the environment variable [`ENV_KEY`] or from a file named by `--api-key-file`
+//! or [`ENV_KEY_FILE`]; never from the command line. A key file readable or writable by group
+//! or others is refused. The key is held in memory that is zeroed on drop, its `Debug` form is
+//! redacted, it has no `Display`, and no error message ever contains it.
+
+use std::fmt;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use zeroize::Zeroizing;
+
+/// Environment variable holding the key itself.
+pub const ENV_KEY: &str = "RSH_API_KEY";
+/// Environment variable naming a key file.
+pub const ENV_KEY_FILE: &str = "RSH_API_KEY_FILE";
+/// Longest key accepted, in bytes.
+const MAX_KEY_BYTES: usize = 8192;
+
+/// A bearer credential. Never printed.
+pub struct ApiKey(Zeroizing<String>);
+
+impl fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ApiKey(<redacted>)")
+    }
+}
+
+impl ApiKey {
+    /// Checks and wraps a key: surrounding whitespace is trimmed; the rest must be 1 to 8192
+    /// visible ASCII characters (anything else could not be sent in a header).
+    pub fn new(raw: Zeroizing<String>) -> Result<Self, CredentialError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CredentialError::Empty);
+        }
+        if trimmed.len() > MAX_KEY_BYTES {
+            return Err(CredentialError::TooLong);
+        }
+        if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(CredentialError::BadCharacters);
+        }
+        Ok(ApiKey(Zeroizing::new(trimmed.to_owned())))
+    }
+
+    /// The key, for the `Authorization` header only.
+    pub(crate) fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+/// Why no usable key was found. Messages name the source, never the value.
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialError {
+    /// Neither source is set.
+    #[error(
+        "no API key: set {ENV_KEY}, or name a key file with --api-key-file or {ENV_KEY_FILE} \
+         (the key is never accepted on the command line)"
+    )]
+    Missing,
+    /// Both sources are set.
+    #[error("both {ENV_KEY} and a key file are set; use one")]
+    Ambiguous,
+    /// The key is empty.
+    #[error("the API key is empty")]
+    Empty,
+    /// The key is too long.
+    #[error("the API key is longer than {MAX_KEY_BYTES} bytes")]
+    TooLong,
+    /// The key has characters a header cannot carry.
+    #[error("the API key contains characters other than visible ASCII")]
+    BadCharacters,
+    /// The key file is open to group or others.
+    #[error(
+        "the key file {path} is accessible by group or others (mode {mode:o}); \
+         restrict it with `chmod 600`"
+    )]
+    Permissions {
+        /// The file.
+        path: String,
+        /// Its permission bits.
+        mode: u32,
+    },
+    /// The key file cannot be read.
+    #[error("cannot read the key file {path}: {reason}")]
+    Unreadable {
+        /// The file.
+        path: String,
+        /// Why.
+        reason: String,
+    },
+}
+
+/// Loads the key: from the file named by `file_flag` (else by [`ENV_KEY_FILE`]) or from
+/// [`ENV_KEY`]. `var` reads an environment variable.
+pub fn load(
+    var: &dyn Fn(&str) -> Option<String>,
+    file_flag: Option<&Path>,
+) -> Result<ApiKey, CredentialError> {
+    let file: Option<PathBuf> = file_flag.map(Path::to_path_buf).or_else(|| {
+        var(ENV_KEY_FILE)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
+    let env_key = var(ENV_KEY).filter(|s| !s.is_empty()).map(Zeroizing::new);
+    match (file, env_key) {
+        (Some(_), Some(_)) => Err(CredentialError::Ambiguous),
+        (Some(path), None) => ApiKey::new(read_key_file(&path)?),
+        (None, Some(k)) => ApiKey::new(k),
+        (None, None) => Err(CredentialError::Missing),
+    }
+}
+
+/// Reads a key file after checking (on the open file, so there is no race) that it is a
+/// regular file with no permission bits for group or others.
+pub fn read_key_file(path: &Path) -> Result<Zeroizing<String>, CredentialError> {
+    let shown = crate::output::sanitize::sanitize(&path.display().to_string());
+    let unreadable = |reason: String| CredentialError::Unreadable {
+        path: shown.clone(),
+        reason,
+    };
+    let mut f = std::fs::File::open(path).map_err(|e| unreadable(e.kind().to_string()))?;
+    let meta = f.metadata().map_err(|e| unreadable(e.kind().to_string()))?;
+    if !meta.is_file() {
+        return Err(unreadable("not a regular file".to_owned()));
+    }
+    check_mode(&meta, &shown)?;
+    if meta.len() > MAX_KEY_BYTES as u64 + 64 {
+        return Err(CredentialError::TooLong);
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(256));
+    f.by_ref()
+        .take(MAX_KEY_BYTES as u64 + 65)
+        .read_to_end(&mut buf)
+        .map_err(|e| unreadable(e.kind().to_string()))?;
+    let s = std::str::from_utf8(&buf).map_err(|_| CredentialError::BadCharacters)?;
+    Ok(Zeroizing::new(s.to_owned()))
+}
+
+#[cfg(unix)]
+fn check_mode(meta: &std::fs::Metadata, shown: &str) -> Result<(), CredentialError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = meta.permissions().mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        return Err(CredentialError::Permissions {
+            path: shown.to_owned(),
+            mode,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_mode(_meta: &std::fs::Metadata, shown: &str) -> Result<(), CredentialError> {
+    // Permissions cannot be checked portably here: refuse key files, accept the variable.
+    Err(CredentialError::Unreadable {
+        path: shown.to_owned(),
+        reason: format!("key files are supported on Unix only; use {ENV_KEY}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CANARY: &str = "rshk_CANARY_unit_0123456789";
+
+    #[test]
+    fn debug_is_redacted() {
+        let k = ApiKey::new(Zeroizing::new(CANARY.to_owned()));
+        let s = format!("{k:?}");
+        assert!(!s.contains("CANARY"));
+    }
+
+    #[test]
+    fn rejects_header_breaking_keys() {
+        for bad in ["", "  ", "a b", "a\r\nX-Evil: 1", "é"] {
+            assert!(
+                ApiKey::new(Zeroizing::new(bad.to_owned())).is_err(),
+                "{bad:?}"
+            );
+        }
+        let ok = ApiKey::new(Zeroizing::new(format!("  {CANARY}\n")));
+        assert_eq!(
+            ok.map(|k| k.expose().to_owned()).ok().as_deref(),
+            Some(CANARY)
+        );
+    }
+
+    #[test]
+    fn sources() {
+        let none = |_: &str| None;
+        assert!(matches!(load(&none, None), Err(CredentialError::Missing)));
+        let env = |k: &str| (k == ENV_KEY).then(|| CANARY.to_owned());
+        assert!(load(&env, None).is_ok());
+        let both = |k: &str| match k {
+            ENV_KEY => Some(CANARY.to_owned()),
+            ENV_KEY_FILE => Some("/nonexistent".to_owned()),
+            _ => None,
+        };
+        assert!(matches!(load(&both, None), Err(CredentialError::Ambiguous)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir();
+        let Ok(dir) = dir else { return };
+        let p = dir.path().join("key");
+        assert!(std::fs::write(&p, format!("{CANARY}\n")).is_ok());
+        assert!(std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).is_ok());
+        let none = |_: &str| None;
+        let e = load(&none, Some(&p));
+        assert!(matches!(
+            e,
+            Err(CredentialError::Permissions { mode: 0o644, .. })
+        ));
+        let msg = e.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!msg.contains("CANARY"));
+        assert!(std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).is_ok());
+        let k = load(&none, Some(&p));
+        assert_eq!(
+            k.map(|k| k.expose().to_owned()).ok().as_deref(),
+            Some(CANARY)
+        );
+    }
+}
