@@ -282,7 +282,19 @@ export const MODULES: readonly ModuleDef[] = [
       'Licence register, backups',
     ],
     docRef: 'docs/05 §2.16',
-    permissions: ['admin.manage', 'audit.read'],
+    // The approvals inbox lives here, so every permission that can file or decide a two-person
+    // request opens the module; each page inside applies its own permission.
+    permissions: [
+      'admin.manage',
+      'audit.read',
+      'decoys.expose',
+      'policy.change',
+      'credentials.cleartext',
+      'evidence.download',
+      'deception.manage',
+      'feeds.publish',
+      'intel.write',
+    ],
   },
 ];
 

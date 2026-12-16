@@ -18,7 +18,7 @@ import type {
   ReplayKind,
   SessionAction,
   SessionActionBody,
-  View2,
+  SavedSearchView,
 } from '@/api/schemas';
 import type { FieldDescriptor } from '@/lib/query';
 
@@ -121,6 +121,6 @@ export function useCreateSavedSearch() {
 /** Deletes a saved search, sending the revision read (`If-Match`): a 412 means it changed. */
 export function useDeleteSavedSearch() {
   const mutation = useApiMutation('deleteSavedSearch');
-  return (view: View2) =>
+  return (view: SavedSearchView) =>
     mutation.mutateAsync({ path: { id: view.id }, ifMatch: etagOf(view) ?? view.meta.etag });
 }

@@ -63,13 +63,17 @@ describe('shell', () => {
     );
   });
 
-  it('lets admins and auditors reach Administration, and blocks others', async () => {
-    const { unmount } = renderApp({ path: '/admin', roles: ['auditor'] });
-    expect(
-      await screen.findByRole('heading', { level: 1, name: 'Administration' }),
-    ).toBeInTheDocument();
-    unmount();
-    renderApp({ path: '/admin', roles: ['analyst'] });
+  it('opens Administration to roles with a page there, and blocks the others', async () => {
+    // Auditors read the audit log; analysts file and follow two-person requests (the approvals
+    // inbox lives in Administration); a viewer holds nothing that has a page there.
+    for (const role of ['auditor', 'analyst'] as const) {
+      const { unmount } = renderApp({ path: '/admin', roles: [role] });
+      expect(
+        await screen.findByRole('heading', { level: 1, name: 'Administration' }),
+      ).toBeInTheDocument();
+      unmount();
+    }
+    renderApp({ path: '/admin', roles: ['viewer'] });
     expect(await screen.findByText('Not available for your roles')).toBeInTheDocument();
   });
 

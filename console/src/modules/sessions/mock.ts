@@ -80,7 +80,7 @@ function sessionSpec(): ListSpec<S.SessionSummary> & {
 }
 
 interface SavedRecord {
-  view: S.View2;
+  view: S.SavedSearchView;
 }
 
 function savedSearches(ctx: MockContext) {
@@ -95,7 +95,7 @@ function savedSearches(ctx: MockContext) {
   ) => {
     const sid = id ?? spec.id ?? typedId(rng, 'svs');
     const prev = store.get(sid)?.view.meta;
-    const view: S.View2 = {
+    const view: S.SavedSearchView = {
       id: sid,
       spec: { ...spec, id: sid, shared: spec.shared ?? false, sort: spec.sort ?? null },
       meta: {
@@ -147,7 +147,7 @@ function savedSearches(ctx: MockContext) {
   return { store, put, visible, owned };
 }
 
-const SAVED_SPEC: ListSpec<S.View2> = {
+const SAVED_SPEC: ListSpec<S.SavedSearchView> = {
   catalog: SAVED_SEARCH_CATALOG,
   fields: {
     id: (v) => v.id,

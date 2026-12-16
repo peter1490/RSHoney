@@ -33,6 +33,9 @@ export const paths = {
   world: '/world',
   profiles: '/profiles',
   admin: '/admin',
+  /** The approvals inbox and one approval request (pages of the Administration module). */
+  approvals: '/admin/approvals',
+  approval: (id: string) => `/admin/approvals/${enc(id)}`,
 } as const;
 
 export function entityPath(kind: EntityKind, id: string): string {
