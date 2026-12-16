@@ -407,10 +407,14 @@ an earlier request) but cannot be compiled to a proven flow.
 `rsh-lab build` loads the bundle with `Bundle::load_dir`, serves it with the real `Runtime`
 behind the real rsh-http engine on `127.0.0.1:0`, replays each corpus with the capture rig,
 then runs the differ and the gate per set.
-`{schema, bundle, bundle_digest, replica, floor_us, sets: [{set, captures, probes, byte_parity, timing, verdict, components}], probes: [{set, probe, tier, compiled, first_difference?}], skipped, not_measured, answers, misses, verdict}`.
+`{schema, bundle, bundle_digest, replica, floor_us, floors_us, sets: [{set, captures, rep_captures, probes, byte_parity, timing, verdict, components}], probes: [{set, probe, tier, compiled, first_difference?}], skipped, not_measured, answers, misses, verdict}`.
 `tier` is `exact`, `parametric`, `class` or `failed`; `first_difference` is the differ's first
-finding. `floor_us` is the replica's own response time measured before the replay and
-subtracted from planned delays. Non-TCP probes are listed in `skipped`. `tools`,
+finding. Each repetition is a capture of its own (`rep_captures`), preceded by a floor
+calibration through the capture rig itself: 32 runs of a one-request probe against the replica
+in calibration mode (a fixed reply padded to 2 ms, runtime bypassed); the floor is their median
+first-byte time minus 2 ms, i.e. exactly the overhead the rig sees on top of a padded answer,
+and it is subtracted from planned delays until the next calibration. `floors_us` lists them;
+`floor_us` is their median. The calibration captures are deleted once read. Non-TCP probes are listed in `skipped`. `tools`,
 `fingerprints`, `detectors` and `consistency` are `not_measured` and waived for this gate.
 
 ### Sources, learn and drift

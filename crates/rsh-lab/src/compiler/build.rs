@@ -18,17 +18,25 @@ use crate::compiler::{
     CompileError, CompileReport, SIDECAR_DIR, Source, candidate_target, first_difference,
     lab_runtime,
 };
-use crate::corpus::{ProbeSet, load_set};
+use crate::corpus::{Probe, ProbeSet, RecvSpec, Step, TransportKind, Until, load_set};
 use crate::differ::{DiffOptions, DiffReport, diff};
 use crate::error::LabError;
 use crate::replica;
 use crate::score::{ComponentState, GateConfig, GateVerdict, ScoreReport, score};
+use crate::target::TargetDef;
 
 /// Schema of the build report.
 pub const BUILD_SCHEMA: &str = "rsh-lab/build@1";
 
 /// Loopback exchanges used to measure the replica's own first-byte floor.
 pub const CALIBRATION_EXCHANGES: usize = 32;
+
+/// Calibration exchanges made through the capture rig before each repetition of a replay.
+pub const RIG_CALIBRATION_EXCHANGES: u32 = 32;
+
+/// Probe id of the rig calibration exchanges (never part of a corpus: ids are kebab-case
+/// without `.`).
+pub const CALIBRATION_PROBE: &str = "rsh-lab.calibration";
 
 /// Gate components `build` cannot measure; waived and listed as not measured.
 pub const NOT_MEASURED: [&str; 4] = ["tools", "fingerprints", "detectors", "consistency"];
@@ -81,7 +89,12 @@ pub struct ProbeOutcome {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SetOutcome {
     pub set: String,
+    /// Replica capture of the first repetition.
     pub captures: PathBuf,
+    /// Replica captures of every repetition, in order (one per repetition, each preceded by
+    /// its own floor calibration).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rep_captures: Vec<PathBuf>,
     pub probes: usize,
     pub byte_parity: String,
     pub timing: String,
@@ -96,8 +109,12 @@ pub struct BuildReport {
     pub bundle: PathBuf,
     pub bundle_digest: String,
     pub replica: String,
-    /// The replica's measured first-byte floor, subtracted from every sampled latency (µs).
+    /// The replica's measured first-byte floor, subtracted from every sampled latency (µs):
+    /// the median of the per-repetition floors.
     pub floor_us: u64,
+    /// The floor measured through the capture rig before each repetition, in order (µs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floors_us: Vec<u64>,
     pub sets: Vec<SetOutcome>,
     pub probes: Vec<ProbeOutcome>,
     /// Probes not replayed (non-TCP transports): not measured.
@@ -219,6 +236,7 @@ pub async fn build(
     }
     std::fs::create_dir_all(&opts.captures_out).map_err(|e| LabError::io(&opts.captures_out, e))?;
     let mut sets = Vec::new();
+    let mut floors: Vec<u64> = Vec::new();
     let mut probes_out = Vec::new();
     let mut skipped = Vec::new();
     let mut diffs = Vec::new();
@@ -264,11 +282,24 @@ pub async fn build(
             label: "replica".into(),
             note: Some(format!("rsh-lab build of {}", bundle_dir.display())),
         });
-        copts.reps = opts.reps;
+        copts.reps = 1;
         copts.interval_ms = opts.interval_ms;
         copts.probes = selected.clone();
-        let dir = capture(&set, &target, &copts, env.clone(), &opts.captures_out).await?;
-        let caps = Captures::load(std::slice::from_ref(&dir))?;
+        // One capture per repetition, each preceded by a floor measured through the rig
+        // itself: the floor then holds exactly the overhead the rig adds to a replica answer,
+        // and follows the host's load through the replay.
+        let mut dirs = Vec::new();
+        for _ in 0..opts.reps.max(1) {
+            let f =
+                calibrate_with_rig(&rep, &set, &target, env.clone(), &opts.captures_out).await?;
+            floors.push(u64::try_from(f.as_micros()).unwrap_or(u64::MAX));
+            rep.set_floor(f);
+            dirs.push(capture(&set, &target, &copts, env.clone(), &opts.captures_out).await?);
+        }
+        let Some(dir) = dirs.first().cloned() else {
+            continue;
+        };
+        let caps = Captures::load(&dirs)?;
         // Byte parity and timing over the replayed probes only: skipped probes are not
         // measured, and their response times must not enter a shared route class.
         let mut replayed = an.clone();
@@ -298,6 +329,7 @@ pub async fn build(
         sets.push(SetOutcome {
             set: an.corpus.set.clone(),
             captures: dir,
+            rep_captures: dirs,
             probes: selected.len(),
             byte_parity: format!("{}/{}", d.byte_parity.passed, d.byte_parity.total),
             timing: match d.timing_passed {
@@ -345,7 +377,14 @@ pub async fn build(
             bundle: bundle_dir.to_path_buf(),
             bundle_digest: digest,
             replica: addr.to_string(),
-            floor_us: u64::try_from(floor.as_micros()).unwrap_or(u64::MAX),
+            floor_us: {
+                let mut f = floors.clone();
+                f.sort_unstable();
+                f.get(f.len() / 2)
+                    .copied()
+                    .unwrap_or_else(|| u64::try_from(floor.as_micros()).unwrap_or(u64::MAX))
+            },
+            floors_us: floors,
             sets,
             probes: probes_out,
             skipped,
@@ -357,6 +396,74 @@ pub async fn build(
         diffs,
         scores,
     })
+}
+
+/// Measures the replica's first-byte floor as the capture rig sees it: `RIG_CALIBRATION_EXCHANGES`
+/// runs of a one-request probe against the replica in calibration mode (fixed reply padded to
+/// [`replica::CALIBRATION_DELAY`]); the floor is their median first-byte time minus that delay.
+/// The calibration capture is deleted once read.
+async fn calibrate_with_rig(
+    rep: &replica::Replica,
+    set: &ProbeSet,
+    target: &TargetDef,
+    env: Arc<dyn Env>,
+    scratch: &Path,
+) -> Result<std::time::Duration, CompileError> {
+    let service = set
+        .probes
+        .iter()
+        .find(|p| p.transport == TransportKind::Tcp)
+        .map_or_else(|| "http".to_owned(), |p| p.service.clone());
+    let probe = Probe {
+        id: CALIBRATION_PROBE.into(),
+        description: Some("replica floor calibration".into()),
+        tags: Vec::new(),
+        transport: TransportKind::Tcp,
+        service,
+        steps: vec![
+            Step::SendBytes(b"GET / HTTP/1.1\r\nHost: calibration\r\n\r\n".to_vec()),
+            Step::Recv(RecvSpec {
+                until: Until::Close,
+                timeout_ms: 5000,
+                ..RecvSpec::default()
+            }),
+        ],
+        file: PathBuf::new(),
+    };
+    let cal = ProbeSet {
+        set: format!("{}-calibration", set.set),
+        version: 1,
+        description: None,
+        probes: vec![probe],
+        files: Vec::new(),
+        sha256: String::new(),
+    };
+    let mut copts = CaptureOptions::new(Condition {
+        kind: ConditionKind::Immediate,
+        label: "calibration".into(),
+        note: None,
+    });
+    copts.reps = RIG_CALIBRATION_EXCHANGES;
+    let root = scratch.join(".calibration");
+    rep.set_calibrating(true);
+    let dir = capture(&cal, target, &copts, env, &root).await;
+    rep.set_calibrating(false);
+    let dir = dir?;
+    let caps = Captures::load(std::slice::from_ref(&dir));
+    let _ = std::fs::remove_dir_all(&root);
+    let caps = caps?;
+    let mut v: Vec<u64> = caps
+        .runs
+        .iter()
+        .filter_map(|r| r.run.step(1).and_then(|s| s.response_us))
+        .collect();
+    v.sort_unstable();
+    let Some(&median) = v.get(v.len() / 2) else {
+        return Err(CompileError::Lab(LabError::Invalid(
+            "replica calibration: no answer through the rig".into(),
+        )));
+    };
+    Ok(std::time::Duration::from_micros(median).saturating_sub(replica::CALIBRATION_DELAY))
 }
 
 /// Markdown rendering of a build report.
@@ -372,6 +479,16 @@ pub fn markdown(r: &BuildReport) -> String {
         r.answers,
         r.misses
     ));
+    if !r.floors_us.is_empty() {
+        s.push_str(&format!(
+            "Floor measured through the capture rig before each repetition (µs): {}.\n\n",
+            r.floors_us
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     for set in &r.sets {
         s.push_str(&format!(
             "- {}: byte parity {}, timing {}, gate {:?} ({})\n",

@@ -234,6 +234,18 @@ impl Replica {
         self.handler.floor()
     }
 
+    /// Sets the padding floor (measured by the caller through its own client path).
+    pub fn set_floor(&self, d: Duration) {
+        self.handler.set_floor(d);
+    }
+
+    /// Calibration mode on or off: while on, every request is answered with a fixed reply
+    /// padded to [`CALIBRATION_DELAY`] through the same path as real answers (runtime bypassed),
+    /// so a client can measure the floor as it sees it.
+    pub fn set_calibrating(&self, on: bool) {
+        self.handler.calibrating.store(on, Ordering::Relaxed);
+    }
+
     /// Stops accepting (open connections end with their tasks).
     pub fn stop(self) {
         self.task.abort();

@@ -166,6 +166,12 @@ async fn faithful_round_trip_passes_the_gate() {
         b.report.sets,
         b.diffs.iter().map(|d| &d.timing).collect::<Vec<_>>()
     );
+    // One floor, measured through the rig, and one replica capture per repetition; the
+    // calibration captures are not left behind.
+    let reps = usize::try_from(build_opts(&corpus, root).reps).unwrap();
+    assert_eq!(b.report.floors_us.len(), reps);
+    assert_eq!(b.report.sets[0].rep_captures.len(), reps);
+    assert!(!root.join("replica-captures").join(".calibration").exists());
 }
 
 const FAMILY: &str = r#"  - id: doc-alpha
