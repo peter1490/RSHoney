@@ -83,6 +83,12 @@ pub struct Heuristics {
     pub decoders: Vec<Decoder>,
     /// Rules, evaluated in order; every matching rule adds its class.
     pub rules: Vec<Rule>,
+    /// Token sequences that come right before a file path written as a string literal
+    /// (`[into, outfile]`, `[load_file, "("]`, `[general_log_file, "="]`). Items are words,
+    /// variable names (without `@@` and scope) or punctuation; the literal that follows is
+    /// reported in [`Classification::paths`].
+    #[serde(default)]
+    pub paths: Vec<Vec<String>>,
 }
 
 fn default_min_binary() -> usize {
@@ -179,6 +185,10 @@ pub struct Classification {
     /// String literals of statements in a file, command or connection class (paths, commands,
     /// hosts), truncated.
     pub targets: Vec<String>,
+    /// File paths named by the statement (the literal after a `paths` sequence of the
+    /// table: `INTO OUTFILE '/p'` gives `/p`, never the selected payload), truncated.
+    #[serde(default)]
+    pub paths: Vec<String>,
 }
 
 /// Binary content found inside a statement.
@@ -220,6 +230,7 @@ pub struct Classifier {
     rules: Vec<(String, StatementClass, Compiled)>,
     decoders: Vec<Decoder>,
     min_binary: usize,
+    paths: Vec<Vec<String>>,
 }
 
 impl std::fmt::Debug for Classifier {
@@ -263,10 +274,19 @@ impl Heuristics {
                 });
             }
         }
+        for (i, p) in self.paths.iter().enumerate() {
+            if p.is_empty() {
+                return Err(HeuristicsError {
+                    rule: format!("paths[{i}]"),
+                    reason: "a path sequence needs at least one item".into(),
+                });
+            }
+        }
         Ok(Classifier {
             rules,
             decoders: self.decoders.clone(),
             min_binary: self.min_embedded_binary,
+            paths: self.paths.iter().map(|p| lower(p)).collect(),
         })
     }
 }
@@ -456,6 +476,7 @@ impl Classifier {
             rules: Vec::new(),
             decoders: Vec::new(),
             min_binary: 64,
+            paths: Vec::new(),
         }
     }
 
@@ -500,7 +521,37 @@ impl Classifier {
             classes: classes.into_iter().collect(),
             rules,
             targets,
+            paths: self.paths_in(toks),
         }
+    }
+
+    /// String literals that follow one of the table's path sequences.
+    fn paths_in(&self, toks: &[Token]) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.paths.is_empty() {
+            return out;
+        }
+        let item_eq = |t: &Token, item: &str| {
+            t.ident_eq(item)
+                || (t.kind == TokenKind::Variable && strip_var(&t.value) == item)
+                || (matches!(t.kind, TokenKind::Punct | TokenKind::Operator) && t.value == item)
+        };
+        for (i, t) in toks.iter().enumerate() {
+            if t.kind != TokenKind::String || out.len() >= MAX_TARGETS {
+                continue;
+            }
+            let hit = self.paths.iter().any(|seq| {
+                i >= seq.len()
+                    && seq.iter().enumerate().all(|(k, item)| {
+                        toks.get(i - seq.len() + k)
+                            .is_some_and(|prev| item_eq(prev, item))
+                    })
+            });
+            if hit {
+                out.push(truncate_str(&t.value, MAX_TARGET_LEN).to_owned());
+            }
+        }
+        out
     }
 
     /// Binary content written into a statement: hexadecimal literals, `'\x…'` byte strings
@@ -707,6 +758,7 @@ rules:
             dialect: "x".into(),
             min_embedded_binary: 1,
             decoders: vec![],
+            paths: vec![],
             rules: vec![Rule {
                 id: "r".into(),
                 class: StatementClass::FileRead,

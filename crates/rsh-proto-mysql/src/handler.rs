@@ -1,5 +1,7 @@
 //! The caller's side of a connection: telemetry sink and the services the engine needs.
 
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rsh_base::{AuthPolicy, BoxFuture, ConnInfo, RejectAll, TlsUpgrader};
@@ -53,6 +55,15 @@ pub trait MyHandler: Send + Sync + 'static {
     fn connection_id(&self, _conn: &ConnInfo) -> Option<u32> {
         None
     }
+    /// Whether the `caching_sha2_password` cache holds `user` (persona `fast_auth: cached`).
+    /// The cache is shared by the connections of one server; the default holds nothing.
+    fn auth_cache_contains(&self, _user: &str) -> bool {
+        false
+    }
+    /// Records a successful full authentication of `user`.
+    fn auth_cache_insert(&self, _user: &str) {}
+    /// Empties the cache (the `flush_auth_cache` effect, `FLUSH PRIVILEGES` on a real server).
+    fn auth_cache_flush(&self) {}
     /// Resolves when the engine should stop. Must be level-triggered.
     fn shutdown_signal(&self) -> BoxFuture<'_, ()>;
 }
@@ -119,7 +130,16 @@ pub struct MyServices {
     sink: Arc<dyn UploadSink>,
     admission: Admission,
     conn_id: Option<u32>,
+    next_id: Option<Arc<AtomicU32>>,
+    auth_cache: Option<Arc<AuthCache>>,
     shutdown: CancellationToken,
+}
+
+/// Accounts that completed a full `caching_sha2_password` authentication, bounded.
+#[derive(Debug)]
+struct AuthCache {
+    users: Mutex<BTreeSet<String>>,
+    capacity: usize,
 }
 
 impl Default for MyServices {
@@ -141,6 +161,8 @@ impl MyServices {
             sink: Arc::new(NullUploadSink),
             admission: Admission::Accept,
             conn_id: None,
+            next_id: None,
+            auth_cache: None,
             shutdown: CancellationToken::new(),
         }
     }
@@ -187,6 +209,23 @@ impl MyServices {
         self
     }
 
+    /// Numbers connections in order from `first` (as a server counts its threads); clones
+    /// of these services share the counter. Overrides [`MyServices::with_connection_id`].
+    pub fn with_sequential_ids(mut self, first: u32) -> Self {
+        self.next_id = Some(Arc::new(AtomicU32::new(first)));
+        self
+    }
+
+    /// Keeps a `caching_sha2_password` authentication cache of at most `capacity` accounts,
+    /// shared by clones of these services (used by personas with `fast_auth: cached`).
+    pub fn with_auth_cache(mut self, capacity: usize) -> Self {
+        self.auth_cache = Some(Arc::new(AuthCache {
+            users: Mutex::new(BTreeSet::new()),
+            capacity,
+        }));
+        self
+    }
+
     /// Uses `token` as the shutdown signal.
     pub fn with_shutdown(mut self, token: CancellationToken) -> Self {
         self.shutdown = token;
@@ -217,7 +256,37 @@ impl MyHandler for MyServices {
         self.admission
     }
     fn connection_id(&self, _conn: &ConnInfo) -> Option<u32> {
-        self.conn_id
+        match &self.next_id {
+            Some(n) => Some(n.fetch_add(1, Ordering::Relaxed)),
+            None => self.conn_id,
+        }
+    }
+    fn auth_cache_contains(&self, user: &str) -> bool {
+        self.auth_cache.as_ref().is_some_and(|c| {
+            c.users
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(user)
+        })
+    }
+    fn auth_cache_insert(&self, user: &str) {
+        if let Some(c) = &self.auth_cache {
+            let mut g = c
+                .users
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if g.len() < c.capacity || g.contains(user) {
+                g.insert(user.to_owned());
+            }
+        }
+    }
+    fn auth_cache_flush(&self) {
+        if let Some(c) = &self.auth_cache {
+            c.users
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
     }
     fn shutdown_signal(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.shutdown.cancelled())

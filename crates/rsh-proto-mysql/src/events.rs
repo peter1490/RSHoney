@@ -128,6 +128,14 @@ pub enum AnomalyKind {
         /// Flags byte.
         flags: u8,
     },
+    /// The handshake response after TLS carries other capability flags than the SSL
+    /// request (the persona says which ones the engine used).
+    TlsCapabilitiesDiffer {
+        /// Flags of the SSL request.
+        ssl_request: u32,
+        /// Flags of the handshake response.
+        response: u32,
+    },
 }
 
 /// Outcome of a TLS upgrade.

@@ -163,6 +163,8 @@ pub enum Effect {
     Commit,
     /// Roll back.
     Rollback,
+    /// Empty the handler's `caching_sha2_password` authentication cache.
+    FlushAuthCache,
 }
 
 /// An error to send.
@@ -386,6 +388,26 @@ pub enum TxKind {
 pub struct SelectVariables {
     /// Column template; the name is the expression as written.
     pub column: ColumnSpec,
+    /// Variables with another column type (numbers, booleans), first match wins.
+    #[serde(default)]
+    pub typed: Vec<TypedVariables>,
+    /// Deprecated variables: each one selected adds a warning.
+    #[serde(default)]
+    pub deprecated: Vec<String>,
+}
+
+/// Variables selected with their own column template.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypedVariables {
+    /// Variable names (lower case).
+    pub variables: Vec<String>,
+    /// Column template; the name is the expression as written.
+    pub column: ColumnSpec,
+    /// Value shown for a stored value (`ON` shown as `1`, `null`: NULL); others are shown
+    /// as stored.
+    #[serde(default)]
+    pub values: BTreeMap<String, Option<String>>,
 }
 
 /// Column layout for `SHOW VARIABLES`.
@@ -396,6 +418,9 @@ pub struct ShowVariables {
     pub name_column: ColumnSpec,
     /// Value column.
     pub value_column: ColumnSpec,
+    /// Extra status bits of the result (for example `no_index_used`, 32).
+    #[serde(default)]
+    pub status_add: u16,
 }
 
 /// One recorded exchange.
@@ -411,7 +436,13 @@ pub struct Exchange {
     #[serde(default)]
     pub when: When,
     /// Results in order.
+    #[serde(default)]
     pub results: Vec<ResultSpec>,
+    /// Not answered here: the statement is a miss (for a twin) even though a later, broader
+    /// rule would match it (for example a query on a table that exists, before a rule that
+    /// answers "table doesn't exist"). `results` must then be empty.
+    #[serde(default)]
+    pub miss: bool,
 }
 
 /// Conditions on the session.
@@ -553,6 +584,8 @@ pub enum EffectSpec {
     Commit,
     /// Roll back.
     Rollback,
+    /// Empty the authentication cache.
+    FlushAuthCache,
 }
 
 /// One recorded result.
@@ -624,7 +657,10 @@ impl Exchanges {
             if !ids.insert(x.id.as_str()) {
                 return Err(derr(&p, format!("duplicate id `{}`", x.id)));
             }
-            if x.results.is_empty() {
+            if x.miss && !x.results.is_empty() {
+                return Err(derr(&p, "an exchange with `miss` has no results"));
+            }
+            if !x.miss && x.results.is_empty() {
                 return Err(derr(&p, "at least one result is required"));
             }
             for (j, r) in x.results.iter().enumerate() {
@@ -688,6 +724,12 @@ impl Exchanges {
         }
         if let Some(sv) = &self.session.select_variables {
             check_column(&sv.column, "session.select_variables.column")?;
+            for (i, t) in sv.typed.iter().enumerate() {
+                check_column(
+                    &t.column,
+                    &format!("session.select_variables.typed[{i}].column"),
+                )?;
+            }
         }
         if let Some(sv) = &self.session.show_variables {
             check_column(&sv.name_column, "session.show_variables.name_column")?;
@@ -787,11 +829,9 @@ fn column_def(c: &ColumnSpec, s: &Subst<'_>, name_override: Option<&str>) -> Col
         schema: s.render(&c.schema),
         table: c.table.clone(),
         org_table: c.org_table.clone(),
-        org_name: if name_override.is_some() {
-            name.clone()
-        } else {
-            c.org_name.clone()
-        },
+        // The reference leaves org_name empty for expressions such as `@@version`, whatever
+        // the alias (captured-mysql-8.4.13, recon-erp): the spec's value is kept.
+        org_name: c.org_name.clone(),
         name,
         charset: c.charset,
         length: c.length,
@@ -1004,6 +1044,7 @@ impl RecordedResponder {
                     EffectSpec::Begin => Effect::Begin,
                     EffectSpec::Commit => Effect::Commit,
                     EffectSpec::Rollback => Effect::Rollback,
+                    EffectSpec::FlushAuthCache => Effect::FlushAuthCache,
                 });
             }
             out.push(res);
@@ -1181,9 +1222,21 @@ impl RecordedResponder {
         };
         let mut names = Vec::new();
         for part in split_commas(body) {
+            let alias = |a: &Token| match a.kind {
+                TokenKind::Word => Some(st.text_of(a).to_owned()),
+                TokenKind::QuotedIdent | TokenKind::String => Some(a.value.clone()),
+                _ => None,
+            };
             match part {
                 [v] if v.kind == TokenKind::Variable && v.value.starts_with("@@") => {
                     names.push((st.text_of(v).to_owned(), v.value.clone()))
+                }
+                [v, kw, a]
+                    if v.kind == TokenKind::Variable
+                        && v.value.starts_with("@@")
+                        && kw.ident_eq("as") =>
+                {
+                    names.push((alias(a)?, v.value.clone()))
                 }
                 _ => return None,
             }
@@ -1213,8 +1266,32 @@ impl RecordedResponder {
                 });
                 return Some(r);
             };
-            cols.push(column_def(&spec.column, &s, Some(&written)));
-            row.push(Cell::Value(v.as_bytes().to_vec()));
+            let lname = name.to_ascii_lowercase();
+            if spec
+                .deprecated
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&lname))
+            {
+                r.warnings = r.warnings.saturating_add(1);
+            }
+            match spec
+                .typed
+                .iter()
+                .find(|t| t.variables.iter().any(|x| x.eq_ignore_ascii_case(&lname)))
+            {
+                Some(t) => {
+                    cols.push(column_def(&t.column, &s, Some(&written)));
+                    row.push(match t.values.get(v) {
+                        Some(None) => Cell::Null,
+                        Some(Some(x)) => Cell::Value(x.as_bytes().to_vec()),
+                        None => Cell::Value(v.as_bytes().to_vec()),
+                    });
+                }
+                None => {
+                    cols.push(column_def(&spec.column, &s, Some(&written)));
+                    row.push(Cell::Value(v.as_bytes().to_vec()));
+                }
+            }
         }
         r.columns = Some(cols);
         r.rows.push(row);
@@ -1249,6 +1326,7 @@ impl RecordedResponder {
             rows: 0,
         };
         let mut r = StatementResult::new("session:show_variables");
+        r.status_add = spec.status_add;
         r.columns = Some(vec![
             column_def(&spec.name_column, &s, None),
             column_def(&spec.value_column, &s, None),
@@ -1282,7 +1360,11 @@ impl QueryResponder for RecordedResponder {
                 continue;
             }
             if when_holds(&x.when, req) {
-                answer = Some(Answer::Results(self.results_for(x, &c.captures, req)));
+                answer = Some(if x.miss {
+                    Answer::Miss
+                } else {
+                    Answer::Results(self.results_for(x, &c.captures, req))
+                });
                 break;
             }
         }

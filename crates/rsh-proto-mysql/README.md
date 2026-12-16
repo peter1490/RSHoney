@@ -26,8 +26,14 @@ pub trait MyHandler: Send + Sync + 'static {
     fn admit(&self, conn: &ConnInfo) -> Admission { Admission::Accept }
     fn connection_id(&self, conn: &ConnInfo) -> Option<u32> { None }
     fn shutdown_signal(&self) -> BoxFuture<'_, ()>;
+    // caching_sha2_password cache (persona `auth.fast_auth: cached`); server-wide in a real
+    // server, so a per-connection handler that keeps the defaults never fast-authenticates.
+    fn auth_cache_contains(&self, user: &str) -> bool { false }
+    fn auth_cache_insert(&self, user: &str) {}
+    fn auth_cache_flush(&self) {}         // effect `flush_auth_cache` (FLUSH PRIVILEGES)
 }
-pub struct MyServices;                        // ready-made handler: new(responder).with_*()
+pub struct MyServices;                        // ready-made handler: new(responder).with_*(),
+                                              // with_sequential_ids(first), with_auth_cache(capacity)
 
 pub trait QueryResponder: Send + Sync {
     fn respond<'a>(&'a self, req: &'a QueryRequest<'a>) -> BoxFuture<'a, Answer>;
@@ -38,8 +44,19 @@ pub struct FallbackResponder; pub struct MissResponder;
 pub trait UploadSink { fn open(..) -> BoxFuture<Result<Box<dyn UploadWriter>, SinkError>>; }
 pub struct MemoryUploadSink; pub struct NullUploadSink;
 pub fn default_classifier() -> Arc<Classifier>;  // heuristics/mysql.yaml
+// Classification { classes, rules, targets, paths }: `paths` holds the file path a statement
+// names (`INTO OUTFILE '/p'` → `/p`, never the selected payload), from the `paths` sequences
+// of the heuristics table.
 pub mod codec; pub mod auth; pub mod sqltok;     // lossless codec, password helpers, tokenizer
+// codec::parse_client_hello_with(p, max_attrs, Some(ssl_request_caps)): read a handshake
+// response with the capability flags of the SSL request.
+// Persona types at the crate root, among them Protocol, TlsResponseCaps, OutOfOrderSeq,
+// Charsets (collation(id), default_of(name), maxlen_of(id)), CollationEntry, CharsetEntry,
+// LinkedVariables, AccountMatch, ChangeUserAuth, MalformedScramble, DatabaseAccess, Diagnostics.
 ```
+
+A statement error marked `fatal` in the persona ends the session after the error is sent
+(`EndReason::FatalError`), as a server does.
 
 `MySummary`: end reason, connection id, user, database, client (`_client_name _client_version`
 or `program_name`), TLS summary, principal, compression, statement / miss / credential /
@@ -66,20 +83,24 @@ Modules shared verbatim with `rsh-proto-postgres`: `sqltok`, `template`, `upload
 | Section | What it controls |
 |---|---|
 | `facts` | Free values for templates (`{fact.x}`) |
-| `greeting` | **Byte layout** of the initial handshake as a list of items (`u8`/`u16`/`u32`/`hex`/`zeros`/`cstr`/`str` templated, `scramble: [from, to]`, computed fields `conn_id`, `caps_low`, `caps_high`, `caps_ext`, `charset`, `status`, `scramble_len_plus_one`, `default_plugin`); capability names; extended capabilities; charset; status; scramble length and byte range with exclusions; connection-id range; admission check before the greeting or after the response; whether pre-handshake errors carry `#SQLSTATE` |
+| `greeting` | **Byte layout** of the initial handshake as a list of items (`u8`/`u16`/`u32`/`hex`/`zeros`/`cstr`/`str` templated, `scramble: [from, to]`, computed fields `conn_id`, `caps_low`, `caps_high`, `caps_ext`, `charset`, `status`, `scramble_len_plus_one`, `default_plugin`); capability names; `advertised_only` (advertised, never negotiated: zstd, optional metadata, multi-factor authentication); extended capabilities; charset; status; scramble length and byte range with exclusions; connection-id range; admission check before the greeting or after the response; whether pre-handshake errors carry `#SQLSTATE` |
 | `tls` | Non-TLS bytes pipelined after the SSL request: `reject` (optional clear-text error) / `discard` / `carry`. TLS is offered only when the handler has an upgrader |
-| `auth` | Plugin named in the greeting; rules (first match on connection type and users → `mysql_native_password`, `caching_sha2_password`, `sha256_password`, `mysql_clear_password`, `reject`, with an error key); switch scramble `same`/`new`; caching_sha2 fast path `never`/`when_verified`; the decoy's RSA key pair (public PEM sent verbatim) |
+| `auth` | Plugin named in the greeting; rules (first match on connection type, users and `account: any/known/unknown` → `mysql_native_password`, `caching_sha2_password`, `sha256_password`, `mysql_clear_password`, `reject`, with an error key and an optional per-rule switch scramble); switch scramble `same`/`new`; caching_sha2 fast path `never`/`when_verified`/`cached` (the handler's cache); error for a client without `PLUGIN_AUTH`; a caching_sha2 token of the wrong length: full authentication or failure; `COM_CHANGE_USER` always switches with a new scramble or only when needed; the decoy's RSA key pair (public PEM sent verbatim) |
 | `compression` | zlib on/off, minimum length to compress, level |
-| `session` | Databases; variables (templated value, read-only, tracked); autocommit; session-tracking switches (schema, state change, system variables); `COM_SET_OPTION` reply (EOF or OK); `COM_STATISTICS` text; parameter column definition sent after a prepare; behaviour of a prepare that misses (`error` / `accept`) |
+| `session` | Databases and per-user `database_access`; variables (templated value, read-only, tracked, stored value per written value, per-variable error for SET and for `= DEFAULT` with exempt users, warnings per SET); autocommit; `implicit_transaction_words`; session-tracking switches (schema, state change, system variables, schema in the login OK); `COM_SET_OPTION` reply (EOF, OK or end packet); `COM_STATISTICS` text (`{uptime}`); parameter column definition sent after a prepare; behaviour of a prepare that misses (`error` / `accept`); `diagnostics.carry` (warning count of non-statement commands) |
 | `limits` | Payload size and oversized action, attributes kept, statements per query, tokens, prepared statements, parameters, upload cap, total input, event text size, auth rounds |
-| `timeouts` | Connect, wait, interactive (each with optional error), session |
+| `timeouts` | Connect, wait, interactive (each with optional error and an optional session variable that overrides it), session |
+| `protocol` | Sequence number of the out-of-order error; refusal of pre-4.1 responses; command byte → error key; error for an empty packet and for a command byte without a body; `COM_INIT_DB` name cut at NUL; capability flags used for the response after TLS (`response` / `ssl_request`) |
+| `charsets` | Collation table (id, character set, name) and character sets (default collation, bytes per character); character sets a client may not name (error key, `{value}`, sent instead of authentication); variables a client collation (handshake byte, `COM_CHANGE_USER`) sets to its character set and to its collation; the results variable whose character set converts string-column metadata (number → results collation, length → characters × bytes per character); linked variables (`character_set_connection` → `collation_connection`). Empty: no change (the earlier behaviour) |
 | `pacing` | Delay before the login OK, after a failure, per query (range) |
 | `clock` | UTC offset for `{now:…}` |
-| `errors` | Every error: code, SQLSTATE, templated message, or `raw_hex` (an ERR packet only), `fatal`. Required keys are `REQUIRED_ERRORS`; optional keys used when present: `malformed_packet`, `packets_out_of_order`, `public_key_unavailable`, `shutdown`, timeout keys. Placeholders: `user`, `host`, `database`, `using_password`, `name`, `command`, `statement`, `count`, `expected`, `max`, `plugin`, `value`, `query`, `now`, `now_unix`, `conn_id` |
+| `errors` | Every error: code, SQLSTATE, templated message, or `raw_hex` (an ERR packet only), `fatal`. Required keys are `REQUIRED_ERRORS`; optional keys used when present: `malformed_packet`, `packets_out_of_order`, `public_key_unavailable`, `shutdown`, timeout keys. Placeholders: `user`, `host`, `database`, `using_password`, `name`, `command`, `statement`, `count`, `expected`, `max`, `plugin`, `value`, `query`, `now`, `now_unix`, `conn_id`, `uptime` |
 
 Validation refuses capabilities the engine does not implement (zstd, optional metadata,
-multi-factor authentication), `compress` without zlib, a missing `protocol_41`, unknown error
-keys and placeholders, an unparsable key pair, and inconsistent ranges and limits.
+multi-factor authentication) unless they are listed in `advertised_only`, `compress` without
+zlib, a missing `protocol_41`, unknown error keys and placeholders, an unparsable key pair,
+and inconsistent ranges and limits. Every field added for the captured persona has a default
+that keeps the earlier behaviour.
 
 ## Descriptor (`rsh-mysql-exchanges/1`)
 
@@ -90,10 +111,13 @@ prepare sees the description), `results[]`: `columns` (catalog, schema, table, o
 templated name, org_name, charset, length, type name, flags, decimals) with `rows` (text,
 `null`, `{hex}`, `{template}`), or `ok` (affected rows, last insert id, templated info), or
 `error` (persona key with variables, or inline code/state/message); `warnings`, `status_add`,
-`effects` (`use`, `set`, `begin`, `commit`, `rollback`). `max_rows` (default 10 000).
+`effects` (`use`, `set`, `begin`, `commit`, `rollback`, `flush_auth_cache`); or `miss: true`
+without results: the statement is handed over (a miss, for a twin) even when a broader rule
+below would answer it (tables that exist on the reference). `max_rows` (default 10 000).
 `session` (optional): transaction verbs, `set` and `use_database` handled by the engine
-(default on), `select_variables` (`SELECT @@x [LIMIT n]`) and `show_variables` (`SHOW
-[SESSION] VARIABLES [LIKE 'p']`) column definitions. Substitutions: `conn.id`, `conn.peer_ip`,
+(default on), `select_variables` (`SELECT @@x [AS alias], … [LIMIT n]`, with `typed` column
+groups and value maps per variable, and `deprecated` variables that add a warning) and
+`show_variables` (`SHOW [SESSION] VARIABLES [LIKE 'p']`, `status_add`) column definitions. Substitutions: `conn.id`, `conn.peer_ip`,
 `conn.peer_port`, `session.user`, `session.database`, `var.*`, `uservar.*`, `fact.*`,
 `now:<format>`, `now_unix`, `match.N`, `param.N`, `rows`. Precedence: exact → normalised →
 literals → prefix → pattern; a multi-statement query is first offered whole (exact rules
@@ -115,6 +139,104 @@ matching rule names; a client without `PLUGIN_AUTH` cannot be switched and is re
 
 ## What is verified against real software, and what is not
 
+### Captured persona: MySQL 8.4.13 LTS (`tests/fixtures/captured-mysql-8.4.13/`)
+
+Persona, recorded exchanges, scenarios and the reference's normalised answers, all read from
+the Golden Lab reference `mysql-8.4.13` (official image
+`mysql:8.4.13@sha256:32e5836c…`, captured 2026-12-16). `PROVENANCE.md` there gives the
+commands and, field by field, the capture each value comes from; the values that are assumed
+are listed there and marked in the YAML.
+
+**Offline regression** (`tests/captured_mysql_8_4.rs`, plain `cargo test`, no Docker, no lab):
+62 scenarios of real client actions (`scenarios.yaml`: logins over TLS and RSA, wrong
+passwords, unknown users, every plugin, repeated failures, client-status, recon and connector
+statements, scanner and attacker statements as root and as an ordinary account, every
+command byte 0x00–0x21, prepared statements, `COM_CHANGE_USER`, out-of-sequence, empty and
+oversized packets, idle timeout, the 648 variables read and set, client collations and
+`SET NAMES`) are replayed against the engine and compared **byte for byte** with what the
+reference sent (`expected.yaml`, 280 KB), after masking only what varies on the reference
+itself: scramble, connection id, RSA key, `COM_STATISTICS` counters, `server_uuid`,
+`pseudo_thread_id`, `statement_id`, `timestamp`. Result: **61 identical, 1 known difference**
+(below); the scramble class (20 bytes in 1..=127, never `$`) and consecutive connection ids
+are asserted too. `reset-cache` runs first to empty the reference's authentication cache and
+is not compared (its answer depends on earlier connections).
+
+Reproduce against the reference (`lab/up.sh mysql-8.4.13`):
+`RSH_MYSQL_LAB_TARGET=127.0.0.1:18150 cargo test --test captured_mysql_8_4 -- --nocapture`
+(the same comparison, live: 61 identical + the known difference on 2026-12-16); re-record
+with `examples/lab_scenarios --expected` (PROVENANCE.md has every command).
+
+**Differential gate** (`rsh-lab`, corpus `lab/corpus/mysql`, 50 probes; the engine served by
+`examples/lab_candidate` (release build) behind a socat gateway container, so both sides are
+reached from the lab the same way; 2026-12-16):
+
+| Analysis of the reference | Byte-identical | Different, with cause | Score |
+|---|---|---|---|
+| first bring-up (5 reps) | **48/50** | `auth-root-pubkey`: the RSA public key is the installation's (the reference generates its own at first start); `auth-native-plugin`: one run of 250 got no byte and no close in 20 s after a 0.3 ms connect — the gateway path stalled (the engine greets at once and closes at 10 s; seen once before on another probe) | 89.6, FAIL |
+| both bring-ups pooled | 1/50 | the same two, and 47 probes on the connection id only: the analysis classes the server's connection counter as a random byte, and the two bring-ups give it more entropy than one run of the engine | 33.7, FAIL |
+
+Tools: `nmap -sV` (`rsh-lab tools --tool nmap-sv`) gives the same verdict, `MySQL 8.4.13`,
+1/1. Timing fails (8 of 40 route classes pass the KS test): the engine runs on the host, one
+virtual-machine crossing further than the reference container, and the nmap probes time the
+connection path (about 2 ms against 0.8 ms); this is the deployment, not the engine, and is
+not closed here. The engine must be restarted before a capture (`with_sequential_ids` starts
+at 9, like a fresh server): a counter past 255 changes the second byte of the connection id,
+which the analysis treats as fixed.
+
+```sh
+lab/out/bin/rsh-lab analyze <first-bring-up capture> --out analysis-1.json
+lab/out/bin/rsh-lab capture --corpus lab/corpus/mysql --target <candidate target.yaml> --reps 5 --label candidate
+lab/out/bin/rsh-lab diff --analysis analysis-1.json --candidate-captures <candidate capture> \
+    --corpus lab/corpus/mysql --json diff.json --report diff.md
+lab/out/bin/rsh-lab tools --tool nmap-sv --reference lab/refs/mysql-8.4.13/a/target.yaml \
+    --candidate <candidate target.yaml> --service mysql --scheme mysql --out tools.json
+lab/out/bin/rsh-lab score --diff diff.json --tools tools.json --out score.json --report score.md
+```
+
+**Real clients** (`real_client.py`, Oracle's `mysql` and `mysqladmin` 8.4.13 from the
+reference's own image, one container at a time, same 19 actions against both, stdout, stderr
+and exit status compared after masking the connection id, port, uptime and counters):
+**18/19 identical** on 2026-12-16 — root and erp_app over TLS (full auth, `FLUSH PRIVILEGES`),
+plain with and without `--get-server-public-key`, the cached fast path, `status` (`\s`, with
+the client's latin1 handshake), the recon one-liner (`@@version`, `SHOW DATABASES`,
+`DATABASE(), USER(), CURRENT_USER()`, `SHOW GRANTS`), wrong password, unknown user, empty root
+password, unknown and forbidden database, the attacker statements as erp_app and as root,
+`LOAD DATA LOCAL INFILE` with `--local-infile=1`, `--default-auth` native and sha256,
+`mysqladmin version status ping`. Not identical: `erp-table` (`SELECT COUNT(*) FROM customers`, a twin's).
+Reproduce: `python3 tests/fixtures/captured-mysql-8.4.13/real_client.py <ref host:port>
+<engine host:port> <out.json>` with the engine served by `examples/lab_candidate`.
+`nmap -sV` gives the same verdict (`MySQL 8.4.13`) for both; `nmap -sV -sC` output is identical
+but for the TLS certificate (the deployment's) and the order of the capability list, which
+varies from run to run on the reference too.
+
+**Statements, by how they are answered** (captured persona):
+
+| How | Statements |
+|---|---|
+| Exactly (bytes of the named scenario) | `SELECT @@x [, @@y …] [AS a] [LIMIT n]` for all 648 variables (column type per variable, `variables-select-sweep`); `SHOW [SESSION] VARIABLES [LIKE]` (`show-variables-erp`); `SET [SESSION] x = …` and `= DEFAULT` for every variable, with the per-variable error, warning and tracking (`variables-set-sweep`); `SET NAMES … COLLATE …`, `SET autocommit`, `SET character_set_results = NULL`, `USE` (`session-state-erp`); `SELECT VERSION()`, `DATABASE()`, `USER()`, `CURRENT_USER()`, `select DATABASE(), USER() limit 1` (the client's `status`), `SELECT DATABASE(), USER(), CURRENT_USER()` (`recon-combined-*`), `SELECT 1`, `SELECT 2`, `SELECT @@version_comment, 1`, `SHOW WARNINGS`, `SHOW DATABASES`, `SHOW GRANTS` (root, erp_app), `SELECT user, host FROM mysql.user` and `FLUSH PRIVILEGES` (root), `SELECT LOAD_FILE('/etc/passwd')`, `SET GLOBAL general_log = 'ON'/'OFF'` (root), `BEGIN`/`COMMIT`/`ROLLBACK`, `COM_FIELD_LIST customers`, prepared `SELECT ?` and `SELECT @@version`, every `COM_*` byte; the client collation of the handshake and of `COM_CHANGE_USER` (all 256 handshake bytes swept; ucs2/utf16/utf16le/utf32 refused with 1231) and `SET NAMES`/`SET character_set_*`, with result metadata in the session's character set (`charset-*`) |
+| By heuristic (a captured answer generalised by a pattern to other literals) | `… INTO OUTFILE/DUMPFILE` (root 1290 `--secure-file-priv`; erp_app 1227 FILE), `LOAD_FILE` of other paths (NULL), `LOAD DATA INFILE` (root 1290; erp_app 1045), `LOAD DATA LOCAL INFILE` (3948, never a file request), `CREATE FUNCTION … SONAME` (root 1126 with `@@plugin_dir`; erp_app 1044), `INSTALL PLUGIN` (root 1126; erp_app 1142), `SET GLOBAL general_log_file` (root 1231), `SET GLOBAL` by erp_app (1227), `SELECT … FROM mysql.x` by erp_app (1142), `SELECT … FROM <unknown table>` (1146), `COM_FIELD_LIST` of tables that do not exist (1146), a variable set to a value other than `DEFAULT` (the error found for `DEFAULT`) |
+| Not covered (a miss: a twin answers; without one the persona's 1064 syntax error, which a real server would not send for a valid statement) | anything on table contents (`customers`, `orders`: rule `existing-tables`), `information_schema`/`performance_schema`/`sys` queries, `SHOW TABLES`/`SHOW CREATE …`/`SHOW STATUS`/`SHOW PROCESSLIST`, other combinations of functions in one select list, other functions (`NOW()`, …), DML, DDL, user and privilege management, stored programs |
+
+**Known and assumed differences** (captured persona):
+- `existing-table-erp`: `SELECT COUNT(*) FROM customers` is a miss by design (the twin's).
+- LOAD DATA LOCAL INFILE: the engine never sends the local-infile request (0xFB). The
+  reference does not either (its `local_infile` is OFF: 3948), so the bytes agree; on a server
+  with `local_infile` ON they would not, and the engine still never asks for a file.
+- The RSA key pair, `server_uuid` and the TLS certificate are the deployment's, not the
+  reference's (see PROVENANCE.md).
+- Character sets: row values are not converted (the persona's values are ASCII);
+  `SET NAMES x COLLATE y` sets `collation_connection` to x's default collation;
+  after `SET character_set_results = NULL` metadata stays as written for utf8mb4 (the server
+  would send each column's own character set).
+- Assumed, not captured: early data after the SSL request, the compressed protocol, packets
+  above `max_allowed_packet` (closed), `COM_STATISTICS` counters (a snapshot), which
+  statements open an implicit transaction (words that name a table), root's exemption from the
+  1227 checks for SET SESSION, a SET value other than DEFAULT getting the DEFAULT error.
+- zstd compression, optional result-set metadata and multi-factor authentication are
+  advertised (as the reference does) but not negotiated.
+
+### Illustrative personas and interoperability
+
 Verified (tests in this crate):
 - **`mysql_async` 0.37.1** (pure Rust, TCP on port 0): caching_sha2 fast path, caching_sha2
   full authentication with RSA key retrieval, native with EOF packets, clear-text plugin over
@@ -128,24 +250,27 @@ Verified (tests in this crate):
   never sends the file), wrong password.
 - Native and caching_sha2 tokens against independent computations (Python `hashlib`).
 
-**Not verified**: Oracle's `mysql` client (no image locally; run the CLI test with
-`RSH_MYSQL_CLI_IMAGE=mysql:8.4 RSH_MYSQL_CLI_BIN=mysql`). Every persona value, greeting
-layout, capability set, error code and text, variable and catalogue answer in
-`tests/fixtures/` is invented (`illustrative-*`, marked UNVERIFIED). No product profile is
-shipped. The heuristics table is a heuristic, not a product profile. Behaviours chosen without
-a reference capture: the OK info string is written only when non-empty or with session state;
-no session-tracking data in the login OK; metadata EOF carries the result's status; SET
-values are stored verbatim (autocommit parsed as a boolean) and `GLOBAL` is treated as
-session; `autocommit=0` opens an implicit transaction; the switch to mysql_clear_password
-carries no data; unsolicited timeout and shutdown errors use sequence 0; `COM_FIELD_LIST`
-defaults come from the first recorded row; `COM_PROCESS_INFO`/`COM_PROCESS_KILL` are answered
-as `SHOW PROCESSLIST`/`KILL n` statements; a failed `COM_CHANGE_USER` closes the connection;
-the compressed sequence follows the client's; the attacker's workstation is the
-`program_name` attribute and the domain is the database.
+The `illustrative-*` fixtures are invented (marked UNVERIFIED) and only exercise the engine.
+Behaviours of the engine chosen without a reference capture and not overridden by persona
+data: the OK info string is written only when non-empty or with session state; `GLOBAL` is
+treated as session (unless an exchange or `set_error` says otherwise); the switch to
+mysql_clear_password carries no data; `COM_FIELD_LIST` defaults come from the first recorded
+row; `COM_PROCESS_INFO`/`COM_PROCESS_KILL` are answered as `SHOW PROCESSLIST`/`KILL n`
+statements (the captured persona refuses them by command byte instead); a failed
+`COM_CHANGE_USER` closes the connection; the compressed sequence follows the client's; the
+attacker's workstation is the `program_name` attribute and the domain is the database.
+
+Protocol corrections made against the capture (they apply to every persona): `COM_STATISTICS`
+is 0x09 (was 0x08, which is `COM_SHUTDOWN`); one session-tracking entry per changed system
+variable; the metadata EOF of a result followed by another carries `MORE_RESULTS_EXISTS`;
+`org_name` of a `SELECT @@x` column is empty; with query attributes, `COM_STMT_EXECUTE`
+carries the parameter count whenever the statement has placeholders; `COM_STMT_FETCH` of an
+unknown statement answers `unknown_statement` (`mysql_stmt_fetch`) before the cursor check; a
+fatal statement error ends the session.
 
 ## Known gaps
 
-Server-side cursors (`COM_STMT_FETCH` answers `cursor_unsupported`), zstd compression,
+Server-side cursors (`COM_STMT_FETCH` on a prepared statement answers `cursor_unsupported`), zstd compression,
 optional result-set metadata, multi-factor authentication, MariaDB extensions (ed25519 and
 parsec plugins, `COM_STMT_BULK_EXECUTE`, metadata caching; extended capabilities are a greeting
 field only), replication commands (unknown command), X Protocol, socket/PAM/LDAP/Kerberos
@@ -154,8 +279,12 @@ user variables are not session-tracked.
 
 ## Tests
 
-`cargo test` (unit, handshake, auth, query, tls, limits, descriptors, robustness proptests,
-mysql_async interop, CLI interop). The CLI test skips without Docker or the image; build the
-image once with `docker build -t rsh-proto-mysql-cli:1 crates/rsh-proto-mysql/tests/docker`.
+`cargo test` (unit, handshake, auth, query, tls, limits, descriptors, classify_paths,
+charsets, robustness proptests including the captured persona, the captured-persona replay,
+mysql_async interop, CLI interop). The captured replay needs nothing; its live variant runs
+only with `RSH_MYSQL_LAB_TARGET`. The CLI test uses the MariaDB client's flags and skips
+without Docker or the image; build the image once with
+`docker build -t rsh-proto-mysql-cli:1 crates/rsh-proto-mysql/tests/docker`. Oracle's own
+client is compared by `real_client.py` (above), not by this test.
 Containers are named `rsh-proto-mysql-cli-<pid>-<n>`, run with `--rm --memory 512m`, one at a
 time; the tests never need the internet.

@@ -16,8 +16,8 @@ use crate::auth::{caching_sha2_response, ct_eq, native_crackable, native_respons
 use crate::classify::{Classification, truncate_str};
 use crate::codec::{
     BinParam, ChangeUser, ClientHello, CodecError, ColumnDef, Command, HandshakeResponse,
-    MAX_PACKET_PAYLOAD, caps, column_flags, enc, parse_client_hello, parse_command, parse_execute,
-    put_lenenc, put_lenenc_bytes, status, text_to_binary,
+    MAX_PACKET_PAYLOAD, caps, column_flags, enc, parse_client_hello_with, parse_command,
+    parse_execute, put_lenenc, put_lenenc_bytes, status, text_to_binary,
 };
 use crate::events::{
     AnomalyKind, Attribute, EndReason, FileRequestKind, MyEvent, MyEventKind, PasswordPath,
@@ -26,8 +26,9 @@ use crate::events::{
 use crate::handler::{Admission, MyHandler};
 use crate::io::PrefixedIo;
 use crate::persona::{
-    AdmissionPoint, ConnType, EarlyData, FastAuth, Field, Item, LimitAction, MyPersona, Plugin,
-    PrepareMiss, SetOptionReply, SwitchScramble,
+    AccountMatch, AdmissionPoint, ChangeUserAuth, ConnType, EarlyData, FastAuth, Field, Item,
+    LimitAction, MalformedScramble, MyPersona, OutOfOrderSeq, Plugin, PrepareMiss, SetOptionReply,
+    SwitchScramble, TlsResponseCaps,
 };
 use crate::responder::{
     Answer, Cell, Effect, ErrorOut, PreparedInfo, QueryPath, QueryRequest, SessionState, Statement,
@@ -97,7 +98,8 @@ enum ReadOutcome {
 
 #[derive(Default)]
 struct Track {
-    variables: Vec<u8>,
+    /// One entry per variable, in the order they changed.
+    variables: Vec<(String, String)>,
     schema: Option<String>,
     state: bool,
 }
@@ -121,6 +123,10 @@ pub(crate) struct Session {
     stats: Stats,
     state: SessionState,
     initial_vars: BTreeMap<String, (String, String)>,
+    /// Collation number and bytes per character results are sent in, and the default the
+    /// persona's columns are written for (`None`: no conversion).
+    results: Option<(u16, u32)>,
+    default_results: Option<(u16, u32)>,
     server_caps: u32,
     client_caps: u32,
     caps: u32,
@@ -137,6 +143,13 @@ pub(crate) struct Session {
     rsa: Option<(rsa::PrivateKey, rsa::PublicKey)>,
     logged_in: bool,
     track: Track,
+    /// Conditions in the diagnostics area (see `persona.session.diagnostics`).
+    diag: u16,
+    /// A fatal error was sent in the command phase: end after flushing.
+    pending_end: Option<String>,
+    /// The statement being answered names tables (with autocommit off it opens a
+    /// transaction).
+    touches_tables: bool,
 }
 
 fn lossy(b: &[u8]) -> String {
@@ -174,6 +187,14 @@ fn parse_bool(v: &str) -> Option<bool> {
         "0" | "off" | "false" => Some(false),
         _ => None,
     }
+}
+
+fn global_of(e: &Effect) -> bool {
+    matches!(e, Effect::SetVariable { global: true, .. })
+}
+
+fn default_of(e: &Effect) -> bool {
+    matches!(e, Effect::SetVariable { value: None, .. })
 }
 
 fn secret_of(pw: Vec<u8>) -> CapturedSecret {
@@ -248,6 +269,8 @@ impl Session {
             stats: Stats::default(),
             state: SessionState::default(),
             initial_vars: BTreeMap::new(),
+            results: None,
+            default_results: None,
             server_caps: 0,
             client_caps: 0,
             caps: 0,
@@ -264,6 +287,9 @@ impl Session {
             rsa,
             logged_in: false,
             track: Track::default(),
+            diag: 0,
+            pending_end: None,
+            touches_tables: true,
         }
     }
 
@@ -404,11 +430,19 @@ impl Session {
             Wait::Auth => (self.auth_deadline, "connect"),
             Wait::Command => {
                 let t = &self.persona.timeouts;
+                let ms = |x: &crate::persona::Timeout| {
+                    x.variable
+                        .as_deref()
+                        .and_then(|v| self.state.variable(v))
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .filter(|secs| *secs > 0)
+                        .map_or(x.ms, |secs| secs.saturating_mul(1000))
+                };
                 match (&t.interactive, self.interactive) {
                     (Some(i), true) => {
-                        (Instant::now() + Duration::from_millis(i.ms), "interactive")
+                        (Instant::now() + Duration::from_millis(ms(i)), "interactive")
                     }
-                    _ => (Instant::now() + Duration::from_millis(t.wait.ms), "wait"),
+                    _ => (Instant::now() + Duration::from_millis(ms(&t.wait)), "wait"),
                 }
             }
         };
@@ -573,7 +607,9 @@ impl Session {
                     got,
                 });
                 if self.persona.errors.contains_key("packets_out_of_order") {
-                    self.seq = got.wrapping_add(1);
+                    if self.persona.protocol.out_of_order_seq == OutOfOrderSeq::AfterReceived {
+                        self.seq = got.wrapping_add(1);
+                    }
                     self.put_error("packets_out_of_order", &[]);
                     let _ = self.flush().await;
                     return Err(EndReason::FatalError {
@@ -629,6 +665,17 @@ impl Session {
                     .unwrap_or(0)
                     .to_string(),
             ),
+            // Seconds since the persona's `boot_unix` fact.
+            "uptime" => {
+                let boot: u64 = self.persona.facts.get("boot_unix")?.trim().parse().ok()?;
+                let now = self
+                    .env
+                    .now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                Some(now.saturating_sub(boot).to_string())
+            }
             _ => {
                 if let Some(f) = name.strip_prefix("fact.") {
                     return self.persona.facts.get(f).cloned();
@@ -682,6 +729,12 @@ impl Session {
             let p = enc::err(spec.code, &spec.state, msg.as_bytes(), self.protocol41());
             self.put(&p);
         }
+        if self.logged_in {
+            self.diag = self.diag.saturating_add(1);
+            if spec.fatal && self.pending_end.is_none() {
+                self.pending_end = Some(key.to_owned());
+            }
+        }
         spec.fatal
     }
 
@@ -708,6 +761,9 @@ impl Session {
             } => {
                 let p = enc::err(*code, state, message.as_bytes(), self.protocol41());
                 self.put(&p);
+                if self.logged_in {
+                    self.diag = self.diag.saturating_add(1);
+                }
                 false
             }
             ErrorOut::Persona { key, vars } => {
@@ -735,8 +791,11 @@ impl Session {
             return None;
         }
         let mut out = Vec::new();
-        if !t.variables.is_empty() {
-            enc::track_entry(&mut out, TRACK_SYSTEM_VARIABLES, &t.variables);
+        for (name, value) in &t.variables {
+            let mut d = Vec::new();
+            put_lenenc_bytes(&mut d, name.as_bytes());
+            put_lenenc_bytes(&mut d, value.as_bytes());
+            enc::track_entry(&mut out, TRACK_SYSTEM_VARIABLES, &d);
         }
         if let Some(s) = t.schema {
             let mut d = Vec::new();
@@ -779,6 +838,22 @@ impl Session {
     fn put_ok(&mut self) {
         let track = self.take_track();
         self.put_ok_full(0x00, (0, 0, b""), 0, 0, track);
+    }
+
+    /// Warning count of the answer to a command that is not a statement.
+    fn carried_warnings(&self) -> u16 {
+        if self.persona.session.diagnostics.carry {
+            self.diag
+        } else {
+            0
+        }
+    }
+
+    /// OK for a command that is not a statement (ping, `COM_INIT_DB`).
+    fn put_command_ok(&mut self) {
+        let track = self.take_track();
+        let w = self.carried_warnings();
+        self.put_ok_full(0x00, (0, 0, b""), 0, w, track);
     }
 
     fn put_eof(&mut self, warnings: u16, extra: u16) {
@@ -918,9 +993,14 @@ impl Session {
             capabilities: server_caps,
             scramble: self.scramble.clone(),
         });
+        let mut ssl_caps = None;
         loop {
             let p = self.read_packet(Wait::Auth).await?;
-            match parse_client_hello(&p, persona.limits.max_attrs) {
+            let forced = match persona.protocol.tls_response_caps {
+                TlsResponseCaps::SslRequest => ssl_caps,
+                TlsResponseCaps::Response => None,
+            };
+            match parse_client_hello_with(&p, persona.limits.max_attrs, forced) {
                 Err(e) => {
                     self.anomaly(AnomalyKind::Malformed {
                         phase: "handshake".into(),
@@ -946,6 +1026,7 @@ impl Session {
                     });
                     self.client_caps = c;
                     self.hello_seen = true;
+                    ssl_caps = Some(c);
                     if !offered {
                         self.anomaly(AnomalyKind::SslNotOffered);
                         return Err(self.fail("handshake_error", &[]).await);
@@ -983,7 +1064,18 @@ impl Session {
                     }
                     self.upgrade(carry).await?;
                 }
-                Ok(ClientHello::Response(h)) => return self.login(h, &p).await,
+                Ok(ClientHello::Response(h)) => {
+                    if let (Some(ssl), Some(b)) = (ssl_caps, p.get(..4)) {
+                        let response = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        if response != ssl {
+                            self.anomaly(AnomalyKind::TlsCapabilitiesDiffer {
+                                ssl_request: ssl,
+                                response,
+                            });
+                        }
+                    }
+                    return self.login(h, &p).await;
+                }
             }
         }
     }
@@ -1055,7 +1147,7 @@ impl Session {
         let persona = self.persona.clone();
         self.client_caps = h.caps;
         self.hello_seen = true;
-        self.caps = h.caps & self.server_caps;
+        self.caps = h.caps & self.server_caps & !persona.advertised_only();
         self.set_attrs(&h.attrs);
         self.state.user = cut(&h.user, MAX_IDENTIFIER);
         self.state.database = h
@@ -1086,21 +1178,37 @@ impl Session {
             trailing: h.trailing,
             raw: self.truncate(raw),
         });
+        if persona.protocol.require_protocol_41 && h.caps & caps::PROTOCOL_41 == 0 {
+            self.anomaly(AnomalyKind::Malformed {
+                phase: "handshake".into(),
+                error: CodecError::InvalidFormat,
+            });
+            return Err(self.fail("handshake_error", &[]).await);
+        }
         if persona.greeting.admission == AdmissionPoint::AfterResponse
             && self.handler.admit(&self.conn) == Admission::TooManyConnections
         {
             return Err(self.fail("too_many_connections", &[]).await);
         }
+        if let Some((key, charset)) = self.refused_collation(u16::from(h.charset)) {
+            return Err(self.fail(&key, &[("value", charset)]).await);
+        }
         let client_plugin = h.plugin.as_deref().map(lossy);
-        let Some(principal) = self.authenticate(client_plugin, h.auth).await? else {
+        let Some(principal) = self.authenticate(client_plugin, h.auth, false).await? else {
             return Err(EndReason::AuthFailed);
         };
         if let Some(db) = self.state.database.clone()
-            && !persona.session.databases.contains(&db)
+            && let Some(key) = self.database_refusal(&db)
         {
-            return Err(self.fail("unknown_database", &[("database", db)]).await);
+            return Err(self.fail(key, &[("database", db)]).await);
         }
         self.init_session();
+        self.apply_client_collation(u16::from(h.charset));
+        if persona.session.track.login_schema
+            && let Some(db) = self.state.database.clone()
+        {
+            self.track.schema = Some(db);
+        }
         self.state.principal = Some(principal.clone());
         Self::sleep_ms(persona.pacing.auth_ok_ms).await;
         self.put_ok();
@@ -1119,6 +1227,82 @@ impl Session {
         Ok(())
     }
 
+    /// Error key refusing `db` to the current user, if any.
+    fn database_refusal(&self, db: &str) -> Option<&'static str> {
+        let s = &self.persona.session;
+        if db.is_empty() && self.persona.errors.contains_key("no_database") {
+            return Some("no_database");
+        }
+        let denied = s
+            .database_access
+            .iter()
+            .find(|a| a.users.contains(&self.state.user))
+            .is_some_and(|a| !a.databases.iter().any(|d| d == db));
+        if denied {
+            return Some("database_access_denied");
+        }
+        (!s.databases.iter().any(|d| d == db)).then_some("unknown_database")
+    }
+
+    /// Error key and character set name refusing the client collation `id`, if any.
+    fn refused_collation(&self, id: u16) -> Option<(String, String)> {
+        let cs = &self.persona.charsets;
+        let c = cs.collation(id)?;
+        let key = cs.refused_client.get(&c.charset)?;
+        Some((key.clone(), c.charset.clone()))
+    }
+
+    /// Character-set variables and result character set for the client collation `id`
+    /// (handshake, `COM_CHANGE_USER`); an unknown number keeps the defaults.
+    fn apply_client_collation(&mut self, id: u16) {
+        let persona = self.persona.clone();
+        let cs = &persona.charsets;
+        let Some(c) = cs.collation(id) else {
+            return;
+        };
+        for v in &cs.client_charset_variables {
+            self.set_variable_quietly(v, &c.charset);
+        }
+        for v in &cs.client_collation_variables {
+            self.set_variable_quietly(v, &c.name);
+        }
+        if cs.results_variable.is_some()
+            && let Some(m) = cs.maxlen_of(id)
+        {
+            self.results = Some((id, m));
+        }
+    }
+
+    /// Sets a session variable without effects, tracking or events.
+    fn set_variable_quietly(&mut self, name: &str, value: &str) {
+        if let Some(v) = self.persona.variable(name) {
+            self.state.variables.insert(
+                v.name.to_ascii_lowercase(),
+                (v.name.clone(), value.to_owned()),
+            );
+        }
+    }
+
+    /// A column definition as sent in the session's result character set: a string column
+    /// written for the default results collation takes the current one, its length
+    /// recomputed from characters (`Charsets`).
+    fn column_bytes(&self, c: &ColumnDef) -> Vec<u8> {
+        if let (Some(cur), Some(def)) = (self.results, self.default_results)
+            && cur != def
+            && c.charset == def.0
+        {
+            let mut x = c.clone();
+            x.charset = cur.0;
+            if c.length != u32::MAX {
+                let chars = u64::from(c.length / def.1.max(1));
+                x.length =
+                    u32::try_from(chars.saturating_mul(u64::from(cur.1))).unwrap_or(u32::MAX);
+            }
+            return enc::column(&x, None);
+        }
+        enc::column(c, None)
+    }
+
     /// Variables, autocommit and transaction back to the persona's initial state.
     fn init_session(&mut self) {
         let persona = self.persona.clone();
@@ -1127,6 +1311,13 @@ impl Session {
             let val = v.value.render(&|n, a| self.var(n, a, &[]));
             m.insert(v.name.to_ascii_lowercase(), (v.name.clone(), val));
         }
+        self.default_results = persona
+            .charsets
+            .results_variable
+            .as_deref()
+            .and_then(|r| m.get(&r.to_ascii_lowercase()))
+            .and_then(|(_, v)| persona.charsets.default_of(v));
+        self.results = self.default_results;
         self.state.variables = m.clone();
         self.initial_vars = m;
         self.state.user_variables.clear();
@@ -1268,28 +1459,46 @@ impl Session {
         &mut self,
         client_plugin: Option<String>,
         data: Vec<u8>,
+        force_switch: bool,
     ) -> Flow<Option<String>> {
         let persona = self.persona.clone();
         let tls = self.conn.tls.is_some();
         let user = self.state.user.clone();
+        let known = self.known_password().is_some();
         let rule = persona.auth.rules.iter().enumerate().find(|(_, r)| {
             let conn_ok = match r.connection {
                 ConnType::Any => true,
                 ConnType::Tls => tls,
                 ConnType::Plain => !tls,
             };
-            conn_ok && r.users.as_ref().is_none_or(|u| u.contains(&user))
+            let account_ok = match r.account {
+                AccountMatch::Any => true,
+                AccountMatch::Known => known,
+                AccountMatch::Unknown => !known,
+            };
+            conn_ok && account_ok && r.users.as_ref().is_none_or(|u| u.contains(&user))
         });
-        let (idx, plugin, fail_key) = match rule {
+        let (idx, plugin, fail_key, switch_scramble) = match rule {
             Some((i, r)) => (
                 Some(i),
                 r.plugin,
                 r.error.clone().unwrap_or_else(|| "access_denied".into()),
+                r.switch_scramble.unwrap_or(persona.auth.switch_scramble),
             ),
-            None => (None, Plugin::Reject, "access_denied".to_owned()),
+            None => (
+                None,
+                Plugin::Reject,
+                "access_denied".to_owned(),
+                persona.auth.switch_scramble,
+            ),
+        };
+        let switch_scramble = if force_switch {
+            SwitchScramble::New
+        } else {
+            switch_scramble
         };
         let can_switch = self.client_caps & caps::PLUGIN_AUTH != 0;
-        let mismatch = client_plugin.as_deref() != Some(plugin.name());
+        let mismatch = force_switch || client_plugin.as_deref() != Some(plugin.name());
         self.emit(MyEventKind::AuthPlugin {
             plugin,
             rule: idx,
@@ -1300,12 +1509,20 @@ impl Session {
             if !data.is_empty() || plugin == Plugin::Reject || !can_switch {
                 self.capture_initial(client_plugin.as_deref(), &data);
             }
-            if plugin == Plugin::Reject || !can_switch {
+            if plugin == Plugin::Reject {
                 return self.auth_fail(&fail_key, !data.is_empty()).await;
+            }
+            if !can_switch {
+                let key = persona
+                    .auth
+                    .no_plugin_auth_error
+                    .clone()
+                    .unwrap_or(fail_key);
+                return self.auth_fail(&key, !data.is_empty()).await;
             }
         }
         let (data, scramble) = if mismatch {
-            let scr = match persona.auth.switch_scramble {
+            let scr = match switch_scramble {
                 SwitchScramble::Same => self.scramble.clone(),
                 SwitchScramble::New => {
                     let s = self.new_scramble();
@@ -1470,9 +1687,26 @@ impl Session {
             self.anomaly(AnomalyKind::MalformedAuthResponse {
                 plugin: Plugin::CachingSha2,
             });
+            if self.persona.auth.malformed_scramble == MalformedScramble::Fail {
+                let cred = self.credential(
+                    Plugin::CachingSha2.name(),
+                    CapturedSecret::PlaintextBytes {
+                        password: data.clone(),
+                    },
+                );
+                self.record_credential(cred, AuthDecision::Reject, None, None);
+                return Ok(None);
+            }
         }
         let (cred, verified) = self.scramble_capture(Plugin::CachingSha2, scramble, &data);
-        if self.persona.auth.fast_auth == FastAuth::WhenVerified && verified == Some(true) {
+        let fast = match self.persona.auth.fast_auth {
+            FastAuth::Never => false,
+            FastAuth::WhenVerified => verified == Some(true),
+            FastAuth::Cached => {
+                verified == Some(true) && self.handler.auth_cache_contains(&self.state.user)
+            }
+        };
+        if fast {
             let decision = self.decide(&cred).await;
             self.record_credential(cred, decision.clone(), verified, None);
             return Ok(match decision {
@@ -1495,7 +1729,13 @@ impl Session {
             )
             .await?
         {
-            Some((pw, path)) => Ok(self.plaintext_verdict(Plugin::CachingSha2, pw, path).await),
+            Some((pw, path)) => {
+                let principal = self.plaintext_verdict(Plugin::CachingSha2, pw, path).await;
+                if principal.is_some() && self.persona.auth.fast_auth == FastAuth::Cached {
+                    self.handler.auth_cache_insert(&self.state.user);
+                }
+                Ok(principal)
+            }
             None => {
                 self.record_credential(cred, AuthDecision::Reject, verified, None);
                 Ok(None)
@@ -1545,6 +1785,35 @@ impl Session {
             self.cseq = 0;
             let p = self.read_packet(Wait::Command).await?;
             let persona = self.persona.clone();
+            let refused = p.first().copied().and_then(|code| {
+                let key = persona.protocol.command_errors.get(&code).or_else(|| {
+                    (p.len() == 1)
+                        .then(|| persona.protocol.empty_body_errors.get(&code))
+                        .flatten()
+                });
+                key.map(|k| (code, k))
+            });
+            if let Some((code, key)) = refused {
+                let name = match parse_command(&p, self.caps, persona.limits.max_params) {
+                    Ok(c) => c.name(),
+                    Err(_) => Command::Other {
+                        code,
+                        body: Vec::new(),
+                    }
+                    .name(),
+                };
+                let raw = self.truncate(p.get(1..).unwrap_or_default());
+                self.emit(MyEventKind::Command {
+                    command: name.clone(),
+                    raw,
+                });
+                self.put_error(key, &[("command", name)]);
+                self.flush().await?;
+                if let Some(k) = self.pending_end.take() {
+                    return Ok(EndReason::FatalError { error: k });
+                }
+                continue;
+            }
             let cmd = match parse_command(&p, self.caps, persona.limits.max_params) {
                 Ok(c) => c,
                 Err(e) => {
@@ -1553,7 +1822,10 @@ impl Session {
                         error: e,
                     });
                     let code = p.first().copied().unwrap_or(0);
-                    let key = self.pick(&["malformed_packet", "unknown_command"]);
+                    let key = match (&persona.protocol.empty_packet_error, p.is_empty()) {
+                        (Some(k), true) => k.as_str(),
+                        _ => self.pick(&["malformed_packet", "unknown_command"]),
+                    };
                     let fatal = self.put_error(key, &[("command", code.to_string())]);
                     self.flush().await?;
                     if fatal {
@@ -1562,11 +1834,26 @@ impl Session {
                     continue;
                 }
             };
+            if matches!(
+                cmd,
+                Command::Query { .. }
+                    | Command::FieldList { .. }
+                    | Command::StmtPrepare(_)
+                    | Command::StmtExecute { .. }
+                    | Command::StmtReset(_)
+                    | Command::StmtFetch { .. }
+            ) {
+                // A statement starts with an empty diagnostics area.
+                self.diag = 0;
+            }
             let body = p.get(1..).unwrap_or_default();
             if let Some(r) = self.dispatch(cmd, body).await? {
                 return Ok(r);
             }
             self.flush().await?;
+            if let Some(k) = self.pending_end.take() {
+                return Ok(EndReason::FatalError { error: k });
+            }
         }
     }
 
@@ -1586,12 +1873,21 @@ impl Session {
             }
             Command::InitDb(ref db) => {
                 self.command_event(&cmd, body);
+                let mut db = db.as_slice();
+                if self.persona.protocol.init_db_until_nul
+                    && let Some(end) = db.iter().position(|&b| b == 0)
+                {
+                    db = db.get(..end).unwrap_or_default();
+                }
                 let db = cut(db, MAX_IDENTIFIER);
-                if self.persona.session.databases.contains(&db) {
-                    self.apply_effects(&[Effect::Use(db)]);
-                    self.put_ok();
-                } else {
-                    self.put_error("unknown_database", &[("database", db)]);
+                match self.database_refusal(&db) {
+                    None => {
+                        self.apply_effects(&[Effect::Use(db)]);
+                        self.put_command_ok();
+                    }
+                    Some(key) => {
+                        self.put_error(key, &[("database", db)]);
+                    }
                 }
             }
             Command::Query { attrs, text } => self.query(&text, attrs, QueryPath::Query).await?,
@@ -1622,7 +1918,7 @@ impl Session {
             }
             Command::Ping => {
                 self.command_event(&cmd, body);
-                self.put_ok();
+                self.put_command_ok();
             }
             Command::ChangeUser(c) => return self.change_user(c).await,
             Command::StmtPrepare(text) => self.prepare(&text).await?,
@@ -1653,6 +1949,10 @@ impl Session {
                         match self.persona.session.set_option_reply {
                             SetOptionReply::Eof => self.put_eof(0, 0),
                             SetOptionReply::Ok => self.put_ok(),
+                            SetOptionReply::End => {
+                                let w = self.carried_warnings();
+                                self.put_end(w, 0, None);
+                            }
                         }
                     }
                     _ => {
@@ -1660,9 +1960,13 @@ impl Session {
                     }
                 }
             }
-            Command::StmtFetch { .. } => {
+            Command::StmtFetch { stmt, .. } => {
                 self.command_event(&cmd, body);
-                self.put_error("cursor_unsupported", &[]);
+                if self.prepared.contains_key(&stmt) {
+                    self.put_error("cursor_unsupported", &[("name", stmt.to_string())]);
+                } else {
+                    self.unknown_statement(stmt, "mysql_stmt_fetch");
+                }
             }
             Command::ResetConnection => {
                 self.command_event(&cmd, body);
@@ -1691,6 +1995,7 @@ impl Session {
         self.prepared.clear();
         self.state.prepared.clear();
         self.init_session();
+        self.diag = 0;
         self.state.multi_statements = self.caps & caps::MULTI_STATEMENTS != 0;
     }
 
@@ -1706,22 +2011,27 @@ impl Session {
         if !c.attrs.is_empty() {
             self.set_attrs(&c.attrs);
         }
+        if let Some((key, charset)) = c.charset.and_then(|id| self.refused_collation(id)) {
+            return Ok(Some(self.fail(&key, &[("value", charset)]).await));
+        }
         self.state.user = user;
         self.state.database = database;
         self.state.principal = None;
         self.auth_rounds = 0;
         let client_plugin = c.plugin.as_deref().map(lossy);
-        let Some(principal) = self.authenticate(client_plugin, c.auth).await? else {
+        let force = self.persona.auth.change_user == ChangeUserAuth::AlwaysSwitchNew;
+        let Some(principal) = self.authenticate(client_plugin, c.auth, force).await? else {
             return Ok(Some(EndReason::AuthFailed));
         };
         if let Some(db) = self.state.database.clone()
-            && !self.persona.session.databases.contains(&db)
+            && let Some(key) = self.database_refusal(&db)
         {
-            return Ok(Some(
-                self.fail("unknown_database", &[("database", db)]).await,
-            ));
+            return Ok(Some(self.fail(key, &[("database", db)]).await));
         }
         self.reset_session().await;
+        if let Some(id) = c.charset {
+            self.apply_client_collation(id);
+        }
         self.state.principal = Some(principal.clone());
         Self::sleep_ms(self.persona.pacing.auth_ok_ms).await;
         self.put_ok();
@@ -1876,6 +2186,12 @@ impl Session {
         whole: bool,
         params: Option<&[BinParam]>,
     ) -> Answer {
+        let words = &self.persona.session.implicit_transaction_words;
+        self.touches_tables = words.is_empty()
+            || st
+                .tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Word && words.iter().any(|w| t.ident_eq(w)));
         let h = self.handler.clone();
         let persona = self.persona.clone();
         let req = QueryRequest {
@@ -2050,9 +2366,11 @@ impl Session {
     }
 
     /// Sends one result. Returns whether it was an error.
-    fn send_result(&mut self, r: StatementResult, more: bool, binary: bool) -> bool {
+    fn send_result(&mut self, mut r: StatementResult, more: bool, binary: bool) -> bool {
         if let Some(e) = &r.error {
             self.put_error_out(e);
+            // For an error, `warnings` is the number of conditions it leaves (default one).
+            self.diag = self.diag.saturating_add(r.warnings.saturating_sub(1));
             return true;
         }
         if let Some(e) = self.check_effects(&r) {
@@ -2060,9 +2378,20 @@ impl Session {
             return true;
         }
         let session_rule = r.source.starts_with("session:");
+        for e in &r.effects {
+            if let Effect::SetVariable {
+                name,
+                global: false,
+                ..
+            } = e
+                && let Some(v) = self.persona.variable(name)
+            {
+                r.warnings = r.warnings.saturating_add(v.set_warnings);
+            }
+        }
         self.apply_effects(&r.effects);
-        if !session_rule && !self.state.autocommit {
-            // Assumption: with autocommit off, any other statement opens a transaction.
+        if !session_rule && !self.state.autocommit && self.touches_tables {
+            // Assumption: with autocommit off, a statement naming tables opens a transaction.
             self.state.in_transaction = true;
         }
         let extra = r.status_add | if more { status::MORE_RESULTS_EXISTS } else { 0 };
@@ -2090,10 +2419,12 @@ impl Session {
                 put_lenenc(&mut cnt, cols.len() as u64);
                 self.put(&cnt);
                 for c in cols {
-                    let p = enc::column(c, None);
+                    let p = self.column_bytes(c);
                     self.put(&p);
                 }
-                self.put_meta_end(r.status_add);
+                // The metadata EOF already carries MORE_RESULTS_EXISTS (captured-mysql-8.4.13,
+                // classic-eof-erp).
+                self.put_meta_end(extra);
                 for row in rows {
                     self.put(&row);
                 }
@@ -2101,6 +2432,7 @@ impl Session {
                 self.put_end(r.warnings, extra, track);
             }
         }
+        self.diag = r.warnings;
         false
     }
 
@@ -2109,11 +2441,13 @@ impl Session {
         let lenient = r.source == "session:set_names";
         for e in &r.effects {
             match e {
-                Effect::Use(db) if !self.persona.session.databases.contains(db) => {
-                    return Some(ErrorOut::Persona {
-                        key: "unknown_database".into(),
-                        vars: vec![("database".into(), db.clone())],
-                    });
+                Effect::Use(db) => {
+                    if let Some(key) = self.database_refusal(db) {
+                        return Some(ErrorOut::Persona {
+                            key: key.into(),
+                            vars: vec![("database".into(), db.clone())],
+                        });
+                    }
                 }
                 Effect::SetVariable { name, .. } => match self.persona.variable(name) {
                     None if lenient => {}
@@ -2129,7 +2463,18 @@ impl Session {
                             vars: vec![("name".into(), v.name.clone())],
                         });
                     }
-                    Some(_) => {}
+                    Some(v) => {
+                        let refused = v.set_error.as_ref().filter(|_| {
+                            !global_of(e) && !v.set_error_exempt.contains(&self.state.user)
+                        });
+                        let no_default = v.default_error.as_ref().filter(|_| default_of(e));
+                        if let Some(key) = refused.or(no_default) {
+                            return Some(ErrorOut::Persona {
+                                key: key.clone(),
+                                vars: vec![("name".into(), v.name.clone())],
+                            });
+                        }
+                    }
                 },
                 _ => {}
             }
@@ -2166,6 +2511,11 @@ impl Session {
                             .map(|(_, x)| x.clone())
                             .unwrap_or_default(),
                     };
+                    let val = v
+                        .values
+                        .get(&val.trim().to_ascii_lowercase())
+                        .cloned()
+                        .unwrap_or(val);
                     let val = self.truncate_text(&val);
                     if key == "autocommit"
                         && let Some(on) = parse_bool(&val)
@@ -2175,12 +2525,28 @@ impl Session {
                         }
                         self.state.autocommit = on;
                     }
+                    let cs = &persona.charsets;
+                    if cs
+                        .results_variable
+                        .as_deref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case(&key))
+                    {
+                        // NULL or an unknown name: metadata as written (no conversion).
+                        self.results = cs.default_of(&val);
+                    }
+                    for l in &cs.linked {
+                        if l.charset.eq_ignore_ascii_case(&key)
+                            && let Some((id, _)) = cs.default_of(&val)
+                            && let Some(c) = cs.collation(id)
+                        {
+                            self.set_variable_quietly(&l.collation, &c.name);
+                        }
+                    }
                     self.state
                         .variables
                         .insert(key, (v.name.clone(), val.clone()));
                     if track.system_variables && v.track {
-                        put_lenenc_bytes(&mut self.track.variables, v.name.as_bytes());
-                        put_lenenc_bytes(&mut self.track.variables, val.as_bytes());
+                        self.track.variables.push((v.name.clone(), val.clone()));
                     }
                     self.emit(MyEventKind::VariableChanged {
                         name: v.name.clone(),
@@ -2199,6 +2565,7 @@ impl Session {
                 }
                 Effect::Begin => self.state.in_transaction = true,
                 Effect::Commit | Effect::Rollback => self.state.in_transaction = false,
+                Effect::FlushAuthCache => self.handler.auth_cache_flush(),
             }
         }
         if changed && track.state_change {
@@ -2234,11 +2601,12 @@ impl Session {
                 let mut error = false;
                 if let Some(e) = &r.error {
                     self.put_error_out(e);
+                    self.diag = self.diag.saturating_add(r.warnings.saturating_sub(1));
                     error = true;
                 } else {
                     let defaults = r.rows.first();
                     for (i, col) in r.columns.iter().flatten().enumerate() {
-                        let mut p = enc::column(col, None);
+                        let mut p = self.column_bytes(col);
                         match defaults.and_then(|row| row.get(i)) {
                             Some(Cell::Value(v)) => put_lenenc_bytes(&mut p, v),
                             _ => p.push(0xfb),
@@ -2356,7 +2724,7 @@ impl Session {
         self.put(&p);
         if params > 0 {
             let def = persona.session.param_column.to_def();
-            let col = enc::column(&def, None);
+            let col = self.column_bytes(&def);
             for _ in 0..params {
                 self.put(&col);
             }
@@ -2366,7 +2734,7 @@ impl Session {
             && !cols.is_empty()
         {
             for col in cols {
-                let p = enc::column(col, None);
+                let p = self.column_bytes(col);
                 self.put(&p);
             }
             self.put_meta_end(0);
@@ -2562,7 +2930,7 @@ impl Session {
                 let source = rs.first().map(|r| r.source.clone()).unwrap_or_default();
                 let has_rows = rs.first().is_some_and(|r| r.columns.is_some());
                 let error = if cursor && has_rows {
-                    self.put_error("cursor_unsupported", &[]);
+                    self.put_error("cursor_unsupported", &[("name", stmt.to_string())]);
                     true
                 } else {
                     self.send_results(rs, false, true).await?

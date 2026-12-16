@@ -347,6 +347,18 @@ pub struct HandshakeResponse {
 
 /// Parses the client's answer to the greeting.
 pub fn parse_client_hello(p: &[u8], max_attrs: usize) -> Result<ClientHello, CodecError> {
+    parse_client_hello_with(p, max_attrs, None)
+}
+
+/// Parses the client's answer to the greeting; with `caps`, a 4.1 handshake response is
+/// read with those capability flags (and reports them) instead of its own, as a server
+/// does that keeps the flags of the SSL request.
+pub fn parse_client_hello_with(
+    p: &[u8],
+    max_attrs: usize,
+    caps: Option<u32>,
+) -> Result<ClientHello, CodecError> {
+    let forced = caps;
     let mut r = Reader::new(p);
     let low = r.u16()?;
     if u32::from(low) & caps::PROTOCOL_41 == 0 {
@@ -378,15 +390,19 @@ pub fn parse_client_hello(p: &[u8], max_attrs: usize) -> Result<ClientHello, Cod
         }));
     }
     let high = r.u16()?;
-    let caps = u32::from(low) | (u32::from(high) << 16);
+    let own = u32::from(low) | (u32::from(high) << 16);
+    let caps = match forced {
+        Some(c) if c & caps::PROTOCOL_41 != 0 => c,
+        _ => own,
+    };
     let max_packet = r.u32()?;
     let charset = r.u8()?;
     let filler = r.bytes(23)?;
     let filler_nonzero = filler.iter().any(|&b| b != 0);
     if r.remaining() == 0 {
-        if caps & caps::SSL != 0 {
+        if own & caps::SSL != 0 {
             return Ok(ClientHello::Ssl {
-                caps,
+                caps: own,
                 max_packet,
                 charset,
             });
@@ -607,7 +623,7 @@ pub fn parse_command(p: &[u8], caps: u32, max_params: usize) -> Result<Command, 
                 wildcard: r.rest().to_vec(),
             }
         }
-        0x08 => Command::Statistics,
+        0x09 => Command::Statistics,
         0x0a => Command::ProcessInfo,
         0x0c => Command::ProcessKill(r.u32()?),
         0x0d => Command::Debug,
@@ -702,7 +718,10 @@ pub fn parse_execute(
     let flags = r.u8()?;
     let iterations = r.u32()?;
     let mut count = param_count;
-    if caps & caps::QUERY_ATTRIBUTES != 0 && flags & 0x08 != 0 {
+    // With query attributes the count is present when the statement has placeholders, or
+    // when PARAMETER_COUNT_AVAILABLE says so (the reference reads it for `SELECT ?` sent
+    // with flags 0: captured-mysql-8.4.13, prepared-erp).
+    if caps & caps::QUERY_ATTRIBUTES != 0 && (param_count > 0 || flags & 0x08 != 0) {
         count = usize::try_from(r.lenenc_int()?).map_err(|_| CodecError::InvalidFormat)?;
     }
     if count > max_params {

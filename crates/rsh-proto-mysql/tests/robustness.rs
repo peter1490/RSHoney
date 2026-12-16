@@ -79,6 +79,18 @@ fn command_bytes(payload: &[u8], framing: Framing) -> Vec<u8> {
     }
 }
 
+fn captured() -> MyPersona {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/captured-mysql-8.4.13/persona.yaml"
+    );
+    let p: MyPersona =
+        serde_yaml_ng::from_str(&std::fs::read_to_string(path).expect("persona readable"))
+            .expect("persona parses");
+    p.validate().expect("persona valid");
+    p
+}
+
 /// Runs one connection on a paused-time runtime: writes `input`, closes the client side
 /// and returns the summary.
 fn run(persona: MyPersona, input: Vec<u8>) -> MySummary {
@@ -278,6 +290,25 @@ fn blind_login_reaches_the_command_phase() {
     }
 }
 
+#[test]
+fn blind_login_reaches_the_command_phase_with_the_captured_persona() {
+    for framing in [Framing::Plain, Framing::Compressed(true)] {
+        let items = vec![
+            (true, b"\x03SELECT 1".to_vec()),
+            (true, vec![0x0e]),
+            (true, vec![0x01]),
+        ];
+        let s = run(captured(), session_input(false, framing, true, &items));
+        assert_eq!(s.authenticated_as.as_deref(), Some("nopw"), "{framing:?}");
+        assert_eq!(s.statements, 1, "{framing:?}");
+        assert_eq!(
+            s.end_reason,
+            rsh_proto_mysql::EndReason::Quit,
+            "{framing:?}"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
 
@@ -320,9 +351,24 @@ proptest! {
         prop_assert!(s.peak_buffered <= 2 * 1_048_576 + 65_536, "peak {}", s.peak_buffered);
     }
 
+    /// The persona captured from MySQL 8.4.13 (empty-packet and empty-body errors, NUL-cut
+    /// `COM_INIT_DB`, command errors, carried diagnostics, fatal statement errors).
+    #[test]
+    fn captured_persona_command_sequences(items in prop::collection::vec(item(), 0..40), framing in framing(), query_attrs in any::<bool>()) {
+        let s = run(captured(), session_input(false, framing, query_attrs, &items));
+        prop_assert!(s.peak_buffered <= 2 * 1_048_576 + 65_536, "peak {}", s.peak_buffered);
+    }
+
+    #[test]
+    fn captured_persona_bytes_before_auth(input in prop::collection::vec(any::<u8>(), 0..2048)) {
+        let s = run(captured(), input);
+        prop_assert!(s.authenticated_as.is_none());
+    }
+
     #[test]
     fn codec_never_panics(body in prop::collection::vec(any::<u8>(), 0..256), caps in any::<u32>(), n in 0usize..20, long in prop::collection::vec(0usize..20, 0..3), prev in prop::option::of(prop::collection::vec((any::<u8>(), any::<bool>()), 0..20))) {
         let _ = codec::parse_client_hello(&body, 16);
+        let _ = codec::parse_client_hello_with(&body, 16, Some(caps));
         let _ = codec::parse_command(&body, caps, 16);
         let _ = codec::parse_execute(&body, n, prev.as_deref(), caps, 16, &long);
     }

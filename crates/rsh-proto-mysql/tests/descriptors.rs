@@ -228,6 +228,14 @@ fn descriptor_validation() {
             "  - { id: a, match: { exact: x }, results: [{ ok: {}, extra: 1 }] }".to_owned(),
             "extra",
         ),
+        (
+            "  - { id: a, match: { exact: x }, miss: true, results: [{ ok: {} }] }".to_owned(),
+            "has no results",
+        ),
+        (
+            "  - { id: a, match: { exact: x } }".to_owned(),
+            "at least one result",
+        ),
     ];
     for (ex, needle) in bad {
         let e = descriptor_with(&ex)
@@ -324,6 +332,18 @@ fn matching_precedence_and_conditions() {
     assert_eq!(src(&ask(&r, "q", &other)), "only-db");
     assert_eq!(src(&ask(&r, "w", &other)), "in-tx");
     assert_eq!(src(&ask(&r, "v", &other)), "by-var");
+}
+
+#[test]
+fn miss_exchange_hands_over_before_a_broader_rule() {
+    let r = descriptor_with(
+        "  - { id: known, match: { pattern: \"\\\\bfrom (?:customers|orders)\\\\b\" }, miss: true }
+  - { id: unknown, match: { pattern: \"^select .* from (\\\\w+)$\" }, results: [{ ok: {} }] }",
+    )
+    .unwrap();
+    let s = SessionState::default();
+    assert_eq!(src(&ask(&r, "SELECT COUNT(*) FROM customers", &s)), "miss");
+    assert_eq!(src(&ask(&r, "SELECT * FROM nosuch", &s)), "unknown");
 }
 
 #[test]

@@ -480,7 +480,8 @@ async fn simple_commands() {
     let caps = c.caps;
     c.raw.command(&[0x0e]).await;
     assert!(matches!(c.raw.reply(caps, false).await, Reply::Ok { .. }));
-    c.raw.command(&[0x08]).await;
+    // COM_STATISTICS is 0x09 (0x08 is COM_SHUTDOWN: captured-mysql-8.4.13, opcode-sweep-erp).
+    c.raw.command(&[0x09]).await;
     let stats = c.raw.read_payload().await;
     assert_eq!(
         String::from_utf8(stats).unwrap(),
@@ -520,11 +521,13 @@ async fn simple_commands() {
         c.raw.reply(caps, false).await.err_message(),
         "Illustrative: command 153 not understood"
     );
+    // COM_STMT_FETCH of a statement never prepared: the statement id is checked first
+    // (captured-mysql-8.4.13, prepared-fetch-erp: 1243 "… given to mysql_stmt_fetch").
     c.raw.command(&[0x1c, 1, 0, 0, 0, 1, 0, 0, 0]).await;
-    assert!(matches!(
-        c.raw.reply(caps, false).await,
-        Reply::Err { code: 7014, .. }
-    ));
+    assert_eq!(
+        c.raw.reply(caps, false).await.err_message(),
+        "Illustrative: unknown statement handler (1) given to mysql_stmt_fetch"
+    );
     // Empty query.
     assert!(matches!(c.q("  ").await, Reply::Err { code: 7016, .. }));
     let (_, ev) = c.finish().await;
@@ -589,6 +592,11 @@ fn execute_payload(id: u32, params: &[(u8, Option<Vec<u8>>)], bind: bool, named:
     p.extend_from_slice(&id.to_le_bytes());
     p.push(0);
     p.extend_from_slice(&1u32.to_le_bytes());
+    if named && !params.is_empty() {
+        // With query attributes the parameter count is sent whenever the statement has
+        // placeholders (captured-mysql-8.4.13, prepared-erp: flags 0, count 1, value read).
+        p.push(u8::try_from(params.len()).expect("few params"));
+    }
     if !params.is_empty() {
         let mut bitmap = vec![0u8; params.len().div_ceil(8)];
         for (i, (_, v)) in params.iter().enumerate() {

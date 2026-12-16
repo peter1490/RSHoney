@@ -61,10 +61,12 @@ pub use handler::{
 };
 pub use io::PrefixedIo;
 pub use persona::{
-    AdmissionPoint, AuthConfig, AuthRule, Clock, ColumnTemplate, Compression, ConnType, EarlyData,
-    ErrorSpec, FastAuth, Field, Greeting, IdRange, Item, KeyPair, LimitAction, Limits, MyPersona,
-    Pacing, PersonaError, Plugin, PrepareMiss, REQUIRED_ERRORS, ScrambleRule, SessionConfig,
-    SetOptionReply, SwitchScramble, Timeout, Timeouts, TlsConfig, TrackConfig, Variable,
+    AccountMatch, AdmissionPoint, AuthConfig, AuthRule, ChangeUserAuth, CharsetEntry, Charsets,
+    Clock, CollationEntry, ColumnTemplate, Compression, ConnType, DatabaseAccess, Diagnostics,
+    EarlyData, ErrorSpec, FastAuth, Field, Greeting, IdRange, Item, KeyPair, LimitAction, Limits,
+    LinkedVariables, MalformedScramble, MyPersona, OutOfOrderSeq, Pacing, PersonaError, Plugin,
+    PrepareMiss, Protocol, REQUIRED_ERRORS, ScrambleRule, SessionConfig, SetOptionReply,
+    SwitchScramble, Timeout, Timeouts, TlsConfig, TlsResponseCaps, TrackConfig, Variable,
 };
 pub use responder::{
     Answer, Cell, DescriptorError, Effect, ErrorOut, Exchanges, FallbackResponder, MissResponder,

@@ -57,6 +57,163 @@ pub struct MyPersona {
     pub clock: Clock,
     /// Every error the engine can send, by key.
     pub errors: BTreeMap<String, ErrorSpec>,
+    /// Protocol-level reactions (sequence errors, old clients, command refusals).
+    #[serde(default)]
+    pub protocol: Protocol,
+    /// Character sets and collations: what the client's collation (handshake,
+    /// `COM_CHANGE_USER`) and `character_set_results` change. Empty: neither changes
+    /// anything (the original behaviour).
+    #[serde(default)]
+    pub charsets: Charsets,
+}
+
+/// Character sets and collations the server knows, and what they change in a session.
+///
+/// With a client collation from this table the session's character-set variables take its
+/// character set and collation, and string columns of result metadata are sent in the
+/// character set of `results_variable`: the column's character-set number becomes the
+/// results collation and its length is recomputed for that character set's bytes per
+/// character. Columns are written in the persona as the server sends them with the default
+/// `results_variable` value.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Charsets {
+    /// Every collation (`information_schema.COLLATIONS`).
+    #[serde(default)]
+    pub collations: Vec<CollationEntry>,
+    /// Every character set (`information_schema.CHARACTER_SETS`), by name.
+    #[serde(default)]
+    pub sets: BTreeMap<String, CharsetEntry>,
+    /// Character sets a client may not name, with the error key that answers (and ends the
+    /// connection) instead of authentication; the message may use `{value}` (the name).
+    #[serde(default)]
+    pub refused_client: BTreeMap<String, String>,
+    /// Variables a client collation sets to its character set name.
+    #[serde(default)]
+    pub client_charset_variables: Vec<String>,
+    /// Variables a client collation sets to its collation name.
+    #[serde(default)]
+    pub client_collation_variables: Vec<String>,
+    /// Variable naming the character set of results; `None`: metadata is never converted.
+    #[serde(default)]
+    pub results_variable: Option<String>,
+    /// Pairs where setting the character-set variable also sets the collation variable to
+    /// that character set's default collation (not reported by the session tracker).
+    #[serde(default)]
+    pub linked: Vec<LinkedVariables>,
+}
+
+/// One collation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollationEntry {
+    /// Collation number (the handshake byte, `COM_CHANGE_USER`'s two bytes).
+    pub id: u16,
+    /// Character set name.
+    pub charset: String,
+    /// Collation name.
+    pub name: String,
+}
+
+/// One character set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CharsetEntry {
+    /// Default collation name.
+    pub default_collation: String,
+    /// Bytes per character at most (`MAXLEN`).
+    pub maxlen: u32,
+}
+
+/// A character-set variable and the collation variable it drives.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkedVariables {
+    /// Character-set variable.
+    pub charset: String,
+    /// Collation variable.
+    pub collation: String,
+}
+
+impl Charsets {
+    /// The collation numbered `id`.
+    pub fn collation(&self, id: u16) -> Option<&CollationEntry> {
+        self.collations.iter().find(|c| c.id == id)
+    }
+
+    /// Number and bytes per character of the default collation of the character set
+    /// `name` (case-insensitive).
+    pub fn default_of(&self, name: &str) -> Option<(u16, u32)> {
+        let (_, set) = self
+            .sets
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name.trim()))?;
+        let c = self
+            .collations
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&set.default_collation))?;
+        Some((c.id, set.maxlen))
+    }
+
+    /// Bytes per character of the character set of collation `id`.
+    pub fn maxlen_of(&self, id: u16) -> Option<u32> {
+        let c = self.collation(id)?;
+        self.sets.get(&c.charset).map(|s| s.maxlen)
+    }
+}
+
+/// Protocol-level reactions. The defaults keep the engine's original behaviour.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Protocol {
+    /// Sequence number of the `packets_out_of_order` error.
+    #[serde(default)]
+    pub out_of_order_seq: OutOfOrderSeq,
+    /// A pre-4.1 handshake response (no `protocol_41`) gets `handshake_error`.
+    #[serde(default)]
+    pub require_protocol_41: bool,
+    /// Command byte → error key, answered instead of the command (for commands the server
+    /// refuses or does not know).
+    #[serde(default)]
+    pub command_errors: BTreeMap<u8, String>,
+    /// Error key for an empty command packet (not even a command byte). Unset: the reply
+    /// to an unparsable command (`malformed_packet`, else `unknown_command`).
+    #[serde(default)]
+    pub empty_packet_error: Option<String>,
+    /// Command byte → error key when the command byte comes alone, without a body (for
+    /// example `COM_FIELD_LIST` without a table name). Checked before the command is run,
+    /// so the diagnostics area of the previous statement is kept.
+    #[serde(default)]
+    pub empty_body_errors: BTreeMap<u8, String>,
+    /// The database name of `COM_INIT_DB` ends at its first NUL byte (C-string reading).
+    #[serde(default)]
+    pub init_db_until_nul: bool,
+    /// Which capability flags govern the handshake response read after the TLS upgrade.
+    #[serde(default)]
+    pub tls_response_caps: TlsResponseCaps,
+}
+
+/// Capability flags used to read the handshake response that follows an SSL request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsResponseCaps {
+    /// The flags of the response itself.
+    #[default]
+    Response,
+    /// The flags of the SSL request: the response's own flags are ignored (a database
+    /// name sent without `connect_with_db` in the SSL request is read as the plugin).
+    SslRequest,
+}
+
+/// Sequence number used for the `packets_out_of_order` error.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutOfOrderSeq {
+    /// The client's sequence number plus one.
+    #[default]
+    AfterReceived,
+    /// The number the server expected.
+    Expected,
 }
 
 /// The initial handshake.
@@ -86,6 +243,11 @@ pub struct Greeting {
     /// the greeting, unreadable handshake responses) carry the `#` SQL-state marker.
     #[serde(default)]
     pub early_error_sql_state: bool,
+    /// Capability names advertised in the greeting but never negotiated: the session behaves
+    /// as if the client had not asked for them (zstd compression, optional result-set
+    /// metadata, multi-factor authentication are not implemented).
+    #[serde(default)]
+    pub advertised_only: Vec<String>,
 }
 
 /// When admission control is applied.
@@ -283,6 +445,26 @@ pub struct AuthRule {
     /// Error key on failure (default `access_denied`).
     #[serde(default)]
     pub error: Option<String>,
+    /// Accounts the rule applies to: those with a known password (the auth policy's honey
+    /// accounts), the others, or both.
+    #[serde(default)]
+    pub account: AccountMatch,
+    /// Scramble of an authentication switch under this rule (default `auth.switch_scramble`).
+    #[serde(default)]
+    pub switch_scramble: Option<SwitchScramble>,
+}
+
+/// Which accounts an authentication rule applies to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountMatch {
+    /// Any account.
+    #[default]
+    Any,
+    /// Accounts whose password the auth policy knows.
+    Known,
+    /// Accounts whose password the auth policy does not know.
+    Unknown,
 }
 
 fn any() -> ConnType {
@@ -309,6 +491,32 @@ pub enum FastAuth {
     Never,
     /// Fast success when the scramble verifies against a known honey password.
     WhenVerified,
+    /// Fast success when the scramble verifies and the handler's authentication cache holds
+    /// the account (filled by a successful full authentication, emptied by the
+    /// `flush_auth_cache` effect).
+    Cached,
+}
+
+/// A `caching_sha2_password` scramble response that is not 32 bytes long.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MalformedScramble {
+    /// Ask for full authentication anyway.
+    #[default]
+    FullAuth,
+    /// Refuse at once (`using_password: YES`).
+    Fail,
+}
+
+/// Authentication of `COM_CHANGE_USER`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeUserAuth {
+    /// Like a login: an authentication switch only when the client's plugin differs.
+    #[default]
+    IfNeeded,
+    /// Always an authentication switch, with a fresh scramble.
+    AlwaysSwitchNew,
 }
 
 /// The decoy's RSA key pair for password exchange without TLS.
@@ -338,6 +546,16 @@ pub struct AuthConfig {
     /// RSA key pair (`None`: public key requests get `public_key_unavailable`).
     #[serde(default)]
     pub key_pair: Option<KeyPair>,
+    /// Error key when a switch is needed but the client lacks `plugin_auth` (default: the
+    /// rule's error).
+    #[serde(default)]
+    pub no_plugin_auth_error: Option<String>,
+    /// A `caching_sha2_password` response of the wrong length.
+    #[serde(default)]
+    pub malformed_scramble: MalformedScramble,
+    /// Authentication of `COM_CHANGE_USER`.
+    #[serde(default)]
+    pub change_user: ChangeUserAuth,
 }
 
 /// Compressed protocol (zlib).
@@ -387,6 +605,23 @@ pub struct Variable {
     /// Reported through session tracking when it changes.
     #[serde(default)]
     pub track: bool,
+    /// Values stored for what `SET` writes, keyed by the written value in lower case (for
+    /// example `1`, `on` and `true` stored as `ON`). Values not listed are stored as written.
+    #[serde(default)]
+    pub values: BTreeMap<String, String>,
+    /// Error key answering a session-scope `SET` of this variable (a global-only variable, a
+    /// privileged one); `read_only` takes precedence.
+    #[serde(default)]
+    pub set_error: Option<String>,
+    /// Users to whom `set_error` does not apply.
+    #[serde(default)]
+    pub set_error_exempt: Vec<String>,
+    /// Error key answering `SET … = DEFAULT` of this variable.
+    #[serde(default)]
+    pub default_error: Option<String>,
+    /// Warnings a successful `SET` of this variable reports (deprecation notes).
+    #[serde(default)]
+    pub set_warnings: u16,
 }
 
 /// Session tracking.
@@ -402,6 +637,9 @@ pub struct TrackConfig {
     /// Report variables marked `track`.
     #[serde(default)]
     pub system_variables: bool,
+    /// Report the schema named in the handshake response in the login OK.
+    #[serde(default)]
+    pub login_schema: bool,
 }
 
 /// Reply to `COM_SET_OPTION`.
@@ -413,6 +651,9 @@ pub enum SetOptionReply {
     Eof,
     /// OK packet.
     Ok,
+    /// The end-of-result packet: an OK with the EOF header when the client deprecated EOF,
+    /// else an EOF; it carries the warning count.
+    End,
 }
 
 /// Session behaviour.
@@ -439,6 +680,40 @@ pub struct SessionConfig {
     /// What a prepare that the responder does not answer gets.
     #[serde(default)]
     pub prepare_miss: PrepareMiss,
+    /// Databases each listed user may use; others get `database_access_denied` (users not
+    /// listed may use every database).
+    #[serde(default)]
+    pub database_access: Vec<DatabaseAccess>,
+    /// Diagnostics area (warning counts).
+    #[serde(default)]
+    pub diagnostics: Diagnostics,
+    /// With autocommit off, only a statement containing one of these words (lowercase,
+    /// outside literals) opens an implicit transaction, as only statements that use tables
+    /// do on MySQL (`SELECT DATABASE()` does not). Empty: every statement does.
+    #[serde(default)]
+    pub implicit_transaction_words: Vec<String>,
+}
+
+/// Databases some users may use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseAccess {
+    /// Users.
+    pub users: Vec<String>,
+    /// Databases they may use.
+    pub databases: Vec<String>,
+}
+
+/// The diagnostics area.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Diagnostics {
+    /// Commands that are not statements (ping, `COM_INIT_DB`, `COM_SET_OPTION`) report the
+    /// conditions left by the last statement plus one per later command error, instead of
+    /// zero. Statements, `COM_FIELD_LIST` and prepared-statement commands start afresh;
+    /// `COM_RESET_CONNECTION` and `COM_CHANGE_USER` clear it.
+    #[serde(default)]
+    pub carry: bool,
 }
 
 /// A column definition template.
@@ -558,6 +833,10 @@ pub struct Timeout {
     /// Error key.
     #[serde(default)]
     pub error: Option<String>,
+    /// Session variable holding the timeout in seconds; when set and numeric it replaces
+    /// `ms` (`wait_timeout` after `SET SESSION wait_timeout = 2`).
+    #[serde(default)]
+    pub variable: Option<String>,
 }
 
 /// Timeouts.
@@ -628,7 +907,6 @@ pub const REQUIRED_ERRORS: &[&str] = &[
     "handshake_error",
     "unknown_command",
     "miss",
-    "packet_too_large",
     "local_infile_refused",
     "unknown_statement",
     "statement_param_count",
@@ -657,6 +935,7 @@ const PLACEHOLDERS: &[&str] = &[
     "now",
     "now_unix",
     "conn_id",
+    "uptime",
 ];
 const PREFIXES: &[&str] = &["fact.", "var.", "attr."];
 
@@ -723,6 +1002,25 @@ impl MyPersona {
             advertised |= caps::by_name(name)
                 .ok_or_else(|| perr("greeting.capabilities", format!("unknown flag `{name}`")))?;
         }
+        let mut only = 0u32;
+        for name in &g.advertised_only {
+            only |= caps::by_name(name).ok_or_else(|| {
+                perr("greeting.advertised_only", format!("unknown flag `{name}`"))
+            })?;
+        }
+        if only & !advertised != 0 {
+            return Err(perr(
+                "greeting.advertised_only",
+                "every flag must also be in greeting.capabilities",
+            ));
+        }
+        if only & (caps::PROTOCOL_41 | caps::SSL | caps::COMPRESS | caps::PLUGIN_AUTH) != 0 {
+            return Err(perr(
+                "greeting.advertised_only",
+                "protocol_41, ssl, compress and plugin_auth are always negotiated",
+            ));
+        }
+        let advertised = advertised & !only;
         for (flag, why) in [
             (
                 caps::OPTIONAL_RESULTSET_METADATA,
@@ -794,6 +1092,46 @@ impl MyPersona {
                 need(&format!("auth.rules[{i}].error"), k)?;
             }
         }
+        if let Some(k) = &self.auth.no_plugin_auth_error {
+            need("auth.no_plugin_auth_error", k)?;
+        }
+        if !self.session.database_access.is_empty() {
+            need("session.database_access", "database_access_denied")?;
+        }
+        if let Some(k) = &self.protocol.empty_packet_error {
+            need("protocol.empty_packet_error", k)?;
+        }
+        for (code, k) in &self.protocol.empty_body_errors {
+            need(&format!("protocol.empty_body_errors.{code}"), k)?;
+        }
+        for (code, k) in &self.protocol.command_errors {
+            need(&format!("protocol.command_errors.{code}"), k)?;
+        }
+        let cs = &self.charsets;
+        for (name, k) in &cs.refused_client {
+            need(&format!("charsets.refused_client.{name}"), k)?;
+        }
+        for c in &cs.collations {
+            if !cs.sets.contains_key(&c.charset) {
+                return Err(perr(
+                    format!("charsets.collations.{}", c.id),
+                    format!("character set `{}` is not in charsets.sets", c.charset),
+                ));
+            }
+        }
+        for (name, s) in &cs.sets {
+            if s.maxlen == 0 || !cs.collations.iter().any(|c| c.name == s.default_collation) {
+                return Err(perr(
+                    format!("charsets.sets.{name}"),
+                    "maxlen must be positive and the default collation listed",
+                ));
+            }
+        }
+        if let Some(v) = &cs.results_variable
+            && self.variable(v).is_none()
+        {
+            return Err(perr("charsets.results_variable", "not a session variable"));
+        }
         if let Some(kp) = &self.auth.key_pair {
             crate::auth::load_key_pair(kp).map_err(|r| perr("auth.key_pair", r))?;
         }
@@ -806,6 +1144,9 @@ impl MyPersona {
         // Session.
         for (i, v) in self.session.variables.iter().enumerate() {
             check_template(&v.value, &format!("session.variables[{i}]"))?;
+            for k in v.set_error.iter().chain(v.default_error.iter()) {
+                need(&format!("session.variables[{i}]"), k)?;
+            }
         }
         check_template(&self.session.statistics, "session.statistics")?;
         if crate::codec::types::by_name(&self.session.param_column.type_name).is_none() {
@@ -851,6 +1192,15 @@ impl MyPersona {
             return Err(perr("pacing.query_ms", "min > max"));
         }
         Ok(())
+    }
+
+    /// Capability bits advertised but never negotiated.
+    pub fn advertised_only(&self) -> u32 {
+        self.greeting
+            .advertised_only
+            .iter()
+            .filter_map(|n| caps::by_name(n))
+            .fold(0, |a, b| a | b)
     }
 
     /// Capability bits advertised.

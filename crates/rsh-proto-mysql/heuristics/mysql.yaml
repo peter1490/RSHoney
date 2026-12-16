@@ -7,6 +7,16 @@ min_embedded_binary: 64
 decoders:
   - { call: unhex, encoding: hex }
   - { call: from_base64, encoding: base64 }
+# Token sequences that come right before a file path written as a string literal; the
+# literal is reported as a path (Classification.paths), apart from the other literals.
+paths:
+  - [into, outfile]
+  - [into, dumpfile]
+  - [infile]
+  - [load_file, "("]
+  - [soname]
+  - [general_log_file, "="]
+  - [slow_query_log_file, "="]
 rules:
   # --- reconnaissance -----------------------------------------------------------------------
   - id: version-function
