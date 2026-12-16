@@ -8,11 +8,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use rsh_base::Env;
-use rsh_profile::ByteLit;
 use rsh_profile::spec::{
     BeforeBodySpec, BytesMatchSpec, ClassMatchSpec, ConditionSpec, MatchSpec, ParametricMatchSpec,
     RouteSpec,
 };
+use rsh_profile::{ByteLit, HttpRequestView};
 use serde::{Deserialize, Serialize};
 
 use crate::compiler::emit::{Emitted, FieldExpr, emit};
@@ -470,6 +470,52 @@ fn shared<T: PartialEq + Clone>(v: &[T]) -> Option<T> {
     v.iter().all(|x| x == f).then(|| f.clone())
 }
 
+/// Conditions of a class rule: every request-line dimension (method, path, query, version) that
+/// all members share, and the absence of the parse anomalies none of them has. The rule
+/// generalises only over the dimensions its members vary in, the ones its held-out members
+/// test: six listings of `/downloads/?<sort>` support a rule for `/downloads/` with any query,
+/// not for every GET.
+pub(crate) fn class_conditions(views: &[HttpRequestView]) -> Vec<ConditionSpec> {
+    let eq = |b: Vec<u8>| BytesMatchSpec {
+        equals: Some(ByteLit(b)),
+        ..BytesMatchSpec::default()
+    };
+    let mut when = Vec::new();
+    if let Some(m) = shared(&views.iter().map(|v| v.method.to_vec()).collect::<Vec<_>>()) {
+        when.push(ConditionSpec::Method(eq(m)));
+    }
+    let targets: Vec<(Vec<u8>, Option<Vec<u8>>)> = views
+        .iter()
+        .map(|v| {
+            let (path, query) = split_target(&v.target);
+            (path.to_vec(), query.map(<[u8]>::to_vec))
+        })
+        .collect();
+    if let Some(p) = shared(&targets.iter().map(|t| t.0.clone()).collect::<Vec<_>>()) {
+        when.push(ConditionSpec::Path(eq(p)));
+    }
+    match shared(&targets.iter().map(|t| t.1.clone()).collect::<Vec<_>>()) {
+        Some(Some(q)) => {
+            when.push(ConditionSpec::QueryPresent(true));
+            when.push(ConditionSpec::Query(eq(q)));
+        }
+        Some(None) => when.push(ConditionSpec::QueryPresent(false)),
+        None => {}
+    }
+    if let Some(v) = shared(&views.iter().map(|v| v.version.to_vec()).collect::<Vec<_>>()) {
+        when.push(ConditionSpec::Version(eq(v)));
+    }
+    if !views.is_empty() && views.iter().all(|v| v.anomalies.is_empty()) {
+        // Members are well-formed requests: so is everything the rule claims.
+        for a in ["unparseable", "bad-version", "missing-host"] {
+            when.push(ConditionSpec::Not(Box::new(ConditionSpec::Anomaly(
+                a.into(),
+            ))));
+        }
+    }
+    when
+}
+
 /// (probe, candidate, path segments) of a parametric-route member.
 type SegMember = (usize, usize, Vec<Vec<u8>>);
 
@@ -563,33 +609,7 @@ pub(crate) async fn generalise(
                         .map(|e| e.view.clone())
                 })
                 .collect();
-            let mut when = Vec::new();
-            if let Some(m) = shared(&views.iter().map(|v| v.method.to_vec()).collect::<Vec<_>>()) {
-                when.push(ConditionSpec::Method(BytesMatchSpec {
-                    equals: Some(ByteLit(m)),
-                    ..BytesMatchSpec::default()
-                }));
-            }
-            if let Some(v) = shared(&views.iter().map(|v| v.version.to_vec()).collect::<Vec<_>>()) {
-                when.push(ConditionSpec::Version(BytesMatchSpec {
-                    equals: Some(ByteLit(v)),
-                    ..BytesMatchSpec::default()
-                }));
-            }
-            if shared(
-                &views
-                    .iter()
-                    .map(|v| v.anomalies.is_empty())
-                    .collect::<Vec<_>>(),
-            ) == Some(true)
-            {
-                // Members are well-formed requests: so is everything the rule claims.
-                for a in ["unparseable", "bad-version", "missing-host"] {
-                    when.push(ConditionSpec::Not(Box::new(ConditionSpec::Anomaly(
-                        a.into(),
-                    ))));
-                }
-            }
+            let when = class_conditions(&views);
             let set = sources
                 .get(src)
                 .map_or("", |s| s.analysis.corpus.set.as_str())
@@ -811,6 +831,52 @@ pub(crate) async fn generalise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn view(target: &str) -> HttpRequestView {
+        HttpRequestView::new("GET", target.as_bytes().to_vec()).with_version("HTTP/1.1")
+    }
+
+    fn eq(b: &str) -> BytesMatchSpec {
+        BytesMatchSpec {
+            equals: Some(ByteLit(b.as_bytes().to_vec())),
+            ..BytesMatchSpec::default()
+        }
+    }
+
+    #[test]
+    fn a_class_rule_keeps_what_its_members_share() {
+        // One path, varying queries: the rule is for that path, with any query.
+        let listing = class_conditions(&[
+            view("/downloads/?C=M;O=A"),
+            view("/downloads/?F=0"),
+            view("/downloads/?V=1"),
+        ]);
+        assert!(listing.contains(&ConditionSpec::Path(eq("/downloads/"))));
+        assert!(listing.contains(&ConditionSpec::Method(eq("GET"))));
+        assert!(listing.contains(&ConditionSpec::Version(eq("HTTP/1.1"))));
+        assert!(
+            !listing
+                .iter()
+                .any(|c| matches!(c, ConditionSpec::Query(_) | ConditionSpec::QueryPresent(_)))
+        );
+        // Varying paths, none with a query: any path, no query.
+        let missing = class_conditions(&[view("/a1.html"), view("/b2/c.php"), view("/x")]);
+        assert!(!missing.iter().any(|c| matches!(c, ConditionSpec::Path(_))));
+        assert!(missing.contains(&ConditionSpec::QueryPresent(false)));
+        assert!(missing.iter().any(|c| matches!(c, ConditionSpec::Not(_))));
+        // Varying paths, one query: that query, present.
+        let query = class_conditions(&[view("/a?x=1"), view("/b?x=1")]);
+        assert!(query.contains(&ConditionSpec::QueryPresent(true)));
+        assert!(query.contains(&ConditionSpec::Query(eq("x=1"))));
+        // An anomalous member: no well-formedness conditions; absolute form keys the path.
+        let odd = class_conditions(&[
+            view("http://h.example/p").with_anomaly("bad-version"),
+            view("http://other.example/p"),
+        ]);
+        assert!(odd.contains(&ConditionSpec::Path(eq("/p"))));
+        assert!(!odd.iter().any(|c| matches!(c, ConditionSpec::Not(_))));
+        assert!(class_conditions(&[]).is_empty());
+    }
 
     #[test]
     fn family_parts_are_named_by_method_and_version() {

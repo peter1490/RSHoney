@@ -369,9 +369,17 @@ SHA-256 of their label; the last `round(n × holdout)` are held out). It is acce
 2. the bundle with the proposal, served by the real `Runtime`, predicts each held-out member:
    its rendered response passes the differ against the member's reference runs.
 
-Class rules carry the members' shared method and version, and exclude malformed requests when
-every member is well formed. Rejected proposals keep their exact routes and are reported with
-the counter-example.
+A class rule generalises only over the request-line dimensions its members vary in, the ones
+its held-out members test. Every dimension all members share becomes a condition: `method`,
+`path` (the path part of the target, as the runtime splits it), the query (`query_present:
+false` when no member has one; `query_present: true` and `query` equal to the shared query
+when all have the same one) and `version`; the rule also excludes malformed requests
+(`unparseable`, `bad-version`, `missing-host`) when every member is well formed. Six directory
+listings of `/downloads/?<sort option>` thus give a rule for `/downloads/` with any query, not
+for every GET, and fifty missing `/<random>.<ext>` pages give a rule for any path without a
+query. Header lines are not conditions: a class rule's evidence about headers is whatever its
+members' headers were (a family that varies headers tests that). Rejected proposals keep their
+exact routes and are reported with the counter-example.
 
 ### Provenance — `rsh-lab/provenance@1`
 
