@@ -172,6 +172,16 @@ async fn faithful_round_trip_passes_the_gate() {
     assert_eq!(b.report.floors_us.len(), reps);
     assert_eq!(b.report.sets[0].rep_captures.len(), reps);
     assert!(!root.join("replica-captures").join(".calibration").exists());
+    // Each repetition's floor is corrected by the overhead the replica's own answers showed
+    // (warm-up and earlier repetitions); the warm-up capture is discarded.
+    assert_eq!(b.report.floor_corrections_us.len(), reps);
+    assert_eq!(b.report.residuals_us.len(), reps);
+    assert!(
+        b.report.residuals_us.iter().all(|r| r.abs() < 20_000),
+        "{:?}",
+        b.report.residuals_us
+    );
+    assert!(!root.join("replica-captures").join(".warmup").exists());
 }
 
 const FAMILY: &str = r#"  - id: doc-alpha

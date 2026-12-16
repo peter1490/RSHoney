@@ -11,9 +11,10 @@
 //! `plan.delay - floor` from the moment the engine hands the request over, so the rig sees the
 //! reference's distribution again.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rsh_base::{ConnInfo, Env, Transport};
@@ -89,6 +90,20 @@ const CALIBRATION_REPLY: &[u8] = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\
 /// Padding target of the calibration replies.
 pub const CALIBRATION_DELAY: Duration = Duration::from_millis(2);
 
+/// Most connections whose first answer's target delay is kept between two
+/// [`Replica::take_delays`].
+pub const MAX_DELAY_LOG: usize = 1 << 20;
+
+/// Notes `delay` for `peer` unless one is noted already (first answer of a connection) or the
+/// log is full.
+fn note_first(log: &Mutex<HashMap<SocketAddr, u64>>, peer: SocketAddr, delay: Duration) {
+    let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+    if log.len() < MAX_DELAY_LOG {
+        log.entry(peer)
+            .or_insert_with(|| u64::try_from(delay.as_micros()).unwrap_or(u64::MAX));
+    }
+}
+
 /// [`HttpHandler`] over a profile [`Runtime`].
 pub struct ReplicaHandler {
     runtime: Arc<Runtime>,
@@ -96,6 +111,9 @@ pub struct ReplicaHandler {
     answers: AtomicU64,
     calibrating: AtomicBool,
     floor_us: AtomicU64,
+    /// Target delay (µs, the plan's sampled latency) of the first answer on each connection,
+    /// by client address.
+    delays: Mutex<HashMap<SocketAddr, u64>>,
 }
 
 impl ReplicaHandler {
@@ -106,7 +124,18 @@ impl ReplicaHandler {
             answers: AtomicU64::new(0),
             calibrating: AtomicBool::new(false),
             floor_us: AtomicU64::new(0),
+            delays: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Notes the target delay of the first answer on `peer`'s connection.
+    fn note_delay(&self, peer: SocketAddr, delay: Duration) {
+        note_first(&self.delays, peer, delay);
+    }
+
+    /// The noted target delays, emptied.
+    pub fn take_delays(&self) -> HashMap<SocketAddr, u64> {
+        std::mem::take(&mut *self.delays.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// (answers, misses) so far.
@@ -148,6 +177,7 @@ impl HttpHandler for ReplicaHandler {
         }
         match out.plan() {
             Some(plan) => {
+                self.note_delay(conn.peer, plan.delay);
                 pad(start, plan.delay.saturating_sub(self.floor())).await;
                 to_http_plan(plan)
             }
@@ -173,6 +203,7 @@ impl HttpHandler for ReplicaHandler {
             return BodyAction::read();
         };
         self.answers.fetch_add(1, Ordering::Relaxed);
+        self.note_delay(conn.peer, early.plan.delay);
         pad(start, early.plan.delay.saturating_sub(self.floor())).await;
         let plan = to_http_plan(&early.plan);
         match early.body {
@@ -237,6 +268,13 @@ impl Replica {
     /// Sets the padding floor (measured by the caller through its own client path).
     pub fn set_floor(&self, d: Duration) {
         self.handler.set_floor(d);
+    }
+
+    /// Target delays (µs) of the first answer on each connection since the last call, by client
+    /// address: with the first-byte time a client measured on that connection, the overhead
+    /// the replica actually added to that answer (measured minus target, plus the floor used).
+    pub fn take_delays(&self) -> HashMap<SocketAddr, u64> {
+        self.handler.take_delays()
     }
 
     /// Calibration mode on or off: while on, every request is answered with a fixed reply
@@ -348,4 +386,23 @@ pub fn policy_of(bundle: &rsh_profile::Bundle) -> Result<ConnPolicy, String> {
         return Ok(ConnPolicy::default());
     }
     serde_json::from_value(v.clone()).map_err(|e| format!("connection_policy: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_first_answer_of_a_connection_is_noted() {
+        let log: Mutex<HashMap<SocketAddr, u64>> = Mutex::new(HashMap::new());
+        let a = SocketAddr::from(([127, 0, 0, 1], 40_000));
+        let b = SocketAddr::from(([127, 0, 0, 1], 40_001));
+        note_first(&log, a, Duration::from_micros(700));
+        note_first(&log, a, Duration::from_micros(9_000));
+        note_first(&log, b, Duration::from_micros(650));
+        let l = log.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(l.get(&a), Some(&700));
+        assert_eq!(l.get(&b), Some(&650));
+        assert_eq!(l.len(), 2);
+    }
 }

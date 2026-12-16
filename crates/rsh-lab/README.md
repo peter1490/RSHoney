@@ -169,7 +169,9 @@ the compile with the field and the probe named (`--partial` drops such probes an
    rig, and runs the existing differ and gate. The per-probe report gives the tier (exact,
    parametric, class, failed) and the first differing byte of each failure. Before each
    repetition it measures the replica's floor through the capture rig itself (median of 32
-   calibration exchanges, minus their fixed delay) and subtracts it from planned delays.
+   calibration exchanges, minus their fixed delay), corrects it by the overhead the replica's
+   real answers showed in a discarded warm-up repetition and the earlier repetitions (first
+   byte measured minus target delay), and subtracts it from planned delays.
 8. **learn** recompiles from the recorded sources plus new captures and reports routes added,
    removed, changed and generalised; with `--corpus` it re-runs the gate over the whole corpus.
    **drift** diffs fresh reference captures against the bundle's sources and classifies every

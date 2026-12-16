@@ -435,14 +435,22 @@ an earlier request) but cannot be compiled to a proven flow.
 `rsh-lab build` loads the bundle with `Bundle::load_dir`, serves it with the real `Runtime`
 behind the real rsh-http engine on `127.0.0.1:0`, replays each corpus with the capture rig,
 then runs the differ and the gate per set.
-`{schema, bundle, bundle_digest, replica, floor_us, floors_us, sets: [{set, captures, rep_captures, probes, byte_parity, timing, verdict, components}], probes: [{set, probe, tier, compiled, first_difference?}], skipped, not_measured, answers, misses, verdict}`.
+`{schema, bundle, bundle_digest, replica, floor_us, floors_us, floor_corrections_us, residuals_us, sets: [{set, captures, rep_captures, probes, byte_parity, timing, verdict, components}], probes: [{set, probe, tier, compiled, first_difference?}], skipped, not_measured, answers, misses, verdict}`.
 `tier` is `exact`, `parametric`, `class` or `failed`; `first_difference` is the differ's first
 finding. Each repetition is a capture of its own (`rep_captures`), preceded by a floor
 calibration through the capture rig itself: 32 runs of a one-request probe against the replica
 in calibration mode (a fixed reply padded to 2 ms, runtime bypassed); the floor is their median
-first-byte time minus 2 ms, i.e. exactly the overhead the rig sees on top of a padded answer,
-and it is subtracted from planned delays until the next calibration. `floors_us` lists them;
-`floor_us` is their median. The calibration captures are deleted once read. Non-TCP probes are listed in `skipped`. `tools`,
+first-byte time minus 2 ms, i.e. the overhead the rig sees on top of a padded fixed answer.
+`floors_us` lists them; `floor_us` is their median. The calibration captures are deleted once
+read. Real answers carry an overhead of their own (a longer request to parse, a rendered
+response to write), so the replica notes the target delay of the first answer on every
+connection and, after each repetition, pairs it with the first-byte time the rig measured on
+that connection: `first byte − target` is how far the answer missed its target. Before each
+repetition the rig floor is corrected by the median overhead above the rig floor of every
+answer so far (`floor_corrections_us`); a warm-up repetition, captured and discarded, supplies
+the first correction. `residuals_us` is, per repetition, the median `first byte − target`
+(0: the replica met its targets). The correction uses only the replica's own targets and
+measurements, never the reference's. Non-TCP probes are listed in `skipped`. `tools`,
 `fingerprints`, `detectors` and `consistency` are `not_measured` and waived for this gate.
 
 ### Sources, learn and drift

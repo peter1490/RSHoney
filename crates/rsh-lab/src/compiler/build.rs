@@ -115,6 +115,15 @@ pub struct BuildReport {
     /// The floor measured through the capture rig before each repetition, in order (µs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub floors_us: Vec<u64>,
+    /// Correction added to each repetition's rig floor (µs, in order): the median overhead the
+    /// replica's own answers showed above the rig floor in the warm-up and earlier
+    /// repetitions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floor_corrections_us: Vec<i64>,
+    /// Per repetition, the median of (first byte measured by the rig − target delay of that
+    /// answer) (µs): how closely the replica met its targets; 0 is exact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub residuals_us: Vec<i64>,
     pub sets: Vec<SetOutcome>,
     pub probes: Vec<ProbeOutcome>,
     /// Probes not replayed (non-TCP transports): not measured.
@@ -237,6 +246,8 @@ pub async fn build(
     std::fs::create_dir_all(&opts.captures_out).map_err(|e| LabError::io(&opts.captures_out, e))?;
     let mut sets = Vec::new();
     let mut floors: Vec<u64> = Vec::new();
+    let mut corrections: Vec<i64> = Vec::new();
+    let mut residuals: Vec<i64> = Vec::new();
     let mut probes_out = Vec::new();
     let mut skipped = Vec::new();
     let mut diffs = Vec::new();
@@ -286,15 +297,43 @@ pub async fn build(
         copts.interval_ms = opts.interval_ms;
         copts.probes = selected.clone();
         // One capture per repetition, each preceded by a floor measured through the rig
-        // itself: the floor then holds exactly the overhead the rig adds to a replica answer,
-        // and follows the host's load through the replay.
+        // itself: the floor then holds the overhead the rig adds to a replica answer, and
+        // follows the host's load through the replay. The rig floor is measured on a fixed
+        // reply; the replica's real answers (longer requests, rendered responses) carry their
+        // own overhead, measured after each repetition on every answer (first byte seen by the
+        // rig minus the answer's target delay) and added to the next repetition's floor. A
+        // warm-up repetition, captured and discarded, measures it before the first.
         let mut dirs = Vec::new();
-        for _ in 0..opts.reps.max(1) {
+        let mut bias: Vec<i64> = Vec::new();
+        let warmup_root = opts.captures_out.join(".warmup");
+        for k in 0..=opts.reps.max(1) {
+            let warmup = k == 0;
             let f =
                 calibrate_with_rig(&rep, &set, &target, env.clone(), &opts.captures_out).await?;
-            floors.push(u64::try_from(f.as_micros()).unwrap_or(u64::MAX));
-            rep.set_floor(f);
-            dirs.push(capture(&set, &target, &copts, env.clone(), &opts.captures_out).await?);
+            let f_us = i64::try_from(f.as_micros()).unwrap_or(i64::MAX);
+            let corr = median_i64(&bias).unwrap_or(0);
+            let used_us = f_us.saturating_add(corr).max(0);
+            rep.set_floor(std::time::Duration::from_micros(
+                u64::try_from(used_us).unwrap_or(0),
+            ));
+            let _ = rep.take_delays();
+            let root = if warmup {
+                warmup_root.as_path()
+            } else {
+                opts.captures_out.as_path()
+            };
+            let dir = capture(&set, &target, &copts, env.clone(), root).await?;
+            let res = answer_residuals(&dir, &rep.take_delays())?;
+            // Overhead above the rig floor of each answer: residual + correction in use.
+            bias.extend(res.iter().map(|r| r.saturating_add(corr)));
+            if warmup {
+                let _ = std::fs::remove_dir_all(&warmup_root);
+                continue;
+            }
+            floors.push(u64::try_from(f_us).unwrap_or(0));
+            corrections.push(corr);
+            residuals.push(median_i64(&res).unwrap_or(0));
+            dirs.push(dir);
         }
         let Some(dir) = dirs.first().cloned() else {
             continue;
@@ -385,6 +424,8 @@ pub async fn build(
                     .unwrap_or_else(|| u64::try_from(floor.as_micros()).unwrap_or(u64::MAX))
             },
             floors_us: floors,
+            floor_corrections_us: corrections,
+            residuals_us: residuals,
             sets,
             probes: probes_out,
             skipped,
@@ -396,6 +437,53 @@ pub async fn build(
         diffs,
         scores,
     })
+}
+
+/// Median of signed values (upper median), `None` when empty.
+fn median_i64(v: &[i64]) -> Option<i64> {
+    let mut v = v.to_vec();
+    v.sort_unstable();
+    v.get(v.len() / 2).copied()
+}
+
+/// Most answers paired per repetition.
+const MAX_RESIDUALS: usize = 1 << 20;
+
+/// For every run of the capture in `dir` whose client address has a noted target delay: the
+/// first byte time the rig measured for its first answered `recv` step minus that target (µs).
+fn answer_residuals(
+    dir: &Path,
+    delays: &std::collections::HashMap<std::net::SocketAddr, u64>,
+) -> Result<Vec<i64>, CompileError> {
+    let caps = Captures::load(&[dir.to_path_buf()])?;
+    let mut out = Vec::new();
+    for r in &caps.runs {
+        if out.len() >= MAX_RESIDUALS {
+            break;
+        }
+        let Some(target) = r
+            .run
+            .client
+            .as_deref()
+            .and_then(|c| c.parse::<std::net::SocketAddr>().ok())
+            .and_then(|a| delays.get(&a))
+        else {
+            continue;
+        };
+        let Some(measured) = r
+            .run
+            .steps
+            .iter()
+            .filter(|s| s.kind == "recv")
+            .find_map(|s| s.response_us)
+        else {
+            continue;
+        };
+        let m = i64::try_from(measured).unwrap_or(i64::MAX);
+        let t = i64::try_from(*target).unwrap_or(i64::MAX);
+        out.push(m.saturating_sub(t));
+    }
+    Ok(out)
 }
 
 /// Measures the replica's first-byte floor as the capture rig sees it: `RIG_CALIBRATION_EXCHANGES`
@@ -489,6 +577,14 @@ pub fn markdown(r: &BuildReport) -> String {
                 .join(", ")
         ));
     }
+    if !r.floor_corrections_us.is_empty() {
+        let join = |v: &[i64]| v.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+        s.push_str(&format!(
+            "Correction added to the rig floor, from the replica's own answers in the warm-up and earlier repetitions (µs): {}.\n\nMedian of first byte measured minus target delay, per repetition (µs): {}.\n\n",
+            join(&r.floor_corrections_us),
+            join(&r.residuals_us)
+        ));
+    }
     for set in &r.sets {
         s.push_str(&format!(
             "- {}: byte parity {}, timing {}, gate {:?} ({})\n",
@@ -535,4 +631,18 @@ pub fn markdown(r: &BuildReport) -> String {
     }
     s.push_str(&format!("\nNot measured: {}.\n", r.not_measured.join(", ")));
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_median_is_the_upper_median() {
+        assert_eq!(median_i64(&[]), None);
+        assert_eq!(median_i64(&[5]), Some(5));
+        assert_eq!(median_i64(&[-30, 10, -5]), Some(-5));
+        assert_eq!(median_i64(&[4, -2, 8, 1]), Some(4));
+        assert_eq!(median_i64(&[i64::MIN, i64::MAX]), Some(i64::MAX));
+    }
 }
