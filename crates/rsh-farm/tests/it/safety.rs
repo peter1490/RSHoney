@@ -30,6 +30,29 @@ async fn no_answer(addr: SocketAddr) -> bool {
     }
 }
 
+/// Waits until `addr` stops answering. The watcher applies a switch to the listeners a moment
+/// after it reads the kill file, so one fixed pause is not enough on a busy machine.
+async fn until_no_answer(addr: SocketAddr) {
+    for _ in 0..200 {
+        if no_answer(addr).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{addr} still answers");
+}
+
+/// Waits until `addr` answers again, and returns the answer.
+async fn until_answer(addr: SocketAddr) -> Vec<u8> {
+    for _ in 0..200 {
+        if !no_answer(addr).await {
+            return http_once(addr, &get_request("/favicon.ico")).await;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{addr} never answered again");
+}
+
 /// Waits until the peer closes `s` (EOF or error).
 async fn closed(s: &mut TcpStream) -> bool {
     let mut buf = [0u8; 256];
@@ -91,17 +114,13 @@ async fn decoy_and_node_kill_switches() {
         node.safety().decoy_killed(&decoy).is_some()
     })
     .await;
-    assert!(no_answer(http).await);
+    until_no_answer(http).await;
     std::fs::remove_file(kill_dir.join(&decoy)).unwrap_or_else(|e| panic!("{e}"));
     eventually("decoy kill file removed", || {
         node.safety().decoy_killed(&decoy).is_none()
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(
-        http_once(http, &get_request("/favicon.ico")).await,
-        golden("favicon.http")
-    );
+    assert_eq!(until_answer(http).await, golden("favicon.http"));
 
     // Node switch (kill file): every decoy refuses and the twin gate closes.
     std::fs::write(farm.dir.path().join("KILL"), b"").unwrap_or_else(|e| panic!("{e}"));
@@ -109,10 +128,10 @@ async fn decoy_and_node_kill_switches() {
         node.safety().node_killed().is_some()
     })
     .await;
+    // The gate closes in the same step as the switch: no wait here.
     assert!(!node.safety().gate().is_open());
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(no_answer(http).await);
-    assert!(no_answer(farm.https_addr()).await);
+    until_no_answer(http).await;
+    until_no_answer(farm.https_addr()).await;
     let refused = metric(&farm.node().metrics_text(), "refused_killed");
     assert!(refused >= 3, "{refused}");
     std::fs::remove_file(farm.dir.path().join("KILL")).unwrap_or_else(|e| panic!("{e}"));
@@ -120,11 +139,7 @@ async fn decoy_and_node_kill_switches() {
         node.safety().node_killed().is_none()
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(
-        http_once(http, &get_request("/favicon.ico")).await,
-        golden("favicon.http")
-    );
+    assert_eq!(until_answer(http).await, golden("favicon.http"));
     farm.stop().await;
 }
 

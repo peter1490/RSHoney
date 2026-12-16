@@ -133,6 +133,11 @@ impl Safety {
             if n.file != now {
                 n.file = now;
                 changed = true;
+                // Under the lock, so that nobody sees the switch engaged with the twin gate
+                // still open.
+                if let Some(r) = n.reason() {
+                    self.gate.trip(format!("node kill switch: {r}"));
+                }
             }
         }
         if let Some(dir) = &self.decoy_kill_dir {

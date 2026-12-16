@@ -53,14 +53,12 @@ feature, used with `use crate::svc_<group>_support;`), and its fixtures stay und
 `tests/fixtures/svc-<group>/`. Never add a file directly under `tests/`: each one would be a
 separate executable of about 100 MB.
 
-**Database services (`svc-db`).** `postgres`, `tds`, `mysql` and `redis` are wired: the
-feature, the engine dependencies (`rsh-proto-postgres`, `rsh-proto-tds`, `rsh-proto-mysql`,
-`rsh-proto-redis`) and the registry lines exist, and each module is a placeholder that claims
-no protocol, so their surfaces stay closed until a service author writes `mod.rs` the same
-way as the mail services: descriptor `descriptor("<service>", <profile name>)`, engine
-persona, TLS through `shared::tls` (SSLRequest, pre-login TLS), credentials through
-`HoneyAuth` (register a `ProofVerifier` for the engine's challenge–response scheme, see
-below), per-actor state from `shared.state`.
+**Database services (`svc-db`).** `postgres`, `tds`, `mysql` and `redis` each have their own
+feature, so one can be built and tested without the others. They follow the same pattern as
+the mail services: descriptor `descriptor("<service>", <profile name>)`, engine persona, TLS
+through the farm's TLS personas (SSLRequest, pre-login TLS), credentials through `HoneyAuth`
+(with a `ProofVerifier` for the engine's challenge–response scheme, see below), per-actor
+state from `shared.state`.
 
 ## Descriptors and kept secrets
 
@@ -217,15 +215,12 @@ token bucket. Services do nothing for this.
 | `kerberos` | `svc-directory` | `kerberos`, `kpasswd` | rsh-proto-kerberos | descriptor kind `kerberos` names the persona and directory; bait keys from honey passwords only; ticket-granting keys from a kept per-decoy seed; see `src/services/kerberos/README.md` |
 | `redis` | `svc-redis` | `redis` (TCP) | rsh-proto-redis | `HoneyAuth` for AUTH and HELLO; one keyspace per actor in `shared.state`; dump files stored, replication and migration targets denied; see `src/services/redis/README.md` |
 | `tds` | `svc-tds` | `tds`, `mssql` (TCP) | rsh-proto-tds | pre-login and strict TLS through the farm's TLS personas; LOGIN7 and NTLM through `HoneyAuth`; recorded and captured answers; host statements stored, linked servers denied; see `src/services/tds/README.md` |
+| `postgres` | `svc-postgres` | `postgres`, `postgresql` (TCP; SSLRequest and TLS, GSSENC per descriptor) | rsh-proto-postgres | MD5 and SCRAM verified by `HoneyAuth`; host statements captured, never run; tables per actor; see `src/services/postgres/README.md` |
+| `mysql` | `svc-mysql` | `mysql` (TCP; SSL request and TLS) | rsh-proto-mysql | native and caching_sha2 verified by `HoneyAuth`; LOCAL INFILE never requested; OUTFILE, UDF and plugin statements captured; see `src/services/mysql/README.md` |
 
 ## Still to attach
 
-Placeholders (claim no protocol, surfaces stay closed): `postgres`, `mysql`.
-
-| Service | Engine | Transport | Needs from the node |
-|---|---|---|---|
-| postgres | rsh-proto-postgres | TCP | persona; SSLRequest upgrader; `HoneyAuth` (+ verifier for `md5`/SCRAM); per-actor state |
-| mysql | rsh-proto-mysql | TCP | persona; TLS upgrader; `HoneyAuth` (+ verifier for its scheme) |
+Every engine of the workspace is attached. A new engine follows "Adding a service" above.
 
 ## Data listeners (second connections back to the decoy)
 
