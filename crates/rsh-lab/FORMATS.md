@@ -367,7 +367,27 @@ SHA-256 of their label; the last `round(n × holdout)` are held out). It is acce
 1. every member's response, in generalised form, is the same (else the counter-example names the
    first differing byte of two members), and
 2. the bundle with the proposal, served by the real `Runtime`, predicts each held-out member:
-   its rendered response passes the differ against the member's reference runs.
+   its rendered response passes the differ against the member's reference runs, reproduces
+   every member, and still predicts the held-out members of every proposal accepted before it
+   (a new rule must not take an earlier rule's requests).
+
+A `class:` family that is rejected and spans several request paths is proposed again per path
+(`<x> path <path>`, route `class.<set>.<x>.p<sha256(path)[..8]>`), for each path with at least
+`min_members` members: a query family that mixes an existing page with missing ones gives a
+rule for the existing page's queries.
+
+**Precedence.** The runtime answers with the first validated class rule whose conditions hold.
+A class rule is placed before every class rule with fewer conditions, so a rule for one path
+precedes a rule for any path, whatever order they were accepted in.
+
+**Exceptions** (`exceptions` in the proposal report, at most 64, and the compile report's last
+column). After all proposals, every probe outside the accepted families whose route is exact is
+asked of a runtime holding only the generalised routes (parametric routes, then class rules in
+precedence order). A probe a class rule would answer, and whose reference answer has another
+generalised form, is an exception of that rule: it keeps its exact route, and requests of its
+shape that the corpus does not contain get the rule's answer, which is wrong for them. Exceptions
+do not reject a rule (an existing page among missing ones is an exception of the not-found
+rule by construction); they say where the rule stops being evidence.
 
 A class rule generalises only over the request-line dimensions its members vary in, the ones
 its held-out members test. Every dimension all members share becomes a condition: `method`,
@@ -405,7 +425,7 @@ than template expressions, or a blob byte is not covered by equal capture bytes.
 
 ### Compile report — `rsh-lab/compile@1`
 
-`{schema, profile, digest, routes, probes: [{set, probe, tier: exact|parametric|class|failed|skipped, routes, errors}], proposals: [{kind, family, route, members, trained, held_out, accepted, reason}], flows: [{kind: history|issued-value|connection-policy, detail}], unproven, required_facts: [{path, note}], warnings, errors: [{set, probe, field?, message}]}`.
+`{schema, profile, digest, routes, probes: [{set, probe, tier: exact|parametric|class|failed|skipped, routes, errors}], proposals: [{kind, family, route, members, trained, held_out, accepted, reason, exceptions?}], flows: [{kind: history|issued-value|connection-policy, detail}], unproven, required_facts: [{path, note}], warnings, errors: [{set, probe, field?, message}]}`.
 Skip reasons start with `not compiled: `.
 `unproven` lists sequences that look stateful (a response differs by connection history or by
 an earlier request) but cannot be compiled to a proven flow.

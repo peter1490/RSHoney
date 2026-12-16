@@ -275,6 +275,9 @@ pub enum FamilyMode {
     RandomEtag,
     /// `Server` moves after `Content-Type` (header order).
     HeaderOrder,
+    /// The query is ignored: `/docs/x?a=1` is the document `x`, and a 404 reflects the path
+    /// without its query.
+    QueryIgnored,
 }
 
 /// A server with path families: `/docs/<name>` documents, everything else a 404 that reflects
@@ -301,9 +304,14 @@ pub async fn start_family_mode(
             let special = special.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
-                let Some((_, path, _)) = read_request(&mut sock, &mut buf).await else {
+                let Some((_, mut path, _)) = read_request(&mut sock, &mut buf).await else {
                     return;
                 };
+                if mode == FamilyMode::QueryIgnored
+                    && let Some(q) = path.find('?')
+                {
+                    path.truncate(q);
+                }
                 tokio::time::sleep(Duration::from_micros(1_500)).await;
                 let date = http_date(env.now());
                 let etag = if mode == FamilyMode::RandomEtag {

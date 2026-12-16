@@ -281,6 +281,9 @@ async fn generalisation_accepted_when_it_holds() {
     };
     assert_eq!(tier("miss-git"), "class");
     assert_eq!(tier("doc-delta"), "parametric");
+    // The `/docs/{p}` documents are answered by the parametric route, not the class rule: no
+    // exception.
+    assert!(class.exceptions.is_empty(), "{:?}", class.exceptions);
     // Over TCP through the engine.
     let out = root.join("bundle");
     write_bundle(&c, &out).unwrap();
@@ -976,4 +979,115 @@ async fn answers_given_at_different_speeds_keep_their_latency() {
             .map(|d| (&d.timing, &d.timing_procedure))
             .collect::<Vec<_>>()
     );
+}
+
+const MIXED: &str = r#"  - id: miss-a
+    tags: ["class:miss"]
+    steps:
+      - send: 'GET /gone-a?z=1 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: miss-b
+    tags: ["class:miss"]
+    steps:
+      - send: 'GET /gone-b?z=2 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: miss-c
+    tags: ["class:miss"]
+    steps:
+      - send: 'GET /gone-c?z=3 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: miss-d
+    tags: ["class:miss"]
+    steps:
+      - send: 'GET /gone-d?z=4 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: mixed-x1
+    tags: ["class:mixed"]
+    steps:
+      - send: 'GET /docs/x?v=1 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: mixed-x2
+    tags: ["class:mixed"]
+    steps:
+      - send: 'GET /docs/x?v=2 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: mixed-x3
+    tags: ["class:mixed"]
+    steps:
+      - send: 'GET /docs/x?v=3 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: mixed-x4
+    tags: ["class:mixed"]
+    steps:
+      - send: 'GET /docs/x?v=4 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: mixed-m1
+    tags: ["class:mixed"]
+    steps:
+      - send: 'GET /lost-1?v=1 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: mixed-m2
+    tags: ["class:mixed"]
+    steps:
+      - send: 'GET /lost-2?v=2 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: docs-y
+    steps:
+      - send: 'GET /docs/y?k=1 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+"#;
+
+/// A family answered two ways is proposed again per path; the more specific rule takes
+/// precedence over a broader one accepted before it; a broad rule lists the probes it would
+/// mispredict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_family_answered_two_ways_is_proposed_per_path() {
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let env = ShiftEnv::new();
+    let corpus = common::write_set(root, "mixed", MIXED);
+    let s = common::start_family_mode(env.clone(), None, common::FamilyMode::QueryIgnored).await;
+    let t = common::write_target(root, "mixed", "A", s.addr, "web-f01");
+    let c = cap(
+        root,
+        &corpus,
+        &t,
+        ConditionKind::Immediate,
+        "immediate",
+        4,
+        env.clone(),
+    )
+    .await;
+    let dirs = vec![c];
+    let an = analyze(&Captures::load(&dirs).unwrap(), &AnalyzeOptions::default()).unwrap();
+    assert!(an.verdict.ok, "{:#?}", an.issues);
+    let path = root.join("mixed-analysis.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&an).unwrap()).unwrap();
+    let src = Source::load(&path, &dirs).unwrap();
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let c = compile(std::slice::from_ref(&src), &config(), sys)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let props = &c.report.proposals;
+    let find = |f: &str| {
+        props
+            .iter()
+            .find(|p| p.kind == "class" && p.family == f)
+            .unwrap_or_else(|| panic!("no proposal {f}: {props:#?}"))
+    };
+    let miss = find("miss");
+    assert!(miss.accepted, "{miss:#?}");
+    let whole = find("mixed");
+    assert!(!whole.accepted, "{whole:#?}");
+    let part = find("mixed path /docs/x");
+    assert!(part.accepted, "{part:#?}");
+    assert_eq!(part.members.len(), 4);
+    // The /lost-<n> members are one per path: no part of their own.
+    assert_eq!(props.iter().filter(|p| p.kind == "class").count(), 3);
+    // The part rule comes before the broader rule accepted earlier.
+    let pos = |id: &str| c.routes.iter().position(|r| r.id == id).unwrap();
+    assert!(pos(&part.route) < pos(&miss.route), "{:#?}", c.routes);
+    // `/docs/y?k=1` keeps its exact route; the broad rule would answer it with a 404.
+    assert_eq!(miss.exceptions, vec!["mixed/docs-y#0".to_owned()]);
+    assert!(part.exceptions.is_empty());
 }
