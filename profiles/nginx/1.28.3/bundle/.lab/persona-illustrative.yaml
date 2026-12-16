@@ -1,0 +1,17 @@
+# ILLUSTRATIVE — the persona values of reference nginx-1.28.3, extracted from its target
+# definition. For lab replays only: a deployed decoy must use its own persona.
+admin_email: webmaster@northwind-trading.example
+canonical_host: www.northwind-trading.example
+city: London
+content_mtime:
+  epoch_hex: 69b529dd
+  http_date: Sat, 14 Mar 2026 09:26:53 GMT
+  nginx_autoindex: 14-Mar-2026 09:26
+domain: northwind-trading.example
+organisation: Northwind Trading Ltd
+phone: +44 20 7946 0321
+server_names:
+- www.northwind-trading.example
+- northwind-trading.example
+site_title: Northwind Trading
+tagline: Wholesale coffee, tea and dry goods since 1998

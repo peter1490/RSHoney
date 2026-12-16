@@ -1,0 +1,44 @@
+{
+  "schema": "rsh-lab/sources@1",
+  "config": {
+    "profile": {
+      "id": "nginx-1.28.3",
+      "vendor": "nginx (official Docker image)",
+      "name": "nginx",
+      "version": "1.28.3",
+      "build": "nginx:1.28.3-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236",
+      "platform": "linux",
+      "captured": null
+    },
+    "allow_literals": [],
+    "generalise": {
+      "parametric": true,
+      "class_rules": true,
+      "holdout": 0.34,
+      "min_members": 3
+    },
+    "partial": false,
+    "inline_body_max": 256,
+    "gate": {
+      "tool_parity": 1.0,
+      "byte_parity": 1.0,
+      "detector_hits": 0,
+      "consistency_contradictions": 0,
+      "fingerprints_equal": true,
+      "timing_test": true
+    },
+    "leftover_min_len": 4,
+    "idle_close_ms": 1000
+  },
+  "sources": [
+    {
+      "set": "http-core",
+      "version": 1,
+      "sha256": "e9d00f8e0e516b20b534524bf859933f95af908299ccb4a59e207f114c40e624",
+      "analysis": "lab/out/work-1283/analysis-http-core.json",
+      "captures": [
+        "lab/out/captures/nginx-1.28.3-A-immediate-20261216T010906Z-d326"
+      ]
+    }
+  ]
+}
