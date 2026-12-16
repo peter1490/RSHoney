@@ -8549,6 +8549,7 @@ routes:
     all:
     - method:
         equals: GET
+    - query_present: false
     - version:
         equals: HTTP/1.1
     - not:

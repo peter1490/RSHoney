@@ -1,36 +1,60 @@
 {
   "schema": "rsh-lab/build@1",
   "bundle": "profiles/nginx/1.30.9/bundle",
-  "bundle_digest": "c95db20a83d445a46dbf6e366299b012a1a2ca2e1bd7ce37872e075005f52b65",
-  "replica": "127.0.0.1:57276",
-  "floor_us": 109,
+  "bundle_digest": "7a7eaeb05bcbfe24d5300cc2656c5d9dcff4d9949cfdab2c944608e824ba4a63",
+  "replica": "127.0.0.1:64464",
+  "floor_us": 110,
   "floors_us": [
-    120,
-    137,
-    101,
-    120,
-    100,
-    109,
+    96,
+    110,
+    97,
     108,
+    119,
+    190,
+    122,
+    117,
     103,
-    118,
-    108
+    84
+  ],
+  "floor_corrections_us": [
+    -3,
+    -2,
+    -10,
+    -7,
+    -8,
+    -10,
+    -16,
+    -15,
+    -15,
+    -13
+  ],
+  "residuals_us": [
+    2,
+    -18,
+    5,
+    -3,
+    -17,
+    -92,
+    2,
+    0,
+    17,
+    40
   ],
   "sets": [
     {
       "set": "http-core",
-      "captures": "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T053019Z-f68b",
+      "captures": "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T061611Z-03b3",
       "rep_captures": [
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T053019Z-f68b",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T053138Z-aa24",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T053256Z-3621",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T053415Z-b7a3",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T053533Z-2e85",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T053652Z-f762",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T053810Z-e011",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T053929Z-5069",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T054047Z-6997",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T054206Z-0e2b"
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T061611Z-03b3",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T061730Z-b26c",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T061848Z-a83f",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T062007Z-da35",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T062125Z-2f14",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T062244Z-46e1",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T062402Z-71b8",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T062521Z-73d0",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T062639Z-96f9",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T062758Z-8bda"
       ],
       "probes": 157,
       "byte_parity": "157/157",
@@ -1018,7 +1042,7 @@
     "consistency",
     "tls"
   ],
-  "answers": 2830,
+  "answers": 3113,
   "misses": 0,
   "verdict": "pass"
 }

@@ -13,4 +13,4 @@ files:
   - { path: "coverage.yaml", sha256: 534ed1e6e647dd3f933a79e55a9ee713d172a9b1ca172a4474b1093c84117e21, size: 10311 }
   - { path: "flows/session.yaml", sha256: 23736430940b191d86dcfb19ac8539cdfa21c37d828176694b86133bf14f5089, size: 661 }
   - { path: "profile.yaml", sha256: ae3d3f00324ee804eeb55ad13e946513357dd6b9145f9688930bea9ad0725484, size: 27466 }
-  - { path: "routes/compiled.yaml", sha256: d3bf1c7dd12910a5dba73f43b9160435e149741a39f83fadefbb2264d46d15f9, size: 192791 }
+  - { path: "routes/compiled.yaml", sha256: 29fcaf55006149176faf368b8c8250d3d83ec7a0c7197b628ce1394bfc2676ab, size: 192818 }

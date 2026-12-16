@@ -1,7 +1,7 @@
 {
   "schema": "rsh-lab/compile@1",
   "profile": "nginx-1.30.9",
-  "digest": "c95db20a83d445a46dbf6e366299b012a1a2ca2e1bd7ce37872e075005f52b65",
+  "digest": "7a7eaeb05bcbfe24d5300cc2656c5d9dcff4d9949cfdab2c944608e824ba4a63",
   "routes": 148,
   "probes": [
     {
@@ -1472,6 +1472,25 @@
     },
     {
       "kind": "class",
+      "family": "absolute-uri path /",
+      "route": "class.http-core.absolute-uri.p8a5edab2",
+      "members": [
+        "http-core/absolute-uri-proxy#0",
+        "http-core/absolute-uri-https#0",
+        "http-core/absolute-uri-host-missing#0"
+      ],
+      "trained": [
+        "http-core/absolute-uri-https#0",
+        "http-core/absolute-uri-proxy#0"
+      ],
+      "held_out": [
+        "http-core/absolute-uri-host-missing#0"
+      ],
+      "accepted": false,
+      "reason": "held-out http-core/absolute-uri-host-missing is not predicted: m0/status : bytes differ at byte 0 (expected HTTP/1.1 400 Bad Request\\r\\n, got HTTP/1.1 200 OK\\r\\n)"
+    },
+    {
+      "kind": "class",
       "family": "dir-redirect",
       "route": "",
       "members": [
@@ -1506,7 +1525,73 @@
         "http-core/get-404-dir#0"
       ],
       "accepted": true,
-      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-core/get-root#0",
+        "http-core/get-root-minimal#0",
+        "http-core/get-root-curl#0",
+        "http-core/get-index-html#0",
+        "http-core/get-about#0",
+        "http-core/get-contact#0",
+        "http-core/get-robots#0",
+        "http-core/get-favicon#0",
+        "http-core/get-sitemap#0",
+        "http-core/get-security-txt#0",
+        "http-core/get-css#0",
+        "http-core/get-js#0",
+        "http-core/get-svg#0",
+        "http-core/get-csv#0",
+        "http-core/get-txt#0",
+        "http-core/get-dir-no-slash#0",
+        "http-core/get-dir-index#0",
+        "http-core/get-page-in-dir#0",
+        "http-core/get-autoindex#0",
+        "http-core/get-autoindex-sub#0",
+        "http-core/get-autoindex-no-slash#0",
+        "http-core/inm-star#0",
+        "http-core/inm-wrong#0",
+        "http-core/inm-weak#0",
+        "http-core/inm-list#0",
+        "http-core/inm-unquoted#0",
+        "http-core/ims-future#0",
+        "http-core/ims-past#0",
+        "http-core/ims-epoch#0",
+        "http-core/ims-rfc850#0",
+        "http-core/ims-asctime#0",
+        "http-core/ims-invalid#0",
+        "http-core/ims-persona-a#0",
+        "http-core/ims-persona-b#0",
+        "http-core/ims-on-dir#0",
+        "http-core/ius-past#0",
+        "http-core/ius-future#0",
+        "http-core/im-star#0",
+        "http-core/im-wrong#0",
+        "http-core/range-first#0",
+        "http-core/range-suffix#0",
+        "http-core/range-open#0",
+        "http-core/range-multi#0",
+        "http-core/range-many#0",
+        "http-core/range-unsatisfiable#0",
+        "http-core/range-invalid#0",
+        "http-core/range-reversed#0",
+        "http-core/range-unit#0",
+        "http-core/range-on-dir#0",
+        "http-core/if-range-wrong#0",
+        "http-core/if-range-date#0",
+        "http-core/connection-upper#0",
+        "http-core/connection-list#0",
+        "http-core/te-trailers#0",
+        "http-core/keepalive-timeout#0",
+        "http-core/host-empty#0",
+        "http-core/host-addr#0",
+        "http-core/host-addr-port#0",
+        "http-core/host-localhost#0",
+        "http-core/host-unknown#0",
+        "http-core/host-random#0",
+        "http-core/host-port-mismatch#0",
+        "http-core/host-port-empty#0",
+        "http-core/host-port-invalid#0"
+      ]
     },
     {
       "kind": "class",
@@ -1543,6 +1628,41 @@
         "http-core/range-suffix#0",
         "http-core/range-on-404#0",
         "http-core/range-on-dir#0"
+      ],
+      "accepted": false,
+      "reason": "http-core/range-many#0 answers differently from http-core/range-invalid#0: first differing byte 9: \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+278 bytes)\" vs \"416 Requested Range Not Satisfiable\\\\r\\\\nSer…(+347 bytes)\"; generalised forms differ: \"status: HTTP/1.1 200 OK\" vs \"status: HTTP/1.1 416 Requested Range Not Satisfiable\""
+    },
+    {
+      "kind": "class",
+      "family": "range@GET path /robots.txt",
+      "route": "",
+      "members": [
+        "http-core/range-first#0",
+        "http-core/range-suffix#0",
+        "http-core/range-open#0",
+        "http-core/range-multi#0",
+        "http-core/range-many#0",
+        "http-core/range-unsatisfiable#0",
+        "http-core/range-invalid#0",
+        "http-core/range-reversed#0",
+        "http-core/range-unit#0",
+        "http-core/if-range-wrong#0",
+        "http-core/if-range-date#0"
+      ],
+      "trained": [
+        "http-core/range-invalid#0",
+        "http-core/range-unsatisfiable#0",
+        "http-core/range-many#0",
+        "http-core/range-first#0",
+        "http-core/if-range-date#0",
+        "http-core/range-reversed#0",
+        "http-core/if-range-wrong#0"
+      ],
+      "held_out": [
+        "http-core/range-unit#0",
+        "http-core/range-multi#0",
+        "http-core/range-open#0",
+        "http-core/range-suffix#0"
       ],
       "accepted": false,
       "reason": "http-core/range-many#0 answers differently from http-core/range-invalid#0: first differing byte 9: \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+278 bytes)\" vs \"416 Requested Range Not Satisfiable\\\\r\\\\nSer…(+347 bytes)\"; generalised forms differ: \"status: HTTP/1.1 200 OK\" vs \"status: HTTP/1.1 416 Requested Range Not Satisfiable\""

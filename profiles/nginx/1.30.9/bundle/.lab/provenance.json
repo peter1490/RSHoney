@@ -1,6 +1,6 @@
 {
   "schema": "rsh-lab/provenance@1",
-  "bundle_digest": "c95db20a83d445a46dbf6e366299b012a1a2ca2e1bd7ce37872e075005f52b65",
+  "bundle_digest": "7a7eaeb05bcbfe24d5300cc2656c5d9dcff4d9949cfdab2c944608e824ba4a63",
   "routes": [
     {
       "route": "http-core.get-root.0",

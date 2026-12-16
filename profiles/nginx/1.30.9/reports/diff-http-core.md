@@ -3,7 +3,7 @@
 **Byte parity 157/176 (89.2 %)** — timing: passed
 
 - reference: nginx-1.30.9-A-immediate-20261215T152831Z-7284
-- candidate: nginx-1.30.9-replica-replica-20261216T053019Z-f68b (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T053138Z-aa24 (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T053256Z-3621 (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T053415Z-b7a3 (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T053533Z-2e85 (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T053652Z-f762 (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T053810Z-e011 (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T053929Z-5069 (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T054047Z-6997 (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T054206Z-0e2b (nginx-1.30.9 replica, 157 runs)
+- candidate: nginx-1.30.9-replica-replica-20261216T061611Z-03b3 (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T061730Z-b26c (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T061848Z-a83f (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T062007Z-da35 (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T062125Z-2f14 (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T062244Z-46e1 (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T062402Z-71b8 (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T062521Z-73d0 (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T062639Z-96f9 (nginx-1.30.9 replica, 157 runs), nginx-1.30.9-replica-replica-20261216T062758Z-8bda (nginx-1.30.9 replica, 157 runs)
 
 ## Failing probes
 
@@ -87,101 +87,101 @@
 
 Procedure: holm step-down over a family of 99 tests (98 classes tested alone; 9 covered by the omnibus test only, having fewer than 3 samples on a side or a smallest attainable p above Tarone's level 5.05e-4, plus one stratified omnibus test), family-wise false-alarm rate at most 0.05.
 
-Omnibus (van-elteren, 98 strata): z = -1.280, p = 0.2004, Holm-adjusted p = 1.0000, P(candidate slower) = 0.487; detects |P − ½| ≥ 0.044 with 80 % power — pass
+Omnibus (van-elteren, 98 strata): z = 1.164, p = 0.2444, Holm-adjusted p = 1.0000, P(candidate slower) = 0.512; detects |P − ½| ≥ 0.044 with 80 % power — pass
 
 | Class | n ref | n cand | median ref µs | median cand µs | test | D | critical D | p | Holm p | Result |
 |---|---|---|---|---|---|---|---|---|---|---|
-| absolute-uri | 80 | 80 | 716 | 705 | ks-exact | 0.088 | 0.325 | 9.220e-1 | 1.000e0 | pass |
-| accept-bogus | 10 | 10 | 691 | 680 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| accept-json-404 | 10 | 10 | 683 | 695 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| accept-language-fr | 10 | 10 | 738 | 729 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| accept-none | 10 | 10 | 731 | 708 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| ae-br | 10 | 10 | 746 | 709 | ks-exact | 0.500 | 0.900 | 1.678e-1 | 1.000e0 | pass |
-| ae-gzip | 10 | 10 | 915 | 833 | ks-exact | 0.500 | 0.900 | 1.678e-1 | 1.000e0 | pass |
-| ae-gzip-html | 10 | 10 | 800 | 752 | ks-exact | 0.500 | 0.900 | 1.678e-1 | 1.000e0 | pass |
-| ae-identity-refused | 10 | 10 | 776 | 742 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| ae-star | 10 | 10 | 744 | 745 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| autoindex | 30 | 20 | 1179 | 1227 | ks-exact | 0.133 | 0.567 | 9.718e-1 | 1.000e0 | pass |
-| bad-method | 60 | 60 | 679 | 668 | ks-exact | 0.200 | 0.383 | 1.821e-1 | 1.000e0 | pass |
-| cache-control-no-cache | 10 | 10 | 2130 | 2058 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| connect-external | 10 | 10 | 987 | 1040 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| connect-self | 10 | 10 | 1003 | 1046 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
-| connection-list | 10 | 10 | 1310 | 1110 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| connection-upper | 10 | 10 | 1804 | 1875 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| cookie-sent | 10 | 10 | 1358 | 1376 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| delete-file | 10 | 10 | 1659 | 1199 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| dir-redirect | 40 | 30 | 988 | 1101 | ks-exact | 0.367 | 0.483 | 1.535e-2 | 1.000e0 | pass |
-| dnt-gpc | 10 | 10 | 1262 | 1259 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| forwarded-headers | 10 | 10 | 1712 | 1696 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| get-with-body | 10 | 10 | 937 | 961 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| h2-prior-knowledge | 10 | 10 | 3600 | 4594 | ks-exact | 0.500 | 0.900 | 1.678e-1 | 1.000e0 | pass |
-| head-with-body | 10 | 10 | 834 | 824 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| host-addr | 10 | 10 | 1555 | 2614 | ks-exact | 0.800 | 0.900 | 2.057e-3 | 2.036e-1 | pass |
-| host-addr-port | 10 | 10 | 1431 | 1641 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
-| host-dotdot | 10 | 10 | 651 | 629 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| host-duplicate | 10 | 10 | 723 | 676 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| host-duplicate-same | 10 | 10 | 622 | 596 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| host-empty | 10 | 10 | 1476 | 1601 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| host-ipv6 | 10 | 10 | 918 | 1077 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
-| host-ipv6-unbracketed | 10 | 10 | 740 | 731 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| host-localhost | 10 | 10 | 1264 | 1267 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| host-long | 10 | 10 | 778 | 1096 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
-| host-port-empty | 10 | 10 | 962 | 999 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| host-port-invalid | 10 | 10 | 930 | 870 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| host-port-mismatch | 10 | 10 | 950 | 1049 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| host-random | 10 | 10 | 1117 | 1040 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| host-slash | 10 | 10 | 762 | 816 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| host-space | 10 | 10 | 698 | 766 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| host-trailing-dot | 10 | 10 | 920 | 945 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| host-underscore | 10 | 10 | 853 | 843 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| host-unknown | 10 | 10 | 1140 | 1320 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
-| host-upper | 10 | 10 | 930 | 1089 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| host-userinfo | 10 | 10 | 776 | 766 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| im-on-404 | 10 | 10 | 639 | 623 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| im-star | 10 | 10 | 646 | 697 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| im-wrong | 10 | 10 | 664 | 657 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| ims-asctime | 10 | 10 | 740 | 701 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
-| ims-epoch | 10 | 10 | 696 | 650 | ks-exact | 0.500 | 0.900 | 1.678e-1 | 1.000e0 | pass |
-| ims-future | 10 | 10 | 786 | 768 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| ims-invalid | 10 | 10 | 691 | 691 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| ims-on-dir | 10 | 10 | 923 | 916 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| ims-past | 10 | 10 | 754 | 776 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| ims-persona-a | 10 | 10 | 684 | 791 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
-| ims-persona-b | 10 | 10 | 709 | 665 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| ims-rfc850 | 10 | 10 | 720 | 692 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| inm-list | 10 | 10 | 769 | 735 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| inm-star | 10 | 10 | 827 | 855 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| inm-unquoted | 10 | 10 | 747 | 725 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| inm-weak | 10 | 10 | 791 | 763 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| inm-wrong | 10 | 10 | 796 | 801 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| ius-future | 10 | 10 | 674 | 645 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| ius-past | 10 | 10 | 679 | 659 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
-| keepalive-default-11 | 20 | 20 | 2741 | 2546 | ks-exact | 0.250 | 0.650 | 5.713e-1 | 1.000e0 | pass |
-| keepalive-two | 20 | 20 | 2082 | 1007 | ks-exact | 0.250 | 0.650 | 5.713e-1 | 1.000e0 | pass |
-| limits | 10 | 10 | 1238 | 1239 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| notfound | 50 | 40 | 839 | 772 | ks-exact | 0.180 | 0.425 | 4.204e-1 | 1.000e0 | pass |
-| options-root | 10 | 10 | 618 | 697 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| options-star | 10 | 10 | 639 | 618 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
-| options-static | 10 | 10 | 603 | 587 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| patch-root | 10 | 10 | 1440 | 1186 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
-| pipeline-head-get | 10 | 10 | 1291 | 1141 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| pipeline-three | 10 | 10 | 2147 | 2462 | ks-exact | 0.500 | 0.900 | 1.678e-1 | 1.000e0 | pass |
-| pipeline-two | 10 | 10 | 2442 | 2518 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
-| post-404 | 10 | 10 | 731 | 692 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| post-chunked | 10 | 10 | 690 | 684 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| post-empty | 10 | 10 | 678 | 647 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| post-expect-100 | 10 | 10 | 758 | 735 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| post-no-length | 10 | 10 | 683 | 701 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| post-root | 10 | 10 | 750 | 716 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| post-static | 10 | 10 | 675 | 666 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| put-file | 10 | 10 | 2855 | 2676 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| put-root | 10 | 10 | 1779 | 1770 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| range | 140 | 140 | 629 | 603 | ks-exact | 0.186 | 0.243 | 1.583e-2 | 1.000e0 | pass |
-| referer | 10 | 10 | 1325 | 1425 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| root | 70 | 50 | 1662 | 3281 | ks-exact | 0.291 | 0.369 | 1.113e-2 | 1.000e0 | pass |
-| static | 150 | 140 | 1251 | 1332 | ks-exact | 0.085 | 0.236 | 6.355e-1 | 1.000e0 | pass |
-| te-trailers | 10 | 10 | 1282 | 1307 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
-| timeout | 10 | 10 | 1258 | 1487 | ks-exact | 0.600 | 0.900 | 5.245e-2 | 1.000e0 | pass |
+| absolute-uri | 80 | 80 | 716 | 732 | ks-exact | 0.087 | 0.325 | 9.220e-1 | 1.000e0 | pass |
+| accept-bogus | 10 | 10 | 691 | 663 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| accept-json-404 | 10 | 10 | 683 | 690 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| accept-language-fr | 10 | 10 | 738 | 690 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| accept-none | 10 | 10 | 731 | 718 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| ae-br | 10 | 10 | 746 | 734 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| ae-gzip | 10 | 10 | 915 | 875 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| ae-gzip-html | 10 | 10 | 800 | 836 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| ae-identity-refused | 10 | 10 | 776 | 813 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| ae-star | 10 | 10 | 744 | 709 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| autoindex | 30 | 20 | 1179 | 1262 | ks-exact | 0.167 | 0.567 | 8.602e-1 | 1.000e0 | pass |
+| bad-method | 60 | 60 | 679 | 681 | ks-exact | 0.100 | 0.383 | 9.284e-1 | 1.000e0 | pass |
+| cache-control-no-cache | 10 | 10 | 2130 | 2134 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| connect-external | 10 | 10 | 987 | 934 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| connect-self | 10 | 10 | 1003 | 1019 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| connection-list | 10 | 10 | 1310 | 1197 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| connection-upper | 10 | 10 | 1804 | 1805 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| cookie-sent | 10 | 10 | 1358 | 1402 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| delete-file | 10 | 10 | 1659 | 2024 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| dir-redirect | 40 | 30 | 988 | 1090 | ks-exact | 0.258 | 0.483 | 1.751e-1 | 1.000e0 | pass |
+| dnt-gpc | 10 | 10 | 1262 | 1290 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| forwarded-headers | 10 | 10 | 1712 | 1786 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| get-with-body | 10 | 10 | 937 | 946 | ks-exact | 0.500 | 0.900 | 1.678e-1 | 1.000e0 | pass |
+| h2-prior-knowledge | 10 | 10 | 3600 | 3735 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| head-with-body | 10 | 10 | 834 | 831 | ks-exact | 0.100 | 0.900 | 1.000e0 | 1.000e0 | pass |
+| host-addr | 10 | 10 | 1555 | 2416 | ks-exact | 0.600 | 0.900 | 5.245e-2 | 1.000e0 | pass |
+| host-addr-port | 10 | 10 | 1431 | 1443 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| host-dotdot | 10 | 10 | 651 | 593 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| host-duplicate | 10 | 10 | 723 | 638 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| host-duplicate-same | 10 | 10 | 622 | 676 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| host-empty | 10 | 10 | 1476 | 1657 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| host-ipv6 | 10 | 10 | 918 | 989 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| host-ipv6-unbracketed | 10 | 10 | 740 | 734 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| host-localhost | 10 | 10 | 1264 | 1510 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| host-long | 10 | 10 | 778 | 794 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| host-port-empty | 10 | 10 | 962 | 1212 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| host-port-invalid | 10 | 10 | 930 | 923 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| host-port-mismatch | 10 | 10 | 950 | 1055 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| host-random | 10 | 10 | 1117 | 1140 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| host-slash | 10 | 10 | 762 | 770 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| host-space | 10 | 10 | 698 | 646 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| host-trailing-dot | 10 | 10 | 920 | 831 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| host-underscore | 10 | 10 | 853 | 810 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| host-unknown | 10 | 10 | 1140 | 1237 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| host-upper | 10 | 10 | 930 | 836 | ks-exact | 0.500 | 0.900 | 1.678e-1 | 1.000e0 | pass |
+| host-userinfo | 10 | 10 | 776 | 835 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| im-on-404 | 10 | 10 | 639 | 608 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| im-star | 10 | 10 | 646 | 634 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| im-wrong | 10 | 10 | 664 | 638 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| ims-asctime | 10 | 10 | 740 | 748 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| ims-epoch | 10 | 10 | 696 | 717 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| ims-future | 10 | 10 | 786 | 790 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| ims-invalid | 10 | 10 | 691 | 702 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| ims-on-dir | 10 | 10 | 923 | 907 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| ims-past | 10 | 10 | 754 | 708 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| ims-persona-a | 10 | 10 | 684 | 733 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| ims-persona-b | 10 | 10 | 709 | 696 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| ims-rfc850 | 10 | 10 | 720 | 690 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| inm-list | 10 | 10 | 769 | 750 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| inm-star | 10 | 10 | 827 | 822 | ks-exact | 0.100 | 0.900 | 1.000e0 | 1.000e0 | pass |
+| inm-unquoted | 10 | 10 | 747 | 683 | ks-exact | 0.500 | 0.900 | 1.678e-1 | 1.000e0 | pass |
+| inm-weak | 10 | 10 | 791 | 774 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| inm-wrong | 10 | 10 | 796 | 773 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| ius-future | 10 | 10 | 674 | 656 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| ius-past | 10 | 10 | 679 | 674 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| keepalive-default-11 | 20 | 20 | 2741 | 2708 | ks-exact | 0.250 | 0.650 | 5.713e-1 | 1.000e0 | pass |
+| keepalive-two | 20 | 20 | 2082 | 945 | ks-exact | 0.200 | 0.650 | 8.320e-1 | 1.000e0 | pass |
+| limits | 10 | 10 | 1238 | 1328 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| notfound | 50 | 40 | 839 | 872 | ks-exact | 0.105 | 0.425 | 9.455e-1 | 1.000e0 | pass |
+| options-root | 10 | 10 | 618 | 799 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| options-star | 10 | 10 | 639 | 815 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| options-static | 10 | 10 | 603 | 594 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| patch-root | 10 | 10 | 1440 | 1564 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| pipeline-head-get | 10 | 10 | 1291 | 1557 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| pipeline-three | 10 | 10 | 2147 | 2495 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| pipeline-two | 10 | 10 | 2442 | 2184 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| post-404 | 10 | 10 | 731 | 681 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| post-chunked | 10 | 10 | 690 | 631 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| post-empty | 10 | 10 | 678 | 659 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| post-expect-100 | 10 | 10 | 758 | 781 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| post-no-length | 10 | 10 | 683 | 657 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| post-root | 10 | 10 | 750 | 799 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| post-static | 10 | 10 | 675 | 703 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| put-file | 10 | 10 | 2855 | 2679 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| put-root | 10 | 10 | 1779 | 1901 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| range | 140 | 140 | 629 | 617 | ks-exact | 0.100 | 0.243 | 4.873e-1 | 1.000e0 | pass |
+| referer | 10 | 10 | 1325 | 1519 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| root | 70 | 50 | 1662 | 2439 | ks-exact | 0.291 | 0.369 | 1.113e-2 | 1.000e0 | pass |
+| static | 150 | 140 | 1251 | 1412 | ks-exact | 0.115 | 0.236 | 2.650e-1 | 1.000e0 | pass |
+| te-trailers | 10 | 10 | 1282 | 866 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| timeout | 10 | 10 | 1258 | 1578 | ks-exact | 0.500 | 0.900 | 1.678e-1 | 1.000e0 | pass |
 | tls-clienthello-no-sni | 10 | 0 | 2072 | 0 | not tested: fewer than 3 samples per side (omnibus only) | – | – | – | – | omnibus only |
 | tls-host-mismatch | 10 | 0 | 606 | 0 | not tested: fewer than 3 samples per side (omnibus only) | – | – | – | – | omnibus only |
 | tls-http10-no-host | 10 | 0 | 685 | 0 | not tested: fewer than 3 samples per side (omnibus only) | – | – | – | – | omnibus only |
@@ -190,13 +190,13 @@ Omnibus (van-elteren, 98 strata): z = -1.280, p = 0.2004, Holm-adjusted p = 1.00
 | tls-options | 10 | 0 | 474 | 0 | not tested: fewer than 3 samples per side (omnibus only) | – | – | – | – | omnibus only |
 | tls-sni-addr-like | 10 | 0 | 1113 | 0 | not tested: fewer than 3 samples per side (omnibus only) | – | – | – | – | omnibus only |
 | tls-sni-other | 10 | 0 | 1738 | 0 | not tested: fewer than 3 samples per side (omnibus only) | – | – | – | – | omnibus only |
-| trace-max-forwards | 10 | 10 | 1148 | 887 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
-| trace-root | 10 | 10 | 1206 | 1251 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
-| upgrade-h2c | 10 | 10 | 3712 | 3652 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| upgrade-tls | 10 | 10 | 3997 | 4053 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
-| upgrade-websocket | 10 | 10 | 676 | 612 | ks-exact | 0.600 | 0.900 | 5.245e-2 | 1.000e0 | pass |
-| version | 60 | 60 | 1611 | 1148 | ks-exact | 0.067 | 0.383 | 9.995e-1 | 1.000e0 | pass |
-| webdav | 80 | 80 | 829 | 773 | ks-exact | 0.162 | 0.325 | 2.424e-1 | 1.000e0 | pass |
+| trace-max-forwards | 10 | 10 | 1148 | 998 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| trace-root | 10 | 10 | 1206 | 1278 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| upgrade-h2c | 10 | 10 | 3712 | 4102 | ks-exact | 0.300 | 0.900 | 7.869e-1 | 1.000e0 | pass |
+| upgrade-tls | 10 | 10 | 3997 | 3795 | ks-exact | 0.200 | 0.900 | 9.945e-1 | 1.000e0 | pass |
+| upgrade-websocket | 10 | 10 | 676 | 648 | ks-exact | 0.400 | 0.900 | 4.175e-1 | 1.000e0 | pass |
+| version | 60 | 60 | 1611 | 2056 | ks-exact | 0.167 | 0.383 | 3.777e-1 | 1.000e0 | pass |
+| webdav | 80 | 80 | 829 | 812 | ks-exact | 0.075 | 0.325 | 9.794e-1 | 1.000e0 | pass |
 | wrong-protocol | 30 | 0 | 1369 | 0 | not tested: fewer than 3 samples per side (omnibus only) | – | – | – | – | omnibus only |
 
 ## All probes
