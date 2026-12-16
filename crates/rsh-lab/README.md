@@ -238,10 +238,12 @@ the compile with the field and the probe named (`--partial` drops such probes an
   exceptions (percent-encoded paths nginx normalises). One probe dropped (`q-16k`: a request
   line beyond the engine's 16 KiB limit).
 - Timing, measured: the `range` class (14 probes, 140 samples, the gate's most sensitive class
-  test, critical KS distance 0.243) is the replica's closest call: replica median 601–636 µs
-  against 629 µs (1.30.9) and 667 µs (1.28.3) in the compile captures, D between 0.14 and
-  0.24, and once a failure at D = 0.243 (adjusted p = 0.049) before the floor was measured on
-  the replica's own answers. Two reference sessions of the same nginx 1.30.9 range probes, six
+  test, critical KS distance 0.243) was the replica's closest call. Before the floor was
+  measured on the replica's own answers, its median was 601–636 µs against 629 µs (1.30.9)
+  and 667 µs (1.28.3), with D between 0.14 and 0.24, and it failed once at D = 0.243
+  (adjusted p = 0.049). In the published gates: 648 and 652 µs, D 0.129 and 0.086. The
+  replica answers `host-empty` 1.8–2.5 ms after its target (the runtime's work on an empty
+  `Host` exceeds the sampled latency); its 10-vs-10 class test cannot see this. Two reference sessions of the same nginx 1.30.9 range probes, six
   hours apart, differ by D = 0.393 (median 628 → 727 µs): the reference varies more between
   sessions than the replica differs from it, and the gate's 5 % false-alarm rate holds only for
   a replay in the conditions of the capture.

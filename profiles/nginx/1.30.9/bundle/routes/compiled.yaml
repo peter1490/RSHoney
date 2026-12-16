@@ -8558,6 +8558,30 @@ routes:
         anomaly: bad-version
     - not:
         anomaly: missing-host
+    - not:
+        anomaly: absolute-form-target
+    - not:
+        anomaly: asterisk-form-target
+    - not:
+        anomaly: authority-form-target
+    - not:
+        anomaly: duplicate-host
+    - not:
+        anomaly: http09-simple-request
+    - not:
+        anomaly: http2-preface
+    - not:
+        anomaly: missing-target
+    - not:
+        anomaly: missing-version
+    - not:
+        anomaly: non-http
+    - not:
+        anomaly: pipelined-data
+    - not:
+        anomaly: trailing-garbage
+    - not:
+        anomaly: unusual-version
   priority: 0
   response:
     status: HTTP/1.1 404 Not Found

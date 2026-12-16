@@ -1,7 +1,7 @@
 {
   "schema": "rsh-lab/compile@1",
   "profile": "nginx-1.28.3",
-  "digest": "910b435dd1a78aadd24149f7e479793272558aa5bea144830340d1dba707ac97",
+  "digest": "4c1b16565edaf8cda7af5c3219583b63781ef2e6093ed10ab6b6a13d0c07d444",
   "routes": 149,
   "probes": [
     {

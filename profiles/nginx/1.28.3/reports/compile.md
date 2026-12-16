@@ -1,6 +1,6 @@
 # Compile
 
-Profile `nginx-1.28.3`, 149 route(s), manifest 910b435dd1a7.
+Profile `nginx-1.28.3`, 149 route(s), manifest 4c1b16565eda.
 
 Probes: class 3, exact 154, skipped 19.
 

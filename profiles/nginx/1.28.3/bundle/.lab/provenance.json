@@ -1,6 +1,6 @@
 {
   "schema": "rsh-lab/provenance@1",
-  "bundle_digest": "910b435dd1a78aadd24149f7e479793272558aa5bea144830340d1dba707ac97",
+  "bundle_digest": "4c1b16565edaf8cda7af5c3219583b63781ef2e6093ed10ab6b6a13d0c07d444",
   "routes": [
     {
       "route": "http-core.get-root.0",
@@ -64166,9 +64166,9 @@
       "route": "class.http-core.notfound-GET",
       "tier": "class",
       "members": [
-        "http-core/get-404-dir#0",
         "http-core/get-404-fixed#0",
-        "http-core/get-404-no-ext#0"
+        "http-core/get-404-no-ext#0",
+        "http-core/get-404-dir#0"
       ],
       "exemplar": {
         "source": 0,
