@@ -66,6 +66,9 @@ pub struct BuiltDecoy {
     pub unsupported: Vec<String>,
     /// Session cap from the decoy (none today: the node limit applies).
     pub session_cap: Option<usize>,
+    /// The persona's credential policy; its emitters redact the persona's passwords from
+    /// every event ([`HoneyAuth::redact`]).
+    pub auth: Arc<HoneyAuth>,
     parent: CancellationToken,
     sessions: Mutex<CancellationToken>,
     killed: Mutex<Option<String>>,
@@ -309,6 +312,7 @@ pub fn build(decoy: &Decoy, inputs: &BuildInputs<'_>) -> Result<BuiltDecoy, Farm
         routes,
         unsupported,
         session_cap: None,
+        auth: Arc::new(auth),
         parent,
         sessions: Mutex::new(sessions),
         killed: Mutex::new(None),

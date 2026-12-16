@@ -1,8 +1,9 @@
 //! `--check` for `frontend.tunnel`: key files readable (errors name the path, never a key),
 //! sensors authorisable, addresses owned once, stack personas loadable and accepted by
-//! rsh-netstack. Shows the hub's public key only.
+//! rsh-netstack, and a warning for every address whose persona draws predictable initial
+//! sequence numbers. Shows the hub's public key only.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -82,7 +83,7 @@ pub fn check(
             .map(|(id, s)| (id.as_str(), s.addresses.as_slice())),
     );
     let chosen = sensors::stack_personas(cfg, state);
-    let mut personas = BTreeSet::new();
+    let mut personas: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
     let mut tunnel_addresses = 0usize;
     for a in served.iter().collect::<BTreeSet<_>>() {
         match routes.get(a) {
@@ -105,7 +106,7 @@ pub fn check(
                 match sensors::persona_for(cfg, &chosen, *a) {
                     Some(p) => {
                         out.addresses.push(format!("{a} {p}"));
-                        personas.insert(p);
+                        personas.entry(p).or_default().push(*a);
                     }
                     None => out.errors.push(format!(
                         "decoy address {a}: no stack persona (frontend.tunnel.stack_personas)"
@@ -120,7 +121,7 @@ pub fn check(
             cfg.limits.max_addresses
         ));
     }
-    for name in personas {
+    for (name, addresses) in personas {
         let persona = catalog
             .descriptor("netstack", &name)
             .map_err(|e| e.to_string())
@@ -132,6 +133,15 @@ pub fn check(
                 continue;
             }
         };
+        if let Some(reason) =
+            super::flows::predictable_isn(&persona.tcp.isn, cfg.limits.unpredictable_isn_bits)
+        {
+            let list: Vec<String> = addresses.iter().map(ToString::to_string).collect();
+            out.warnings.push(format!(
+                "stack persona {name} (decoy addresses {}): predictable initial sequence numbers ({reason}); a blind spoofer can complete handshakes, so every reply on these addresses, established connections included, stays inside the amplification budget (frontend.tunnel.limits.amplification_allowance_bytes + amplification_ratio × bytes received)",
+                list.join(", ")
+            ));
+        }
         let probe = StackConfig {
             hosts: vec![HostConfig {
                 address: IpAddr::from([192, 0, 2, 1]),

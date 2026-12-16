@@ -15,7 +15,7 @@ listens, never runs a statement, never touches the host, and never opens a conne
 | `responder.rs` | recorded exchanges, then captured answers by category, else a miss |
 | `tls.rs` | the persona TLS handed to the engine, with ClientHello capture and the TLS event |
 | `telemetry.rs` | engine events → `rsh_core` events; host-statement capture; outbound targets |
-| `dbcommon` | `../redis/dbcommon.rs` (shared; Redis's copy when `svc-redis` is also built) |
+| `dbcommon` | `src/shared/dbcommon.rs`, shared with `redis` (built whatever features are on) |
 
 Public API: `services::tds::service() -> Arc<dyn Service>` (the registry calls it);
 `TdsInstance::build(&DecoyContext) -> Result<TdsInstance, String>`.

@@ -29,16 +29,16 @@ use rsh_proto_mailbox::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::services::smtp::check_hostname;
-use crate::services::smtp::common::{
-    BridgeLimits, CapturedMessage, EventPump, MessageCapture, ObjectSlot, StartTls,
+use crate::services::{DecoyContext, SessionCtx, SessionEnd};
+use crate::shared::auth::HoneyAuth;
+use crate::shared::mail::check_hostname;
+use crate::shared::mail::{
+    BridgeLimits, CapturedMessage, EVENT_QUEUE, EventPump, MessageCapture, ObjectSlot, StartTls,
     SurfaceOverride, SurfaceTls, TlsRef, aborted_credential, anomaly_event, any_account_for,
     close_reason, count_request, credential_event, descriptor_text, file_event, implicit_handshake,
     jsonify, label, line_event, load_descriptor, lossy_capped, ntlm_factory, parse_descriptor,
     resolve_tls, split_command,
 };
-use crate::services::{DecoyContext, SessionCtx, SessionEnd};
-use crate::shared::auth::HoneyAuth;
 
 /// Descriptor kind of mailbox seeds (`rsh_proto_mailbox::StoreSeed` documents).
 pub const SEED_KIND: &str = "mailbox-seed";
@@ -399,9 +399,9 @@ impl MailboxInstance {
     }
 
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
-        let (pump, task) = EventPump::start(&ctx, self.bridge.event_queue);
+        let (pump, task) = EventPump::start(&ctx, self.bridge.event_queue, EVENT_QUEUE);
         let (io, conn) = match (&self.tls.tls, self.tls.implicit) {
-            (Some(tls), true) => match implicit_handshake(tls, io, &ctx, &pump).await {
+            (Some(tls), true) => match implicit_handshake(tls, io, &ctx, pump.as_ref()).await {
                 Ok(v) => v,
                 Err(end) => {
                     pump.finish(task).await;

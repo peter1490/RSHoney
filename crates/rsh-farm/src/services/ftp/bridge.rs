@@ -20,13 +20,10 @@ use rsh_proto_ftp::{
     UploadWriter,
 };
 use rsh_recorder::{BodyMeta, BodyRole, BodyWriter};
-use rsh_tls::{PersonaUpgrader, ServerIdentity, TlsPersona};
+use rsh_tls::PersonaUpgrader;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 
 use super::descriptor::{CaptureSpec, DataSpec};
-use crate::events::Emitter;
 use crate::frontend::data::{DataListenRequest, DataListener, DataListeners};
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::services::SessionCtx;
@@ -101,91 +98,16 @@ fn jsonify<T: serde::Serialize>(v: &T) -> Value {
 // Event pump
 // ---------------------------------------------------------------------------------------------
 
-/// The bounded queue between the engine (whose callbacks must not block) and the bus.
-pub struct Pump {
-    tx: Mutex<Option<mpsc::Sender<Event>>>,
-    emitter: Arc<Emitter>,
-}
-
-impl std::fmt::Debug for Pump {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Pump").finish_non_exhaustive()
-    }
-}
-
-/// The task emptying a pump.
-#[derive(Debug)]
-pub struct PumpTask(JoinHandle<()>);
-
-impl Pump {
-    /// A pump for one session and the task that empties it into the session's emitter.
-    pub fn start(ctx: &SessionCtx, capacity: usize) -> (Arc<Self>, PumpTask) {
-        let (tx, mut rx) = mpsc::channel::<Event>(capacity.max(1));
-        let emitter = ctx.emitter.clone();
-        let task = tokio::spawn(async move {
-            while let Some(e) = rx.recv().await {
-                emitter.emit(e).await;
-            }
-        });
-        (
-            Arc::new(Self {
-                tx: Mutex::new(Some(tx)),
-                emitter: ctx.emitter.clone(),
-            }),
-            PumpTask(task),
-        )
-    }
-
-    /// Queues without waiting; a full queue drops the event, counted and reported.
-    pub fn push(&self, event: Event) {
-        let sent = match self.tx.lock().as_ref() {
-            Some(tx) => tx.try_send(event).is_ok(),
-            None => false,
-        };
-        if !sent {
-            self.emitter.event_dropped(EVENT_QUEUE);
-        }
-    }
-
-    /// Queues, waiting for room.
-    pub async fn send(&self, event: Event) {
-        let tx = self.tx.lock().clone();
-        match tx {
-            Some(tx) => {
-                if tx.send(event).await.is_err() {
-                    self.emitter.event_dropped(EVENT_QUEUE);
-                }
-            }
-            None => self.emitter.event_dropped(EVENT_QUEUE),
-        }
-    }
-
-    /// Closes the queue and waits until every queued event was emitted.
-    pub async fn finish(&self, task: PumpTask) {
-        drop(self.tx.lock().take());
-        let _ = task.0.await;
-    }
-}
+pub use crate::shared::pump::{EventPump as Pump, PumpTask};
 
 // ---------------------------------------------------------------------------------------------
 // TLS
 // ---------------------------------------------------------------------------------------------
 
-/// A TLS persona and the certificate it serves.
-pub struct FtpTls {
-    /// Handshake behaviour.
-    pub persona: Arc<TlsPersona>,
-    /// Certificate chain and key.
-    pub identity: Arc<ServerIdentity>,
-}
-
-impl std::fmt::Debug for FtpTls {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FtpTls")
-            .field("persona", &self.persona.name)
-            .finish_non_exhaustive()
-    }
-}
+/// A TLS persona and the certificate it serves. The FTP handshake itself stays here: data
+/// connections (`PROT P`) are upgraded too, and their TLS event is marked `channel: data`
+/// without stamping the session.
+pub use crate::shared::tls::ServiceTls as FtpTls;
 
 async fn handshake_event(
     capture: &HandshakeCapture,

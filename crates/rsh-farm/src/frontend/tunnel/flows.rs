@@ -10,13 +10,55 @@
 //! * packets a spoofed source could trigger without completing a TCP handshake — SYN-ACKs and
 //!   their retransmissions, resets, ICMP, UDP — count against an amplification budget: bytes
 //!   out ≤ `allowance + ratio × bytes in` for that remote address. Segments of established
-//!   TCP connections are not limited (the remote acknowledged the stack's initial sequence
-//!   number, which a spoofer does not see).
+//!   TCP connections are not limited when the address's stack persona draws unpredictable
+//!   initial sequence numbers (the remote acknowledged a number a spoofer does not see).
+//! * When the persona's initial sequence numbers are predictable ([`predictable_isn`]: a
+//!   counter, a constant, a small random increment), someone who sampled one from a
+//!   connection of their own can complete a handshake blind from a spoofed address. Then an
+//!   acknowledged ISN proves nothing, and every packet to that remote — established segments
+//!   included — counts against the same budget for as long as the flow lives.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
+
+use rsh_netstack::persona::IsnSpec;
+
+/// Why the initial sequence numbers of `spec` are predictable to someone who can sample
+/// them from connections of their own, or `None` when they are not. `min_bits`: the next
+/// number must take at least 2^`min_bits` equally likely values (given the previous one) to
+/// count as unpredictable.
+///
+/// Decided from the persona's description of the generator, never from its name:
+///
+/// * `random` (uniform per connection) and `hashed_clock` (RFC 6528: a keyed hash of the
+///   4-tuple, the key drawn per host and never sent) are unpredictable;
+/// * `counter` and `constant` are predictable whatever their parameters (the next value is
+///   the previous one plus a known step and clock);
+/// * `random_increment` is predictable when its increments take fewer than 2^`min_bits`
+///   values.
+pub fn predictable_isn(spec: &IsnSpec, min_bits: u32) -> Option<String> {
+    match spec {
+        IsnSpec::Random | IsnSpec::HashedClock { .. } => None,
+        IsnSpec::Counter { step, clock_hz } => Some(format!(
+            "a counter advanced by {step} per connection and {clock_hz} per second"
+        )),
+        IsnSpec::Constant { .. } => Some("a constant".to_owned()),
+        IsnSpec::RandomIncrement {
+            min,
+            max,
+            multiple_of,
+        } => {
+            let span = u64::from(max.saturating_sub(*min));
+            let choices = (span / u64::from((*multiple_of).max(1))).saturating_add(1);
+            let needed = 1u64.checked_shl(min_bits.min(63)).unwrap_or(u64::MAX);
+            (choices < needed).then(|| {
+                format!("a counter advanced by one of {choices} increments per connection")
+            })
+        }
+    }
+}
 
 /// Bounds of the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,8 +206,9 @@ impl FlowTable {
     }
 
     /// Checks a packet of `len` bytes from decoy address `local` to `remote`; `unverified`
-    /// when a spoofed source could have triggered it (see the module documentation). Returns
-    /// the sensor to send it through.
+    /// when a spoofed source could have triggered it, or when `local`'s initial sequence
+    /// numbers are predictable (see the module documentation). Returns the sensor to send it
+    /// through.
     pub fn egress(
         &mut self,
         now: Duration,
@@ -460,6 +503,57 @@ mod tests {
         assert_eq!(t.forget_sensor("edge-a"), 1);
         assert!(t.egress(now, ip(1), decoy(1), 1, false).is_err());
         assert!(t.egress(now, ip(2), decoy(2), 1, false).is_ok());
+    }
+
+    #[test]
+    fn isn_predictability_comes_from_the_generator() {
+        assert_eq!(predictable_isn(&IsnSpec::Random, 24), None);
+        assert_eq!(
+            predictable_isn(&IsnSpec::HashedClock { clock_hz: 250_000 }, 24),
+            None
+        );
+        for spec in [
+            IsnSpec::Counter {
+                step: 64_000,
+                clock_hz: 0,
+            },
+            IsnSpec::Counter {
+                step: 0x9e37_79b9,
+                clock_hz: 250_000,
+            },
+            IsnSpec::Constant { value: 7 },
+        ] {
+            assert!(predictable_isn(&spec, 24).is_some(), "{spec:?}");
+            assert!(predictable_isn(&spec, 0).is_some(), "{spec:?}");
+        }
+        // 2^16 increments: guessable; 2^32 - 1: not.
+        let small = IsnSpec::RandomIncrement {
+            min: 1,
+            max: 65_536,
+            multiple_of: 1,
+        };
+        assert!(predictable_isn(&small, 24).is_some_and(|r| r.contains("65536 increments")));
+        assert_eq!(predictable_isn(&small, 16), None);
+        let coarse = IsnSpec::RandomIncrement {
+            min: 0,
+            max: u32::MAX,
+            multiple_of: 64_000,
+        };
+        assert!(predictable_isn(&coarse, 24).is_some());
+        let wide = IsnSpec::RandomIncrement {
+            min: 0,
+            max: u32::MAX,
+            multiple_of: 1,
+        };
+        assert_eq!(predictable_isn(&wide, 24), None);
+        assert_eq!(predictable_isn(&wide, 32), None);
+        // A degenerate range (min above max) is one choice.
+        let flat = IsnSpec::RandomIncrement {
+            min: 9,
+            max: 3,
+            multiple_of: 0,
+        };
+        assert!(predictable_isn(&flat, 1).is_some());
     }
 
     #[test]

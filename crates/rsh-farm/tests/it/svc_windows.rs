@@ -263,6 +263,78 @@ async fn every_authentication_attempt_is_a_credential_event() {
     farm.stop().await;
 }
 
+/// Honey passwords typed into SMB share and file names and a wrong password never reach a
+/// published event or a log line at TRACE level.
+#[test]
+fn smb_honey_passwords_never_reach_an_event_or_a_log_line() {
+    traced_test(|| async {
+        let logs = TraceLogs::start();
+        let mut farm = smb_farm().await;
+        let addr = farm.addr(DECOY_IP, SMB);
+        let (user, domain, pass) = SVC_BACKUP;
+        let mut c = SmbClient::tcp(addr).await;
+        c.negotiate_21().await;
+        let _ = c.login(user, domain, &format!("{pass}!")).await;
+        assert_eq!(c.login(user, domain, pass).await.status(), status::SUCCESS);
+        let _ = c.tree_connect(pass).await;
+        assert_eq!(c.tree_connect("Public").await.status(), status::SUCCESS);
+        let r = c
+            .create(
+                &format!("Scans\\{pass}.txt"),
+                RW_ACCESS,
+                FILE_CREATE,
+                NON_DIRECTORY_FILE,
+            )
+            .await;
+        if r.status() == status::SUCCESS {
+            let fid = r.file_id();
+            let _ = c.write(fid, 0, JDOE.1.as_bytes()).await;
+            c.close(fid).await;
+        }
+        let _ = c
+            .create(JDOE.1, LIST_ACCESS, FILE_OPEN, DIRECTORY_FILE)
+            .await;
+        drop(c);
+        let _ = farm.wait_summaries(1).await;
+        farm.stop().await;
+        assert!(
+            published_contains(&farm, "[redacted]"),
+            "nothing was redacted"
+        );
+        assert_secrets_absent(&farm, &logs, &[pass, JDOE.1]);
+    });
+}
+
+/// The same for RDP: the honey password through NLA, a wrong one, and the password as the
+/// connection request's cookie.
+#[test]
+fn rdp_honey_passwords_never_reach_an_event_or_a_log_line() {
+    traced_test(|| async {
+        let logs = TraceLogs::start();
+        let mut farm = rdp_farm("illustrative-rdp-service-refuse.yaml").await;
+        let addr = farm.addr(DECOY_IP, RDP);
+        let (user, domain, pass) = SVC_BACKUP;
+        for (cookie, password) in [(Some(pass), pass), (None, "Winter2026!")] {
+            let mut c = RdpClient::tcp(addr).await;
+            let cookie = cookie.map(|p| format!("mstshash={p}"));
+            assert_eq!(
+                c.connect(cookie.as_deref(), proto::HYBRID).await,
+                Negotiated::Selected(proto::HYBRID)
+            );
+            let mut c = c.starttls().await;
+            c.nla(user, domain, password).await;
+            assert!(c.closed_within(Duration::from_secs(20)).await);
+        }
+        let _ = farm.wait_summaries(2).await;
+        farm.stop().await;
+        assert!(
+            published_contains(&farm, "[redacted]"),
+            "nothing was redacted"
+        );
+        assert_secrets_absent(&farm, &logs, &[pass]);
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn anonymous_sessions_reach_what_the_persona_grants() {
     let mut farm = smb_farm().await;
@@ -373,6 +445,74 @@ async fn opening_a_honey_file_emits_its_token() {
             .any(|e| str_at(e, "/rshoney/honeytoken/kind") == "document")
     );
     assert_events_valid(&v);
+    farm.stop().await;
+}
+
+/// A file a client wrote survives a rebuild of its decoy: share overlays live in the node's
+/// state store (`shared::overlay`), not in the service instance the reload replaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn written_files_survive_a_decoy_reload() {
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut NodeConfig, dir: &std::path::Path| {
+            configure_windows_with(c, "illustrative-smb-service.yaml");
+            let copy = dir.join("smb-service.yaml");
+            std::fs::copy(fixtures().join("illustrative-smb-service.yaml"), &copy)
+                .unwrap_or_else(|e| panic!("{e}"));
+            c.catalog
+                .descriptors
+                .entry("smb".into())
+                .or_default()
+                .insert("illustrative-gateway".into(), copy);
+        })),
+        decoys_from: Some(Box::new(|f: &Fleet| {
+            vec![f.decoy_with(&f.decoy, DECOY_IP, smb_surfaces())]
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    let body = b"kept across the reload\r\n".repeat(40);
+    let (user, domain, pass) = SVC_BACKUP;
+    let mut c = SmbClient::tcp(farm.addr(DECOY_IP, SMB)).await;
+    c.negotiate_21().await;
+    assert_eq!(c.login(user, domain, pass).await.status(), status::SUCCESS);
+    assert_eq!(c.tree_connect("Public").await.status(), status::SUCCESS);
+    let r = c
+        .create(
+            "Scans\\kept.txt",
+            RW_ACCESS,
+            FILE_CREATE,
+            NON_DIRECTORY_FILE,
+        )
+        .await;
+    assert_eq!(r.status(), status::SUCCESS);
+    let fid = r.file_id();
+    assert_eq!(c.write(fid, 0, &body).await.status(), status::SUCCESS);
+    c.close(fid).await;
+    drop(c);
+    let _ = farm.wait_summaries(1).await;
+
+    // A document the service read changes: the decoy is rebuilt.
+    let path = farm.dir.path().join("smb-service.yaml");
+    let mut text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
+    text.push_str("\n# edited for the reload test\n");
+    std::fs::write(&path, text).unwrap_or_else(|e| panic!("{e}"));
+    let report = farm
+        .node()
+        .reload()
+        .await
+        .unwrap_or_else(|| panic!("no rebuild"));
+    assert_eq!(report.changed.len(), 1, "{report:?}");
+
+    // The same actor finds its file in the rebuilt decoy.
+    let mut c = SmbClient::tcp(farm.addr(DECOY_IP, SMB)).await;
+    c.negotiate_21().await;
+    assert_eq!(c.login(user, domain, pass).await.status(), status::SUCCESS);
+    assert_eq!(c.tree_connect("Public").await.status(), status::SUCCESS);
+    let (st, back) = c.read_file("Scans\\kept.txt").await;
+    assert_eq!(st, status::SUCCESS, "the file did not survive the reload");
+    assert_eq!(back, body);
+    drop(c);
+    let _ = farm.wait_summaries(2).await;
     farm.stop().await;
 }
 
@@ -742,7 +882,6 @@ fn arbitrary_bytes_on_the_smb_surface_never_panic() {
 /// shipped code names no socket, file or process API).
 #[test]
 fn windows_sources_open_nothing_on_the_host() {
-    let root = crate_dir().join("src/services");
     let forbidden = [
         "TcpStream",
         "TcpSocket",
@@ -759,28 +898,34 @@ fn windows_sources_open_nothing_on_the_host() {
         "File::create",
     ];
     let mut scanned = 0;
-    for dir in ["smb", "rdp"] {
-        let entries = std::fs::read_dir(root.join(dir)).unwrap_or_else(|e| panic!("{e}"));
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            scanned += 1;
-            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
-            for (n, line) in text
-                .lines()
-                .take_while(|l| !l.contains("#[cfg(test)]"))
-                .enumerate()
-            {
-                for f in forbidden {
-                    assert!(
-                        !line.contains(f),
-                        "{}:{}: {f} in shipped code",
-                        path.display(),
-                        n + 1
-                    );
-                }
+    // The family's own modules, then the shared helpers it is built from.
+    let files = service_sources(
+        &["smb", "rdp"],
+        &[
+            "windows.rs",
+            "overlay.rs",
+            "descriptor.rs",
+            "pump.rs",
+            "credentials.rs",
+            "text.rs",
+            "auth.rs",
+        ],
+    );
+    for path in files {
+        scanned += 1;
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
+        for (n, line) in text
+            .lines()
+            .take_while(|l| !l.contains("#[cfg(test)]"))
+            .enumerate()
+        {
+            for f in forbidden {
+                assert!(
+                    !line.contains(f),
+                    "{}:{}: {f} in shipped code",
+                    path.display(),
+                    n + 1
+                );
             }
         }
     }
@@ -972,6 +1117,236 @@ async fn rdp_nla_attempts_are_judged_by_the_honey_accounts() {
         .unwrap_or_else(|| panic!("no CredSSP start"));
     assert_eq!(str_at(start, "/rshoney/rdp/client_version"), "6");
     assert_events_valid(&v);
+    farm.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// RDP hand-over to a twin
+// ---------------------------------------------------------------------------------------------
+
+const RDP_TWIN_POOL: &str = "rdp-twin";
+
+/// The real server's stand-in behind the twin's `rdp` service: a banner, then `twin:<line>`.
+async fn rdp_twin_server() -> (SocketAddr, Arc<AtomicU32>) {
+    use tokio::io::AsyncBufReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let connections = Arc::new(AtomicU32::new(0));
+    let count = connections.clone();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let (r, mut w) = s.into_split();
+                if w.write_all(b"TWIN-RDP\n").await.is_err() {
+                    return;
+                }
+                let mut lines = tokio::io::BufReader::new(r).lines();
+                while let Ok(Some(l)) = lines.next_line().await {
+                    if w.write_all(format!("twin:{l}\n").as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, connections)
+}
+
+/// A twin pool on the in-memory driver whose `rdp` service is `target`; the node's rules grant
+/// a twin to every lab decoy's session. With `stream`, `twins.stream` hands `rdp` surfaces
+/// over from the first byte.
+fn rdp_twins(target: SocketAddr, stream: bool) -> rsh_farm::config::TwinsSection {
+    let kind = serde_json::json!({
+        "spec": {
+            "kind": RDP_TWIN_POOL,
+            "services": [{ "name": "rdp", "port": 3389 }],
+            "limits": serde_json::to_value(rsh_twin::ResourceLimits::conservative())
+                .unwrap_or_else(|e| panic!("{e}")),
+            "network": serde_json::to_value(rsh_twin::NetworkAttachment::default())
+                .unwrap_or_else(|e| panic!("{e}")),
+            "backend": {
+                "driver": "docker",
+                "image": "illustrative/rdp-twin:latest",
+                "read_only_root": true,
+                "tmpfs": [],
+                "cap_add": [],
+                "user": null,
+                "hostname": null,
+                "env": {},
+            },
+        },
+        "warm": 1,
+        "max_twins": 2,
+        "session_time_limit_ms": 300_000,
+        "session_idle_limit_ms": 60_000,
+    });
+    let mut section = serde_json::json!({
+        "driver": { "kind": "memory", "targets": { "rdp": target.to_string() } },
+        "pool": {
+            "kinds": [kind],
+            "max_total_twins": 2,
+            "probe_max_age_ms": 30_000,
+            "probe_timeout_ms": 1_000,
+            "allow_without_probes": false,
+            "destroy_attempts": 2,
+            "timeouts": { "ready_poll_ms": 10 },
+        },
+        "node_rules": [{
+            "name": "lab-grant",
+            "effect": "grant",
+            "when": { "exposure_class_in": ["lab"] },
+        }],
+        "maintain_interval_ms": 50,
+    });
+    if stream {
+        section["stream"] = serde_json::json!({ "protocols": { "rdp": { "service": "rdp" } } });
+    }
+    serde_json::from_value(section).unwrap_or_else(|e| panic!("twins section: {e}"))
+}
+
+/// A Windows farm whose decoy serves RDP with the twin descriptor and a twin policy.
+async fn rdp_twin_farm(target: SocketAddr, stream: bool) -> Farm {
+    let section = rdp_twins(target, stream);
+    let pool: rsh_core::fleet::TwinPoolSpec = serde_json::from_value(serde_json::json!({
+        "name": RDP_TWIN_POOL,
+        "hypervisor": "firecracker",
+        "image": "illustrative/rdp-twin",
+        "image_sha256": "0".repeat(64),
+        "min_warm": 1,
+        "max_size": 2,
+        "idle_timeout_seconds": 60,
+        "max_session_seconds": 600,
+        "limits": { "vcpus": 1, "memory_mib": 256, "disk_mib": 512, "bandwidth_kbps": 1000 },
+    }))
+    .unwrap_or_else(|e| panic!("pool spec: {e}"));
+    let farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(move |c: &mut NodeConfig, _| {
+            configure_windows(c);
+            c.twins = Some(section);
+        })),
+        twin_pools: vec![pool],
+        decoys_from: Some(Box::new(|f: &Fleet| {
+            let mut d = f.decoy_with(&f.decoy, DECOY_IP, rdp_surfaces());
+            d.twin_policy.enabled = true;
+            d.twin_policy.pool = Some(RDP_TWIN_POOL.into());
+            d.twin_policy.max_concurrent = 1;
+            vec![d]
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    let manager = farm
+        .node()
+        .twins()
+        .unwrap_or_else(|| panic!("no twin manager"))
+        .clone();
+    for _ in 0..200 {
+        if manager.metrics().kinds.values().any(|k| k.warm >= 1) {
+            return farm;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("pool never warmed: {:?}", manager.metrics());
+}
+
+/// The first line the server sends on a fresh connection, and its answer to `hello`.
+async fn twin_exchange(addr: SocketAddr) -> (String, String) {
+    use tokio::io::AsyncBufReadExt;
+    let s = tokio::net::TcpStream::connect(addr)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut r = tokio::io::BufReader::new(s);
+    let mut banner = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(15), r.read_line(&mut banner)).await;
+    r.get_mut()
+        .write_all(b"hello\n")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut echo = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(15), r.read_line(&mut echo)).await;
+    (banner, echo)
+}
+
+/// `after_auth: twin`: an actor's first connection is the engine's even though the node's
+/// rules would grant a twin (only a honey logon or the watch list qualifies the RDP
+/// hand-over, and the logon is known only after the engine's handshake); after a honey NLA
+/// logon, the actor's next connection is relayed to the twin's `rdp` service from the first
+/// byte, with attached and detached twin events naming the pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rdp_hands_an_authenticated_actor_to_the_twin_on_its_next_connection() {
+    let (target, connections) = rdp_twin_server().await;
+    let mut farm = rdp_twin_farm(target, false).await;
+    let addr = farm.addr(DECOY_IP, RDP);
+
+    // First connection: the engine negotiates (the twin would have sent its banner first).
+    let mut c = RdpClient::tcp(addr).await;
+    assert_eq!(
+        c.connect(None, proto::HYBRID).await,
+        Negotiated::Selected(proto::HYBRID)
+    );
+    let mut c = c.starttls().await;
+    let (user, domain, pass) = SVC_BACKUP;
+    c.nla(user, domain, pass).await;
+    assert!(c.closed_within(Duration::from_secs(20)).await);
+    let v = farm.wait_summaries(1).await;
+    assert!(
+        of_dataset(&v, "rshoney.credential")
+            .iter()
+            .any(|e| str_at(e, "/rshoney/credential/result") == "accepted"),
+        "{v:?}"
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 0, "no twin yet");
+
+    // Next connection of the same actor: the twin from the first byte.
+    let (banner, echo) = twin_exchange(addr).await;
+    assert_eq!(banner, "TWIN-RDP\n");
+    assert_eq!(echo, "twin:hello\n");
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+    let v = farm.wait_summaries(2).await;
+    assert_events_valid(&v);
+    let twin = of_dataset(&v, "rshoney.twin");
+    for state in ["attached", "detached"] {
+        assert!(
+            twin.iter()
+                .any(|e| str_at(e, "/rshoney/twin/state") == state
+                    && str_at(e, "/rshoney/twin/pool") == RDP_TWIN_POOL),
+            "{state}: {twin:?}"
+        );
+    }
+    let sums = summaries(&v);
+    assert!(
+        sums.iter()
+            .any(|s| str_at(s, "/rshoney/connection/close_reason") == "twin_relay_ended"),
+        "{sums:?}"
+    );
+    farm.stop().await;
+}
+
+/// `twins.stream` listing `rdp`: the first connection of a session the node's rules qualify
+/// at the first byte (here the lab exposure class) goes to the twin from the first byte,
+/// before the engine sees anything; the RDP service's own hand-over is not needed for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twins_stream_hands_the_first_rdp_connection_to_the_twin() {
+    let (target, connections) = rdp_twin_server().await;
+    let mut farm = rdp_twin_farm(target, true).await;
+    let (banner, echo) = twin_exchange(farm.addr(DECOY_IP, RDP)).await;
+    assert_eq!(banner, "TWIN-RDP\n");
+    assert_eq!(echo, "twin:hello\n");
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    let v = farm.wait_summaries(1).await;
+    assert_events_valid(&v);
+    let twin = of_dataset(&v, "rshoney.twin");
+    let attached = twin
+        .iter()
+        .find(|e| str_at(e, "/rshoney/twin/state") == "attached")
+        .unwrap_or_else(|| panic!("{twin:?}"));
+    assert_eq!(str_at(attached, "/rshoney/response/basis"), "twin");
+    // No engine telemetry: the engine never saw the session.
+    assert!(of_dataset(&v, "rshoney.rdp").is_empty(), "{v:?}");
     farm.stop().await;
 }
 

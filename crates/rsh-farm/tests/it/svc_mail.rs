@@ -159,6 +159,59 @@ async fn smtp_starttls_auth_and_message_stored_and_reported() {
     farm.stop().await;
 }
 
+/// Honey passwords given to SMTP AUTH, IMAP LOGIN and POP3 PASS, and typed in envelopes,
+/// headers, mailbox names and commands, never reach a published event or a log line at
+/// TRACE level.
+#[tokio::test]
+async fn honey_passwords_never_reach_an_event_or_a_log_line() {
+    let logs = TraceLogs::start();
+    let mut farm = mail_farm().await;
+    // SMTP: a wrong password holding the honey one, the honey one, then the password in the
+    // envelope and the message head.
+    let mut c = Conn::tcp(farm.addr(DECOY_IP, SMTP)).await;
+    c.smtp_hello(CLIENT).await;
+    c.smtp_starttls(CLIENT).await;
+    let _ = c.smtp_auth_plain(ALICE.0, &format!("{}0", ALICE.1)).await;
+    assert_eq!(c.smtp_auth_plain(ALICE.0, ALICE.1).await, 235);
+    let message = format!(
+        "From: alice@example.test\r\nSubject: creds {} {}\r\nX-Mailer: {}\r\n\r\npassword: {}\r\n",
+        ALICE.1, BOB.1, BOB.1, ALICE.1
+    );
+    let _ = c
+        .smtp_send(
+            &format!("{}@example.test", BOB.1),
+            &["bob@example.test"],
+            &message,
+        )
+        .await;
+    let _ = c.smtp(&format!("VRFY {}", ALICE.1)).await;
+    let _ = c.smtp("QUIT").await;
+    // IMAP.
+    let mut c = Conn::tcp(farm.addr(DECOY_IP, IMAP)).await;
+    c.imap_greeting().await;
+    let r = c.imap_login(ALICE.0, ALICE.1).await;
+    assert!(r.starts_with("l1 OK"), "{r}");
+    let _ = c.imap("a1", &format!("CREATE {}", imap_quote(BOB.1))).await;
+    let _ = c
+        .imap("a2", &format!("SEARCH TEXT {}", imap_quote(ALICE.1)))
+        .await;
+    let _ = c.imap("a3", "LOGOUT").await;
+    // POP3.
+    let mut c = Conn::tcp(farm.addr(DECOY_IP, POP3)).await;
+    c.must_line().await;
+    let r = c.pop_login(BOB.0, BOB.1).await;
+    assert!(r.starts_with("+OK"), "{r}");
+    let _ = c.pop(&format!("XTND {}", ALICE.1)).await;
+    let _ = c.pop("QUIT").await;
+    let _ = farm.wait_summaries(3).await;
+    farm.stop().await;
+    assert!(
+        published_contains(&farm, "[redacted]"),
+        "nothing was redacted"
+    );
+    assert_secrets_absent(&farm, &logs, &[ALICE.1, BOB.1]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn smtp_refuses_wrong_password_and_never_relays() {
     let mut farm = mail_farm().await;
@@ -566,7 +619,6 @@ async fn missing_documents_fail_the_build_with_a_clear_message() {
 /// code names no socket, file or process API).
 #[test]
 fn mail_sources_open_nothing_on_the_host() {
-    let root = crate_dir().join("src/services");
     let forbidden = [
         "TcpStream",
         "TcpSocket",
@@ -583,30 +635,36 @@ fn mail_sources_open_nothing_on_the_host() {
         "File::create",
     ];
     let mut scanned = 0;
-    for dir in ["smtp", "imap", "pop3"] {
-        let entries = std::fs::read_dir(root.join(dir)).unwrap_or_else(|e| panic!("{e}"));
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            scanned += 1;
-            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
-            // Shipped code only: unit tests (after `#[cfg(test)]`) may read fixtures.
-            for (n, line) in text
-                .lines()
-                .take_while(|l| !l.contains("#[cfg(test)]"))
-                .enumerate()
-            {
-                let code = line.split("//").next().unwrap_or("");
-                for f in forbidden {
-                    assert!(
-                        !code.contains(f),
-                        "{}:{}: {f}",
-                        rel(&path),
-                        n.saturating_add(1)
-                    );
-                }
+    // The family's own modules, then the shared helpers it is built from.
+    let files = service_sources(
+        &["smtp", "imap", "pop3"],
+        &[
+            "mail.rs",
+            "descriptor.rs",
+            "pump.rs",
+            "tls.rs",
+            "credentials.rs",
+            "text.rs",
+            "auth.rs",
+        ],
+    );
+    for path in files {
+        scanned += 1;
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
+        // Shipped code only: unit tests (after `#[cfg(test)]`) may read fixtures.
+        for (n, line) in text
+            .lines()
+            .take_while(|l| !l.contains("#[cfg(test)]"))
+            .enumerate()
+        {
+            let code = line.split("//").next().unwrap_or("");
+            for f in forbidden {
+                assert!(
+                    !code.contains(f),
+                    "{}:{}: {f}",
+                    rel(&path),
+                    n.saturating_add(1)
+                );
             }
         }
     }

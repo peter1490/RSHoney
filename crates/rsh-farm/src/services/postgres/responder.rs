@@ -304,7 +304,10 @@ impl SessionResponder {
         })
     }
 
-    /// Reports a statement the engine will not report (its answer ends the session).
+    /// Reports a statement whose answer ends the session on the `Execute` path. The engine
+    /// reports the statements of the simple path and of `Parse` itself, fatal or not, but
+    /// not those of `Execute` (it reported them at `Parse`); a fatal answer there is the
+    /// last thing the session does, so the farm reports it.
     fn report_fatal(&self, req: &QueryRequest<'_>, source: String) {
         let st = req.statement;
         let classification =
@@ -332,7 +335,8 @@ impl QueryResponder for SessionResponder {
     fn respond<'a>(&'a self, req: &'a QueryRequest<'a>) -> BoxFuture<'a, Answer> {
         Box::pin(async move {
             let answer = self.answer(req).await;
-            if !req.whole_query
+            if req.path == QueryPath::Execute
+                && !req.whole_query
                 && let Some(source) = self.fatal_source(&answer)
             {
                 self.report_fatal(req, source);

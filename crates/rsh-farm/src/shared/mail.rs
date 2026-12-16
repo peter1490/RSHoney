@@ -1,7 +1,8 @@
-//! Building blocks shared by the mail services (SMTP here, IMAP and POP3 under
-//! `services::imap::mailbox`): descriptor loading, TLS (in-band and implicit) with handshake
-//! capture and the TLS event, the credential policy, the NTLM factory, the bounded event pump
-//! between an engine and the bus, message storage in the recording, and text helpers.
+//! Helpers of the mail services (SMTP, IMAP and POP3): the TLS a surface serves (implicit
+//! or in band), the engine persona's host name check, the NTLM factory and credential events
+//! with the SASL authorisation identity, message capture into the recording, message header
+//! parsing, and the command-line events. The generic pieces (TLS with capture, the event
+//! pump, stored objects, text caps) are re-exported from the shared modules.
 //!
 //! Nothing here is visible to the client: every byte a client sees comes from an engine
 //! persona or a TLS persona named by a descriptor (rule R1).
@@ -10,27 +11,27 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use rsh_base::{
-    AuthDecision, AuthPolicy, BoxFuture, BoxedIo, CapturedCredential, CapturedSecret, ConnInfo,
-    TlsSummary, TlsUpgrader, TokenExchangeFactory, UpgradeError,
-};
+use rsh_base::{AuthDecision, CapturedCredential, TokenExchangeFactory};
 use rsh_core::event::{
-    AnomalyDetail, ArtifactDetail, ArtifactOrigin, CredentialAttempt, Event, File, FileArtifact,
-    Hashes, LineCommand, LineDetail, ObjectRef, Payload,
+    AnomalyDetail, ArtifactDetail, ArtifactOrigin, Event, File, FileArtifact, Hashes, LineCommand,
+    LineDetail, Payload,
 };
 use rsh_recorder::{BodyMeta, BodyRole, BodyWriter};
-use rsh_tls::{PersonaUpgrader, ServerIdentity, TlsPersona};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 
-use crate::events::Emitter;
-use crate::metrics::{DecoyCounter, Metrics};
-use crate::services::{DecoyContext, SessionCtx, SessionEnd};
+use crate::services::{DecoyContext, SessionCtx};
 use crate::shared::auth::HoneyAuth;
-use crate::shared::tls::{Captured, HandshakeCapture, tls_payload};
+
+pub use crate::shared::credentials::{aborted_credential, any_account_for};
+pub use crate::shared::descriptor::{load_descriptor, text_and_digest as descriptor_text};
+pub use crate::shared::pump::{BridgeLimits, EventPump, PumpTask, StoredObject, count_request};
+pub use crate::shared::text::{capped as capped_str, lossy_capped};
+pub use crate::shared::tls::{ServiceTls as MailTls, StartTls, TlsRef, implicit_handshake};
+
+/// Name of the mail services' event queue in `events_dropped` events.
+pub const EVENT_QUEUE: &str = "mail-bridge";
 
 /// Longest text (in characters) copied from client input into an event field.
 pub const MAX_EVENT_TEXT: usize = 2048;
@@ -41,24 +42,9 @@ const MAX_HEADER_VALUE: usize = 1024;
 /// Stored objects remembered until the engine reports the message they belong to.
 const MAX_PENDING_OBJECTS: usize = 4;
 
-fn default_event_queue() -> usize {
-    1024
-}
-
 // ---------------------------------------------------------------------------------------------
 // Descriptors
 // ---------------------------------------------------------------------------------------------
-
-/// TLS settings named by a service descriptor: a catalogue TLS persona and a certificate id
-/// of the decoy's persona (or a catalogue certificate name).
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TlsRef {
-    /// Catalogue TLS persona.
-    pub tls_persona: String,
-    /// Certificate id in the decoy persona (or catalogue certificate name).
-    pub certificate: String,
-}
 
 /// Override of the engine persona and TLS for one surface protocol (`submission`, `imaps`…).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -72,75 +58,13 @@ pub struct SurfaceOverride {
     pub tls: Option<TlsRef>,
 }
 
-/// Bounds of the bridge between an engine and the event bus. Not visible to the client.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BridgeLimits {
-    /// Events queued between the engine and the bus; past it events are dropped and counted
-    /// as rejected.
-    #[serde(default = "default_event_queue")]
-    pub event_queue: usize,
-}
-
-impl Default for BridgeLimits {
-    fn default() -> Self {
-        Self {
-            event_queue: default_event_queue(),
-        }
-    }
-}
-
-/// Parses descriptor `kind`/`name` from the catalogue as YAML (or JSON).
-pub fn load_descriptor<T: DeserializeOwned>(
-    ctx: &DecoyContext<'_>,
-    kind: &str,
-    name: &str,
-) -> Result<T, String> {
-    let text = ctx
-        .catalog
-        .descriptor(kind, name)
-        .map_err(|e| e.to_string())?;
-    parse_descriptor(&text).map_err(|e| format!("descriptor {kind}/{name}: {e}"))
-}
+// ---------------------------------------------------------------------------------------------
+// Descriptors and TLS
+// ---------------------------------------------------------------------------------------------
 
 /// Parses a descriptor text as YAML (a superset of JSON).
 pub fn parse_descriptor<T: DeserializeOwned>(text: &str) -> Result<T, String> {
     serde_yaml_ng::from_str(text).map_err(|e| e.to_string())
-}
-
-/// The descriptor text and its SHA-256 (hex), for documents that key shared state.
-pub fn descriptor_text(
-    ctx: &DecoyContext<'_>,
-    kind: &str,
-    name: &str,
-) -> Result<(String, String), String> {
-    use sha2::Digest;
-    let text = ctx
-        .catalog
-        .descriptor(kind, name)
-        .map_err(|e| e.to_string())?;
-    let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
-    Ok((text, digest))
-}
-
-// ---------------------------------------------------------------------------------------------
-// TLS
-// ---------------------------------------------------------------------------------------------
-
-/// A TLS persona and the certificate it serves.
-pub struct MailTls {
-    /// Handshake behaviour.
-    pub persona: Arc<TlsPersona>,
-    /// Certificate chain and key.
-    pub identity: Arc<ServerIdentity>,
-}
-
-impl std::fmt::Debug for MailTls {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MailTls")
-            .field("persona", &self.persona.name)
-            .finish_non_exhaustive()
-    }
 }
 
 /// How a surface serves TLS.
@@ -164,162 +88,39 @@ pub fn resolve_tls(
     let implicit = implicit_protocols
         .iter()
         .any(|p| ctx.surface.protocol.eq_ignore_ascii_case(p));
-    let chosen = match &ctx.surface.tls {
-        Some(t) => Some(TlsRef {
-            tls_persona: t.tls_persona.clone(),
-            certificate: t.certificate.clone(),
-        }),
-        None => over.or(descriptor).cloned(),
-    };
-    let Some(r) = chosen else {
-        if implicit {
-            return Err(format!(
-                "{} surface on port {} has no tls block and the service descriptor names no tls",
-                ctx.surface.protocol, ctx.surface.port
-            ));
-        }
-        return Ok(SurfaceTls {
-            tls: None,
-            implicit,
-        });
-    };
-    let persona = ctx
-        .catalog
-        .tls_persona(&r.tls_persona)
-        .map_err(|e| e.to_string())?;
-    if !persona.alpn.protocols.is_empty() {
-        warnings.push(format!(
-            "TLS persona {} offers ALPN {:?} on a {} surface",
-            r.tls_persona, persona.alpn.protocols, ctx.surface.protocol
+    let tls = crate::shared::tls::resolve_tls(ctx, over.or(descriptor), warnings)?;
+    if tls.is_none() && implicit {
+        return Err(format!(
+            "{} surface on port {} has no tls block and the service descriptor names no tls",
+            ctx.surface.protocol, ctx.surface.port
         ));
     }
-    let identity = ctx
-        .catalog
-        .identity(&ctx.decoy.id, &ctx.persona.persona, &r.certificate)
-        .map_err(|e| e.to_string())?;
-    Ok(SurfaceTls {
-        tls: Some(Arc::new(MailTls { persona, identity })),
-        implicit,
-    })
+    Ok(SurfaceTls { tls, implicit })
 }
 
-/// Stores the captured ClientHello and builds the TLS event.
-async fn handshake_event(capture: &HandshakeCapture, ctx: &SessionCtx) -> Option<Event> {
-    let captured = capture.take()?;
-    let raw = match &captured {
-        Captured::Completed(info) => Some(info.client_hello_raw.clone()),
-        Captured::Failed {
-            client_hello_raw, ..
-        } => client_hello_raw.clone(),
-    };
-    let reference = match raw {
-        Some(raw) if !raw.is_empty() => {
-            let mut meta = BodyMeta::new(BodyRole::Other);
-            meta.label = Some("tls-client-hello".into());
-            meta.media_type = Some("application/octet-stream".into());
-            match ctx.recorder.store_body(meta, &raw).await {
-                Ok(entry) => Some(ObjectRef {
-                    sha256: Some(entry.sha256.to_hex()),
-                    size: Some(entry.size),
-                    ..ObjectRef::default()
-                }),
-                Err(e) => {
-                    tracing::debug!(error = %e, "client hello not stored");
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
-    Some(ctx.emitter.event(tls_payload(&captured, reference)))
-}
-
-/// One server handshake with capture: the clear text is recorded as a child stream, the TLS
-/// event goes through `pump`, and the session's events carry the TLS summary afterwards.
-async fn handshake(
-    tls: &MailTls,
-    io: BoxedIo,
-    conn: &ConnInfo,
-    ctx: &SessionCtx,
-    pump: &EventPump,
-) -> Result<(BoxedIo, TlsSummary), UpgradeError> {
-    let capture = HandshakeCapture::new();
-    let upgrader = PersonaUpgrader::new(tls.persona.clone(), tls.identity.clone(), ctx.env.clone())
-        .with_observer(capture.clone());
-    let recording = ctx.recording_upgrader(Arc::new(upgrader));
-    let result = tokio::select! {
-        r = recording.upgrade(io, conn) => r,
-        () = ctx.cancel.cancelled() => Err(UpgradeError("cancelled".into())),
-    };
-    if let Some(event) = handshake_event(&capture, ctx).await {
-        pump.send(event).await;
-    }
-    match result {
-        Ok((io, summary)) => {
-            Metrics::inc(&ctx.metrics.tls_handshakes);
-            ctx.emitter.set_tls(summary.clone());
-            Ok((io, summary))
-        }
-        Err(e) => {
-            Metrics::inc(&ctx.metrics.tls_failures);
-            tracing::debug!(error = %e, "TLS handshake failed");
-            Err(e)
-        }
-    }
-}
-
-/// TLS from the first byte. On success the returned [`ConnInfo`] carries the TLS summary.
-pub async fn implicit_handshake(
-    tls: &MailTls,
-    io: BoxedIo,
-    ctx: &SessionCtx,
-    pump: &EventPump,
-) -> Result<(BoxedIo, ConnInfo), SessionEnd> {
-    let conn = ctx.emitter.conn();
-    match handshake(tls, io, &conn, ctx, pump).await {
-        Ok((io, _)) => Ok((io, ctx.emitter.conn())),
-        Err(_) if ctx.cancel.is_cancelled() => Err(SessionEnd::reason("cancelled")),
-        Err(_) => Err(SessionEnd::reason("tls_failed")),
-    }
-}
-
-/// The in-band upgrader (STARTTLS, STLS) handed to an engine for one session.
-pub struct StartTls {
-    tls: Arc<MailTls>,
-    ctx: SessionCtx,
-    pump: Arc<EventPump>,
-}
-
-impl StartTls {
-    /// The upgrader of one session.
-    pub fn new(tls: Arc<MailTls>, ctx: SessionCtx, pump: Arc<EventPump>) -> Self {
-        Self { tls, ctx, pump }
-    }
-}
-
-impl TlsUpgrader for StartTls {
-    fn upgrade<'a>(
-        &'a self,
-        io: BoxedIo,
-        conn: &'a ConnInfo,
-    ) -> BoxFuture<'a, Result<(BoxedIo, TlsSummary), UpgradeError>> {
-        Box::pin(handshake(&self.tls, io, conn, &self.ctx, &self.pump))
+/// Warns when the engine persona's host name is not the decoy persona's.
+pub fn check_hostname(
+    ctx: &DecoyContext<'_>,
+    engine: &str,
+    hostname: &str,
+    warnings: &mut Vec<String>,
+) {
+    let host = &ctx.persona.persona.host;
+    let matches = host.hostname.eq_ignore_ascii_case(hostname)
+        || host
+            .fqdn
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case(hostname));
+    if !matches {
+        warnings.push(format!(
+            "{engine} persona host name {hostname} is neither the decoy persona's host name nor its FQDN"
+        ));
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Credentials
 // ---------------------------------------------------------------------------------------------
-
-/// Whether some enabled account accepts `service` (else every login fails).
-pub fn any_account_for(ctx: &DecoyContext<'_>, service: &str) -> bool {
-    ctx.persona.persona.accounts.iter().any(|a| {
-        !a.disabled
-            && a.services
-                .iter()
-                .any(|s| s == "*" || s.eq_ignore_ascii_case(service))
-    })
-}
 
 /// The NTLM/SPNEGO exchange factory named by a descriptor. `offered` lists the persona's
 /// token-exchange mechanisms: when it is not empty the descriptor must name a persona.
@@ -330,31 +131,18 @@ pub fn ntlm_factory(
     auth: Arc<HoneyAuth>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Arc<dyn TokenExchangeFactory>>, String> {
-    match name {
-        None if !offered.is_empty() => Err(format!(
-            "the engine persona offers {} but the service descriptor names no ntlm_persona",
-            offered.join(", ")
-        )),
-        None => Ok(None),
-        Some(name) => {
-            if offered.is_empty() {
-                warnings.push(format!(
-                    "NTLM persona {name} is named but the engine persona offers no token exchange"
-                ));
-            }
-            let persona = ctx.catalog.ntlm_persona(name).map_err(|e| e.to_string())?;
-            let factory = rsh_proto_ntlm::NtlmFactory::new(
-                persona,
-                auth as Arc<dyn AuthPolicy>,
-                ctx.shared.env.clone(),
-            )
-            .map_err(|e| format!("NTLM persona {name}: {e}"))?;
-            Ok(Some(Arc::new(factory) as Arc<dyn TokenExchangeFactory>))
-        }
-    }
+    crate::shared::credentials::ntlm_factory_for(
+        ctx,
+        name,
+        (!offered.is_empty()).then(|| format!("the engine persona offers {}", offered.join(", "))),
+        "the engine persona offers no token exchange",
+        auth,
+        warnings,
+    )
 }
 
-/// The credential event of an attempt.
+/// The credential event of an attempt, with the SASL authorisation identity when one was
+/// given.
 pub fn credential_event(
     ctx: &SessionCtx,
     honey: &HoneyAuth,
@@ -363,112 +151,16 @@ pub fn credential_event(
     decision: Option<&AuthDecision>,
     authzid: Option<&str>,
 ) -> Event {
-    let mut attempt = CredentialAttempt::from_captured(service, credential, decision);
-    attempt.credential.honey_account = Some(
-        credential
-            .username
-            .as_deref()
-            .is_some_and(|u| honey.is_honey(u)),
-    );
+    let mut extra = Map::new();
     if let Some(z) = authzid {
-        attempt
-            .credential
-            .extra
-            .insert("authzid".into(), Value::String(capped_str(z)));
+        extra.insert("authzid".into(), Value::String(capped_str(z)));
     }
-    ctx.emitter.event(Payload::Credential(attempt))
-}
-
-/// A user name given before an authentication was abandoned (no secret, no verdict).
-pub fn aborted_credential(mechanism: &str, username: &str) -> CapturedCredential {
-    CapturedCredential {
-        mechanism: mechanism.to_ascii_lowercase(),
-        username: Some(username.to_owned()),
-        domain: None,
-        workstation: None,
-        secret: CapturedSecret::None,
-    }
+    crate::shared::credentials::credential_event(ctx, honey, service, credential, decision, extra)
 }
 
 // ---------------------------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------------------------
-
-/// The bounded queue between an engine (whose callbacks must not block) and the bus.
-pub struct EventPump {
-    tx: Mutex<Option<mpsc::Sender<Event>>>,
-    emitter: Arc<Emitter>,
-}
-
-/// Name of the bridge's event queue in `events_dropped` events.
-pub const EVENT_QUEUE: &str = "mail-bridge";
-
-impl std::fmt::Debug for EventPump {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EventPump").finish_non_exhaustive()
-    }
-}
-
-/// The task emitting a session's queued events.
-#[derive(Debug)]
-pub struct PumpTask(JoinHandle<()>);
-
-impl EventPump {
-    /// A pump for one session, and the task that empties it into the session's emitter.
-    pub fn start(ctx: &SessionCtx, capacity: usize) -> (Arc<Self>, PumpTask) {
-        let (tx, mut rx) = mpsc::channel::<Event>(capacity.max(1));
-        let emitter = ctx.emitter.clone();
-        let task = tokio::spawn(async move {
-            while let Some(e) = rx.recv().await {
-                emitter.emit(e).await;
-            }
-        });
-        (
-            Arc::new(Self {
-                tx: Mutex::new(Some(tx)),
-                emitter: ctx.emitter.clone(),
-            }),
-            PumpTask(task),
-        )
-    }
-
-    /// Queues `event` without waiting; a full queue drops it, and the drop is counted and
-    /// reported by the node ([`Emitter::event_dropped`]).
-    pub fn push(&self, event: Event) {
-        let sent = match self.tx.lock().as_ref() {
-            Some(tx) => tx.try_send(event).is_ok(),
-            None => false,
-        };
-        if !sent {
-            self.emitter.event_dropped(EVENT_QUEUE);
-        }
-    }
-
-    /// Queues `event`, waiting for room.
-    pub async fn send(&self, event: Event) {
-        let tx = self.tx.lock().clone();
-        match tx {
-            Some(tx) => {
-                if tx.send(event).await.is_err() {
-                    self.emitter.event_dropped(EVENT_QUEUE);
-                }
-            }
-            None => self.emitter.event_dropped(EVENT_QUEUE),
-        }
-    }
-
-    /// Closes the queue and waits until every queued event was emitted.
-    pub async fn finish(&self, task: PumpTask) {
-        drop(self.tx.lock().take());
-        let _ = task.0.await;
-    }
-}
-
-/// Counts a handled command for the node and the decoy.
-pub fn count_request(ctx: &SessionCtx) {
-    Metrics::inc(&ctx.metrics.requests);
-    ctx.metrics.decoy(&ctx.conn.decoy_id, DecoyCounter::Request);
-}
 
 /// The anomaly event of a protocol anomaly. `code` is the engine's anomaly kind.
 pub fn anomaly_event(
@@ -493,10 +185,7 @@ pub fn anomaly_event(
 
 /// The snake-case label of a serde unit enum value (engine kinds, reasons).
 pub fn label<T: serde::Serialize>(v: &T) -> String {
-    match serde_json::to_value(v) {
-        Ok(Value::String(s)) => s,
-        _ => "unknown".to_owned(),
-    }
+    crate::shared::text::label(v, &[])
 }
 
 /// The close reason of an engine end reason tagged `reason` (`quit`, `client_closed`,
@@ -581,29 +270,6 @@ pub fn split_command(raw: &[u8], skip: usize, words: usize) -> (Option<String>, 
 // ---------------------------------------------------------------------------------------------
 // Stored messages
 // ---------------------------------------------------------------------------------------------
-
-/// An object the recording kept.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredObject {
-    /// SHA-256 (hex) of the stored bytes.
-    pub sha256: String,
-    /// Stored size.
-    pub size: u64,
-    /// The recorder cut it at its size limit.
-    pub truncated: bool,
-}
-
-impl StoredObject {
-    /// The rsh-core reference.
-    pub fn object_ref(&self) -> ObjectRef {
-        ObjectRef {
-            sha256: Some(self.sha256.clone()),
-            size: Some(self.size),
-            truncated: Some(self.truncated),
-            ..ObjectRef::default()
-        }
-    }
-}
 
 /// A message a sink received: what the recording kept and its first bytes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -829,20 +495,6 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 // ---------------------------------------------------------------------------------------------
 // Text
 // ---------------------------------------------------------------------------------------------
-
-/// Bytes as text (non-UTF-8 replaced), at most [`MAX_EVENT_TEXT`] characters.
-pub fn lossy_capped(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(
-        b.get(..MAX_EVENT_TEXT.saturating_mul(4).min(b.len()))
-            .unwrap_or(&[]),
-    );
-    capped_str(&s)
-}
-
-/// At most [`MAX_EVENT_TEXT`] characters of `s`.
-pub fn capped_str(s: &str) -> String {
-    s.chars().take(MAX_EVENT_TEXT).collect()
-}
 
 #[cfg(test)]
 mod tests {

@@ -20,12 +20,14 @@ use rsh_proto_kerberos::events::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::events::anomaly_payload;
 use crate::events::{Basis, Emitter, annotate_response};
 use crate::services::kerberos::auth::{KerberosAuth, SERVICE};
-use crate::services::ldap::common::{
-    MAX_EVENT_ITEMS, MAX_EVENT_TEXT, TokenPlace, anomaly_payload, capped, label,
-};
 use crate::shared::honeytokens::NodeHoneytokens;
+use crate::shared::honeytokens::TokenPlace;
+use crate::shared::text::{
+    EVENT_ITEMS as MAX_EVENT_ITEMS, EVENT_TEXT as MAX_EVENT_TEXT, capped, label_any as label,
+};
 
 /// One farm event with its aggregation keys (datagrams).
 #[derive(Debug)]

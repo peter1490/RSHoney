@@ -75,7 +75,7 @@ pub struct ServiceLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::smb::common::parse_descriptor;
+    use crate::shared::windows::parse_descriptor;
 
     fn fixture() -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

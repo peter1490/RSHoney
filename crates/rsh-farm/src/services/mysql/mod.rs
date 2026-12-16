@@ -21,14 +21,7 @@
 
 pub mod descriptor;
 mod responder;
-// The SQL helpers live with the PostgreSQL service; they are compiled once, from there when
-// that service is built and from here otherwise.
-#[cfg(feature = "svc-postgres")]
-use super::postgres::sqlcommon;
-#[cfg(not(feature = "svc-postgres"))]
-#[allow(dead_code)]
-#[path = "../postgres/sqlcommon.rs"]
-mod sqlcommon;
+use crate::shared::sqlcommon;
 mod telemetry;
 
 use std::collections::BTreeSet;
@@ -215,7 +208,7 @@ impl MyInstance {
             ));
         }
         let auth = Arc::new(honey_auth(ctx));
-        let guard = SecretGuard::new(ctx, auth.clone(), SYSTEM);
+        let guard = SecretGuard::new(auth.clone(), SYSTEM);
         Ok(Self {
             profile: ctx.binding.profile.to_string(),
             persona: Arc::new(persona),
@@ -232,7 +225,11 @@ impl MyInstance {
     }
 
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
-        let (queue, rx) = EventQueue::<MyEvent>::new(&ctx, self.bridge.event_queue);
+        let (queue, rx) = EventQueue::<MyEvent>::new(
+            &ctx,
+            self.bridge.event_queue.max(16),
+            sqlcommon::EVENT_QUEUE,
+        );
         let slots = Arc::new(UploadSlots::default());
         let task = EventQueue::<MyEvent>::spawn(
             Translator::new(ctx.clone(), self.guard.clone(), slots.clone()).run(rx),

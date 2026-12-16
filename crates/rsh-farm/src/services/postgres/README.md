@@ -17,9 +17,9 @@ pub mod descriptor { pub struct PgServiceDescriptor; /* + parts, see below */ }
 pub const ENGINE: &str = "postgres";            // engine name in events and metrics
 ```
 
-The rest is private: `responder`, `tables`, `telemetry`, plus `sqlcommon` (crate-visible
-helpers shared with the MySQL service: TLS capture, event queue, credential, command, file and
-anomaly events, `SecretGuard`).
+The rest is private: `responder`, `tables`, `telemetry`, plus `crate::shared::sqlcommon`
+(helpers shared with the MySQL service: TLS capture, event queue, credential, command, file
+and anomaly events, `SecretGuard` from `shared::credentials`).
 
 ## Documents
 
@@ -163,9 +163,12 @@ all. Wrong guesses stay clear in the event for the ingest workers to seal.
 - The engine always answers `GSSENCRequest` with `N`. The service handles `close` and
   `reply` only for the first packet; a `GSSENCRequest` after an `SSLRequest` refusal goes to
   the engine. *Engine request:* take the GSS answer from the persona.
-- The engine does not report a statement whose answer is a fatal error. The service reports
-  persona-keyed fatal answers itself. Fatal errors written as raw `fields` in a recording are
-  not reported.
+- The engine reports the statements of the simple path and of `Parse`, fatal or not, but
+  not those of `Execute` (it reported them at `Parse`). On `Execute` the service reports a
+  persona-keyed fatal answer itself, so the statement that ends the session is reported
+  once on every path (`the_statement_budget_is_reported_once_over_the_extended_protocol`).
+  A fatal error written as raw `fields` in a recording and answered to an `Execute` is not
+  reported.
 - No twin hand-off on a miss. The engine's `Miss`, `LoginComplete`, `Prepared` and
   `SettingChanged` events are not published separately.
 - Actor tables understand only the shapes above. `UPDATE`, `DELETE`, joins and `WHERE`

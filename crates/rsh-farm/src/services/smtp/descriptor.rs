@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use rsh_proto_mailbox::StoreLimits;
 use serde::Deserialize;
 
-use super::common::{BridgeLimits, SurfaceOverride, TlsRef};
+use crate::shared::mail::{BridgeLimits, SurfaceOverride, TlsRef};
 
 /// Descriptor kind of the SMTP engine persona documents.
 pub const PERSONA_KIND: &str = "smtp-persona";
@@ -117,7 +117,7 @@ mod tests {
     use super::*;
 
     fn delivery() -> DeliveryDescriptor {
-        super::super::common::parse_descriptor(
+        crate::shared::mail::parse_descriptor(
             r#"
 store: seed
 store_limits: { max_principals: 4, append_bytes_per_principal: 1024, folders_per_principal: 8,
@@ -155,7 +155,7 @@ prepend: ["Return-Path: <{sender}>", "X-To: {recipient}"]
     #[test]
     fn unknown_fields_are_refused() {
         let r: Result<SmtpDescriptor, _> =
-            super::super::common::parse_descriptor("persona: p\nbanner: hello\n");
+            crate::shared::mail::parse_descriptor("persona: p\nbanner: hello\n");
         assert!(r.is_err());
     }
 }

@@ -10,9 +10,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::services::ldap::common::{
-    AggregationSettings, BasisName, BridgeLimits, FactSource, TlsRef,
-};
+use crate::shared::facts::{BasisName, FactSource};
+use crate::shared::pump::BridgeLimits;
+use crate::shared::tls::TlsRef;
+use crate::shared::window::AggregationSettings;
 
 /// Catalogue kind of the service descriptor.
 pub const KIND: &str = "ldap";
@@ -110,7 +111,7 @@ pub struct NodeSettings {
 impl LdapDescriptor {
     /// Parses and checks a descriptor.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let d: Self = crate::services::ldap::common::parse_yaml("ldap descriptor", text)?;
+        let d: Self = crate::shared::descriptor::parse_yaml("ldap descriptor", text)?;
         d.node.events.validate()?;
         if d.bridge.event_queue == 0 {
             return Err("bridge.event_queue must be positive".into());

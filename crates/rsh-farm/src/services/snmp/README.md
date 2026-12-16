@@ -3,7 +3,8 @@
 These two services attach rsh-proto-snmp's agent and rsh-proto-ike's responder to the farm
 node, so a firewall or VPN-gateway decoy answers SNMP and IKE over UDP end to end. Feature
 `svc-datagram`. Code: `src/services/snmp/` (the SNMP service and the datagram plumbing both
-services share) and `src/services/ike/`.
+services share, now `src/shared/datagram.rs`, re-exported as `services::snmp::datagram`) and
+`src/services/ike/`.
 
 ## Public API
 
@@ -14,7 +15,7 @@ pub struct SnmpService;                               // ::new(), ::instances() 
 impl SnmpInstance { pub fn state(&self) -> SnmpState; pub fn engine_counters(&self) -> serde_json::Value; }
 pub struct SnmpAuth;                                  // AuthPolicy over HoneyAuth + community accounts
 pub mod descriptor;   // SnmpServiceDescriptor, FactSource, BasisName, load, parse_yaml, resolve_facts
-pub mod datagram;     // DatagramSettings, AggregationSettings, Engine, Driver, Aggregator, serve()
+pub use crate::shared::datagram; // DatagramSettings, AggregationSettings, Engine, Driver, Aggregator, serve()
 pub mod telemetry;    // SNMP event -> rsh_core event mapping
 
 // rsh_farm::services::ike

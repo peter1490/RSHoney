@@ -18,12 +18,12 @@ use tokio::sync::mpsc;
 
 use crate::metrics::Metrics;
 use crate::services::SessionCtx;
-use crate::services::smb::common::{
+use crate::shared::auth::HoneyAuth;
+use crate::shared::tls::{Captured, HandshakeCapture, tls_payload};
+use crate::shared::windows::{
     Bridge, Budget, anomaly_event, capped_str, count_request, credential_event, hex_capped, label,
     store_object,
 };
-use crate::shared::auth::HoneyAuth;
-use crate::shared::tls::{Captured, HandshakeCapture, tls_payload};
 
 /// Engine name in events.
 pub const SERVICE: &str = rsh_proto_rdp::SERVICE;

@@ -176,6 +176,45 @@ impl HoneytokenSource for NodeHoneytokens {
     }
 }
 
+/// Where a honeytoken handed out by a service lives (a directory account, a key-value entry), for `rshoney.honeytoken` events.
+#[derive(Clone, Debug)]
+pub struct TokenPlace {
+    /// Decoy id.
+    pub decoy: String,
+    /// Profile bundle id (`name@version`).
+    pub profile: String,
+}
+
+impl TokenPlace {
+    /// The `emitted` (handed to a source) or `tripped` (used) event detail of `token`, with
+    /// the platform's keyed hash of the token identity (never a secret value): the same token
+    /// always gives the same hash, so the pipeline ties an emission to a later trip.
+    pub fn detail(
+        &self,
+        ctx: &NodeHoneytokens,
+        token: &str,
+        session: &str,
+        planted_in: &str,
+        tripped: bool,
+    ) -> HoneytokenDetail {
+        let r = TokenRef {
+            decoy: &self.decoy,
+            profile: &self.profile,
+            pack: None,
+            token,
+            kind: "credential",
+        };
+        let mut d = ctx.emitted(&r, session, &crate::shared::text::capped(planted_in));
+        if tripped {
+            d.action = Some(HoneytokenAction::Tripped);
+            d.observed_on = Some("decoy".into());
+            d.observed_system = Some(self.decoy.clone());
+            d.trip_source = Some("decoy".into());
+        }
+        d
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

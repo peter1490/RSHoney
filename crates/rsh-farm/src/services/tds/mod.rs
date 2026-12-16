@@ -19,12 +19,7 @@
 //!   connection (linked servers, `OPENROWSET`, UNC paths) are stored and reported, never run,
 //!   and no connection is ever made ([`telemetry`]).
 
-// One copy of the shared database helpers: Redis's when it is built, else this include.
-#[cfg(not(feature = "svc-redis"))]
-#[path = "../redis/dbcommon.rs"]
-pub mod dbcommon;
-#[cfg(feature = "svc-redis")]
-pub use crate::services::redis::dbcommon;
+pub use crate::shared::dbcommon;
 pub mod descriptor;
 pub mod responder;
 pub mod telemetry;
@@ -187,7 +182,7 @@ impl TdsInstance {
         };
 
         let auth = Arc::new(ctx.auth.clone());
-        let guard = CredentialGuard::new(ctx, auth.clone(), rsh_proto_tds::SERVICE);
+        let guard = CredentialGuard::new(auth.clone(), rsh_proto_tds::SERVICE);
         if !any_account_for(ctx, rsh_proto_tds::SERVICE) {
             warnings.push("no persona account accepts tds: every login fails".into());
         }
@@ -230,7 +225,7 @@ impl TdsInstance {
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
         let cap = &self.descriptor.capture;
         let (pump, task) =
-            EventPump::start(&ctx, cap.event_queue, cap.max_queued_bytes, EVENT_QUEUE);
+            EventPump::start_storing(&ctx, cap.event_queue, cap.max_queued_bytes, EVENT_QUEUE);
         let stash = Stash::default();
         let bridge = Bridge {
             ctx: ctx.clone(),

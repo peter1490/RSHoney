@@ -22,6 +22,9 @@
 //! that decoy address through a sensor within `flow_idle_ms`, only through that sensor, and
 //! packets a spoofed source could trigger (SYN-ACK, RST, ICMP, UDP) only within the
 //! amplification budget (`amplification_allowance_bytes + amplification_ratio × bytes in`).
+//! On an address whose stack persona draws predictable initial sequence numbers
+//! ([`flows::predictable_isn`]), a spoofer can complete a handshake blind, so segments of
+//! established connections count against the same budget too, for the life of the flow.
 //! The node therefore never sends a packet to an address that did not first send it one
 //! through a known sensor.
 //!
@@ -207,8 +210,10 @@ impl Shared {
         }
     }
 
-    /// One packet a stack wants to send from `address`.
-    fn egress(&self, address: IpAddr, packet: &Bytes) {
+    /// One packet a stack wants to send from `address`. `predictable_isn`: the address's
+    /// stack persona draws predictable initial sequence numbers, so an established connection
+    /// proves nothing and every packet counts against the amplification budget.
+    fn egress(&self, address: IpAddr, packet: &Bytes, predictable_isn: bool) {
         let m = &*self.metrics;
         let Some((src, dst)) = flows::ip_addrs(packet) else {
             TunnelMetrics::inc(&m.egress_unparsable);
@@ -219,13 +224,19 @@ impl Shared {
             return;
         }
         let now = self.env.monotonic();
+        let spoofable = flows::unverified(packet);
         let verdict =
             self.flows
                 .lock()
-                .egress(now, dst, src, packet.len(), flows::unverified(packet));
+                .egress(now, dst, src, packet.len(), spoofable || predictable_isn);
         match verdict {
             Err(EgressRefusal::NoFlow) => TunnelMetrics::inc(&m.egress_no_flow),
-            Err(EgressRefusal::Amplification) => TunnelMetrics::inc(&m.egress_amplification),
+            Err(EgressRefusal::Amplification) => {
+                TunnelMetrics::inc(&m.egress_amplification);
+                if !spoofable {
+                    TunnelMetrics::inc(&m.egress_predictable_isn);
+                }
+            }
             Ok(sensor) => match self.hub.send(&sensor, packet.clone()) {
                 Ok(()) => TunnelMetrics::inc(&m.packets_out),
                 Err(_) => TunnelMetrics::inc(&m.egress_hub_refused),
@@ -695,25 +706,36 @@ impl TunnelFrontend {
                 "no stack persona for this address (frontend.tunnel.stack_personas)".into(),
             );
         };
+        // The persona document is read again every time, so an edit that keeps its name
+        // restarts the address too.
+        let loaded = self.load_persona(&persona_name);
         if let Some(h) = hosts.get(&address)
             && h.spec.persona_name == persona_name
             && h.spec.tcp == tcp
             && h.spec.udp == udp
         {
-            return Ok(());
+            match &loaded {
+                Ok(p) if **p != *h.spec.persona => {}
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    tracing::warn!(target: "rsh_farm::tunnel", %address, error = %e, "stack persona not re-read; the running one stays");
+                    return Ok(());
+                }
+            }
         }
         if !hosts.contains_key(&address) && hosts.len() >= self.shared.cfg.limits.max_addresses {
             return Err("frontend.tunnel.limits.max_addresses reached".into());
         }
-        let persona = self.load_persona(&persona_name)?;
+        let persona = loaded?;
         let previous = hosts.remove(&address);
-        let uptime = match &previous {
-            Some(h) => h.spec.uptime,
-            None => {
-                let u = &self.shared.cfg.uptime;
-                host::draw_uptime(self.shared.env.as_ref(), u.min_secs, u.max_secs)
-            }
-        };
+        let u = &self.shared.cfg.uptime;
+        let uptime = host::address_uptime(
+            &self.catalog,
+            self.shared.env.as_ref(),
+            address,
+            u.min_secs,
+            u.max_secs,
+        );
         if let Some(h) = previous {
             self.stop_host(h, "ports or stack persona changed").await;
         }
@@ -1075,10 +1097,11 @@ mod tests {
                 wrapped: false,
             });
             // Outgoing: arbitrary bytes, and a packet to a remote that never sent.
-            shared.egress(decoy, &Bytes::from(bytes));
+            shared.egress(decoy, &Bytes::from(bytes), headed);
             shared.egress(
                 decoy,
                 &packet([192, 0, 2, 10], [198, 51, 100, 200], &[0; 8]),
+                from_owner,
             );
             Ok(())
         });

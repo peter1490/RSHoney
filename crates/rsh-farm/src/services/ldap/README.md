@@ -21,13 +21,10 @@ event bus. Everything a client can see comes from catalogue documents named by a
 - `telemetry.rs`: turns `LdapEvent` into bus events.
 - `cldap.rs`: `CldapInstance`, which handles datagrams, the amplification backstop and
   aggregation.
-- `common.rs`: helpers shared with the `kerberos` service:
-  - facts and `{{placeholder}}` substitution;
-  - TLS;
-  - the event pump;
-  - honeytoken events;
-  - datagram aggregation;
-  - `SeededEnv`.
+- The helpers it shares with the `kerberos` service live in `src/shared/`: facts and
+  `{{placeholder}}` substitution (`facts`), TLS (`tls`), the event pump (`pump`), honeytoken
+  places (`honeytokens`), datagram aggregation (`window`) and `SeededEnv` (`env`); see
+  `SERVICES.md`, "Shared helpers".
 
 ## Descriptor reference (`catalog.descriptors.ldap.<profile>`)
 

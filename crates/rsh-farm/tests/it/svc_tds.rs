@@ -199,6 +199,64 @@ async fn logins_batches_and_procedure_calls_become_events() {
     farm.stop().await;
 }
 
+/// No honey password reaches a published event or a TRACE log line: a guess that contains the
+/// password, another service's account, the right login, then batches and procedure calls
+/// that carry it in literals, identifiers and parameters.
+#[test]
+fn honey_passwords_never_reach_an_event_or_a_log_line() {
+    traced_test(|| async {
+        let logs = TraceLogs::start();
+        let mut farm = tds_farm(ALPHA_SERVICE).await;
+        let mut c = connect(&farm).await;
+        let _ = c.prelogin(encrypt::NOT_SUP).await;
+        let guess = format!("{}x", SA.1);
+        let t = c.login(&login_as(SA.0, &guess)).await.tokens(V74);
+        assert!(!logged(&t));
+        drop(c);
+        let mut c = connect(&farm).await;
+        assert!(!logged(&c.logged_in(REDIS_ONLY.0, REDIS_ONLY.1).await));
+        drop(c);
+        let mut c = connect(&farm).await;
+        assert!(logged(&c.logged_in(SA.0, SA.1).await));
+        let _ = c
+            .batch(&format!(
+                "ALTER LOGIN reporting WITH PASSWORD = '{}' OLD_PASSWORD = N'{}'",
+                REPORTING.1, SA.1
+            ))
+            .await;
+        let _ = c
+            .batch(&format!("SELECT {} FROM [{}]", SA.1, REPORTING.1))
+            .await;
+        let _ = c
+            .batch(&format!(
+                "-- {}\nEXEC xp_cmdshell 'echo {}'",
+                SA.1, REPORTING.1
+            ))
+            .await;
+        let _ = c
+            .rpc(
+                "sp_executesql",
+                &[
+                    nvarchar("@stmt", &format!("SELECT '{}'", SA.1)),
+                    nvarchar("@params", "@p1 nvarchar(64)"),
+                    nvarchar("@p1", REPORTING.1),
+                ],
+            )
+            .await;
+        let _ = c
+            .rpc(&format!("sp_{}", SA.1), &[nvarchar("@v", REDIS_ONLY.1)])
+            .await;
+        drop(c);
+        let _ = farm.wait_summaries(3).await;
+        farm.stop().await;
+        assert!(
+            published_contains(&farm, "[redacted]"),
+            "nothing was redacted"
+        );
+        assert_secrets_absent(&farm, &logs, &[SA.1, REPORTING.1, REDIS_ONLY.1]);
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_statements_are_captured_and_never_carried_out() {
     let mut farm = tds_farm(ALPHA_SERVICE).await;

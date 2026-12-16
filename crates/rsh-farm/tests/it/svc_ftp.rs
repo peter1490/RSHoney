@@ -228,6 +228,93 @@ async fn every_credential_is_reported_and_only_honey_accounts_get_in() {
     farm.stop().await;
 }
 
+/// Honey passwords given at login, inside other commands and as file names never reach a
+/// published event or a log line at TRACE level.
+/// An uploaded file survives a rebuild of its decoy: the actor overlays live in the node's
+/// state store (`shared::overlay`), not in the service instance the reload replaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uploads_survive_a_decoy_reload() {
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut NodeConfig, dir: &std::path::Path| {
+            configure_ftp(c, Some(Variant::Kestrel));
+            let copy = dir.join("ftp-service.yaml");
+            std::fs::copy(fixtures().join("illustrative-ftp-service.yaml"), &copy)
+                .unwrap_or_else(|e| panic!("{e}"));
+            c.catalog
+                .descriptors
+                .entry("ftp".into())
+                .or_default()
+                .insert("illustrative-gateway".into(), copy);
+        })),
+        decoys_from: Some(Box::new(|f: &Fleet| {
+            vec![f.decoy_with(&f.decoy, DECOY_IP, ftp_surfaces(Variant::Kestrel))]
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    let body = b"kept across the reload\n".repeat(50);
+    let mut c = Ftp::tcp(farm.addr(DECOY_IP, FTP)).await;
+    c.reply().await;
+    c.login(ALICE.0, ALICE.1).await;
+    assert_eq!(c.cmd("TYPE I").await.code, 200);
+    let (_, done) = passive_write(&mut c, "STOR kept.txt", &body).await;
+    assert_eq!(done.code, 226, "{done:?}");
+    c.cmd("QUIT").await;
+    drop(c);
+    let _ = farm.wait_summaries(1).await;
+
+    let path = farm.dir.path().join("ftp-service.yaml");
+    let mut text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
+    text.push_str("\n# edited for the reload test\n");
+    std::fs::write(&path, text).unwrap_or_else(|e| panic!("{e}"));
+    let report = farm
+        .node()
+        .reload()
+        .await
+        .unwrap_or_else(|| panic!("no rebuild"));
+    assert_eq!(report.changed.len(), 1, "{report:?}");
+
+    let mut c = Ftp::tcp(farm.addr(DECOY_IP, FTP)).await;
+    c.reply().await;
+    c.login(ALICE.0, ALICE.1).await;
+    assert_eq!(c.cmd("TYPE I").await.code, 200);
+    let (back, _, done) = passive_read(&mut c, "RETR kept.txt").await;
+    assert_eq!(
+        done.code, 226,
+        "the upload did not survive the reload: {done:?}"
+    );
+    assert_eq!(back, body);
+    c.cmd("QUIT").await;
+    drop(c);
+    let _ = farm.wait_summaries(2).await;
+    farm.stop().await;
+}
+
+#[tokio::test]
+async fn honey_passwords_never_reach_an_event_or_a_log_line() {
+    let logs = TraceLogs::start();
+    let mut farm = ftp_farm(Variant::Kestrel).await;
+    let addr = farm.addr(DECOY_IP, FTP);
+    let mut c = Ftp::tcp(addr).await;
+    c.reply().await;
+    let _ = c.login(BOB.0, BOB.1).await;
+    let _ = c.login(ALICE.0, &format!("{}?", ALICE.1)).await;
+    let r = c.login(ALICE.0, ALICE.1).await;
+    assert_eq!(r.code, 230, "{:?}", c.transcript);
+    let _ = c.cmd(&format!("SITE EXEC echo {}", ALICE.1)).await;
+    let _ = c.cmd(&format!("MKD /{}", BOB.1)).await;
+    let _ = c.cmd(&format!("RNFR /{}", ALICE.1)).await;
+    let _ = c.cmd(&format!("XNOTE {} {}", ALICE.1, BOB.1)).await;
+    c.cmd("QUIT").await;
+    let _ = farm.wait_summaries(1).await;
+    farm.stop().await;
+    assert!(
+        published_contains(&farm, "[redacted]"),
+        "nothing was redacted"
+    );
+    assert_secrets_absent(&farm, &logs, &[ALICE.1, BOB.1]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn listings_follow_each_persona() {
     // Kestrel: Unix-style LIST, NLST with the directory prefix, chrooted home.

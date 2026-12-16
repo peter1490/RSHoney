@@ -22,7 +22,6 @@
 //!
 //! [`common`] also holds the building blocks of the RDP service.
 
-pub(crate) mod common;
 pub mod descriptor;
 mod shares;
 mod telemetry;
@@ -35,11 +34,12 @@ use rsh_proto_smb::persona::{ShareKind, SharePersona};
 use rsh_proto_smb::{SmbHandler, SmbPersona};
 use rsh_vfs::Actor;
 
-use self::common::{any_account_for, label, load_descriptor, ntlm_factory};
 use self::descriptor::{MANIFEST_KIND, PERSONA_KIND, SmbDescriptor};
 use self::shares::{Router, ShareWorld, TokenHits};
 use self::telemetry::{QUEUE, SessionHandler, Shares, Telemetry, TelemetryDeps, Work};
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
+use crate::shared::overlay::{StateOverlayStore, externalised_warning};
+use crate::shared::windows::{any_account_for, label, load_descriptor, ntlm_factory};
 
 pub use self::telemetry::SERVICE as ENGINE;
 
@@ -153,7 +153,15 @@ impl SmbInstance {
                 desc.errors,
                 ctx.shared.env.clone(),
                 router.clone(),
+                Some(Arc::new(StateOverlayStore::for_config(
+                    ctx.shared.state.clone(),
+                    &ctx.decoy.id.to_string(),
+                    &spec.config,
+                ))),
             )?;
+            if let Some(w) = externalised_warning(&format!("share {}", s.name), &spec.config) {
+                warnings.push(w);
+            }
             if s.writable && world.vfs().config().read_only {
                 warnings.push(format!(
                     "share {} is writable in the persona but its filesystem is read-only: writes fail with the descriptor's read-only status",
@@ -208,8 +216,11 @@ impl SmbInstance {
             .unwrap_or_else(|| format!("session:{session}"));
         let actor = Actor::new(actor_id).with_session(session.clone());
         let hits = Arc::new(TokenHits::default());
-        let (bridge, rx) =
-            common::Bridge::new(ctx.emitter.clone(), self.deps.limits.event_queue, QUEUE);
+        let (bridge, rx) = crate::shared::windows::Bridge::new(
+            ctx.emitter.clone(),
+            self.deps.limits.event_queue,
+            QUEUE,
+        );
         let sink = bridge.clone();
         self.router
             .join(&session, Arc::new(move |a| sink.push(Work::Path(a))));
@@ -238,7 +249,7 @@ impl SmbInstance {
         bridge.close();
         let telemetry = task.await.ok();
         for world in self.deps.shares.values() {
-            if let Err(e) = world.vfs().end_session(&actor).await {
+            if let Err(e) = crate::shared::overlay::end_session(world.vfs(), &actor).await {
                 tracing::debug!(share = %world.name, error = %e, "share session end");
             }
         }
@@ -279,7 +290,7 @@ impl ServiceInstance for SmbInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::smb::common::parse_descriptor;
+    use crate::shared::windows::parse_descriptor;
 
     fn fixture(name: &str) -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

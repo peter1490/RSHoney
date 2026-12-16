@@ -10,7 +10,7 @@
 //! engine's telemetry through [`datagram::Aggregator`] (per source and window, under a global
 //! budget). See `README.md` in this directory, which also covers the `ike` service.
 
-pub mod datagram;
+pub use crate::shared::datagram;
 pub mod descriptor;
 pub mod telemetry;
 

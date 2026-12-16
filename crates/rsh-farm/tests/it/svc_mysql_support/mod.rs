@@ -195,6 +195,31 @@ impl Err {
     }
 }
 
+/// A deterministic random source for the RSA padding of the tests.
+pub struct CountingRng(pub u64);
+
+impl rsa::rand_core::TryRng for CountingRng {
+    type Error = core::convert::Infallible;
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.try_next_u64()? as u32)
+    }
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        Ok((self.0 >> 11) ^ (self.0 << 7))
+    }
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        for b in dst {
+            *b = self.try_next_u64()? as u8;
+        }
+        Ok(())
+    }
+}
+
+impl rsa::rand_core::TryCryptoRng for CountingRng {}
+
 /// What a login produced.
 #[derive(Clone, Debug, Default)]
 pub struct Login {
@@ -428,35 +453,8 @@ impl MyConn {
         let plugin = self.greeting.plugin.clone();
         let scramble = self.greeting.scramble.clone();
         out.plugins.push(plugin.clone());
-        let mut caps = self.caps;
-        if database.is_none() {
-            caps &= !caps::CONNECT_WITH_DB;
-        }
-        let mut p = Vec::new();
-        p.extend_from_slice(&caps.to_le_bytes());
-        p.extend_from_slice(&16_777_216u32.to_le_bytes());
-        p.push(255);
-        p.extend_from_slice(&[0; 23]);
-        p.extend_from_slice(user.as_bytes());
-        p.push(0);
         let data = self.auth_data(&plugin, password, &scramble);
-        put_lenenc(&mut p, data.len());
-        p.extend_from_slice(&data);
-        if let Some(db) = database {
-            p.extend_from_slice(db.as_bytes());
-            p.push(0);
-        }
-        p.extend_from_slice(plugin.as_bytes());
-        p.push(0);
-        let mut a = Vec::new();
-        for (k, v) in attrs {
-            put_lenenc(&mut a, k.len());
-            a.extend_from_slice(k.as_bytes());
-            put_lenenc(&mut a, v.len());
-            a.extend_from_slice(v.as_bytes());
-        }
-        put_lenenc(&mut p, a.len());
-        p.extend_from_slice(&a);
+        let p = self.handshake_response(user, &data, database, attrs);
         self.send(&p).await;
         let mut current = plugin;
         loop {
@@ -499,6 +497,167 @@ impl MyConn {
                     other => panic!("unexpected auth-more-data {other:?}"),
                 },
                 other => panic!("unexpected auth packet {other:?}"),
+            }
+        }
+    }
+
+    /// The handshake response as `user` with the greeting's plugin and `auth` as its data.
+    fn handshake_response(
+        &self,
+        user: &str,
+        auth: &[u8],
+        database: Option<&str>,
+        attrs: &[(&str, &str)],
+    ) -> Vec<u8> {
+        let mut caps = self.caps;
+        if database.is_none() {
+            caps &= !caps::CONNECT_WITH_DB;
+        }
+        let mut p = Vec::new();
+        p.extend_from_slice(&caps.to_le_bytes());
+        p.extend_from_slice(&16_777_216u32.to_le_bytes());
+        p.push(255);
+        p.extend_from_slice(&[0; 23]);
+        p.extend_from_slice(user.as_bytes());
+        p.push(0);
+        put_lenenc(&mut p, auth.len());
+        p.extend_from_slice(auth);
+        if let Some(db) = database {
+            p.extend_from_slice(db.as_bytes());
+            p.push(0);
+        }
+        p.extend_from_slice(self.greeting.plugin.as_bytes());
+        p.push(0);
+        let mut a = Vec::new();
+        for (k, v) in attrs {
+            put_lenenc(&mut a, k.len());
+            a.extend_from_slice(k.as_bytes());
+            put_lenenc(&mut a, v.len());
+            a.extend_from_slice(v.as_bytes());
+        }
+        put_lenenc(&mut p, a.len());
+        p.extend_from_slice(&a);
+        p
+    }
+
+    /// `caching_sha2_password` full authentication on a plain connection: the handshake
+    /// carries a scramble made with `scrambled` (so fast authentication fails), the client
+    /// asks for the server's public key and sends `password` RSA-encrypted under it (PKCS#1
+    /// v1.5). Returns the outcome and the PEM the server sent.
+    pub async fn login_rsa(
+        &mut self,
+        user: &str,
+        scrambled: &str,
+        password: &str,
+    ) -> (Login, String) {
+        use rsa::pkcs8::DecodePublicKey;
+        let mut out = Login::default();
+        let scramble = self.greeting.scramble.clone();
+        assert_eq!(self.greeting.plugin, "caching_sha2_password");
+        out.plugins.push(self.greeting.plugin.clone());
+        let data = self.auth_data("caching_sha2_password", scrambled, &scramble);
+        let p = self.handshake_response(user, &data, None, &[("program_name", "rsh-farm-it")]);
+        self.send(&p).await;
+        let more = self.packet().await.unwrap_or_default();
+        assert_eq!(more, vec![0x01, 0x04], "full authentication expected");
+        out.fast_auth = Some(4);
+        self.send(&[0x02]).await;
+        let key = self.packet().await.unwrap_or_default();
+        assert_eq!(key.first(), Some(&0x01), "public key packet: {key:?}");
+        let pem = String::from_utf8_lossy(key.get(1..).unwrap_or_default()).into_owned();
+        let public =
+            rsa::PublicKey::from_public_key_pem(&pem).unwrap_or_else(|e| panic!("public key: {e}"));
+        let mut clear = password.as_bytes().to_vec();
+        clear.push(0);
+        for (i, b) in clear.iter_mut().enumerate() {
+            *b ^= scramble[i % scramble.len()];
+        }
+        let sealed = public
+            .encrypt(&mut CountingRng(7), rsa::Pkcs1v15Encrypt, &clear)
+            .unwrap_or_else(|e| panic!("encrypt: {e}"));
+        self.send(&sealed).await;
+        match self.packet().await {
+            Some(r) if r.first() == Some(&0x00) => out.ok = true,
+            Some(r) if r.first() == Some(&0xff) => out.error = Some(Err::parse(&r)),
+            other => panic!("unexpected answer to the RSA password: {other:?}"),
+        }
+        (out, pem)
+    }
+
+    /// `COM_STMT_PREPARE`: the statement id and the parameter and column counts, or the
+    /// error.
+    pub async fn prepare(&mut self, sql: &str) -> Result<(u32, u16, u16), Err> {
+        self.command(0x16, sql.as_bytes()).await;
+        let ok = self.packet().await.unwrap_or_default();
+        if ok.first() == Some(&0xff) {
+            return std::result::Result::Err(Err::parse(&ok));
+        }
+        assert_eq!(ok.first(), Some(&0x00), "prepare OK: {ok:?}");
+        let id = u32::from_le_bytes([ok[1], ok[2], ok[3], ok[4]]);
+        let columns = u16::from_le_bytes([ok[5], ok[6]]);
+        let params = u16::from_le_bytes([ok[7], ok[8]]);
+        let deprecate_eof = self.caps & caps::DEPRECATE_EOF != 0;
+        for n in [params, columns] {
+            for _ in 0..n {
+                let _ = self.packet().await;
+            }
+            if n > 0 && !deprecate_eof {
+                let _ = self.packet().await;
+            }
+        }
+        Ok((id, params, columns))
+    }
+
+    /// `COM_STMT_EXECUTE` of statement `id` with `params` (type code, value; `None` is NULL),
+    /// types bound. Returns the binary rows' packets, or the error.
+    pub async fn execute(
+        &mut self,
+        id: u32,
+        params: &[(u8, Option<Vec<u8>>)],
+    ) -> Result<Vec<Vec<u8>>, Err> {
+        let mut p = id.to_le_bytes().to_vec();
+        p.push(0);
+        p.extend_from_slice(&1u32.to_le_bytes());
+        if !params.is_empty() {
+            let mut bitmap = vec![0u8; params.len().div_ceil(8)];
+            for (i, (_, v)) in params.iter().enumerate() {
+                if v.is_none() {
+                    bitmap[i / 8] |= 1 << (i % 8);
+                }
+            }
+            p.extend_from_slice(&bitmap);
+            p.push(1);
+            for (t, _) in params {
+                p.extend_from_slice(&[*t, 0]);
+            }
+            for v in params.iter().filter_map(|(_, v)| v.as_ref()) {
+                p.extend_from_slice(v);
+            }
+        }
+        self.command(0x17, &p).await;
+        let first = self.packet().await.unwrap_or_default();
+        match first.first() {
+            Some(0xff) => return std::result::Result::Err(Err::parse(&first)),
+            Some(0x00) => return Ok(Vec::new()),
+            _ => {}
+        }
+        let mut at = 0;
+        let n = lenenc_int(&first, &mut at).unwrap_or(0);
+        for _ in 0..n {
+            let _ = self.packet().await;
+        }
+        if self.caps & caps::DEPRECATE_EOF == 0 {
+            let _ = self.packet().await;
+        }
+        let mut rows = Vec::new();
+        loop {
+            let Some(r) = self.packet().await else {
+                return Ok(rows);
+            };
+            match r.first() {
+                Some(0xfe) if r.len() < 9 => return Ok(rows),
+                Some(0xff) => return std::result::Result::Err(Err::parse(&r)),
+                _ => rows.push(r),
             }
         }
     }
@@ -699,54 +858,6 @@ pub fn parse_greeting(p: &[u8]) -> Greeting {
 // ---------------------------------------------------------------------------------------------
 // TLS
 // ---------------------------------------------------------------------------------------------
-
-#[derive(Debug)]
-struct AcceptAny(Arc<rustls::crypto::CryptoProvider>);
-
-impl rustls::client::danger::ServerCertVerifier for AcceptAny {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
-}
 
 /// A TLS client over `io` (any certificate accepted).
 pub async fn client_tls(io: Box<dyn Stream>) -> tokio_rustls::client::TlsStream<Box<dyn Stream>> {

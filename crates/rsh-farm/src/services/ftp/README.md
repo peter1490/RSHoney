@@ -125,8 +125,11 @@ shipped; one must be captured from a reference server before deployment.
 
 ## Known gaps
 
-- Overlays live in memory for the node's life (no state-store persistence yet; the shell
-  service's state-backed overlay store is behind `svc-shell`).
+- Overlays are kept in the node's state store (`shared::overlay::StateOverlayStore`) and saved
+  at the end of every session, so uploads survive a decoy rebuild and a node restart
+  (`svc_ftp::uploads_survive_a_decoy_reload`); files over `persist.externalise_over` stay in
+  memory only (a build warning says so). A session still open when its decoy is rebuilt has
+  its last writes saved only if `persist.write_through` is on.
 - File permissions of the manifest are not enforced per user (rsh-vfs actor credentials are
   not set); the persona's `writable` and anonymous `upload_dirs` rules apply.
 - With `frontend.ephemeral_ports` (tests) the kernel picks passive ports, outside the

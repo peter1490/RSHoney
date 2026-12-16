@@ -550,6 +550,61 @@ async fn the_statement_budget_ends_the_session() {
     farm.stop().await;
 }
 
+/// Over the extended protocol the statement that passes the budget is reported once, by the
+/// engine when it is a `Parse` and by the service when it is an `Execute`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_statement_budget_is_reported_once_over_the_extended_protocol() {
+    let parse = |name: &str| framed(b'P', format!("{name}\0select 1\0\0\0").as_bytes());
+    let bind = |name: &str| framed(b'B', format!("\0{name}\0\0\0\0\0\0\0").as_bytes());
+    let execute = framed(b'E', b"\0\0\0\0\0");
+    let sync = framed(b'S', b"");
+    // Variant B allows three statements: the fourth is a `Parse` on the first connection
+    // and an `Execute` on the second.
+    // The unnamed statement each time: the persona keeps at most two named ones.
+    let first = vec![[parse(""), sync.clone()].concat(); 4];
+    let second = vec![
+        [parse(""), sync.clone()].concat(),
+        [bind(""), execute.clone(), sync.clone()].concat(),
+        [bind(""), execute.clone(), sync.clone()].concat(),
+        [bind(""), execute.clone(), sync.clone()].concat(),
+    ];
+    for (exchanges, path, statements) in [(first, "parse", 4), (second, "execute", 2)] {
+        let mut farm = pg_farm(Variant::B).await;
+        let mut c = PgConn::tcp(farm.addr(DECOY_IP, PG)).await;
+        assert!(c.login(LEGACY.0, LEGACY.1, "postgres").await.ok);
+        let last = exchanges.len() - 1;
+        for (i, bytes) in exchanges.iter().enumerate() {
+            c.send(bytes).await;
+            let r = c.read_results().await;
+            if i < last {
+                assert!(r.errors.is_empty(), "{path} {i}: {r:?}");
+                assert_eq!(r.ready, Some(b'I'), "{path} {i}: {r:?}");
+            } else {
+                let e = r.errors.first().cloned().unwrap_or_default();
+                assert_eq!(e.get('S'), "FATAL", "{path}: {r:?}");
+                assert_eq!(e.code(), "53400", "{path}: {r:?}");
+            }
+        }
+        assert!(c.closed_within(Duration::from_secs(10)).await, "{path}");
+        let v = farm.wait_summaries(1).await;
+        assert_eq!(
+            str_at(summaries(&v)[0], "/rshoney/connection/close_reason"),
+            "statement_limit",
+            "{path}"
+        );
+        let all = of_dataset(&v, "rshoney.command");
+        assert_eq!(all.len(), statements, "{path}: {v:?}");
+        let limited: Vec<_> = all
+            .iter()
+            .filter(|e| str_at(e, "/rshoney/response/route") == "limit:statements")
+            .collect();
+        assert_eq!(limited.len(), 1, "{path}: {v:?}");
+        assert_eq!(str_at(limited[0], "/rshoney/command/path"), path, "{v:?}");
+        assert_events_valid(&v);
+        farm.stop().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_the_decoy_ends_the_session_promptly() {
     let mut farm = pg_farm(Variant::A).await;
@@ -697,6 +752,7 @@ fn account_passwords_never_reach_an_event_or_a_log_line() {
         .enable_all()
         .build()
         .unwrap_or_else(|e| panic!("{e}"));
+    keep_tracing_general();
     let payloads = tracing::subscriber::with_default(subscriber, || {
         rt.block_on(async {
             let mut farm = pg_farm(Variant::A).await;
@@ -794,13 +850,31 @@ fn postgres_sources_open_nothing_on_the_host() {
         "OpenOptions",
     ];
     let mut scanned = 0;
-    for dir in ["postgres", "mysql"] {
+    // The shared helpers the SQL services are built from (`crate::shared::sqlcommon` and what
+    // it re-exports).
+    let shared: Vec<std::path::PathBuf> = [
+        "sqlcommon.rs",
+        "credentials.rs",
+        "pump.rs",
+        "tls.rs",
+        "descriptor.rs",
+        "facts.rs",
+        "text.rs",
+        "auth.rs",
+    ]
+    .iter()
+    .map(|f| root.join("../shared").join(f))
+    .collect();
+    for dir in ["postgres", "mysql", "../shared"] {
         let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
             continue;
         };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            if dir == "../shared" && !shared.iter().any(|s| s.file_name() == path.file_name()) {
                 continue;
             }
             scanned += 1;
@@ -823,7 +897,7 @@ fn postgres_sources_open_nothing_on_the_host() {
             }
         }
     }
-    assert!(scanned >= 6, "{scanned}");
+    assert!(scanned >= 14, "{scanned}");
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -85,16 +85,26 @@ Verified by tests: the X.224 Connection Request with a cookie and requested prot
 the persona's negotiation answer and the fingerprint event; protocols outside the persona's
 rules get its failure code; missing documents fail the build with a clear message; arbitrary
 bytes (proptest) end every session; cancellation ends a session promptly; the source scan
-finds no socket, file or process API in this directory.
+finds no socket, file or process API in this directory or the shared helpers it uses; no honey
+password reaches an event or a TRACE log line. Twin hand-over with a twin pool on the
+in-memory driver (`svc_windows::rdp_hands_an_authenticated_actor_to_the_twin_on_its_next_connection`):
+the first connection is the engine's even where the node's rules would grant a twin; after a
+honey NLA logon, the actor's next connection reaches the twin's `rdp` service from the first
+byte, with `attached` and `detached` events naming the pool. With `twins.stream` listing `rdp`
+(`svc_windows::twins_stream_hands_the_first_rdp_connection_to_the_twin`), the first connection
+itself is relayed from the first byte when the node's rules qualify it at that point (watch
+list, exposure class); the engine never sees it.
 
 Not verified: no real RDP client (`xfreerdp`, `mstsc`) is installed on the test machine and
 no container image with one exists, so TLS + CredSSP end to end runs only in the engine's own
-tests. The fixtures are illustrative. The twin path is built from `rsh-twin`'s relay and the
-node's twin manager but has no end-to-end test with a twin pool here.
+tests. The fixtures are illustrative. The twin is a stand-in TCP server behind the in-memory
+twin driver, not a real RDP host.
 
 ## Gaps
 
-* Twin hand-over happens on the actor's next connection, not the one that authenticated.
+* Twin hand-over happens on the actor's next connection, not the one that authenticated
+  (the logon is known only after the engine's TLS and CredSSP, which a twin cannot take
+  over). For the first connection, use `twins.stream` (qualification at the first byte).
 * The relay uses `NullTap`: the attacker side is recorded by the node, the twin side is not
   recorded separately.
 * Standard RDP security (non-TLS) and RDSTLS/RDSAAD are what the engine supports.

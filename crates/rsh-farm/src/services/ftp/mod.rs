@@ -36,6 +36,7 @@ use self::bridge::{Bridge, BridgeParts, FtpTls, Pump, close_reason, handshake};
 use self::descriptor::{FtpDescriptor, MANIFEST_KIND, PERSONA_KIND, TlsRef};
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
+use crate::shared::overlay::{StateOverlayStore, externalised_warning};
 
 /// Engine name in events and metrics.
 pub const ENGINE: &str = "ftp";
@@ -106,37 +107,14 @@ fn resolve_tls(
     named: Option<&TlsRef>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Arc<FtpTls>>, String> {
-    let chosen = match &ctx.surface.tls {
-        Some(t) => Some(TlsRef {
-            tls_persona: t.tls_persona.clone(),
-            certificate: t.certificate.clone(),
-        }),
-        None => named.cloned(),
-    };
-    let Some(r) = chosen else {
-        if implicit {
-            return Err(format!(
-                "{} surface on port {} has no tls block and the ftp descriptor names no tls",
-                ctx.surface.protocol, ctx.surface.port
-            ));
-        }
-        return Ok(None);
-    };
-    let persona = ctx
-        .catalog
-        .tls_persona(&r.tls_persona)
-        .map_err(|e| e.to_string())?;
-    if !persona.alpn.protocols.is_empty() {
-        warnings.push(format!(
-            "TLS persona {} offers ALPN {:?} on an ftp surface",
-            r.tls_persona, persona.alpn.protocols
+    let tls = crate::shared::tls::resolve_tls(ctx, named, warnings)?;
+    if tls.is_none() && implicit {
+        return Err(format!(
+            "{} surface on port {} has no tls block and the ftp descriptor names no tls",
+            ctx.surface.protocol, ctx.surface.port
         ));
     }
-    let identity = ctx
-        .catalog
-        .identity(&ctx.decoy.id, &ctx.persona.persona, &r.certificate)
-        .map_err(|e| e.to_string())?;
-    Ok(Some(Arc::new(FtpTls { persona, identity })))
+    Ok(tls)
 }
 
 fn build_vfs(ctx: &DecoyContext<'_>, desc: &FtpDescriptor) -> Result<Vfs, String> {
@@ -146,7 +124,13 @@ fn build_vfs(ctx: &DecoyContext<'_>, desc: &FtpDescriptor) -> Result<Vfs, String
         .map_err(|e| format!("ftp service: manifest {}: {e}", fs.manifest))?;
     let base = BaseTree::from_manifest(manifest)
         .map_err(|e| format!("ftp service: manifest {}: {e}", fs.manifest))?;
+    let store = StateOverlayStore::for_config(
+        ctx.shared.state.clone(),
+        &ctx.decoy.id.to_string(),
+        &fs.config,
+    );
     let mut builder = Vfs::builder(Arc::new(base), fs.config.clone(), ctx.shared.env.clone())
+        .overlay_store(Arc::new(store))
         .observer(Arc::new(NullObserver));
     for (name, template) in &fs.providers {
         builder = builder.provider(name.clone(), Arc::new(TemplateProvider::new(template)));
@@ -237,6 +221,9 @@ impl FtpInstance {
         }
         check_persona(ctx, persona_name, &persona, &desc, &mut warnings);
         let vfs = build_vfs(ctx, &desc)?;
+        if let Some(w) = externalised_warning("ftp service", &desc.filesystem.config) {
+            warnings.push(w);
+        }
         Ok(Self {
             profile: ctx.binding.profile.to_string(),
             persona: Arc::new(persona),
@@ -259,7 +246,7 @@ impl FtpInstance {
     }
 
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
-        let (pump, task) = Pump::start(&ctx, self.desc.capture.event_queue);
+        let (pump, task) = Pump::start(&ctx, self.desc.capture.event_queue, bridge::EVENT_QUEUE);
         let (io, conn) = match (&self.tls, self.implicit) {
             (Some(tls), true) => {
                 let conn = ctx.emitter.conn();
@@ -297,7 +284,7 @@ impl FtpInstance {
             ctx.env.clone(),
         )
         .await;
-        if let Err(e) = self.vfs.end_session(&actor).await {
+        if let Err(e) = crate::shared::overlay::end_session(&self.vfs, &actor).await {
             tracing::debug!(error = %e, "ftp: actor overlay not saved");
         }
         drop(bridge);

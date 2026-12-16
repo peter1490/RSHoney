@@ -173,6 +173,67 @@ fn dl_surface() -> Surface {
     }
 }
 
+const BLOB_PORT: u16 = 7070;
+/// What the bulk service writes as soon as a connection is accepted.
+const BLOB_SIZE: usize = 64 * 1024;
+
+/// A stream service that writes [`BLOB_SIZE`] bytes as soon as it accepts, then waits for
+/// the client to close: the largest reply a blind spoofer could ask for.
+struct BlobService;
+struct BlobInstance;
+
+impl Service for BlobService {
+    fn name(&self) -> &'static str {
+        "tunnel-blob"
+    }
+    fn protocols(&self) -> &'static [&'static str] {
+        &["tunnel-blob"]
+    }
+    fn transports(&self) -> &'static [Transport] {
+        &[Transport::Tcp]
+    }
+    fn build(&self, _ctx: &DecoyContext<'_>) -> Result<Arc<dyn ServiceInstance>, String> {
+        Ok(Arc::new(BlobInstance))
+    }
+}
+
+impl ServiceInstance for BlobInstance {
+    fn profile(&self) -> Option<String> {
+        None
+    }
+    fn serve(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> BoxFuture<'static, SessionEnd> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        Box::pin(async move {
+            let (mut r, mut w) = tokio::io::split(io);
+            let blob: Vec<u8> = (0..BLOB_SIZE).map(|i| (i % 251) as u8).collect();
+            tokio::select! {
+                _ = w.write_all(&blob) => {}
+                () = ctx.cancel.cancelled() => return SessionEnd::reason("cancelled"),
+            }
+            let mut sink = [0u8; 256];
+            loop {
+                tokio::select! {
+                    n = r.read(&mut sink) => match n {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    },
+                    () = ctx.cancel.cancelled() => break,
+                }
+            }
+            SessionEnd::reason("done")
+        })
+    }
+}
+
+fn blob_surface() -> Surface {
+    Surface {
+        port: BLOB_PORT,
+        transport: Transport::Tcp,
+        protocol: "tunnel-blob".into(),
+        tls: None,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Packets
 // ---------------------------------------------------------------------------------------------
@@ -475,7 +536,7 @@ impl TunnelFarm {
         let seen = echo.seen.clone();
         let farm = Farm::start(FarmOpts {
             write_state: false,
-            services: vec![Arc::new(echo), Arc::new(DlService)],
+            services: vec![Arc::new(echo), Arc::new(DlService), Arc::new(BlobService)],
             configure: Some(Box::new(move |c: &mut NodeConfig, dir: &Path| {
                 tunnel_config(c, dir, &hub_key, tweak);
                 node(c);
@@ -498,7 +559,12 @@ impl TunnelFarm {
         vec![f.decoy_with(
             &f.decoy,
             DECOY_IP,
-            vec![Fleet::surface_http(), echo_surface(), dl_surface()],
+            vec![
+                Fleet::surface_http(),
+                echo_surface(),
+                dl_surface(),
+                blob_surface(),
+            ],
         )]
     }
 
@@ -819,7 +885,7 @@ async fn tcp_and_udp_reach_the_decoy_through_the_tunnel_with_the_true_peer() {
     assert!(has_event(
         &events,
         |e| matches!(e, TunnelEvent::HostStarted { address, tcp, udp, .. }
-        if *address == IpAddr::V4(DECOY) && tcp == &vec![80, DL_PORT] && udp == &vec![ECHO_PORT])
+        if *address == IpAddr::V4(DECOY) && tcp == &vec![80, DL_PORT, BLOB_PORT] && udp == &vec![ECHO_PORT])
     ));
     let text = tf.farm.node().metrics_text();
     assert!(
@@ -1088,6 +1154,267 @@ async fn replies_beyond_the_amplification_budget_are_refused() {
     tf.farm.stop().await;
 }
 
+/// Bytes of the packets in `packets` that go to `dst`.
+fn bytes_to(packets: &[Vec<u8>], dst: IpAddr) -> u64 {
+    packets
+        .iter()
+        .filter(|p| ip_dst(p) == Some(dst))
+        .map(|p| p.len() as u64)
+        .sum()
+}
+
+/// The persona of this test counts its initial sequence numbers (illustrative-alpha: a counter
+/// advanced by a fixed step). An attacker samples two numbers from connections of their own,
+/// predicts the next one, and completes a handshake from a spoofed address without ever
+/// seeing the SYN-ACK. The bulk service then has 64 KiB to send to the spoofed address.
+///
+/// Measured: every byte the node sent to the spoofed address (the packets the sensor would
+/// inject towards it) against `allowance + ratio × bytes received from it`, while the spoofer
+/// acknowledges everything that reaches it (the strongest blind spoofer: one that also
+/// predicts the server's output). Before the fix, the established segments were not budgeted
+/// and the whole 64 KiB left.
+/// A stack persona document edited in place (same name) is read again at the next
+/// reconciliation and its addresses restart with it; an unchanged document restarts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edited_stack_persona_restarts_its_address() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let persona = dir.path().join("alpha-copy.yaml");
+    std::fs::copy(
+        crate_dir().join("../rsh-netstack/tests/fixtures/illustrative-alpha.yaml"),
+        &persona,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let registered = persona.clone();
+    let mut tf = TunnelFarm::start_with(
+        |_| {},
+        1,
+        move |c| {
+            c.catalog
+                .descriptors
+                .entry("netstack".into())
+                .or_default()
+                .insert("illustrative-alpha".into(), registered);
+        },
+    )
+    .await;
+    let starts = |tf: &TunnelFarm| {
+        tf.tunnel()
+            .events()
+            .iter()
+            .filter(|e| {
+                matches!(e, TunnelEvent::HostStarted { address, .. } if *address == IpAddr::V4(DECOY))
+            })
+            .count()
+    };
+    assert_eq!(starts(&tf), 1);
+    // Unchanged: nothing restarts.
+    let report = tf.apply(|_| {}).await;
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(starts(&tf), 1);
+    // Edited without a name change: the address restarts with the new document.
+    let text = std::fs::read_to_string(&persona).unwrap_or_else(|e| panic!("{e}"));
+    assert!(text.contains("ttl: 128"), "the fixture changed");
+    std::fs::write(&persona, text.replacen("ttl: 128", "ttl: 64", 1))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let report = tf.apply(|_| {}).await;
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(starts(&tf), 2, "the edited persona was not read again");
+    assert!(tf.tunnel().events().iter().any(|e| matches!(
+        e,
+        TunnelEvent::HostStopped { address, .. } if *address == IpAddr::V4(DECOY)
+    )));
+    tf.farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blind_handshake_on_a_predictable_persona_stays_inside_the_budget() {
+    const RATIO: u64 = 2;
+    const ALLOWANCE: u64 = 1500;
+    let mut tf = TunnelFarm::start(|t| {
+        t.limits.amplification_ratio = RATIO;
+        t.limits.amplification_allowance_bytes = ALLOWANCE;
+    })
+    .await;
+    let mut sensor = tf.sensor().await;
+
+    // 1. Sample: two connections from the attacker's own address to the HTTP port (which
+    //    sends nothing until asked).
+    let mut isns = Vec::new();
+    for port in [41_001u16, 41_002] {
+        let mut f = TcpFlow::open(&mut sensor, (ATTACKER, port), (DECOY, 80)).await;
+        isns.push(f.rcv_next.wrapping_sub(1));
+        f.close(&mut sensor);
+    }
+    sensor.pump(Duration::from_millis(200), |_| false).await;
+    let step = isns[1].wrapping_sub(isns[0]);
+    let predicted = isns[1].wrapping_add(step);
+
+    // 2. Blind handshake from a spoofed address: SYN, then (without reading anything) the ACK
+    //    of the predicted number.
+    let spoofed = Ipv4Addr::new(198, 51, 100, 77);
+    let src = (spoofed, 40_500);
+    let dst = (DECOY, BLOB_PORT);
+    let from = sensor.injected.len();
+    let mut bytes_in = 0u64;
+    let syn_p = syn(src, dst, 5000);
+    bytes_in += syn_p.len() as u64;
+    assert!(matches!(
+        sensor.capture(&syn_p),
+        CaptureOutcome::Forwarded { .. }
+    ));
+    sensor.pump(Duration::from_millis(300), |_| false).await;
+    let ack = tcp_packet(
+        src,
+        dst,
+        5001,
+        predicted.wrapping_add(1),
+        tcp::TcpFlags::ACK,
+        &[],
+        &[],
+    );
+    bytes_in += ack.len() as u64;
+    assert!(matches!(
+        sensor.capture(&ack),
+        CaptureOutcome::Forwarded { .. }
+    ));
+
+    // 3. Keep the connection going: acknowledge in-order data as it arrives.
+    let me = SocketAddr::new(IpAddr::V4(spoofed), src.1);
+    let mut rcv_next = predicted.wrapping_add(1);
+    let mut cursor = sensor.injected.len();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        sensor.pump(Duration::from_millis(150), |_| false).await;
+        let fresh: Vec<Vec<u8>> = sensor.injected[cursor..].to_vec();
+        cursor = sensor.injected.len();
+        let mut advanced = false;
+        for p in fresh {
+            let Some(seg) = parse_tcp(&p) else { continue };
+            if seg.dst == me && seg.seq == rcv_next && !seg.payload.is_empty() {
+                rcv_next = rcv_next.wrapping_add(seq_len(seg.payload.len()));
+                advanced = true;
+            }
+        }
+        if advanced {
+            let a = tcp_packet(src, dst, 5001, rcv_next, tcp::TcpFlags::ACK, &[], &[]);
+            bytes_in += a.len() as u64;
+            let _ = sensor.capture(&a);
+        }
+    }
+
+    // The prediction was right (checked after the fact: the spoofer never used this) and the
+    // decoy accepted the connection.
+    let synack = sensor.injected[from..]
+        .iter()
+        .filter_map(|p| parse_tcp(p))
+        .find(|s| s.dst == me && s.flags & tcp::TcpFlags::SYN != 0)
+        .unwrap_or_else(|| panic!("no SYN-ACK to the spoofed address"));
+    assert_eq!(synack.seq, predicted, "the counter persona was predicted");
+    tf.farm
+        .wait_for("a session from the spoofed address", |v| {
+            v.iter()
+                .any(|e| e.pointer("/source/ip").and_then(|x| x.as_str()) == Some("198.51.100.77"))
+        })
+        .await;
+    let data: usize = sensor.injected[from..]
+        .iter()
+        .filter_map(|p| parse_tcp(p))
+        .filter(|s| s.dst == me)
+        .map(|s| s.payload.len())
+        .sum();
+    assert!(data > 0, "the blind handshake completed: data was sent");
+
+    // Everything sent to the spoofed address stayed inside its budget, far below the 64 KiB
+    // the service wrote.
+    let out = bytes_to(&sensor.injected[from..], IpAddr::V4(spoofed));
+    let budget = ALLOWANCE + RATIO * bytes_in;
+    assert!(
+        out <= budget,
+        "{out} bytes to the spoofed address for a budget of {budget} ({bytes_in} bytes in)"
+    );
+    assert!((out as usize) < BLOB_SIZE / 4, "{out} bytes left");
+    eventually("established segments refused", || {
+        tf.metric("tunnel_egress_predictable_isn") >= 1
+    })
+    .await;
+    tf.farm.stop().await;
+}
+
+/// The same bulk transfer and the same tight budget against a persona whose initial sequence
+/// numbers are a keyed hash of the connection (illustrative-beta): an honest client gets the
+/// whole 64 KiB, far beyond the budget, without a single segment refused, and `--check` has
+/// no warning about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unpredictable_persona_still_serves_a_bulk_session_at_full_speed() {
+    const RATIO: u64 = 2;
+    const ALLOWANCE: u64 = 1500;
+    let slot = Arc::new(Mutex::new(None::<NodeConfig>));
+    let seen = slot.clone();
+    let mut tf = TunnelFarm::start_with(
+        |t| {
+            t.limits.amplification_ratio = RATIO;
+            t.limits.amplification_allowance_bytes = ALLOWANCE;
+            t.stack_personas.default = Some("illustrative-beta".into());
+        },
+        1,
+        move |c| {
+            c.catalog
+                .descriptors
+                .entry("netstack".into())
+                .or_default()
+                .insert(
+                    "illustrative-beta".into(),
+                    crate_dir().join("../rsh-netstack/tests/fixtures/illustrative-beta.yaml"),
+                );
+            *seen.lock() = Some(c.clone());
+        },
+    )
+    .await;
+    let mut sensor = tf.sensor().await;
+    let client = (Ipv4Addr::new(203, 0, 113, 31), 42_000);
+    let from = sensor.injected.len();
+    let started = tokio::time::Instant::now();
+    let mut flow = TcpFlow::open(&mut sensor, client, (DECOY, BLOB_PORT)).await;
+    let complete = flow
+        .read_until(&mut sensor, Duration::from_secs(10), |b| {
+            b.len() >= BLOB_SIZE
+        })
+        .await;
+    let elapsed = started.elapsed();
+    assert!(complete, "received {} of {BLOB_SIZE}", flow.got.len());
+    assert_eq!(flow.got.len(), BLOB_SIZE);
+    assert!(
+        flow.got
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b == (i % 251) as u8),
+        "bytes in order"
+    );
+    flow.close(&mut sensor);
+    sensor.pump(Duration::from_millis(200), |_| false).await;
+    let out = bytes_to(&sensor.injected[from..], IpAddr::V4(client.0));
+    assert!(
+        out > ALLOWANCE + RATIO * 4096,
+        "the transfer went far beyond the budget a spoofable reply gets ({out} bytes)"
+    );
+    assert_eq!(tf.metric("tunnel_egress_amplification"), 0);
+    assert_eq!(tf.metric("tunnel_egress_predictable_isn"), 0);
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+
+    let config = slot.lock().clone().unwrap_or_else(|| panic!("config"));
+    let check = rsh_farm::check::check(&config, Arc::new(SystemEnv::new())).await;
+    let tunnel_check = check.tunnel.unwrap_or_else(|| panic!("tunnel check"));
+    assert!(
+        !tunnel_check
+            .warnings
+            .iter()
+            .any(|w| w.contains("predictable initial sequence numbers")),
+        "{:?}",
+        tunnel_check.warnings
+    );
+    tf.farm.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn data_listeners_open_on_tunnel_addresses() {
     let mut tf = TunnelFarm::start(|_| {}).await;
@@ -1150,6 +1477,7 @@ fn key_material_never_leaks() {
         move || LogWriter(logs.clone())
     };
     let subscriber = rsh_farm::logging::subscriber(Some("trace"), writer);
+    keep_tracing_general();
     let _guard = tracing::subscriber::set_default(subscriber);
     // Callsites other tests registered before this subscriber existed cached "never":
     // recompute their interest with it.
@@ -1231,6 +1559,22 @@ fn key_material_never_leaks() {
         assert!(
             check_json.contains(&hub_key.public_key().to_base64()),
             "--check shows the hub's public key: {check_json}"
+        );
+        // The illustrative persona counts its initial sequence numbers: --check says so for
+        // the addresses it answers for.
+        let tunnel_check = check
+            .tunnel
+            .as_ref()
+            .unwrap_or_else(|| panic!("tunnel check"));
+        assert!(
+            tunnel_check
+                .warnings
+                .iter()
+                .any(|w| w.contains("stack persona illustrative-alpha")
+                    && w.contains("192.0.2.10")
+                    && w.contains("predictable initial sequence numbers")),
+            "{:?}",
+            tunnel_check.warnings
         );
         corpus.push_str(&check_json);
         tf.farm.stop().await;

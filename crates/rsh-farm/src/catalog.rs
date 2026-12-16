@@ -733,6 +733,11 @@ pub fn parse_pem_identity(pem: &[u8]) -> Result<(Vec<Vec<u8>>, PrivateKey), Stri
 
 /// The runtime fact tree of a persona: its typed facts, with the free `facts` map merged at
 /// the root (typed values win), so profile references like `host.name` resolve.
+///
+/// What the persona keeps secret never enters the tree: the accounts keep their names,
+/// roles and services but lose their passwords ([`strip_kept_secrets`]). Every placeholder a
+/// service or a profile renders reads this tree, so none can render a password; credentials
+/// are checked through `HoneyAuth`, which holds the passwords itself.
 pub fn runtime_facts(persona: &Persona) -> Value {
     let mut tree = persona.facts();
     let free = persona.facts.clone();
@@ -746,7 +751,23 @@ pub fn runtime_facts(persona: &Persona) -> Value {
             }
         }
     }
+    strip_kept_secrets(&mut tree);
     tree
+}
+
+/// Removes the persona's kept secrets from a fact tree: the `password` of every entry of
+/// `accounts`, and the `reference` (object-store or vault location of the key) of every
+/// entry of `certificates`.
+pub fn strip_kept_secrets(tree: &mut Value) {
+    for (list, field) in [("accounts", "password"), ("certificates", "reference")] {
+        if let Some(Value::Array(items)) = tree.get_mut(list) {
+            for item in items {
+                if let Value::Object(fields) = item {
+                    fields.remove(field);
+                }
+            }
+        }
+    }
 }
 
 fn merge_missing(dst: &mut Value, src: Value) {
@@ -878,5 +899,28 @@ facts:
         assert_eq!(t["host"]["name"], "gw-edge-01");
         assert_eq!(t["host"]["hostname"], "gw-edge-01");
         assert_eq!(t["product"]["version_label"], "4.2.1 (build 1187)");
+    }
+
+    #[test]
+    fn the_fact_tree_holds_no_password() {
+        let y = r#"
+persona: gw-edge-01
+host: { hostname: gw-edge-01 }
+os: { family: other, name: Demo, version: "1" }
+timezone: UTC
+install_date: 2025-01-01T00:00:00Z
+last_boot: 2026-02-27T08:00:00Z
+accounts:
+  - { username: admin, password: "Fact-Canary-77", role: administrator, honey: true, services: ["*"] }
+  - { username: old, password: "Fact-Canary-88", role: user, services: [ssh], disabled: true }
+"#;
+        let p = Persona::from_yaml_str(y).expect("persona");
+        let t = runtime_facts(&p);
+        let text = t.to_string();
+        assert!(!text.contains("Fact-Canary"), "{text}");
+        assert!(!text.contains("\"password\""), "{text}");
+        assert_eq!(t["accounts"][0]["username"], "admin");
+        assert_eq!(rsh_core::persona::lookup(&t, "accounts.0.password"), None);
+        assert_eq!(rsh_core::persona::lookup(&t, "accounts.1.password"), None);
     }
 }

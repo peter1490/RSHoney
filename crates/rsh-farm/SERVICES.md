@@ -76,6 +76,9 @@ state from `shared.state`.
   rebuilt at the next desired-state poll, on `SIGHUP` or `NodeHandle::reload()`; editing a
   document no running decoy read rebuilds nothing. So read every input through
   `ctx.catalog` during `build` (no `std::fs`, no reading later from a session).
+* The runtime fact tree (`ctx.facts`, and every placeholder resolved from it) holds no
+  secret: `accounts[].password` and `certificates[].reference` are removed, and fact
+  sources that name a path under `accounts` or `certificates` are refused.
 * `ctx.catalog.persistent(kind, name, generate) -> Result<Vec<u8>, FarmError>` returns bytes
   generated once and kept across restarts under the node's state directory, readable by the
   owner only: SSH host keys, per-decoy service keys. Use the decoy id in `name`.
@@ -96,11 +99,60 @@ client stream), `recording_upgrader(inner)` (TLS upgrades whose plaintext is rec
 `reset_connection()`, `cancel`, `env`, `metrics`.
 
 Shared building blocks: `shared::auth::HoneyAuth` (AuthPolicy), the NTLM
-`TokenExchangeFactory` from the catalogue's NTLM persona (`smtp::common::ntlm_factory`),
+`TokenExchangeFactory` from the catalogue's NTLM persona (`shared::credentials::ntlm_factory`),
 `shared::tls` (persona TLS upgrader with handshake capture and the TLS event),
 `twin::TwinManager` (qualification and leases; relay only to lease endpoints),
 `events::Basis` and `annotate_response` (response source),
-`rsh_core::event::CredentialAttempt::from_captured` for credential events.
+`rsh_core::event::CredentialAttempt::from_captured` for credential events. The next section
+lists every helper under `src/shared/`.
+
+## Shared helpers (`src/shared/`)
+
+Built whatever `svc-*` features are on, so no service module includes another's files
+(`#[path]`) or reaches into another family's module. A service imports from here; a
+family module (`sqlcommon`, `dbcommon`, `mail`, `windows`) re-exports the generic helpers
+under the names its services already used and adds what only that family needs.
+
+| Module | What it holds |
+|---|---|
+| `auth` | `HoneyAuth`: decisions, proof verifiers, and redaction of honey passwords as substrings (`redact`, `redacted`, `redact_owned`, `redact_bytes`, `redact_json`, `contains_password`; the marker is `REDACTED`, `[redacted]`) |
+| `credentials` | `credential_event`, `aborted_credential`, `any_account_for`, `ntlm_factory`, `ntlm_factory_for`, `SecretGuard` (per-service redaction of identity fields, statements and SQL literals before an event is built), `MAX_SECRET_CANDIDATES` |
+| `descriptor` | `load_text`, `load_descriptor`, `parse_yaml`, `parse_yaml_as_json`, `text_and_digest` |
+| `facts` | `FactSource` (`decoy_fact`, `derived`, `kept`, `value`), `Transform`, `BasisName`, `resolve_facts` (`MissingFact::Error` or `Warn`), `resolve_text_facts`, `substitute_braces` (`{{name}}`), `substitute_fact` (`${fact:name}`), `load_with_facts`, `persona_with_facts`; fact paths under `accounts` and `certificates` are refused |
+| `text` | event caps (`EVENT_TEXT`, `EVENT_ITEMS`), `capped`, `lossy_capped`, `cap`, `cap_clean`, `lossy`, `hex_capped`, `as_u64`, `label`, `label_any` |
+| `pump` | `BridgeLimits`, `count_request`, `Bridge` (bounded queue for the Windows services), `EventPump` (queue plus stored objects), `EventQueue<T>` (typed queue), `EventPush`, `StoredObject`, `store_bytes`, `BodyCapture` |
+| `tls` | `TlsRef`, `ServiceTls`, `resolve_tls`, `handshake`, `implicit_handshake`, `StartTls` (a `TlsUpgrader` that captures the handshake) |
+| `overlay` | `StateOverlayStore` (rsh-vfs overlays in the node's state store, so files survive a rebuild and a restart), `end_session` (reports uploads and saves the actor's overlay), `snapshot_bound`, `externalised_warning` |
+| `window` | per-source window aggregation of datagram telemetry for CLDAP and Kerberos over UDP (`Aggregator`, `summary_event`), `reply_bound`, `node_reply_bound` |
+| `datagram` | the aggregation of SNMP and IKE (per-source credential caps, sampled overflow sources) |
+| `env` | `SeededEnv` (a deterministic `Env` for engines that need one per decoy) |
+| `honeytokens` | planted values, keyed hashes, `TokenPlace` |
+| `state`, `handlers` | per-actor state store; WASM handler host |
+| `sqlcommon` | PostgreSQL and MySQL: database, command, file and anomaly events, `BridgeLimits` with `cancel_grace_ms`, 4096-byte statement text |
+| `dbcommon` | Redis and TDS: descriptor loading with facts, anomaly, outbound and file events, 2048-byte text |
+| `mail` | SMTP, IMAP, POP3: descriptor with surface overrides, TLS per surface, line events, message capture and head parsing, `check_hostname` |
+| `windows` | SMB and RDP: descriptor parsing, `Budget`, anomaly events, stored objects, 1024-byte text |
+
+Helpers that look alike but stay apart, and why:
+
+* `window` and `datagram` aggregate datagram telemetry into different published summary
+  shapes; SNMP and IKE also cap credential attempts per source and sample overflow sources,
+  because their engines are sans-IO drivers whose replies the node folds.
+* `Bridge`, `EventPump` and `EventQueue` are three queue shapes: the Windows engines push
+  ready events; the directory, mail, Redis and TDS services also store objects through the
+  pump; the SQL services queue typed engine events and turn them into farm events in one task.
+* The SQL `BridgeLimits` carries `cancel_grace_ms` (a cancel request's grace), which no other
+  family has.
+* The per-family text caps differ (1024 Windows, 2048 Redis/TDS/mail, 4096 SQL statements):
+  each is the published bound those events were specified with.
+* SNMP resolves facts with `MissingFact::Warn` (a missing fact leaves its OID out, with a
+  warning); every other service fails the build. SNMP and Redis parse YAML through JSON
+  (`parse_yaml_as_json`) because their engines' loaders take `serde_json::Value`.
+* FTP keeps its own TLS handshake event: its data channel is marked `channel: data` and has no
+  session stamp. TDS keeps `tds/tls.rs` (TLS inside pre-login packets); RDP and HTTP keep
+  theirs (CredSSP public-key capture; the HTTP stack's own TLS acceptor).
+* The SSH shell world keeps `ssh::actorfs` (a whole-tree copy the shell edits, saved at the
+  end), but its store is `shared::overlay::StateOverlayStore` like FTP's and SMB's.
 
 ## Credentials: `HoneyAuth`
 
@@ -123,6 +175,13 @@ password:
   ```
 
   The verifier receives the password inside `HoneyAuth` and returns only yes or no.
+
+**Redaction.** `HoneyAuth` also redacts: every honey password (of every account, enabled or
+not) is replaced by `[redacted]` wherever it occurs as a substring (KMP search, bounded by the
+number of accounts). Services redact at the source with `shared::credentials::SecretGuard`
+(statements, identity fields, SQL literals); the node's `Emitter` then redacts every event
+again before it is published (`redact_json`), so a password a service forgot never reaches
+the bus. Log lines never carry a password either: services log decisions, not inputs.
 
 Never read a password in service code: use `decide`, `has_password(service, user, domain)`
 (configuration warnings) and `accept_engine_verified(service, cred)` (an engine that checked
@@ -161,8 +220,8 @@ fn shutdown(self: Arc<Self>, ctx: TickCtx) -> BoxFuture<'static, ()>;
   there (open aggregation windows, pending summaries); it is bounded by the tick timeout.
 * `TickCtx { decoy_id, locals, emitter, cancel, env, metrics }`: the emitter's connection has
   an unspecified peer and a session id of its own; re-stamp events that belong to a source
-  (as `snmp::datagram::restamp` does).
-* `snmp::datagram::{Driver, tick, shutdown}` packages this for an engine with an outbox: see
+  (as `shared::datagram::restamp` does).
+* `shared::datagram::{Driver, tick, shutdown}` packages this for an engine with an outbox: see
   the snmp and ike services.
 
 The node's own per-datagram events (connection open/close) are aggregated: per source,
@@ -208,8 +267,8 @@ token bucket. Services do nothing for this.
 | `smtp`, `imap`, `pop3` | `svc-mail` | TCP, implicit and STARTTLS | rsh-proto-smtp, rsh-proto-mailbox | CRAM-MD5, APOP, NTLM verified by `HoneyAuth`; see `src/services/smtp/README.md` |
 | `snmp` | `svc-datagram` | `snmp` (UDP) | rsh-proto-snmp | timer hook (expiry, aggregation windows), shutdown flush; see `src/services/snmp/README.md` |
 | `ike` | `svc-datagram` | `ike` (UDP 500/4500) | rsh-proto-ike | retransmissions sent through the timer hook; see `src/services/snmp/README.md` |
-| `ftp` | `svc-ftp` | `ftp`, `ftps` (TCP; AUTH TLS and implicit) | rsh-proto-ftp, rsh-vfs | passive through the data-listener hook; active mode never dialled; see `src/services/ftp/README.md` |
-| `smb` | `svc-windows` | `smb`, `netbios-ssn` (TCP) | rsh-proto-smb, rsh-vfs | descriptor `smb/<profile>`: SMB persona, NTLM persona, one manifest per share; `HoneyAuth`; private overlay per actor; written files stored; honeytokens; see `src/services/smb/README.md` |
+| `ftp` | `svc-ftp` | `ftp`, `ftps` (TCP; AUTH TLS and implicit) | rsh-proto-ftp, rsh-vfs | passive through the data-listener hook; active mode never dialled; uploads kept in the state store across rebuilds; see `src/services/ftp/README.md` |
+| `smb` | `svc-windows` | `smb`, `netbios-ssn` (TCP) | rsh-proto-smb, rsh-vfs | descriptor `smb/<profile>`: SMB persona, NTLM persona, one manifest per share; `HoneyAuth`; private overlay per actor, kept in the state store across rebuilds; written files stored; honeytokens; see `src/services/smb/README.md` |
 | `rdp` | `svc-windows` | `rdp` (TCP) | rsh-proto-rdp | descriptor `rdp/<profile>`: RDP persona, TLS persona and certificate (capture), NTLM persona (CredSSP); after authentication refuse or relay to a twin; see `src/services/rdp/README.md` |
 | `ldap` | `svc-directory` | `ldap`, `ldaps`, `cldap` | rsh-proto-ldap | descriptor kind `ldap` names the persona, directory and shapes; StartTLS and LDAPS from the descriptor's TLS; NTLM SASL; CLDAP within the node ratio, aggregated; see `src/services/ldap/README.md` |
 | `kerberos` | `svc-directory` | `kerberos`, `kpasswd` | rsh-proto-kerberos | descriptor kind `kerberos` names the persona and directory; bait keys from honey passwords only; ticket-granting keys from a kept per-decoy seed; see `src/services/kerberos/README.md` |
@@ -341,5 +400,8 @@ read nothing) or is closed (`close`, and always when there is no engine). Events
 `unavailable` (reason); counters `rsh_farm_decoy_twin_sessions`, `rsh_farm_twin_refused`,
 `rsh_farm_twin_failures`. A service does nothing to be handed over. A service that wants to
 serve first and hand over later must give back the bytes it consumed, as the HTTP service
-(request replay) and the RDP service do; `twins.stream` does not cover that case. Tests:
-`tests/it/core_handover.rs`.
+(request replay) does; the RDP service hands over an actor that authenticated on its *next*
+connection, from the first byte. `twins.stream` listing `rdp` hands over the first connection
+itself when the node's rules qualify it at the first byte. Tests: `tests/it/core_handover.rs`,
+`svc_windows::rdp_hands_an_authenticated_actor_to_the_twin_on_its_next_connection`,
+`svc_windows::twins_stream_hands_the_first_rdp_connection_to_the_twin`.

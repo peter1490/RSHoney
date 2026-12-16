@@ -1,4 +1,4 @@
-//! Datagram plumbing shared by the `snmp` and `ike` services.
+//! Datagram plumbing of the sans-IO datagram services (`snmp`, `ike`).
 //!
 //! The node hands a datagram service one datagram at a time and sends back what
 //! [`ServiceInstance::datagram`](crate::services::ServiceInstance::datagram) returns, to the

@@ -12,8 +12,8 @@ in clear text, with STARTTLS/STLS, and on implicit-TLS surfaces, with full telem
 
 Layout:
 
-- `smtp/common.rs` holds what all three share: descriptor loading, TLS (STARTTLS and implicit,
-  recorded and reported), NTLM, the event pump, message capture and event helpers.
+- `src/shared/mail.rs` holds what all three share: descriptor loading, TLS (STARTTLS and
+  implicit, recorded and reported), NTLM, the event pump, message capture and event helpers.
 - `imap/mailbox.rs` holds what IMAP, POP3 and SMTP delivery share: the mailbox descriptor, the
   per-decoy-version mail store, the engine handler and the instance.
 - `pop3/` imports `imap::mailbox`.

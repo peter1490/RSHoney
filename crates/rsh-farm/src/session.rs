@@ -294,15 +294,18 @@ impl Pipeline {
             profile: route.instance.profile(),
             exposure: decoy.exposure,
         };
-        let emitter = Arc::new(Emitter::new(
-            self.sink.clone(),
-            self.env.clone(),
-            self.node.clone(),
-            stamp,
-            conn.clone(),
-            actor,
-            self.metrics.clone(),
-        ));
+        let emitter = Arc::new(
+            Emitter::new(
+                self.sink.clone(),
+                self.env.clone(),
+                self.node.clone(),
+                stamp,
+                conn.clone(),
+                actor,
+                self.metrics.clone(),
+            )
+            .with_redactor(decoy.auth.clone()),
+        );
         Some((conn, emitter, route.engine))
     }
 

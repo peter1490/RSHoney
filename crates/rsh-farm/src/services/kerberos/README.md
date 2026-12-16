@@ -32,8 +32,9 @@ principals. Keys come from two places:
 - `telemetry.rs`: turns `KdcEvent` into bus events. A request and its reply become one
   `rshoney.line` event.
 
-The shared helpers (facts, the event pump, aggregation, honeytoken events) are in
-`../ldap/common.rs`.
+The shared helpers (facts, the event pump, TLS, aggregation, honeytoken places, `SeededEnv`)
+are in `src/shared/` (`facts`, `pump`, `tls`, `window`, `honeytokens`, `env`); see
+`SERVICES.md`, "Shared helpers".
 
 ## Descriptor reference (`catalog.descriptors.kerberos.<profile>`)
 

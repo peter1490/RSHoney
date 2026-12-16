@@ -323,6 +323,58 @@ async fn two_descriptors_answer_differently_on_the_wire() {
     assert_ne!(a.2, b.2);
 }
 
+/// `by_port` serves another persona on another port of the same decoy (a global catalogue on
+/// 3268, here the beta persona) while the standard port keeps the descriptor's own: the two
+/// ports differ on the wire exactly as the two personas do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn by_port_serves_a_global_catalogue_persona_on_its_own_port() {
+    const GC: u16 = 3268;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let base = std::fs::read_to_string(fixtures().join("illustrative-ldap-service.yaml"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The beta persona's referrals name a host: one more fact for the catalogue's persona.
+    let base = base.replacen(
+        "facts:\n",
+        "facts:\n  referral_host: { value: gc-referral.example }\n",
+        1,
+    );
+    let text = format!("{base}\nby_port:\n  {GC}: {{ persona: illustrative-farm-dc-beta }}\n");
+    let mut opts = DirOpts::ldap();
+    opts.ldap = Some(write_descriptor(dir.path(), "ldap-gc.yaml", &text));
+    opts.surfaces = vec![
+        surface(LDAP, rsh_base::Transport::Tcp, "ldap"),
+        surface(GC, rsh_base::Transport::Tcp, "ldap"),
+    ];
+    let mut d = DirFarm::start(opts).await;
+    let probe = async |port: u16| {
+        let mut c = Ldap::tcp(d.tcp(port)).await;
+        let root = c
+            .search("", 0, "(objectClass=*)", &["supportedSASLMechanisms"])
+            .await;
+        let r = c.bind(&people(ALICE.0), "wrong").await;
+        c.unbind().await;
+        (
+            root.values("", "supportedSASLMechanisms"),
+            r.code,
+            r.message.lossy().into_owned(),
+        )
+    };
+    let standard = probe(LDAP).await;
+    let gc = probe(GC).await;
+    // The standard port answers as alpha (as `two_descriptors_answer_differently_on_the_wire`
+    // shows), the catalogue port as beta.
+    assert_ne!(standard.0, gc.0, "root entries");
+    assert_eq!(standard.1, 49, "{standard:?}");
+    assert_eq!(gc.1, 13, "{gc:?}");
+    assert_ne!(standard.2, gc.2);
+    let v = d
+        .farm
+        .wait_for("two ldap sessions", |v| summaries(v).len() >= 2)
+        .await;
+    assert_events_valid(&v);
+    d.farm.stop().await;
+}
+
 async fn check_with(
     opts: DirOpts,
     edit: impl FnOnce(&mut NodeConfig),
@@ -804,7 +856,6 @@ fn arbitrary_bytes_on_directory_streams_never_panic() {
 /// shipped code names no socket, file or process API).
 #[test]
 fn directory_sources_open_nothing_on_the_host() {
-    let root = crate_dir().join("src/services");
     let forbidden = [
         "TcpStream",
         "TcpSocket",
@@ -821,24 +872,32 @@ fn directory_sources_open_nothing_on_the_host() {
         "File::create",
     ];
     let mut scanned = 0;
-    for dir in ["ldap", "kerberos"] {
-        let entries = std::fs::read_dir(root.join(dir)).unwrap_or_else(|e| panic!("{e}"));
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            scanned += 1;
-            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
-            for (n, line) in text
-                .lines()
-                .take_while(|l| !l.contains("#[cfg(test)]"))
-                .enumerate()
-            {
-                let code = line.split("//").next().unwrap_or("");
-                for f in forbidden {
-                    assert!(!code.contains(f), "{}:{}: {f}", rel(&path), n + 1);
-                }
+    // The family's own modules, then the shared helpers it is built from.
+    let files = service_sources(
+        &["ldap", "kerberos"],
+        &[
+            "window.rs",
+            "env.rs",
+            "descriptor.rs",
+            "facts.rs",
+            "pump.rs",
+            "tls.rs",
+            "credentials.rs",
+            "text.rs",
+            "auth.rs",
+        ],
+    );
+    for path in files {
+        scanned += 1;
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
+        for (n, line) in text
+            .lines()
+            .take_while(|l| !l.contains("#[cfg(test)]"))
+            .enumerate()
+        {
+            let code = line.split("//").next().unwrap_or("");
+            for f in forbidden {
+                assert!(!code.contains(f), "{}:{}: {f}", rel(&path), n + 1);
             }
         }
     }
@@ -895,6 +954,117 @@ async fn cldap_answers_the_root_query_within_the_budget() {
     assert!(outcomes.contains(&"answered"), "{outcomes:?}");
     assert!(outcomes.contains(&"amplification_bounded"), "{outcomes:?}");
     assert!(outcomes.contains(&"refused"), "{outcomes:?}");
+    assert_events_valid(&v);
+    d.farm.stop().await;
+}
+
+/// Delivers `payload` from `peer` and reports whether a reply came back within `wait`.
+async fn answered_within(
+    d: &DirFarm,
+    front: &ChannelFrontend,
+    peer: SocketAddr,
+    port: u16,
+    payload: &[u8],
+    wait: Duration,
+) -> bool {
+    let _ = front.replies().take();
+    assert!(
+        d.inject(peer, port, payload).await,
+        "port {port} not served"
+    );
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if front.replies().take().iter().any(|(to, _)| *to == peer) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Answers to `count` datagrams from `peer`, one after the other, and how long it took.
+async fn burst(
+    d: &DirFarm,
+    front: &ChannelFrontend,
+    peer: SocketAddr,
+    port: u16,
+    payload: &[u8],
+    count: usize,
+) -> (usize, Duration) {
+    let started = std::time::Instant::now();
+    let mut n = 0;
+    for _ in 0..count {
+        if answered_within(d, front, peer, port, payload, Duration::from_millis(150)).await {
+            n += 1;
+        }
+    }
+    (n, started.elapsed())
+}
+
+/// The engines' per-source datagram budgets hold over time through the node (spoofed sources
+/// on the in-memory frontend). CLDAP (persona alpha: burst 3, 1 per second) and the KDC over
+/// UDP (persona A: burst 20, 10 per second, silence over budget) answer a source's burst and
+/// then only what its tokens refill; another source is answered meanwhile; after a pause the
+/// first source is answered again; the refusals are recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cldap_and_kdc_budgets_hold_per_source_over_time() {
+    let mut opts = DirOpts::all();
+    opts.channel = true;
+    let mut d = DirFarm::start(opts).await;
+    let front = d.channel.clone().unwrap_or_else(|| panic!("channel"));
+    let source = |last: u8| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, last)), 40_000);
+    // At most `burst + rate × elapsed` answers (plus the token being refilled).
+    let ceiling = |burst: f64, rate: f64, took: Duration| {
+        (burst + rate * took.as_secs_f64()).floor() as usize + 1
+    };
+
+    // CLDAP.
+    let ping = cldap_query(
+        7,
+        "(&(clientTag=abc)(dnsDomain=corp.example))",
+        &["serverPing"],
+    );
+    let (n, took) = burst(&d, &front, source(1), LDAP, &ping, 8).await;
+    assert!(n >= 3, "the burst is answered: {n}");
+    assert!(n <= ceiling(3.0, 1.0, took), "{n} answers in {took:?}");
+    assert!(
+        answered_within(&d, &front, source(2), LDAP, &ping, Duration::from_secs(2)).await,
+        "another source has its own budget"
+    );
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert!(
+        answered_within(&d, &front, source(1), LDAP, &ping, Duration::from_secs(2)).await,
+        "a token came back after a second"
+    );
+
+    // Kerberos over UDP: AS-REQs without pre-authentication (each answered with an error).
+    let as_req = as_req(ALICE.0, &[18]).encode();
+    let (n, took) = burst(&d, &front, source(3), KDC, &as_req, 30).await;
+    assert!(n >= 20, "the burst is answered: {n}");
+    assert!(n <= ceiling(20.0, 10.0, took), "{n} answers in {took:?}");
+    assert!(n < 30, "the budget refused some: {n} in {took:?}");
+    assert!(
+        answered_within(&d, &front, source(4), KDC, &as_req, Duration::from_secs(2)).await,
+        "another source has its own budget"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (n, took) = burst(&d, &front, source(3), KDC, &as_req, 4).await;
+    assert!(n >= 4, "tokens came back: {n} in {took:?}");
+
+    let v = d
+        .farm
+        .wait_for("rate-limited outcomes", |v| {
+            ldap_ops(v, "cldap")
+                .iter()
+                .any(|e| str_at(e, "/rshoney/ldap/outcome") == Some("rate_limited"))
+                && of_dataset(v, "rshoney.line").iter().any(|l| {
+                    str_at(l, "/rshoney/line/protocol") == Some("kerberos")
+                        && l.pointer("/rshoney/line/rate_limited").is_some()
+                })
+        })
+        .await;
     assert_events_valid(&v);
     d.farm.stop().await;
 }
@@ -1137,6 +1307,140 @@ async fn kerberos_as_exchange_with_preauthentication_over_udp_and_tcp() {
     d.farm.stop().await;
 }
 
+/// A kpasswd request (RFC 3244 framing) around an AP-REQ that presents `creds`' ticket with
+/// an authenticator that does not open (the client does not prove it holds the session key).
+fn kpasswd_request(creds: &Creds) -> Vec<u8> {
+    use rsh_proto_kerberos::msg::{ApReq, EncryptedData, KerberosFlags};
+    let ap = ApReq {
+        pvno: 5,
+        msg_type: 14,
+        ap_options: KerberosFlags::from_u32(0),
+        ticket: creds.ticket.clone(),
+        authenticator: EncryptedData {
+            etype: 18,
+            kvno: None,
+            cipher: vec![0; 64],
+            extra: Vec::new(),
+        },
+        extra: Vec::new(),
+    };
+    // The body is a KRB-PRIV shell: the new password never travels in the clear.
+    rsh_proto_kerberos::msg::kpasswd::frame_request(1, &ap.encode(), &[0x75, 0x00])
+        .unwrap_or_else(|| panic!("kpasswd framing"))
+}
+
+/// The result code of a kpasswd reply that carries a KRB-ERROR (persona A's framing).
+fn kpasswd_result(reply: &[u8]) -> (u16, i32, Option<String>, Option<Vec<u8>>) {
+    let f = rsh_proto_kerberos::msg::kpasswd::parse(reply).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(f.ap_req.len(), 0, "a refusal carries no AP-REP");
+    let err = parse(&f.body).err();
+    let text = err
+        .e_text
+        .as_ref()
+        .map(|t| String::from_utf8_lossy(&t.bytes).into_owned());
+    (f.version, err.error_code, text, err.e_data.clone())
+}
+
+/// Password change (kpasswd on port 464) end to end, over UDP and TCP: a request that
+/// presents a TGT this decoy issued is recorded (the ticket verifies against the decoy's
+/// keys, the authenticator does not) and refused with persona A's authentication-error
+/// result; undecodable bytes get its malformed result. Every request is a `KPASSWD` line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kpasswd_requests_are_recorded_and_refused_over_udp_and_tcp() {
+    let mut opts = DirOpts::kerberos();
+    opts.surfaces.extend([
+        surface(KPASSWD, rsh_base::Transport::Udp, "kpasswd"),
+        surface(KPASSWD, rsh_base::Transport::Tcp, "kpasswd"),
+    ]);
+    let mut d = DirFarm::start(opts).await;
+    let udp = Udp::new().await;
+    let creds = tgt(&udp, d.udp(KDC), ALICE.0, ALICE.1).await;
+    let request = kpasswd_request(&creds);
+
+    // UDP: persona A's reply version, error code and text; result 3 (authentication error).
+    let reply = udp
+        .ask(d.udp(KPASSWD), &request)
+        .await
+        .unwrap_or_else(|| panic!("no kpasswd reply over UDP"));
+    let (version, code, text, data) = kpasswd_result(&reply);
+    assert_eq!((version, code), (1, 60));
+    assert_eq!(text.as_deref(), Some("A: password change refused"));
+    assert_eq!(
+        data.as_deref().and_then(|e| e.get(..2)),
+        Some(&[0u8, 3][..])
+    );
+
+    // TCP: the same answer, then the malformed result for bytes that do not decode.
+    let mut tcp = TcpStream::connect(d.tcp(KPASSWD))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let reply = krb_tcp_on(&mut tcp, &request)
+        .await
+        .unwrap_or_else(|| panic!("no kpasswd reply over TCP"));
+    let (_, code, _, data) = kpasswd_result(&reply);
+    assert_eq!(code, 60);
+    assert_eq!(
+        data.as_deref().and_then(|e| e.get(..2)),
+        Some(&[0u8, 3][..])
+    );
+    let reply = krb_tcp_on(&mut tcp, &[1, 2, 3])
+        .await
+        .unwrap_or_else(|| panic!("no kpasswd reply to garbage"));
+    let (_, _, _, data) = kpasswd_result(&reply);
+    assert_eq!(
+        data.as_deref().and_then(|e| e.get(..2)),
+        Some(&[0u8, 1][..])
+    );
+    drop(tcp);
+
+    let v = d
+        .farm
+        .wait_for("kpasswd lines", |v| {
+            krb_lines(v, "KPASSWD").len() >= 3 && !anomalies(v, "kpasswd_framing").is_empty()
+        })
+        .await;
+    assert_events_valid(&v);
+    let lines = krb_lines(&v, "KPASSWD");
+    let records: Vec<&Value> = v
+        .iter()
+        .filter(|e| str_at(e, "/rshoney/line/protocol") == Some("kerberos"))
+        .filter_map(|e| e.pointer("/rshoney/line/kpasswd/0"))
+        .collect();
+    assert!(
+        records
+            .iter()
+            .any(|k| k.pointer("/verified") == Some(&Value::Bool(true))
+                && k.pointer("/result_code") == Some(&serde_json::json!(3))),
+        "{records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|k| k.pointer("/result_code") == Some(&serde_json::json!(1))),
+        "{records:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| str_at(l, "/rshoney/line/transport") == Some("udp")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.pointer("/rshoney/line/reply_code") == Some(&serde_json::json!(60))),
+        "{lines:?}"
+    );
+    // The ticket's client is the honey account: the password itself never appears.
+    for e in &v {
+        let text = e.to_string();
+        for secret in HONEY_PASSWORDS {
+            assert!(!text.contains(secret), "{secret} in {e}");
+        }
+    }
+    d.farm.stop().await;
+}
+
 fn anomalies<'a>(v: &'a [Value], code: &str) -> Vec<&'a Value> {
     of_dataset(v, "rshoney.anomaly")
         .into_iter()
@@ -1366,6 +1670,7 @@ async fn honey_passwords_never_appear_in_events_or_logs() {
         .with_max_level(tracing::Level::TRACE)
         .with_ansi(false)
         .finish();
+    keep_tracing_general();
     let _guard = tracing::subscriber::set_default(subscriber);
     let mut d = DirFarm::start(DirOpts::all()).await;
     let udp = Udp::new().await;

@@ -115,8 +115,12 @@ are plausible, not observed. No Windows, Samba or impacket client was run agains
 
 ## Gaps
 
-* Overlays live in the VFS's resident worlds only: they survive sessions of one decoy version
-  but not a reload or restart (`StateOverlayStore` is in the ssh module, behind `svc-shell`).
+* Overlays are kept in the node's state store (`shared::overlay::StateOverlayStore`) and saved
+  at the end of every session, so a decoy rebuild or a node restart keeps what an actor wrote
+  (`svc_windows::written_files_survive_a_decoy_reload`). Files over a share's
+  `persist.externalise_over` stay in memory only (a build warning says so). A session still
+  open when its decoy is rebuilt has its last writes saved only if `persist.write_through`
+  is on.
 * Signed and encrypted sessions are the engine's: SMB3 encryption is not supported by the
   engine (transform headers are anomalies).
 * Directory change notifications, oplocks/leases, byte-range locks and DFS referrals are what

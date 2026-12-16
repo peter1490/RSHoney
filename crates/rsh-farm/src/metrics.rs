@@ -71,6 +71,8 @@ counters! {
     events_submitted: "Events submitted to the bus.",
     events_rejected: "Events the bus refused (queue and spool full).",
     events_invalid: "Events that failed schema validation (published anyway).",
+    events_redacted: "Events in which a persona account's password was redacted before publication.",
+    events_redaction_failed: "Events withheld because a password could not be redacted from them.",
     requests: "Requests handled by services.",
     misses: "Replica misses.",
     misses_degraded: "Misses answered with the degraded response.",

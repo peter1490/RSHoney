@@ -35,8 +35,8 @@ use tokio::sync::mpsc;
 use super::responder::{SOURCE_CAPTURED, SOURCE_LIMIT};
 use super::sqlcommon::{
     BodyCapture, FileFacts, Item, MAX_EVENT_ITEMS, MAX_SECRET_CANDIDATES, SecretGuard,
-    StoredObject, anomaly_event, cap, command_event, count_request, credential_event,
-    database_event, file_event, json_text, label, lossy, store_bytes,
+    StoredObject, anomaly_event, cap, command_event, count_request, database_event, file_event,
+    json_text, label, lossy, store_bytes,
 };
 use crate::events::Basis;
 use crate::services::SessionCtx;
@@ -348,14 +348,9 @@ impl Translator {
                 if let Some(p) = path {
                     extra.insert("password_path".into(), json!(json_text(&p)));
                 }
-                let ev = credential_event(
-                    &self.ctx,
-                    &self.guard,
-                    SYSTEM,
-                    &credential,
-                    Some(&decision),
-                    extra,
-                );
+                let ev = self
+                    .guard
+                    .event_with(&self.ctx, &credential, Some(&decision), extra);
                 self.ctx.emitter.emit(ev).await;
             }
             MyEventKind::Command { command, raw } => {

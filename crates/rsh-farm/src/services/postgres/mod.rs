@@ -19,7 +19,7 @@
 pub mod descriptor;
 mod responder;
 #[cfg_attr(not(feature = "svc-mysql"), allow(dead_code))]
-pub(crate) mod sqlcommon;
+pub(crate) use crate::shared::sqlcommon;
 mod tables;
 mod telemetry;
 
@@ -252,7 +252,7 @@ impl PgInstance {
             ));
         }
         let auth = Arc::new(honey_auth(ctx, &persona));
-        let guard = SecretGuard::new(ctx, auth.clone(), SYSTEM);
+        let guard = SecretGuard::new(auth.clone(), SYSTEM);
         let fatal = Arc::new(persona_errors_fatal(&persona));
         Ok(Self {
             profile: ctx.binding.profile.to_string(),
@@ -399,7 +399,11 @@ impl PgInstance {
             Box::new(PrefixedIo::new(prefix, io))
         };
         let tables = self.load_tables(&ctx).await;
-        let (queue, rx) = EventQueue::<PgEvent>::new(&ctx, self.bridge.event_queue);
+        let (queue, rx) = EventQueue::<PgEvent>::new(
+            &ctx,
+            self.bridge.event_queue.max(16),
+            sqlcommon::EVENT_QUEUE,
+        );
         let slots = Arc::new(UploadSlots::default());
         let task = EventQueue::<PgEvent>::spawn(
             Translator::new(ctx.clone(), self.guard.clone(), slots.clone()).run(rx),

@@ -29,9 +29,9 @@ use rsh_twin::{NullObserver, NullTap, RelayContext, SessionFacts};
 
 use self::descriptor::{AfterAuth, PERSONA_KIND, RdpDescriptor, ServiceLimits};
 use self::session::{Authenticated, CaptureUpgrader, QUEUE, RdpTls, SessionHandler, Telemetry};
-use crate::services::smb::common::{Bridge, any_account_for, label, load_descriptor, ntlm_factory};
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
+use crate::shared::windows::{Bridge, any_account_for, label, load_descriptor, ntlm_factory};
 use crate::twin::{DecoyTwin, TwinManager};
 
 pub use self::session::SERVICE as ENGINE;

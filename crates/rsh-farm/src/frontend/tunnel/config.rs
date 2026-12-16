@@ -85,6 +85,12 @@ pub struct TunnelLimits {
     pub amplification_ratio: u64,
     /// Such bytes allowed before the ratio applies.
     pub amplification_allowance_bytes: u64,
+    /// A stack persona whose next initial sequence number takes fewer than 2^this equally
+    /// likely values, for someone who sampled the previous one from a connection of their
+    /// own, is *predictable*: a blind spoofer can complete a handshake on its addresses, so
+    /// every packet they send (established segments included) stays inside the
+    /// amplification budget for the whole connection. 0 to 32.
+    pub unpredictable_isn_bits: u32,
     /// Packets queued towards one address's stack; beyond, dropped and counted.
     pub stack_queue: usize,
     /// Typed tunnel events kept in memory for `status`.
@@ -106,6 +112,7 @@ impl Default for TunnelLimits {
             flow_idle_ms: 600_000,
             amplification_ratio: 12,
             amplification_allowance_bytes: 4096,
+            unpredictable_isn_bits: 24,
             stack_queue: 1024,
             events_kept: 1024,
             not_owned_event_interval_ms: 10_000,
@@ -142,7 +149,9 @@ impl Default for BridgeSizes {
 }
 
 /// Uptime the stack reports (TCP timestamps) when a decoy address starts: drawn once per
-/// address between `min_secs` and `max_secs` from the node's randomness.
+/// address between `min_secs` and `max_secs` from the node's randomness, then kept across
+/// restarts (the address's boot time is stored under the node's state directory, so the
+/// uptime keeps growing with wall time).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UptimeRange {
@@ -264,6 +273,9 @@ impl TunnelConfig {
             return Err(
                 "frontend.tunnel.limits: bounds must be positive (max_inner_packet ≥ 20)".into(),
             );
+        }
+        if l.unpredictable_isn_bits > 32 {
+            return Err("frontend.tunnel.limits.unpredictable_isn_bits: at most 32".into());
         }
         let b = &self.bridge;
         if b.stream_rx_buffer == 0

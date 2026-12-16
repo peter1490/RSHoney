@@ -36,16 +36,7 @@ pub struct FtpDescriptor {
     pub capture: CaptureSpec,
 }
 
-/// TLS settings: a catalogue TLS persona and a certificate id of the decoy's persona (or a
-/// catalogue certificate name).
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TlsRef {
-    /// Catalogue TLS persona.
-    pub tls_persona: String,
-    /// Certificate id in the decoy persona (or catalogue certificate name).
-    pub certificate: String,
-}
+pub use crate::shared::tls::TlsRef;
 
 /// Override of the engine persona and TLS for one surface protocol.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]

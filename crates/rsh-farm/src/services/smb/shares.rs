@@ -72,6 +72,7 @@ impl ShareWorld {
         errors: ErrorMap,
         env: Arc<dyn Env>,
         observer: Arc<dyn VfsObserver>,
+        store: Option<Arc<dyn rsh_vfs::OverlayStore>>,
     ) -> Result<Self, String> {
         let manifest =
             Manifest::from_yaml(manifest).map_err(|e| format!("share {name}: manifest: {e}"))?;
@@ -100,6 +101,9 @@ impl ShareWorld {
         }
         let base = BaseTree::from_manifest(manifest).map_err(|e| format!("share {name}: {e}"))?;
         let mut builder = Vfs::builder(Arc::new(base), spec.config.clone(), env).observer(observer);
+        if let Some(store) = store {
+            builder = builder.overlay_store(store);
+        }
         for (provider, template) in &spec.providers {
             builder = builder.provider(provider.clone(), Arc::new(TemplateProvider::new(template)));
         }
@@ -545,7 +549,10 @@ impl VfsObserver for Router {
                     sink(PathAnomaly {
                         fs_id: event.fs_id.clone(),
                         path: path.clone(),
-                        kinds: anomalies.iter().map(super::common::label).collect(),
+                        kinds: anomalies
+                            .iter()
+                            .map(crate::shared::windows::label)
+                            .collect(),
                     });
                 }
             }
@@ -561,8 +568,8 @@ impl VfsObserver for Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::smb::common::parse_descriptor;
     use crate::services::smb::descriptor::SmbDescriptor;
+    use crate::shared::windows::parse_descriptor;
     use rsh_base::TestEnv;
 
     fn fixture(name: &str) -> String {
@@ -589,6 +596,7 @@ mod tests {
                 d.errors,
                 Arc::new(TestEnv::default()),
                 Arc::new(Router::default()),
+                None,
             )
             .unwrap_or_else(|e| panic!("{e}")),
         )

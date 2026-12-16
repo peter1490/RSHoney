@@ -220,6 +220,7 @@ tunnel_counters! {
     packets_out: "Packets sent to sensors.",
     egress_no_flow: "Stack packets refused: the destination did not send through a sensor recently.",
     egress_amplification: "Stack packets refused by the amplification budget.",
+    egress_predictable_isn: "Established-connection segments refused by the amplification budget because the address's stack persona has predictable initial sequence numbers (also counted in egress_amplification).",
     egress_bad_source: "Stack packets whose source is not the stack's address (dropped).",
     egress_unparsable: "Stack packets whose addresses could not be read (dropped).",
     egress_hub_refused: "Packets the hub refused (tunnel down, queue full, too large).",

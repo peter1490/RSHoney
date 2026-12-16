@@ -46,6 +46,31 @@ pub fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// The shipped `.rs` files of a service family: every file of the named directories under
+/// `src/services`, then the named modules of `src/shared` the family is built from. Source
+/// scans use it so that moving a helper into `src/shared` does not drop it from the scan.
+pub fn service_sources(dirs: &[&str], shared: &[&str]) -> Vec<PathBuf> {
+    let root = crate_dir().join("src");
+    let mut files = Vec::new();
+    for dir in dirs {
+        let entries = std::fs::read_dir(root.join("services").join(dir))
+            .unwrap_or_else(|e| panic!("{dir}: {e}"));
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
+            .collect();
+        found.sort();
+        files.extend(found);
+    }
+    for name in shared {
+        let path = root.join("shared").join(name);
+        assert!(path.is_file(), "{} is missing", path.display());
+        files.push(path);
+    }
+    files
+}
+
 /// rsh-profile's illustrative bundle, referenced in place.
 pub fn bundle_dir() -> PathBuf {
     crate_dir().join("../rsh-profile/tests/fixtures/illustrative-gateway")
@@ -593,8 +618,10 @@ pub async fn http_once(addr: SocketAddr, request: &[u8]) -> Vec<u8> {
     read_response(&mut s).await
 }
 
+/// A TLS client certificate verifier that accepts any server certificate (the decoys serve
+/// generated ones); signatures are still checked with the provider's algorithms.
 #[derive(Debug)]
-struct AcceptAny(Arc<rustls::crypto::CryptoProvider>);
+pub struct AcceptAny(pub Arc<rustls::crypto::CryptoProvider>);
 
 impl rustls::client::danger::ServerCertVerifier for AcceptAny {
     fn verify_server_cert(
@@ -696,4 +723,116 @@ pub fn metric_value(text: &str, name: &str) -> u64 {
         .find_map(|l| l.strip_prefix(&format!("rsh_farm_{name} ")))
         .and_then(|v| v.trim().parse::<f64>().ok())
         .map_or(0, |v| v as u64)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Secret sweeps: no persona password in any published event or log line
+// ---------------------------------------------------------------------------------------------
+
+/// Every log line at TRACE level, through the farm's own JSON subscriber, captured for the
+/// current thread. Run the test on a current-thread runtime so that every task the node
+/// spawns logs here.
+pub struct TraceLogs {
+    buf: Arc<Mutex<Vec<u8>>>,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+struct TraceWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for TraceWriter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Keeps tracing on its general path for the rest of the test binary; call it before setting
+/// a scoped subscriber. While a single dispatcher is registered, tracing-core computes a
+/// callsite's interest from the default subscriber of whichever thread hits the callsite
+/// first: a parallel test thread without a subscriber would then cache "never" for the
+/// farm's callsites, and a sweep's own subscriber would see nothing. A second, permanent
+/// dispatcher makes tracing ask every live subscriber instead.
+pub fn keep_tracing_general() {
+    static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+}
+
+impl TraceLogs {
+    /// Starts capturing.
+    pub fn start() -> Self {
+        keep_tracing_general();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer = {
+            let buf = buf.clone();
+            move || TraceWriter(buf.clone())
+        };
+        let guard =
+            tracing::subscriber::set_default(rsh_farm::logging::subscriber(Some("trace"), writer));
+        // Callsites other tests registered before this subscriber existed cached "never".
+        tracing::callsite::rebuild_interest_cache();
+        Self { buf, _guard: guard }
+    }
+
+    /// What was logged so far.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.buf.lock()).into_owned()
+    }
+}
+
+/// Runs a sweep test on its own thread with a large stack and a current-thread runtime, so
+/// that [`TraceLogs`] sees every task and the deep futures of the bigger services (SMB in a
+/// debug build) do not overflow the test harness's default stack.
+pub fn traced_test<F, Fut>(f: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    let thread = std::thread::Builder::new()
+        .name("traced-test".into())
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap_or_else(|e| panic!("runtime: {e}"));
+            rt.block_on(f());
+        })
+        .unwrap_or_else(|e| panic!("test thread: {e}"));
+    if let Err(p) = thread.join() {
+        std::panic::resume_unwind(p);
+    }
+}
+
+/// Asserts that none of `secrets` appears in a published event (the raw bus payloads) or in
+/// `logs`, that events were published and that logs were captured.
+pub fn assert_secrets_absent(farm: &Farm, logs: &TraceLogs, secrets: &[&str]) {
+    let payloads: Vec<String> = farm
+        .publisher
+        .messages()
+        .iter()
+        .map(|m| String::from_utf8_lossy(&m.payload).into_owned())
+        .collect();
+    assert!(!payloads.is_empty(), "no event was published");
+    let log = logs.text();
+    assert!(log.contains("rsh_farm"), "no log captured");
+    for secret in secrets {
+        assert!(!secret.is_empty());
+        for p in &payloads {
+            assert!(!p.contains(secret), "{secret:?} in a published event: {p}");
+        }
+        assert!(!log.contains(secret), "{secret:?} in a log line");
+    }
+}
+
+/// Whether some published event (raw payload) holds `text`: the sweeps use it to show that
+/// the attacker's input did reach the events, redacted.
+pub fn published_contains(farm: &Farm, text: &str) -> bool {
+    farm.publisher
+        .messages()
+        .iter()
+        .any(|m| String::from_utf8_lossy(&m.payload).contains(text))
 }

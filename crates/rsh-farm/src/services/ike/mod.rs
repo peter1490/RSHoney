@@ -32,16 +32,17 @@ use rsh_proto_ike::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::services::snmp::datagram::{
-    self, Aggregator, AggregatorStats, DatagramSettings, Driver, DriverStats, Engine, EventBuffer,
-    Out, Step,
-};
-use crate::services::snmp::descriptor::{BasisName, load, parse_yaml};
 use crate::services::{
     DatagramIn, DatagramOut, DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd,
     TickCtx,
 };
 use crate::shared::auth::HoneyAuth;
+use crate::shared::datagram::{
+    self, Aggregator, AggregatorStats, DatagramSettings, Driver, DriverStats, Engine, EventBuffer,
+    Out, Step,
+};
+use crate::shared::descriptor::{load_text as load, parse_yaml_as_json as parse_yaml};
+use crate::shared::facts::BasisName;
 use telemetry::{IkeItem, Mapper};
 
 /// Engine name in events and metrics.
@@ -58,7 +59,7 @@ const MAX_AUTHORIZATIONS: usize = 16;
 /// nat_t_ports: [4500]          # decoy ports whose datagrams carry the non-ESP marker
 /// limits: null                 # rsh-proto-ike Limits (engine defaults when null)
 /// basis: exact                 # rshoney.response basis of answers (default synthetic)
-/// node: { max_fold_delay_ms: 2000 }   # optional, see snmp::datagram::DatagramSettings
+/// node: { max_fold_delay_ms: 2000 }   # optional, see shared::datagram::DatagramSettings
 /// ```
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -14,7 +14,7 @@ The code that both services share lives here, in `services/ssh/`. `services/teln
 | `descriptor.rs` | The service descriptor (serde, `deny_unknown_fields`) and the catalogue kinds it names |
 | `hostkeys.rs` | SSH host keys: supplied keys (OpenSSH format) or keys generated once per decoy and kept with `catalog.persistent` |
 | `shell.rs` | `CommandLine` (dialect, facts, world, honeytoken hook, capture observer), `ConnRuntime` (interactive and exec runs, cancellation, save at the end) |
-| `actorfs.rs` | The per-actor world: an rsh-vfs `OverlayStore` over the node's `StateStore`, rsh-clishell's `ShellFs` over a session copy, and the save step that writes changes back |
+| `actorfs.rs` | The per-actor world: rsh-vfs over `shared::overlay::StateOverlayStore` (the node's `StateStore`, shared with FTP and SMB), rsh-clishell's `ShellFs` over a session copy, and the save step that writes changes back |
 | `telemetry.rs` | A bounded queue of notes from the engines and the command line, and the pump that turns them into `rsh_core` events and stored bodies |
 
 ## Public API

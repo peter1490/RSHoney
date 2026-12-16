@@ -24,15 +24,15 @@ use rsh_vfs::{Actor, VPath};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
-use super::common::{
-    Bridge, Budget, anomaly_event, capped_str, count_request, credential_event, hex_capped, label,
-    store_object,
-};
 use super::descriptor::ServiceLimits;
 use super::shares::{PathAnomaly, ShareFs, ShareWorld, TokenHits};
 use crate::services::SessionCtx;
 use crate::shared::auth::HoneyAuth;
 use crate::shared::honeytokens::{NodeHoneytokens, TokenRef};
+use crate::shared::windows::{
+    Bridge, Budget, anomaly_event, capped_str, count_request, credential_event, hex_capped, label,
+    store_object,
+};
 
 /// Engine name in events (`rshoney.credential.service`, anomalies).
 pub const SERVICE: &str = "smb";

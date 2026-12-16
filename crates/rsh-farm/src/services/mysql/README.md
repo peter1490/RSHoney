@@ -19,8 +19,8 @@ pub const ENGINE: &str = "mysql";               // engine name in events and met
 ```
 
 The rest is private: `responder`, `telemetry`, plus the helpers shared with the PostgreSQL
-service (`../postgres/sqlcommon.rs`: TLS capture, event queue, credential, command, file and
-anomaly events, `SecretGuard`).
+service (`src/shared/sqlcommon.rs`: TLS capture, event queue, credential, command, file and
+anomaly events, `SecretGuard` from `shared::credentials`).
 
 ## Documents
 

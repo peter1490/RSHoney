@@ -18,12 +18,13 @@ use rsh_core::event::{LdapDetail, Payload};
 use rsh_proto_ldap::{CldapAction, CldapResponder, LdapEvent};
 use serde_json::json;
 
+use crate::events::anomaly_payload;
 use crate::metrics::Metrics;
-use crate::services::ldap::common::{
-    AggregationSettings, Aggregator, WindowSummary, anomaly_payload, reply_bound, summary_event,
-};
 use crate::services::ldap::telemetry::Telemetry;
 use crate::services::{DatagramIn, DatagramOut, ServiceInstance, SessionCtx, SessionEnd, TickCtx};
+use crate::shared::window::{
+    AggregationSettings, Aggregator, WindowSummary, reply_bound, summary_event,
+};
 
 /// One CLDAP surface of one decoy.
 pub struct CldapInstance {

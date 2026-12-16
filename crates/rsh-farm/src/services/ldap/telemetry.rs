@@ -16,12 +16,15 @@ use rsh_core::event::{CredentialAttempt, Event, LdapDetail, Payload};
 use rsh_proto_ldap::{BindEvent, DirectoryStore, Filter, LdapEvent, Octets, SearchEvent};
 use serde_json::{Value, json};
 
+use crate::events::anomaly_payload;
 use crate::events::{Basis, Emitter, annotate_response};
 use crate::services::ldap::auth::{LdapAuth, SERVICE};
-use crate::services::ldap::common::{
-    MAX_EVENT_ITEMS, MAX_EVENT_TEXT, TokenPlace, anomaly_payload, capped, label, lossy,
-};
 use crate::shared::honeytokens::NodeHoneytokens;
+use crate::shared::honeytokens::TokenPlace;
+use crate::shared::text::{
+    EVENT_ITEMS as MAX_EVENT_ITEMS, EVENT_TEXT as MAX_EVENT_TEXT, capped, label_any as label,
+    lossy_capped as lossy,
+};
 
 /// Turns one decoy's engine events into farm events.
 pub struct Telemetry {

@@ -1,12 +1,21 @@
-//! TLS: per-session handshake capture and the TLS event with client fingerprints.
+//! TLS: per-session handshake capture and the TLS event with client fingerprints, and the
+//! TLS a service descriptor names ([`resolve_tls`]) served with capture, from the first byte
+//! ([`implicit_handshake`]) or in band ([`StartTls`], handed to an engine as its
+//! `TlsUpgrader`).
 
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use rsh_base::ConnInfo;
-use rsh_core::event::{ObjectRef, Payload, Tls, TlsClient, TlsDetail, TlsHandshake};
+use rsh_base::{BoxFuture, BoxedIo, ConnInfo, TlsSummary, TlsUpgrader, UpgradeError};
+use rsh_core::event::{Event, ObjectRef, Payload, Tls, TlsClient, TlsDetail, TlsHandshake};
 use rsh_fingerprint::{FingerprintKind, Material, Registry};
-use rsh_tls::{HandshakeInfo, TlsError, TlsObserver};
+use rsh_recorder::{BodyMeta, BodyRole};
+use rsh_tls::{HandshakeInfo, PersonaUpgrader, ServerIdentity, TlsError, TlsObserver, TlsPersona};
+use serde::{Deserialize, Serialize};
+
+use super::pump::EventPush;
+use crate::metrics::Metrics;
+use crate::services::{DecoyContext, SessionCtx, SessionEnd};
 
 /// What a handshake produced.
 #[derive(Clone, Debug)]
@@ -138,4 +147,192 @@ fn split_version(v: &str) -> (String, String) {
         .or_else(|| lower.strip_prefix("tls"))
         .unwrap_or(&lower);
     ("tls".to_owned(), rest.trim().to_owned())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The TLS a service serves
+// ---------------------------------------------------------------------------------------------
+
+/// TLS settings named by a service descriptor: a catalogue TLS persona and a certificate id
+/// of the decoy's persona (or a catalogue certificate name).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsRef {
+    /// Catalogue TLS persona.
+    pub tls_persona: String,
+    /// Certificate id in the decoy persona (or catalogue certificate name).
+    pub certificate: String,
+}
+
+/// A TLS persona and the certificate it serves.
+pub struct ServiceTls {
+    /// Handshake behaviour.
+    pub persona: Arc<TlsPersona>,
+    /// Certificate chain and key.
+    pub identity: Arc<ServerIdentity>,
+}
+
+impl std::fmt::Debug for ServiceTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceTls")
+            .field("persona", &self.persona.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The TLS of the surface: its `tls` block, else `fallback` (the descriptor's, or an
+/// override for the surface's protocol). `None` when neither names one. A TLS persona that
+/// offers ALPN on a non-HTTP surface is a warning.
+pub fn resolve_tls(
+    ctx: &DecoyContext<'_>,
+    fallback: Option<&TlsRef>,
+    warnings: &mut Vec<String>,
+) -> Result<Option<Arc<ServiceTls>>, String> {
+    let chosen = match &ctx.surface.tls {
+        Some(t) => Some(TlsRef {
+            tls_persona: t.tls_persona.clone(),
+            certificate: t.certificate.clone(),
+        }),
+        None => fallback.cloned(),
+    };
+    let Some(r) = chosen else {
+        return Ok(None);
+    };
+    let persona = ctx
+        .catalog
+        .tls_persona(&r.tls_persona)
+        .map_err(|e| e.to_string())?;
+    if !persona.alpn.protocols.is_empty() {
+        warnings.push(format!(
+            "TLS persona {} offers ALPN {:?} on a {} surface",
+            r.tls_persona, persona.alpn.protocols, ctx.surface.protocol
+        ));
+    }
+    let identity = ctx
+        .catalog
+        .identity(&ctx.decoy.id, &ctx.persona.persona, &r.certificate)
+        .map_err(|e| e.to_string())?;
+    Ok(Some(Arc::new(ServiceTls { persona, identity })))
+}
+
+/// Stores the captured ClientHello and builds the TLS event.
+async fn handshake_event(capture: &HandshakeCapture, ctx: &SessionCtx) -> Option<Event> {
+    let captured = capture.take()?;
+    let raw = match &captured {
+        Captured::Completed(info) => Some(info.client_hello_raw.clone()),
+        Captured::Failed {
+            client_hello_raw, ..
+        } => client_hello_raw.clone(),
+    };
+    let reference = match raw {
+        Some(raw) if !raw.is_empty() => {
+            let mut meta = BodyMeta::new(BodyRole::Other);
+            meta.label = Some("tls-client-hello".into());
+            meta.media_type = Some("application/octet-stream".into());
+            match ctx.recorder.store_body(meta, &raw).await {
+                Ok(entry) => Some(ObjectRef {
+                    sha256: Some(entry.sha256.to_hex()),
+                    size: Some(entry.size),
+                    truncated: entry.truncated.then_some(true),
+                    ..ObjectRef::default()
+                }),
+                Err(e) => {
+                    tracing::debug!(error = %e, "client hello not stored");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    Some(ctx.emitter.event(tls_payload(&captured, reference)))
+}
+
+/// One server handshake with capture: the clear text is recorded as a child stream, the TLS
+/// event goes through `events` (in order with what the engine queued), and the session's
+/// events carry the TLS summary afterwards. Cancelling the session aborts it.
+pub async fn handshake(
+    tls: &ServiceTls,
+    io: BoxedIo,
+    conn: &ConnInfo,
+    ctx: &SessionCtx,
+    events: &dyn EventPush,
+) -> Result<(BoxedIo, TlsSummary), UpgradeError> {
+    let capture = HandshakeCapture::new();
+    let upgrader = PersonaUpgrader::new(tls.persona.clone(), tls.identity.clone(), ctx.env.clone())
+        .with_observer(capture.clone());
+    let recording = ctx.recording_upgrader(Arc::new(upgrader));
+    let result = tokio::select! {
+        r = recording.upgrade(io, conn) => r,
+        () = ctx.cancel.cancelled() => Err(UpgradeError("cancelled".into())),
+    };
+    if let Some(event) = handshake_event(&capture, ctx).await {
+        events.push_event(event).await;
+    }
+    match result {
+        Ok((io, summary)) => {
+            Metrics::inc(&ctx.metrics.tls_handshakes);
+            ctx.emitter.set_tls(summary.clone());
+            Ok((io, summary))
+        }
+        Err(e) => {
+            Metrics::inc(&ctx.metrics.tls_failures);
+            tracing::debug!(error = %e, "TLS handshake failed");
+            Err(e)
+        }
+    }
+}
+
+/// TLS from the first byte (`smtps`, `imaps`, `ldaps`…). On success the returned
+/// [`ConnInfo`] carries the TLS summary.
+pub async fn implicit_handshake(
+    tls: &ServiceTls,
+    io: BoxedIo,
+    ctx: &SessionCtx,
+    events: &dyn EventPush,
+) -> Result<(BoxedIo, ConnInfo), SessionEnd> {
+    let conn = ctx.emitter.conn();
+    match handshake(tls, io, &conn, ctx, events).await {
+        Ok((io, _)) => Ok((io, ctx.emitter.conn())),
+        Err(_) if ctx.cancel.is_cancelled() => Err(SessionEnd::reason("cancelled")),
+        Err(_) => Err(SessionEnd::reason("tls_failed")),
+    }
+}
+
+/// The in-band upgrader (STARTTLS, STLS, LDAP StartTLS, database TLS requests) handed to an
+/// engine for one session.
+pub struct StartTls {
+    tls: Arc<ServiceTls>,
+    ctx: SessionCtx,
+    events: Arc<dyn EventPush>,
+}
+
+impl std::fmt::Debug for StartTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartTls")
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StartTls {
+    /// The upgrader of one session; the TLS event goes through `events`.
+    pub fn new(tls: Arc<ServiceTls>, ctx: SessionCtx, events: Arc<dyn EventPush>) -> Self {
+        Self { tls, ctx, events }
+    }
+}
+
+impl TlsUpgrader for StartTls {
+    fn upgrade<'a>(
+        &'a self,
+        io: BoxedIo,
+        conn: &'a ConnInfo,
+    ) -> BoxFuture<'a, Result<(BoxedIo, TlsSummary), UpgradeError>> {
+        Box::pin(handshake(
+            &self.tls,
+            io,
+            conn,
+            &self.ctx,
+            self.events.as_ref(),
+        ))
+    }
 }

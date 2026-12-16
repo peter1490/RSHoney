@@ -173,7 +173,7 @@ impl SessionTls {
             }
             _ => self
                 .pump
-                .event(ctx.emitter.event(tls_payload(&captured, None))),
+                .push(ctx.emitter.event(tls_payload(&captured, None))),
         }
     }
 }

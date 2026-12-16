@@ -14,7 +14,6 @@
 
 pub mod auth;
 pub mod cldap;
-pub mod common;
 pub mod descriptor;
 pub mod telemetry;
 
@@ -29,11 +28,18 @@ use rsh_proto_ldap::{
 };
 
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
-use auth::LdapAuth;
-use common::{
-    BridgeLimits, DirTls, EventPump, StartTls, TokenPlace, implicit_handshake, label, load,
-    load_with_facts, resolve_facts, resolve_tls, substitute,
+use crate::shared::descriptor::load_text as load;
+use crate::shared::facts::{
+    load_with_facts, resolve_text_facts as resolve_facts, substitute_braces as substitute,
 };
+use crate::shared::honeytokens::TokenPlace;
+use crate::shared::pump::{BridgeLimits, EventPump};
+use crate::shared::text::label_any as label;
+use crate::shared::tls::{ServiceTls as DirTls, StartTls, implicit_handshake, resolve_tls};
+use auth::LdapAuth;
+
+/// Name of the directory services' event queue in `events_dropped` events.
+pub const EVENT_QUEUE: &str = "directory-bridge";
 use descriptor::{DIRECTORY_KIND, KIND, LdapDescriptor, PERSONA_KIND, SHAPES_KIND};
 use telemetry::Telemetry;
 
@@ -379,9 +385,9 @@ impl LdapHandler for SessionHandler {
 
 impl LdapInstance {
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
-        let (pump, task) = EventPump::start(&ctx, self.bridge.event_queue);
+        let (pump, task) = EventPump::start(&ctx, self.bridge.event_queue, EVENT_QUEUE);
         let (io, conn) = match (&self.tls, self.implicit) {
-            (Some(tls), true) => match implicit_handshake(tls, io, &ctx, &pump).await {
+            (Some(tls), true) => match implicit_handshake(tls, io, &ctx, pump.as_ref()).await {
                 Ok(v) => v,
                 Err(end) => {
                     pump.finish(task).await;

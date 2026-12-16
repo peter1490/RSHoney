@@ -25,13 +25,13 @@ use rsh_proto_smtp::{
 use serde_json::{Map, Value, json};
 
 use super::SmtpInstance;
-use super::common::{
+use super::descriptor::DeliveryDescriptor;
+use crate::services::SessionCtx;
+use crate::shared::mail::{
     CapturedMessage, EventPump, MessageCapture, ObjectSlot, StartTls, aborted_credential,
     anomaly_event, count_request, credential_event, file_event, jsonify, label, line_event,
     lossy_capped, parse_head, split_command,
 };
-use super::descriptor::DeliveryDescriptor;
-use crate::services::SessionCtx;
 
 /// Engine service name (persona accounts list it).
 const SERVICE: &str = rsh_proto_smtp::SERVICE;

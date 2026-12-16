@@ -331,6 +331,90 @@ async fn openssh_login_exec_files_events_and_host_key_across_restart() {
     farm.stop().await;
 }
 
+/// The honey passwords typed at the Telnet login and inside commands, file names and
+/// arguments never reach a published event or a log line at TRACE level.
+#[tokio::test]
+async fn telnet_honey_passwords_never_reach_an_event_or_a_log_line() {
+    let logs = TraceLogs::start();
+    let front = Arc::new(ChannelFrontend::new(64));
+    let mut farm = channel_farm(front.clone()).await;
+    // A wrong password that holds the honey one.
+    let mut t = telnet(&front, peer(9, 41000)).await;
+    t.read_until("login: ")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    t.send(b"admin\r").await;
+    t.read_until("Password: ")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    t.send(format!("x{PASSWORD}x\r").as_bytes()).await;
+    t.read_until("Login incorrect")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    drop(t);
+    // The honey login, then the passwords typed in commands.
+    let mut t = telnet(&front, peer(7, 41001)).await;
+    t.login(USER, PASSWORD)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let _ = t
+        .command(&format!("mysql -uroot -p{PASSWORD} -e 'show databases'"))
+        .await;
+    let _ = t
+        .command(&format!("echo {PASSWORD} > /tmp/{PASSWORD}.txt"))
+        .await;
+    let _ = t.command("echo battery-staple | su operator").await;
+    t.send(b"exit\r").await;
+    assert!(t.wait_closed(10).await);
+    let _ = farm.wait_summaries(2).await;
+    farm.stop().await;
+    assert!(
+        published_contains(&farm, "[redacted]"),
+        "nothing was redacted"
+    );
+    assert_secrets_absent(&farm, &logs, &[PASSWORD, "battery-staple"]);
+}
+
+/// The same over SSH, with the system OpenSSH client (skipped when absent).
+#[tokio::test]
+async fn ssh_honey_passwords_never_reach_an_event_or_a_log_line() {
+    let Some(ssh) = OpenSsh::find() else {
+        eprintln!("skipped: no OpenSSH client on PATH");
+        return;
+    };
+    let logs = TraceLogs::start();
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut NodeConfig, _| shell_catalog(c))),
+        decoys_from: Some(Box::new(|f: &Fleet| vec![shell_decoy(f)])),
+        ..FarmOpts::default()
+    })
+    .await;
+    let port = farm.addr(DECOY_IP, SSH_PORT).port();
+    let r = ssh
+        .exec(port, USER, &format!("{PASSWORD}!"), false, "id")
+        .await;
+    assert_eq!(r.status, Some(255), "{r:?}");
+    let r = ssh
+        .exec(
+            port,
+            USER,
+            PASSWORD,
+            false,
+            &format!(
+                "echo {PASSWORD} > /tmp/{PASSWORD}; curl -u admin:{PASSWORD} http://203.0.113.9/"
+            ),
+        )
+        .await;
+    assert!(r.status.is_some(), "{r:?}");
+    let _ = farm.wait_summaries(2).await;
+    farm.stop().await;
+    assert!(
+        published_contains(&farm, "[redacted]"),
+        "nothing was redacted"
+    );
+    assert_secrets_absent(&farm, &logs, &[PASSWORD]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_ends_open_sessions() {
     let front = Arc::new(ChannelFrontend::new(64));

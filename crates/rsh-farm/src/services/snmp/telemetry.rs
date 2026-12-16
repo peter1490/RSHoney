@@ -12,10 +12,10 @@ use rsh_proto_snmp::persona::SecurityLevel;
 use rsh_proto_snmp::{SERVICE, SnmpEvent};
 use serde_json::{Value, json};
 
-use super::datagram::{Item, Summary, summary_value, variant_name};
 use crate::events::Emitter;
 use crate::events::{Basis, annotate_response};
 use crate::shared::auth::HoneyAuth;
+use crate::shared::datagram::{Item, Summary, summary_value, variant_name};
 
 /// Varbinds listed in a set or notification event.
 const MAX_VARBINDS: usize = 16;

@@ -152,18 +152,22 @@ fn candidates(text: &str) -> Vec<String> {
     out
 }
 
-/// `text` with every candidate that is an account's password replaced by
-/// [`REDACTED`]; true when something was replaced.
+/// `text` with every candidate (quoted literal or word) that holds an account's password
+/// replaced by [`REDACTED`], then any password left elsewhere (as a substring); true when
+/// something was replaced.
 pub fn redact_text(guard: &CredentialGuard, text: &str) -> (String, bool) {
     let mut out = text.to_owned();
     let mut hit = false;
     for c in candidates(text) {
-        if guard.reveals_text(&c) {
+        if guard.reveals_text(&c) && out.contains(c.as_str()) {
             out = out.replace(&c, REDACTED);
             hit = true;
         }
     }
-    (out, hit)
+    match guard.auth().redact(&out) {
+        Some(shown) => (shown, true),
+        None => (out, hit),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -404,7 +408,7 @@ impl Bridge {
                 decision,
             } => {
                 let e = self.guard.event(&self.ctx, credential, Some(decision));
-                self.pump.event(e);
+                self.pump.push(e);
             }
             TdsEventKind::SspiLeg {
                 leg,
@@ -577,13 +581,13 @@ impl Bridge {
         } else {
             self.ctx.emitter.event(p)
         };
-        self.pump.event(e);
+        self.pump.push(e);
     }
 
     /// An anomaly event.
     pub fn anomaly(&self, code: &str, detail: &str, extra: &[(&str, Value)]) {
         self.pump
-            .event(anomaly_event(&self.ctx, PROTOCOL, code, detail, extra));
+            .push(anomaly_event(&self.ctx, PROTOCOL, code, detail, extra));
     }
 
     fn tls(&self, outcome: &TlsOutcome) {
@@ -722,7 +726,7 @@ impl Bridge {
             &self.ctx.conn.decoy_id,
             crate::metrics::DecoyCounter::Request,
         );
-        self.pump.event(e);
+        self.pump.push(e);
     }
 
     /// Statements of host categories: stored as sent, then one command event per fact, an

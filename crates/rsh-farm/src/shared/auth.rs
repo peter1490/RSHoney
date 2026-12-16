@@ -13,7 +13,14 @@
 //! Every other secret is rejected. Decisions are immediate (an in-memory table), which NTLM
 //! verification requires. The clear password never leaves this module through the farm's own
 //! code: services ask [`HoneyAuth::decide`], [`HoneyAuth::has_password`] or
-//! [`HoneyAuth::accept_engine_verified`]. Only [`AuthPolicy::known_password`], which rsh-base
+//! [`HoneyAuth::accept_engine_verified`].
+//!
+//! **Redaction.** Attackers type honey passwords where they found them: in SQL statements,
+//! Redis arguments, shell command lines, file names. Text a service publishes (events, logs)
+//! goes through [`HoneyAuth::redact`] (or [`HoneyAuth::redact_bytes`]), which replaces every
+//! occurrence of any persona account's password — enabled or disabled, as a substring
+//! anywhere — with [`REDACTED`]. It returns only the redacted text, never the password, and
+//! logs nothing. Only [`AuthPolicy::known_password`], which rsh-base
 //! defines and some engines call to derive protocol keys (NTLM session keys, SNMPv3, IKE,
 //! Kerberos, database handshakes), still returns it, to the engine alone; see the crate
 //! README for the cross-crate request that would remove it.
@@ -74,11 +81,17 @@ impl std::fmt::Debug for Entry {
     }
 }
 
+/// What replaces a persona account's password in published text.
+pub const REDACTED: &str = "[redacted]";
+
 /// Accept/reject verdicts from the persona's account table.
 #[derive(Clone)]
 pub struct HoneyAuth {
     accounts: Arc<Vec<Entry>>,
     verifiers: Arc<BTreeMap<String, Arc<dyn ProofVerifier>>>,
+    /// Every account's password (disabled accounts included), longest first: what
+    /// [`HoneyAuth::redact`] removes.
+    secrets: Arc<Vec<Needle>>,
 }
 
 impl std::fmt::Debug for HoneyAuth {
@@ -86,6 +99,7 @@ impl std::fmt::Debug for HoneyAuth {
         f.debug_struct("HoneyAuth")
             .field("accounts", &self.accounts)
             .field("schemes", &self.verifiers.keys().collect::<Vec<_>>())
+            .field("redacted_secrets", &self.secrets.len())
             .finish()
     }
 }
@@ -95,8 +109,98 @@ impl Default for HoneyAuth {
         Self {
             accounts: Arc::new(Vec::new()),
             verifiers: Arc::new(builtin_verifiers()),
+            secrets: Arc::new(Vec::new()),
         }
     }
+}
+
+/// A password to find in text, with its KMP failure table (linear-time search whatever the
+/// input).
+#[derive(Clone)]
+struct Needle {
+    bytes: Box<[u8]>,
+    fail: Box<[usize]>,
+}
+
+impl Needle {
+    fn new(bytes: &[u8]) -> Self {
+        let mut fail = vec![0usize; bytes.len()];
+        let mut k = 0usize;
+        for i in 1..bytes.len() {
+            let (Some(&b), Some(_)) = (bytes.get(i), fail.get(i)) else {
+                break;
+            };
+            while k > 0 && bytes.get(k) != Some(&b) {
+                k = fail.get(k.saturating_sub(1)).copied().unwrap_or(0);
+            }
+            if bytes.get(k) == Some(&b) {
+                k = k.saturating_add(1);
+            }
+            if let Some(slot) = fail.get_mut(i) {
+                *slot = k;
+            }
+        }
+        Self {
+            bytes: bytes.into(),
+            fail: fail.into(),
+        }
+    }
+
+    /// Pushes the byte range of every occurrence (overlapping ones included) in `hay`.
+    fn find_all(&self, hay: &[u8], out: &mut Vec<(usize, usize)>) {
+        let n = self.bytes.len();
+        if n == 0 || hay.len() < n {
+            return;
+        }
+        let mut k = 0usize;
+        for (i, &b) in hay.iter().enumerate() {
+            while k > 0 && self.bytes.get(k) != Some(&b) {
+                k = self.fail.get(k.saturating_sub(1)).copied().unwrap_or(0);
+            }
+            if self.bytes.get(k) == Some(&b) {
+                k = k.saturating_add(1);
+            }
+            if k == n {
+                let end = i.saturating_add(1);
+                out.push((end.saturating_sub(n), end));
+                k = self.fail.get(n.saturating_sub(1)).copied().unwrap_or(0);
+            }
+        }
+    }
+}
+
+/// The ranges of `hay` to redact: every occurrence of every needle, overlaps merged, in
+/// order.
+fn secret_ranges(needles: &[Needle], hay: &[u8]) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    for n in needles {
+        n.find_all(hay, &mut found);
+    }
+    if found.is_empty() {
+        return found;
+    }
+    found.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(found.len());
+    for (s, e) in found {
+        match merged.last_mut() {
+            Some(last) if s < last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    merged
+}
+
+/// `hay` with `ranges` replaced by [`REDACTED`].
+fn splice(hay: &[u8], ranges: &[(usize, usize)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hay.len());
+    let mut at = 0usize;
+    for &(s, e) in ranges {
+        out.extend_from_slice(hay.get(at..s).unwrap_or_default());
+        out.extend_from_slice(REDACTED.as_bytes());
+        at = e;
+    }
+    out.extend_from_slice(hay.get(at..).unwrap_or_default());
+    out
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -118,9 +222,101 @@ impl HoneyAuth {
                 services: a.services.clone(),
             })
             .collect();
+        let mut secrets: Vec<&str> = persona
+            .accounts
+            .iter()
+            .filter_map(|a| a.password.as_deref())
+            .filter(|p| !p.is_empty())
+            .collect();
+        secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+        secrets.dedup();
         Self {
             accounts: Arc::new(accounts),
+            secrets: Arc::new(
+                secrets
+                    .into_iter()
+                    .map(|p| Needle::new(p.as_bytes()))
+                    .collect(),
+            ),
             ..Self::default()
+        }
+    }
+
+    /// Whether the persona has any password to redact.
+    pub fn has_secrets(&self) -> bool {
+        !self.secrets.is_empty()
+    }
+
+    /// `text` with every occurrence of a persona account's password (any account, enabled
+    /// or not, anywhere in the text) replaced by [`REDACTED`], or `None` when it holds none.
+    /// Linear in the length of `text` per account; never logs.
+    pub fn redact(&self, text: &str) -> Option<String> {
+        let ranges = secret_ranges(&self.secrets, text.as_bytes());
+        if ranges.is_empty() {
+            return None;
+        }
+        // Passwords are UTF-8 and UTF-8 is self-synchronising: every match starts and ends on
+        // a character boundary, so the result is UTF-8 too.
+        Some(String::from_utf8_lossy(&splice(text.as_bytes(), &ranges)).into_owned())
+    }
+
+    /// [`Self::redact`], or `text` itself when it holds no password.
+    pub fn redacted<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        match self.redact(text) {
+            Some(r) => std::borrow::Cow::Owned(r),
+            None => std::borrow::Cow::Borrowed(text),
+        }
+    }
+
+    /// [`Self::redact`] for owned text.
+    pub fn redact_owned(&self, text: String) -> String {
+        self.redact(&text).unwrap_or(text)
+    }
+
+    /// [`Self::redact`] over bytes (arguments of binary protocols), or `None` when they hold
+    /// no password.
+    pub fn redact_bytes(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let ranges = secret_ranges(&self.secrets, bytes);
+        (!ranges.is_empty()).then(|| splice(bytes, &ranges))
+    }
+
+    /// Whether `text` holds a persona account's password anywhere.
+    pub fn contains_password(&self, text: &[u8]) -> bool {
+        !secret_ranges(&self.secrets, text).is_empty()
+    }
+
+    /// Redacts every string of a JSON value in place (keys too). Returns whether something
+    /// was redacted.
+    pub fn redact_json(&self, value: &mut serde_json::Value) -> bool {
+        use serde_json::Value;
+        if self.secrets.is_empty() {
+            return false;
+        }
+        match value {
+            Value::String(s) => match self.redact(s) {
+                Some(r) => {
+                    *s = r;
+                    true
+                }
+                None => false,
+            },
+            Value::Array(items) => items
+                .iter_mut()
+                .fold(false, |acc, v| self.redact_json(v) | acc),
+            Value::Object(map) => {
+                let mut changed = false;
+                if map.keys().any(|k| self.contains_password(k.as_bytes())) {
+                    let old = std::mem::take(map);
+                    for (k, v) in old {
+                        let k = self.redact(&k).unwrap_or(k);
+                        map.insert(k, v);
+                    }
+                    changed = true;
+                }
+                map.values_mut()
+                    .fold(changed, |acc, v| self.redact_json(v) | acc)
+            }
+            _ => false,
         }
     }
 
@@ -369,6 +565,84 @@ accounts:
 "#,
         )
         .expect("persona")
+    }
+
+    #[test]
+    fn redaction_removes_every_password_wherever_it_appears() {
+        let a = HoneyAuth::from_persona(&persona());
+        assert_eq!(a.redact("SELECT 1"), None);
+        assert_eq!(
+            a.redact("ALTER USER admin PASSWORD 'correct-horse';")
+                .as_deref(),
+            Some("ALTER USER admin PASSWORD '[redacted]';")
+        );
+        // As a substring, several times, for several accounts, disabled ones included.
+        assert_eq!(
+            a.redact("--correct-horse-- Passw0rd!Passw0rd! correct-horse")
+                .as_deref(),
+            Some("--[redacted]-- [redacted][redacted] [redacted]")
+        );
+        // The disabled account's one-character password goes too.
+        assert_eq!(a.redact("box").as_deref(), Some("bo[redacted]"));
+        // Bytes and non-UTF-8 surroundings.
+        assert_eq!(
+            a.redact_bytes(b"\xffcorrect-horse\x00").as_deref(),
+            Some(&b"\xff[redacted]\x00"[..])
+        );
+        assert!(a.contains_password(b"--password=Passw0rd!"));
+        assert!(!a.contains_password(b"passw0rd!"));
+        let mut v = serde_json::json!({"argv": ["mysql", "-pcorrect-horse"], "correct-horse": 1});
+        assert!(a.redact_json(&mut v));
+        assert_eq!(
+            v,
+            serde_json::json!({"argv": ["mysql", "-p[redacted]"], "[redacted]": 1})
+        );
+        assert!(!format!("{a:?}").contains("correct-horse"));
+        assert_eq!(HoneyAuth::default().redact("correct-horse"), None);
+    }
+
+    #[test]
+    fn overlapping_and_self_overlapping_passwords_are_merged() {
+        let p = Persona::from_yaml_str(
+            r#"
+persona: gw
+host: { hostname: gw }
+os: { family: other, name: Demo, version: "1" }
+timezone: UTC
+install_date: 2025-01-01T00:00:00Z
+last_boot: 2026-01-01T00:00:00Z
+accounts:
+  - { username: a, password: "abab", role: user, services: ["*"] }
+  - { username: b, password: "babc", role: user, services: ["*"] }
+"#,
+        )
+        .expect("persona");
+        let a = HoneyAuth::from_persona(&p);
+        assert_eq!(a.redact("xababababcx").as_deref(), Some("x[redacted]x"));
+        assert_eq!(a.redact("aba").as_deref(), None);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn redaction_never_panics_and_leaves_no_password(
+            text in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..2048),
+            insert in proptest::prelude::any::<bool>(),
+        ) {
+            let a = HoneyAuth::from_persona(&persona());
+            let mut text = text;
+            if insert {
+                let at = text.len() / 2;
+                text.splice(at..at, b"Passw0rd!".iter().copied());
+            }
+            let out = a.redact_bytes(&text).unwrap_or_else(|| text.clone());
+            proptest::prop_assert!(!a.contains_password(&out));
+            for pw in [&b"correct-horse"[..], b"Passw0rd!", b"x"] {
+                proptest::prop_assert!(!out.windows(pw.len()).any(|w| w == pw));
+            }
+            let s = String::from_utf8_lossy(&text).into_owned();
+            let r = a.redacted(&s);
+            proptest::prop_assert!(!r.contains("Passw0rd!") && !r.contains("correct-horse"));
+        }
     }
 
     fn cred(user: &str, pw: &str) -> CapturedCredential {

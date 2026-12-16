@@ -15,9 +15,9 @@
 //!   replication, migration and cluster targets are reported and never contacted, modules
 //!   and scripts are recorded and never loaded or run ([`telemetry`]).
 //!
-//! The shared database building blocks live in [`dbcommon`] (also compiled into `tds`).
+//! The database building blocks it shares with `tds` live in [`dbcommon`] (`crate::shared`).
 
-pub mod dbcommon;
+pub use crate::shared::dbcommon;
 pub mod descriptor;
 pub mod keyspace;
 pub mod telemetry;
@@ -153,7 +153,7 @@ impl RedisInstance {
         );
 
         let auth = Arc::new(ctx.auth.clone());
-        let guard = CredentialGuard::new(ctx, auth.clone(), rsh_proto_redis::SERVICE);
+        let guard = CredentialGuard::new(auth.clone(), rsh_proto_redis::SERVICE);
         let accounts = any_account_for(ctx, rsh_proto_redis::SERVICE);
         if persona.auth.required && !accounts {
             warnings.push(
@@ -186,7 +186,7 @@ impl RedisInstance {
     }
 
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
-        let (pump, task) = EventPump::start(
+        let (pump, task) = EventPump::start_storing(
             &ctx,
             self.capture.event_queue,
             self.capture.max_queued_bytes,

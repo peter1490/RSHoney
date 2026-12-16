@@ -165,6 +165,156 @@ async fn greeting_from_the_persona_then_caching_sha2_over_tls_and_queries() {
     farm.stop().await;
 }
 
+/// `caching_sha2_password` full authentication on a plain connection: fast authentication
+/// fails (the scramble was made with another password), the client fetches the persona's
+/// public key and sends the password RSA-encrypted. Only HoneyAuth decides: the honey
+/// password is accepted (its secret redacted), a guess is refused (kept in clear); both carry
+/// the RSA path and the key request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn caching_sha2_full_authentication_over_rsa_on_a_plain_connection() {
+    let mut farm = my_farm(Variant::A).await;
+    let addr = farm.addr(DECOY_IP, MY);
+    let persona = std::fs::read_to_string(fixtures().join("illustrative-my-decoy-a.yaml"))
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let mut c = MyConn::connect(addr).await;
+    let (l, pem) = c.login_rsa(APPUSER.0, "not-the-password", APPUSER.1).await;
+    assert!(l.ok, "{l:?}");
+    assert_eq!(l.fast_auth, Some(4));
+    assert!(pem.starts_with("-----BEGIN PUBLIC KEY-----"), "{pem}");
+    // The key the persona carries, not one made up by the node.
+    let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    let persona_text: String = persona.split_whitespace().collect();
+    assert!(persona_text.contains(&body), "the persona's public key");
+    let r = c.query("SELECT VERSION()").await;
+    assert_eq!(r.first(), Some("7.3.0-illustrative-alpha"), "{r:?}");
+    c.quit().await;
+    drop(c);
+
+    let mut c = MyConn::connect(addr).await;
+    let (l, _) = c
+        .login_rsa(APPUSER.0, "not-the-password", "guess-over-rsa")
+        .await;
+    assert!(!l.ok, "{l:?}");
+    drop(c);
+
+    let v = farm.wait_summaries(2).await;
+    assert_events_valid(&v);
+    let creds = of_dataset(&v, "rshoney.credential");
+    let path_of = |e: &Value| e.pointer("/rshoney/credential/password_path").cloned();
+    let ok = my_credentials(&v, "accepted");
+    assert_eq!(ok.len(), 1, "{}", dump(&creds));
+    assert!(
+        path_of(ok[0]).is_some_and(|p| p.to_string().contains("rsa")),
+        "{}",
+        ok[0]
+    );
+    assert_eq!(
+        ok[0].pointer("/rshoney/credential/public_key_requested"),
+        Some(&Value::Bool(true)),
+        "{}",
+        ok[0]
+    );
+    assert_eq!(
+        str_at(ok[0], "/rshoney/credential/secret/state"),
+        "redacted"
+    );
+    let refused = my_credentials(&v, "rejected");
+    assert!(
+        refused
+            .iter()
+            .any(|e| str_at(e, "/rshoney/credential/secret/state") == "clear"
+                && path_of(e).is_some_and(|p| p.to_string().contains("rsa"))),
+        "{}",
+        dump(&refused)
+    );
+    for p in raw_payloads(&farm) {
+        assert!(!p.contains(APPUSER.1), "{p}");
+    }
+    farm.stop().await;
+}
+
+/// Prepared statements: `COM_STMT_PREPARE` and `COM_STMT_EXECUTE` are answered from the
+/// dialect like `COM_QUERY` (binary rows), each is a statement event with its path, and an
+/// execution parameter that carries a honey password is redacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prepared_statements_are_answered_and_reported_with_redacted_parameters() {
+    let mut farm = my_farm(Variant::A).await;
+    let addr = farm.addr(DECOY_IP, MY);
+    let (mut c, l) = MyConn::open(addr, true, APPUSER.0, APPUSER.1, Some("app")).await;
+    assert!(l.ok, "{l:?}");
+
+    let (id, params, columns) = c
+        .prepare("SELECT VERSION()")
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!((params, columns), (0, 1));
+    let rows = c.execute(id, &[]).await.unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row.first(), Some(&0x00), "binary row header: {row:?}");
+    assert!(
+        row.windows(24).any(|w| w == b"7.3.0-illustrative-alpha"),
+        "{row:?}"
+    );
+
+    // A parameterised statement of the dialect: id 2 (LONGLONG) has its own answer.
+    let (id2, params, columns) = c
+        .prepare("SELECT name, balance, created FROM app.users WHERE id = ?")
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!((params, columns), (1, 3));
+    let rows = c
+        .execute(id2, &[(0x08, Some(2i64.to_le_bytes().to_vec()))])
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].windows(3).any(|w| w == b"bob"), "{rows:?}");
+    // A parameter that carries the account's password (VAR_STRING, length-prefixed): the
+    // general answer, and the value redacted in the event.
+    let mut value = vec![u8::try_from(APPUSER.1.len()).unwrap_or(0)];
+    value.extend_from_slice(APPUSER.1.as_bytes());
+    let rows = c
+        .execute(id2, &[(0xfd, Some(value))])
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    // An unknown statement id: the persona's error, the session goes on.
+    let e = c.execute(id2 + 100, &[]).await.err();
+    assert!(e.is_some(), "unknown statement id answered");
+    let r = c.query("SELECT VERSION()").await;
+    assert_eq!(r.first(), Some("7.3.0-illustrative-alpha"), "{r:?}");
+    c.quit().await;
+    drop(c);
+
+    let v = farm.wait_summaries(1).await;
+    assert_events_valid(&v);
+    let statements = of_dataset(&v, "rshoney.command");
+    let path = |e: &Value| str_at(e, "/rshoney/command/path").to_owned();
+    for p in ["prepare", "execute"] {
+        assert!(
+            statements.iter().any(|e| path(e) == p),
+            "no {p} statement: {}",
+            dump(&statements)
+        );
+    }
+    let executed: Vec<&&Value> = statements
+        .iter()
+        .filter(|e| path(e) == "execute" && e.to_string().contains("app.users"))
+        .collect();
+    assert_eq!(executed.len(), 2, "{}", dump(&statements));
+    assert!(
+        executed
+            .iter()
+            .any(|e| e.to_string().contains("[redacted]")),
+        "{executed:?}"
+    );
+    for p in raw_payloads(&farm) {
+        assert!(!p.contains(APPUSER.1), "{p}");
+    }
+    farm.stop().await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Every plugin, every attempt
 // ---------------------------------------------------------------------------------------------
@@ -656,6 +806,7 @@ fn account_passwords_never_reach_an_event_or_a_log_line() {
         .enable_all()
         .build()
         .unwrap_or_else(|e| panic!("{e}"));
+    keep_tracing_general();
     let payloads = tracing::subscriber::with_default(subscriber, || {
         rt.block_on(async {
             let mut farm = my_farm(Variant::A).await;
@@ -717,6 +868,18 @@ fn account_passwords_never_reach_an_event_or_a_log_line() {
 // The service touches nothing on the host
 // ---------------------------------------------------------------------------------------------
 
+/// The shared modules the SQL services are built from.
+const SQL_SHARED_HELPERS: [&str; 8] = [
+    "sqlcommon.rs",
+    "credentials.rs",
+    "pump.rs",
+    "tls.rs",
+    "descriptor.rs",
+    "facts.rs",
+    "text.rs",
+    "auth.rs",
+];
+
 /// The MySQL service (and the helpers it shares with PostgreSQL) never open connections,
 /// files or processes on the host.
 #[test]
@@ -744,7 +907,11 @@ fn mysql_sources_open_nothing_on_the_host() {
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
         .collect();
-    files.push(root.join("postgres/sqlcommon.rs"));
+    // The shared helpers the SQL services call (`crate::shared::sqlcommon` and what it
+    // re-exports).
+    for shared in SQL_SHARED_HELPERS {
+        files.push(root.join("../shared").join(shared));
+    }
     for path in &files {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{e}"));
         for (n, line) in text
@@ -763,7 +930,7 @@ fn mysql_sources_open_nothing_on_the_host() {
             }
         }
     }
-    assert!(files.len() >= 5, "{files:?}");
+    assert!(files.len() >= 12, "{files:?}");
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -31,7 +31,7 @@ never accepts pushed configuration: it pulls a signed document and verifies it.
 | `objects` | S3-compatible recording sink (`S3SinkConfig`, rsh-store `S3ObjectStore`) behind `SpoolingObjectSink` (bounded local spool, drained later, explicit full policy) |
 | `refusals` | `RefusalReporter`: rate-limited `budget_refused` events |
 | `services` | `Service`/`ServiceInstance` traits, `registry`, `http/` (see `SERVICES.md`) |
-| `shared` | `auth::HoneyAuth` (AuthPolicy from persona accounts; native CRAM-MD5, APOP and NTLM verification, `ProofVerifier` registry), `state` (per-actor store: memory or bus KV), `handlers` (WASM host via rsh-script), `tls` (handshake capture → TLS events), `honeytokens` |
+| `shared` | Helpers every service family uses, built whatever features are on: `auth::HoneyAuth` (AuthPolicy from persona accounts; native CRAM-MD5, APOP and NTLM verification, `ProofVerifier` registry; substring redaction of honey passwords), `credentials` (credential events, `SecretGuard`, NTLM factories), `facts` (fact sources, placeholders, `persona_with_facts`), `descriptor`, `text` (event caps, labels), `pump` (event queues, stored objects), `tls` (TLS resolution, handshake capture, StartTLS), `overlay` (rsh-vfs overlays in the state store), `window` and `datagram` (datagram aggregation), `env`, `state` (per-actor store: memory or bus KV), `handlers` (WASM host via rsh-script), `honeytokens`, and the family modules `sqlcommon`, `dbcommon`, `mail`, `windows`; see `SERVICES.md` |
 | `twin` | `TwinManager` over rsh-twin (pool, qualification, probes), `TwinGate` (fail-closed), recorder and fake-internet probes |
 | `safety` | Node and per-decoy kill switches (manual, desired state, kill file, kill directory, SIGUSR1) |
 | `refusals`, `metrics` | see above; counters for every refusal, drop and guard decision |
@@ -173,7 +173,7 @@ destination address and port.
 | `preshared_key_files` | `{}` | sensor id → PSK file (0600) for desired-state sensors |
 | `stack_personas` | — | `{default, by_persona: {persona → netstack descriptor}, by_address: {ip → descriptor}}`; a decoy label `rsh.net-persona` wins over both maps |
 | `surface` | rsh-netstack default | port-state template of every decoy address (closed/filtered ports, filtered reply, ICMP echo); its `open` lists are ignored, the decoy's endpoints are the open ports |
-| `uptime` | `{min_secs: 259200, max_secs: 3456000}` | range the uptime (TCP timestamps) of a new address is drawn from |
+| `uptime` | `{min_secs: 259200, max_secs: 3456000}` | range the uptime (TCP timestamps) of a new address is drawn from; the address's boot time is kept (`state_dir/kept/tunnel-boot/<address>`), so a stack rebuild or a node restart continues the same uptime |
 | `socket_for_unowned` | `false` | bind endpoints no sensor carries on kernel sockets (else reported unbound) |
 | `hub` | rsh-edge `HubLimits` | `max_sensors` 4096, `handshake_rate` 100/s, `liveness_timeout_secs` 35, `inbound_queue` 8192, `outbound_queue` 8192, `max_probe_reply` 9000 |
 | `stack` | per address | `max_connections` 1024, `max_half_open` 256, `max_half_open_per_source` 32, `max_connections_per_source` 64, `max_time_wait` 512, `max_reassembly_segments` 32, `max_buffered_bytes` 16 MiB, `max_events_per_call` 256, `rate_limit_buckets` 1024, `max_transmit_per_call` 1024 |
@@ -184,6 +184,7 @@ destination address and port.
 | `limits.max_flows` / `max_pairs_per_flow` | 65536 / 8 | remote addresses remembered by the egress guard, decoy addresses per remote |
 | `limits.flow_idle_ms` | 600000 | a remote silent this long can no longer be answered |
 | `limits.amplification_ratio` / `amplification_allowance_bytes` | 12 / 4096 | bytes a spoofable reply may total per (remote, decoy address): allowance + ratio × bytes in |
+| `limits.unpredictable_isn_bits` | 24 (≤ 32) | a stack persona whose initial sequence numbers carry fewer unpredictable bits (a counter, a constant, a small random increment) is *predictable*: every packet its addresses send, established segments included, counts against the amplification budget |
 | `limits.stack_queue` | 1024 | packets queued to one stack (beyond: dropped and counted) |
 | `limits.events_kept` | 1024 | tunnel events kept for `events()` |
 | `limits.not_owned_event_interval_ms` | 10000 | at most one `address_not_owned` event per sensor in this interval |
@@ -195,7 +196,8 @@ stays authorised). An address claimed by two sensors is served through neither
 Every refusal is a counter `rsh_farm_tunnel_<name>`: inbound `packets_in`,
 `packets_to_stack`, `dropped_{oversize, sensor_rate, unparsable, not_owned, conflict, martian,
 no_host, flow_table_full, stack_queue}`; egress `packets_out`, `egress_{no_flow,
-amplification, bad_source, unparsable, hub_refused}`; `streams_accepted`,
+amplification, bad_source, unparsable, hub_refused}`, `egress_predictable_isn` (established
+segments budgeted because the persona's ISNs are predictable); `streams_accepted`,
 `datagrams_{received, dropped}`, `datagram_replies_dropped`, `stack_client_syns`,
 `stack_anomalies`, `stack_events_dropped`, `limit_{connections, half_open, time_wait,
 reassembly, buffers, backlog, other}`, `hosts_{started, stopped}`, `host_failures`,
@@ -208,7 +210,11 @@ reassembly, buffers, backlog, other}`, `hosts_{started, stopped}`, `host_failure
 `rsh_farm::tunnel` and kept in a ring. `--check` adds a `tunnel` object (listen, hub public
 key, sensors, addresses, errors, warnings): unreadable key or PSK files, refused sensors,
 more sensors than `hub.max_sensors`, address conflicts, IPv6 decoy addresses, persona
-documents that do not build, more addresses than `limits.max_addresses`.
+documents that do not build, more addresses than `limits.max_addresses`, and a warning for
+every stack persona with predictable initial sequence numbers (naming its addresses).
+A stack persona document edited in place is read again at the next reconcile: when it
+changed, the address's stack restarts with it (a document that no longer loads keeps the
+running stack, with a warning).
 
 **Stream hand-over (`twins.stream`).** `protocols: {<surface protocol>: {service,
 mode: twin_first, on_refusal: engine | close}}` and `relay` (rsh-twin `RelayLimits`:
@@ -252,6 +258,15 @@ anomalies (`rshoney.anomaly`, protocol `farm` or the engine): `budget_refused` (
 per source and window, plus a window summary) and `events_dropped` (a service queue dropped
 events; a few events per session, never one per drop).
 
+**Redaction.** The `Emitter` redacts every event before it is published: any honey password
+of the decoy's persona accounts (enabled or not) is replaced by `[redacted]` wherever it
+occurs as a substring of a string field, whichever service built the event
+(`shared::auth::HoneyAuth::redact_json`). Services also redact at the source (statement
+text, credential identity fields), so the central pass is a second line. Counters:
+`events_redacted`, `events_redaction_failed` (an event that could not be re-read is dropped,
+not published). The persona's fact tree given to documents and placeholders has no
+`accounts[].password` and no `certificates[].reference`.
+
 **Contract with the pipeline.** Every bus message carries `Content-Type`,
 `Rsh-Schema-Version: 1`, `Rsh-Producer-Id: <producer id>` and `Nats-Msg-Id: <event id>`
 (deduplication); the subject is `<subject_prefix>.<dataset suffix>`. `event.sequence` is
@@ -287,7 +302,10 @@ starts from the current time in microseconds. Two nodes must not share a produce
   hub's private key and sensor pre-shared keys) never appear in logs, events, metrics,
   `--check` output or `Debug`; error messages name the file or variable, never the value
   (`tests/it/core_objects.rs`, `tests/it/core_node_token.rs`, `shared::auth` unit tests,
-  `core_tunnel::key_material_never_leaks`, which scans a trace-level log capture).
+  `core_tunnel::key_material_never_leaks`, which scans a trace-level log capture). Every
+  service suite has a sweep (`*honey_passwords_never*`) that sends the honey passwords in
+  every place an attacker can put them and scans the published events and a TRACE log
+  capture for them.
 - Tunnel: the node sends a packet only to a remote address that first sent one to that decoy
   address through an authorised sensor that owns the address, within `flow_idle_ms`, back
   through that same sensor; packets a spoofed source could trigger (SYN-ACK, RST, ICMP, UDP)
@@ -299,6 +317,10 @@ starts from the current time in microseconds. Two nodes must not share a produce
   (`lease.endpoint(service)`); nothing from the session picks the address. A session or
   decoy kill switch ends the relay at once; the twin gate closing or the lease being revoked
   ends it within 250 ms (the gate is also polled); `core_handover` asserts under 2 s.
+- Files actors write on rsh-vfs filesystems (the shell world, FTP, SMB shares) live in the
+  state store (`shared::overlay`) and are saved at the end of every session, so a decoy
+  rebuild or a node restart keeps them; files over a filesystem's `persist.externalise_over`
+  stay in memory only (warned at build).
 - Logs: `async_nats` is capped at `info` whatever `RUST_LOG` asks (a second, global filter
   that no directive lifts), because at trace level it logs every message with its payload,
   and event payloads carry captured credentials (`logging` unit tests).
@@ -328,7 +350,9 @@ loopback with the attacker's true address; unknown and mis-keyed sensors; a sens
 from the desired state cut at the next reconcile; a flood stays inside the bounds and replies
 go only to senders; replies beyond the amplification budget refused; data listeners on
 tunnel addresses; key-material canaries in logs, events, metrics, `Debug` and `--check`;
-arbitrary outer and inner bytes; address conflicts), `core_handover` (twin first with both
+arbitrary outer and inner bytes; address conflicts; a blind handshake on a predictable-ISN
+persona stays inside the amplification budget while an unpredictable persona serves a bulk
+transfer at full speed; an edited stack persona restarts its address), `core_handover` (twin first with both
 sides recorded; refusal to the engine or closed; only lease endpoints; kill switches end
 relays promptly; a twin with egress refused for a `deny_all` decoy). The service suites (`svc_*`) need `--features all-services`.
 No test talks to a real S3 store: the RustFS image is not present on the build machine
@@ -366,18 +390,17 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   snapshotted; `state.kind: bus_kv` with NATS needs the bus reachable at start.
 - Tunnel frontend:
   - IPv4 only (rsh-netstack refuses IPv6 hosts); IPv6 decoy addresses are reported by `--check`.
-  - Changing an address's open ports or persona rebuilds its stack and ends its connections
-    (rsh-netstack has no live surface change). A persona document edited in place without a
-    name change is read again only when the address restarts.
+  - Changing an address's open ports or persona (or editing its persona document) rebuilds
+    its stack and ends its connections (rsh-netstack has no live surface change).
   - Sessions get no reset or abort through the stack (`Accepted.abort` is `None`), and the
     client SYN (raw material for a TCP fingerprint) is counted but not attached to session
     events.
   - Hub revocation is permanent until the node restarts: a key removed and re-added is
     refused (`sensor_refused`).
   - A stack persona with a predictable ISN (the illustrative one uses a counter) lets a
-    spoofer complete blind handshakes, after which replies are no longer bounded by the
-    amplification budget; real personas should use random ISNs.
-  - The uptime is drawn at random per address and not persisted across restarts.
+    spoofer complete blind handshakes; the egress guard then budgets every packet of those
+    addresses, so a legitimate bulk transfer to them is slowed to the amplification budget
+    too. Real personas should use random or hashed-clock ISNs; `--check` warns.
   - Data listeners run on a companion stack per (address, port): its IP ID and timestamp
     offset are independent of the main host's; non-first fragments of a data connection go to
     the main host; the port stays open for 10 s after the listener is dropped.

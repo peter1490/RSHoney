@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
-use rsh_base::{BoxFuture, ConnInfo, Env};
+use rsh_base::{BoxFuture, CapturedSecret, ConnInfo, Env};
 use rsh_bus::OutboundMessage;
 use rsh_bus::spool::SpoolingPublisher;
 use rsh_core::event::{
-    ActorBlock, AnomalyDetail, ConnectionDetail, ConnectionEvent, ConnectionPhase, DecoyBlock,
-    Event, Payload, TransactionBlock,
+    ActorBlock, AnomalyDetail, ConnectionDetail, ConnectionEvent, ConnectionPhase, Dataset,
+    DecoyBlock, Event, Payload, SecretField, TransactionBlock,
 };
 use rsh_core::ids::TransactionId;
 use rsh_core::ports::{EventSink, PortError};
@@ -22,6 +22,7 @@ use rsh_core::{ExposureClass, Fidelity, ResponseSource, Timestamp};
 
 use crate::metrics::Metrics;
 use crate::sequence::EventSequencer;
+use crate::shared::auth::HoneyAuth;
 
 /// Content type of event payloads.
 pub const CONTENT_TYPE: &str = "application/json";
@@ -167,6 +168,17 @@ impl Basis {
     }
 }
 
+/// The anomaly payload `code` of `protocol`, its detail capped to
+/// [`crate::shared::text::EVENT_TEXT`] characters.
+pub fn anomaly_payload(protocol: &str, code: &str, detail: &str) -> Payload {
+    Payload::Anomaly(AnomalyDetail {
+        protocol: Some(protocol.to_owned()),
+        code: Some(code.to_owned()),
+        detail: Some(crate::shared::text::capped(detail)),
+        ..AnomalyDetail::default()
+    })
+}
+
 /// Writes the response annotations of `event`.
 pub fn annotate_response(event: &mut Event, basis: Basis, route: Option<&str>) {
     let (source, fidelity) = basis.source_fidelity();
@@ -207,6 +219,7 @@ pub struct Emitter {
     metrics: Arc<Metrics>,
     emitted: AtomicU64,
     drops: Mutex<Drops>,
+    redactor: Option<Arc<HoneyAuth>>,
 }
 
 /// Events a service dropped through this emitter, and what was reported of them.
@@ -257,7 +270,83 @@ impl Emitter {
             metrics,
             emitted: AtomicU64::new(0),
             drops: Mutex::new(Drops::default()),
+            redactor: None,
         }
+    }
+
+    /// This emitter, redacting the passwords `auth` holds from every event it publishes: a
+    /// clear credential secret that holds one becomes `Redacted` (with
+    /// `rshoney.credential.secret_redacted: account_password`), and every text field that
+    /// holds one has it replaced by [`crate::shared::auth::REDACTED`]. The node sets the
+    /// decoy's policy on every session emitter, so no service can publish a persona
+    /// password, whatever field the attacker typed it in.
+    #[must_use]
+    pub fn with_redactor(mut self, auth: Arc<HoneyAuth>) -> Self {
+        self.redactor = Some(auth);
+        self
+    }
+
+    /// The redaction policy, when set.
+    pub fn redactor(&self) -> Option<&Arc<HoneyAuth>> {
+        self.redactor.as_ref()
+    }
+
+    /// `event` without any persona password, or `None` when it held one that could not be
+    /// removed (the event is then withheld and counted).
+    fn scrub(&self, mut event: Box<Event>) -> Option<Box<Event>> {
+        let Some(auth) = self.redactor.as_deref() else {
+            return Some(event);
+        };
+        if !auth.has_secrets() {
+            return Some(event);
+        }
+        let mut redacted = false;
+        if let Some(c) = event.rshoney.credential.as_mut()
+            && let Some(SecretField::Clear { value }) = &c.secret
+        {
+            let holds = match value {
+                CapturedSecret::Plaintext { password } => {
+                    auth.contains_password(password.as_bytes())
+                }
+                CapturedSecret::PlaintextBytes { password } => auth.contains_password(password),
+                _ => false,
+            };
+            if holds {
+                c.secret = Some(SecretField::Redacted);
+                c.extra.insert(
+                    "secret_redacted".into(),
+                    serde_json::Value::String("account_password".into()),
+                );
+                redacted = true;
+            }
+        }
+        let mut value = match serde_json::to_value(&*event) {
+            Ok(v) => v,
+            Err(_) => {
+                Metrics::inc(&self.metrics.events_redaction_failed);
+                return None;
+            }
+        };
+        if auth.redact_json(&mut value) {
+            match serde_json::from_value::<Event>(value) {
+                Ok(e) => {
+                    event = Box::new(e);
+                    redacted = true;
+                }
+                Err(_) => {
+                    Metrics::inc(&self.metrics.events_redaction_failed);
+                    tracing::warn!(
+                        dataset = %event.dataset().as_str(),
+                        "event withheld: a redacted copy could not be rebuilt"
+                    );
+                    return None;
+                }
+            }
+        }
+        if redacted {
+            Metrics::inc(&self.metrics.events_redacted);
+        }
+        Some(event)
     }
 
     /// Notes that a service dropped one of its events, for example because its own event
@@ -360,11 +449,22 @@ impl Emitter {
     }
 
     /// A new event carrying `payload` and the session's annotations.
+    ///
+    /// `source` and `destination` come from the session's connection, except the
+    /// `destination` of an outbound event (`rshoney.outbound`): that is the target the client
+    /// asked the decoy to reach, which the payload set, not the decoy's own address.
     pub fn event(&self, payload: Payload) -> Event {
         let mut e = Event::from_payload(Timestamp::now(self.env.as_ref()), payload);
         e.event.id = Some(event_id(self.env.as_ref()));
         let conn = self.conn.lock().clone();
+        let target = match e.dataset() {
+            Dataset::Outbound => e.destination.take(),
+            _ => None,
+        };
         e.set_conn(&conn);
+        if target.is_some() {
+            e.destination = target;
+        }
         *e.decoy_mut() = DecoyBlock {
             id: Some(self.stamp.decoy_id.clone()),
             persona: Some(self.stamp.persona.clone()),
@@ -413,6 +513,9 @@ impl Emitter {
     }
 
     async fn publish_inner(&self, event: Box<Event>) {
+        let Some(event) = self.scrub(event) else {
+            return;
+        };
         if cfg!(debug_assertions) {
             let errors: Vec<_> = event
                 .validate()
@@ -439,5 +542,168 @@ impl Emitter {
             },
             ..ConnectionEvent::default()
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsh_core::event::{Endpoint, OutboundAttempt, OutboundDetail, OutboundVerdict};
+    use rsh_core::ports::memory::MemoryEventSink;
+
+    fn emitter() -> Emitter {
+        Emitter::new(
+            Arc::new(MemoryEventSink::new(16)),
+            Arc::new(rsh_base::SystemEnv::new()),
+            "farm-test",
+            DecoyStamp {
+                decoy_id: "dcy_test".into(),
+                persona: "gw".into(),
+                profile: None,
+                exposure: ExposureClass::Lab,
+            },
+            ConnInfo::for_test(),
+            None,
+            Arc::new(Metrics::default()),
+        )
+    }
+
+    fn honey() -> Arc<HoneyAuth> {
+        let p = rsh_core::persona::Persona::from_yaml_str(
+            r#"
+persona: gw
+host: { hostname: gw }
+os: { family: other, name: Demo, version: "1" }
+timezone: UTC
+install_date: 2025-01-01T00:00:00Z
+last_boot: 2026-01-01T00:00:00Z
+accounts:
+  - { username: admin, password: "Emit-Canary-31", role: administrator, honey: true, services: ["*"] }
+"#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        Arc::new(HoneyAuth::from_persona(&p))
+    }
+
+    #[tokio::test]
+    async fn published_events_never_hold_a_persona_password() {
+        use rsh_base::{AuthDecision, CapturedCredential};
+        use rsh_core::event::{CommandExecution, CredentialAttempt, Process};
+        let sink = Arc::new(MemoryEventSink::new(16));
+        let em = Emitter::new(
+            sink.clone(),
+            Arc::new(rsh_base::SystemEnv::new()),
+            "farm-test",
+            DecoyStamp {
+                decoy_id: "dcy_test".into(),
+                persona: "gw".into(),
+                profile: None,
+                exposure: ExposureClass::Lab,
+            },
+            ConnInfo::for_test(),
+            None,
+            Arc::new(Metrics::default()),
+        )
+        .with_redactor(honey());
+        // A credential attempt with the honey password (clear and as bytes).
+        for secret in [
+            CapturedSecret::Plaintext {
+                password: "Emit-Canary-31".into(),
+            },
+            CapturedSecret::PlaintextBytes {
+                password: b"xEmit-Canary-31".to_vec(),
+            },
+        ] {
+            let cred = CapturedCredential {
+                mechanism: "password".into(),
+                username: Some("admin".into()),
+                domain: None,
+                workstation: None,
+                secret,
+            };
+            let attempt = CredentialAttempt::from_captured(
+                "ssh",
+                &cred,
+                Some(&AuthDecision::Accept {
+                    principal: "admin".into(),
+                }),
+            );
+            em.emit(em.event(Payload::Credential(attempt))).await;
+        }
+        // A command line, an anomaly detail and an extra field holding it.
+        em.emit(em.event(Payload::Command(CommandExecution {
+            process: Process {
+                command_line: Some("mysql -u admin -pEmit-Canary-31 db".into()),
+                ..Process::default()
+            },
+            detail: None,
+        })))
+        .await;
+        let mut a = AnomalyDetail {
+            detail: Some("bad arg Emit-Canary-31".into()),
+            ..AnomalyDetail::default()
+        };
+        a.extra
+            .insert("argv".into(), serde_json::json!(["AUTH", "Emit-Canary-31"]));
+        em.emit(em.event(Payload::Anomaly(a))).await;
+        // A clean event goes through untouched.
+        em.emit(em.event(Payload::Anomaly(AnomalyDetail {
+            detail: Some("nothing secret".into()),
+            ..AnomalyDetail::default()
+        })))
+        .await;
+        let events = sink.events();
+        assert_eq!(events.len(), 5);
+        for e in &events {
+            let text = serde_json::to_string(e).unwrap_or_default();
+            assert!(!text.contains("Emit-Canary-31"), "{text}");
+        }
+        let creds: Vec<_> = events
+            .iter()
+            .filter_map(|e| e.rshoney.credential.as_ref())
+            .collect();
+        assert_eq!(creds.len(), 2);
+        assert!(
+            creds
+                .iter()
+                .all(|c| c.secret == Some(SecretField::Redacted))
+        );
+        let text = serde_json::to_string(&events).unwrap_or_default();
+        assert!(text.contains("-p[redacted] db"), "{text}");
+        assert!(text.contains("nothing secret"));
+        assert_eq!(em.metrics.events_redacted.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            em.metrics.events_redaction_failed.load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn outbound_events_keep_their_target_as_destination() {
+        let em = emitter();
+        let target = Endpoint {
+            address: Some("203.0.113.200".into()),
+            ip: Some("203.0.113.200".parse().unwrap_or_else(|e| panic!("{e}"))),
+            port: Some(6379),
+            ..Endpoint::default()
+        };
+        let e = em.event(Payload::Outbound(OutboundAttempt {
+            target: target.clone(),
+            url: None,
+            detail: OutboundDetail {
+                verdict: Some(OutboundVerdict::Denied),
+                ..OutboundDetail::default()
+            },
+        }));
+        assert_eq!(e.destination, Some(target));
+        // The source is still the session's peer.
+        let conn = ConnInfo::for_test();
+        assert_eq!(e.source.as_ref().and_then(|s| s.ip), Some(conn.peer.ip()));
+        // Other events: the destination is the decoy.
+        let a = em.event(Payload::Anomaly(AnomalyDetail::default()));
+        assert_eq!(
+            a.destination.as_ref().and_then(|d| d.ip),
+            Some(conn.local.ip())
+        );
     }
 }

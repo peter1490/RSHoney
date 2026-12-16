@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 
 use crate::events::Emitter;
 use crate::events::{Basis, annotate_response};
-use crate::services::snmp::datagram::{Item, Summary, summary_value, variant_name};
 use crate::shared::auth::HoneyAuth;
+use crate::shared::datagram::{Item, Summary, summary_value, variant_name};
 
 /// Proposals listed in an offer event.
 const MAX_PROPOSALS: usize = 32;

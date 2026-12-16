@@ -114,6 +114,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 h2 = "0.4"
 http = "1"
 jsonschema = { version = "0.66.1", default-features = false }
+# The MySQL tests encrypt a password under the persona's RSA key (caching_sha2 full
+# authentication on a plain connection); same version and features as rsh-proto-mysql.
+rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 
 [lints]
 workspace = true

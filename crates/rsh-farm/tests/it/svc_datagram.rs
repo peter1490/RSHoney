@@ -327,6 +327,89 @@ async fn snmp_communities_users_walk_and_events() {
     f.farm.stop().await;
 }
 
+/// No honey password (a community that is an account's password, a USM pass phrase, an IKE
+/// pre-shared key) reaches a published event or a TRACE log line, even when the attacker
+/// sends it in the clear: as a community (alone or inside a longer guess), a SET value, a
+/// USM user name, an IKE identity.
+#[test]
+fn honey_passwords_never_reach_an_event_or_a_log_line() {
+    traced_test(|| async {
+        let logs = TraceLogs::start();
+        let mut f = DatagramFarm::start(DatagramOpts::default()).await;
+        let to = f.udp_addr(SNMP);
+        let ike_to = f.udp_addr(IKE);
+        let c = Udp::new().await;
+        let wait = Duration::from_millis(300);
+
+        // Communities: the honey one, a guess that contains it, and SET values that carry the
+        // USM pass phrase and the IKE key.
+        let _ = c
+            .ask(to, &snmp::get(1, HONEY_COMMUNITY, 1, &[SYS_DESCR]))
+            .await;
+        let guess = format!("old-{HONEY_COMMUNITY}");
+        let _ = c
+            .silent(to, &snmp::get(1, &guess, 2, &[SYS_DESCR]), wait)
+            .await;
+        let vbs = [
+            (snmp::oid(SYS_NAME), octets(USM_USER.1)),
+            (snmp::oid(SYS_DESCR), octets(IKE_IDENTITY.1)),
+        ];
+        let _ = c.silent(to, &snmp::set(1, "public", 3, &vbs), wait).await;
+        let _ = c
+            .silent(to, &snmp::set(1, HONEY_COMMUNITY, 4, &vbs), wait)
+            .await;
+
+        // SNMPv3: the honey user with its pass phrase, then the pass phrase as a user name.
+        let mut m = Manager::new(USM_USER.0).auth(AuthProtocol::HmacSha1, USM_USER.1);
+        let d = m.discovery();
+        let rep = m.parse(&c.ask(to, &d).await.unwrap_or_else(|| panic!("discovery")));
+        m.learn(&rep);
+        let req = m.request(&get_pdu(5, &[SYS_DESCR]), 1);
+        let _ = c.ask(to, &req).await;
+        let mut named = Manager::new(USM_USER.1);
+        (named.engine_id, named.boots, named.time) = (m.engine_id.clone(), m.boots, m.time);
+        let req = named.request(&get_pdu(6, &[SYS_DESCR]), 0);
+        let _ = c.silent(to, &req, wait).await;
+
+        // IKE: the key as an aggressive-mode identity, then IKEv2 with the honey identity and
+        // its key.
+        let ca = Udp::new().await;
+        let mut am = V1Client::new(81, &[ike::V1_AES128_SHA1_PSK_G2]);
+        am.idii.data = IKE_IDENTITY.1.as_bytes().to_vec();
+        let _ = ca.silent(ike_to, &am.am1(), wait).await;
+        let c2 = Udp::new().await;
+        let mut v2 = V2Client::new(23, ike::v2_sa(vec![ike::v2_cbc_proposal(19)]), 19);
+        if let Some(r) = c2.ask(ike_to, &v2.sa_init()).await {
+            let mut s = v2.session(&r);
+            let idi = V2Session::idi(2, IKE_IDENTITY.0.as_bytes());
+            let msg = s.sealed(35, s.auth_payloads(&idi, IKE_IDENTITY.1.as_bytes()));
+            let _ = c2.silent(ike_to, &msg, wait).await;
+        }
+
+        // Windows last one second: the next datagrams close them and publish the summaries.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let _ = c.ask(to, &snmp::get(1, "public", 7, &[SYS_DESCR])).await;
+        let _ = ca.silent(ike_to, &am.am1(), wait).await;
+        let _ = f
+            .farm
+            .wait_for("snmp window summary", |v| {
+                !actions(v, "rshoney.snmp", "datagram-summary").is_empty()
+                    && credentials(v, "ike").len() >= 2
+            })
+            .await;
+        f.farm.stop().await;
+        assert!(
+            published_contains(&f.farm, "[redacted]"),
+            "nothing was redacted"
+        );
+        assert_secrets_absent(
+            &f.farm,
+            &logs,
+            &[HONEY_COMMUNITY, USM_USER.1, IKE_IDENTITY.1],
+        );
+    });
+}
+
 /// Runs a net-snmp tool with an isolated configuration directory.
 async fn net_snmp(tool: std::path::PathBuf, args: Vec<String>) -> (bool, String) {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));

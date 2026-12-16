@@ -33,12 +33,21 @@ use rsh_proto_kerberos::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::events::anomaly_payload;
 use crate::metrics::Metrics;
-use crate::services::ldap::common::{
-    Aggregator, BridgeLimits, EventPump, SeededEnv, TokenPlace, WindowSummary, anomaly_payload,
-    label, load, load_with_facts, parse_yaml, reply_bound, resolve_facts, substitute,
-    summary_event,
+use crate::shared::descriptor::{load_text as load, parse_yaml};
+use crate::shared::env::SeededEnv;
+use crate::shared::facts::{
+    load_with_facts, resolve_text_facts as resolve_facts, substitute_braces as substitute,
 };
+use crate::shared::honeytokens::TokenPlace;
+use crate::shared::pump::{BridgeLimits, EventPump};
+use crate::shared::text::label_any as label;
+use crate::shared::window::{Aggregator, WindowSummary, reply_bound, summary_event};
+
+/// Name of the directory services' event queue in `events_dropped` events (shared with
+/// LDAP).
+const EVENT_QUEUE: &str = "directory-bridge";
 use crate::services::{
     DatagramIn, DatagramOut, DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd,
     TickCtx,
@@ -332,7 +341,7 @@ fn build(ctx: &DecoyContext<'_>) -> Result<KerberosInstance, String> {
 
 impl KerberosInstance {
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
-        let (pump, task) = EventPump::start(&ctx, self.bridge.event_queue);
+        let (pump, task) = EventPump::start(&ctx, self.bridge.event_queue, EVENT_QUEUE);
         let handler = Arc::new(StreamHandler {
             shared: self.shared.clone(),
             pump: pump.clone(),

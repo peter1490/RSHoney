@@ -210,7 +210,7 @@ impl Bridge {
 
     fn anomaly(&self, code: &str, detail: &str, extra: &[(&str, Value)]) {
         self.pump
-            .event(anomaly_event(&self.ctx, PROTOCOL, code, detail, extra));
+            .push(anomaly_event(&self.ctx, PROTOCOL, code, detail, extra));
     }
 
     fn outbound(&self, code: &str, command: &str, host: &Arg, port: Option<&Arg>) {
@@ -229,7 +229,7 @@ impl Bridge {
                 ("port", port.map_or(Value::Null, arg_json)),
             ],
         );
-        self.pump.event(outbound_event(
+        self.pump.push(outbound_event(
             &self.ctx,
             &format!("redis-{}", command.to_ascii_lowercase().replace(' ', "-")),
             &host_text,
@@ -308,7 +308,7 @@ impl Bridge {
             &self.ctx.conn.decoy_id,
             crate::metrics::DecoyCounter::Request,
         );
-        self.pump.event(e);
+        self.pump.push(e);
     }
 
     fn persisted(&self, ev: &RedisEvent) {
@@ -356,7 +356,7 @@ impl Bridge {
                 p.content,
                 Box::new(move |stored| vec![file_event(&ctx, &info, stored.as_ref())]),
             ),
-            None => self.pump.event(file_event(&ctx, &info, None)),
+            None => self.pump.push(file_event(&ctx, &info, None)),
         }
     }
 
@@ -402,7 +402,7 @@ impl Bridge {
             },
             detail: Some(detail),
         }));
-        self.pump.event(e);
+        self.pump.push(e);
     }
 
     fn admin(&self, command: &str, args: &[Arg]) {
@@ -457,12 +457,14 @@ impl Bridge {
                     &self.ctx,
                     credential,
                     Some(decision),
-                    &[
-                        ("form", Value::String(label(form, "form"))),
-                        ("via", Value::String(via.clone())),
-                    ],
+                    [
+                        ("form".to_owned(), Value::String(label(form, "form"))),
+                        ("via".to_owned(), Value::String(via.clone())),
+                    ]
+                    .into_iter()
+                    .collect(),
                 );
-                self.pump.event(e);
+                self.pump.push(e);
             }
             RedisEventKind::ClientInfo {
                 source,
@@ -499,7 +501,7 @@ impl Bridge {
                     }
                 }
                 self.pump
-                    .event(self.ctx.emitter.event(Payload::Database(detail)));
+                    .push(self.ctx.emitter.event(Payload::Database(detail)));
             }
             RedisEventKind::Persistence { .. } => self.persisted(ev),
             RedisEventKind::ConfigSet {

@@ -12,7 +12,7 @@ engine events into node events. It never binds or listens and never acts on the 
 | `descriptor.rs` | the service descriptor |
 | `keyspace.rs` | per-actor keyspaces kept in the node's state store (`shared.state`) |
 | `telemetry.rs` | engine events → `rsh_core` events; the sink that receives would-be dump files |
-| `dbcommon.rs` | helpers shared with `tds`: descriptor loading, `${fact:…}` placeholders, the bounded event pump, credential redaction, anomaly/outbound/file events |
+| `crate::shared::dbcommon` | helpers shared with `tds` (in `src/shared/`): descriptor loading, `${fact:…}` placeholders, the bounded event pump, credential redaction, anomaly/outbound/file events |
 
 Public API: `services::redis::service() -> Arc<dyn Service>` (the registry calls it);
 `RedisInstance::build(&DecoyContext) -> Result<RedisInstance, String>`.

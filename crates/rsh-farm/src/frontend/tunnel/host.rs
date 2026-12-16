@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::Shared;
 use super::events::TunnelMetrics;
+use crate::catalog::Catalog;
 use crate::frontend::data::DataSocket;
 use crate::frontend::{Accepted, Datagram, DatagramReply, Endpoint, Inbound};
 
@@ -69,6 +70,40 @@ pub(super) fn draw_uptime(env: &dyn Env, min_secs: u64, max_secs: u64) -> Durati
     Duration::from_secs(min_secs.saturating_add(r % span.max(1)))
 }
 
+/// Catalogue kind under which the boot time of every tunnel address is kept.
+const BOOT_KIND: &str = "tunnel-boot";
+
+/// The uptime `address` reports now. Its boot time is drawn once (an uptime uniform in
+/// `[min_secs, max_secs]` before the first start) and kept by the catalogue
+/// (`state_dir/kept/tunnel-boot/<address>`), so the uptime grows with wall time across stack
+/// rebuilds and node restarts. Without a state directory it is kept for the life of the
+/// process.
+pub(super) fn address_uptime(
+    catalog: &Catalog,
+    env: &dyn Env,
+    address: IpAddr,
+    min_secs: u64,
+    max_secs: u64,
+) -> Duration {
+    let now = env
+        .now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = address.to_string().replace(':', "-");
+    let kept = catalog.persistent(BOOT_KIND, &name, &mut || {
+        let up = draw_uptime(env, min_secs, max_secs);
+        now.saturating_sub(up.as_secs()).to_be_bytes().to_vec()
+    });
+    match kept
+        .ok()
+        .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+    {
+        Some(boot) => Duration::from_secs(now.saturating_sub(u64::from_be_bytes(boot))),
+        None => draw_uptime(env, min_secs, max_secs),
+    }
+}
+
 /// Builds and starts the stack of `spec`, registers its queue under `key`, listens on its
 /// ports. On error nothing stays registered.
 pub(super) async fn start_stack(
@@ -96,9 +131,11 @@ pub(super) async fn start_stack(
     )
     .map_err(|e| e.to_string())?;
     let (tx, rx) = mpsc::channel(cfg.limits.stack_queue.max(1));
+    let predictable_isn = predictable_isn(spec, cfg.limits.unpredictable_isn_bits);
     let device = TunnelDevice {
         rx,
         address: spec.address,
+        predictable_isn: predictable_isn.is_some(),
         shared: shared.clone(),
     };
     let bridge = BridgeConfig {
@@ -134,7 +171,22 @@ pub(super) async fn start_stack(
         }
     }
     shared.queues.write().insert(key, tx);
+    if let (Some(reason), QueueKey::Host(_)) = (&predictable_isn, key) {
+        tracing::warn!(
+            target: "rsh_farm::tunnel",
+            address = %spec.address,
+            persona = %spec.persona_name,
+            isn = %reason,
+            "stack persona has predictable initial sequence numbers: every reply on this address stays inside the amplification budget"
+        );
+    }
     Ok(run)
+}
+
+/// Why the initial sequence numbers of `spec`'s persona are predictable (see
+/// [`super::flows::predictable_isn`]), or `None`.
+pub(super) fn predictable_isn(spec: &StackSpec, min_bits: u32) -> Option<String> {
+    super::flows::predictable_isn(&spec.persona.tcp.isn, min_bits)
 }
 
 struct StackObserver(Arc<Shared>);
@@ -149,6 +201,8 @@ impl NetObserver for StackObserver {
 struct TunnelDevice {
     rx: mpsc::Receiver<Bytes>,
     address: IpAddr,
+    /// The persona's initial sequence numbers are predictable: every packet is budgeted.
+    predictable_isn: bool,
     shared: Arc<Shared>,
 }
 
@@ -167,7 +221,8 @@ impl PacketIo for TunnelDevice {
     fn poll_send(&mut self, _cx: &mut Context<'_>, packet: &Bytes) -> Poll<io::Result<()>> {
         // Never blocks: what the guard or the hub refuses is dropped and counted, as a
         // network interface drops on a full queue.
-        self.shared.egress(self.address, packet);
+        self.shared
+            .egress(self.address, packet, self.predictable_isn);
         Poll::Ready(Ok(()))
     }
 }
@@ -380,5 +435,44 @@ impl AsyncWrite for GuardedStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CatalogConfig;
+
+    fn catalog(dir: &std::path::Path, env: Arc<dyn Env>) -> Catalog {
+        Catalog::new(CatalogConfig::default(), Some(dir.to_path_buf()), env)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn an_address_keeps_its_boot_time_across_rebuilds_and_restarts() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let test_env = Arc::new(rsh_base::TestEnv::new(1_800_000_000, 7));
+        let env: Arc<dyn Env> = test_env.clone();
+        let a: IpAddr = "192.0.2.10".parse().unwrap_or_else(|e| panic!("{e}"));
+        let b: IpAddr = "192.0.2.11".parse().unwrap_or_else(|e| panic!("{e}"));
+        let cat = catalog(dir.path(), env.clone());
+        let first = address_uptime(&cat, env.as_ref(), a, 3_600, 86_400);
+        assert!((3_600..=86_400).contains(&first.as_secs()), "{first:?}");
+        // A rebuild later: the uptime grew with the clock.
+        test_env.advance(Duration::from_secs(100));
+        assert_eq!(
+            address_uptime(&cat, env.as_ref(), a, 3_600, 86_400),
+            first + Duration::from_secs(100)
+        );
+        // A restart: a new catalogue over the same state directory.
+        test_env.advance(Duration::from_secs(50));
+        let restarted = catalog(dir.path(), env.clone());
+        assert_eq!(
+            address_uptime(&restarted, env.as_ref(), a, 3_600, 86_400),
+            first + Duration::from_secs(150)
+        );
+        // Another address draws its own.
+        let other = address_uptime(&restarted, env.as_ref(), b, 3_600, 86_400);
+        assert!((3_600..=86_400).contains(&other.as_secs()));
     }
 }

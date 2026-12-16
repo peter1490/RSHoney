@@ -420,3 +420,38 @@ async fn miss_degrades_and_vuln_is_annotated() {
     assert!(body.contains("svc-backup:"), "{body}");
     farm.stop().await;
 }
+
+/// The honey password typed at the login form, in a query string and in a header never
+/// reaches a published event or a log line at TRACE level.
+#[tokio::test]
+async fn the_honey_password_never_reaches_an_event_or_a_log_line() {
+    let logs = TraceLogs::start();
+    let mut farm = Farm::start(FarmOpts::default()).await;
+    let addr = farm.http_addr();
+    let r = http_once(
+        addr,
+        &post_form("/api/login", "username=admin&password=correct-horse"),
+    )
+    .await;
+    assert!(
+        r.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&r)
+    );
+    let _ = http_once(
+        addr,
+        &post_form("/api/login", "username=bob&password=xcorrect-horsex"),
+    )
+    .await;
+    let request = format!(
+        "GET /search?q=correct-horse&next=/admin HTTP/1.1\r\nHost: {HOST}\r\nX-Note: correct-horse\r\nUser-Agent: probe correct-horse\r\nConnection: close\r\n\r\n"
+    );
+    let _ = http_once(addr, request.as_bytes()).await;
+    let _ = farm.wait_summaries(3).await;
+    farm.stop().await;
+    assert!(
+        published_contains(&farm, "[redacted]"),
+        "nothing was redacted"
+    );
+    assert_secrets_absent(&farm, &logs, &["correct-horse"]);
+}

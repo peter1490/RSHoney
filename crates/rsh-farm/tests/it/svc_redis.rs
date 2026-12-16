@@ -196,6 +196,39 @@ async fn authentication_commands_info_and_events() {
     farm.stop().await;
 }
 
+/// No honey password reaches a published event or a TRACE log line, whichever command carries
+/// it: AUTH (a guess that contains the password, another service's account, the right one),
+/// HELLO, keys, values, CONFIG SET, a script, an unknown command named after it.
+#[test]
+fn honey_passwords_never_reach_an_event_or_a_log_line() {
+    traced_test(|| async {
+        let logs = TraceLogs::start();
+        let mut farm = redis_farm(ALPHA_SERVICE).await;
+        let mut c = connect(&farm).await;
+        let guess = format!("{}-old", HONEY.1);
+        assert!(is_error(&c.cmd(&["AUTH", &guess]).await));
+        assert!(is_error(&c.cmd(&["AUTH", TDS_ONLY.0, TDS_ONLY.1]).await));
+        assert_eq!(text(&c.cmd(&["AUTH", HONEY.0, HONEY.1]).await), "OK");
+        let _ = c.cmd(&["HELLO", "3", "AUTH", HONEY.0, HONEY.1]).await;
+        let key = format!("pw:{}", HONEY.1);
+        let _ = c.cmd(&["SET", &key, TDS_ONLY.1]).await;
+        let _ = c.cmd(&["GET", &key]).await;
+        let _ = c.cmd(&["CONFIG", "SET", "requirepass", HONEY.1]).await;
+        let script = format!("return '{}'", TDS_ONLY.1);
+        let _ = c.cmd(&["EVAL", &script, "0"]).await;
+        let _ = c.cmd(&["ECHO", HONEY.1]).await;
+        let _ = c.cmd(&[&format!("X{}", HONEY.1), "now"]).await;
+        drop(c);
+        let _ = farm.wait_summaries(1).await;
+        farm.stop().await;
+        assert!(
+            published_contains(&farm, "[redacted]"),
+            "nothing was redacted"
+        );
+        assert_secrets_absent(&farm, &logs, &[HONEY.1, TDS_ONLY.1]);
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn classic_attacks_are_captured_and_never_carried_out() {
     let mut farm = redis_farm(ALPHA_SERVICE).await;

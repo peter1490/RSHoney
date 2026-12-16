@@ -18,7 +18,6 @@
 //!
 //! [`common`] also holds the building blocks of the IMAP and POP3 services.
 
-pub(crate) mod common;
 pub mod descriptor;
 mod session;
 
@@ -27,14 +26,14 @@ use std::sync::Arc;
 use rsh_base::{BoxFuture, BoxedIo, TokenExchangeFactory, Transport};
 use rsh_proto_smtp::{MechanismKind, SmtpHandler, SmtpPersona};
 
-use self::common::{
-    BridgeLimits, EventPump, StartTls, SurfaceTls, any_account_for, close_reason,
-    implicit_handshake, load_descriptor, ntlm_factory, resolve_tls,
-};
 use self::descriptor::{PERSONA_KIND, SmtpDescriptor};
 use self::session::{Delivery, SmtpSession};
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
+use crate::shared::mail::{
+    BridgeLimits, EVENT_QUEUE, EventPump, StartTls, SurfaceTls, any_account_for, check_hostname,
+    close_reason, implicit_handshake, load_descriptor, ntlm_factory, resolve_tls,
+};
 
 /// Engine name in events and metrics.
 pub const ENGINE: &str = "smtp";
@@ -102,26 +101,6 @@ fn advertises(lines: &[rsh_proto_smtp::Template], keyword: &str) -> bool {
             .next()
             .is_some_and(|w| w.eq_ignore_ascii_case(keyword))
     })
-}
-
-/// Warns when the engine persona's host name is not the decoy persona's.
-pub(crate) fn check_hostname(
-    ctx: &DecoyContext<'_>,
-    engine: &str,
-    hostname: &str,
-    warnings: &mut Vec<String>,
-) {
-    let host = &ctx.persona.persona.host;
-    let matches = host.hostname.eq_ignore_ascii_case(hostname)
-        || host
-            .fqdn
-            .as_deref()
-            .is_some_and(|f| f.eq_ignore_ascii_case(hostname));
-    if !matches {
-        warnings.push(format!(
-            "{engine} persona host name {hostname} is neither the decoy persona's host name nor its FQDN"
-        ));
-    }
 }
 
 impl SmtpInstance {
@@ -220,9 +199,9 @@ impl SmtpInstance {
     }
 
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
-        let (pump, task) = EventPump::start(&ctx, self.bridge.event_queue);
+        let (pump, task) = EventPump::start(&ctx, self.bridge.event_queue, EVENT_QUEUE);
         let (io, conn) = match (&self.tls.tls, self.tls.implicit) {
-            (Some(tls), true) => match implicit_handshake(tls, io, &ctx, &pump).await {
+            (Some(tls), true) => match implicit_handshake(tls, io, &ctx, pump.as_ref()).await {
                 Ok(v) => v,
                 Err(end) => {
                     pump.finish(task).await;
@@ -282,7 +261,7 @@ impl ServiceInstance for SmtpInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::smtp::common::parse_descriptor;
+    use crate::shared::mail::parse_descriptor;
 
     #[test]
     fn claims_its_protocols_over_tcp() {
