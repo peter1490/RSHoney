@@ -443,14 +443,15 @@ in calibration mode (a fixed reply padded to 2 ms, runtime bypassed); the floor 
 first-byte time minus 2 ms, i.e. the overhead the rig sees on top of a padded fixed answer.
 `floors_us` lists them; `floor_us` is their median. The calibration captures are deleted once
 read. Real answers carry an overhead of their own (a longer request to parse, a rendered
-response to write), so the replica notes the target delay of the first answer on every
-connection and, after each repetition, pairs it with the first-byte time the rig measured on
-that connection: `first byte − target` is how far the answer missed its target. Before each
-repetition the rig floor is corrected by the median overhead above the rig floor of every
-answer so far (`floor_corrections_us`); a warm-up repetition, captured and discarded, supplies
-the first correction. `residuals_us` is, per repetition, the median `first byte − target`
-(0: the replica met its targets). The correction uses only the replica's own targets and
-measurements, never the reference's. Non-TCP probes are listed in `skipped`. `tools`,
+response to write), and 32 fixed exchanges are a noisy estimate under a fluctuating host load,
+so the floor actually used is measured on the real answers: the replica notes the target delay
+of the first answer on every connection and, after each repetition, pairs it with the
+first-byte time the rig measured on that connection. `first byte − target + floor in use` is
+the floor that answer had; each repetition uses the median of these samples over the warm-up
+and the earlier repetitions. The warm-up repetition (captured and discarded) runs on the rig
+floor. `floor_corrections_us` is, per repetition, the floor in use minus the rig floor;
+`residuals_us` the median `first byte − target` (0: the replica met its targets). The floor
+uses only the replica's own targets and measurements, never the reference's. Non-TCP probes are listed in `skipped`. `tools`,
 `fingerprints`, `detectors` and `consistency` are `not_measured` and waived for this gate.
 
 ### Sources, learn and drift

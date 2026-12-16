@@ -115,9 +115,8 @@ pub struct BuildReport {
     /// The floor measured through the capture rig before each repetition, in order (µs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub floors_us: Vec<u64>,
-    /// Correction added to each repetition's rig floor (µs, in order): the median overhead the
-    /// replica's own answers showed above the rig floor in the warm-up and earlier
-    /// repetitions.
+    /// Floor in use minus the rig floor, per repetition (µs, in order). The floor in use is the
+    /// median floor the replica's own answers showed in the warm-up and earlier repetitions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub floor_corrections_us: Vec<i64>,
     /// Per repetition, the median of (first byte measured by the rig − target delay of that
@@ -296,23 +295,23 @@ pub async fn build(
         copts.reps = 1;
         copts.interval_ms = opts.interval_ms;
         copts.probes = selected.clone();
-        // One capture per repetition, each preceded by a floor measured through the rig
-        // itself: the floor then holds the overhead the rig adds to a replica answer, and
-        // follows the host's load through the replay. The rig floor is measured on a fixed
-        // reply; the replica's real answers (longer requests, rendered responses) carry their
-        // own overhead, measured after each repetition on every answer (first byte seen by the
-        // rig minus the answer's target delay) and added to the next repetition's floor. A
-        // warm-up repetition, captured and discarded, measures it before the first.
+        // One capture per repetition. The floor (overhead the rig sees on top of a padded
+        // answer) is measured on the replica's real answers: after each repetition, every
+        // answer's first byte seen by the rig minus its target delay, plus the floor then in
+        // use, is one sample of the true floor; the next repetition uses the median of all
+        // samples so far. A warm-up repetition, captured and discarded, supplies the first
+        // samples; it runs on the floor measured through the rig on a fixed reply, which is
+        // measured before every repetition and reported.
         let mut dirs = Vec::new();
-        let mut bias: Vec<i64> = Vec::new();
+        let mut insitu: Vec<i64> = Vec::new();
         let warmup_root = opts.captures_out.join(".warmup");
         for k in 0..=opts.reps.max(1) {
             let warmup = k == 0;
             let f =
                 calibrate_with_rig(&rep, &set, &target, env.clone(), &opts.captures_out).await?;
             let f_us = i64::try_from(f.as_micros()).unwrap_or(i64::MAX);
-            let corr = median_i64(&bias).unwrap_or(0);
-            let used_us = f_us.saturating_add(corr).max(0);
+            let used_us = median_i64(&insitu).unwrap_or(f_us).max(0);
+            let corr = used_us.saturating_sub(f_us);
             rep.set_floor(std::time::Duration::from_micros(
                 u64::try_from(used_us).unwrap_or(0),
             ));
@@ -324,8 +323,8 @@ pub async fn build(
             };
             let dir = capture(&set, &target, &copts, env.clone(), root).await?;
             let res = answer_residuals(&dir, &rep.take_delays())?;
-            // Overhead above the rig floor of each answer: residual + correction in use.
-            bias.extend(res.iter().map(|r| r.saturating_add(corr)));
+            // Floor each answer actually had: its residual plus the floor in use.
+            insitu.extend(res.iter().map(|r| r.saturating_add(used_us)));
             if warmup {
                 let _ = std::fs::remove_dir_all(&warmup_root);
                 continue;
@@ -580,7 +579,7 @@ pub fn markdown(r: &BuildReport) -> String {
     if !r.floor_corrections_us.is_empty() {
         let join = |v: &[i64]| v.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
         s.push_str(&format!(
-            "Correction added to the rig floor, from the replica's own answers in the warm-up and earlier repetitions (µs): {}.\n\nMedian of first byte measured minus target delay, per repetition (µs): {}.\n\n",
+            "Floor in use minus rig floor (the floor in use is the median floor the replica's own answers showed in the warm-up and earlier repetitions) (µs): {}.\n\nMedian of first byte measured minus target delay, per repetition (µs): {}.\n\n",
             join(&r.floor_corrections_us),
             join(&r.residuals_us)
         ));
