@@ -17,11 +17,12 @@ Development build, not deployed anywhere. Everything binds to loopback in develo
 | Area | State |
 |---|---|
 | Protocol engines | 17 services attached to the farm: HTTP (1.x and 2, with TLS), SSH, Telnet, FTP, SMTP, IMAP, POP3, SMB, RDP, LDAP, Kerberos, MySQL, PostgreSQL, TDS, Redis, IKE, SNMP. Each is tested with unit, integration and property tests on hostile input |
-| Verified against a real system | nginx 1.30.9 and 1.28.3: byte-exact on the `http-core` probe set with a statistical timing gate ([results](profiles/README.md)). In progress: Apache httpd, WordPress, OpenSSH, Postfix, vsftpd, MySQL, PostgreSQL, Redis, OpenLDAP, Samba |
+| Verified against a real system | **nginx 1.30.9 and 1.28.3**: byte-exact on the 157 plain-TCP probes of the core HTTP set, with a statistical timing gate ([results](profiles/README.md)). **vsftpd 3.0.5**: byte-exact on 73 lab probes, 57 scripted conversations, curl and Python `ftplib`. **MySQL 8.4.13**: 48 of 50 lab probes byte-exact (the per-installation key differs by nature), Oracle's client 18 of 19 actions. **Redis 8.12.2**: 75 of 85 lab probes byte-exact, every difference explained (no replication emulation yet). For these three, timing is not yet comparable and each crate's README lists what is still assumed. In progress: Apache httpd, WordPress, OpenSSH, Postfix, PostgreSQL, OpenLDAP, Samba, and TLS for all of them |
 | Not verified | Every other persona in the tree is marked `illustrative-*` and `UNVERIFIED`. Commercial and Windows products (IIS, Exchange, FortiGate, SQL Server, Windows SMB and RDP) need licensed reference systems that the lab does not have yet |
 | Farm | Desired state from the API, listeners, session pipeline, replica and twin hand-over, kill switches, tunnel front end for edge sensors, default-deny egress |
 | Data pipeline | Farm → NATS JetStream → workers → ClickHouse, PostgreSQL and S3 → API. Proven end to end on real back ends by an integration test |
 | Back office | REST API ([contract](schemas/openapi.json)), console, `rsh` command line, MCP server |
+| End to end | `deploy/dev/demo`: the stack, API, pipeline and farm on loopback with seven decoy services, a scripted attack and 26 checks through the API ([how to run](deploy/dev/README.md)) |
 | Deployment | Development stack in `deploy/dev`. Container images, Kubernetes, OpenTofu and Ansible material in `deploy/` is written and linted, not yet run against real infrastructure |
 
 ## Layout
@@ -53,6 +54,7 @@ just test rsh-http                # one crate: tests run inside crates/rsh-http
 just lint rsh-http                # clippy, warnings denied
 just dev-up                       # NATS, ClickHouse, PostgreSQL, S3 and OIDC on loopback
 just run rsh-api                  # a binary against the development stack
+just demo-e2e                     # whole platform on loopback: attack the decoys, check the API
 just console-ci                   # console: types, lint, tests, build
 lab/up.sh nginx-1.30.9            # start one reference system of the Golden Lab
 ```
