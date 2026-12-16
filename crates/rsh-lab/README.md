@@ -221,17 +221,30 @@ the compile with the field and the probe named (`--partial` drops such probes an
   servers (`tests/rig.rs`), including FIN, RST, client close, timeouts.
 - Compiler, verified: `tests/docker_nginx.rs` compiles a bundle from captures of a real
   `nginx:1.30.9-alpine` container (exact routes, a class rule accepted by hold-out, HEAD,
-  malformed requests, keep-alive) and the build gate passes against it; the lab reference
-  `nginx-1.30.9` (corpus `http-core` v1, variant A, 5 runs) was compiled and gated through
-  the CLI on 2026-12-15: of 176 probes, 147 compiled (139 exact, 8 by an accepted `webdav`
-  class rule), 19 skipped (TLS, no `recv` step), 10 failed at compile with a reason (6
-  absolute/authority-form targets holding `{{target.host}}`, the 120-request pipeline, a HEAD
-  inside a pipeline, a multipart range boundary, and an answer before the request body). The
-  replay (157 TCP probes) gave byte parity 148/157: 8 of the 9 byte failures had not compiled,
-  the ninth was `post-expect-100` (compiled at that run, rejected by the compiler since), and
-  `pipeline-120` matched although its compile was refused. 106 of 107 timing classes passed
-  (`range` failed, p = 1.6e-5, candidate median 1080 µs vs 815 µs); the gate therefore
-  failed, as it must for a partial bundle. The other compiler tests use synthetic servers in `tests/common`.
+  malformed requests, keep-alive) and the build gate passes against it. The other compiler
+  tests use synthetic servers in `tests/common`.
+- Lab references, verified through the CLI (10 reference runs per probe, corpus `http-core`
+  v1, variant A; bundles, reports and the commands in `profiles/`): nginx 1.30.9 and nginx
+  1.28.3 each compile **without `--partial`** (176 probes: 157 TCP probes compiled, 154 exact
+  and 3 by the accepted class rule `notfound@GET`; the 19 TLS probes are skipped) and **pass
+  the build gate**: byte parity 157/157, 98 timing classes tested (exact KS, Holm at 5 %), none
+  failed, and the van Elteren omnibus test passes (figures in `profiles/README.md`). 1.28.3
+  was compiled with no code change; its differences from 1.30.9 (Host with userinfo or a bad
+  port, CONNECT, many ranges, `Server`) come from the captures alone.
+- Generalisation, verified on nginx 1.30.9 `http-class` (233 probes, partial compile): five
+  class rules accepted on held-out probes (`notfound@GET` 92 trained / 48 held out,
+  `header@GET` 11 / 6, `autoindex` 4 / 2, `query path /` 6 / 3, `limits path /` 3 / 1): 176
+  probes answered by a class rule, 61 routes instead of 211; `notfound@GET` lists 22
+  exceptions (percent-encoded paths nginx normalises). One probe dropped (`q-16k`: a request
+  line beyond the engine's 16 KiB limit).
+- Timing, measured: the `range` class (14 probes, 140 samples, the gate's most sensitive class
+  test, critical KS distance 0.243) is the replica's closest call: replica median 601–636 µs
+  against 629 µs (1.30.9) and 667 µs (1.28.3) in the compile captures, D between 0.14 and
+  0.24, and once a failure at D = 0.243 (adjusted p = 0.049) before the floor was measured on
+  the replica's own answers. Two reference sessions of the same nginx 1.30.9 range probes, six
+  hours apart, differ by D = 0.393 (median 628 → 727 µs): the reference varies more between
+  sessions than the replica differs from it, and the gate's 5 % false-alarm rate holds only for
+  a replay in the conditions of the capture.
 - Not verified: the image tags in `tools/tools.yaml` (chosen offline; pull and pin by digest
   before use); nmap XML parsing is tested on a hand-written report only; KS thresholds and
   the 120 s window for constant dates are engineering choices; the end-to-end test servers
@@ -263,6 +276,25 @@ the compile with the field and the probe named (`--partial` drops such probes an
   persona-fact placeholders (probes that send the reference's own values cannot be
   discriminated without leaking them), no computed lengths, no marker for probes that need a
   fresh server.
+- Compiler limits met on nginx 1.30.9 `http-malformed` and `http-class` (probes dropped by a
+  partial compile, each with its reason in the compile report): the engine's request limits
+  are its own defaults, not derived from captures (request line 16 KiB where nginx stops near
+  8 KiB; header-size limits), so oversized lines and headers do not compile; an invalid request
+  line that nginx rejects on its first bytes is answered by the engine only at the line end
+  ("responses for 0 requests"); the raw version token (`HTTP/1.01`, `http/1.1`) is not in the
+  request view, so version variants conflict; `{{target.addr}}` inside an absolute URI and a
+  placeholder that spans path segments have no route pattern.
+- Class rules generalise over the request-line dimensions their members vary in; header lines
+  are never conditions. Exceptions (probes a rule would answer differently) are reported, not
+  excluded: an unseen request shaped like an exception gets the rule's answer.
+- Timing: one floor for all answers. `residuals_by_class_us` shows the classes whose answers
+  cost the replica more or less than the floor; there is no per-class floor. The gate compares
+  one replica session with one reference session; the reference's session-to-session drift is
+  not modelled.
+- Corpus: `half-close-after-request` has no `recv` step (the answer is read during the linger)
+  and is skipped. No probe was added to `http-core` v1: the published profiles are bound to
+  its SHA-256, so new probes (bad framing, slow or partial requests, unknown header families)
+  belong in a v2 with fresh captures.
 - Persona variants that serve different site content (lab `nginx-1.30.9` B) cannot be analysed
   together with A: the differing bodies are content, not facts. Compile from one variant; a
   content pack per persona is outside this crate.

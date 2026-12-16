@@ -2,59 +2,453 @@
   "schema": "rsh-lab/build@1",
   "bundle": "profiles/nginx/1.30.9/bundle",
   "bundle_digest": "7a7eaeb05bcbfe24d5300cc2656c5d9dcff4d9949cfdab2c944608e824ba4a63",
-  "replica": "127.0.0.1:64464",
-  "floor_us": 110,
+  "replica": "127.0.0.1:49729",
+  "floor_us": 104,
   "floors_us": [
     96,
-    110,
-    97,
-    108,
-    119,
-    190,
-    122,
-    117,
-    103,
-    84
+    104,
+    96,
+    120,
+    118,
+    136,
+    96,
+    101,
+    84,
+    104
   ],
   "floor_corrections_us": [
-    -3,
+    4,
+    -10,
     -2,
-    -10,
-    -7,
-    -8,
-    -10,
-    -16,
-    -15,
-    -15,
-    -13
+    -23,
+    -21,
+    -40,
+    -1,
+    -5,
+    13,
+    -7
   ],
   "residuals_us": [
-    2,
-    -18,
-    5,
-    -3,
-    -17,
-    -92,
-    2,
+    -10,
     0,
-    17,
-    40
+    11,
+    -4,
+    -3,
+    -5,
+    10,
+    4,
+    5,
+    23
   ],
+  "residuals_by_class_us": {
+    "absolute-uri": [
+      80,
+      -3
+    ],
+    "accept-bogus": [
+      10,
+      -10
+    ],
+    "accept-json-404": [
+      10,
+      -12
+    ],
+    "accept-language-fr": [
+      10,
+      -7
+    ],
+    "accept-none": [
+      10,
+      -17
+    ],
+    "ae-br": [
+      10,
+      -3
+    ],
+    "ae-gzip": [
+      10,
+      -6
+    ],
+    "ae-gzip-html": [
+      10,
+      -8
+    ],
+    "ae-identity-refused": [
+      10,
+      7
+    ],
+    "ae-star": [
+      10,
+      1
+    ],
+    "autoindex": [
+      20,
+      7
+    ],
+    "bad-method": [
+      60,
+      -10
+    ],
+    "cache-control-no-cache": [
+      10,
+      51
+    ],
+    "connect-external": [
+      10,
+      5
+    ],
+    "connect-self": [
+      10,
+      -6
+    ],
+    "connection-list": [
+      10,
+      48
+    ],
+    "connection-upper": [
+      10,
+      75
+    ],
+    "cookie-sent": [
+      10,
+      17
+    ],
+    "delete-file": [
+      10,
+      36
+    ],
+    "dir-redirect": [
+      30,
+      0
+    ],
+    "dnt-gpc": [
+      10,
+      9
+    ],
+    "forwarded-headers": [
+      10,
+      38
+    ],
+    "get-with-body": [
+      10,
+      1
+    ],
+    "h2-prior-knowledge": [
+      10,
+      43
+    ],
+    "head-with-body": [
+      10,
+      1
+    ],
+    "host-addr": [
+      10,
+      41
+    ],
+    "host-addr-port": [
+      10,
+      11
+    ],
+    "host-dotdot": [
+      10,
+      -2
+    ],
+    "host-duplicate": [
+      10,
+      8
+    ],
+    "host-duplicate-same": [
+      10,
+      2
+    ],
+    "host-empty": [
+      10,
+      82
+    ],
+    "host-ipv6": [
+      10,
+      2
+    ],
+    "host-ipv6-unbracketed": [
+      10,
+      29
+    ],
+    "host-localhost": [
+      10,
+      11
+    ],
+    "host-long": [
+      10,
+      1
+    ],
+    "host-port-empty": [
+      10,
+      33
+    ],
+    "host-port-invalid": [
+      10,
+      29
+    ],
+    "host-port-mismatch": [
+      10,
+      19
+    ],
+    "host-random": [
+      10,
+      19
+    ],
+    "host-slash": [
+      10,
+      -6
+    ],
+    "host-space": [
+      10,
+      9
+    ],
+    "host-trailing-dot": [
+      10,
+      26
+    ],
+    "host-underscore": [
+      10,
+      12
+    ],
+    "host-unknown": [
+      10,
+      19
+    ],
+    "host-upper": [
+      10,
+      41
+    ],
+    "host-userinfo": [
+      10,
+      9
+    ],
+    "im-on-404": [
+      10,
+      3
+    ],
+    "im-star": [
+      10,
+      -8
+    ],
+    "im-wrong": [
+      10,
+      -5
+    ],
+    "ims-asctime": [
+      10,
+      -8
+    ],
+    "ims-epoch": [
+      10,
+      -2
+    ],
+    "ims-future": [
+      10,
+      -3
+    ],
+    "ims-invalid": [
+      10,
+      6
+    ],
+    "ims-on-dir": [
+      10,
+      2
+    ],
+    "ims-past": [
+      10,
+      -7
+    ],
+    "ims-persona-a": [
+      10,
+      -8
+    ],
+    "ims-persona-b": [
+      10,
+      -11
+    ],
+    "ims-rfc850": [
+      10,
+      -5
+    ],
+    "inm-list": [
+      10,
+      -4
+    ],
+    "inm-star": [
+      10,
+      -5
+    ],
+    "inm-unquoted": [
+      10,
+      -10
+    ],
+    "inm-weak": [
+      10,
+      3
+    ],
+    "inm-wrong": [
+      10,
+      -2
+    ],
+    "ius-future": [
+      10,
+      -5
+    ],
+    "ius-past": [
+      10,
+      -3
+    ],
+    "keepalive-default-11": [
+      10,
+      18
+    ],
+    "keepalive-two": [
+      10,
+      -9
+    ],
+    "limits": [
+      10,
+      19
+    ],
+    "notfound": [
+      40,
+      10
+    ],
+    "options-root": [
+      10,
+      0
+    ],
+    "options-star": [
+      10,
+      15
+    ],
+    "options-static": [
+      10,
+      -4
+    ],
+    "patch-root": [
+      10,
+      47
+    ],
+    "pipeline-head-get": [
+      10,
+      20
+    ],
+    "pipeline-three": [
+      10,
+      17
+    ],
+    "pipeline-two": [
+      10,
+      18
+    ],
+    "post-404": [
+      10,
+      5
+    ],
+    "post-chunked": [
+      10,
+      16
+    ],
+    "post-empty": [
+      10,
+      -7
+    ],
+    "post-expect-100": [
+      10,
+      -1
+    ],
+    "post-no-length": [
+      10,
+      12
+    ],
+    "post-root": [
+      10,
+      18
+    ],
+    "post-static": [
+      10,
+      11
+    ],
+    "put-file": [
+      10,
+      80
+    ],
+    "put-root": [
+      10,
+      40
+    ],
+    "range": [
+      140,
+      -13
+    ],
+    "referer": [
+      10,
+      14
+    ],
+    "root": [
+      50,
+      28
+    ],
+    "static": [
+      140,
+      17
+    ],
+    "te-trailers": [
+      10,
+      58
+    ],
+    "timeout": [
+      10,
+      71
+    ],
+    "trace-max-forwards": [
+      10,
+      24
+    ],
+    "trace-root": [
+      10,
+      25
+    ],
+    "upgrade-h2c": [
+      10,
+      58
+    ],
+    "upgrade-tls": [
+      10,
+      56
+    ],
+    "upgrade-websocket": [
+      10,
+      -6
+    ],
+    "version": [
+      50,
+      29
+    ],
+    "webdav": [
+      80,
+      -2
+    ]
+  },
   "sets": [
     {
       "set": "http-core",
-      "captures": "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T061611Z-03b3",
+      "captures": "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T065158Z-aa57",
       "rep_captures": [
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T061611Z-03b3",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T061730Z-b26c",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T061848Z-a83f",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T062007Z-da35",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T062125Z-2f14",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T062244Z-46e1",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T062402Z-71b8",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T062521Z-73d0",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T062639Z-96f9",
-        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T062758Z-8bda"
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T065158Z-aa57",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T065316Z-4f1b",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T065435Z-0e7a",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T065553Z-4aae",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T065712Z-aefc",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T065831Z-2b33",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T065949Z-f4b0",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T070108Z-f9ef",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T070226Z-6d23",
+        "lab/out/replica-1309/nginx-1.30.9-replica-replica-20261216T070345Z-0833"
       ],
       "probes": 157,
       "byte_parity": "157/157",
