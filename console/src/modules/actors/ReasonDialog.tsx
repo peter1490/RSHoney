@@ -1,0 +1,106 @@
+import { useState, type ReactNode } from 'react';
+import type { FieldProblem } from '@/api/schemas';
+import { Button, Dialog, Field, Textarea } from '@/components';
+import styles from './actors.module.css';
+
+export interface ReasonDialogProps {
+  title: string;
+  description: ReactNode;
+  /** Label of the confirming button. */
+  confirm: string;
+  danger?: boolean;
+  /** Extra fields shown above the reason. */
+  children?: ReactNode;
+  /** Extra condition for the confirm button (fields above are valid). */
+  ready?: boolean;
+  busy?: boolean;
+  /** Field errors from the API (422), shown under the field they name. */
+  fieldErrors?: readonly FieldProblem[];
+  /** A refusal that is not about a field (403, 409, 412), shown above the buttons. */
+  error?: string | null;
+  onConfirm: (reason: string) => void;
+  onClose: () => void;
+  /** Bounds the API applies to the reason. */
+  minReason?: number;
+  maxReason?: number;
+}
+
+/**
+ * Confirmation of an analyst operation with the reason the API records with it. The dialog stays
+ * open on a refusal so the analyst can read why and correct the input. Candidate for
+ * `src/components/` (several modules need it).
+ */
+export function ReasonDialog({
+  title,
+  description,
+  confirm,
+  danger,
+  children,
+  ready = true,
+  busy,
+  fieldErrors = [],
+  error,
+  onConfirm,
+  onClose,
+  minReason = 1,
+  maxReason = 1000,
+}: ReasonDialogProps) {
+  const [reason, setReason] = useState('');
+  const trimmed = reason.trim();
+  const ok = ready && trimmed.length >= minReason && reason.length <= maxReason;
+  const reasonError = fieldErrors.find((e) => e.field === 'reason')?.message;
+  const submit = () => {
+    if (ok && !busy) onConfirm(trimmed);
+  };
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title={title}
+      description={description}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            variant={danger ? 'danger' : 'primary'}
+            disabled={!ok}
+            loading={busy}
+            onClick={submit}
+          >
+            {confirm}
+          </Button>
+        </>
+      }
+    >
+      <form
+        className={styles.form}
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+      >
+        {children}
+        <Field
+          label="Reason (recorded with the operation and in the audit log)"
+          hint={`${minReason}–${maxReason} characters`}
+          error={reasonError}
+        >
+          <Textarea
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            rows={3}
+            maxLength={maxReason}
+            required
+          />
+        </Field>
+        {error && (
+          <p role="alert" className={`${styles.banner} ${styles.bannerWarning}`}>
+            {error}
+          </p>
+        )}
+      </form>
+    </Dialog>
+  );
+}
