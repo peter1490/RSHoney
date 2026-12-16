@@ -307,6 +307,28 @@ pub trait StateStore: Send + Sync {
     ) -> BoxFuture<'a, StoreResult<u64>>;
     /// Applied schema version.
     fn schema_version(&self) -> BoxFuture<'_, StoreResult<Option<SchemaVersion>>>;
+    /// Rows matching a filter tree, sorted, one keyset page ([`super::query`]). Backends of
+    /// this crate implement it; the default refuses.
+    fn query_rows<'a>(
+        &'a self,
+        table: &'static TableSpec,
+        query: &'a super::query::RowQuery,
+    ) -> BoxFuture<'a, StoreResult<super::query::SortedPage>> {
+        let _ = (table, query);
+        Box::pin(async { Err(StoreError::invalid("sorted queries are not supported")) })
+    }
+    /// An aggregate over the rows matching a filter tree ([`super::query`]). Backends of this
+    /// crate implement it; the default refuses.
+    fn aggregate_rows<'a>(
+        &'a self,
+        table: &'static TableSpec,
+        filter: &'a super::query::RowFilter,
+        include_deleted: bool,
+        aggregate: &'a super::query::RowAggregate,
+    ) -> BoxFuture<'a, StoreResult<super::query::AggregateValue>> {
+        let _ = (table, filter, include_deleted, aggregate);
+        Box::pin(async { Err(StoreError::invalid("aggregates are not supported")) })
+    }
     /// Health.
     fn health(&self) -> BoxFuture<'_, HealthReport>;
 }

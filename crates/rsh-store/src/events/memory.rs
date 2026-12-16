@@ -157,8 +157,7 @@ fn eval(f: &RFilter, s: &Stored) -> bool {
         RFilter::Contains { col, needle, ci } => match value(s, *col, &mut tmp) {
             FlatValue::String(h) => {
                 if *ci {
-                    h.to_ascii_lowercase()
-                        .contains(&needle.to_ascii_lowercase())
+                    h.to_lowercase().contains(&needle.to_lowercase())
                 } else {
                     h.contains(needle.as_str())
                 }

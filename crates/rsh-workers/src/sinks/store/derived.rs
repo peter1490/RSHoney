@@ -23,12 +23,16 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use rsh_core::ids::{Id, kind as core};
+use rsh_core::{ExposureClass, Severity};
 use rsh_store::StoreError;
 use rsh_store::state::model::{
     Actor, ActorLink, Alert, AlertStatus, Campaign, CampaignStatus, Feed, Honeytoken, Indicator,
     ObjectKind, ObjectRecord, Tlp, TokenState, TokenTrip, kind as model,
 };
-use rsh_store::state::{Cond, Entity, ListQuery, SqlValue, StateStore, StateStoreExt, Versioned};
+use rsh_store::state::{
+    AlertDetails, Cond, Entity, FindingRow, ListQuery, SessionRow, SourceLinkRow, SqlValue,
+    StateStore, StateStoreExt, Versioned, VisitRow,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -262,6 +266,10 @@ impl StoreDerivedSink {
                 Projection::Campaign(s) => self.campaign(s).await,
                 Projection::ActorLink(s) => self.link(s).await,
                 Projection::Object(s) => self.object(s).await,
+                Projection::Session(r) => self.session_row(r).await,
+                Projection::Visit(r) => self.visit_row(r).await,
+                Projection::Finding(r) => self.finding_row(r).await,
+                Projection::SourceLink(l) => self.link_row(l).await,
             };
             match res {
                 Ok(RowOutcome::Written) => {
@@ -302,7 +310,409 @@ impl StoreDerivedSink {
         &self.cfg.actor
     }
 
+    /// The `alerts` row, then its `alert_details` row, then the severity of its sessions.
     async fn alert(&self, s: &AlertSpec) -> Result<RowOutcome, StoreError> {
+        let first_seen = micros(s.first_seen);
+        let Some(id) =
+            derived_id::<core::Alert>(first_seen.unix_millis(), &format!("alert:{}", s.alert_id))
+        else {
+            return Ok(RowOutcome::Skipped);
+        };
+        let row = self.alert_row(s).await?;
+        let details = self.alert_details(id, s).await?;
+        self.session_severities(s).await?;
+        Ok(match (row, details) {
+            (RowOutcome::Unchanged, RowOutcome::Unchanged) => RowOutcome::Unchanged,
+            (RowOutcome::Skipped, _) => RowOutcome::Skipped,
+            _ => RowOutcome::Written,
+        })
+    }
+
+    /// The `alert_details` row: the pipeline's fields merged in, the analysts' triage kept.
+    async fn alert_details(
+        &self,
+        id: Id<core::Alert>,
+        s: &AlertSpec,
+    ) -> Result<RowOutcome, StoreError> {
+        let first_seen = micros(s.first_seen);
+        let last_seen = micros(s.last_seen);
+        // Decoy and its exposure class (W3) from the first session's row, when written.
+        let mut decoy: Option<(Option<String>, Option<ExposureClass>)> = None;
+        for sid in s.sessions.iter().take(4) {
+            if let Ok(sid) = sid.parse::<Id<core::Session>>()
+                && let Some(r) = self.state.get::<SessionRow>(sid).await?
+            {
+                decoy = Some((r.record.decoy_id, r.record.exposure));
+                break;
+            }
+        }
+        let (decoy_id, decoy_exposure) = decoy.unwrap_or((None, None));
+        let source_ip = s.source_ip.map(|n| n.addr());
+        // The actor as the console knows it: the `actors` row the cluster maps to.
+        let actor_id = match &s.actor {
+            Some(a) => self.actor_of(a).await?.map(|i| i.to_string()),
+            None => None,
+        };
+        for _ in 0..ROW_ATTEMPTS {
+            match self.state.get::<AlertDetails>(id).await? {
+                None => {
+                    let row = AlertDetails {
+                        id,
+                        rule: s.rule.clone(),
+                        title: s.title.clone(),
+                        severity: s.severity,
+                        status: if s.closed { "closed" } else { "open" }.into(),
+                        raised_at: first_seen,
+                        last_seen,
+                        occurrences: s.occurrences,
+                        sessions: s.sessions.clone(),
+                        decoy_id: decoy_id.clone(),
+                        decoys: decoy_id.iter().cloned().collect(),
+                        source_ip,
+                        sources: s.sources.clone(),
+                        actor_id: actor_id.clone(),
+                        actors: s.actors.clone(),
+                        reasons: s.reasons.clone(),
+                        dedup_key: s.dedup_key.clone(),
+                        summary: s.summary.clone(),
+                        decoy_exposure,
+                        exposure_correlation: None,
+                        assignee: None,
+                        acknowledged_by: None,
+                        acknowledged_at: None,
+                        closed_by: s.closed.then(|| self.actor_name().to_owned()),
+                        closed_at: s.closed.then_some(last_seen),
+                        close_reason: None,
+                        close_comment: None,
+                        case_id: None,
+                        suppressed_by: None,
+                    };
+                    match self.state.create(self.actor_name(), &row).await {
+                        Ok(_) => return Ok(RowOutcome::Written),
+                        Err(StoreError::Constraint(m)) => {
+                            if self.state.get::<AlertDetails>(id).await?.is_none() {
+                                return Err(StoreError::Constraint(m));
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Some(cur) => {
+                    let c = &cur.record;
+                    let newer = last_seen > c.last_seen || s.occurrences > c.occurrences;
+                    let mut n = c.clone();
+                    n.raised_at = n.raised_at.min(first_seen);
+                    n.last_seen = n.last_seen.max(last_seen);
+                    n.occurrences = n.occurrences.max(s.occurrences);
+                    if newer {
+                        n.title = s.title.clone();
+                        n.summary = s.summary.clone().or(n.summary);
+                        n.severity = s.severity;
+                        if !s.reasons.is_empty() {
+                            n.reasons = s.reasons.clone();
+                        }
+                    }
+                    n.sessions = merge_list(&n.sessions, &s.sessions, super::mapping::MAX_LISTED);
+                    n.sources = merge_list(&n.sources, &s.sources, super::mapping::MAX_LISTED);
+                    n.actors = merge_list(&n.actors, &s.actors, super::mapping::MAX_LISTED);
+                    n.source_ip = n.source_ip.or(source_ip);
+                    n.actor_id = n.actor_id.or_else(|| actor_id.clone());
+                    n.dedup_key = n.dedup_key.or_else(|| s.dedup_key.clone());
+                    if n.decoy_id.is_none() {
+                        n.decoy_id = decoy_id.clone();
+                        n.decoys = decoy_id.iter().cloned().collect();
+                    }
+                    n.decoy_exposure = n.decoy_exposure.or(decoy_exposure);
+                    // The engine closing an alert closes it; nothing the pipeline sends reopens
+                    // one an analyst closed, or undoes an acknowledgement or an assignment.
+                    if s.closed && n.status != "closed" {
+                        n.status = "closed".into();
+                        n.closed_by = Some(self.actor_name().to_owned());
+                        n.closed_at = Some(last_seen);
+                    }
+                    if &n == c {
+                        return Ok(RowOutcome::Unchanged);
+                    }
+                    match self
+                        .state
+                        .update(self.actor_name(), &n, cur.meta.revision)
+                        .await
+                    {
+                        Ok(_) => return Ok(RowOutcome::Written),
+                        Err(StoreError::Conflict { .. }) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        Err(contention("alert_details"))
+    }
+
+    /// Raises the severity of an alert's sessions: the session rows already written, and a
+    /// document the session row reads when it is written later.
+    async fn session_severities(&self, s: &AlertSpec) -> Result<(), StoreError> {
+        for sid in s.sessions.iter().take(MAX_SEVERITY_SESSIONS) {
+            let Ok(id) = sid.parse::<Id<core::Session>>() else {
+                continue;
+            };
+            self.docs
+                .put(
+                    DocKind::SessionSeverity,
+                    &format!("session-severity:{id}"),
+                    &format!("session-severity:{id}:{}", s.severity.as_str()),
+                    DocMode::Versioned(severity_rank(s.severity)),
+                    json!({ "severity": s.severity.as_str() }),
+                )
+                .await?;
+            for _ in 0..ROW_ATTEMPTS {
+                let Some(cur) = self.state.get::<SessionRow>(id).await? else {
+                    break;
+                };
+                if max_severity(cur.record.severity, Some(s.severity)) == cur.record.severity {
+                    break;
+                }
+                let mut n = cur.record.clone();
+                n.severity = Some(s.severity);
+                match self
+                    .state
+                    .update(self.actor_name(), &n, cur.meta.revision)
+                    .await
+                {
+                    Ok(_) => break,
+                    Err(StoreError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The severity recorded for a session by its alerts.
+    async fn recorded_severity(
+        &self,
+        id: Id<core::Session>,
+    ) -> Result<Option<Severity>, StoreError> {
+        let doc = self
+            .docs
+            .get(DocKind::SessionSeverity, &format!("session-severity:{id}"))
+            .await?;
+        Ok(doc
+            .and_then(|d| d.record)
+            .and_then(|r| r.get("severity").and_then(Value::as_str).map(str::to_owned))
+            .and_then(|s| s.parse::<Severity>().ok()))
+    }
+
+    /// A `sessions` row: later summary versions replace earlier ones; the alert severity, the
+    /// resolved actor and the capture are kept.
+    async fn session_row(&self, r: &SessionRow) -> Result<RowOutcome, StoreError> {
+        let recorded = self.recorded_severity(r.id).await?;
+        let actor_id = match &r.actor_ref {
+            Some(a) => self.actor_of(a).await?,
+            None => None,
+        };
+        // The cluster's membership, when the summary names no actor.
+        let actor_id = match actor_id {
+            Some(a) => Some(a),
+            None => self.session_actor(r.id).await?,
+        };
+        for _ in 0..ROW_ATTEMPTS {
+            match self.state.get::<SessionRow>(r.id).await? {
+                None => {
+                    let mut n = r.clone();
+                    n.severity = max_severity(n.severity, recorded);
+                    n.actor_id = n.actor_id.or(actor_id);
+                    match self.state.create(self.actor_name(), &n).await {
+                        Ok(_) => return Ok(RowOutcome::Written),
+                        Err(StoreError::Constraint(m)) => {
+                            if self.state.get::<SessionRow>(r.id).await?.is_none() {
+                                return Err(StoreError::Constraint(m));
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Some(cur) => {
+                    let c = &cur.record;
+                    let mut n = if c.version > r.version {
+                        c.clone()
+                    } else {
+                        r.clone()
+                    };
+                    n.severity = max_severity(max_severity(c.severity, r.severity), recorded);
+                    n.actor_id = n.actor_id.or(actor_id).or(c.actor_id);
+                    n.capture_sha256 = n.capture_sha256.or_else(|| c.capture_sha256.clone());
+                    n.sensor_id = n.sensor_id.or_else(|| c.sensor_id.clone());
+                    if &n == c {
+                        return Ok(RowOutcome::Unchanged);
+                    }
+                    match self
+                        .state
+                        .update(self.actor_name(), &n, cur.meta.revision)
+                        .await
+                    {
+                        Ok(_) => return Ok(RowOutcome::Written),
+                        Err(StoreError::Conflict { .. }) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        Err(contention("sessions"))
+    }
+
+    /// The actor the cluster made `session` a member of, from its `actor_links` row.
+    async fn session_actor(
+        &self,
+        session: Id<core::Session>,
+    ) -> Result<Option<Id<core::Actor>>, StoreError> {
+        let query = ListQuery {
+            descending: true,
+            ..ListQuery::new(1)
+                .when(Cond::Eq(
+                    "target_kind".into(),
+                    SqlValue::Text("session".into()),
+                ))
+                .when(Cond::Eq(
+                    "target".into(),
+                    SqlValue::Text(session.to_string()),
+                ))
+                .when(Cond::Eq("relation".into(), SqlValue::Text("member".into())))
+        };
+        Ok(self
+            .state
+            .list::<ActorLink>(&query)
+            .await?
+            .items
+            .first()
+            .map(|l| l.record.actor_id))
+    }
+
+    /// Names `actor` on the summary row of `session` (the latest membership wins). A session
+    /// without a row yet takes it from the link when its row is written.
+    async fn attribute_session(
+        &self,
+        session: &str,
+        actor: Id<core::Actor>,
+    ) -> Result<(), StoreError> {
+        let Ok(id) = session.parse::<Id<core::Session>>() else {
+            return Ok(());
+        };
+        for _ in 0..ROW_ATTEMPTS {
+            let Some(cur) = self.state.get::<SessionRow>(id).await? else {
+                return Ok(());
+            };
+            if cur.record.actor_id == Some(actor) {
+                return Ok(());
+            }
+            let mut n = cur.record.clone();
+            n.actor_id = Some(actor);
+            match self
+                .state
+                .update(self.actor_name(), &n, cur.meta.revision)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(StoreError::Conflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(contention("sessions"))
+    }
+
+    /// A `visits` row: later versions replace earlier ones.
+    async fn visit_row(&self, r: &VisitRow) -> Result<RowOutcome, StoreError> {
+        for _ in 0..ROW_ATTEMPTS {
+            match self.state.get::<VisitRow>(r.id).await? {
+                None => match self.state.create(self.actor_name(), r).await {
+                    Ok(_) => return Ok(RowOutcome::Written),
+                    Err(StoreError::Constraint(m)) => {
+                        if self.state.get::<VisitRow>(r.id).await?.is_none() {
+                            return Err(StoreError::Constraint(m));
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
+                Some(cur) => {
+                    if cur.record.version >= r.version {
+                        return Ok(RowOutcome::Unchanged);
+                    }
+                    match self
+                        .state
+                        .update(self.actor_name(), r, cur.meta.revision)
+                        .await
+                    {
+                        Ok(_) => return Ok(RowOutcome::Written),
+                        Err(StoreError::Conflict { .. }) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        Err(contention("visits"))
+    }
+
+    /// A `findings` row, written once.
+    async fn finding_row(&self, r: &FindingRow) -> Result<RowOutcome, StoreError> {
+        if self.state.get::<FindingRow>(r.id).await?.is_some() {
+            return Ok(RowOutcome::Unchanged);
+        }
+        match self.state.create(self.actor_name(), r).await {
+            Ok(_) => Ok(RowOutcome::Written),
+            Err(StoreError::Constraint(m)) => {
+                if self.state.get::<FindingRow>(r.id).await?.is_some() {
+                    Ok(RowOutcome::Unchanged)
+                } else {
+                    Err(StoreError::Constraint(m))
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A `source_links` row: strength and evidence follow the latest record.
+    async fn link_row(&self, l: &crate::records::LinkRecord) -> Result<RowOutcome, StoreError> {
+        let Some(r) = super::rows::link_row(l, self.state.now()) else {
+            return Ok(RowOutcome::Skipped);
+        };
+        for _ in 0..ROW_ATTEMPTS {
+            match self.state.get::<SourceLinkRow>(r.id).await? {
+                None => match self.state.create(self.actor_name(), &r).await {
+                    Ok(_) => return Ok(RowOutcome::Written),
+                    Err(StoreError::Constraint(m)) => {
+                        if self.state.get::<SourceLinkRow>(r.id).await?.is_none() {
+                            return Err(StoreError::Constraint(m));
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
+                Some(cur) => {
+                    let c = &cur.record;
+                    if c.strength == r.strength && c.evidence == r.evidence {
+                        return Ok(RowOutcome::Unchanged);
+                    }
+                    let mut n = r.clone();
+                    n.evidence = merge_list(&r.evidence, &c.evidence, super::mapping::MAX_LISTED);
+                    match self
+                        .state
+                        .update(self.actor_name(), &n, cur.meta.revision)
+                        .await
+                    {
+                        Ok(_) => return Ok(RowOutcome::Written),
+                        Err(StoreError::Conflict { .. }) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        Err(contention("source_links"))
+    }
+
+    /// The `alerts` row.
+    async fn alert_row(&self, s: &AlertSpec) -> Result<RowOutcome, StoreError> {
         let first_seen = micros(s.first_seen);
         let last_seen = micros(s.last_seen);
         let Some(id) =
@@ -772,7 +1182,12 @@ impl StoreDerivedSink {
             evidence: json!({ "records": [s.evidence], "first_seen": at }),
         };
         match self.state.create(self.actor_name(), &row).await {
-            Ok(_) => Ok(RowOutcome::Written),
+            Ok(_) => {
+                if s.target_kind == "session" && s.relation == "member" {
+                    self.attribute_session(&s.target, actor).await?;
+                }
+                Ok(RowOutcome::Written)
+            }
             Err(StoreError::Constraint(m)) => {
                 if self.state.list::<ActorLink>(&query).await?.items.is_empty() {
                     Err(StoreError::Constraint(m))
@@ -875,11 +1290,52 @@ impl StoreDerivedSink {
     }
 }
 
+/// Sessions of one alert whose severity is raised.
+const MAX_SEVERITY_SESSIONS: usize = 16;
+
+/// Rank of a severity (1 informational … 5 critical).
+fn severity_rank(s: Severity) -> u64 {
+    match s {
+        Severity::Informational => 1,
+        Severity::Low => 2,
+        Severity::Medium => 3,
+        Severity::High => 4,
+        Severity::Critical => 5,
+    }
+}
+
+/// The higher of two optional severities.
+fn max_severity(a: Option<Severity>, b: Option<Severity>) -> Option<Severity> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if severity_rank(y) > severity_rank(x) {
+            y
+        } else {
+            x
+        }),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
 fn contention(table: &str) -> StoreError {
     StoreError::Unavailable(format!("{table}: row kept changing"))
 }
 
 /// `a` then the entries of `b` not in `a`, at most [`MAX_TAGS`].
+/// `a` then the elements of `b` it lacks, at most `max`.
+fn merge_list(a: &[String], b: &[String], max: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(a.len().min(max));
+    for t in a.iter().chain(b) {
+        if out.len() >= max {
+            break;
+        }
+        if !out.contains(t) {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
 fn merge_tags(a: &[String], b: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(a.len().min(MAX_TAGS));
     for t in a.iter().chain(b) {

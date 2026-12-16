@@ -65,6 +65,13 @@ pub struct LiveEvent {
     pub session: SessionSummary,
 }
 
+/// `event: expired` — the last event of a stream: the caller's credential expired.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct StreamExpired {
+    /// Why the stream ended: `credential_expired`.
+    pub reason: &'static str,
+}
+
 /// `event: lagged` — events dropped because this subscriber read too slowly.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct Lagged {
@@ -204,8 +211,9 @@ pub fn register(r: &mut Registrar) {
         .summary("Live sessions (server-sent events)")
         .describe(
             "`text/event-stream`. Events: `session` (a `LiveEvent`), `lagged` (a `Lagged`: \
-                 events dropped because the client read too slowly). Comments keep the \
-                 connection alive. The stream ends when the credential expires.",
+                 events dropped because the client read too slowly), and `expired` (a \
+                 `StreamExpired`), the last event, when the credential expires. Comments keep \
+                 the connection alive. `x-rsh-stream-events` gives each event's data schema.",
         )
         .query::<LiveParams>()
         .ok_media(
@@ -215,6 +223,9 @@ pub fn register(r: &mut Registrar) {
             "The stream.",
         )
         .error(ErrorCode::InvalidFilter)
+        .event::<LiveEvent>("session")
+        .event::<Lagged>("lagged")
+        .event::<StreamExpired>("expired")
         .stream(),
         stream,
     );
@@ -272,7 +283,11 @@ fn events(
             let next = tokio::select! {
                 v = sub.rx.recv() => v,
                 () = expiry => {
-                    let _ = yielder.send(SseEvent::default().event("expired").data("{}")).await;
+                    let data = serde_json::to_string(&StreamExpired {
+                        reason: "credential_expired",
+                    })
+                    .unwrap_or_default();
+                    let _ = yielder.send(SseEvent::default().event("expired").data(data)).await;
                     return;
                 }
                 () = yielder.0.closed() => return,

@@ -28,7 +28,7 @@ use rsh_api::modules::exploits::novelty::{MemoryNovelty, NoveltyQueue};
 use rsh_api::modules::exploits::stats::{ExploitStats, MemoryExploitStats};
 use rsh_api::modules::overview::ports::{
     ActivityFigures, ActivityStats, DecoyHealth, FidelityLevel, FidelityStatus, MemorySignals,
-    PlatformSignals, PlatformStatus, Signal, SignalKind,
+    PlatformSignals, PlatformStatus, SessionActivity, Signal, SignalKind,
 };
 use rsh_api::modules::sessions::model::{MemorySessionStore, SessionStore, record_from_events};
 use rsh_api::store::StoreError;
@@ -147,6 +147,7 @@ async fn setup(mode: Mode) -> T {
         sessions.clone(),
         signals.clone(),
     );
+    let s2 = sessions.clone();
     let h = Harness::build(relaxed(), move |b| {
         let b = b
             .with_port::<dyn ClusterPort>(c)
@@ -158,9 +159,14 @@ async fn setup(mode: Mode) -> T {
             Mode::StatsDown => b.with_port::<dyn ExploitStats>(Arc::new(DownStats)),
             _ => b.with_port::<dyn ExploitStats>(stats),
         };
+        // The aggregates follow this test's own sessions (on the store backend the default is
+        // the state store's aggregates, exercised by the pipeline proof).
         match mode {
             Mode::ActivityDown => b.with_port::<dyn ActivityStats>(Arc::new(DownActivity)),
-            _ => b,
+            _ => b.with_port::<dyn ActivityStats>(Arc::new(SessionActivity::new(
+                s2 as Arc<dyn SessionStore>,
+                100_000,
+            ))),
         }
     })
     .await;

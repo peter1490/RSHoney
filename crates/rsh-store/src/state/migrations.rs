@@ -47,6 +47,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "entities",
         sql: include_str!("sql/0002_entities.sql"),
     },
+    Migration {
+        version: 3,
+        name: "pipeline",
+        sql: include_str!("sql/0003_pipeline.sql"),
+    },
 ];
 
 /// The schema version this build expects: the last migration, with a checksum over all of
@@ -87,6 +92,17 @@ pub fn render_init_files() -> Vec<(String, String)> {
             (name, contents)
         })
         .collect()
+}
+
+/// The pipeline tables of migration 3 as generated from their specifications
+/// ([`super::pipeline::tables`]).
+pub fn pipeline_tables_ddl() -> String {
+    let mut s = String::new();
+    for t in super::pipeline::tables() {
+        s.push_str(&t.ddl());
+        s.push('\n');
+    }
+    s
 }
 
 /// The entity-table section of migration 2 as generated from the table specifications
@@ -143,6 +159,28 @@ mod tests {
                 t.name
             );
         }
+    }
+
+    #[test]
+    fn migration_three_matches_the_pipeline_tables() {
+        let sql = MIGRATIONS[2].sql;
+        for t in super::super::pipeline::tables() {
+            let ddl = t.ddl();
+            assert!(
+                sql.contains(&ddl),
+                "migration 0003 does not contain the DDL generated for {}:\n{ddl}\n\
+                 (a released migration must not change: add a new one)",
+                t.name
+            );
+        }
+    }
+
+    /// Drafts the pipeline-table DDL: `cargo test --lib draft_pipeline_ddl -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore]
+    fn draft_pipeline_ddl() {
+        println!("{}", pipeline_tables_ddl());
     }
 
     /// Drafts the entity-table DDL for a new migration:

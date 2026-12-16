@@ -16,6 +16,7 @@ pub mod backend;
 pub mod config;
 pub mod contract;
 pub mod deploy;
+pub mod dev;
 pub mod error;
 pub mod etag;
 pub mod http;

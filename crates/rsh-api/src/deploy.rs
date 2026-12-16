@@ -25,6 +25,10 @@
 //!
 //! [dev]
 //! memory_stores = false         # true: rsh-store's in-memory doubles (development only)
+//! development = false           # true: a development deployment on real stores
+//! api_key_file = "/home/me/.config/rshoney/dev-api-key"  # development only (see `crate::dev`)
+//! api_key_roles = ["admin"]
+//! api_key_lifetime_days = 7
 //! ```
 //!
 //! Without a `[stores]` section or any store variable the binary refuses to start, unless the
@@ -157,11 +161,52 @@ pub struct SecretFiles {
 }
 
 /// `[dev]`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DevSection {
     /// Run on `rsh-store`'s in-memory doubles: nothing persists. Refused unless set.
     pub memory_stores: bool,
+    /// A development deployment on real stores (`RSH_API_DEV`): allows the development
+    /// conveniences of [`crate::dev`]. Never set in production.
+    pub development: bool,
+    /// Mint a development API key at start-up and write its token here, owner-only
+    /// (`RSH_API_DEV_API_KEY_FILE`, `--dev-api-key-file`). Refused unless `memory_stores` or
+    /// `development` is set.
+    pub api_key_file: Option<PathBuf>,
+    /// Roles of the development key.
+    pub api_key_roles: Vec<String>,
+    /// Lifetime of the development key, days (capped by the API key maximum lifetime).
+    pub api_key_lifetime_days: u32,
+}
+
+impl Default for DevSection {
+    fn default() -> Self {
+        Self {
+            memory_stores: false,
+            development: false,
+            api_key_file: None,
+            api_key_roles: vec!["admin".into()],
+            api_key_lifetime_days: 7,
+        }
+    }
+}
+
+impl DevSection {
+    /// Whether this is a development deployment (in-memory stores or the development flag).
+    pub fn is_development(&self) -> bool {
+        self.memory_stores || self.development
+    }
+
+    /// The development key to mint at start-up, if one is asked for.
+    pub fn dev_key(&self) -> Option<crate::dev::DevKey> {
+        self.api_key_file.as_ref().map(|p| crate::dev::DevKey {
+            path: p.clone(),
+            roles: self.api_key_roles.clone(),
+            lifetime: std::time::Duration::from_secs(
+                u64::from(self.api_key_lifetime_days).saturating_mul(86_400),
+            ),
+        })
+    }
 }
 
 /// `[limits]`: bounds of the store adapters.
@@ -292,6 +337,8 @@ pub const ENV_VARS: &[&str] = &[
     "RSH_OIDC_GROUPS_CLAIM",
     "RSH_OIDC_ROLE_MAP",
     "RSH_API_DEV_MEMORY_STORES",
+    "RSH_API_DEV",
+    "RSH_API_DEV_API_KEY_FILE",
     "RSH_CLICKHOUSE_URL",
     "RSH_CLICKHOUSE_DATABASE",
     "RSH_CLICKHOUSE_USER",
@@ -402,6 +449,13 @@ impl DeployConfig {
         }
         if let Some(v) = get("RSH_API_DEV_MEMORY_STORES") {
             self.dev.memory_stores = flag("RSH_API_DEV_MEMORY_STORES", v)?;
+        }
+        if let Some(v) = get("RSH_API_DEV") {
+            self.dev.development = flag("RSH_API_DEV", v)?;
+        }
+        if let Some(v) = get("RSH_API_DEV_API_KEY_FILE") {
+            let v = v.trim();
+            self.dev.api_key_file = (!v.is_empty()).then(|| PathBuf::from(v));
         }
         for (k, field) in [
             ("RSH_DATABASE_URL_FILE", 0),
@@ -550,6 +604,21 @@ impl DeployConfig {
                     "required (approver and reference) when enabled",
                 )
             })?;
+        }
+        if self.dev.api_key_file.is_some() {
+            if !self.dev.is_development() {
+                return Err(invalid(
+                    "dev.api_key_file",
+                    "a development API key only in development: set dev.memory_stores or \
+                     dev.development (RSH_API_DEV=1)",
+                ));
+            }
+            if self.dev.api_key_roles.is_empty() {
+                return Err(invalid("dev.api_key_roles", "at least one role"));
+            }
+            if self.dev.api_key_lifetime_days == 0 {
+                return Err(invalid("dev.api_key_lifetime_days", "at least 1"));
+            }
         }
         match (&self.stores, self.dev.memory_stores) {
             (Some(_), true) => Err(invalid(
@@ -819,6 +888,32 @@ mod tests {
         c.apply_env(&vars(&[("RSH_DATABASE_URL", "postgres://x@db/rsh")]))
             .unwrap();
         assert!(c.validate().is_err(), "both at once is refused");
+    }
+
+    #[test]
+    fn development_key_only_in_development() {
+        let mut c = DeployConfig::default();
+        c.apply_env(&vars(&[
+            ("RSH_DATABASE_URL", "postgres://x@db/rsh"),
+            ("RSH_API_DEV_API_KEY_FILE", "/tmp/rsh-dev-key"),
+        ]))
+        .unwrap();
+        let e = c.validate().unwrap_err().to_string();
+        assert!(e.contains("dev.api_key_file"), "{e}");
+        // The development flag on real stores, or the in-memory doubles, allow it.
+        c.apply_env(&vars(&[("RSH_API_DEV", "1")])).unwrap();
+        let _ = c
+            .validate()
+            .map_err(|e| assert!(!e.to_string().contains("dev."), "{e}"));
+        let mut m = DeployConfig::default();
+        m.dev.memory_stores = true;
+        m.dev.api_key_file = Some("/tmp/rsh-dev-key".into());
+        m.validate().unwrap();
+        assert!(m.dev.dev_key().is_some());
+        m.dev.api_key_roles.clear();
+        assert!(m.validate().is_err());
+        // Nothing asked, nothing minted.
+        assert!(DeployConfig::default().dev.dev_key().is_none());
     }
 
     #[test]

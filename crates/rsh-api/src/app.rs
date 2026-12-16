@@ -750,7 +750,15 @@ impl Ctx {
         raw_query: Option<&str>,
     ) -> Result<ListRequest<E>, ApiError> {
         let spec = self.req.op.list.ok_or_else(ApiError::internal)?;
-        ListRequest::parse(raw_query, self.req.op.id, &spec, &self.config().list)
+        let req = ListRequest::parse(raw_query, self.req.op.id, &spec, &self.config().list)?;
+        if !self.req.op.export && req.format != crate::list::ExportFormat::Json {
+            return Err(ApiError::invalid_param(
+                crate::error::Location::Query,
+                "format",
+                "this operation answers JSON pages only (no export)",
+            ));
+        }
+        Ok(req)
     }
 }
 

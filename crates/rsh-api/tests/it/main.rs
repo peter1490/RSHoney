@@ -17,6 +17,7 @@ mod auth;
 mod common;
 mod contract;
 mod detection;
+mod dev_key;
 mod fleet;
 mod limits;
 mod matrix;
@@ -36,6 +37,7 @@ mod mod_reports;
 mod mod_sessions;
 mod mod_sharing;
 mod mod_world;
+mod pipeline;
 mod props;
 mod sessions;
 mod smoke;
@@ -50,6 +52,8 @@ mod store {
     mod common;
     #[path = "../detection.rs"]
     mod detection;
+    #[path = "../dev_key.rs"]
+    mod dev_key;
     #[path = "../fleet.rs"]
     mod fleet;
     #[path = "../limits.rs"]
@@ -94,5 +98,5 @@ mod store {
     mod smoke;
 
     mod adapters;
-    mod docker;
+    pub(crate) mod docker;
 }

@@ -108,6 +108,9 @@ doc_kinds! {
     ClusterActor => "cluster_actor",
     /// Pipeline checkpoints (state backend `store`).
     Checkpoint => "checkpoint",
+    /// Highest alert severity of a session (`session-severity:<id>`, version = rank), so a
+    /// `sessions` row written after its alerts still gets it.
+    SessionSeverity => "session_severity",
     /// Side state of a stage (shared baselines).
     StageState => "stage_state",
     /// Publications confirmed delivered (publish stage ledger).

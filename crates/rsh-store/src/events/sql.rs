@@ -163,13 +163,16 @@ pub(crate) fn filter_expr(b: &mut Builder, f: &RFilter) -> String {
         RFilter::IsNull(c) => format!("isNull({})", col(*c)),
         RFilter::NotNull(c) => format!("isNotNull({})", col(*c)),
         RFilter::Contains { col: c, needle, ci } => {
-            let p = b.string(needle);
-            let f = if *ci {
-                "positionCaseInsensitive"
+            if *ci {
+                // Unicode full lower-casing on both sides: the needle by Rust's
+                // `str::to_lowercase` (as the in-memory double), the column by `lowerUTF8`
+                // (ICU full case mapping, final sigma included, in ClickHouse 26).
+                let p = b.string(&needle.to_lowercase());
+                guard(*c, format!("position(lowerUTF8({}), {p}) > 0", col(*c)))
             } else {
-                "position"
-            };
-            guard(*c, format!("{f}({}, {p}) > 0", col(*c)))
+                let p = b.string(needle);
+                guard(*c, format!("position({}, {p}) > 0", col(*c)))
+            }
         }
         RFilter::Prefix(c, prefix) => {
             let p = b.string(prefix);

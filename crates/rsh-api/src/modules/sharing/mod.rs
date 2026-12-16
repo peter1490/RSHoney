@@ -570,6 +570,7 @@ async fn create_feed(ctx: Ctx, ApiJson(body): ApiJson<NewFeed>) -> Result<Respon
         approval,
         created_by: ctx.principal().id.clone(),
         created_at: ctx.now(),
+        tlp: body.tlp,
     };
     let key = feed.id.to_string();
     let mut ev = AuditEvent::object("feed", &key).after(&feed);
@@ -844,6 +845,7 @@ async fn create_disclosure(
         delivery: DeliveryState::NotSent,
         delivery_detail: None,
         approval,
+        tlp: body.tlp,
     };
     let key = id.to_string();
     ctx.audit_write(

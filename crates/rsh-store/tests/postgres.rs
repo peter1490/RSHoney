@@ -195,7 +195,8 @@ async fn init_files(c: &Container) -> R<()> {
 async fn migrations_twice(port: u16) -> R<()> {
     let cfg = config(port, "rsh");
     let first = migrate(&cfg).await.map_err(err("migrate 1"))?;
-    if first.applied != vec![1, 2] {
+    let all: Vec<i64> = migrations::MIGRATIONS.iter().map(|m| m.version).collect();
+    if first.applied != all {
         return Err(format!("first run applied {:?}", first.applied));
     }
     let second = migrate(&cfg).await.map_err(err("migrate 2"))?;
@@ -253,9 +254,14 @@ async fn conformance_suite(port: u16) -> R<()> {
         .map_err(err("connect"))?;
     let clock_env = env.clone();
     let clock = move |d| clock_env.advance(d);
-    let r = conformance::state::run(&store, env.as_ref(), &clock)
+    let mut r = conformance::state::run(&store, env.as_ref(), &clock)
         .await
         .map_err(|e| e.to_string());
+    if r.is_ok() {
+        r = conformance::query::run(&store, env.as_ref())
+            .await
+            .map_err(|e| format!("sorted queries: {e}"));
+    }
     store.close().await;
     r
 }

@@ -152,6 +152,14 @@ pub struct OperationSpec {
     pub errors: BTreeSet<ErrorCode>,
     /// Requires `If-Match`.
     pub if_match: bool,
+    /// Lists: whether `format=csv|jsonl` exports are offered (default yes).
+    pub export: bool,
+    /// Whether `not_found` is declared for an operation with path parameters (default yes;
+    /// off for operations that answer an empty result instead).
+    pub not_found: bool,
+    /// Streams: the named events and the schema of each one's data
+    /// (`x-rsh-stream-events`).
+    pub events: Vec<(&'static str, SchemaFn)>,
     /// Long-lived response (server-sent events): no request timeout, no concurrency slot.
     pub stream: bool,
 }
@@ -186,6 +194,9 @@ impl Op {
             responses: Vec::new(),
             errors: BTreeSet::new(),
             if_match: false,
+            export: true,
+            not_found: true,
+            events: Vec::new(),
             stream: false,
         })
     }
@@ -407,6 +418,29 @@ impl Op {
         self.0.errors.insert(ErrorCode::TooManyStreams);
         self
     }
+    /// A list without exports: no `format` parameter, JSON pages only (`format=csv|jsonl`
+    /// are refused).
+    pub fn no_export(mut self) -> Self {
+        self.0.export = false;
+        if self.0.list.is_some()
+            && let Some(r) = self.0.responses.iter_mut().find(|r| r.status == 200)
+        {
+            r.description = "A page of results.";
+            r.content.retain(|(media, _)| *media == JSON);
+            r.headers.clear();
+        }
+        self
+    }
+    /// A server-sent event named `name` whose data is a `T` (streams).
+    pub fn event<T: JsonSchema>(mut self, name: &'static str) -> Self {
+        self.0.events.push((name, schema_of::<T>));
+        self
+    }
+    /// Path parameters that never answer `not_found` (an unknown value gives an empty result).
+    pub fn no_not_found(mut self) -> Self {
+        self.0.not_found = false;
+        self
+    }
     /// Contract only: answers 501.
     pub fn not_implemented(mut self) -> Self {
         self.0.implemented = false;
@@ -442,7 +476,7 @@ impl Op {
         if s.audit != AuditPolicy::None {
             always.push(ErrorCode::AuditMissing);
         }
-        if s.params.iter().any(|p| p.location == ParamIn::Path) {
+        if s.not_found && s.params.iter().any(|p| p.location == ParamIn::Path) {
             always.push(ErrorCode::NotFound);
         }
         if !s.implemented {

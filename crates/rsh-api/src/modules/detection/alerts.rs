@@ -106,6 +106,15 @@ pub struct Alert {
     /// Suppression or mute rule that matched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suppressed_by: Option<SuppressionId>,
+    /// Exposure class of the decoy that raised it, as the pipeline computed it (W3).
+    /// Read-only: set by the pipeline, kept through every analyst change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoy_exposure: Option<rsh_core::vocab::ExposureClass>,
+    /// Exposure correlation (W1): the organisation's own assets affected by what the alert is
+    /// about (products, versions, owners), as the pipeline computed it; open shape, bounded by
+    /// the writer. Read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_correlation: Option<serde_json::Value>,
 }
 
 /// An alert as served.

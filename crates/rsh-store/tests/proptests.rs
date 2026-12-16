@@ -164,4 +164,93 @@ proptest! {
             Ok(())
         })?;
     }
+
+    /// Sorted queries and aggregates: arbitrary needles, patterns, column names, ranks and
+    /// cursor values give an answer or an error, never a panic, and pages stay bounded.
+    #[test]
+    fn sorted_queries_with_arbitrary_strings(s in any::<String>(), t in any::<String>(), limit in 0u32..50) {
+        use rsh_store::state::{
+            RowAggregate, RowCursor, RowFilter, RowQuery, RowSort, SessionRow, SortOrder, StateStore,
+            TextOp,
+        };
+        let env: Arc<dyn Env> = Arc::new(TestEnv::default());
+        let store = MemoryStateStore::new(env.clone());
+        rt().block_on(async {
+            let row = SessionRow {
+                id: rsh_core::ids::Id::generate(env.as_ref()),
+                version: 1,
+                closed: false,
+                close_reason: None,
+                started_at: rsh_core::Timestamp::now(env.as_ref()),
+                last_seen: rsh_core::Timestamp::now(env.as_ref()),
+                duration_ms: 0,
+                decoy_id: Some(t.replace('\0', "")),
+                sensor_id: None,
+                persona: None,
+                profile: Some(s.replace('\0', "")),
+                exposure: None,
+                source_ip: None,
+                source_port: None,
+                asn: None,
+                as_org: None,
+                country: None,
+                destination_ip: None,
+                destination_port: None,
+                transport: None,
+                protocol: None,
+                protocols: vec![],
+                event_count: 0,
+                transaction_count: 0,
+                credential_count: 0,
+                credentials_accepted: 0,
+                file_count: 0,
+                command_count: 0,
+                token_trip_count: 0,
+                response_sources: vec![],
+                stage: None,
+                outcome: "probe".into(),
+                vulns: vec![],
+                techniques: vec![],
+                tool: None,
+                source_class: None,
+                actor_ref: None,
+                actor_id: None,
+                severity: None,
+                novelty_max: None,
+                ja3: None,
+                ja4: None,
+                hassh: None,
+                user_agent: None,
+                usernames: vec![s.replace('\0', "")],
+                paths: vec![],
+                file_digests: vec![],
+                honey_credential_used: false,
+                capture_sha256: None,
+                detail: serde_json::json!({}),
+            };
+            let _ = store.create("system:test", &row).await;
+            let table = <SessionRow as rsh_store::state::Entity>::TABLE;
+            for op in [TextOp::Equals, TextOp::Contains, TextOp::Prefix, TextOp::Glob] {
+                for column in ["profile", "usernames", s.as_str()] {
+                    let mut q = RowQuery::new(limit);
+                    q.filter = RowFilter::text(column, op, t.clone());
+                    q.sort = vec![
+                        RowSort { column: "profile".into(), descending: true, order: SortOrder::CaseInsensitive },
+                        RowSort { column: "decoy_id".into(), descending: false, order: SortOrder::Ranked(vec![s.clone(), t.clone()]) },
+                    ];
+                    q.after = Some(RowCursor {
+                        values: vec![SqlValue::Text(s.clone()), SqlValue::Text(t.clone())],
+                        id: uuid::Uuid::nil(),
+                    });
+                    if let Ok(page) = store.query_rows(table, &q).await {
+                        prop_assert!(page.rows.len() <= limit as usize);
+                    }
+                    let _ = store
+                        .aggregate_rows(table, &q.filter, false, &RowAggregate::Top { column: column.into(), limit: limit.max(1) })
+                        .await;
+                }
+            }
+            Ok(())
+        })?;
+    }
 }

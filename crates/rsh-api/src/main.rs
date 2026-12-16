@@ -12,6 +12,9 @@
 //!   buckets, then exit;
 //! * `--dev-memory-stores`: serve on `rsh-store`'s in-memory doubles (nothing persists);
 //!   refused unless asked.
+//! * `--dev-api-key-file <path>`: development only (`--dev-memory-stores` or `RSH_API_DEV=1`):
+//!   mint an API key at start-up and write its token to `<path>`, owner-only
+//!   ([`rsh_api::dev`]).
 //!
 //! `/healthz` is liveness; `/readyz` reports the identity provider keys, the audit log and the
 //! `health()` of every store. SIGTERM or Ctrl-C stop accepting, then drain in-flight requests.
@@ -45,6 +48,10 @@ struct Args {
     /// Serve on in-memory stores: nothing persists (development only).
     #[arg(long)]
     dev_memory_stores: bool,
+    /// Development only: mint an API key at start-up and write its token to this file,
+    /// owner-only (refused unless `--dev-memory-stores` or `RSH_API_DEV=1`).
+    #[arg(long)]
+    dev_api_key_file: Option<PathBuf>,
     /// Address to listen on (overrides `RSH_API_LISTEN` and the file).
     #[arg(long)]
     listen: Option<std::net::SocketAddr>,
@@ -97,6 +104,9 @@ fn load(args: &Args) -> Result<DeployConfig, String> {
     }
     if args.dev_memory_stores {
         cfg.dev.memory_stores = true;
+    }
+    if let Some(p) = &args.dev_api_key_file {
+        cfg.dev.api_key_file = Some(p.clone());
     }
     cfg.resolve_secrets().map_err(|e| e.to_string())?;
     cfg.validate().map_err(|e| e.to_string())?;
@@ -258,12 +268,35 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
         ),
     }
     let app = builder.build().map_err(|e| e.0)?;
+    if let Some(key) = cfg.dev.dev_key() {
+        let id = rsh_api::dev::mint_dev_key(&app, cfg.dev.is_development(), &key)
+            .await
+            .map_err(|e| e.to_string())?;
+        // The identifier and the file, never the token.
+        tracing::warn!(key = %id, file = %key.path.display(), "development API key written (owner-only)");
+    }
+    // The live feed follows the events store (stopped when the server returns).
+    let tail = app
+        .port::<dyn rsh_api::modules::sessions::model::SessionStore>()
+        .map(|sessions| {
+            Arc::new(rsh_api::backend::live::LiveTail::new(
+                app.state().clone(),
+                backend.events().clone(),
+                sessions,
+                rsh_api::backend::live::TailLimits::default(),
+            ))
+        })
+        .map(|t| tokio::spawn(t.run(Duration::from_secs(1), std::future::pending())));
     let listener = tokio::net::TcpListener::bind(cfg.api.listen)
         .await
         .map_err(|e| format!("bind {}: {e}", cfg.api.listen))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     tracing::info!(listen = %local, "rsh-api listening");
-    rsh_api::server::serve(listener, app.router(), &config, shutdown_signal())
+    let served = rsh_api::server::serve(listener, app.router(), &config, shutdown_signal())
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    if let Some(t) = tail {
+        t.abort();
+    }
+    served
 }

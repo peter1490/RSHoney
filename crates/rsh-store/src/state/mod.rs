@@ -14,6 +14,8 @@ pub mod memory;
 pub mod migrations;
 pub mod model;
 pub mod pg;
+pub mod pipeline;
+pub mod query;
 pub mod table;
 pub mod value;
 
@@ -25,5 +27,10 @@ pub use audit::{AuditInput, AuditRecord, AuditVerification};
 pub use entity::{Entity, Versioned};
 pub use memory::MemoryStateStore;
 pub use pg::{MigrationReport, PgStateStore, migrate};
+pub use pipeline::{AlertDetails, FindingRow, SessionRow, SourceLinkRow, VisitRow};
+pub use query::{
+    AggregateValue, RowAggregate, RowCursor, RowFilter, RowQuery, RowSort, SortOrder, SortedPage,
+    TextOp,
+};
 pub use table::{HistoryEntry, HistoryOp, Meta, StoredRow, TableSpec};
 pub use value::{Doc, SqlType, SqlValue};

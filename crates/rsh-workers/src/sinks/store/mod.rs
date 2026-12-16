@@ -26,6 +26,7 @@ mod docs;
 mod events;
 pub mod ids;
 pub mod mapping;
+pub mod rows;
 
 use std::sync::Arc;
 

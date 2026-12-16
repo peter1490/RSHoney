@@ -13,12 +13,21 @@
 //! * [`objects`] — the object catalogue on the `objects` table.
 //! * [`StoreBackend::install`] injects all of them into an [`ApiBuilder`](crate::ApiBuilder).
 
+pub mod actors;
+pub mod alerts;
+pub mod artifacts;
 pub mod audit;
+pub mod credentials;
 pub mod docs;
 pub mod install;
+pub mod live;
 pub mod objects;
+pub mod overview;
 pub mod projections;
+pub(crate) mod rows;
 pub mod sessions;
+pub mod summaries;
+pub mod trips;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};

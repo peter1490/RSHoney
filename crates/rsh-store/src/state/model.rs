@@ -1103,9 +1103,17 @@ pub fn tables() -> Vec<&'static super::table::TableSpec> {
     ]
 }
 
+/// Every table: the entity tables of migration 0002 ([`tables`]) followed by those added
+/// later (the pipeline tables of migration 0003, [`super::pipeline::tables`]).
+pub fn all_tables() -> Vec<&'static super::table::TableSpec> {
+    let mut all = tables();
+    all.extend(super::pipeline::tables());
+    all
+}
+
 /// The table named `name`.
 pub fn table(name: &str) -> Option<&'static super::table::TableSpec> {
-    tables().into_iter().find(|t| t.name == name)
+    all_tables().into_iter().find(|t| t.name == name)
 }
 
 #[cfg(test)]

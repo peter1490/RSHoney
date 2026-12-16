@@ -27,7 +27,18 @@ pub const MODULE: ModuleInfo = ModuleInfo {
     status: ModuleStatus::Framework,
 };
 
-const DECIDERS: &[Permission] = &[Permission::ExposeDecoy, Permission::PolicyChange];
+/// Every permission an approval kind needs ([`ApprovalKind::permission`]): the routes let any
+/// of them through, and [`crate::authz::approvals::Approvals`] checks the kind's own.
+const DECIDERS: &[Permission] = &[
+    Permission::ExposeDecoy,
+    Permission::PolicyChange,
+    Permission::CleartextPasswords,
+    Permission::Download,
+    Permission::DeceptionManage,
+    Permission::FeedsPublish,
+    Permission::IntelWrite,
+    Permission::AdminManage,
+];
 
 /// A request as served.
 #[derive(Serialize, JsonSchema)]
@@ -105,8 +116,15 @@ pub fn register(r: &mut Registrar) {
             .describe(
                 "Validates the change against the object's current revision and files a pending \
                  request. People only (API keys cannot request). The permission depends on the \
-                 kind: `decoys.expose` for exposure and kill-switch release, `policy.change` for \
-                 egress and twin policy.",
+                 kind, and both persons must hold it: `decoys.expose` for `decoy.exposure` and \
+                 `killswitch.release`; `policy.change` for `decoy.egress_policy` and \
+                 `decoy.twin_policy`; `credentials.cleartext` for \
+                 `credentials.validity_check`; `evidence.download` for `artifact.sharing`; \
+                 `deception.manage` for `profile.gate_override`; `feeds.publish` for \
+                 `feed.external_publication`; `intel.write` for `intel.disclosure`; \
+                 `admin.manage` for `admin.sso_change`, `admin.retention_below_floor` and \
+                 `admin.audit_forwarding_off`. `x-rsh-access` lists them all; holding one \
+                 that is not the kind's own is refused with `forbidden`.",
             )
             .body::<NewApproval>()
             .body_example(json!({
@@ -240,4 +258,17 @@ async fn cancel(ctx: Ctx, ApiPath(id): ApiPath<ApprovalId>) -> Result<Response, 
 async fn execute(ctx: Ctx, ApiPath(id): ApiPath<ApprovalId>) -> Result<Response, ApiError> {
     let v = ctx.state.approvals().execute(&ctx, id).await?;
     Ok(respond(&ctx, StatusCode::OK, v))
+}
+
+#[cfg(test)]
+mod decider_tests {
+    use super::*;
+    use crate::authz::approvals::ApprovalKind;
+
+    #[test]
+    fn every_kind_reaches_its_handler() {
+        for k in ApprovalKind::ALL {
+            assert!(DECIDERS.contains(&k.permission()), "{}", k.as_str());
+        }
+    }
 }

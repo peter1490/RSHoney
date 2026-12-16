@@ -61,6 +61,12 @@ tower-http = { version = "0.7.1", features = ["cors", "catch-panic"] }
 jsonschema = { version = "0.66.1", default-features = false }
 oas3 = { version = "0.22.0", default-features = false }
 proptest = { workspace = true }
+# The end-to-end proof (tests/it/pipeline.rs) runs the workers pipeline in-process.
+# One direction only: rsh-api dev-depends on rsh-workers, never the reverse.
+rsh-workers = { path = "../rsh-workers" }
+rsh-credintel = { workspace = true }
+rsh-honeytoken = { workspace = true }
+rsh-bus = { workspace = true }
 
 [lints]
 workspace = true

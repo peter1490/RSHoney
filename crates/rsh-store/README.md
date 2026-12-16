@@ -31,12 +31,21 @@ trait EventStore { insert, search, aggregate, export, tail, rollup, delete,
 rsh_store::state::migrate(&cfg.postgres).await?;    // forward-only, checksummed, advisory-locked
 let state = PgStateStore::connect(&cfg.postgres, env.clone())?;   // SET ROLE rsh_app per connection
 trait StateStore { now, limits, apply(ChangeSet), get_row, list_rows, count_rows, history,
-                   audit_records, claim_outbox, ack_outbox, schema_version, health }
+                   audit_records, claim_outbox, ack_outbox, schema_version, health,
+                   query_rows(table, &RowQuery) -> SortedPage,          // sorted, keyset-paged
+                   aggregate_rows(table, &RowFilter, include_deleted, &RowAggregate) }
+// RowFilter (And/Or/Not/Cond/Text{Equals|Contains|Prefix|Glob, Unicode case folding}),
+// RowSort (Natural | CaseInsensitive | Ranked(values)), RowCursor, RowAggregate
+// (Count/CountDistinct/Min/Max/Top). Both have default bodies that refuse, so other
+// implementations of StateStore keep compiling.
 trait StateStoreExt { create, get, get_any, update(expected_revision), delete, restore,
                       list, list_all, verify_audit, append_audit }   // every write audited
 // 28 typed entities in state::model (Persona, Sensor, Decoy, DesiredStateDoc, Actor, Campaign,
 // Honeytoken, Alert, Case, CaseItem, Indicator, User, RoleGrant, ApiKey, Integration,
 // Approval, ObjectRecord, ErasureRequest, ...), Cond incl. Within(network) for addresses.
+// Pipeline tables (state::pipeline, migration 0003; model::all_tables() lists them with the
+// rest): SessionRow (sessions), VisitRow (visits), FindingRow (findings), SourceLinkRow
+// (source_links), AlertDetails (alert_details, same id as the alerts row, with history).
 
 // Objects (rsh-core ObjectStore + ObjectStoreExt)
 let captures = S3ObjectStore::new(&cfg.s3, ObjectKind::Capture, env.clone())?;
@@ -57,7 +66,7 @@ jobs.expire_credentials().await?; jobs.downsample(2).await?; jobs.expire_capture
 jobs.erase_source(request_id).await?; jobs.set_case_legal_hold(case_id, true).await?;
 
 // Conformance suites for other crates' doubles and backends
-conformance::{events, state, objects, actor_state}::run(...)
+conformance::{events, state, query, objects, actor_state}::run(...)
 ```
 
 Doubles: `MemoryEventStore`, `MemoryStateStore`, `MemoryObjects`, `MemoryCasActorStateStore`.
@@ -127,6 +136,36 @@ queue depth. Errors are classed as `Retryable` or `Permanent` (`StoreError::clas
 - **Transactional outbox.** Messages are written in the same transaction as the change and
   claimed with `FOR UPDATE SKIP LOCKED` under a lease.
 - **Timestamps** are truncated to microseconds in both backends, to match `timestamptz`.
+- **Pipeline tables (migration 0003).** The workers' store sink writes the session and visit
+  summaries, findings, source links and alert details there; the API lists them. They are
+  typed rows, not documents, so filters, sort and paging run in the database. They are not in
+  `model::tables()`, whose set is frozen with migration 0002 (a unit test checks it);
+  `model::all_tables()` and `model::table(name)` include them. A unit test checks migration
+  0003 against their specifications in the same way.
+- **Sorted queries.** `query_rows` takes a filter tree, up to 4 sort keys, a direction for the
+  final `id` tie-break, and a keyset cursor (`RowCursor`: one value per sort key plus the id).
+  Missing values sort last in both directions. Text sort keys compare by code point
+  (`COLLATE "C"`). `CaseInsensitive` sorts by the lower-cased text, then by the text itself.
+  `Ranked` sorts by position in a list, with unlisted values after the listed ones.
+  Addresses use PostgreSQL's `inet` order (IPv4 first). A text array sorts by its first
+  element.
+  - Text tests lower-case both sides with full Unicode case mapping: the needle with Rust's
+    `str::to_lowercase`, the column with `lower(… COLLATE pg_unicode_fast)`. That needs
+    PostgreSQL 18, where `pg_unicode_fast` applies the final-sigma rule as Rust does.
+  - Globs keep `%`, `_` and `\` literal.
+  - Every value is bound, and only column names from the table specification are spliced
+    in.
+  - Limits: 512 filter nodes, depth 40, 4 KiB text values, 64 ranks, 1000 top groups, and
+    `max_list_rows` per page.
+  - The double implements the same semantics, and `conformance::query` checks both
+    backends.
+- **API-owned configuration (decision).** Rules, routes, webhooks, cases, fleet objects and
+  settings that only `rsh-api` reads stay generic rows (`settings`, key `api/<collection>/<key>`,
+  bounded by each collection's declared capacity). An entity gets a typed table only when
+  another component reads it or a list must scale past what a bounded in-memory filter
+  handles. Today that is honeytokens (the workers' trip projection), feeds and published
+  indicators (the publish stage), alerts (`alerts` + `alert_details`), and the pipeline
+  tables above.
 
 ### Objects (S3)
 - **Client: `rusty-s3`** (BSD-2-Clause), which is sans-IO: it builds presigned SigV4 URLs
@@ -181,6 +220,8 @@ These are the interpretations, and they are assumptions:
   - Differential queries against the memory store (4000 events, every filter and
     aggregation).
   - Hostile strings in every filter position.
+  - Case-insensitive `Contains` with full Unicode folding (`lowerUTF8`, final sigma included),
+    the same as the double's `str::to_lowercase`.
   - Pagination stable under concurrent inserts.
   - Tail, export, delete.
   - The conformance suite.
@@ -191,6 +232,10 @@ These are the interpretations, and they are assumptions:
   - Migrations from empty, run twice.
   - Checksum-mismatch and unknown-version detection.
   - State and actor-state conformance.
+  - Sorted-query conformance, identical to the double: Unicode folding (É, final sigma),
+    literal glob metacharacters, quote, comment, separator and dollar-quote sequences as
+    data, ranked, inet, array and case-insensitive orders, nulls last, every page size from 1
+    to 3, and aggregates.
   - Audit permissions (`rsh_app` gets 42501, the owner is blocked by the trigger).
   - Concurrent updates: one winner, nine `Conflict`.
   - Audit tamper detection.
@@ -220,7 +265,12 @@ test window is shorter than the merge interval).
 - Erasure cannot exempt held events that have no `event.id` (content key `h:…`) except
   through their session. The roll-up rows of addresses that appear only in roll-ups (their
   events already expired) are deleted only for single-address subjects.
-- Alert rows and history snapshots that mention an erased address are not rewritten.
+- Alert rows and history snapshots that mention an erased address are not rewritten. The same
+  is true of the pipeline tables (sessions, visits, findings, source links, alert details):
+  `erase_source` does not visit them yet.
+- The session summaries live in PostgreSQL, one row per session. That suits the console's
+  lists, but at hundreds of millions of sessions they belong in ClickHouse; the events
+  themselves already are.
 - Outbox sequence numbers can have gaps in PostgreSQL (rolled-back transactions). Consumers
   must not assume they are contiguous.
 - No `UploadPartCopy`, `ListObjectVersions` or version purge: deleting in a versioned bucket

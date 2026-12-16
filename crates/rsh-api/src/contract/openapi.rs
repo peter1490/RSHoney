@@ -152,6 +152,9 @@ fn operation(op: &OperationSpec, g: &mut SchemaGenerator) -> Value {
     }
     if op.list.is_some() {
         expand_query(to_value(inline_schema_of::<ListParams>(g)), &mut params);
+        if !op.export {
+            params.retain(|p| p["name"] != "format");
+        }
     }
     if let Some(q) = op.query {
         expand_query(to_value(q(g)), &mut params);
@@ -269,6 +272,14 @@ fn operation(op: &OperationSpec, g: &mut SchemaGenerator) -> Value {
     );
     let codes: Vec<&str> = op.errors.iter().map(|c| c.as_str()).collect();
     o.insert("x-rsh-error-codes".into(), json!(codes));
+    if !op.events.is_empty() {
+        let events: Map<String, Value> = op
+            .events
+            .iter()
+            .map(|(name, schema)| ((*name).to_owned(), to_value(schema(g))))
+            .collect();
+        o.insert("x-rsh-stream-events".into(), Value::Object(events));
+    }
     if op.list.is_some() {
         o.insert(
             "x-rsh-fields".into(),

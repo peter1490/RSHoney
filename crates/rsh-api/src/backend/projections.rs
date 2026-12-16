@@ -15,7 +15,8 @@
 use rsh_base::BoxFuture;
 use rsh_core::ids::Id;
 use rsh_store::state::model::{
-    ApiKey, Approval, ApprovalStatus as SApproval, NamedGrant, kind as sk,
+    ApiKey, Approval, ApprovalStatus as SApproval, Honeytoken as TokenRow, NamedGrant,
+    TokenState as STokenState, kind as sk,
 };
 use rsh_store::state::value::SqlValue;
 use rsh_store::state::{Cond, Entity, ListQuery as StateQuery, Op, TableSpec};
@@ -26,6 +27,7 @@ use super::docs::{Projection, Projector};
 use crate::auth::apikey::ApiKeyRecord;
 use crate::authz::approvals::{ApprovalRequest, ApprovalStatus};
 use crate::authz::grants::Grant;
+use crate::modules::honeytokens::model::{StoredHoneytoken, TokenState};
 
 type R<T> = Result<T, rsh_store::StoreError>;
 
@@ -222,6 +224,55 @@ impl Projection<ApprovalRequest> for ApprovalProjection {
             };
             ops.push(upsert(Approval::TABLE, existing, &record));
             Ok(ops)
+        })
+    }
+}
+
+/// `StoredHoneytoken` → `honeytokens`: the row the workers' trip rows reference and their
+/// enrich stage reads. `kind` is the descriptor, `fingerprint` the keyed hash of the value
+/// (never the value), `placement` the minter placement; no decoy reference (decoys are API
+/// records without a typed row). A token the pipeline marked `tripped` stays so until retired.
+pub struct HoneytokenProjection;
+
+impl Projection<StoredHoneytoken> for HoneytokenProjection {
+    fn ops<'a>(
+        &'a self,
+        p: &'a Projector<'a>,
+        key: &'a str,
+        value: Option<&'a StoredHoneytoken>,
+    ) -> BoxFuture<'a, R<Vec<Op>>> {
+        Box::pin(async move {
+            let Some(uuid) = uuid_of::<rsh_core::ids::kind::Honeytoken>(key) else {
+                return Ok(Vec::new());
+            };
+            let Some(v) = value else {
+                return delete_if_present(p, TokenRow::TABLE, uuid).await;
+            };
+            let existing = p.row(TokenRow::TABLE, uuid).await?;
+            let id = Id::from_uuid(uuid).map_err(integrity)?;
+            let tripped = existing
+                .as_ref()
+                .and_then(|r| TokenRow::from_row(id, r.values.clone()).ok())
+                .is_some_and(|r| r.state == STokenState::Tripped);
+            let state = match v.token.state {
+                TokenState::Retired => STokenState::Retired,
+                TokenState::Active if tripped => STokenState::Tripped,
+                TokenState::Active => STokenState::Planted,
+            };
+            let record = TokenRow {
+                id,
+                kind: clean_text(&v.token.descriptor, 128),
+                label: clean_text(&v.token.name, 256),
+                decoy_id: None,
+                placement: Some(format!("minter:{}", v.token.minter_placement)),
+                fingerprint: clean_text(&v.token.value_hash, 256),
+                state,
+            };
+            let revision = existing
+                .as_ref()
+                .filter(|r| r.meta.deleted_at.is_none())
+                .map(|r| r.meta.revision);
+            Ok(vec![upsert(TokenRow::TABLE, revision, &record)])
         })
     }
 }

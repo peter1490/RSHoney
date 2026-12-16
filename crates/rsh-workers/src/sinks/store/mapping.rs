@@ -119,6 +119,16 @@ pub struct AlertSpec {
     pub last_seen: Timestamp,
     /// Firings folded in.
     pub occurrences: i64,
+    /// Sessions (bounded).
+    pub sessions: Vec<String>,
+    /// Source addresses (bounded).
+    pub sources: Vec<String>,
+    /// Actors, cluster identifiers (bounded).
+    pub actors: Vec<String>,
+    /// Reasons (bounded).
+    pub reasons: Vec<String>,
+    /// Deduplication key.
+    pub dedup_key: Option<String>,
 }
 
 /// A `published_indicators` row.
@@ -232,6 +242,14 @@ pub enum Projection {
     ActorLink(LinkSpec),
     /// `objects`.
     Object(ObjectSpec),
+    /// `sessions` (pipeline table).
+    Session(Box<rsh_store::state::SessionRow>),
+    /// `visits` (pipeline table).
+    Visit(Box<rsh_store::state::VisitRow>),
+    /// `findings` (pipeline table).
+    Finding(Box<rsh_store::state::FindingRow>),
+    /// `source_links` (pipeline table; the writer stamps the time).
+    SourceLink(Box<crate::records::LinkRecord>),
 }
 
 impl Projection {
@@ -245,6 +263,10 @@ impl Projection {
             Projection::Campaign(_) => "campaigns",
             Projection::ActorLink(_) => "actor_links",
             Projection::Object(_) => "objects",
+            Projection::Session(_) => "sessions",
+            Projection::Visit(_) => "visits",
+            Projection::Finding(_) => "findings",
+            Projection::SourceLink(_) => "source_links",
         }
     }
 }
@@ -300,29 +322,49 @@ pub fn projections(d: &Derived) -> Vec<Projection> {
                 None => Vec::new(),
             }
         }
-        DerivedRecord::Finding(f) if f.stage == "cluster" => cluster(f, &d.key),
-        DerivedRecord::Finding(f) if f.stage == "malware" && f.kind == "malware_analysis" => {
-            malware(f).into_iter().map(Projection::Object).collect()
+        DerivedRecord::Finding(f) => {
+            let mut out: Vec<Projection> = if f.stage == "cluster" {
+                cluster(f, &d.key)
+            } else if f.stage == "malware" && f.kind == "malware_analysis" {
+                malware(f).into_iter().map(Projection::Object).collect()
+            } else {
+                Vec::new()
+            };
+            out.extend(
+                super::rows::finding_row(f, &d.key).map(|r| Projection::Finding(Box::new(r))),
+            );
+            out
         }
+        DerivedRecord::Visit(v) => super::rows::visit_row(v)
+            .map(|r| Projection::Visit(Box::new(r)))
+            .into_iter()
+            .collect(),
+        DerivedRecord::Link(l) => vec![Projection::SourceLink(Box::new(l.clone()))],
         DerivedRecord::Session(s) => {
             let sm = &s.summary;
             let source_ip = sm.source.ip.as_deref().and_then(host_net);
             let session_id = ident(&sm.session_id);
-            sm.files
-                .iter()
-                .filter_map(|f| f.sha256.as_deref().and_then(sha256_of))
-                .take(MAX_LISTED)
-                .map(|sha256| {
-                    Projection::Object(ObjectSpec {
-                        sha256,
-                        size: None,
-                        session_id: session_id.clone(),
-                        source_ip,
-                        severity: None,
-                        flagged: false,
-                    })
-                })
-                .collect()
+            let mut out: Vec<Projection> = super::rows::session_row(s)
+                .map(|r| Projection::Session(Box::new(r)))
+                .into_iter()
+                .collect();
+            out.extend(
+                sm.files
+                    .iter()
+                    .filter_map(|f| f.sha256.as_deref().and_then(sha256_of))
+                    .take(MAX_LISTED)
+                    .map(|sha256| {
+                        Projection::Object(ObjectSpec {
+                            sha256,
+                            size: None,
+                            session_id: session_id.clone(),
+                            source_ip,
+                            severity: None,
+                            flagged: false,
+                        })
+                    }),
+            );
+            out
         }
         _ => Vec::new(),
     }
@@ -348,6 +390,31 @@ fn alert(a: &crate::records::AlertRecord) -> Option<AlertSpec> {
         first_seen,
         last_seen,
         occurrences: i64::try_from(a.count.max(1)).unwrap_or(i64::MAX),
+        sessions: a
+            .sessions
+            .iter()
+            .filter_map(|s| ident(s))
+            .take(MAX_LISTED)
+            .collect(),
+        sources: a
+            .sources
+            .iter()
+            .filter_map(|s| host_net(s).map(|n| n.addr().to_string()))
+            .take(MAX_LISTED)
+            .collect(),
+        actors: a
+            .actors
+            .iter()
+            .filter_map(|s| ident(s))
+            .take(MAX_LISTED)
+            .collect(),
+        reasons: a
+            .reasons
+            .iter()
+            .take(MAX_LISTED)
+            .map(|r| bounded(r, MAX_TEXT))
+            .collect(),
+        dedup_key: Some(bounded(&a.dedup_key, MAX_TEXT)).filter(|k| !k.is_empty()),
     })
 }
 
@@ -650,7 +717,8 @@ mod tests {
                 "cause": {"by": "evidence"}}),
         };
         let p = projections(&Derived::stored("k", DerivedRecord::Finding(f)));
-        assert_eq!(p.len(), 3);
+        assert_eq!(p.len(), 4);
+        assert!(matches!(&p[3], Projection::Finding(r) if r.record_key == "k"));
         assert!(matches!(&p[0], Projection::Actor(a) if a.cluster == "act_000001"));
         assert!(
             matches!(&p[1], Projection::ActorLink(l) if l.target_kind == "source" && l.target == "203.0.113.5")

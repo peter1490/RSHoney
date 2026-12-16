@@ -33,20 +33,64 @@ use super::adapters::{Ev, QUERIES, event_of, ids, query, rows};
 /// Images by digest only (the same content as the tags pinned in `deploy/dev/compose.yaml`:
 /// postgres 18.7-alpine, rustfs 1.0.7, clickhouse-server 26.8.65.19-alpine), so a local copy
 /// tagged differently is found.
-const POSTGRES_IMAGE: &str =
+pub(crate) const POSTGRES_IMAGE: &str =
     "postgres@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58";
-const RUSTFS_IMAGE: &str =
+pub(crate) const RUSTFS_IMAGE: &str =
     "rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c";
-const CLICKHOUSE_IMAGE: &str = "clickhouse/clickhouse-server@sha256:50ed04185e5da1dde9199083a0056475842a552b92e877752330858bc7b92600";
+pub(crate) const CLICKHOUSE_IMAGE: &str = "clickhouse/clickhouse-server@sha256:50ed04185e5da1dde9199083a0056475842a552b92e877752330858bc7b92600";
 
 const PASSWORD: &str = "rsh-api-test";
 const S3_ACCESS: &str = "rsh-api-access";
 const S3_SECRET: &str = "rsh-api-secret-key";
 
 /// A running container, removed on drop.
-struct Container {
-    name: String,
-    port: u16,
+pub(crate) struct Container {
+    pub(crate) name: String,
+    pub(crate) port: u16,
+}
+
+impl Container {
+    /// Runs `args` inside the container; stdout on success.
+    pub(crate) fn exec(&self, args: &[&str]) -> Option<String> {
+        let out = Command::new("docker")
+            .arg("exec")
+            .arg(&self.name)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+}
+
+/// Held by every test of this binary that starts containers: one stack at a time.
+pub(crate) fn stack_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Whether `image` is present locally (no message).
+pub(crate) fn present(image: &str) -> bool {
+    quiet(&["image", "inspect", image])
+}
+
+/// Whether Docker answers and `image` is present locally (tests never pull), with the reason
+/// on stderr when not.
+pub(crate) fn available(image: &str) -> bool {
+    if std::env::var_os("RSH_API_SKIP_DOCKER").is_some() {
+        eprintln!("skipping: RSH_API_SKIP_DOCKER is set");
+        return false;
+    }
+    if !quiet(&["info", "--format", "{{.ServerVersion}}"]) {
+        eprintln!("skipping: docker is not available");
+        return false;
+    }
+    if !quiet(&["image", "inspect", image]) {
+        eprintln!("skipping: image {image} is not present locally (tests do not pull)");
+        return false;
+    }
+    true
 }
 
 impl Drop for Container {
@@ -69,23 +113,26 @@ fn quiet(args: &[&str]) -> bool {
 }
 
 /// Starts `image` as `rsh-api-<suffix>-<pid>`, or `None` with the reason on stderr.
-fn start(
+pub(crate) fn start(
     suffix: &str,
     image: &str,
     env: &[(&str, &str)],
     extra: &[&str],
     port: u16,
 ) -> Option<Container> {
-    if std::env::var_os("RSH_API_SKIP_DOCKER").is_some() {
-        eprintln!("skipping: RSH_API_SKIP_DOCKER is set");
-        return None;
-    }
-    if !quiet(&["info", "--format", "{{.ServerVersion}}"]) {
-        eprintln!("skipping: docker is not available");
-        return None;
-    }
-    if !quiet(&["image", "inspect", image]) {
-        eprintln!("skipping: image {image} is not present locally (tests do not pull)");
+    start_with(suffix, image, env, extra, &[], port)
+}
+
+/// [`start`] with arguments after the image (the container's command).
+pub(crate) fn start_with(
+    suffix: &str,
+    image: &str,
+    env: &[(&str, &str)],
+    extra: &[&str],
+    cmd: &[&str],
+    port: u16,
+) -> Option<Container> {
+    if !available(image) {
         return None;
     }
     let name = format!("rsh-api-{suffix}-{}", std::process::id());
@@ -105,6 +152,7 @@ fn start(
     }
     args.extend(extra.iter().map(|s| (*s).to_owned()));
     args.push(image.into());
+    args.extend(cmd.iter().map(|s| (*s).to_owned()));
     let out = Command::new("docker").args(&args).output().ok()?;
     if !out.status.success() {
         eprintln!(
@@ -128,7 +176,7 @@ fn start(
     Some(c)
 }
 
-async fn wait_until<F, Fut>(timeout: Duration, mut check: F) -> bool
+pub(crate) async fn wait_until<F, Fut>(timeout: Duration, mut check: F) -> bool
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -143,7 +191,7 @@ where
     false
 }
 
-fn logs(c: &Container) -> String {
+pub(crate) fn logs(c: &Container) -> String {
     Command::new("docker")
         .args(["logs", "--tail", "40", &c.name])
         .output()
@@ -169,6 +217,7 @@ fn s3_config(port: u16) -> S3Config {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_and_rustfs() {
+    let _one = stack_lock().lock().await;
     let Some(pg) = start(
         "pg",
         POSTGRES_IMAGE,
@@ -366,6 +415,7 @@ async fn clickhouse_session_search() {
         eprintln!("skipping: set RSH_API_DOCKER_CLICKHOUSE=1 (ClickHouse needs about 1 GB)");
         return;
     }
+    let _one = stack_lock().lock().await;
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let dev = format!(
         "{root}/deploy/dev/clickhouse/config.d/rsh-dev.xml:/etc/clickhouse-server/config.d/rsh-dev.xml:ro"

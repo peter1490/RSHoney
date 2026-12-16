@@ -8,6 +8,7 @@ use rsh_core::{SessionId, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub use crate::modules::artifacts::model::Tlp;
 use crate::ids::{AllowEntryId, DisclosureId, FeedId, NoveltyCandidateId};
 use crate::list::FieldSet;
 use crate::macros::api_enum;
@@ -222,6 +223,9 @@ pub struct NewFeed {
     /// Why the feed is published outside the organisation (required for an external feed).
     #[serde(default)]
     pub reason: Option<String>,
+    /// TLP 2.0 marking of what the feed carries (optional; shown on the feed and its entries).
+    #[serde(default)]
+    pub tlp: Option<Tlp>,
 }
 
 fn internal() -> Audience {
@@ -271,6 +275,9 @@ pub struct Feed {
     pub created_by: String,
     /// Creation time.
     pub created_at: Timestamp,
+    /// TLP 2.0 marking, when the creator set one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tlp: Option<Tlp>,
 }
 
 impl Feed {
@@ -403,6 +410,9 @@ pub struct PublishedEntry {
     pub published_by: String,
     /// Last merge.
     pub updated_at: Timestamp,
+    /// TLP 2.0 marking, the feed's at publication (read-only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tlp: Option<Tlp>,
 }
 
 /// One accepted candidate.
@@ -623,6 +633,9 @@ pub struct NewDisclosure {
     /// Needs `deception.manage`.
     #[serde(default)]
     pub include_internals: bool,
+    /// TLP 2.0 marking of the disclosure (optional).
+    #[serde(default)]
+    pub tlp: Option<Tlp>,
 }
 
 /// One file of a package manifest (mirrors `rsh_publish::package::ManifestFile`).
@@ -696,6 +709,9 @@ pub struct Disclosure {
     pub delivery_detail: Option<String>,
     /// The two-person request.
     pub approval: TwoPerson,
+    /// TLP 2.0 marking, as requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tlp: Option<Tlp>,
 }
 
 impl Disclosure {

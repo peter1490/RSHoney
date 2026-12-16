@@ -22,6 +22,11 @@ use super::api::{
 };
 use super::audit::{self, AuditRecord};
 use super::migrations::{self, MIGRATION_LOCK_KEY, MIGRATIONS, MIGRATIONS_TABLE};
+use super::query::{
+    AggregateValue, KeyPart, QAggregate, QFilter, QOrder, QSort, RowAggregate, RowFilter, RowQuery,
+    SortedPage, TextOp, cursor_of, glob_to_like, key_parts, validate_aggregate, validate_filter,
+    validate_query,
+};
 use super::table::{HistoryEntry, HistoryOp, Meta, StoredRow, TableSpec, snapshot};
 use super::value::{SqlType, SqlValue, micros};
 use crate::config::{PostgresConfig, is_identifier};
@@ -223,38 +228,268 @@ fn where_clause(
         parts.push("deleted_at IS NULL".to_string());
     }
     for c in conds {
-        parts.push(match c {
-            RCond::Cmp(col, ty, op, v) => {
-                binds.push((v.clone(), *ty));
-                format!("{col} {} {}", op.sql(), p.next())
-            }
-            RCond::In(col, ty, vals) => {
-                let list: Vec<String> = vals
-                    .iter()
-                    .map(|v| {
-                        binds.push((v.clone(), *ty));
-                        p.next()
-                    })
-                    .collect();
-                format!("{col} IN ({})", list.join(", "))
-            }
-            RCond::IsNull(col) => format!("{col} IS NULL"),
-            RCond::NotNull(col) => format!("{col} IS NOT NULL"),
-            RCond::Contains(col, v) => {
-                binds.push((SqlValue::Text(v.clone()), SqlType::Text));
-                format!("{} = ANY({col})", p.next())
-            }
-            RCond::Within(col, net) => {
-                binds.push((SqlValue::Inet(*net), SqlType::Inet));
-                format!("{col} <<= {}", p.next())
-            }
-        });
+        parts.push(cond_sql(c, p, binds));
     }
     if parts.is_empty() {
         "TRUE".into()
     } else {
         parts.join(" AND ")
     }
+}
+
+/// One condition; every value bound.
+fn cond_sql(c: &RCond, p: &mut Params, binds: &mut Vec<(SqlValue, SqlType)>) -> String {
+    match c {
+        RCond::Cmp(col, ty, op, v) => {
+            binds.push((v.clone(), *ty));
+            format!("{col} {} {}", op.sql(), p.next())
+        }
+        RCond::In(col, ty, vals) => {
+            let list: Vec<String> = vals
+                .iter()
+                .map(|v| {
+                    binds.push((v.clone(), *ty));
+                    p.next()
+                })
+                .collect();
+            format!("{col} IN ({})", list.join(", "))
+        }
+        RCond::IsNull(col) => format!("{col} IS NULL"),
+        RCond::NotNull(col) => format!("{col} IS NOT NULL"),
+        RCond::Contains(col, v) => {
+            binds.push((SqlValue::Text(v.clone()), SqlType::Text));
+            format!("{} = ANY({col})", p.next())
+        }
+        RCond::Within(col, net) => {
+            binds.push((SqlValue::Inet(*net), SqlType::Inet));
+            format!("{col} <<= {}", p.next())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sorted queries and aggregates (`StateStore::query_rows`, `aggregate_rows`)
+//
+// Text tests lower-case the column with `lower(… COLLATE pg_unicode_fast)` (PostgreSQL 18's
+// built-in full Unicode case mapping, the mapping of Rust's `str::to_lowercase` used by the
+// double) and compare it with the needle the caller lower-cased; text sort keys compare
+// under `COLLATE "C"` (code-point order, the double's byte order). Atoms are wrapped in
+// `COALESCE(…, FALSE)` so that `NOT` over a missing value holds, as in the double.
+// ---------------------------------------------------------------------------------------------
+
+fn filter_sql(f: &QFilter, p: &mut Params, binds: &mut Vec<(SqlValue, SqlType)>) -> String {
+    match f {
+        QFilter::True => "TRUE".into(),
+        QFilter::And(v) if v.is_empty() => "TRUE".into(),
+        QFilter::Or(v) if v.is_empty() => "FALSE".into(),
+        QFilter::And(v) => {
+            let parts: Vec<String> = v.iter().map(|x| filter_sql(x, p, binds)).collect();
+            format!("({})", parts.join(" AND "))
+        }
+        QFilter::Or(v) => {
+            let parts: Vec<String> = v.iter().map(|x| filter_sql(x, p, binds)).collect();
+            format!("({})", parts.join(" OR "))
+        }
+        QFilter::Not(x) => format!("(NOT {})", filter_sql(x, p, binds)),
+        QFilter::Cond(c) => format!("COALESCE({}, FALSE)", cond_sql(c, p, binds)),
+        QFilter::Text {
+            col,
+            array,
+            op,
+            needle,
+        } => {
+            let elem = if *array {
+                "x.e".to_string()
+            } else {
+                format!("t.{col}")
+            };
+            let lowered = format!("lower(({elem}) COLLATE pg_unicode_fast)");
+            let value = if *op == TextOp::Glob {
+                glob_to_like(needle)
+            } else {
+                needle.clone()
+            };
+            binds.push((SqlValue::Text(value), SqlType::Text));
+            let n = p.next();
+            let test = match op {
+                TextOp::Equals => format!("{lowered} = {n}::text"),
+                TextOp::Contains => format!("strpos({lowered}, {n}::text) > 0"),
+                TextOp::Prefix => format!("starts_with({lowered}, {n}::text)"),
+                TextOp::Glob => format!("(({lowered}) COLLATE \"C\") LIKE {n}::text"),
+            };
+            if *array {
+                format!(
+                    "EXISTS (SELECT 1 FROM unnest(t.{col}) AS x(e) WHERE COALESCE({test}, FALSE))"
+                )
+            } else {
+                format!("COALESCE({test}, FALSE)")
+            }
+        }
+    }
+}
+
+/// The SQL expressions of a sort key's parts (one, or two for case-insensitive keys).
+fn sort_exprs(s: &QSort, p: &mut Params, binds: &mut Vec<(SqlValue, SqlType)>) -> Vec<String> {
+    let base = if s.ty == SqlType::TextArray {
+        format!("(t.{}[1])", s.col)
+    } else {
+        format!("t.{}", s.col)
+    };
+    let text = matches!(s.ty, SqlType::Text | SqlType::TextArray);
+    match &s.order {
+        QOrder::Natural if text => vec![format!("({base} COLLATE \"C\")")],
+        QOrder::Natural => vec![base],
+        QOrder::Ci => vec![
+            format!("(lower({base} COLLATE pg_unicode_fast) COLLATE \"C\")"),
+            format!("({base} COLLATE \"C\")"),
+        ],
+        QOrder::Ranked(values) => {
+            binds.push((SqlValue::TextArray(values.clone()), SqlType::TextArray));
+            let r = p.next();
+            let unlisted = i64::try_from(values.len())
+                .unwrap_or(i64::MAX - 1)
+                .saturating_add(1);
+            binds.push((SqlValue::BigInt(unlisted), SqlType::BigInt));
+            let u = p.next();
+            vec![format!(
+                "(CASE WHEN {base} IS NULL THEN NULL ELSE \
+                 COALESCE(array_position({r}::text[], {base})::bigint, {u}::bigint) END)"
+            )]
+        }
+    }
+}
+
+fn part_bind(k: KeyPart) -> (SqlValue, SqlType, &'static str) {
+    match k {
+        KeyPart::Text(t) => (SqlValue::Text(t), SqlType::Text, "text"),
+        KeyPart::Int(n) => (SqlValue::BigInt(n), SqlType::BigInt, "bigint"),
+        KeyPart::Float(f) => (SqlValue::Double(f), SqlType::Double, "double precision"),
+        KeyPart::Bool(b) => (SqlValue::Bool(b), SqlType::Bool, "boolean"),
+        KeyPart::Ts(t) => (SqlValue::Timestamp(t), SqlType::Timestamp, "timestamptz"),
+        KeyPart::Uuid(u) => (SqlValue::Uuid(u), SqlType::Uuid, "uuid"),
+        KeyPart::Inet(n) => (SqlValue::Inet(n), SqlType::Inet, "inet"),
+    }
+}
+
+/// `SELECT … WHERE … ORDER BY … LIMIT …` for a validated query, with its binds.
+fn sorted_select(
+    table: &TableSpec,
+    q: &super::query::Resolved,
+) -> (String, Vec<(SqlValue, SqlType)>) {
+    let mut p = Params(0);
+    let mut binds = Vec::new();
+    let mut wh = vec![filter_sql(&q.filter, &mut p, &mut binds)];
+    if !q.include_deleted {
+        wh.push("t.deleted_at IS NULL".into());
+    }
+    // Flattened parts: (expression, descending).
+    let mut parts: Vec<(String, bool)> = Vec::new();
+    for s in &q.sort {
+        for e in sort_exprs(s, &mut p, &mut binds) {
+            parts.push((e, s.desc));
+        }
+    }
+    if let Some((values, id)) = &q.after {
+        let mut cursor: Vec<Option<KeyPart>> = Vec::new();
+        for (s, v) in q.sort.iter().zip(values) {
+            cursor.extend(key_parts(s, v));
+        }
+        let mut alts = Vec::new();
+        let mut prefix: Vec<String> = Vec::new();
+        for ((e, desc), v) in parts.iter().zip(cursor) {
+            let (after, eq) = match v {
+                None => ("FALSE".to_string(), format!("{e} IS NULL")),
+                Some(k) => {
+                    let (val, ty, cast) = part_bind(k);
+                    binds.push((val, ty));
+                    let n = p.next();
+                    let op = if *desc { "<" } else { ">" };
+                    (
+                        format!("({e} IS NULL OR {e} {op} {n}::{cast})"),
+                        format!("{e} = {n}::{cast}"),
+                    )
+                }
+            };
+            let mut alt = prefix.clone();
+            alt.push(after);
+            alts.push(format!("({})", alt.join(" AND ")));
+            prefix.push(eq);
+        }
+        binds.push((SqlValue::Uuid(*id), SqlType::Uuid));
+        let n = p.next();
+        let op = if q.id_desc { "<" } else { ">" };
+        let mut last = prefix;
+        last.push(format!("t.id {op} {n}::uuid"));
+        alts.push(format!("({})", last.join(" AND ")));
+        wh.push(format!("({})", alts.join(" OR ")));
+    }
+    let mut order: Vec<String> = parts
+        .iter()
+        .map(|(e, desc)| format!("{e} {} NULLS LAST", if *desc { "DESC" } else { "ASC" }))
+        .collect();
+    order.push(format!("t.id {}", if q.id_desc { "DESC" } else { "ASC" }));
+    let sql = format!(
+        "SELECT {} FROM {} AS t WHERE {} ORDER BY {} LIMIT {}",
+        select_list(table),
+        table.name,
+        wh.join(" AND "),
+        order.join(", "),
+        u64::from(q.limit) + 1
+    );
+    (sql, binds)
+}
+
+/// The aggregate's SQL and binds, and the type of the value column (when there is one).
+fn aggregate_select(
+    table: &TableSpec,
+    filter: &QFilter,
+    include_deleted: bool,
+    a: &QAggregate,
+) -> (String, Vec<(SqlValue, SqlType)>) {
+    let mut p = Params(0);
+    let mut binds = Vec::new();
+    let mut wh = filter_sql(filter, &mut p, &mut binds);
+    if !include_deleted {
+        wh.push_str(" AND t.deleted_at IS NULL");
+    }
+    let from = format!("{} AS t WHERE {wh}", table.name);
+    let sql = match a {
+        QAggregate::Count => format!("SELECT count(*) FROM {from}"),
+        QAggregate::Distinct(col, SqlType::TextArray) => format!(
+            "SELECT count(DISTINCT x.e) FROM (SELECT t.{col} AS v FROM {from}) AS s, \
+             unnest(s.v) AS x(e)"
+        ),
+        QAggregate::Distinct(col, _) => format!("SELECT count(DISTINCT t.{col}) FROM {from}"),
+        QAggregate::Min(col, ty) | QAggregate::Max(col, ty) => {
+            let f = if matches!(a, QAggregate::Min(..)) {
+                "min"
+            } else {
+                "max"
+            };
+            if *ty == SqlType::Text {
+                format!("SELECT {f}(t.{col} COLLATE \"C\") FROM {from}")
+            } else {
+                format!("SELECT {f}(t.{col}) FROM {from}")
+            }
+        }
+        QAggregate::Top(col, SqlType::TextArray, limit) => format!(
+            "SELECT x.e, count(*) AS n FROM (SELECT t.{col} AS v FROM {from}) AS s, \
+             unnest(s.v) AS x(e) WHERE x.e IS NOT NULL \
+             GROUP BY x.e ORDER BY n DESC, x.e COLLATE \"C\" ASC LIMIT {limit}"
+        ),
+        QAggregate::Top(col, ty, limit) => {
+            let tie = if *ty == SqlType::Text {
+                format!("t.{col} COLLATE \"C\"")
+            } else {
+                format!("t.{col}")
+            };
+            format!(
+                "SELECT t.{col}, count(*) AS n FROM {from} AND t.{col} IS NOT NULL \
+                 GROUP BY t.{col} ORDER BY n DESC, {tie} ASC LIMIT {limit}"
+            )
+        }
+    };
+    (sql, binds)
 }
 
 /// Report of a migration run.
@@ -898,6 +1133,92 @@ impl StateStore for PgStateStore {
             let row = q.fetch_one(&self.pool).await.map_err(map_err)?;
             let n: i64 = row.try_get(0).map_err(map_err)?;
             Ok(u64::try_from(n).unwrap_or(0))
+        })
+    }
+
+    fn query_rows<'a>(
+        &'a self,
+        table: &'static TableSpec,
+        query: &'a RowQuery,
+    ) -> BoxFuture<'a, StoreResult<SortedPage>> {
+        Box::pin(async move {
+            let start = Instant::now();
+            let r = async {
+                let q = validate_query(table, query, &self.limits)?;
+                let (sql, binds) = sorted_select(table, &q);
+                let mut stmt = sqlx::query(AssertSqlSafe(sql));
+                for (v, ty) in &binds {
+                    stmt = bind(stmt, v, *ty);
+                }
+                let rows = stmt.fetch_all(&self.pool).await.map_err(map_err)?;
+                let mut out = rows
+                    .iter()
+                    .map(|r| decode_row(table, r))
+                    .collect::<StoreResult<Vec<_>>>()?;
+                let want = usize::try_from(q.limit).unwrap_or(usize::MAX);
+                let next = if out.len() > want {
+                    out.truncate(want);
+                    out.last().map(|r| cursor_of(table, r, &q.sort))
+                } else {
+                    None
+                };
+                self.observer
+                    .rows_read(Backend::Postgres, "query", out.len() as u64);
+                Ok(SortedPage { rows: out, next })
+            }
+            .await;
+            self.observe("query", start, &r);
+            r
+        })
+    }
+
+    fn aggregate_rows<'a>(
+        &'a self,
+        table: &'static TableSpec,
+        filter: &'a RowFilter,
+        include_deleted: bool,
+        aggregate: &'a RowAggregate,
+    ) -> BoxFuture<'a, StoreResult<AggregateValue>> {
+        Box::pin(async move {
+            let start = Instant::now();
+            let r = async {
+                let f = validate_filter(table, filter, &self.limits)?;
+                let a = validate_aggregate(table, aggregate)?;
+                let (sql, binds) = aggregate_select(table, &f, include_deleted, &a);
+                let mut stmt = sqlx::query(AssertSqlSafe(sql));
+                for (v, ty) in &binds {
+                    stmt = bind(stmt, v, *ty);
+                }
+                let count = |n: i64| u64::try_from(n).unwrap_or(0);
+                Ok(match a {
+                    QAggregate::Count | QAggregate::Distinct(..) => {
+                        let row = stmt.fetch_one(&self.pool).await.map_err(map_err)?;
+                        let n: i64 = row.try_get(0).map_err(map_err)?;
+                        AggregateValue::Count(count(n))
+                    }
+                    QAggregate::Min(_, ty) | QAggregate::Max(_, ty) => {
+                        let row = stmt.fetch_one(&self.pool).await.map_err(map_err)?;
+                        AggregateValue::Value(get_value(&row, 0, ty)?)
+                    }
+                    QAggregate::Top(_, ty, _) => {
+                        let elem = if ty == SqlType::TextArray {
+                            SqlType::Text
+                        } else {
+                            ty
+                        };
+                        let rows = stmt.fetch_all(&self.pool).await.map_err(map_err)?;
+                        let mut out = Vec::with_capacity(rows.len());
+                        for row in &rows {
+                            let n: i64 = row.try_get(1).map_err(map_err)?;
+                            out.push((get_value(row, 0, elem)?, count(n)));
+                        }
+                        AggregateValue::Top(out)
+                    }
+                })
+            }
+            .await;
+            self.observe("aggregate", start, &r);
+            r
         })
     }
 

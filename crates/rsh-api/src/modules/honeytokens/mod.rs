@@ -66,7 +66,11 @@ pub const MAX_GRAPH_NODES: usize = 1000;
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
     let env = r.env();
-    r.repository::<StoredHoneytoken>("stored_honeytoken", 100_000);
+    r.repository_with::<StoredHoneytoken>(
+        "stored_honeytoken",
+        100_000,
+        Some(Arc::new(crate::backend::projections::HoneytokenProjection)),
+    );
     r.repository::<Placement>("placement", 1_000_000);
     r.port(|| Arc::new(MemoryTripStore::default()) as Arc<dyn TripStore>);
     let menv = env.clone();

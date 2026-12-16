@@ -23,4 +23,5 @@ mod stage_cluster;
 mod stage_malware;
 mod stage_novelty;
 mod stage_publish;
+mod store_rows;
 mod store_sinks;

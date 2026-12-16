@@ -337,6 +337,7 @@ fn to_entry(
         published_at: now,
         published_by: by.to_owned(),
         updated_at: now,
+        tlp: None,
     };
     if let Some(cur) = current {
         entry.confidence = entry.confidence.max(cur.confidence);
@@ -394,7 +395,7 @@ impl PublicationEngine for MemoryPublicationEngine {
                 let (mut report, planned) = self.plan(feed, candidates, now).await?;
                 for p in &planned {
                     let skey = Self::storage_key(feed.id, &p.key);
-                    let entry = to_entry(
+                    let mut entry = to_entry(
                         feed.id,
                         &p.key,
                         &p.acc,
@@ -403,6 +404,7 @@ impl PublicationEngine for MemoryPublicationEngine {
                         now,
                         &self.policy,
                     );
+                    entry.tlp = feed.tlp;
                     let written = match &p.current {
                         Some((rev, _)) => self.entries.update(&skey, *rev, entry).await,
                         None => self.entries.insert(&skey, entry).await,

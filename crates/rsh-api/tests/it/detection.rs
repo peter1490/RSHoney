@@ -57,6 +57,8 @@ async fn raise(h: &Harness, title: &str, severity: Severity, ip: &str) -> String
         close_comment: None,
         case_id: None,
         suppressed_by: None,
+        decoy_exposure: None,
+        exposure_correlation: None,
     };
     let repo = h.app.port::<dyn Repository<Alert>>().unwrap();
     repo.insert(&id.to_string(), alert).await.unwrap();

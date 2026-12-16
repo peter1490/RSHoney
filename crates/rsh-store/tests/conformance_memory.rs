@@ -18,6 +18,15 @@ async fn state_double_conforms() {
 }
 
 #[tokio::test]
+async fn sorted_query_double_conforms() {
+    let env = Arc::new(TestEnv::default());
+    let store = MemoryStateStore::new(env.clone() as Arc<dyn Env>);
+    conformance::query::run(&store, env.as_ref())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[tokio::test]
 async fn object_double_conforms() {
     use bytes::Bytes;
     use rsh_core::Sha256Digest;

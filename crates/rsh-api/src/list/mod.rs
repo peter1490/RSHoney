@@ -247,7 +247,8 @@ pub struct ListParams {
     pub q: Option<String>,
     /// Sort: comma-separated field names, `-` for descending (`-started_at,source.ip`).
     pub sort: Option<String>,
-    /// Opaque cursor from `next_cursor`.
+    /// Opaque cursor from `next_cursor`, at most 2048 bytes.
+    #[schemars(length(max = MAX_CURSOR_BYTES))]
     pub cursor: Option<String>,
     /// Page size, 1–500 (default 50). Ignored by exports.
     #[schemars(range(min = 1, max = 500))]

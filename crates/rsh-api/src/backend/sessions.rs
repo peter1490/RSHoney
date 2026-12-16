@@ -109,11 +109,30 @@ fn free_text_column(pointer: &str) -> Option<&'static Column> {
 pub(crate) struct Translator<'a> {
     set: &'a FieldSet,
     limits: &'a QueryLimits,
+    columns: &'a HashMap<String, &'static Column>,
 }
 
 impl<'a> Translator<'a> {
+    /// For the session catalogue.
     pub(crate) fn new(set: &'a FieldSet, limits: &'a QueryLimits) -> Self {
-        Self { set, limits }
+        Self {
+            set,
+            limits,
+            columns: field_columns(),
+        }
+    }
+
+    /// For another catalogue: `columns` maps its field names to event columns.
+    pub(crate) fn with_columns(
+        set: &'a FieldSet,
+        limits: &'a QueryLimits,
+        columns: &'a HashMap<String, &'static Column>,
+    ) -> Self {
+        Self {
+            set,
+            limits,
+            columns,
+        }
     }
 
     /// The superset filter (`All` when nothing can be pushed down).
@@ -163,7 +182,7 @@ impl<'a> Translator<'a> {
                     let Some(def) = self.set.at(i) else {
                         return EvFilter::All;
                     };
-                    match field_columns().get(&def.name) {
+                    match self.columns.get(&def.name) {
                         Some(col) => self.predicate(col, &t.predicate),
                         None => EvFilter::All,
                     }
@@ -197,9 +216,10 @@ impl<'a> Translator<'a> {
         }
     }
 
-    /// Case folding in the events store is ASCII; a non-ASCII needle is not pushed down.
+    /// The events store folds case with full Unicode lower-casing (as the API does), so any
+    /// needle within the value bound is pushed down.
     fn pushable_text(&self, v: &str) -> bool {
-        !v.is_empty() && v.is_ascii() && v.len() <= self.limits.max_value_bytes
+        !v.is_empty() && v.len() <= self.limits.max_value_bytes
     }
 
     fn predicate(&self, col: &'static Column, p: &Predicate) -> EvFilter {
@@ -642,7 +662,7 @@ fn synthetic_transaction(row: &StoredEvent) -> Option<TransactionId> {
 
 /// Errors of a search: what the store refuses in a query derived from the request is the
 /// caller's to fix.
-fn query_error(e: rsh_store::StoreError) -> StoreError {
+pub(crate) fn query_error(e: rsh_store::StoreError) -> StoreError {
     match e {
         rsh_store::StoreError::Invalid(m) => StoreError::InvalidQuery(m),
         rsh_store::StoreError::LimitExceeded { what, limit } => {

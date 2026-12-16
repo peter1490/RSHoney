@@ -5,7 +5,10 @@
 //!
 //! Answers are compact and bounded: aggregates over at most [`MAX_SCAN`] sessions (newest
 //! first; `truncated` says when more matched), top lists of at most [`TOP`] entries, at most
-//! [`RECENT`] recent sessions. Secrets are never included.
+//! [`RECENT`] recent sessions, over at most [`MAX_RANGE_DAYS`] days (without `from`, the last
+//! [`MAX_RANGE_DAYS`] days before `to` or now). Secrets are never included. No bulk export:
+//! session search answers JSON pages only. Every call is audited (who asked what, over which
+//! range), so what an assistant read on someone's behalf can be traced.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -20,6 +23,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::app::{ApiPath, ApiQuery, Ctx, ListReq, Registrar};
+use crate::audit::AuditEvent;
 use crate::authz::{Access, Permission};
 use crate::contract::{ModuleInfo, ModuleStatus, Op};
 use crate::error::{ApiError, ErrorCode, Location};
@@ -43,6 +47,9 @@ pub const MAX_SCAN: usize = 10_000;
 pub const TOP: usize = 20;
 /// Most recent sessions returned.
 pub const RECENT: usize = 20;
+/// Longest time range of one call, days.
+pub const MAX_RANGE_DAYS: u64 = 90;
+const MAX_RANGE: std::time::Duration = std::time::Duration::from_secs(MAX_RANGE_DAYS * 86_400);
 const PAGE: usize = 500;
 
 const READ: Access = Access::Permission(Permission::Read);
@@ -187,48 +194,145 @@ pub struct Window {
     pub to: Option<Timestamp>,
 }
 
+/// The schema of a vulnerability identifier in a path (the handler checks the same rule).
+pub struct VulnId;
+
+impl JsonSchema for VulnId {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "VulnId".into()
+    }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9._:-]{1,64}$",
+            "description": "A vulnerability identifier: letters, digits, `-`, `_`, `.`, `:`.",
+            "examples": ["CVE-2024-3400"]
+        })
+    }
+}
+
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
     r.add(
         Op::get("/api/v1/assist/sessions", "assistSearchSessions", READ)
             .summary("Search sessions (compact rows)")
-            .describe("Same filter grammar and fields as `searchSessions`; compact rows.")
+            .describe(
+                "Same filter grammar and fields as `searchSessions`; compact rows, JSON pages \
+                 only (no export). The time range is at most 90 days; without `from` it is the \
+                 90 days before `to` (or now). Every call is audited.",
+            )
             .list::<AssistSession, NoParams>(ListSpec {
                 fields: session_fields,
                 default_sort: "-started_at",
-            }),
+            })
+            .no_export()
+            .audit_read(),
         search,
     );
     r.add(
         Op::get("/api/v1/assist/addresses/{ip}", "assistLookupAddress", READ)
             .summary("What an address did on the decoys")
+            .describe(RANGE_NOTE)
             .path_param::<IpAddr>("ip", "IPv4 or IPv6 address.")
             .query::<Window>()
             .error(ErrorCode::InvalidTimeRange)
-            .ok::<AddressReport>(200, "Aggregated activity and recent sessions."),
+            .ok::<AddressReport>(200, "Aggregated activity and recent sessions.")
+            .no_not_found()
+            .audit_read(),
         address,
     );
     r.add(
         Op::get("/api/v1/assist/exploits/{vuln}", "assistExploitActivity", READ)
             .summary("Exploit activity for a vulnerability")
-            .path_param::<String>("vuln", "Vulnerability identifier (`CVE-2024-3400`…), 1–64 characters.")
+            .describe(RANGE_NOTE)
+            .path_param::<VulnId>("vuln", "Vulnerability identifier (`CVE-2024-3400`…), 1–64 characters.")
             .query::<Window>()
             .error(ErrorCode::InvalidTimeRange)
-            .ok::<ExploitReport>(200, "Aggregated activity and recent sessions."),
+            .ok::<ExploitReport>(200, "Aggregated activity and recent sessions.")
+            .no_not_found()
+            .audit_read(),
         exploit,
     );
     r.add(
         Op::get("/api/v1/assist/actors/{id}", "assistGetActor", READ)
             .summary("An actor's activity")
+            .describe(RANGE_NOTE)
             .path_param::<ActorId>("id", "Actor identifier.")
             .query::<Window>()
             .error(ErrorCode::InvalidTimeRange)
-            .ok::<ActorReport>(200, "Aggregated activity and recent sessions."),
+            .ok::<ActorReport>(200, "Aggregated activity and recent sessions.")
+            .no_not_found()
+            .audit_read(),
         actor,
     );
 }
 
-async fn search(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {
+const RANGE_NOTE: &str = "The time range (`from`, `to`) is at most 90 days; without `from` it is \
+the 90 days before `to` (or now). An unknown value answers an empty activity, not `not_found`. \
+Every call is audited.";
+
+/// `from` and `to` of a raw query string (already validated by the list parser).
+fn raw_range(raw: Option<&str>) -> (Option<Timestamp>, Option<Timestamp>) {
+    let pairs: Vec<(String, String)> = raw
+        .and_then(|r| serde_urlencoded::from_str(r).ok())
+        .unwrap_or_default();
+    let get = |k: &str| {
+        pairs
+            .iter()
+            .find(|(n, _)| n == k)
+            .and_then(|(_, v)| Timestamp::parse(v).ok())
+    };
+    (get("from"), get("to"))
+}
+
+/// The enforced range: at most [`MAX_RANGE`]; without `from`, the [`MAX_RANGE`] before `to`
+/// or `now`.
+fn bounded(
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
+    now: Timestamp,
+) -> Result<(Timestamp, Option<Timestamp>), ApiError> {
+    let end = to.unwrap_or(now);
+    if let Some(f) = from {
+        if f >= end && to.is_some() {
+            return Err(
+                ApiError::new(ErrorCode::InvalidTimeRange).detail("`from` must be before `to`")
+            );
+        }
+        if end.duration_since(f).is_some_and(|d| d > MAX_RANGE) {
+            return Err(ApiError::new(ErrorCode::InvalidTimeRange)
+                .detail(format!("the time range is longer than {MAX_RANGE_DAYS} days")));
+        }
+        return Ok((f, to));
+    }
+    let start = end
+        .checked_sub(MAX_RANGE)
+        .unwrap_or_else(|| Timestamp::from_unix_seconds(0).unwrap_or(end));
+    Ok((start, to))
+}
+
+async fn search(
+    ctx: Ctx,
+    ListReq(mut req): ListReq,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> Result<Response, ApiError> {
+    let (from, to) = raw_range(raw.as_deref());
+    let (start, _) = bounded(from, to, ctx.now())?;
+    if from.is_none() {
+        req.query.filter = Filter::and_opt(
+            req.query.filter.take(),
+            term("started_at", Predicate::Date(Cmp::Ge, start)),
+        );
+    }
+    ctx.audit(AuditEvent::object("assist", "sessions").detail(serde_json::json!({
+        "filter": req.query.filter.is_some(),
+        "from": start,
+        "to": to,
+        "limit": req.query.limit,
+    })))
+    .await?;
     let store = ctx.port::<dyn SessionStore>()?;
     let source: Arc<dyn ListSource<AssistSession>> = Arc::new(
         move |q: ListQuery| -> BoxFuture<'static, Result<PageOut<AssistSession>, ApiError>> {
@@ -248,15 +352,27 @@ fn term(name: &str, predicate: Predicate) -> Option<Filter> {
     })
 }
 
-fn window_filter(w: Window) -> Result<Option<Filter>, ApiError> {
+fn window_filter(w: Window, now: Timestamp) -> Result<Option<Filter>, ApiError> {
     if let (Some(f), Some(t)) = (w.from, w.to)
         && f >= t
     {
         return Err(ApiError::new(ErrorCode::InvalidTimeRange).detail("`from` must be before `to`"));
     }
-    let from = w.from.and_then(|t| term("started_at", Predicate::Date(Cmp::Ge, t)));
-    let to = w.to.and_then(|t| term("started_at", Predicate::Date(Cmp::Lt, t)));
+    let (start, end) = bounded(w.from, w.to, now)?;
+    let from = term("started_at", Predicate::Date(Cmp::Ge, start));
+    let to = end.and_then(|t| term("started_at", Predicate::Date(Cmp::Lt, t)));
     Ok(Filter::and_opt(from, to))
+}
+
+/// Audits one call of a report operation before its answer is returned.
+async fn audit_report(ctx: &Ctx, what: &str, subject: &str, w: &Window) -> Result<(), ApiError> {
+    ctx.audit(AuditEvent::object("assist", what).detail(serde_json::json!({
+        "subject": crate::error::clip(subject, 128),
+        "from": w.from,
+        "to": w.to,
+    })))
+    .await
+    .map(|_| ())
 }
 
 /// Reads up to [`MAX_SCAN`] sessions matching `filter`, newest first, and aggregates them.
@@ -386,8 +502,12 @@ async fn address(
     ApiPath(ip): ApiPath<IpAddr>,
     ApiQuery(w): ApiQuery<Window>,
 ) -> Result<Json<AddressReport>, ApiError> {
-    let filter = Filter::and_opt(term("source.ip", Predicate::Ip(ip)), window_filter(w)?);
+    let filter = Filter::and_opt(
+        term("source.ip", Predicate::Ip(ip)),
+        window_filter(w, ctx.now())?,
+    );
     let activity = activity(ctx.port::<dyn SessionStore>()?.as_ref(), filter).await?;
+    audit_report(&ctx, "address", &ip.to_string(), &w).await?;
     Ok(Json(AddressReport {
         address: ip,
         activity,
@@ -414,9 +534,10 @@ async fn exploit(
     }
     let filter = Filter::and_opt(
         term("vuln", Predicate::Equals(vuln.to_lowercase())),
-        window_filter(w)?,
+        window_filter(w, ctx.now())?,
     );
     let activity = activity(ctx.port::<dyn SessionStore>()?.as_ref(), filter).await?;
+    audit_report(&ctx, "exploit", &vuln, &w).await?;
     Ok(Json(ExploitReport { vuln, activity }))
 }
 
@@ -427,9 +548,10 @@ async fn actor(
 ) -> Result<Json<ActorReport>, ApiError> {
     let filter = Filter::and_opt(
         term("actor", Predicate::Equals(id.to_string().to_lowercase())),
-        window_filter(w)?,
+        window_filter(w, ctx.now())?,
     );
     let activity = activity(ctx.port::<dyn SessionStore>()?.as_ref(), filter).await?;
+    audit_report(&ctx, "actor", &id.to_string(), &w).await?;
     Ok(Json(ActorReport {
         actor_id: id,
         activity,

@@ -19,6 +19,11 @@ use super::api::{
 use super::audit::{self, AuditRecord};
 use super::migrations;
 use super::model;
+use super::query::{
+    AggregateValue, FlatKey, KeyPart, QAggregate, QFilter, QSort, RowAggregate, RowCursor,
+    RowFilter, RowQuery, SortedPage, compare_keys, key_parts, part_cmp, sort_value, text_matches,
+    validate_aggregate, validate_filter, validate_query,
+};
 use super::table::{HistoryEntry, HistoryOp, Meta, StoredRow, TableSpec, snapshot};
 use super::value::{SqlValue, micros};
 use crate::error::{StoreError, StoreResult};
@@ -164,6 +169,64 @@ fn eval(table: &TableSpec, row: &StoredRow, c: &RCond) -> bool {
     }
 }
 
+/// Whether a row passes a validated filter tree.
+fn eval_query(table: &TableSpec, row: &StoredRow, f: &QFilter) -> bool {
+    match f {
+        QFilter::True => true,
+        QFilter::And(v) => v.iter().all(|x| eval_query(table, row, x)),
+        QFilter::Or(v) => v.iter().any(|x| eval_query(table, row, x)),
+        QFilter::Not(x) => !eval_query(table, row, x),
+        QFilter::Cond(c) => eval(table, row, c),
+        QFilter::Text {
+            col,
+            array,
+            op,
+            needle,
+        } => match value_of(table, row, col) {
+            SqlValue::Text(s) if !array => text_matches(*op, needle, &s),
+            SqlValue::TextArray(a) if *array => a.iter().any(|s| text_matches(*op, needle, s)),
+            _ => false,
+        },
+    }
+}
+
+/// The flattened sort key of a row.
+fn row_key(table: &TableSpec, row: &StoredRow, sort: &[QSort]) -> (Vec<Option<KeyPart>>, Uuid) {
+    let mut parts = Vec::new();
+    for s in sort {
+        let v = sort_value(s.ty, &value_of(table, row, s.col));
+        parts.extend(key_parts(s, &v));
+    }
+    (parts, row.id)
+}
+
+fn part_value(p: KeyPart) -> SqlValue {
+    match p {
+        KeyPart::Text(t) => SqlValue::Text(t),
+        KeyPart::Int(n) => SqlValue::BigInt(n),
+        KeyPart::Float(f) => SqlValue::Double(f),
+        KeyPart::Bool(b) => SqlValue::Bool(b),
+        KeyPart::Ts(t) => SqlValue::Timestamp(t),
+        KeyPart::Uuid(u) => SqlValue::Uuid(u),
+        KeyPart::Inet(n) => SqlValue::Inet(n),
+    }
+}
+
+/// The values a row contributes to a group (arrays: each element; nulls none).
+fn group_parts(v: SqlValue) -> Vec<KeyPart> {
+    match v {
+        SqlValue::Null | SqlValue::Json(_) | SqlValue::Bytes(_) => Vec::new(),
+        SqlValue::TextArray(a) => a.into_iter().map(KeyPart::Text).collect(),
+        SqlValue::Text(t) => vec![KeyPart::Text(t)],
+        SqlValue::BigInt(n) => vec![KeyPart::Int(n)],
+        SqlValue::Double(f) => vec![KeyPart::Float(f)],
+        SqlValue::Bool(b) => vec![KeyPart::Bool(b)],
+        SqlValue::Timestamp(t) => vec![KeyPart::Ts(t)],
+        SqlValue::Uuid(u) => vec![KeyPart::Uuid(u)],
+        SqlValue::Inet(n) => vec![KeyPart::Inet(n)],
+    }
+}
+
 impl Inner {
     fn rows(&self, t: &str) -> Option<&BTreeMap<Uuid, StoredRow>> {
         self.tables.get(t)
@@ -215,7 +278,7 @@ impl Inner {
     }
 
     fn check_not_referenced(&self, table: &'static TableSpec, id: Uuid) -> StoreResult<()> {
-        for other in model::tables() {
+        for other in model::all_tables() {
             for (col, target) in other.references {
                 if *target != table.name {
                     continue;
@@ -594,6 +657,127 @@ impl StateStore for MemoryStateStore {
                     .count()
             });
             Ok(n as u64)
+        })
+    }
+
+    fn query_rows<'a>(
+        &'a self,
+        table: &'static TableSpec,
+        query: &'a RowQuery,
+    ) -> BoxFuture<'a, StoreResult<SortedPage>> {
+        Box::pin(async move {
+            let q = validate_query(table, query, &self.limits)?;
+            let inner = self.inner.lock();
+            let Some(rows) = inner.rows(table.name) else {
+                return Ok(SortedPage {
+                    rows: Vec::new(),
+                    next: None,
+                });
+            };
+            let after = q.after.as_ref().map(|(values, id)| {
+                let mut parts = Vec::new();
+                for (s, v) in q.sort.iter().zip(values) {
+                    parts.extend(key_parts(s, v));
+                }
+                (parts, *id)
+            });
+            let mut matching: Vec<(FlatKey, &StoredRow)> = rows
+                .values()
+                .filter(|r| q.include_deleted || r.meta.deleted_at.is_none())
+                .filter(|r| eval_query(table, r, &q.filter))
+                .map(|r| (row_key(table, r, &q.sort), r))
+                .filter(|(k, _)| {
+                    after
+                        .as_ref()
+                        .is_none_or(|a| compare_keys(&q.sort, q.id_desc, k, a) == Ordering::Greater)
+                })
+                .collect();
+            matching.sort_by(|a, b| compare_keys(&q.sort, q.id_desc, &a.0, &b.0));
+            let want = usize::try_from(q.limit).unwrap_or(usize::MAX);
+            let more = matching.len() > want;
+            matching.truncate(want);
+            let out: Vec<StoredRow> = matching.into_iter().map(|(_, r)| r.clone()).collect();
+            let next = if more {
+                out.last().map(|r| RowCursor {
+                    values: q
+                        .sort
+                        .iter()
+                        .map(|s| sort_value(s.ty, &value_of(table, r, s.col)))
+                        .collect(),
+                    id: r.id,
+                })
+            } else {
+                None
+            };
+            Ok(SortedPage { rows: out, next })
+        })
+    }
+
+    fn aggregate_rows<'a>(
+        &'a self,
+        table: &'static TableSpec,
+        filter: &'a RowFilter,
+        include_deleted: bool,
+        aggregate: &'a RowAggregate,
+    ) -> BoxFuture<'a, StoreResult<AggregateValue>> {
+        Box::pin(async move {
+            let f = validate_filter(table, filter, &self.limits)?;
+            let agg = validate_aggregate(table, aggregate)?;
+            let inner = self.inner.lock();
+            let rows: Vec<&StoredRow> = inner
+                .rows(table.name)
+                .map(|rows| {
+                    rows.values()
+                        .filter(|r| include_deleted || r.meta.deleted_at.is_none())
+                        .filter(|r| eval_query(table, r, &f))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let parts_of = |col: &str| -> Vec<KeyPart> {
+                rows.iter()
+                    .flat_map(|r| group_parts(value_of(table, r, col)))
+                    .collect()
+            };
+            Ok(match agg {
+                QAggregate::Count => AggregateValue::Count(rows.len() as u64),
+                QAggregate::Distinct(col, _) => {
+                    let mut p = parts_of(col);
+                    p.sort_by(part_cmp);
+                    p.dedup_by(|a, b| part_cmp(a, b) == Ordering::Equal);
+                    AggregateValue::Count(p.len() as u64)
+                }
+                QAggregate::Min(col, _) => AggregateValue::Value(
+                    parts_of(col)
+                        .into_iter()
+                        .min_by(part_cmp)
+                        .map_or(SqlValue::Null, part_value),
+                ),
+                QAggregate::Max(col, _) => AggregateValue::Value(
+                    parts_of(col)
+                        .into_iter()
+                        .max_by(part_cmp)
+                        .map_or(SqlValue::Null, part_value),
+                ),
+                QAggregate::Top(col, _, limit) => {
+                    let mut p = parts_of(col);
+                    p.sort_by(part_cmp);
+                    let mut groups: Vec<(KeyPart, u64)> = Vec::new();
+                    for x in p {
+                        match groups.last_mut() {
+                            Some((v, n)) if part_cmp(v, &x) == Ordering::Equal => *n += 1,
+                            _ => groups.push((x, 1)),
+                        }
+                    }
+                    groups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| part_cmp(&a.0, &b.0)));
+                    groups.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+                    AggregateValue::Top(
+                        groups
+                            .into_iter()
+                            .map(|(v, n)| (part_value(v), n))
+                            .collect(),
+                    )
+                }
+            })
         })
     }
 

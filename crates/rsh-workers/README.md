@@ -90,16 +90,16 @@ cluster → malware → alert → publish`. Every stage is always built; an anal
 
 | `DerivedRecord` | Typed rsh-store entity | Generic form (document kind, mode) |
 |---|---|---|
-| `Session` | `objects` row per valid file digest in the summary | `session`, versioned by `summary.version` |
-| `Visit` | none | `visit`, versioned |
-| `Finding` (cluster: actor and campaign changes) | `actors`, `actor_links`, `campaigns` | `finding`, once |
-| `Finding` (malware `malware_analysis`) | `objects` (size, severity, `flagged`) | `finding`, once |
-| `Finding` (other stages) | none | `finding`, once |
+| `Session` | `sessions` row (id = the session id; a later version replaces an earlier one; the highest alert severity, the resolved actor and the capture are kept; without a resolved actor, the actor the cluster stage made the session a `member` of, the latest membership winning, also when the link is written after the row), and an `objects` row per valid file digest | `session`, versioned by `summary.version` |
+| `Visit` | `visits` row (unique `visit_key`, versioned) | `visit`, versioned |
+| `Finding` (cluster: actor and campaign changes) | `actors`, `actor_links`, `campaigns`, and a `findings` row | `finding`, once |
+| `Finding` (malware `malware_analysis`) | `objects` (size, severity, `flagged`), and a `findings` row | `finding`, once |
+| `Finding` (other stages) | `findings` row, once (detail capped at 16 KiB) | `finding`, once |
 | `TokenTrip` | `honeytoken_trips` row; the token `planted → tripped` | `token_trip`, once |
-| `Alert` | `alerts`, one row per alert id (first/last seen, occurrences, status) | `alert`, once per record |
+| `Alert` | `alerts`, one row per alert id (first/last seen, occurrences, status); `alert_details` with the same id (sessions, sources, actors, reasons, the decoy and its exposure class from the first session's row; the console's triage fields are never touched, only an engine close sets `closed`); the severity of up to 16 of its sessions is raised (`sessions` row, or a `session_severity` document the row reads when written later) | `alert`, once per record |
 | `Indicator` | `published_indicators` in the feed `rsh-workers-observed` (disabled, TLP red) | `indicator`, once |
 | `Publication` (delivered) | `published_indicators` in the destination's feed, when that feed is a known id | `publication`, once |
-| `Link` | none (`actor_links` needs an actor) | `link`, once |
+| `Link` | `source_links` row (unique `type|from|to`; strength and evidence follow) | `link`, once |
 | `Credential` | none | `credential`, once (90 days) |
 | `EnrichmentUpdate` | none | `enrichment_update`, once |
 | `Quarantine` | none | `quarantine`, once |

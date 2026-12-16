@@ -723,4 +723,62 @@ async fn assistant_endpoints() {
     let r = h.get("/api/v1/assist/addresses/203.0.113.3?from=2026-02-01T00:00:00Z&to=2026-01-01T00:00:00Z", &vic).await;
     assert_eq!(r.code(), "invalid_time_range");
     c.check("assistLookupAddress", &r);
+
+    // At most 90 days per call, on every assistant operation.
+    for path in [
+        "/api/v1/assist/addresses/203.0.113.3?from=2025-06-01T00:00:00Z&to=2026-01-01T00:00:00Z",
+        "/api/v1/assist/exploits/CVE-2024-3400?from=2025-06-01T00:00:00Z",
+        "/api/v1/assist/sessions?from=2025-06-01T00:00:00Z&to=2026-01-01T00:00:00Z",
+    ] {
+        let r = h.get(path, &vic).await;
+        assert_eq!(r.code(), "invalid_time_range", "{path}: {}", r.text());
+    }
+    // No bulk export for the assistant.
+    for f in ["csv", "jsonl"] {
+        let r = h
+            .get(&format!("/api/v1/assist/sessions?format={f}"), &vic)
+            .await;
+        assert_eq!(r.code(), "invalid_parameter", "{f}: {}", r.text());
+        c.check("assistSearchSessions", &r);
+    }
+    // Every successful call is audited, one record per call, without the answer.
+    let audited = |op: &str| {
+        h.audit
+            .records()
+            .iter()
+            .filter(|r| r.action == op && r.error.is_none())
+            .count()
+    };
+    let before: Vec<usize> = [
+        "assistLookupAddress",
+        "assistExploitActivity",
+        "assistGetActor",
+        "assistSearchSessions",
+    ]
+    .iter()
+    .map(|op| audited(op))
+    .collect();
+    for path in [
+        "/api/v1/assist/addresses/203.0.113.3".to_owned(),
+        "/api/v1/assist/exploits/CVE-2024-3400".to_owned(),
+        format!(
+            "/api/v1/assist/actors/{}",
+            rsh_core::ActorId::generate(&s.ids)
+        ),
+        "/api/v1/assist/sessions?limit=2".to_owned(),
+    ] {
+        let r = h.get(&path, &vic).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text());
+    }
+    for (op, n) in [
+        "assistLookupAddress",
+        "assistExploitActivity",
+        "assistGetActor",
+        "assistSearchSessions",
+    ]
+    .iter()
+    .zip(before)
+    {
+        assert_eq!(audited(op), n + 1, "{op}");
+    }
 }

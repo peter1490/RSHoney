@@ -234,7 +234,8 @@ pub enum Filter {
         column: String,
         /// Substring.
         value: String,
-        /// Compare ASCII letters without case.
+        /// Compare without case: Unicode full lower-casing of both sides (Rust's
+        /// `str::to_lowercase`; ClickHouse's `lowerUTF8`, final sigma included).
         #[serde(default)]
         case_insensitive: bool,
     },

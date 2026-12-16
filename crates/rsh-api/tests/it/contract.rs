@@ -372,3 +372,121 @@ async fn contract_is_served() {
     assert_eq!(r.json, *h.app.state().contract());
     h.contract().check("getOpenApi", &r);
 }
+
+/// The contract changes of the assistant operations, the approvals, the live stream and the
+/// alert view, as published.
+#[test]
+fn assistant_approvals_stream_and_alert_contract() {
+    let doc = Contract::of(&app()).doc;
+    let op = |path: &str| doc["paths"][path]["get"].clone();
+    let codes = |o: &Value| -> BTreeSet<String> {
+        o["x-rsh-error-codes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().map(str::to_owned))
+            .collect()
+    };
+    for path in [
+        "/api/v1/assist/addresses/{ip}",
+        "/api/v1/assist/exploits/{vuln}",
+        "/api/v1/assist/actors/{id}",
+        "/api/v1/assist/sessions",
+    ] {
+        let o = op(path);
+        assert_eq!(o["x-rsh-audit"], "sensitive_read", "{path}");
+        assert!(!codes(&o).contains("not_found"), "{path}");
+        assert!(codes(&o).contains("audit_unavailable"), "{path}");
+    }
+    let search = op("/api/v1/assist/sessions");
+    let params = search["parameters"].as_array().unwrap();
+    assert!(
+        params.iter().all(|p| p["name"] != "format"),
+        "no export format"
+    );
+    let cursor = params.iter().find(|p| p["name"] == "cursor").unwrap();
+    assert_eq!(cursor["schema"]["maxLength"], 2048);
+    let media: Vec<&String> = search["responses"]["200"]["content"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    assert_eq!(media, ["application/json"]);
+    // Other lists keep their exports, and the cursor bound is published on all of them.
+    let sessions = op("/api/v1/sessions");
+    let sp = sessions["parameters"].as_array().unwrap();
+    assert!(sp.iter().any(|p| p["name"] == "format"));
+    let c = sp.iter().find(|p| p["name"] == "cursor").unwrap();
+    assert_eq!(c["schema"]["maxLength"], 2048);
+    // The vulnerability identifier's rule.
+    let vuln = op("/api/v1/assist/exploits/{vuln}")["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "vuln")
+        .cloned()
+        .unwrap();
+    let schema = &vuln["schema"];
+    let schema = match schema.get("$ref").and_then(Value::as_str) {
+        Some(r) => doc["components"]["schemas"][r.rsplit('/').next().unwrap()].clone(),
+        None => schema.clone(),
+    };
+    assert_eq!(schema["pattern"], "^[A-Za-z0-9._:-]{1,64}$");
+    assert_eq!(schema["maxLength"], 64);
+
+    // Every approval kind's permission reaches createApproval.
+    let create = doc["paths"]["/api/v1/approvals"]["post"].clone();
+    let perms: BTreeSet<&str> = create["x-rsh-access"]["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for p in [
+        "decoys.expose",
+        "policy.change",
+        "credentials.cleartext",
+        "evidence.download",
+        "deception.manage",
+        "feeds.publish",
+        "intel.write",
+        "admin.manage",
+    ] {
+        assert!(perms.contains(p), "{p}: {perms:?}");
+    }
+
+    // The live stream names each event's data.
+    let stream = op("/api/v1/live/sessions");
+    let events = stream["x-rsh-stream-events"].as_object().unwrap();
+    let names: Vec<&String> = events.keys().collect();
+    assert_eq!(names, ["expired", "lagged", "session"]);
+
+    // The alert view's exposure fields (W1, W3) are optional.
+    let alert = &doc["components"]["schemas"]["AlertView"];
+    let props = alert["properties"].as_object().unwrap();
+    assert!(props.contains_key("decoy_exposure"));
+    assert!(props.contains_key("exposure_correlation"));
+    let required: BTreeSet<&str> = alert["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!required.contains("decoy_exposure"));
+    assert!(!required.contains("exposure_correlation"));
+    // TLP on feeds, feed entries and disclosures, optional everywhere.
+    for name in [
+        "FeedView",
+        "PublishedEntry",
+        "DisclosureView",
+        "NewFeed",
+        "NewDisclosure",
+    ] {
+        let s = &doc["components"]["schemas"][name];
+        assert!(
+            s["properties"].get("tlp").is_some(),
+            "{name}: {}",
+            serde_json::to_string(s).unwrap_or_default()
+        );
+    }
+}

@@ -24,6 +24,8 @@ use crate::events::{
 const N: usize = 40;
 const HOSTILE_PATH: &str = "' OR 1=1 --";
 const WILDCARD_PATH: &str = "%_";
+/// Upper-case letters outside ASCII, with a final sigma.
+const UNICODE_PATH: &str = "/ÉCOLE/ΣΟΦΟΣ";
 
 /// Values that must be harmless in every filter position.
 const HOSTILE: &[&str] = &[
@@ -95,6 +97,7 @@ fn events(run: &Run, nonce: &str) -> Vec<Event> {
                 let path = match i {
                     4 => HOSTILE_PATH.to_owned(),
                     6 => WILDCARD_PATH.to_owned(),
+                    8 => UNICODE_PATH.to_owned(),
                     _ => format!("/p{}", i % 5),
                 };
                 e.url = Some(Url {
@@ -244,6 +247,33 @@ async fn counts(store: &dyn EventStore, run: &Run) -> Outcome {
                 case_insensitive: true,
             },
             1,
+        ),
+        (
+            "contains, case-insensitive beyond ASCII",
+            Filter::Contains {
+                column: "url_path".into(),
+                value: "école/σοφος".into(),
+                case_insensitive: true,
+            },
+            1,
+        ),
+        (
+            "contains, case-insensitive, upper-case needle beyond ASCII",
+            Filter::Contains {
+                column: "url_path".into(),
+                value: "Éco".into(),
+                case_insensitive: true,
+            },
+            1,
+        ),
+        (
+            "contains, case-sensitive beyond ASCII",
+            Filter::Contains {
+                column: "url_path".into(),
+                value: "école".into(),
+                case_insensitive: false,
+            },
+            0,
         ),
         (
             "contains, wildcards literal",

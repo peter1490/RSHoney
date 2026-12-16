@@ -8,6 +8,7 @@
 pub mod actor_state;
 pub mod events;
 pub mod objects;
+pub mod query;
 pub mod state;
 
 /// A violated expectation.
