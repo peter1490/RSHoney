@@ -4,7 +4,7 @@
 
 RSHoney is a deception platform. It exposes decoys that answer like real production systems — Microsoft Exchange, IIS, WordPress, and the edge devices attackers hit first (FortiGate, PAN-OS, Cisco ASA, Ivanti, Citrix NetScaler and others) — and it turns everything that touches those decoys into intelligence a security team can act on the same day.
 
-This folder is the plan to build it. Nothing is implemented yet.
+This folder is the plan to build it. The state of the implementation is in the [repository README](../README.md).
 
 ## The two rules
 
