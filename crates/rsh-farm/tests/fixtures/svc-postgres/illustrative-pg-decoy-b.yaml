@@ -1,0 +1,119 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Second illustrative PostgreSQL engine persona, differing from decoy-a on purpose: another
+# version fact, TLS refused, MD5 for everyone, a shorter parameter-status list in another
+# order, another miss error, other texts. Every value is invented. Do not deploy.
+
+facts:
+  version: "42.7"
+
+protocol:
+  min_minor: 0
+  max_minor: 0
+  negotiate: false
+  default_param_type: 705
+
+startup:
+  max_packet_bytes: 4096
+  min_packet_bytes: 8
+  invalid_length: { action: error, error: bad_startup }
+  identifier_max_bytes: 16
+  special_params: [user, database, options]
+  parameter_status:
+    - { name: server_version, value: "{fact.version}" }
+    - { name: client_encoding, value: "{setting.client_encoding}" }
+    - { name: application_name, value: "{setting.application_name}" }
+  backend_key: { pid_min: 20000, pid_max: 20000, secret_len: 4 }
+
+tls:
+  ssl_request: refuse
+  early_data: { action: discard }
+
+auth:
+  rules:
+    - { connection: any, method: md5 }
+  scram:
+    iterations: 1000
+    salt_len: 8
+    salt_seed: "beefbeefbeefbeefbeefbeefbeefbeef"
+    nonce_len: 9
+    mechanisms_plain: [SCRAM-SHA-256]
+    mechanisms_tls: [SCRAM-SHA-256]
+    unverifiable_binding: reject
+
+settings:
+  - { name: application_name, value: "{startup.application_name|}", report: true }
+  - { name: client_encoding, value: UTF8, report: true }
+  - { name: server_version, value: "{fact.version}", read_only: true }
+
+databases: [main, postgres]
+
+limits:
+  small_message_max: 2048
+  large_message_max: 65536
+  large_types: QP
+  auth_message_max: 1024
+  oversized: { action: error, error: too_big }
+  engine_message_max: 65536
+  max_startup_params: 16
+  max_fields: 64
+  max_statements: 4
+  max_tokens: 2000
+  max_prepared: 2
+  max_portals: 2
+  max_upload_bytes: 64
+  max_input_bytes: 1048576
+  max_event_bytes: 256
+
+timeouts:
+  authentication: { ms: 5000 }
+  idle: { ms: 20000 }
+  session_ms: 600000
+
+errors:
+  unsupported_protocol:
+    raw_hex: "456578616d706c653a20763220726566757365640a00"
+  bad_startup:
+    fields: [[S, FATAL], [C, "08P01"], [M, "beta: startup length"]]
+  too_big:
+    fields: [[S, FATAL], [C, "08P01"], [M, "beta: message too large"]]
+  no_user:
+    fields: [[S, FATAL], [C, "28000"], [M, "beta: role missing"]]
+  no_hba_entry:
+    fields: [[S, FATAL], [C, "28000"], [M, "beta: no rule"]]
+  auth_failed:
+    fields: [[S, FATAL], [C, "28P01"], [M, "beta: bad password for {user}"]]
+  unknown_database:
+    fields: [[S, FATAL], [C, "3D000"], [M, "beta: database {database} unknown"]]
+  too_many_connections:
+    fields: [[S, FATAL], [C, "53300"], [M, "beta: busy"]]
+  protocol_violation:
+    fields: [[S, FATAL], [C, "08P01"], [M, "beta: protocol {type}"]]
+    fatal: true
+  in_failed_transaction:
+    fields: [[S, ERROR], [C, "25P02"], [M, "beta: aborted"]]
+  prepared_exists:
+    fields: [[S, ERROR], [C, "42P05"], [M, "beta: exists {name}"]]
+  prepared_missing:
+    fields: [[S, ERROR], [C, "26000"], [M, "beta: missing {name}"]]
+  portal_missing:
+    fields: [[S, ERROR], [C, "34000"], [M, "beta: no portal {name}"]]
+  bind_param_count:
+    fields: [[S, ERROR], [C, "08P01"], [M, "beta: params {count}/{expected}"]]
+  copy_fail:
+    fields: [[S, ERROR], [C, "57014"], [M, "beta: copy {reason}"]]
+  scram_invalid_mechanism:
+    fields: [[S, FATAL], [C, "08P01"], [M, "beta: mechanism"]]
+  setting_unknown:
+    fields: [[S, ERROR], [C, "42704"], [M, "beta: unknown {name}"]]
+  setting_read_only:
+    fields: [[S, ERROR], [C, "55P02"], [M, "beta: read only {name}"]]
+  miss:
+    fields: [[S, ERROR], [C, "42P01"], [M, "beta: unknown relation"]]
+  not_permitted:
+    fields: [[S, ERROR], [C, "42501"], [M, "beta: permission denied"]]
+  too_many_statements:
+    fields: [[S, FATAL], [C, "53400"], [M, "beta: enough"]]
+    fatal: true
+  shutdown:
+    fields: [[S, FATAL], [C, "57P01"], [M, "beta: going down"]]

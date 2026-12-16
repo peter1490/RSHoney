@@ -1,0 +1,161 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative PostgreSQL engine persona for the farm's service tests, adapted from the engine's
+# own illustrative persona: protocol 3.0 with negotiation, TLS accepted, SCRAM by default with
+# -PLUS over TLS, MD5 for `legacy`, clear text for `report`, plus the error keys the service
+# descriptor names (captured statements, statement budget, actor tables). Every text, code,
+# order and limit is invented. Do not deploy.
+
+facts:
+  version: "99.1"
+  platform: example-os
+
+protocol:
+  min_minor: 0
+  max_minor: 0
+  negotiate: true
+  default_param_type: 25
+
+startup:
+  max_packet_bytes: 10000
+  min_packet_bytes: 8
+  invalid_length: { action: close }
+  identifier_max_bytes: 63
+  special_params: [user, database, options, replication]
+  unknown_param_error: setting_unknown
+  parameter_status:
+    - { name: application_name, value: "{setting.application_name}" }
+    - { name: client_encoding, value: "{setting.client_encoding}" }
+    - { name: DateStyle, value: "{setting.DateStyle}" }
+    - { name: integer_datetimes, value: "on" }
+    - { name: IntervalStyle, value: postgres }
+    - { name: is_superuser, value: "off" }
+    - { name: server_encoding, value: UTF8 }
+    - { name: server_version, value: "{fact.version}" }
+    - { name: session_authorization, value: "{user}" }
+    - { name: standard_conforming_strings, value: "on" }
+    - { name: TimeZone, value: "{setting.TimeZone}" }
+  backend_key: { pid_min: 1000, pid_max: 60000, secret_len: 4 }
+
+tls:
+  ssl_request: accept
+  direct: false
+  early_data: { action: reject, error: early_data }
+
+auth:
+  rules:
+    - { connection: any, users: [legacy], method: md5 }
+    - { connection: any, users: [report], method: password }
+    - { connection: any, method: scram-sha-256 }
+  scram:
+    iterations: 4096
+    salt_len: 16
+    salt_seed: "5a1e5eed00112233445566778899aabbccddeeff"
+    nonce_len: 18
+    mechanisms_plain: [SCRAM-SHA-256]
+    mechanisms_tls: [SCRAM-SHA-256-PLUS, SCRAM-SHA-256]
+    unverifiable_binding: accept
+
+settings:
+  - { name: application_name, value: "{startup.application_name|}", report: true }
+  - { name: client_encoding, value: "{startup.client_encoding|SQL_ASCII}", report: true }
+  - { name: DateStyle, value: "ISO, MDY", report: true }
+  - { name: TimeZone, value: Etc/UTC, report: true }
+  - { name: search_path, value: "\"$user\", public" }
+  - { name: server_version, value: "{fact.version}", read_only: true, report: true }
+  - { name: statement_timeout, value: "0" }
+  - { name: extra_float_digits, value: "1" }
+  - { name: integer_datetimes, value: "on", read_only: true }
+  - { name: standard_conforming_strings, value: "on" }
+  - { name: IntervalStyle, value: postgres }
+
+databases: [postgres, appdb]
+
+limits:
+  small_message_max: 10000
+  large_message_max: 1073741823
+  large_types: QPBFd
+  auth_message_max: 65535
+  oversized: { action: close }
+  engine_message_max: 1048576
+  max_startup_params: 64
+  max_fields: 1024
+  max_statements: 64
+  max_tokens: 20000
+  max_prepared: 32
+  max_portals: 32
+  max_upload_bytes: 65536
+  max_input_bytes: 8388608
+  max_event_bytes: 4096
+
+timeouts:
+  authentication: { ms: 30000, error: auth_timeout }
+  idle_in_transaction: { ms: 60000, error: idle_tx_timeout }
+  session_ms: 600000
+
+pacing:
+  auth_ok_ms: 0
+  auth_failure_ms: 0
+  query_ms: [0, 0]
+
+errors:
+  unsupported_protocol:
+    fields: [[S, FATAL], [V, FATAL], [C, "0A000"], [M, "example: protocol {major}.{minor} not offered (3.0 to {server_major}.{server_minor})"]]
+  no_user:
+    fields: [[S, FATAL], [V, FATAL], [C, "28000"], [M, "example: startup without a role name"]]
+  no_hba_entry:
+    fields: [[S, FATAL], [V, FATAL], [C, "28000"], [M, "example: no access rule for {host}, role \"{user}\", db \"{database}\", plain"]]
+  auth_failed:
+    fields: [[S, FATAL], [V, FATAL], [C, "28P01"], [M, "example: login refused for role \"{user}\""]]
+  unknown_database:
+    fields: [[S, FATAL], [V, FATAL], [C, "3D000"], [M, "example: no database named \"{database}\""]]
+  too_many_connections:
+    fields: [[S, FATAL], [V, FATAL], [C, "53300"], [M, "example: connection slots exhausted"]]
+  protocol_violation:
+    fields: [[S, FATAL], [V, FATAL], [C, "08P01"], [M, "example: bad frontend message {type}"]]
+    fatal: true
+  early_data:
+    fields: [[S, FATAL], [V, FATAL], [C, "08P01"], [M, "example: clear data after tls request"]]
+  in_failed_transaction:
+    fields: [[S, ERROR], [V, ERROR], [C, "25P02"], [M, "example: block is aborted, waiting for rollback"]]
+  prepared_exists:
+    fields: [[S, ERROR], [V, ERROR], [C, "42P05"], [M, "example: statement \"{name}\" exists"]]
+  prepared_missing:
+    fields: [[S, ERROR], [V, ERROR], [C, "26000"], [M, "example: statement \"{name}\" missing"]]
+  portal_missing:
+    fields: [[S, ERROR], [V, ERROR], [C, "34000"], [M, "example: portal \"{name}\" missing"]]
+  bind_param_count:
+    fields: [[S, ERROR], [V, ERROR], [C, "08P01"], [M, "example: {count} values for \"{name}\" which takes {expected}"]]
+  copy_fail:
+    fields: [[S, ERROR], [V, ERROR], [C, "57014"], [M, "example: copy aborted: {reason}"]]
+  scram_invalid_mechanism:
+    fields: [[S, FATAL], [V, FATAL], [C, "08P01"], [M, "example: mechanism not offered"]]
+  setting_unknown:
+    fields: [[S, ERROR], [V, ERROR], [C, "42704"], [M, "example: no setting \"{name}\""]]
+  setting_read_only:
+    fields: [[S, ERROR], [V, ERROR], [C, "55P02"], [M, "example: setting \"{name}\" is fixed"]]
+  miss:
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "example: cannot run that"], [P, "1"]]
+  auth_timeout:
+    fields: [[S, FATAL], [V, FATAL], [C, "08006"], [M, "example: login too slow"]]
+  idle_tx_timeout:
+    fields: [[S, FATAL], [V, FATAL], [C, "25P03"], [M, "example: idle in block too long"]]
+    fatal: true
+  shutdown:
+    fields: [[S, FATAL], [V, FATAL], [C, "57P01"], [M, "example: going down"]]
+  # Answers of the service descriptor.
+  program_not_permitted:
+    fields: [[S, ERROR], [V, ERROR], [C, "42501"], [M, "example: running programs is not allowed for this role"]]
+  file_not_permitted:
+    fields: [[S, ERROR], [V, ERROR], [C, "42501"], [M, "example: file \"{name}\" is not accessible"]]
+  code_not_permitted:
+    fields: [[S, ERROR], [V, ERROR], [C, "42501"], [M, "example: loading code is not allowed for this role"]]
+  too_many_statements:
+    fields: [[S, FATAL], [V, FATAL], [C, "53400"], [M, "example: session statement limit"]]
+    fatal: true
+  duplicate_table:
+    fields: [[S, ERROR], [V, ERROR], [C, "42P07"], [M, "example: relation \"{name}\" is already there"]]
+  undefined_type:
+    fields: [[S, ERROR], [V, ERROR], [C, "42704"], [M, "example: no type \"{name}\""]]
+  out_of_space:
+    fields: [[S, ERROR], [V, ERROR], [C, "53100"], [M, "example: no room for \"{name}\""]]
