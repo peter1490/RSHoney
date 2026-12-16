@@ -1,13 +1,55 @@
 [package]
 name = "rsh-mcp"
-description = "RSHoney: rsh-mcp"
+description = "RSHoney: read-only Model Context Protocol server over the assist operations of the REST API"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "rsh-mcp"
+path = "src/main.rs"
+
+# One integration-test binary (disk is tight: every test binary is large).
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
 
 [dependencies]
+rsh-base = { workspace = true }
+clap = { workspace = true }
+hex = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+# HTTP client: rustls with the ring provider and the platform verifier (no OpenSSL, no aws-lc),
+# as in rsh-api's key-set fetcher.
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-platform-verifier = "0.7.1"
+# The official MCP SDK (Apache-2.0): server role and the stdio transport only.
+rmcp = { version = "3.15.0", default-features = false, features = ["server", "transport-io"] }
+# Operator configuration file.
+toml = "1.2.3"
+# General Category lookup for escaping invisible and control characters.
+unicode-general-category = "1.1.0"
+
+[dev-dependencies]
+axum = { workspace = true }
+futures = { workspace = true }
+proptest = { workspace = true }
+regex = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

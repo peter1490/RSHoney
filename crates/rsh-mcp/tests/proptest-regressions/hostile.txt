@@ -1,0 +1,14 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc dca9a1b9e8650f11cabb9f528d63b9c7699d62d6565ecd5ca59c50bd39ef5ea2 # shrinks to which = 0, key = "items", value = Null
+cc 0336769651ad3616205be2feee342a075fec2e753c7b902a2be1072f534cc6b1 # shrinks to h = ["ZQXJ\u{85}\u{4}\r\u{99}\u{92}"]
+cc b83b422a461fc2481799dac4c57cfea2bbebbdfe072ddf47b5485f2f6e260b65 # shrinks to h = ["ZQXJ", "ZQXJ", "ZQXJ", "ZQXJ", "ZQXJ"]
+cc 2e1d78dc8311e3f36f796aa6536a0a9a624bf1c4420bbf9c2bbcbdb849ddb5c0 # shrinks to h = ["ZQXJ"]
+cc f2a373fd42250b530009a4198b1e23b94c4614b4f858577d2735b2939296583b # shrinks to h = ["ZQXJ"]
+cc 69db8a2221a19e02fc0d7c85dc13bfb4a5740c0d215def26db181541e4ee0e70 # shrinks to method = "completion/complete", name = "exploit_activity", args = Object {"_u_": Array [], "k_j_apo_": Bool(true), "rlo__": Bool(true)}, id = String("\u{180f}Z🩳𞥟y᠒\u{b57}X𛅕\u{c48}Ⴭ\"🕴𝼧6𞹙\\")
+cc c187916ff062023f31cfc02f1e1bdfa143361c5e928f98f4256871f320987e7e # shrinks to h = ["ZQXJ"]
+cc 56c83e6c6e3a57c909151128da057018dea25ea751fc66ce1d4aedcf06eb86bc # shrinks to h = ["ZQXJ"]

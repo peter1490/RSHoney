@@ -1,0 +1,130 @@
+{
+  "notice": "UNVERIFIED — not captured from a reference system. Invented answers of the four assist operations, shaped after schemas/openapi.json (Page53, AddressReport, ExploitReport, ActorReport, Problem). Documentation addresses (RFC 5737, RFC 3849) and reserved names (.example) only.",
+  "responses": {
+    "session_page": {
+      "items": [
+        {
+          "id": "ses_01kc2v4m5d8y7q3w9e6r2t1y0a",
+          "started_at": "2025-12-31T22:14:05.120Z",
+          "decoy_id": "dcy-vpn-edge-01",
+          "source_ip": "198.51.100.23",
+          "protocol": "https",
+          "transaction_count": 3,
+          "max_stage": "trigger",
+          "vulns": ["CVE-2024-3400"],
+          "source_class": "exploit_sprayer",
+          "actor_id": "act_01kc2v4m5d8y7q3w9e6r2t1y0b",
+          "severity": "medium"
+        },
+        {
+          "id": "ses_01kc2v4m5d8y7q3w9e6r2t1y0c",
+          "started_at": "2025-12-31T21:02:44Z",
+          "decoy_id": "dcy-ssh-01",
+          "source_ip": "2001:db8::17",
+          "protocol": "ssh",
+          "transaction_count": 41,
+          "max_stage": "interactive",
+          "source_class": "hands_on_operator",
+          "severity": "high"
+        }
+      ],
+      "next_cursor": "c2VzXzAxa2MydjRtNWQ4eTdxM3c5ZTZyMnQxeTBj",
+      "total": 57
+    },
+    "address_report": {
+      "address": "198.51.100.23",
+      "activity": {
+        "sessions": 12,
+        "truncated": false,
+        "first_seen": "2025-12-30T03:00:00Z",
+        "last_seen": "2025-12-31T22:14:05.120Z",
+        "distinct_sources": 1,
+        "sources": [{ "value": "198.51.100.23", "sessions": 12 }],
+        "decoys": [{ "value": "dcy-vpn-edge-01", "sessions": 9 }, { "value": "dcy-web-02", "sessions": 3 }],
+        "protocols": [{ "value": "https", "sessions": 12 }],
+        "vulns": [{ "value": "CVE-2024-3400", "sessions": 9 }],
+        "actors": [{ "value": "act_01kc2v4m5d8y7q3w9e6r2t1y0b", "sessions": 12 }],
+        "source_classes": ["exploit_sprayer"],
+        "max_stage": "payload_delivery",
+        "max_severity": "medium",
+        "credential_attempts": 0,
+        "recent": [
+          {
+            "id": "ses_01kc2v4m5d8y7q3w9e6r2t1y0a",
+            "started_at": "2025-12-31T22:14:05.120Z",
+            "decoy_id": "dcy-vpn-edge-01",
+            "source_ip": "198.51.100.23",
+            "protocol": "https",
+            "transaction_count": 3,
+            "max_stage": "trigger",
+            "vulns": ["CVE-2024-3400"],
+            "source_class": "exploit_sprayer",
+            "actor_id": "act_01kc2v4m5d8y7q3w9e6r2t1y0b",
+            "severity": "medium"
+          }
+        ]
+      }
+    },
+    "exploit_report": {
+      "vuln": "CVE-2024-3400",
+      "activity": {
+        "sessions": 140,
+        "truncated": false,
+        "first_seen": "2025-12-02T08:00:00Z",
+        "last_seen": "2025-12-31T22:14:05.120Z",
+        "distinct_sources": 37,
+        "sources": [{ "value": "198.51.100.23", "sessions": 9 }, { "value": "203.0.113.5", "sessions": 7 }],
+        "decoys": [{ "value": "dcy-vpn-edge-01", "sessions": 140 }],
+        "protocols": [{ "value": "https", "sessions": 140 }],
+        "vulns": [{ "value": "CVE-2024-3400", "sessions": 140 }],
+        "actors": [],
+        "source_classes": ["commodity_bot", "exploit_sprayer"],
+        "max_stage": "execution",
+        "max_severity": "high",
+        "credential_attempts": 0,
+        "recent": []
+      }
+    },
+    "actor_report": {
+      "actor_id": "act_01kc2v4m5d8y7q3w9e6r2t1y0b",
+      "activity": {
+        "sessions": 0,
+        "truncated": false,
+        "distinct_sources": 0,
+        "sources": [],
+        "decoys": [],
+        "protocols": [],
+        "vulns": [],
+        "actors": [],
+        "source_classes": [],
+        "credential_attempts": 0,
+        "recent": []
+      }
+    },
+    "problem_forbidden": {
+      "type": "urn:rshoney:problem:forbidden",
+      "title": "The principal lacks the permission the route requires.",
+      "status": 403,
+      "code": "forbidden",
+      "detail": "this route requires `data.read`",
+      "request_id": "req_01kc2v4m5d8y7q3w9e6r2t1y0d",
+      "required_permission": "data.read"
+    },
+    "problem_invalid_filter": {
+      "type": "urn:rshoney:problem:invalid_filter",
+      "title": "The filter expression (`q`) does not parse or names an unknown field.",
+      "status": 400,
+      "code": "invalid_filter",
+      "request_id": "req_01kc2v4m5d8y7q3w9e6r2t1y0e",
+      "errors": [{ "location": "query", "field": "q", "message": "unknown field `bogus`", "start": 0, "end": 5 }]
+    },
+    "problem_rate_limited": {
+      "type": "urn:rshoney:problem:rate_limited",
+      "title": "Too many requests; retry later.",
+      "status": 429,
+      "code": "rate_limited",
+      "retry_after_seconds": 7,
+      "request_id": "req_01kc2v4m5d8y7q3w9e6r2t1y0f"
+    }
+  }
+}
