@@ -548,9 +548,35 @@ impl LocalSigner {
         Self { key, key_id }
     }
 
+    /// A signer over a kept Ed25519 seed: 64 hexadecimal characters (surrounding white space
+    /// ignored). The same seed gives the same key id across restarts, so documents published
+    /// before a restart still verify on the nodes that pinned the key. Errors never quote the
+    /// text.
+    pub fn from_seed_hex(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if text.len() != 64 {
+            return Err(format!(
+                "expected 64 hexadecimal characters (an Ed25519 seed), found {} characters",
+                text.chars().count()
+            ));
+        }
+        let mut seed = [0u8; 32];
+        hex::decode_to_slice(text, &mut seed)
+            .map_err(|_| "expected 64 hexadecimal characters (an Ed25519 seed)".to_owned())?;
+        let key = rsh_core::fleet::signing::SigningKey::from_bytes(&seed);
+        seed.fill(0);
+        let key_id = key_id_for(&key.verifying_key());
+        Ok(Self { key, key_id })
+    }
+
     /// The verifying key (for tests and for configuring nodes).
     pub fn verifying_key(&self) -> rsh_core::fleet::signing::VerifyingKey {
         self.key.verifying_key()
+    }
+
+    /// The verifying key as nodes pin it (`desired_state.trusted_keys`: key id → this hex).
+    pub fn public_key_hex(&self) -> String {
+        hex::encode(self.key.verifying_key().to_bytes())
     }
 }
 

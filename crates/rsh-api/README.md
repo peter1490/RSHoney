@@ -137,6 +137,20 @@ name, synced, renamed over the target. The token is never logged, printed or ret
 names the key id and the file. Each start mints a new key and replaces the file; earlier keys
 stay valid until they expire or are revoked.
 
+### Fleet signing key and honeytoken minter
+
+- `[signing] key_file` (`RSH_API_SIGNING_KEY_FILE`): the Ed25519 seed (64 hex digits) that signs
+  the desired state, so farm nodes that trust its key id keep pulling after a restart. Without
+  it the key is generated per process. `rsh-api --print-signing-key` prints the key id and
+  public key as JSON (for the nodes' `trusted_keys`) and exits; a malformed file is refused
+  without quoting it.
+- `[honeytokens] keyring_file` and `kinds_file` (`RSH_API_HONEYTOKEN_KEYRING_FILE`,
+  `RSH_API_HONEYTOKEN_KINDS_FILE`), both or neither: honeytokens are minted by rsh-honeytoken's
+  keyring (`modules::honeytokens::keyring::KeyringMinter`) with the same files the workers'
+  scanner reads, so the pipeline recognises what the API mints; each token is registered with
+  `placement = "minter:<n>"`. Without them the development minter's values are recognised by
+  nothing (a warning says so at start-up).
+
 ## Public API
 
 ```rust

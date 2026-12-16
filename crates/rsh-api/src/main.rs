@@ -12,6 +12,8 @@
 //!   buckets, then exit;
 //! * `--dev-memory-stores`: serve on `rsh-store`'s in-memory doubles (nothing persists);
 //!   refused unless asked.
+//! * `--print-signing-key`: print the key id and public key of `[signing] key_file` as JSON
+//!   (what nodes pin in `desired_state.trusted_keys`), then exit;
 //! * `--dev-api-key-file <path>`: development only (`--dev-memory-stores` or `RSH_API_DEV=1`):
 //!   mint an API key at start-up and write its token to `<path>`, owner-only
 //!   ([`rsh_api::dev`]).
@@ -55,6 +57,9 @@ struct Args {
     /// Address to listen on (overrides `RSH_API_LISTEN` and the file).
     #[arg(long)]
     listen: Option<std::net::SocketAddr>,
+    /// Print the key id and public key of `[signing] key_file` as JSON, then exit.
+    #[arg(long, conflicts_with_all = ["check", "migrate"])]
+    print_signing_key: bool,
 }
 
 fn init_logs(format: &str) {
@@ -108,6 +113,10 @@ fn load(args: &Args) -> Result<DeployConfig, String> {
     if let Some(p) = &args.dev_api_key_file {
         cfg.dev.api_key_file = Some(p.clone());
     }
+    if args.print_signing_key {
+        // Public key material only: no store, identity provider or secret is needed.
+        return Ok(cfg);
+    }
     cfg.resolve_secrets().map_err(|e| e.to_string())?;
     cfg.validate().map_err(|e| e.to_string())?;
     Ok(cfg)
@@ -124,6 +133,15 @@ async fn main() -> std::process::ExitCode {
         }
     };
     init_logs(&cfg.api.log_format);
+    if args.print_signing_key {
+        return match print_signing_key(&cfg) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rsh-api: {e}");
+                std::process::ExitCode::from(2)
+            }
+        };
+    }
     let result = if args.check {
         check(&cfg).await
     } else if args.migrate {
@@ -139,6 +157,20 @@ async fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// `{"key_id": …, "public_key": …}` of the configured signing key (public material only).
+fn print_signing_key(cfg: &DeployConfig) -> Result<(), String> {
+    use rsh_api::modules::fleet::model::Signer as _;
+    let signer =
+        cfg.signing.signer().map_err(|e| e.to_string())?.ok_or(
+            "no signing key configured: set [signing] key_file or RSH_API_SIGNING_KEY_FILE",
+        )?;
+    println!(
+        "{}",
+        serde_json::json!({"key_id": signer.key_id(), "public_key": signer.public_key_hex()})
+    );
+    Ok(())
 }
 
 fn oidc_verifier(
@@ -247,8 +279,37 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
             Arc::new(StoreBackend::memory(env.clone()))
         }
     };
-    let mut builder = backend
-        .install(ApiBuilder::new(env.clone(), config.clone()))
+    let mut builder = backend.install(ApiBuilder::new(env.clone(), config.clone()));
+    match cfg.signing.signer().map_err(|e| e.to_string())? {
+        Some(signer) => {
+            use rsh_api::modules::fleet::model::Signer as _;
+            tracing::info!(key_id = %signer.key_id(), "desired-state signing key loaded from its file");
+            builder = builder.with_port::<dyn rsh_api::modules::fleet::model::Signer>(
+                std::sync::Arc::new(signer),
+            );
+        }
+        None => tracing::warn!(
+            "no [signing] key_file: documents for nodes are signed with a key drawn now, and \
+             what this process publishes stops verifying on the nodes once it restarts"
+        ),
+    }
+    match cfg
+        .honeytokens
+        .minter(env.clone())
+        .map_err(|e| e.to_string())?
+    {
+        Some(minter) => {
+            tracing::info!("honeytokens minted with rsh-honeytoken from the configured keyring");
+            builder = builder.with_port::<dyn rsh_api::modules::honeytokens::model::TokenMinter>(
+                std::sync::Arc::new(minter),
+            );
+        }
+        None => tracing::warn!(
+            "no [honeytokens] keyring_file and kinds_file: honeytokens get synthetic development \
+             values the pipeline never recognises"
+        ),
+    }
+    let mut builder = builder
         .with_port::<rsh_api::modules::artifacts::model::ShareSettings>(Arc::new(
             cfg.sharing.clone(),
         ))

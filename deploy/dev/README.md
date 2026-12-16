@@ -17,6 +17,7 @@ just dev-clickhouse       # clickhouse-client in the events store
 just dev-up-monitoring    # same + Prometheus and Grafana
 just dev-down             # stop, keep data
 just dev-reset            # stop and delete volumes (asks first)
+just demo-e2e             # the whole platform end to end: see "Local demo" below
 ```
 
 Without `just` (from the repository root):
@@ -181,3 +182,145 @@ news and plugin pre-installation are off).
 - RustFS web console (port 9901) was not exercised beyond start-up.
 - The stack does not model zone separation (docs/07 §2.1): everything shares
   one Docker network. That belongs to the deployment code, not to dev.
+
+## Local demo: the whole platform on this machine (`deploy/dev/demo`)
+
+The data platform above plus `rsh-api`, `rsh-workers` and `rsh-farm`, built in
+debug from the working tree and run on the host, with a demo fleet of five
+decoys and a scripted attack. **Development only**, like the rest of this
+directory: every listener binds `127.0.0.1`, every account and host name is
+fictional, and the farm's egress stays at default-deny.
+
+```sh
+just demo-up              # build, start the stack (if not running), API, workers, farm
+just demo-up --fresh      # the same, after deleting the rsh-dev volumes
+just demo-status          # what runs and where it listens
+just demo-attack          # the scripted attack (or some steps: just demo-attack ssh ftp)
+just demo-e2e             # down, up --fresh, attack, check everything through the API, down
+just demo-logs farm       # follow a log: api, tls, workers, farm
+just demo-console         # the console (npm run dev) against the demo's API
+just demo-down            # stop what demo-up started, and nothing else
+```
+
+Without `just`: `deploy/dev/demo/demo.sh up|status|attack|e2e|logs|down` and
+`deploy/dev/demo/console.sh`. `DEMO_SKIP_BUILD=1` reuses the last binaries;
+`DEMO_KEEP=1 just demo-e2e` leaves the demo running after the checks.
+Requirements: Docker, cargo, Python 3 (standard library only), openssl, curl,
+lsof; the OpenSSH client for the SSH step (without it the step is skipped
+and the SSH checks fail);
+Node.js 22 for the console.
+
+### What runs
+
+| Part | Where (all `127.0.0.1`) | Notes |
+| --- | --- | --- |
+| `rsh-api` | `:8081` | development mode; dev API key (role admin) in `.run/api-key` |
+| TLS front (`lib/tls_proxy.py`) | `:8443` | the farm pulls its signed desired state over HTTPS only; local CA in `.run/tls/` |
+| `rsh-workers` | `:9102` (ops) | the whole pipeline, store sinks on, demo rules in `demo/workers/` |
+| `rsh-farm` | `:9101` (ops) | node `demo-farm-1`, features `svc-shell,svc-ftp,svc-mail,svc-redis,svc-postgres,svc-mysql` |
+| decoys | http `:28080`, ssh `:22222`, ftp `:22121` (data `:28100-28199`), smtp `:22525`, redis `:26379`, postgresql `:25432`, mysql `:23306` | `bind_map` maps the decoys' documentation addresses (198.51.100.10-14) to loopback |
+
+Ports are set in `demo/demo.env`. Run-time state lives in `deploy/dev/.run/`
+(git-ignored): keys (fleet signing key, honeytoken keyring, credential keys),
+rendered configuration, logs, pids, copies of the binaries, attack manifests.
+`demo down` stops the components it recorded and stops the stack only when
+`demo up` started it (`.run/stack-started-by-demo`); a failed `demo up` stops
+what it started. Volumes are deleted only by `--fresh` (and by `demo-e2e`).
+
+Start-up order: migrations (`rsh-api --migrate`, retried while the stores
+settle), the API, the TLS front, `lib/seed.py` (registers the profile
+version, releases kill switches an earlier run left engaged, `rsh fleet
+apply` of `demo/fleet.yaml.tmpl`, publishes the desired state, issues the
+node credential, mints the honeytoken the attack plants), the workers, then
+`rsh-farm --check` and the farm.
+
+The decoys' personas, descriptors and detection rules under `demo/` are
+illustrative and marked `UNVERIFIED — not captured from a reference system`;
+the profile is the `illustrative-gateway` fixture of `rsh-profile`.
+
+### The attack (`demo/attack`)
+
+Only ever targets `127.0.0.1`; uses `curl` and `ssh` when installed and plain
+sockets otherwise. Each run writes `.run/attack/<run>/manifest.json`: every
+connection's exact client bytes, every credential tried and whether it was
+right, uploads with their SHA-256. Steps:
+
+- **http**: a scan with exploit-shaped requests (`.env`, `.git/config`, path
+  traversal, SQL injection, an SSRF-style `?url=` to a documentation address,
+  JNDI and Shellshock user agents), basic-auth guessing, and the planted honey
+  API key presented to an export URL;
+- **ssh**: six wrong passwords, then the persona's account with commands;
+- **ftp**: anonymous login, then a honey account, `LIST` and `STOR` of a script;
+- **redis**: `INFO`, `AUTH` guesses, the `CONFIG SET dir/dbfilename` + `SET`
+  + `SAVE` file-drop sequence, `REPLICAOF` to a documentation address and back;
+- **smtp**: an open-relay probe, then `STARTTLS` and `AUTH PLAIN`;
+- **postgresql** (SCRAM and MD5) and **mysql** (native and caching_sha2):
+  wrong and right logins, then queries.
+
+### What `just demo-e2e` checks
+
+One line per check, `PASS`, `FAIL`, `GAP` (a known platform gap, with its
+reason) or `SKIP`; the exit status is non-zero when any check fails. All
+through the API with the dev key, except the kill-switch release, which the
+API reserves to people (two Dex users sign in with authorization code + PKCE).
+
+| Check | What it asserts |
+| --- | --- |
+| `live.stream_during_attack` | `GET /api/v1/live/sessions` (server-sent events) delivered decoy sessions while the attack ran |
+| `session.<protocol>` | sessions exist for each of the seven protocols |
+| `recording.<protocol>` | the session's recording manifest and `wire.pcapng` download (digests verified), and the client byte stream in the capture equals what the attack sent (SSH: the identification line; the rest is encrypted) |
+| `credentials.captured` | every attempt the attack made is captured, right ones `accepted`, wrong ones not |
+| `credentials.reveal_refused` | clear-text reveal without a named grant answers 403 `grant_required` |
+| `alerts.raised_by_rules` | alerts raised by `low.bruteforce`, `low.credential-attempt`, `med.file-dropped` and `high.honeytoken-trip`, each naming its rule |
+| `actors.clustered` | the attacking source is clustered into actors spanning several sessions |
+| `artifacts.ftp_upload` | the uploaded file is an artifact with the same SHA-256 and size, and its sample is held |
+| `honeytoken.trip_recorded` | the honey API key's use is a token trip on that token |
+| `cli.sessions_search_and_get` | `rsh sessions search` and `rsh sessions get` work with the dev key |
+| `killswitch.engage_stops_decoy` | `POST /api/v1/kill-switches` on the web decoy: the farm stops listening within seconds and refuses connections |
+| `killswitch.release_two_person` | release requested by one person, approved by another, executed: the decoy listens again |
+| `audit.sensitive_reads` | the audit log holds the evidence downloads and the refused reveal the checks made |
+| `console.list_operations_contract` | the console's live contract test (`console/src/api/live.contract.test.ts`): every list operation the console's modules use, through the console's HTTP transport, validated against the contract (`SKIP` when the console's dependencies are not installed) |
+
+### What the demo proves, and what it does not
+
+It proves that the pieces fit: the farm pulls and verifies a signed desired
+state from the API, serves seven protocols, records sessions to the object
+store and publishes events on NATS; the workers turn them into sessions,
+credentials, alerts, actors, artifacts and token trips in the stores; the API
+serves all of it, enforces grants and two-person release, audits reads and
+streams live sessions; the CLI and the console's transport work against it.
+Two consecutive clean starts pass every check (see below).
+
+It does not prove:
+
+- fidelity: the personas, profile and rules are illustrative, written from
+  memory; nothing here says a decoy is indistinguishable from a real product;
+- the edge path (`rsh-edge`, sensors, tunnels), twins, the sandbox, sharing
+  feeds, reports, integrations, retention: not exercised;
+- scale, memory under load, or behaviour across restarts of a running demo;
+- the console's pages in a browser: the launcher and the sign-in flow it uses
+  are scripted, but no page is driven (the live test covers the transport and
+  the contract of every list the pages call, not their rendering);
+- production settings: no TLS between components except the farm's pull,
+  development API key, public credentials, one host.
+
+### Verified (2026-12-16, macOS arm64, Docker 29.10.2)
+
+`just demo-e2e` twice in a row from a clean start: 26 passed, 0 failed, 0
+gaps each time (two to three minutes each with warm build caches); afterwards no
+demo process, no listener on the demo ports and no `rsh-dev-*` container
+remained. Every listener the demo starts was checked with `lsof` to bind
+`127.0.0.1` only.
+
+### Known issues
+
+- A password equal to its user name (`ubuntu`/`ubuntu`) makes the credential
+  scrubber redact the user name of that attempt too (`[redacted]`): the
+  conservative choice, kept; the check matches such attempts last.
+- The contract describes `Surface.transport`'s default (`tcp`) in prose only,
+  so `rsh fleet plan` sees a difference unless a definition spells
+  `transport: tcp` out; the demo fleet does.
+- `rsh-farm` reports metrics with a doubled prefix
+  (`rsh_farm_rsh_farm_decoys_running`), and its recorder stores uploaded
+  files in the captures bucket only; the workers copy a sample into the
+  artifacts bucket when the malware stage reads it.

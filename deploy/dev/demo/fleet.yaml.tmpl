@@ -1,0 +1,87 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Demo fleet (deploy/dev/demo): applied with `rsh fleet apply` by `demo.sh up`, after
+# lib/render.py has replaced ${VAR} from demo.env and inlined the persona documents
+# (`@include`, the same files the farm reads from catalog/personas/). Every name, address
+# and account is invented: addresses are documentation range 198.51.100.0/24, which the
+# farm's bind_map maps to 127.0.0.1 (nothing listens anywhere else).
+version: 1
+sensors:
+  - id: sns_01m9ytw73beeya5y5bgwyh8dzb
+    name: demo-edge-1
+    group: demo
+    addresses: [198.51.100.10, 198.51.100.11, 198.51.100.12, 198.51.100.13, 198.51.100.14]
+    # Placeholder: the demo has no sensor tunnel (the farm listens on loopback itself).
+    tunnel_public_key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    state: active
+farm_nodes:
+  - name: ${DEMO_FARM_NODE}
+    max_sessions: 64
+    state: active
+personas:
+  - id: prs_01m9ytw742e02bn58ysdvb3sc2
+    @include ${DEMO}/catalog/personas/prs_01m9ytw742e02bn58ysdvb3sc2.yaml
+  - id: prs_01m9ytw74repp9msrw7c1m1g11
+    @include ${DEMO}/catalog/personas/prs_01m9ytw74repp9msrw7c1m1g11.yaml
+  - id: prs_01m9ytw75fewevyrssmzwjatd3
+    @include ${DEMO}/catalog/personas/prs_01m9ytw75fewevyrssmzwjatd3.yaml
+  - id: prs_01m9ytw765ex6rh8wfkfr0xf1v
+    @include ${DEMO}/catalog/personas/prs_01m9ytw765ex6rh8wfkfr0xf1v.yaml
+  - id: prs_01m9ytw76xeatajp326v8bxkyh
+    @include ${DEMO}/catalog/personas/prs_01m9ytw76xeatajp326v8bxkyh.yaml
+decoys:
+  - id: dcy_01m9ytw77he23s75kdrpbnnnv8
+    name: web-01
+    persona: prs_01m9ytw742e02bn58ysdvb3sc2
+    profiles:
+      - profile: illustrative-gateway@4.2.1
+        surfaces: [{port: ${DEMO_HTTP_PORT}, protocol: http, transport: tcp}]
+    addresses: [198.51.100.10]
+    sensor_group: demo
+    exposure: internal
+    lifecycle: active
+    labels: {campaign: local-demo}
+  - id: dcy_01m9ytw788expt7g9p249vvfjf
+    name: jump-01
+    persona: prs_01m9ytw74repp9msrw7c1m1g11
+    profiles:
+      - profile: illustrative-gateway@4.2.1
+        surfaces: [{port: ${DEMO_SSH_PORT}, protocol: ssh, transport: tcp}]
+    addresses: [198.51.100.11]
+    sensor_group: demo
+    exposure: internal
+    lifecycle: active
+    labels: {campaign: local-demo}
+  - id: dcy_01m9ytw78zenjbgsckjev70yfq
+    name: files-01
+    persona: prs_01m9ytw75fewevyrssmzwjatd3
+    profiles:
+      - profile: illustrative-gateway@4.2.1
+        surfaces: [{port: ${DEMO_FTP_PORT}, protocol: ftp, transport: tcp}]
+    addresses: [198.51.100.12]
+    sensor_group: demo
+    exposure: internal
+    lifecycle: active
+    labels: {campaign: local-demo}
+  - id: dcy_01m9ytw79nehjtjt04s679ff3t
+    name: mail-01
+    persona: prs_01m9ytw765ex6rh8wfkfr0xf1v
+    profiles:
+      - profile: illustrative-gateway@4.2.1
+        surfaces: [{port: ${DEMO_SMTP_PORT}, protocol: smtp, transport: tcp}]
+    addresses: [198.51.100.13]
+    sensor_group: demo
+    exposure: internal
+    lifecycle: active
+    labels: {campaign: local-demo}
+  - id: dcy_01m9ytw7adefs9jmw8cdxqsss2
+    name: db-01
+    persona: prs_01m9ytw76xeatajp326v8bxkyh
+    profiles:
+      - profile: illustrative-gateway@4.2.1
+        surfaces: [{port: ${DEMO_REDIS_PORT}, protocol: redis, transport: tcp}, {port: ${DEMO_POSTGRES_PORT}, protocol: postgresql, transport: tcp}, {port: ${DEMO_MYSQL_PORT}, protocol: mysql, transport: tcp}]
+    addresses: [198.51.100.14]
+    sensor_group: demo
+    exposure: internal
+    lifecycle: active
+    labels: {campaign: local-demo}

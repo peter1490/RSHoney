@@ -180,7 +180,7 @@ pub fn session_row(r: &SessionRecord) -> Option<SessionRow> {
         paths: list(&s.paths, MAX_LISTED, MAX_TEXT),
         file_digests,
         honey_credential_used: s.honey_credential_used,
-        capture_sha256: None,
+        capture_sha256: s.capture_sha256.clone(),
         detail,
     })
 }

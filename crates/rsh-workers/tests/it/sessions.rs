@@ -169,6 +169,76 @@ async fn closed_connections_close_the_session_after_grace() {
     h.finish().await.unwrap();
 }
 
+/// The seam the dev demo hit: the farm reports the session's sealed recording manifest on the
+/// connection close (`rshoney.capture.manifest_sha256`); the session summary and the row the
+/// API serves (`capture_sha256`) must carry it, or no recording can be downloaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_recording_digest_of_the_close_reaches_the_session_row() {
+    let env = support::test_env(47);
+    let mut h = Harness::builder().env(env.clone()).start().await.unwrap();
+    let sid = support::session_id(&env);
+    let decoy = support::decoy_id(&env);
+    let digest = "AB".repeat(32);
+    h.send_event(
+        &conn(&sid, "192.0.2.7", &decoy, 0, 1, ConnectionPhase::Open),
+        "farm-1",
+    )
+    .await
+    .unwrap();
+    let mut close = conn(&sid, "192.0.2.7", &decoy, 1, 2, ConnectionPhase::Close);
+    close
+        .rshoney
+        .capture
+        .get_or_insert_with(Default::default)
+        .extra
+        .insert("manifest_sha256".into(), serde_json::json!(digest));
+    h.send_event(&close, "farm-1").await.unwrap();
+    // A malformed digest on a later event of the same session changes nothing.
+    let mut odd = conn(&sid, "192.0.2.7", &decoy, 1, 3, ConnectionPhase::Close);
+    odd.rshoney
+        .capture
+        .get_or_insert_with(Default::default)
+        .extra
+        .insert(
+            "manifest_sha256".into(),
+            serde_json::json!("../../etc/passwd"),
+        );
+    h.send_event(&odd, "farm-1").await.unwrap();
+    h.settle().await.unwrap();
+    env.advance(Duration::from_secs(130));
+    h.tick().await.unwrap();
+    h.checkpoint().await.unwrap();
+    let record = h
+        .derived()
+        .into_iter()
+        .filter_map(|(_, d)| match d {
+            DerivedRecord::Session(s) if s.summary.session_id == sid => Some(s),
+            _ => None,
+        })
+        .max_by_key(|s| s.summary.version)
+        .unwrap();
+    assert!(record.summary.closed);
+    assert_eq!(
+        record.summary.capture_sha256.as_deref(),
+        Some(digest.to_ascii_lowercase().as_str())
+    );
+    let row = rsh_workers::sinks::store::rows::session_row(&record).unwrap();
+    assert_eq!(row.capture_sha256, Some(digest.to_ascii_lowercase()));
+
+    // A session whose close reports nothing keeps no digest.
+    let other = support::session_id(&env);
+    h.send_event(
+        &conn(&other, "192.0.2.8", &decoy, 200, 4, ConnectionPhase::Close),
+        "farm-1",
+    )
+    .await
+    .unwrap();
+    h.settle().await.unwrap();
+    let s = sessions(&h, &other);
+    assert!(s.iter().all(|(x, _)| x.capture_sha256.is_none()));
+    h.finish().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn visits_group_sessions_across_decoys() {
     let env = support::test_env(43);

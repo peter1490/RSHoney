@@ -52,7 +52,21 @@ pub fn new_summary(session_id: &str, at: Timestamp) -> SessionSummary {
         usernames: Vec::new(),
         files: Vec::new(),
         honey_credential_used: false,
+        capture_sha256: None,
     }
+}
+
+/// The recording manifest digest a farm node reports on a connection close
+/// (`rshoney.capture.manifest_sha256`), lower case, when it is 64 hexadecimal characters.
+pub fn capture_manifest_sha256(ev: &Event) -> Option<String> {
+    let v = ev
+        .rshoney
+        .capture
+        .as_ref()?
+        .extra
+        .get("manifest_sha256")?
+        .as_str()?;
+    (v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())).then(|| v.to_ascii_lowercase())
 }
 
 fn clip(s: &str, n: usize) -> String {
@@ -160,6 +174,7 @@ pub fn apply(s: &mut SessionSummary, ev: &Event, ann: &Annotations, at: Timestam
                         .and_then(|f| f.name.as_deref())
                         .map(|n| clip(n, lim.sample_chars)),
                     artifact_id: r.artifact.as_ref().and_then(|a| a.id.clone()),
+                    size: f.and_then(|f| f.size),
                 };
                 if !s.files.contains(&fr) {
                     s.files.push(fr);
@@ -184,6 +199,9 @@ pub fn apply(s: &mut SessionSummary, ev: &Event, ann: &Annotations, at: Timestam
         .saturating_add(u64::try_from(ann.token_trips.len()).unwrap_or(u64::MAX));
     if ann.credential.as_ref().is_some_and(|a| a.honey_used) {
         s.honey_credential_used = true;
+    }
+    if s.capture_sha256.is_none() {
+        s.capture_sha256 = capture_manifest_sha256(ev);
     }
 
     // Decoy, endpoints, transport, protocols.

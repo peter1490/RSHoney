@@ -149,8 +149,14 @@ pub struct IndicatorSpec {
 /// A `honeytoken_trips` row (when the honeytoken is known to the state store).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TripSpec {
-    /// Honeytoken.
-    pub token: Id<core::Honeytoken>,
+    /// Honeytoken, when the placement directory names it.
+    pub token: Option<Id<core::Honeytoken>>,
+    /// Kind (descriptor) the token was recognised as.
+    pub kind: String,
+    /// Placement number the token encodes. Without a directory entry, the token is the
+    /// `honeytokens` row the API registered for this kind and placement
+    /// (`placement = "minter:<n>"`).
+    pub placement: u32,
     /// Idempotency key of the trip record (the row identifier derives from it).
     pub key: String,
     /// When.
@@ -310,17 +316,16 @@ pub fn projections(d: &Derived) -> Vec<Projection> {
                 .as_ref()
                 .and_then(|p| p.honeytoken_id.as_deref())
                 .and_then(|s| s.parse::<Id<core::Honeytoken>>().ok());
-            match token {
-                Some(token) => vec![Projection::TokenTrip(TripSpec {
-                    token,
-                    key: d.key.clone(),
-                    tripped_at: t.observed.at,
-                    source_ip: t.observed.source_ip.as_deref().and_then(host_net),
-                    event_key: Some(bounded(&t.observed.event_key, MAX_TEXT)),
-                    detail: serde_json::to_value(t).unwrap_or(Value::Null),
-                })],
-                None => Vec::new(),
-            }
+            vec![Projection::TokenTrip(TripSpec {
+                token,
+                kind: bounded(&t.kind, MAX_IDENT),
+                placement: t.placement,
+                key: d.key.clone(),
+                tripped_at: t.observed.at,
+                source_ip: t.observed.source_ip.as_deref().and_then(host_net),
+                event_key: Some(bounded(&t.observed.event_key, MAX_TEXT)),
+                detail: serde_json::to_value(t).unwrap_or(Value::Null),
+            })]
         }
         DerivedRecord::Finding(f) => {
             let mut out: Vec<Projection> = if f.stage == "cluster" {
@@ -351,12 +356,15 @@ pub fn projections(d: &Derived) -> Vec<Projection> {
             out.extend(
                 sm.files
                     .iter()
-                    .filter_map(|f| f.sha256.as_deref().and_then(sha256_of))
+                    .filter_map(|f| {
+                        let sha256 = f.sha256.as_deref().and_then(sha256_of)?;
+                        Some((sha256, f.size.and_then(|n| i64::try_from(n).ok())))
+                    })
                     .take(MAX_LISTED)
-                    .map(|sha256| {
+                    .map(|(sha256, size)| {
                         Projection::Object(ObjectSpec {
                             sha256,
-                            size: None,
+                            size,
                             session_id: session_id.clone(),
                             source_ip,
                             severity: None,
@@ -701,6 +709,43 @@ mod tests {
 
     fn ts(ms: i64) -> Timestamp {
         Timestamp::from_unix_millis(ms).unwrap()
+    }
+
+    /// The seam the dev demo hit: a file uploaded to a decoy became an artifact of size 0,
+    /// because the session's file list dropped the size the farm reported.
+    #[test]
+    fn a_session_file_becomes_an_artifact_row_with_its_size() {
+        let mut sm = crate::stages::sessionise::summary::new_summary(
+            "ses_01m9z8s8qffz7s0pa2vdbc6r6t",
+            ts(1_767_225_600_000),
+        );
+        sm.files.push(crate::records::FileRef {
+            sha256: Some("5B".repeat(32)),
+            name: Some("/home/alice/update.sh".into()),
+            artifact_id: None,
+            size: Some(180),
+        });
+        sm.files.push(crate::records::FileRef {
+            sha256: Some("not-a-digest".into()),
+            name: None,
+            artifact_id: None,
+            size: Some(1),
+        });
+        let rec = crate::records::SessionRecord {
+            phase: crate::records::SessionPhase::Closed,
+            summary: sm,
+        };
+        let p = projections(&Derived::stored("k", DerivedRecord::Session(Box::new(rec))));
+        let objects: Vec<&ObjectSpec> = p
+            .iter()
+            .filter_map(|x| match x {
+                Projection::Object(o) => Some(o),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].sha256, "5b".repeat(32));
+        assert_eq!(objects[0].size, Some(180));
     }
 
     #[test]

@@ -1,0 +1,53 @@
+# UNVERIFIED — not captured from a reference system
+#
+# rsh-workers configuration of the local demo (rendered by demo.sh into deploy/dev/.run/;
+# `${NAME}` comes from the environment demo.sh builds). The bus and store connections come
+# from the RSH_* variables of deploy/dev/.env.example (RSH_NATS_URL with the platform user,
+# RSH_CLICKHOUSE_*, RSH_DATABASE_URL, RSH_S3_*). Development values only.
+bus:
+  provision: true
+  topology:
+    streams:
+      - { name: EVENTS, subjects: ["rsh.farm.>"], duplicate_window_secs: 120, storage: file }
+      - { name: QUARANTINE, subjects: ["rsh.dlq.>"], storage: file }
+    consumers:
+      - stream: EVENTS
+        name: ingest
+        ack_wait_ms: 30000
+        max_deliveries: 20
+        dead_letter_subject: rsh.dlq.ingest
+        max_ack_pending: 1000
+source:
+  consumers: [{ stream: EVENTS, name: ingest }]
+pipeline:
+  lanes: 2
+  tick_interval_ms: 1000
+  checkpoint_interval_ms: 1000
+state: { kind: store, name: demo }
+sinks:
+  events: { kind: store }
+  derived: { kind: store }
+  publish: { kind: none }
+store:
+  kind: remote
+ops:
+  listen: ${DEMO_WORKERS_OPS}
+stages:
+  credentials:
+    keys_file: ${RUN}/workers/credintel-keys.yaml
+    allow_ephemeral_keys: false
+  enrich:
+    honeytokens:
+      keyring_file: ${RUN}/honeytokens/keyring.yaml
+      kinds_file: ${DEMO}/honeytokens/illustrative-kinds.yaml
+  sessionise:
+    # Short windows so the demo's sessions close (and reach the stores) within seconds.
+    inactivity_secs: 20
+    connection_grace_secs: 2
+  alert:
+    rules_file: ${DEMO}/workers/illustrative-demo-rules.yaml
+    engine_file: ${DEMO}/workers/illustrative-alert-engine.yaml
+    emit: { updated: true }
+  cluster:
+    descriptor_file: ${DEMO}/workers/illustrative-cluster.yaml
+  malware: {}

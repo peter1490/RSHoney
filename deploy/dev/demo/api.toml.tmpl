@@ -1,0 +1,30 @@
+# UNVERIFIED — not captured from a reference system
+#
+# rsh-api configuration of the local demo (rendered by demo.sh into deploy/dev/.run/).
+# Stores come from the RSH_* variables of deploy/dev/.env.example; every key and
+# credential named here is generated under deploy/dev/.run/ at `demo.sh up`.
+# Development values only.
+
+[api]
+listen = "${DEMO_API_LISTEN}"
+hsts = false
+
+[oidc]
+issuer = "${OIDC_ISSUER}"
+audience = "rsh-api"
+groups_claim = "groups"
+console_client_id = "rsh-console"
+cli_client_id = "rsh-cli"
+
+[honeytokens]
+keyring_file = "${RUN}/honeytokens/keyring.yaml"
+kinds_file = "${DEMO}/honeytokens/illustrative-kinds.yaml"
+
+[signing]
+key_file = "${RUN}/api/fleet-signing.key"
+
+[dev]
+development = true
+api_key_file = "${RUN}/api-key"
+api_key_roles = ["admin"]
+api_key_lifetime_days = 1

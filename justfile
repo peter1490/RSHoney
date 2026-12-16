@@ -225,6 +225,47 @@ run bin *args:
     [ "${1:-}" = "--" ] && shift
     exec cargo run --package "{{ bin }}" --bin "{{ bin }}" -- "$@"
 
+# --- Local demo (deploy/dev/demo) ------------------------------------------------
+# The whole platform on this machine, loopback only: data platform, rsh-api,
+# rsh-workers and rsh-farm with a demo fleet. State in deploy/dev/.run/.
+
+# Start the demo (`just demo-up --fresh` resets the rsh-dev volumes first).
+[group('demo')]
+[positional-arguments]
+demo-up *args:
+    deploy/dev/demo/demo.sh up "$@"
+
+# What the demo runs and where it listens.
+[group('demo')]
+demo-status:
+    deploy/dev/demo/demo.sh status
+
+# Stop everything the demo started, and nothing else.
+[group('demo')]
+demo-down:
+    deploy/dev/demo/demo.sh down
+
+# Attack the running demo's decoys from 127.0.0.1 (`just demo-attack ssh ftp`).
+[group('demo')]
+[positional-arguments]
+demo-attack *args:
+    deploy/dev/demo/demo.sh attack "$@"
+
+# Clean start, attack, check everything through the API, stop (DEMO_KEEP=1 keeps it up).
+[group('demo')]
+demo-e2e:
+    deploy/dev/demo/demo.sh e2e
+
+# Follow one component's log: api, workers, farm, tls.
+[group('demo')]
+demo-logs name="api":
+    deploy/dev/demo/demo.sh logs {{ name }}
+
+# Console dev server against the running demo's API (sign in as admin@rsh-dev.test).
+[group('demo')]
+demo-console:
+    deploy/dev/demo/console.sh
+
 # --- Images (deploy/docker) ----------------------------------------------------
 
 # Build the runtime image of one binary: `just image rsh-farm`.

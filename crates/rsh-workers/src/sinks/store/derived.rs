@@ -937,12 +937,42 @@ impl StoreDerivedSink {
         Err(contention("published_indicators"))
     }
 
+    /// The live `honeytokens` row the API registered for a minted token: same kind
+    /// (descriptor) and `placement = "minter:<n>"`. `None` when there is none, or more than
+    /// one (ambiguous: no trip is attributed to a guess).
+    async fn minted_token(
+        &self,
+        kind: &str,
+        placement: u32,
+    ) -> Result<Option<Versioned<Honeytoken>>, StoreError> {
+        if kind.is_empty() || placement == 0 {
+            return Ok(None);
+        }
+        let q = ListQuery::new(2)
+            .when(Cond::Eq("kind".into(), SqlValue::Text(kind.to_owned())))
+            .when(Cond::Eq(
+                "placement".into(),
+                SqlValue::Text(format!("minter:{placement}")),
+            ));
+        let mut page = self.state.list::<Honeytoken>(&q).await?;
+        Ok(if page.items.len() == 1 {
+            page.items.pop()
+        } else {
+            None
+        })
+    }
+
     async fn trip(&self, s: &TripSpec) -> Result<RowOutcome, StoreError> {
-        let Some(token) = self.state.get::<Honeytoken>(s.token).await? else {
+        let token = match s.token {
+            Some(id) => self.state.get::<Honeytoken>(id).await?,
+            None => self.minted_token(&s.kind, s.placement).await?,
+        };
+        let Some(token) = token else {
             // Not a honeytoken of this state store (another deployment, or retired and
             // purged): the trip is kept as a document only.
             return Ok(RowOutcome::Skipped);
         };
+        let token_id = token.record.id;
         let tripped_at = micros(s.tripped_at);
         let Some(id) =
             derived_id::<model::TokenTrip>(tripped_at.unix_millis(), &format!("trip:{}", s.key))
@@ -953,7 +983,7 @@ impl StoreDerivedSink {
         if self.state.get::<TokenTrip>(id).await?.is_none() {
             let row = TokenTrip {
                 id,
-                token_id: s.token,
+                token_id,
                 tripped_at,
                 source_ip: s.source_ip,
                 event_key: s.event_key.clone(),
@@ -984,7 +1014,7 @@ impl StoreDerivedSink {
             {
                 Ok(_) => return Ok(RowOutcome::Written),
                 Err(StoreError::Conflict { .. }) => {
-                    match self.state.get::<Honeytoken>(s.token).await? {
+                    match self.state.get::<Honeytoken>(token_id).await? {
                         Some(t) => token = t,
                         None => return Ok(outcome),
                     }
@@ -1443,5 +1473,110 @@ impl DerivedReader {
     /// The state store.
     pub fn state(&self) -> &Arc<dyn StateStore> {
         &self.state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::records::{DerivedRecord, TokenTripRecord, TripObservation};
+    use crate::sinks::DerivedStore;
+    use crate::sinks::store::DocRetention;
+    use rsh_base::{Env, TestEnv};
+    use rsh_store::actor_state::MemoryCasActorStateStore;
+    use rsh_store::state::MemoryStateStore;
+
+    fn trip(kind: &str, placement: u32, n: u32) -> Derived {
+        Derived::stored(
+            format!("trip-{n}"),
+            DerivedRecord::TokenTrip(TokenTripRecord {
+                kind: kind.into(),
+                class: "api_key".into(),
+                role: "secret".into(),
+                placement,
+                planted: None,
+                observed: TripObservation {
+                    decoy_id: None,
+                    session_id: None,
+                    source_ip: Some("192.0.2.9".into()),
+                    event_key: format!("event-{n}"),
+                    field: "url.query".into(),
+                    at: rsh_core::Timestamp::from_unix_millis(1_797_000_000_000).unwrap(),
+                },
+                offset: 0,
+                length: 41,
+                transformations: Vec::new(),
+                context: "api_key=[token]".into(),
+                method: "mac".into(),
+                key_standing: Some("current".into()),
+            }),
+        )
+    }
+
+    /// The seam the dev demo hit: the API registers each token it mints as a `honeytokens`
+    /// row (kind = descriptor, placement = `minter:<n>`), and no placement directory names it.
+    /// A trip on such a token must still become a `honeytoken_trips` row for that token, and
+    /// the token must turn `tripped`; an unknown or ambiguous placement names no token.
+    #[tokio::test]
+    async fn a_trip_on_a_token_the_api_minted_is_recorded_against_it() {
+        let env: Arc<dyn Env> = Arc::new(TestEnv::new(1_797_000_000, 7));
+        let state: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new(env.clone()));
+        let docs = DocStore::new(
+            Arc::new(MemoryCasActorStateStore::new(env.clone())),
+            4,
+            DocRetention::default(),
+        );
+        let sink = StoreDerivedSink::new(
+            docs,
+            state.clone(),
+            DerivedMappingConfig::default(),
+            crate::sinks::SinkPolicy::default(),
+        );
+        let token = |placement: &str, fp: &str| Honeytoken {
+            id: Id::generate(env.as_ref()),
+            kind: "illustrative-demo-api-key".into(),
+            label: "demo".into(),
+            decoy_id: None,
+            placement: Some(placement.into()),
+            fingerprint: fp.into(),
+            state: TokenState::Planted,
+        };
+        let known = token("minter:77", "fp-77");
+        state.create("test", &known).await.unwrap();
+        // Two rows claiming placement 88: ambiguous.
+        state
+            .create("test", &token("minter:88", "fp-88a"))
+            .await
+            .unwrap();
+        state
+            .create("test", &token("minter:88", "fp-88b"))
+            .await
+            .unwrap();
+
+        sink.write(&[
+            trip("illustrative-demo-api-key", 77, 1),
+            trip("illustrative-demo-api-key", 99, 2),
+            trip("illustrative-demo-api-key", 88, 3),
+            trip("another-kind", 77, 4),
+        ])
+        .await
+        .unwrap();
+
+        let trips = state
+            .list::<TokenTrip>(&ListQuery::new(10))
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(trips.len(), 1, "{trips:?}");
+        assert_eq!(trips[0].record.token_id, known.id);
+        assert_eq!(trips[0].record.detail["placement"], json!(77));
+        let after = state.get::<Honeytoken>(known.id).await.unwrap().unwrap();
+        assert_eq!(after.record.state, TokenState::Tripped);
+        // Replaying the batch changes nothing.
+        sink.write(&[trip("illustrative-demo-api-key", 77, 1)])
+            .await
+            .unwrap();
+        let again = state.list::<TokenTrip>(&ListQuery::new(10)).await.unwrap();
+        assert_eq!(again.items.len(), 1);
     }
 }

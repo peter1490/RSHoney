@@ -7,6 +7,7 @@
 //! `revealHoneytokenValue`, which is audited with its reason before the value is opened.
 //! Lists, details, graphs and trips never carry it: they carry its keyed hash.
 
+pub mod keyring;
 pub mod model;
 
 use std::collections::BTreeMap;

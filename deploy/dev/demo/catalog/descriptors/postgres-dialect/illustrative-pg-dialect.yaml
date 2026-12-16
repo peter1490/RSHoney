@@ -1,0 +1,82 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative PostgreSQL dialect (rsh-pg-exchanges/1) for the farm's service tests: answers to
+# a few statements clients and scanners send on connect (version, identity, database list,
+# catalogue probes), a recorded refusal for password hashes and an outbound-connection
+# function. Every value is invented. Do not deploy.
+format: rsh-pg-exchanges/1
+default_param_type: 25
+max_rows: 1000
+
+session:
+  set_tag: SET
+  reset_tag: RESET
+  show: { type_oid: 25, type_size: -1, type_modifier: -1, tag: SHOW }
+  transactions:
+    - { words: [begin], kind: begin, tag: BEGIN }
+    - { words: [start, transaction], kind: begin, tag: START TRANSACTION }
+    - { words: [commit], kind: commit, tag: COMMIT }
+    - { words: [end], kind: commit, tag: COMMIT }
+    - { words: [rollback], kind: rollback, tag: ROLLBACK }
+    - { words: [abort], kind: rollback, tag: ROLLBACK }
+  commit_in_failed_tag: ROLLBACK
+  begin_in_block_notice:
+    fields: [[S, WARNING], [V, WARNING], [C, "25001"], [M, "example: already in a block"]]
+  no_transaction_notice:
+    fields: [[S, WARNING], [V, WARNING], [C, "25P01"], [M, "example: no block open"]]
+
+exchanges:
+  - id: version
+    match: { normalized: "select version()" }
+    results:
+      - columns: [{ name: version, type_oid: 25, type_size: -1 }]
+        rows: [[{ template: "ExampleSQL {fact.version} on {fact.platform|unknown}" }]]
+        tag: "SELECT {rows}"
+
+  - id: select-one
+    match: { normalized_literals: "select ?" }
+    results:
+      - columns: [{ name: "?column?", type_oid: 23, type_size: 4 }]
+        rows: [["1"]]
+        tag: SELECT 1
+
+  - id: whoami
+    match: { normalized: "select current_user" }
+    results:
+      - columns: [{ name: current_user, type_oid: 19, type_size: 64 }]
+        rows: [[{ template: "{session.user}" }]]
+        tag: SELECT 1
+
+  - id: current-database
+    match: { normalized: "select current_database()" }
+    results:
+      - columns: [{ name: current_database, type_oid: 19, type_size: 64 }]
+        rows: [[{ template: "{session.database}" }]]
+        tag: SELECT 1
+
+  - id: databases
+    match: { prefix: "select datname from pg_database" }
+    results:
+      - columns: [{ name: datname, table_oid: 1262, column: 2, type_oid: 19, type_size: 64 }]
+        rows: [[postgres], [appdb], [template1], [template0]]
+        tag: SELECT 4
+
+  - id: password-hashes
+    match: { pattern: "^select .* from pg_shadow" }
+    results:
+      - error:
+          fields: [[S, ERROR], [V, ERROR], [C, "42501"], [M, "example: no read access to pg_shadow"]]
+
+  - id: dblink-refused
+    match: { prefix: "select dblink_connect" }
+    results:
+      - error:
+          fields: [[S, ERROR], [V, ERROR], [C, "08001"], [M, "example: could not establish connection"]]
+
+  - id: copy-loot-in
+    match: { prefix: "copy loot from stdin" }
+    results:
+      - copy_in: { format: 0, columns: [0, 0], tag_prefix: "COPY " }
+
+functions:
+  - { oid: 1299, result: { template: "{now:[year]}" } }

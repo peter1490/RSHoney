@@ -122,10 +122,19 @@ impl Needles {
     /// Replaces every occurrence in the strings (and object keys are left alone) of `v`,
     /// skipping the object at `skip` (a path of keys from the root). Returns the count.
     pub fn scrub_value(&self, v: &mut Value, skip: &[&str]) -> usize {
-        self.walk(v, skip, 0)
+        if skip.is_empty() {
+            return self.walk(v, &[], 0);
+        }
+        self.walk(v, &[skip], 0)
     }
 
-    fn walk(&self, v: &mut Value, skip: &[&str], depth: usize) -> usize {
+    /// Like [`Needles::scrub_value`], skipping every value at one of `skips` (paths of keys
+    /// from the root).
+    pub fn scrub_value_except(&self, v: &mut Value, skips: &[&[&str]]) -> usize {
+        self.walk(v, skips, 0)
+    }
+
+    fn walk(&self, v: &mut Value, skips: &[&[&str]], depth: usize) -> usize {
         // serde_json's own recursion limit bounds the depth of anything parsed; this is a
         // second guard for values built in memory.
         if depth > 256 {
@@ -137,16 +146,22 @@ impl Needles {
             Value::Object(o) => {
                 let mut n = 0;
                 for (k, x) in o.iter_mut() {
-                    let sub: &[&str] = match skip.split_first() {
-                        Some((first, rest)) if first == k => {
+                    let mut sub: Vec<&[&str]> = Vec::new();
+                    let mut skipped = false;
+                    for path in skips {
+                        if let Some((first, rest)) = path.split_first()
+                            && first == k
+                        {
                             if rest.is_empty() {
-                                continue;
+                                skipped = true;
+                            } else {
+                                sub.push(rest);
                             }
-                            rest
                         }
-                        _ => &[],
-                    };
-                    n += self.walk(x, sub, depth + 1);
+                    }
+                    if !skipped {
+                        n += self.walk(x, &sub, depth + 1);
+                    }
                 }
                 n
             }
@@ -154,6 +169,25 @@ impl Needles {
         }
     }
 }
+
+/// Fields of an event that its producer sets and an attacker never writes: they are not
+/// scrubbed, so that a guessed password equal to a protocol name (`redis` on a Redis decoy)
+/// cannot erase what the session was (`network.protocol`, `event.dataset`). Attacker-written
+/// text (`event.original`, `user.name`, URLs, lines, bodies) is still scrubbed.
+pub const PRODUCER_FIELDS: &[&[&str]] = &[
+    &["rshoney", "credential"],
+    &["event", "dataset"],
+    &["event", "kind"],
+    &["event", "category"],
+    &["event", "type"],
+    &["event", "module"],
+    &["event", "id"],
+    &["network", "protocol"],
+    &["network", "transport"],
+    &["network", "type"],
+    &["rshoney", "decoy"],
+    &["rshoney", "session"],
+];
 
 /// Percent-encodes everything outside the URL-unreserved set.
 fn percent_encode(s: &str) -> String {
@@ -218,6 +252,33 @@ mod tests {
                 password: pw.into(),
             },
         }
+    }
+
+    /// The seam the dev demo hit: `AUTH redis` on a Redis decoy turned the session's
+    /// protocol into the redaction marker. Producer-set fields stay; attacker text does not.
+    #[test]
+    fn a_password_equal_to_the_protocol_name_leaves_the_protocol_alone() {
+        let n = Needles::of(&cred("redis"));
+        let mut v = serde_json::json!({
+            "event": {"dataset": "redis", "kind": "event", "original": "AUTH redis"},
+            "network": {"protocol": "redis", "transport": "tcp"},
+            "rshoney": {
+                "credential": {"secret": "redis"},
+                "decoy": {"id": "dcy_x", "profile": "redis"},
+                "line": {"raw": "AUTH redis", "argument": "redis"}
+            },
+            "user": {"name": "redis"}
+        });
+        let count = n.scrub_value_except(&mut v, PRODUCER_FIELDS);
+        assert_eq!(v["network"]["protocol"], "redis");
+        assert_eq!(v["event"]["dataset"], "redis");
+        assert_eq!(v["rshoney"]["decoy"]["profile"], "redis");
+        assert_eq!(v["rshoney"]["credential"]["secret"], "redis");
+        assert_eq!(v["event"]["original"], "AUTH [redacted]");
+        assert_eq!(v["rshoney"]["line"]["raw"], "AUTH [redacted]");
+        assert_eq!(v["rshoney"]["line"]["argument"], "[redacted]");
+        assert_eq!(v["user"]["name"], "[redacted]");
+        assert_eq!(count, 4);
     }
 
     #[test]

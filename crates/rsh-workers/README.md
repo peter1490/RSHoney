@@ -39,7 +39,7 @@ cluster → malware → alert → publish`. Every stage is always built; an anal
 | sessionise | session | Session summaries from transactions; out-of-order, late and duplicate events; sessions across restarts; closes by inactivity, connection close, maximum duration and capacity, with a reason; rate-limited opened/updated/closed records on the live feed. |
 | visits | source | Sessions of one source across decoys within a gap window. |
 | cluster | single | rsh-cluster: links between sessions and sources, actors and campaigns (created, merged, split, ended) as `Link` and `Finding` records. |
-| malware | single | rsh-malware: digests from file events; static triage of the sample read from the object store in a bounded side lane (nothing executed or contacted); verdict findings and indicators. |
+| malware | single | rsh-malware: digests from file events; static triage of the sample read from the object store in a bounded side lane (nothing executed or contacted); verdict findings and indicators. With the store sinks, the object store reads the artifacts bucket and falls back to the captures bucket the farm records into, keeping a copy as an artifact; a sample not stored yet is fetched again for `missing_object_wait_ms`. |
 | alert | single | rsh-alert: rule packs over events and records, deduplication, thresholds and sequences; typed `Alert` records (opened, renotified, updated, closed). |
 | publish | single | rsh-publish: policy and per-destination decisions, outbox released only after the checkpoint commits, delivery ledger; typed `Publication` records. |
 
@@ -90,12 +90,12 @@ cluster → malware → alert → publish`. Every stage is always built; an anal
 
 | `DerivedRecord` | Typed rsh-store entity | Generic form (document kind, mode) |
 |---|---|---|
-| `Session` | `sessions` row (id = the session id; a later version replaces an earlier one; the highest alert severity, the resolved actor and the capture are kept; without a resolved actor, the actor the cluster stage made the session a `member` of, the latest membership winning, also when the link is written after the row), and an `objects` row per valid file digest | `session`, versioned by `summary.version` |
+| `Session` | `sessions` row (id = the session id; `capture_sha256` = the recording manifest digest the close event names; a later version replaces an earlier one; the highest alert severity, the resolved actor and the capture are kept; without a resolved actor, the actor the cluster stage made the session a `member` of, the latest membership winning, also when the link is written after the row), and an `objects` row per valid file digest | `session`, versioned by `summary.version` |
 | `Visit` | `visits` row (unique `visit_key`, versioned) | `visit`, versioned |
 | `Finding` (cluster: actor and campaign changes) | `actors`, `actor_links`, `campaigns`, and a `findings` row | `finding`, once |
 | `Finding` (malware `malware_analysis`) | `objects` (size, severity, `flagged`), and a `findings` row | `finding`, once |
 | `Finding` (other stages) | `findings` row, once (detail capped at 16 KiB) | `finding`, once |
-| `TokenTrip` | `honeytoken_trips` row; the token `planted → tripped` | `token_trip`, once |
+| `TokenTrip` | `honeytoken_trips` row; the token `planted → tripped`. The token is the one the trip names, else the single `honeytokens` row the API's keyring minter registered for the trip's kind and placement (`placement = "minter:<n>"`) | `token_trip`, once |
 | `Alert` | `alerts`, one row per alert id (first/last seen, occurrences, status); `alert_details` with the same id (sessions, sources, actors, reasons, the decoy and its exposure class from the first session's row; the console's triage fields are never touched, only an engine close sets `closed`); the severity of up to 16 of its sessions is raised (`sessions` row, or a `session_severity` document the row reads when written later) | `alert`, once per record |
 | `Indicator` | `published_indicators` in the feed `rsh-workers-observed` (disabled, TLP red) | `indicator`, once |
 | `Publication` (delivered) | `published_indicators` in the destination's feed, when that feed is a known id | `publication`, once |

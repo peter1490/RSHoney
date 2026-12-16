@@ -297,6 +297,9 @@ pub struct FileRef {
     pub name: Option<String>,
     /// Artifact identifier.
     pub artifact_id: Option<String>,
+    /// Size in bytes, as the producer reported it (`file.size`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 /// The session summary the console's session view needs (docs/05 §2.3).
@@ -358,6 +361,11 @@ pub struct SessionSummary {
     pub files: Vec<FileRef>,
     /// A honey credential was used.
     pub honey_credential_used: bool,
+    /// SHA-256 of the session's sealed recording manifest (lower-case hex), as the farm
+    /// reports it on the connection close (`rshoney.capture.manifest_sha256`). The API serves
+    /// it as the session's `capture_sha256`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_sha256: Option<String>,
 }
 
 /// A visit: the sessions of one source across decoys within a window.

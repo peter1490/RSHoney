@@ -403,7 +403,7 @@ impl Credentials {
         if !needles.is_empty() {
             let mut v = serde_json::to_value(&*ev)
                 .map_err(|e| StageError::Failed(format!("event encode: {e}")))?;
-            let n = needles.scrub_value(&mut v, &["rshoney", "credential"]);
+            let n = needles.scrub_value_except(&mut v, scrub::PRODUCER_FIELDS);
             if n > 0 {
                 *ev = serde_json::from_value(v)
                     .map_err(|e| StageError::Failed(format!("event decode: {e}")))?;

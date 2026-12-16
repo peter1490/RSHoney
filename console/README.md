@@ -83,6 +83,28 @@ paths.*; entityPath(kind, id); consolePathOf(apiHref)
 A production build fails when `VITE_RSH_API` is not `http`, when `VITE_RSH_AUTH` is set to
 anything but `oidc`, or when an output chunk contains the mock or the development sign-in.
 
+Development server only: `RSH_DEV_API_PROXY=http://127.0.0.1:8081` (not a `VITE_` variable, so
+it never reaches the bundle) makes `npm run dev` forward `/api`, `/healthz` and `/readyz` to a
+running API, so the console and the API share an origin as they do when deployed.
+`deploy/dev/demo/console.sh` (`just demo-console`) runs the console this way against the local
+demo; sign in through the dev stack's Dex as `admin@rsh-dev.test` / `rshoney-dev-only`.
+
+## Live contract check
+
+`src/api/live.contract.test.ts` calls every list operation the modules' code names, through
+the HTTP transport, against a running API, and validates each page against the contract. It is
+skipped unless `RSH_LIVE_API` names the API's origin (loopback only, unless
+`RSH_LIVE_API_ALLOW_REMOTE=1`):
+
+```sh
+RSH_LIVE_API=http://127.0.0.1:8081 RSH_LIVE_API_KEY_FILE=../deploy/dev/.run/api-key \
+  npx vitest run --reporter=verbose src/api/live.contract.test.ts
+```
+
+Operations nested under a parent take the parent list's first id; a parent with no rows, and
+operations behind a named grant (refused to API keys with the declared 403 `grant_required`),
+are reported as warnings rather than checked. `just demo-e2e` runs it as one of its checks.
+
 ## Verified and not verified
 
 Verified by tests in this directory:

@@ -33,6 +33,10 @@ parking_lot = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Honeytoken minting over the keyring and kind descriptors the workers read (`[honeytokens]`),
+# so every token the API hands out is one the pipeline recognises.
+rsh-honeytoken = { workspace = true }
+serde_yaml_ng = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -65,7 +69,6 @@ proptest = { workspace = true }
 # One direction only: rsh-api dev-depends on rsh-workers, never the reverse.
 rsh-workers = { path = "../rsh-workers" }
 rsh-credintel = { workspace = true }
-rsh-honeytoken = { workspace = true }
 rsh-bus = { workspace = true }
 
 [lints]

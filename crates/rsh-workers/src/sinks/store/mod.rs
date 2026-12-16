@@ -26,6 +26,7 @@ mod docs;
 mod events;
 pub mod ids;
 pub mod mapping;
+pub mod promote;
 pub mod rows;
 
 use std::sync::Arc;
@@ -169,8 +170,17 @@ impl StoreBackends {
         let objects = Arc::new(rsh_store::objects::S3ObjectStore::new(
             &cfg.s3,
             rsh_store::objects::ObjectKind::Artifact,
+            env.clone(),
+        )?);
+        // Samples the farm recorded live in the captures bucket (see [`promote`]).
+        let captures = Arc::new(rsh_store::objects::S3ObjectStore::new(
+            &cfg.s3,
+            rsh_store::objects::ObjectKind::Capture,
             env,
         )?);
+        let samples: Arc<dyn rsh_core::ports::ObjectStore> = Arc::new(
+            promote::PromotingObjectStore::new(objects.clone(), captures),
+        );
         let probes: Vec<Probe> = vec![
             {
                 let e = events.clone();
@@ -203,7 +213,7 @@ impl StoreBackends {
             events,
             state: pg,
             docs,
-            objects,
+            objects: samples,
             in_memory: false,
             probes,
         })

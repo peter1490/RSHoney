@@ -23,6 +23,13 @@
 //! clickhouse_password_file = "/run/secrets/rsh-clickhouse-password"
 //! s3_secret_access_key_file = "/run/secrets/rsh-s3-secret"
 //!
+//! [honeytokens]                # mint with rsh-honeytoken (the workers read the same files)
+//! keyring_file = "/run/secrets/rsh-honeytoken-keyring"
+//! kinds_file = "/etc/rsh/honeytoken-kinds.yaml"
+//!
+//! [signing]                   # the key nodes pin to verify the desired state
+//! key_file = "/run/secrets/rsh-fleet-signing-key"   # Ed25519 seed, 64 hex characters
+//!
 //! [dev]
 //! memory_stores = false         # true: rsh-store's in-memory doubles (development only)
 //! development = false           # true: a development deployment on real stores
@@ -322,6 +329,71 @@ pub struct DeployConfig {
     pub sharing: crate::modules::artifacts::model::ShareSettings,
     /// Validity checking of captured credentials (off by default).
     pub validity: ValiditySection,
+    /// The key that signs the documents nodes pull (desired state, kill switches).
+    pub signing: SigningSection,
+    /// How honeytoken values are minted.
+    pub honeytokens: HoneytokensSection,
+}
+
+/// `[honeytokens]`: mint with `rsh-honeytoken` over a keyring and kind descriptors, the files
+/// rsh-workers' enrich stage reads (`stages.enrich.honeytokens`), so the pipeline recognises
+/// every token the API creates. Without both files the API mints synthetic development values
+/// that nothing recognises (no trip is ever recorded for them).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HoneytokensSection {
+    /// Keyring: YAML list of `rsh-honeytoken` key entries (`RSH_API_HONEYTOKEN_KEYRING_FILE`).
+    pub keyring_file: Option<PathBuf>,
+    /// Kind descriptors: YAML list (`RSH_API_HONEYTOKEN_KINDS_FILE`).
+    pub kinds_file: Option<PathBuf>,
+}
+
+impl HoneytokensSection {
+    /// The keyring minter, `None` without configuration (the development minter stays).
+    pub fn minter(
+        &self,
+        env: Arc<dyn Env>,
+    ) -> Result<Option<crate::modules::honeytokens::keyring::KeyringMinter>, DeployError> {
+        match (&self.keyring_file, &self.kinds_file) {
+            (None, None) => Ok(None),
+            (Some(k), Some(d)) => {
+                crate::modules::honeytokens::keyring::KeyringMinter::from_files(k, d, env)
+                    .map(Some)
+                    .map_err(|m| invalid("honeytokens", m))
+            }
+            _ => Err(invalid(
+                "honeytokens",
+                "set both keyring_file and kinds_file, or neither",
+            )),
+        }
+    }
+}
+
+/// `[signing]`: the key that signs what nodes pull.
+///
+/// Without `key_file` the server signs with a key drawn at start-up: documents it publishes
+/// stop verifying on the nodes as soon as it restarts, because the published copies are kept
+/// in the state store while the key is not. Set it on every deployment whose nodes pull.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SigningSection {
+    /// File holding the Ed25519 seed as 64 hexadecimal characters
+    /// (`RSH_API_SIGNING_KEY_FILE`). Read at start; never printed.
+    pub key_file: Option<PathBuf>,
+}
+
+impl SigningSection {
+    /// The signer of `key_file`, or `None` without one (the fleet module then draws a key).
+    pub fn signer(&self) -> Result<Option<crate::modules::fleet::model::LocalSigner>, DeployError> {
+        let Some(path) = &self.key_file else {
+            return Ok(None);
+        };
+        let text = read_bounded(path)
+            .map_err(|m| invalid("signing.key_file", format!("{}: {m}", path.display())))?;
+        crate::modules::fleet::model::LocalSigner::from_seed_hex(&text)
+            .map(Some)
+            .map_err(|m| invalid("signing.key_file", format!("{}: {m}", path.display())))
+    }
 }
 
 /// Environment variables read (besides `RSH_*_FILE` for the three secrets).
@@ -339,6 +411,9 @@ pub const ENV_VARS: &[&str] = &[
     "RSH_API_DEV_MEMORY_STORES",
     "RSH_API_DEV",
     "RSH_API_DEV_API_KEY_FILE",
+    "RSH_API_SIGNING_KEY_FILE",
+    "RSH_API_HONEYTOKEN_KEYRING_FILE",
+    "RSH_API_HONEYTOKEN_KINDS_FILE",
     "RSH_CLICKHOUSE_URL",
     "RSH_CLICKHOUSE_DATABASE",
     "RSH_CLICKHOUSE_USER",
@@ -456,6 +531,18 @@ impl DeployConfig {
         if let Some(v) = get("RSH_API_DEV_API_KEY_FILE") {
             let v = v.trim();
             self.dev.api_key_file = (!v.is_empty()).then(|| PathBuf::from(v));
+        }
+        if let Some(v) = get("RSH_API_SIGNING_KEY_FILE") {
+            let v = v.trim();
+            self.signing.key_file = (!v.is_empty()).then(|| PathBuf::from(v));
+        }
+        if let Some(v) = get("RSH_API_HONEYTOKEN_KEYRING_FILE") {
+            let v = v.trim();
+            self.honeytokens.keyring_file = (!v.is_empty()).then(|| PathBuf::from(v));
+        }
+        if let Some(v) = get("RSH_API_HONEYTOKEN_KINDS_FILE") {
+            let v = v.trim();
+            self.honeytokens.kinds_file = (!v.is_empty()).then(|| PathBuf::from(v));
         }
         for (k, field) in [
             ("RSH_DATABASE_URL_FILE", 0),
@@ -935,5 +1022,120 @@ mod tests {
             toml::from_str::<DeployConfig>("[api]\nlisten_on = 1\n").is_err(),
             "unknown keys are refused"
         );
+    }
+
+    /// A unique scratch file under the system temporary directory (no tempfile dependency).
+    fn scratch(name: &str, content: &str) -> PathBuf {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p =
+            std::env::temp_dir().join(format!("rsh-api-{name}-{}-{n}-{seq}", std::process::id()));
+        std::fs::write(&p, content).unwrap();
+        p
+    }
+
+    #[test]
+    fn honeytokens_take_both_files_from_the_environment_or_neither() {
+        let env: Arc<dyn Env> = Arc::new(rsh_base::SystemEnv::new());
+        let mut c = DeployConfig::default();
+        assert!(c.honeytokens.minter(env.clone()).unwrap().is_none());
+        let keyring = scratch(
+            "honey-keyring",
+            &format!(
+                "- {{ id: 1, secret: \"{}\", state: active }}\n",
+                "7b".repeat(32)
+            ),
+        );
+        let kinds = scratch(
+            "honey-kinds",
+            "- type: template\n  id: illustrative-env-key\n  class: api_key\n  carriers:\n    \
+             - role: secret\n      format:\n        templates:\n          \
+             - - literal: \"ek_\"\n            - { chars: base62, len: 24 }\n",
+        );
+        c.apply_env(&vars(&[(
+            "RSH_API_HONEYTOKEN_KEYRING_FILE",
+            keyring.to_str().unwrap(),
+        )]))
+        .unwrap();
+        let err = c.honeytokens.minter(env.clone()).unwrap_err().to_string();
+        assert!(err.contains("both"), "{err}");
+        c.apply_env(&vars(&[(
+            "RSH_API_HONEYTOKEN_KINDS_FILE",
+            kinds.to_str().unwrap(),
+        )]))
+        .unwrap();
+        let minter = c.honeytokens.minter(env).unwrap().unwrap();
+        use crate::modules::honeytokens::model::TokenMinter;
+        assert_eq!(minter.descriptors()[0].id, "illustrative-env-key");
+        // The redacted configuration names the files, never what they hold.
+        let shown = c.redacted();
+        assert!(!shown.contains(&"7b".repeat(32)), "{shown}");
+        std::fs::remove_file(keyring).ok();
+        std::fs::remove_file(kinds).ok();
+    }
+
+    #[test]
+    fn a_kept_signing_key_signs_under_the_same_id_across_restarts() {
+        // The seam the dev demo hit: published documents live in the state store, so a key
+        // drawn at each start makes every node refuse them after a restart.
+        let seed = "8f".repeat(32);
+        let path = scratch("signing", &format!("{seed}\n"));
+        let mut c = DeployConfig::default();
+        c.apply_env(&vars(&[(
+            "RSH_API_SIGNING_KEY_FILE",
+            path.to_str().unwrap(),
+        )]))
+        .unwrap();
+        let first = c.signing.signer().unwrap().unwrap();
+        let second = c.signing.signer().unwrap().unwrap();
+        use crate::modules::fleet::model::Signer as _;
+        assert_eq!(first.key_id(), second.key_id());
+        assert_eq!(first.public_key_hex(), second.public_key_hex());
+        assert_eq!(first.public_key_hex().len(), 64);
+        // What a node pins verifies what the second process signs.
+        let doc = futures::executor::block_on(second.sign(
+            "rshoney.desired-state.v1",
+            &serde_json::json!({"generation": 1}),
+        ))
+        .unwrap();
+        let mut trusted = rsh_core::fleet::signing::TrustedKeys::new();
+        trusted
+            .insert_hex(first.key_id(), &first.public_key_hex())
+            .unwrap();
+        let payload: serde_json::Value = doc
+            .verify("rshoney.desired-state.v1", &trusted, 1 << 20)
+            .unwrap();
+        assert_eq!(payload["generation"], 1);
+        assert!(!c.redacted().contains(&seed), "the seed is never printed");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn a_malformed_signing_key_is_refused_without_quoting_it() {
+        for bad in ["not-hex-at-all", &"zz".repeat(32), &"ab".repeat(31)] {
+            let path = scratch("bad-signing", bad);
+            let c = DeployConfig {
+                signing: SigningSection {
+                    key_file: Some(path.clone()),
+                },
+                ..DeployConfig::default()
+            };
+            let err = c.signing.signer().err().unwrap().to_string();
+            assert!(err.contains("signing.key_file"), "{err}");
+            assert!(!err.contains(bad), "{err}");
+            std::fs::remove_file(path).ok();
+        }
+        let missing = DeployConfig {
+            signing: SigningSection {
+                key_file: Some(PathBuf::from("/nonexistent/rsh-api-signing-key")),
+            },
+            ..DeployConfig::default()
+        };
+        assert!(missing.signing.signer().is_err());
+        assert!(DeployConfig::default().signing.signer().unwrap().is_none());
     }
 }
