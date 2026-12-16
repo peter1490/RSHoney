@@ -77,7 +77,9 @@ describe('Approvals inbox', () => {
     await waitFor(() =>
       expect(router.state.location.pathname).toMatch(/^\/admin\/approvals\/apv_/),
     );
-    expect(await screen.findByText(HOSTILE.attribute)).toBeInTheDocument();
+    // Queried again on every attempt: the inbox that showed the reason is being replaced by the
+    // request's page, and an element found on the way out is no longer in the document.
+    await waitFor(() => expect(screen.getByText(HOSTILE.attribute)).toBeInTheDocument());
     // My own request: approving is refused, with the reason.
     const approve = await screen.findByRole('button', { name: 'Approve' });
     expect(approve).toBeDisabled();

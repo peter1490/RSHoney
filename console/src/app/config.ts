@@ -3,7 +3,7 @@
  *
  * Production builds always talk to the real API with single sign-on: `import.meta.env.PROD`
  * short-circuits every choice, so the mock and the development sign-in are not even bundled,
- * and `build/productionGuard.ts` fails a production build asked for either.
+ * and `tooling/productionGuard.ts` fails a production build asked for either.
  */
 
 export type EnvironmentName = 'development' | 'staging' | 'production';

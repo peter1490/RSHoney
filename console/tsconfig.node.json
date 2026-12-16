@@ -17,6 +17,6 @@
     "noFallthroughCasesInSwitch": true,
     "erasableSyntaxOnly": true
   },
-  "include": ["vite.config.ts", "eslint.config.js", "build/**/*.ts", "scripts/**/*.d.mts"],
-  "exclude": ["build/**/*.test.ts"]
+  "include": ["vite.config.ts", "eslint.config.js", "tooling/**/*.ts", "scripts/**/*.d.mts"],
+  "exclude": ["tooling/**/*.test.ts"]
 }

@@ -103,7 +103,7 @@ Verified by tests in this directory:
 - Downloads only through `downloadObject`, as inert attachments; no blob URL while viewing bytes.
 - Hostile fixtures (markup, `javascript:` URLs, traversal, bidi file names, injections, terminal
   escapes) render as text in every session tab and in search results; pivots quote values.
-- Production guard (`build/productionGuard.test.ts`) and a clean production bundle.
+- Production guard (`tooling/productionGuard.test.ts`) and a clean production bundle.
 - Overview figures agree with the session searches their tiles link to.
 - No dead ends across modules (`src/app/links.test.tsx`): every identifier a mock answer names
   resolves in the module that owns it, every link a crawled page shows leads to a record its

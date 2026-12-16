@@ -268,7 +268,7 @@ Mock data rules:
   render as text.
 
 The mock and the development sign-in are never in a production build: `import.meta.env.PROD`
-selects the HTTP runtime, and `build/productionGuard.ts` fails `vite build` when a production
+selects the HTTP runtime, and `tooling/productionGuard.ts` fails `vite build` when a production
 build asks for the mock or contains either (tested).
 
 ## Shared components

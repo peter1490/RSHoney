@@ -4,7 +4,7 @@
  * identity (roles only, no secret) is kept in this tab's sessionStorage so a reload stays signed in.
  *
  * Never part of a production build: the app imports this file only when `import.meta.env.PROD`
- * is false, and `build/productionGuard.ts` fails a production build that contains the marker.
+ * is false, and `tooling/productionGuard.ts` fails a production build that contains the marker.
  */
 
 import { PERMISSIONS, ROLES } from '@/api/generated/meta';

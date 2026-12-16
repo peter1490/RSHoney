@@ -1,6 +1,6 @@
 /**
  * Development runtime: the mock transport serving the development sign-in's identity.
- * Never part of a production build (see `runtime.ts` and `build/productionGuard.ts`).
+ * Never part of a production build (see `runtime.ts` and `tooling/productionGuard.ts`).
  */
 
 import { createMockTransport } from '@/api/mock';
