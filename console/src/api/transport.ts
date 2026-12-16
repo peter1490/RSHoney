@@ -6,6 +6,7 @@
  */
 
 import type { ApiResult, ArgsOptional, CallArgs, OperationId } from './contract';
+import type { SseLimits, StreamOperationId, StreamSink } from './stream';
 
 /** A file answer (downloads and list exports). */
 export interface FileResult {
@@ -35,4 +36,17 @@ export interface Transport {
     args: CallArgs<I>,
     accept: 'application/octet-stream' | 'text/csv' | 'application/x-ndjson',
   ): Promise<FileResult>;
+  /**
+   * Reads one connection of a server-sent event stream (operations marked `x-rsh-stream`),
+   * passing each frame to `sink` through the bounded parser of `stream.ts`. Resolves when the
+   * server ends the stream; rejects with `ApiError` (problem documents, 401 reported as session
+   * expiry, network) or `AbortError` when `args.signal` aborts. Never reconnects: `openStream` and
+   * `useApiStream` do. Optional so that test doubles of the transport need not implement it.
+   */
+  stream?<I extends StreamOperationId>(
+    id: I,
+    args: CallArgs<I>,
+    sink: StreamSink,
+    limits?: Partial<SseLimits>,
+  ): Promise<void>;
 }

@@ -15,6 +15,7 @@ export const SECRET_OPERATIONS = [
   'issueSensorCredential',
   'revealCredentialSecret',
   'revealHoneytokenValue',
+  'rotateNodeCredential',
   'rotateWebhookSecret',
 ] as const satisfies readonly OperationId[];
 

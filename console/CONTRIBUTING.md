@@ -138,6 +138,21 @@ through the API (`useExport(id, args, 'csv' | 'jsonl', baseName)`): they are aud
 catalogue's exported fields. Pass `exportMenu` to `DataTable` to replace its export of the rows
 on screen.
 
+### Streams
+
+Operations marked `x-rsh-stream` (today `streamSessions`, the live feed) are read with
+`useApiStream(id, args, { onEvent, onLagged })`, never with `useApiQuery`: events go to `onEvent`,
+already parsed by a bounded parser (line and event size caps; malformed frames dropped and
+counted) and narrowed to the contract's types, and never enter the query cache. The hook returns
+the stream's state (`status`: `connecting`, `open`, `retrying`, `stopped`; `error`; `lagged`, the
+events the API dropped because the console read too slowly; `malformed`) and `restart()`. It
+reconnects with capped backoff and jitter after a close, a network failure, a 5xx or 429
+(`too_many_streams` included, honouring `Retry-After`), stops on 401 (the session-expiry flow takes
+over), 400 and 403, and closes on unmount or when `args` change (`null` disconnects). Keep what a
+page shows from a stream in a bounded buffer, and show `lagged` and `too_many_streams` to the user.
+Mock streams are `streams: { streamSessions: (req, ctx, out) => … }` in a module's `mock.ts`:
+`out.event(name, data)`, `out.after(ms, fn)` on the mock's stream clock, `out.close()`.
+
 ### Search fields
 
 The fields of a list operation come from the API (`getListFields`, see `useListFields` in

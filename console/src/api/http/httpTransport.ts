@@ -22,6 +22,12 @@ import {
   type OperationId,
 } from '../contract';
 import { ApiError, errorFromResponse } from '../errors';
+import {
+  readEventStream,
+  type SseLimits,
+  type StreamOperationId,
+  type StreamSink,
+} from '../stream';
 import type { CallRest, FileResult, Transport } from '../transport';
 
 export interface HttpTransportOptions {
@@ -207,5 +213,30 @@ export function createHttpTransport(options: HttpTransportOptions): Transport {
     };
   }
 
-  return { kind: 'http', call, fetchFile } as Transport;
+  async function stream<I extends StreamOperationId>(
+    id: I,
+    args: CallArgs<I>,
+    sink: StreamSink,
+    limits?: Partial<SseLimits>,
+  ): Promise<void> {
+    const meta = operation(id);
+    if (!meta.stream) throw new Error(`${id} is not a stream operation`);
+    const a = args as Partial<CallArgs<OperationId>>;
+    const res = await send(id, a, 'text/event-stream, application/problem+json');
+    const ctype = res.headers.get('Content-Type') ?? '';
+    if (!/^text\/event-stream\b/i.test(ctype.trim()) || !res.body) {
+      void res.body?.cancel().catch(() => undefined);
+      throw new ApiError({
+        status: res.status,
+        code: 'contract_violation',
+        title: 'Unexpected answer',
+        detail: `${id} did not answer text/event-stream.`,
+        operationId: id,
+      });
+    }
+    sink.onOpen?.();
+    await readEventStream(res.body, sink, { signal: a.signal, limits, operationId: id });
+  }
+
+  return { kind: 'http', call, fetchFile, stream } as Transport;
 }

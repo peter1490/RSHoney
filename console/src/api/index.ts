@@ -28,11 +28,24 @@ export {
   useApiMutation,
   useApiQuery,
   useApiResource,
+  useApiStream,
   useInvalidateModules,
   useSecretMutation,
   type ApiMutationOptions,
   type ApiQueryOptions,
+  type ApiStreamOptions,
 } from './hooks';
+export {
+  IDLE_STREAM,
+  openStream,
+  type StreamArgs,
+  type StreamEvent,
+  type StreamHandle,
+  type StreamLagged,
+  type StreamOperationId,
+  type StreamState,
+  type StreamStatus,
+} from './stream';
 export { useDownload, useDownloadHref, useExport } from './download';
 export { rangeParams, sortParam } from './params';
 export { SECRET_OPERATIONS, isSecretOperation, type SecretOperationId } from './secrets';

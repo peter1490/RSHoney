@@ -7,6 +7,7 @@
  * - `useApiInfiniteList(id, args)` a list with cursor paging (`rows`, `total`, `fetchNextPage`).
  * - `useApiMutation(id)`          a change; never retried; invalidates its module on success.
  * - `useSecretMutation(id)`       a reveal or one-time secret; memory only, cleared on navigation.
+ * - `useApiStream(id, args, { onEvent })` a server-sent event stream, reconnected, closed on unmount.
  *
  * Query keys are `['rsh', <api module>, <operation id>, { path, query }]`, so a module's data is
  * invalidated with `invalidateModule(queryClient, 'sessions')`.
@@ -22,7 +23,7 @@ import {
   type UseMutationOptions,
   type UseQueryOptions,
 } from '@tanstack/react-query';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useMemo, useState } from 'react';
 import { useLocation } from 'react-router';
 import {
   operation,
@@ -37,6 +38,15 @@ import {
 } from './contract';
 import { ApiError } from './errors';
 import { isSecretOperation, type SecretOperationId } from './secrets';
+import {
+  IDLE_STREAM,
+  openStream,
+  type OpenStreamOptions,
+  type StreamArgs,
+  type StreamEvent,
+  type StreamOperationId,
+  type StreamState,
+} from './stream';
 import type { CallRest, Transport } from './transport';
 import { useTransport } from './TransportProvider';
 
@@ -301,4 +311,68 @@ export function queryRetryDelay(failureCount: number, error: unknown): number {
   if (error instanceof ApiError && error.retryAfterSeconds !== null)
     return Math.min(30_000, error.retryAfterSeconds * 1000);
   return Math.min(8_000, 500 * 2 ** failureCount);
+}
+
+export interface ApiStreamOptions<I extends StreamOperationId> extends Pick<
+  OpenStreamOptions<I>,
+  'random' | 'timers' | 'backoff' | 'idleTimeoutMs' | 'limits'
+> {
+  /** Each decoded, validated event, in order. Always the latest callback (no reconnect). */
+  onEvent: (event: StreamEvent<I>) => void;
+  /** The API dropped events for this client (`event: lagged`). */
+  onLagged?: (dropped: number) => void;
+  /** `false` closes the stream (default true). */
+  enabled?: boolean;
+}
+
+/**
+ * A server-sent event stream (`x-rsh-stream` operations). Connects when `args` is not null and
+ * `enabled` is true, reconnects with capped backoff and jitter, and closes on unmount or when the
+ * arguments change. Events go to `onEvent` (never into the query cache); the result is the
+ * stream's state (`status`, `error`, `lagged`, `malformed`…) and `restart()`, which opens it again
+ * after it stopped (for example after `too_many_streams`).
+ */
+export function useApiStream<I extends StreamOperationId>(
+  id: I,
+  args: StreamArgs<I> | null,
+  options: ApiStreamOptions<I>,
+): StreamState & { restart: () => void } {
+  const transport = useTransport();
+  const [state, setState] = useState<{ key: string | null; value: StreamState }>({
+    key: null,
+    value: IDLE_STREAM,
+  });
+  const [generation, setGeneration] = useState(0);
+  const key =
+    args === null || options.enabled === false
+      ? null
+      : `${generation}:${JSON.stringify(keyArgs(args))}`;
+  const deliver = useEffectEvent((event: StreamEvent<I>) => options.onEvent(event));
+  const lagged = useEffectEvent((dropped: number) => options.onLagged?.(dropped));
+  const settings = useEffectEvent(() => ({
+    random: options.random,
+    timers: options.timers,
+    backoff: options.backoff,
+    idleTimeoutMs: options.idleTimeoutMs,
+    limits: options.limits,
+  }));
+  useEffect(() => {
+    if (key === null) return;
+    const parsed = JSON.parse(key.slice(key.indexOf(':') + 1)) as KeyArgs;
+    const streamArgs = {
+      ...(parsed.path ? { path: parsed.path } : {}),
+      ...(parsed.query ? { query: parsed.query } : {}),
+    } as StreamArgs<I>;
+    const handle = openStream(transport, id, {
+      ...settings(),
+      args: streamArgs,
+      onEvent: (event) => deliver(event),
+      onLagged: (dropped) => lagged(dropped),
+      onState: (value) => setState({ key, value }),
+    });
+    return () => handle.close();
+  }, [transport, id, key]);
+  const restart = useCallback(() => setGeneration((g) => g + 1), []);
+  const value = key !== null && state.key === key ? state.value : IDLE_STREAM;
+  return { ...value, restart };
 }

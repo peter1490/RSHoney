@@ -1,0 +1,59 @@
+# alerting
+
+Detection & alerting (docs/05 §2.12, API module `detection`): the alert queue and its triage, alert
+rules with back-tests, routing (notification routes, webhooks, suppressions, known scanners,
+maintenance windows) and the detection-content factory (W7: rule drafts, tests, exports).
+
+## Pages
+
+| Path                                    | Page                                                                                                                                                                                                                                                                                                                                                                  |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/alerting?q=&status=&min=`             | Alert queue: status (open by default), "severity at least" and the query bar, sort in the URL (`alerts.sort`). Alerts on internal decoys are marked (fleet `listDecoys`) and a preset filters on them (W3). Selection: acknowledge.                                                                                                                                   |
+| `/alerting/alerts/:id`                  | One alert: the meaning of its severity (§6 table), the internal-decoy call-out (W3, fleet `getDecoy`), the exposure call-out (W1: the first session's vulnerabilities through exploits `getExposure`, with what the sources could not tell), evidence links, acknowledge, assign, link to a case (or open one with it), close (confirmation with reason and comment). |
+| `/alerting/rules?q=&new=1`              | Alert rules, sort in the URL (`alert-rules.sort`); `new=1` opens the creation dialog.                                                                                                                                                                                                                                                                                 |
+| `/alerting/rules/:id`                   | One rule: definition, logic (JSON tree), edit (If-Match; the logic is edited as JSON, parsed and checked against the logic keys, never evaluated), delete (confirmation), back-test over at most 31 days followed through its job (`getDetectionJob`).                                                                                                                |
+| `/alerting/routing?tab=&q=&edit=&new=1` | Tabs: notification routes, webhooks (administrators only; the signing secret is shown once at creation or rotation, never cached; rotate and "send test" ask first and the test shows the signed delivery), suppressions, known scanners, maintenance windows. Each: list, create, edit (If-Match), delete (confirmation).                                            |
+| `/alerting/drafts?q=&new=1&from=<ses>`  | Rule drafts; `from=<session>` opens "Draft a detection rule" from that session (conditions derived by the API when none are given), or from a payload cluster of sessions.                                                                                                                                                                                            |
+| `/alerting/drafts/:id`                  | One draft: the rendered rule (copy), conditions, source and cluster, last test (true and false positives, samples), export receipt. Edit (If-Match), Test (202 job), Export (only a passing current definition; confirmation: it leaves RSHoney), Delete (confirmation).                                                                                              |
+
+Path helpers (`paths.ts`): `alertingPaths.alerts`, `alertsQuery(q)`, `alert(id)`, `rules`,
+`rule(id)`, `newRule`, `routing(tab?)`, `drafts`, `draft(id)`, `draftFromSession(sessionId)`,
+`case(id)`, `caseWithAlert(alertId)` (the cases module's `attach=` link).
+
+Access: reads need `data.read`; triage needs `cases.write`; rules, routes, suppressions, scanners,
+windows and drafts need `detection.write`; webhooks need `admin.manage`. A control the caller cannot
+use is disabled with the reason. None of these is a two-person change, so no approval is filed.
+
+## Operations used
+
+All 47 of `detection`: `listAlerts`, `getAlert`, `acknowledgeAlert`, `assignAlert`,
+`linkAlertToCase`, `closeAlert`; `listAlertRules`, `getAlertRule`, `createAlertRule`,
+`replaceAlertRule`, `deleteAlertRule`, `backtestAlertRule`, `getDetectionJob`;
+`list/get/create/replace/deleteNotificationRoute`; `list/get/create/replace/deleteWebhook`,
+`rotateWebhookSecret`, `testWebhook`; `list/get/create/replace/deleteSuppression`;
+`listKnownScanners`, `getKnownScanner`, `addKnownScanner`, `replaceKnownScanner`,
+`deleteKnownScanner`; `list/get/create/replace/deleteMaintenanceWindow`; `listRuleDrafts`,
+`getRuleDraft`, `draftRule`, `replaceRuleDraft`, `deleteRuleDraft`, `testRuleDraft`,
+`exportRuleDraft`. Read from other modules: `getSession`, `getExposure`, `getDecoy`, `listDecoys`,
+`listCases`, `getListFields`.
+
+## Illustrative
+
+`mock.ts` and `mockContent.ts` are UNVERIFIED — not captured from a reference system. Alerts are
+raised on the world's sessions (internal decoys → critical, exploit attempts → high or medium,
+credential attacks → medium, research scanners → informational and suppressed, one hostile title);
+transitions, validation and field errors follow `crates/rsh-api/src/modules/detection`. Rule ids,
+titles and logic are examples, not a shipped rule set. Rendered Sigma, Suricata and YARA texts are
+shapes for the page, not rules to deploy. Jobs complete on their first read. Webhook signatures use a
+fake digest. A linked case id is checked against the contract pattern only (the cases mock is
+another module's).
+
+## Gaps
+
+- `AlertView` carries no exposure correlation (W1) nor the decoy's exposure class (W3): the pages
+  join them from the exploits and fleet modules (one `getExposure` per vulnerability, at most 3).
+- The suppression lifetime (90 days), back-test window (31 days) and webhook limits are API
+  configuration, not in the contract; the forms repeat them as hints.
+- No alert history or comments: the contract has none beyond the close comment.
+- Shared-code candidates: `ConfirmDialog`, `GatedButton` (disabled with the reason), `AlertingNav`,
+  `ListQuery`/`LoadMore`, `JobStatus`, `fieldError`/`otherErrors`, the UTC `datetime-local` helpers.

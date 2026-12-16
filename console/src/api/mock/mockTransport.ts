@@ -33,13 +33,24 @@ import {
 import { ApiError, errorFromResponse } from '../errors';
 import { ERROR_TITLES } from '../generated/meta';
 import type { FieldCatalog, WhoAmI } from '../schemas';
+import {
+  abortError as streamAbortError,
+  decodeStreamFrame,
+  readEventStream,
+  type SseLimits,
+  type StreamOperationId,
+  type StreamSink,
+} from '../stream';
 import type { CallRest, FileResult, Transport } from '../transport';
+import { REAL_STREAM_CLOCK, type MockStreamClock } from './clock';
 import {
   MockProblem,
   type MockContext,
   type MockHandler,
   type MockPrincipal,
   type MockRequest,
+  type MockStreamHandler,
+  type MockStreamOut,
   type ModuleMockFactory,
 } from './kit';
 import { typedId } from './world';
@@ -70,6 +81,10 @@ export interface MockTransportOptions {
   onUnauthenticated?: (error: ApiError) => void;
   /** Where contract violations are reported (default `console.error`). */
   report?: (message: string) => void;
+  /** Clock of stream handlers (default: real timers; tests pass `createManualClock()`). */
+  streamClock?: MockStreamClock;
+  /** Open streams allowed per person before `too_many_streams` (default 4, as the API caps). */
+  maxStreamsPerPrincipal?: number;
 }
 
 export interface MockTransport extends Transport {
@@ -78,6 +93,10 @@ export interface MockTransport extends Transport {
   readonly world: World;
   /** Operations with a handler. */
   readonly handled: ReadonlySet<OperationId>;
+  /** Stream operations with a stream handler (served by `stream()`, not `call()`). */
+  readonly streamed: ReadonlySet<OperationId>;
+  /** Streams open now. */
+  openStreams(): number;
   /** Which module answers each handled operation. */
   readonly owners: ReadonlyMap<OperationId, string>;
   /** Field catalogs contributed by module mocks (served by `getListFields`). */
@@ -164,25 +183,36 @@ export function createMockTransportFrom(options: MockTransportOptions): MockTran
   };
 
   const handlers = new Map<OperationId, MockHandler<OperationId>>();
+  const streamHandlers = new Map<OperationId, MockStreamHandler<OperationId>>();
   const owners = new Map<OperationId, string>();
+  const claim = (m: MockModule, id: string): OperationId => {
+    if (!isOperationId(id))
+      throw new Error(
+        `modules/${m.id}/mock.ts answers "${id}", which the contract does not define`,
+      );
+    const meta = OPERATIONS[id] as OperationMeta;
+    if (!m.apiModules.includes(meta.module))
+      throw new Error(
+        `modules/${m.id}/mock.ts answers ${id}, an operation of the "${meta.module}" API module; ` +
+          `it may only answer operations of: ${m.apiModules.join(', ') || '(none)'}`,
+      );
+    const owner = owners.get(id);
+    if (owner) throw new Error(`${id} is answered by both ${owner} and ${m.id}`);
+    owners.set(id, m.id);
+    return id;
+  };
   for (const m of options.modules) {
     const mock = m.factory(ctx);
     for (const [id, handler] of Object.entries(mock.handlers)) {
       if (!handler) continue;
-      if (!isOperationId(id))
-        throw new Error(
-          `modules/${m.id}/mock.ts answers "${id}", which the contract does not define`,
-        );
-      const meta = OPERATIONS[id] as OperationMeta;
-      if (!m.apiModules.includes(meta.module))
-        throw new Error(
-          `modules/${m.id}/mock.ts answers ${id}, an operation of the "${meta.module}" API module; ` +
-            `it may only answer operations of: ${m.apiModules.join(', ') || '(none)'}`,
-        );
-      const owner = owners.get(id);
-      if (owner) throw new Error(`${id} is answered by both ${owner} and ${m.id}`);
-      handlers.set(id, handler as MockHandler<OperationId>);
-      owners.set(id, m.id);
+      handlers.set(claim(m, id), handler as MockHandler<OperationId>);
+    }
+    for (const [id, handler] of Object.entries(mock.streams ?? {})) {
+      if (!handler) continue;
+      const op = claim(m, id);
+      if (!(OPERATIONS[op] as OperationMeta).stream)
+        throw new Error(`modules/${m.id}/mock.ts streams ${id}, which is not a stream operation`);
+      streamHandlers.set(op, handler as MockStreamHandler<OperationId>);
     }
     for (const [id, catalog] of Object.entries(mock.catalogs ?? {})) {
       if (!catalog) continue;
@@ -236,11 +266,12 @@ export function createMockTransportFrom(options: MockTransportOptions): MockTran
     });
   }
 
-  async function answer(
+  /** The API's checks before any handler: sign-in, parameters, access, If-Match, body. */
+  function admit(
     id: OperationId,
     args: AnyArgs,
     extraQuery: Record<string, unknown>,
-  ): Promise<{ meta: OperationMeta; reply: Awaited<ReturnType<MockHandler<OperationId>>> }> {
+  ): { meta: OperationMeta; req: MockRequest<OperationId> } {
     const meta = operation(id);
     const principal = options.principal();
     if (meta.access.kind !== 'public' && !principal)
@@ -289,16 +320,6 @@ export function createMockTransportFrom(options: MockTransportOptions): MockTran
         );
     }
 
-    const handler = handlers.get(id);
-    if (!handler)
-      throw new ApiError({
-        status: 501,
-        code: 'not_mocked',
-        title: 'Not available in the mock yet',
-        detail: `${id} (${meta.module}) has no mock handler. Add one in the module's mock.ts.`,
-        operationId: id,
-        module: meta.module,
-      });
     const req = {
       id,
       path,
@@ -307,8 +328,168 @@ export function createMockTransportFrom(options: MockTransportOptions): MockTran
       ifMatch: args.ifMatch ?? null,
       principal,
     } as unknown as MockRequest<OperationId>;
+    return { meta, req };
+  }
+
+  function notMocked(id: OperationId, meta: OperationMeta): ApiError {
+    return new ApiError({
+      status: 501,
+      code: 'not_mocked',
+      title: 'Not available in the mock yet',
+      detail: `${id} (${meta.module}) has no mock handler. Add one in the module's mock.ts.`,
+      operationId: id,
+      module: meta.module,
+    });
+  }
+
+  async function answer(
+    id: OperationId,
+    args: AnyArgs,
+    extraQuery: Record<string, unknown>,
+  ): Promise<{ meta: OperationMeta; reply: Awaited<ReturnType<MockHandler<OperationId>>> }> {
+    const { meta, req } = admit(id, args, extraQuery);
+    const handler = handlers.get(id);
+    if (!handler) throw notMocked(id, meta);
     const reply = await handler(req, ctx);
     return { meta, reply };
+  }
+
+  function asApiError(id: OperationId, err: unknown): ApiError {
+    return err instanceof MockProblem
+      ? toApiError(id, operation(id), err)
+      : err instanceof ApiError
+        ? err
+        : violation(id, `the handler threw: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  const clock = options.streamClock ?? REAL_STREAM_CLOCK;
+  const maxStreams = options.maxStreamsPerPrincipal ?? 4;
+  const openByPrincipal = new Map<string, number>();
+  let openTotal = 0;
+  const encoder = new TextEncoder();
+
+  /** Serves a stream handler as `text/event-stream` bytes, read back by the shared parser. */
+  async function stream<I extends StreamOperationId>(
+    id: I,
+    args: CallArgs<I>,
+    sink: StreamSink,
+    limits?: Partial<SseLimits>,
+  ): Promise<void> {
+    const a = (args ?? {}) as AnyArgs;
+    const signal = a.signal;
+    await delay(options.latencyMs ?? 0, signal);
+    let handler: MockStreamHandler<OperationId>;
+    let req: MockRequest<OperationId>;
+    let who: string;
+    try {
+      const meta = operation(id);
+      if (!meta.stream) throw new Error(`${id} is not a stream operation`);
+      const admitted = admit(id, a, {});
+      req = admitted.req;
+      const found = streamHandlers.get(id);
+      if (!found) throw notMocked(id, meta);
+      handler = found;
+      who = req.principal?.id ?? 'anonymous';
+      if ((openByPrincipal.get(who) ?? 0) >= maxStreams)
+        throw new MockProblem('too_many_streams', `at most ${maxStreams} open streams per person`, {
+          retryAfterSeconds: 5,
+        });
+    } catch (err) {
+      if (err instanceof Error && !(err instanceof MockProblem) && !(err instanceof ApiError))
+        throw err;
+      const error = asApiError(id, err);
+      if (error.status === 401) options.onUnauthenticated?.(error);
+      throw error;
+    }
+
+    openByPrincipal.set(who, (openByPrincipal.get(who) ?? 0) + 1);
+    openTotal += 1;
+    let open = true;
+    let virtual = 0;
+    const pending = new Set<unknown>();
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c;
+      },
+      cancel() {
+        finish(false);
+      },
+    });
+    const write = (text: string) => {
+      if (open) controller?.enqueue(encoder.encode(text));
+    };
+    function finish(closeBody: boolean) {
+      if (!open) return;
+      open = false;
+      for (const h of pending) clock.clearTimeout(h);
+      pending.clear();
+      openByPrincipal.set(who, Math.max(0, (openByPrincipal.get(who) ?? 1) - 1));
+      openTotal = Math.max(0, openTotal - 1);
+      if (closeBody) controller?.close();
+    }
+    const out: MockStreamOut = {
+      event(name, data) {
+        if (!open) return;
+        // The API ends a stream when the credential expires: `event: expired`, then the end.
+        if (options.principal() === null) {
+          write('event: expired\ndata: {}\n\n');
+          finish(true);
+          return;
+        }
+        const json = JSON.stringify(data) ?? 'null';
+        const decoded = decodeStreamFrame(id, { event: name, data: json, id: null });
+        if (decoded.kind === 'malformed' || decoded.kind === 'ignored')
+          report(`mock: ${id}: event "${name}" does not match the contract (${decoded.kind})`);
+        write(`event: ${name.replace(/[\r\n]/g, '')}\ndata: ${json}\n\n`);
+      },
+      comment(text = '') {
+        write(`: ${text.replace(/[\r\n]/g, ' ')}\n`);
+      },
+      raw(text) {
+        write(text);
+      },
+      close() {
+        finish(true);
+      },
+      after(ms, fn) {
+        if (!open) return () => undefined;
+        const at = virtual + Math.max(0, ms);
+        const handle = clock.setTimeout(() => {
+          pending.delete(handle);
+          if (!open) return;
+          virtual = at;
+          fn();
+        }, ms);
+        pending.add(handle);
+        return () => {
+          pending.delete(handle);
+          clock.clearTimeout(handle);
+        };
+      },
+      elapsed: () => virtual,
+      get open() {
+        return open;
+      },
+    };
+    try {
+      handler(req, ctx, out);
+    } catch (err) {
+      finish(false);
+      const error = asApiError(id, err);
+      if (error.status === 401) options.onUnauthenticated?.(error);
+      throw error;
+    }
+    if (signal?.aborted) {
+      finish(false);
+      throw streamAbortError();
+    }
+    sink.onOpen?.();
+    try {
+      await readEventStream(body, sink, { signal, limits, operationId: id });
+    } finally {
+      finish(false);
+    }
   }
 
   async function run<T>(
@@ -344,6 +525,8 @@ export function createMockTransportFrom(options: MockTransportOptions): MockTran
     marker: MOCK_TRANSPORT_MARKER,
     world,
     handled: new Set(handlers.keys()),
+    streamed: new Set(streamHandlers.keys()),
+    openStreams: () => openTotal,
     owners,
     catalogs,
     call<I extends OperationId>(id: I, ...rest: CallRest<I>): Promise<ApiResult<I>> {
@@ -384,6 +567,7 @@ export function createMockTransportFrom(options: MockTransportOptions): MockTran
         return { status: 200, blob: reply.file, contentType: reply.contentType };
       });
     },
+    stream,
   };
   return transport;
 }

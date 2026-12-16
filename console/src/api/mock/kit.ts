@@ -31,6 +31,7 @@ import type {
   SuccessStatus,
 } from '../contract';
 import type { Operations } from '../generated/operations';
+import type { StreamOperationId } from '../stream';
 import type { ErrorCode, FieldCatalog, FieldProblem, Permission, Role } from '../schemas';
 import type { World } from './world';
 
@@ -88,10 +89,47 @@ export interface MockContext {
   catalogs(): ReadonlyMap<string, FieldCatalog>;
 }
 
+/**
+ * Where a stream handler writes (`ModuleMock.streams`). The mock transport serialises it as
+ * `text/event-stream` and reads it back through the same parser as HTTP, so pages meet the same
+ * frames in development as in production. Time only advances through `after()`, on the mock's
+ * stream clock (real timers in development, a manual clock in tests).
+ */
+export interface MockStreamOut {
+  /** Sends `event: <name>` with `data` as JSON. Checked against the console's decoder. */
+  event(name: string, data: unknown): void;
+  /** A keep-alive comment line. */
+  comment(text?: string): void;
+  /** Text written as is (tests of malformed or split frames). Never validated. */
+  raw(text: string): void;
+  /** Ends the stream; the client may reconnect. */
+  close(): void;
+  /** Runs `fn` after `ms` of the stream clock; returns a cancel function. Cancelled on close. */
+  after(ms: number, fn: () => void): () => void;
+  /** Virtual time since the stream opened: the sum of the delays it waited, ms. */
+  elapsed(): number;
+  /** Whether the stream is still open. */
+  readonly open: boolean;
+}
+
+/**
+ * Answers a stream operation. Called once per connection, after the same checks as other
+ * handlers (sign-in, parameters, permission). Throw `problem()` to refuse the connection.
+ */
+export type MockStreamHandler<I extends OperationId> = (
+  req: MockRequest<I>,
+  ctx: MockContext,
+  out: MockStreamOut,
+) => void;
+
+export type MockStreamHandlers = { [I in StreamOperationId]?: MockStreamHandler<I> };
+
 export interface ModuleMock {
   handlers: MockHandlers;
   /** Field catalogs of the module's list operations (served by `getListFields`). */
   catalogs?: { [I in OperationId]?: FieldCatalog };
+  /** Handlers of the module's stream operations (`x-rsh-stream`). */
+  streams?: MockStreamHandlers;
 }
 
 export type ModuleMockFactory = (ctx: MockContext) => ModuleMock;

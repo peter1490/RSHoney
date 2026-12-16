@@ -75,7 +75,11 @@ describe('mock world', () => {
 
 describe('mock transport: contract enforcement', () => {
   it('answers every handled read without path parameters with a valid response', async () => {
-    const { transport } = testRuntime({ roles: ['admin', 'auditor'] });
+    // Named grants included: some reads (clear-text credentials, evidence) need one.
+    const { transport } = testRuntime({
+      roles: ['admin', 'auditor'],
+      grants: ['credentials.cleartext', 'evidence.download'],
+    });
     const reads = [...transport.handled].filter((id) => {
       const meta = OPERATIONS[id] as OperationMeta;
       return (
@@ -101,7 +105,11 @@ describe('mock transport: contract enforcement', () => {
   });
 
   it('answers "not mocked" for an operation without a handler', async () => {
-    const { transport } = testRuntime({ roles: ['admin'] });
+    // Every module has a mock now: leave one out to see what an unanswered operation does.
+    const { transport } = testRuntime({
+      roles: ['admin'],
+      modules: discoverModuleMocks().filter((m) => m.id !== 'cases'),
+    });
     expect(transport.handled.has('listCases')).toBe(false);
     const e = await rejection(transport.call('listCases', {}));
     expect(e).toMatchObject({ status: 501, code: 'not_mocked', isUnavailable: true });
@@ -142,7 +150,11 @@ describe('mock transport: contract enforcement', () => {
       ),
     ).toMatchObject({ status: 403, code: 'grant_required' });
     // With the grant, the access check passes and the missing handler shows.
-    const granted = testRuntime({ roles: ['intel'], grants: ['credentials.cleartext'] }).transport;
+    const granted = testRuntime({
+      roles: ['intel'],
+      grants: ['credentials.cleartext'],
+      modules: discoverModuleMocks().filter((m) => m.id !== 'credentials'),
+    }).transport;
     expect(
       await rejection(
         granted.call('revealCredentialSecret', { path: { id: 'cra_0000000000000000000000000z' } }),
