@@ -934,10 +934,21 @@ async fn answers_given_at_different_speeds_keep_their_latency() {
         .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
         .collect();
     assert_eq!(routes.matches("latency: slow").count(), 1, "{routes}");
+    // The identical requests of two classes are one route, answering with both classes'
+    // samples pooled.
     assert_eq!(
-        routes.matches("latency: fast").count(),
+        routes.matches("latency: pool.fast.fast-again").count(),
         1,
         "identical requests stay one route: {routes}"
+    );
+    assert_eq!(routes.matches("latency:").count(), 2, "{routes}");
+    assert!(
+        c.report
+            .warnings
+            .iter()
+            .any(|w| w.contains("latency class fast") && w.contains("merged")),
+        "{:?}",
+        c.report.warnings
     );
     let out = root.join("bundle");
     write_bundle(&c, &out).unwrap();

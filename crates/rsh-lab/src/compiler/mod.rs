@@ -464,10 +464,41 @@ pub(crate) fn distribution(mut v: Vec<u64>) -> Option<DistributionSpec> {
     }
 }
 
-fn latency(probes: &[ProbeIr<'_>], used: &BTreeSet<String>) -> LatencySpec {
+/// Name of the pooled latency class of several merged classes: `pool.` and the classes in
+/// order, or (beyond the length limit) the first class and a digest of the list.
+fn pooled_class(classes: &BTreeSet<String>) -> String {
+    let joined: Vec<&str> = classes.iter().map(String::as_str).collect();
+    let name = format!("pool.{}", joined.join("."));
+    if name.len() <= 120 {
+        return name;
+    }
+    let digest = crate::util::sha256_hex(joined.join("\n").as_bytes());
+    let first: String = joined
+        .first()
+        .copied()
+        .unwrap_or("c")
+        .chars()
+        .take(80)
+        .collect();
+    format!("pool.{first}.{}", digest.get(..16).unwrap_or(&digest))
+}
+
+fn latency(
+    probes: &[ProbeIr<'_>],
+    used: &BTreeSet<String>,
+    pools: &BTreeMap<String, BTreeSet<String>>,
+) -> LatencySpec {
     let mut samples: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for p in probes {
         let class = plan::latency_class(&p.model.route_class);
+        for (name, members) in pools {
+            if used.contains(name) && members.contains(&class) {
+                samples
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(probe_samples(p));
+            }
+        }
         if !used.contains(&class) {
             continue;
         }
@@ -584,6 +615,7 @@ pub async fn compile(
     // Latency classes of one answer that no request feature tells apart: each maps to the
     // class it was merged into (see `merged_latency`).
     let mut latency_alias: HashMap<String, String> = HashMap::new();
+    let mut latency_notes: Vec<String> = Vec::new();
     loop {
         attempt += 1;
         let live: Vec<usize> = (0..cands.len())
@@ -698,6 +730,21 @@ pub async fn compile(
             let ra = merged_latency(&latency_alias, &a.answer_sig, la);
             let rb = merged_latency(&latency_alias, &a.answer_sig, lb);
             if ra != rb {
+                let member = |r: &RouteOut| {
+                    r.members
+                        .first()
+                        .and_then(|&(pi, k)| {
+                            probes
+                                .get(pi)
+                                .map(|p| format!("{}/{}#{k}", p.set, p.model.probe))
+                        })
+                        .unwrap_or_default()
+                };
+                latency_notes.push(format!(
+                    "latency class {ra} merged into {rb}: the same answer, and no request feature tells {} from {}",
+                    member(a),
+                    member(b)
+                ));
                 latency_alias.insert(format!("{}\n{ra}", a.answer_sig), rb);
                 merged = true;
             }
@@ -832,11 +879,27 @@ pub async fn compile(
                 transitions,
             }]
         };
+        // A route whose members belong to several latency classes (merged because no request
+        // feature tells them apart) answers with the pooled samples of all of them.
+        let mut pools: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for r in &mut routes {
+            let classes: BTreeSet<String> = r
+                .members
+                .iter()
+                .filter_map(|&(pi, _)| probes.get(pi))
+                .map(|p| plan::latency_class(&p.model.route_class))
+                .collect();
+            if classes.len() > 1 && r.spec.latency.is_some() {
+                let name = pooled_class(&classes);
+                r.spec.latency = Some(name.clone());
+                pools.insert(name, classes);
+            }
+        }
         let used: BTreeSet<String> = routes
             .iter()
             .filter_map(|r| r.spec.latency.clone())
             .collect();
-        let lat = latency(&probes, &used);
+        let lat = latency(&probes, &used, &pools);
         for r in &mut routes {
             if r.spec
                 .latency
@@ -1154,6 +1217,7 @@ pub async fn compile(
                 failed_probes.len()
             ));
         }
+        warnings.extend(latency_notes.iter().cloned());
         let report = CompileReport {
             schema: COMPILE_SCHEMA.into(),
             profile: profile_id.clone(),

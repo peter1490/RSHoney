@@ -285,7 +285,9 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
   class) of a probe exchange, keyed exactly. The latency class is part of the route: the same
   answer given at different speeds to requests a feature can tell apart is two routes, each
   timed like its own requests. When no request feature (nor the connection's history) tells
-  them apart, they are one route with the latency class of its first member. A target that holds a corpus placeholder (`{{rand.alnum:12}}`)
+  two of them apart (in either direction), their latency classes are merged: one route, whose
+  latency class `pool.<a>.<b>…` holds the samples of every merged class; the compile report
+  lists each merge with the two requests no feature tells apart. A target that holds a corpus placeholder (`{{rand.alnum:12}}`)
   compiles to a parametric route whose parameter is constrained to the placeholder's alphabet
   and length. A target whose only placeholders are `{{target.host}}` (absolute-form
   `http://{{target.host}}/x`, authority-form `{{target.host}}:443`) compiles to an
@@ -293,8 +295,9 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
   rebuild the same target and the host must be UTF-8.
 - **Routes sharing a key** form a decision list (route `priority`). The compiler repeatedly
   puts first a route whose every member has a conjunction of request features, held in every
-  run of the member and in no run of the remaining routes (version, anomaly, header present
-  or absent, header value, header value pattern, body, header count; greedy, simplest first).
+  run of the member and in no run of the remaining routes (version, anomaly present or
+  absent, header present or absent, header value, header value pattern, body, header count;
+  greedy, simplest first).
   The last route is the key's default and gets no condition. A header value that holds a
   placeholder expansion becomes a pattern of its literal bytes (`Host: {{target.host}}:abc`
   → `(?-u)^.*\x3Aabc$`). Whether a header-value condition holds for a request of another
@@ -302,8 +305,9 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
   values other than the one it was made from). Features whose value holds a reference-specific value are not used
   (a condition cannot compare with a fact). Routes no feature separates are told apart by the
   route that answered the previous request on the connection (a `session` flow state);
-  failing that, the smallest of them is dropped and reported with the route it cannot be told
-  from, and the rest are separated again.
+  failing that, one is dropped and reported with the route it cannot be told from (the
+  smallest that has a twin no feature tells apart in either direction, else the smallest), and
+  the rest are separated again.
 - **Responses**: status line, header lines in captured order and casing, body, and framing
   (`content-length`, `chunked` with captured chunk sizes, `close`, none). A complete head whose
   framing announces a body of which no byte arrives (the answer to `HEAD`) compiles with

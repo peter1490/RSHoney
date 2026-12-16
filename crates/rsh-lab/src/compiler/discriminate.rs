@@ -103,13 +103,15 @@ enum Sep {
     Has(Box<Feature>, Option<Box<ValueTest>>),
     /// A header (lower case) present in some other request and in no request of the member.
     Lacks(Vec<u8>),
+    /// An anomaly of some other request that no request of the member has.
+    LacksAnomaly(String),
 }
 
 impl Sep {
     fn rank(&self) -> u8 {
         match self {
             Sep::Has(f, _) => f.rank,
-            Sep::Lacks(_) => 2,
+            Sep::Lacks(_) | Sep::LacksAnomaly(_) => 2,
         }
     }
 
@@ -120,12 +122,16 @@ impl Sep {
             Sep::Lacks(n) => !run
                 .iter()
                 .any(|y| header_present_name(&y.cond).is_some_and(|m| m.eq_ignore_ascii_case(n))),
+            Sep::LacksAnomaly(a) => !run
+                .iter()
+                .any(|y| matches!(&y.cond, ConditionSpec::Anomaly(b) if b == a)),
         }
     }
 
     fn cond(&self) -> ConditionSpec {
         match self {
             Sep::Has(f, _) => f.cond.clone(),
+            Sep::LacksAnomaly(a) => ConditionSpec::Not(Box::new(ConditionSpec::Anomaly(a.clone()))),
             Sep::Lacks(n) => ConditionSpec::Not(Box::new(ConditionSpec::Header(HeaderCondSpec {
                 name: ByteLit(n.clone()),
                 name_case_sensitive: false,
@@ -204,6 +210,7 @@ fn separate(mine: &[Vec<Feature>], others: &[&Vec<Feature>]) -> Option<Vec<Sep>>
         })
         .collect();
     let mut lacks: Vec<Vec<u8>> = Vec::new();
+    let mut lacks_anomaly: Vec<String> = Vec::new();
     for o in others {
         for f in o.iter() {
             if let Some(n) = header_present_name(&f.cond) {
@@ -212,9 +219,16 @@ fn separate(mine: &[Vec<Feature>], others: &[&Vec<Feature>]) -> Option<Vec<Sep>>
                     lacks.push(n);
                 }
             }
+            if let ConditionSpec::Anomaly(a) = &f.cond
+                && !lacks_anomaly.contains(a)
+                && mine.iter().all(|r| Sep::LacksAnomaly(a.clone()).holds(r))
+            {
+                lacks_anomaly.push(a.clone());
+            }
         }
     }
     cands.extend(lacks.into_iter().map(Sep::Lacks));
+    cands.extend(lacks_anomaly.into_iter().map(Sep::LacksAnomaly));
     let mut left: Vec<&Vec<Feature>> = others.to_vec();
     let mut chosen: Vec<Sep> = Vec::new();
     while !left.is_empty() {
@@ -374,25 +388,47 @@ pub(crate) fn discriminate(
                 remaining.clear();
                 break;
             }
-            // Otherwise the smallest of them is dropped (its probes are reported) and the
-            // others are separated again.
-            let Some(vpos) = (0..remaining.len()).min_by_key(|&p| {
+            // Otherwise one is dropped (its probes are reported) and the others are separated
+            // again: the smallest that has a true twin (a route it cannot be told from, nor
+            // that route from it), else the smallest; the twin is reported with it.
+            let inseparable = |a: usize, b: usize| {
+                let others: Vec<&Vec<Feature>> = runs[b].iter().flatten().collect();
+                runs[a]
+                    .iter()
+                    .filter(|m| !m.is_empty())
+                    .any(|m| separate(m, &others).is_none())
+            };
+            let mut by_size: Vec<usize> = (0..remaining.len()).collect();
+            by_size.sort_by_key(|&p| {
                 let j = remaining[p];
                 (
                     runs[j].iter().map(Vec::len).sum::<usize>(),
                     routes[idxs[j]].spec.id.clone(),
                 )
-            }) else {
-                break;
+            });
+            let mutual = by_size.iter().find_map(|&p| {
+                let v = remaining[p];
+                remaining
+                    .iter()
+                    .copied()
+                    .find(|&o| o != v && inseparable(v, o) && inseparable(o, v))
+                    .map(|o| (p, o))
+            });
+            let (vpos, twin) = match mutual {
+                Some((p, o)) => (p, Some(o)),
+                None => {
+                    let Some(&p) = by_size.first() else {
+                        break;
+                    };
+                    let v = remaining[p];
+                    let o = remaining
+                        .iter()
+                        .copied()
+                        .find(|&o| o != v && inseparable(v, o));
+                    (p, o)
+                }
             };
             let victim = remaining.remove(vpos);
-            let twin = remaining.iter().copied().find(|&o| {
-                let others: Vec<&Vec<Feature>> = runs[o].iter().flatten().collect();
-                runs[victim]
-                    .iter()
-                    .filter(|m| !m.is_empty())
-                    .any(|m| separate(m, &others).is_none())
-            });
             let with = twin.map_or_else(String::new, |o| {
                 let r = &routes[idxs[o]];
                 let member = r
@@ -548,6 +584,25 @@ mod tests {
         // A value of another request without a Host header never satisfies a Host pattern.
         let bare = vec![count(1)];
         assert!(separate(&mine, &[&bare]).is_some());
+    }
+
+    #[test]
+    fn a_missing_anomaly_separates() {
+        // Mine: a lone request. Other: the same request, pipelined.
+        let anomaly = |a: &str| Feature {
+            cond: ConditionSpec::Anomaly(a.to_owned()),
+            rank: 1,
+            label: format!("anomaly {a}"),
+            header_value: None,
+        };
+        let mine = vec![vec![present("Host"), count(1)]];
+        let other = vec![present("Host"), anomaly("pipelined-data"), count(1)];
+        let seps = separate(&mine, &[&other]).expect("separable");
+        assert!(matches!(&seps[0], Sep::LacksAnomaly(a) if a == "pipelined-data"));
+        assert!(matches!(
+            seps[0].cond(),
+            ConditionSpec::Not(c) if matches!(*c, ConditionSpec::Anomaly(ref a) if a == "pipelined-data")
+        ));
     }
 
     #[test]
