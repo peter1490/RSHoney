@@ -4,7 +4,7 @@
 //! and reproduces every member. Rejected proposals keep the exact routes and are reported with
 //! a counter-example.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -541,14 +541,22 @@ async fn class_exceptions(
 /// Exceptions listed per class rule.
 const MAX_EXCEPTIONS: usize = 64;
 
-/// Number of conditions of a class rule (its `when`, flattened one level): the precedence of
-/// class rules, most specific first.
-fn specificity(r: &RouteSpec) -> usize {
-    match &r.when {
-        Some(ConditionSpec::All(v)) => v.len(),
-        Some(_) => 1,
-        None => 0,
-    }
+/// Precedence of a class rule, most specific first: whether it names a path (or target), then
+/// the number of its conditions other than anomaly exclusions (its `when`, flattened one level).
+fn specificity(r: &RouteSpec) -> (bool, usize) {
+    let conds: &[ConditionSpec] = match &r.when {
+        Some(ConditionSpec::All(v)) => v,
+        Some(c) => std::slice::from_ref(c),
+        None => &[],
+    };
+    let named = conds
+        .iter()
+        .any(|c| matches!(c, ConditionSpec::Path(_) | ConditionSpec::Target(_)));
+    let n = conds
+        .iter()
+        .filter(|c| !matches!(c, ConditionSpec::Not(x) if matches!(**x, ConditionSpec::Anomaly(_))))
+        .count();
+    (named, n)
 }
 
 /// A family: source index and class name.
@@ -590,11 +598,16 @@ fn shared<T: PartialEq + Clone>(v: &[T]) -> Option<T> {
 }
 
 /// Conditions of a class rule: every request-line dimension (method, path, query, version) that
-/// all members share, and the absence of the parse anomalies none of them has. The rule
+/// all members share, and the absence of every anomaly none of them has (`observed`: the
+/// anomaly labels of every request in the compile; the parse anomalies `unparseable`,
+/// `bad-version` and `missing-host` too when every member is well formed). The rule
 /// generalises only over the dimensions its members vary in, the ones its held-out members
 /// test: six listings of `/downloads/?<sort>` support a rule for `/downloads/` with any query,
-/// not for every GET.
-pub(crate) fn class_conditions(views: &[HttpRequestView]) -> Vec<ConditionSpec> {
+/// not for every GET, and well-formed members support no rule for a malformed header.
+pub(crate) fn class_conditions(
+    views: &[HttpRequestView],
+    observed: &BTreeSet<String>,
+) -> Vec<ConditionSpec> {
     let eq = |b: Vec<u8>| BytesMatchSpec {
         equals: Some(ByteLit(b)),
         ..BytesMatchSpec::default()
@@ -624,16 +637,27 @@ pub(crate) fn class_conditions(views: &[HttpRequestView]) -> Vec<ConditionSpec> 
     if let Some(v) = shared(&views.iter().map(|v| v.version.to_vec()).collect::<Vec<_>>()) {
         when.push(ConditionSpec::Version(eq(v)));
     }
-    if !views.is_empty() && views.iter().all(|v| v.anomalies.is_empty()) {
+    if views.is_empty() {
+        return when;
+    }
+    let mut absent: Vec<String> = Vec::new();
+    if views.iter().all(|v| v.anomalies.is_empty()) {
         // Members are well-formed requests: so is everything the rule claims.
-        for a in ["unparseable", "bad-version", "missing-host"] {
-            when.push(ConditionSpec::Not(Box::new(ConditionSpec::Anomaly(
-                a.into(),
-            ))));
+        absent.extend(["unparseable", "bad-version", "missing-host"].map(String::from));
+    }
+    for a in observed.iter().take(MAX_ABSENT_ANOMALIES) {
+        if !absent.contains(a) && !views.iter().any(|v| v.anomalies.contains(a)) {
+            absent.push(a.clone());
         }
+    }
+    for a in absent {
+        when.push(ConditionSpec::Not(Box::new(ConditionSpec::Anomaly(a))));
     }
     when
 }
+
+/// Most anomaly labels a class rule excludes.
+const MAX_ABSENT_ANOMALIES: usize = 64;
 
 /// (probe, candidate, path segments) of a parametric-route member.
 type SegMember = (usize, usize, Vec<Vec<u8>>);
@@ -673,6 +697,12 @@ pub(crate) async fn generalise(
     let mut taken: HashSet<usize> = HashSet::new();
     // Probes held out by accepted proposals: every later trial must still predict them.
     let mut regress: Vec<usize> = Vec::new();
+    // Anomaly labels of every request in the compile.
+    let observed: BTreeSet<String> = probes
+        .iter()
+        .flat_map(|p| p.exchanges.iter().flatten())
+        .flat_map(|e| e.view.anomalies.iter().cloned())
+        .collect();
     if cfg.generalise.class_rules {
         // A `class:` family is proposed per request method and version: a rule carries its
         // members' shared method and version, so a family that mixes them (a HEAD among GETs)
@@ -738,7 +768,7 @@ pub(crate) async fn generalise(
                         .map(|e| e.view.clone())
                 })
                 .collect();
-            let when = class_conditions(&views);
+            let when = class_conditions(&views, &observed);
             let set = sources
                 .get(src)
                 .map_or("", |s| s.analysis.corpus.set.as_str())
@@ -1019,12 +1049,16 @@ mod tests {
 
     #[test]
     fn a_class_rule_keeps_what_its_members_share() {
+        let none = BTreeSet::new();
         // One path, varying queries: the rule is for that path, with any query.
-        let listing = class_conditions(&[
-            view("/downloads/?C=M;O=A"),
-            view("/downloads/?F=0"),
-            view("/downloads/?V=1"),
-        ]);
+        let listing = class_conditions(
+            &[
+                view("/downloads/?C=M;O=A"),
+                view("/downloads/?F=0"),
+                view("/downloads/?V=1"),
+            ],
+            &none,
+        );
         assert!(listing.contains(&ConditionSpec::Path(eq("/downloads/"))));
         assert!(listing.contains(&ConditionSpec::Method(eq("GET"))));
         assert!(listing.contains(&ConditionSpec::Version(eq("HTTP/1.1"))));
@@ -1034,22 +1068,94 @@ mod tests {
                 .any(|c| matches!(c, ConditionSpec::Query(_) | ConditionSpec::QueryPresent(_)))
         );
         // Varying paths, none with a query: any path, no query.
-        let missing = class_conditions(&[view("/a1.html"), view("/b2/c.php"), view("/x")]);
+        let missing = class_conditions(&[view("/a1.html"), view("/b2/c.php"), view("/x")], &none);
         assert!(!missing.iter().any(|c| matches!(c, ConditionSpec::Path(_))));
         assert!(missing.contains(&ConditionSpec::QueryPresent(false)));
         assert!(missing.iter().any(|c| matches!(c, ConditionSpec::Not(_))));
         // Varying paths, one query: that query, present.
-        let query = class_conditions(&[view("/a?x=1"), view("/b?x=1")]);
+        let query = class_conditions(&[view("/a?x=1"), view("/b?x=1")], &none);
         assert!(query.contains(&ConditionSpec::QueryPresent(true)));
         assert!(query.contains(&ConditionSpec::Query(eq("x=1"))));
         // An anomalous member: no well-formedness conditions; absolute form keys the path.
-        let odd = class_conditions(&[
-            view("http://h.example/p").with_anomaly("bad-version"),
-            view("http://other.example/p"),
-        ]);
+        let odd = class_conditions(
+            &[
+                view("http://h.example/p").with_anomaly("bad-version"),
+                view("http://other.example/p"),
+            ],
+            &none,
+        );
         assert!(odd.contains(&ConditionSpec::Path(eq("/p"))));
         assert!(!odd.iter().any(|c| matches!(c, ConditionSpec::Not(_))));
-        assert!(class_conditions(&[]).is_empty());
+        assert!(class_conditions(&[], &none).is_empty());
+    }
+
+    #[test]
+    fn a_class_rule_excludes_the_anomalies_its_members_never_had() {
+        let observed: BTreeSet<String> = ["header-no-colon", "bad-version", "obs-fold"]
+            .map(String::from)
+            .into_iter()
+            .collect();
+        let not = |a: &str| ConditionSpec::Not(Box::new(ConditionSpec::Anomaly(a.into())));
+        let when = class_conditions(
+            &[
+                view("/a").with_anomaly("obs-fold"),
+                view("/b"),
+                view("/c").with_anomaly("obs-fold"),
+            ],
+            &observed,
+        );
+        assert!(when.contains(&not("header-no-colon")));
+        assert!(when.contains(&not("bad-version")));
+        // A member had it: the rule covers it.
+        assert!(!when.contains(&not("obs-fold")));
+        // Not every member is well formed: no blanket well-formedness conditions.
+        assert!(!when.contains(&not("missing-host")));
+        // Clean members: the baseline labels once each, then the observed ones.
+        let clean = class_conditions(&[view("/a"), view("/b")], &observed);
+        let nots = clean
+            .iter()
+            .filter(|c| matches!(c, ConditionSpec::Not(_)))
+            .count();
+        assert_eq!(nots, 5, "{clean:?}");
+    }
+
+    #[test]
+    fn a_rule_that_names_a_path_takes_precedence() {
+        let rule = |when: Vec<ConditionSpec>| RouteSpec {
+            id: "r".into(),
+            layer: None,
+            matcher: MatchSpec::Class(ClassMatchSpec {
+                validated: true,
+                validation: None,
+            }),
+            when: Some(ConditionSpec::All(when)),
+            priority: 0,
+            response: serde_yaml_ng::from_str("silent: true").unwrap_or_else(|e| panic!("{e}")),
+            latency: None,
+            vars: Default::default(),
+            events: Vec::new(),
+            signature: None,
+            stage: None,
+            handoff: false,
+            evidence: None,
+            before_body: None,
+        };
+        let not = |a: &str| ConditionSpec::Not(Box::new(ConditionSpec::Anomaly(a.into())));
+        let broad = rule(vec![
+            ConditionSpec::Method(eq("GET")),
+            ConditionSpec::QueryPresent(false),
+            ConditionSpec::Version(eq("HTTP/1.1")),
+            not("a"),
+            not("b"),
+            not("c"),
+            not("d"),
+        ]);
+        let named = rule(vec![
+            ConditionSpec::Method(eq("GET")),
+            ConditionSpec::Path(eq("/downloads/")),
+        ]);
+        assert!(specificity(&named) > specificity(&broad));
+        assert_eq!(specificity(&broad), (false, 3));
     }
 
     #[test]

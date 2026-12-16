@@ -377,8 +377,9 @@ A `class:` family that is rejected and spans several request paths is proposed a
 rule for the existing page's queries.
 
 **Precedence.** The runtime answers with the first validated class rule whose conditions hold.
-A class rule is placed before every class rule with fewer conditions, so a rule for one path
-precedes a rule for any path, whatever order they were accepted in.
+A class rule is placed before every class rule that is less specific: one that names no path
+(or target) when it names one, else one with fewer conditions other than anomaly exclusions.
+A rule for one path thus precedes a rule for any path, whatever order they were accepted in.
 
 **Exceptions** (`exceptions` in the proposal report, at most 64, and the compile report's last
 column). After all proposals, every probe outside the accepted families whose route is exact is
@@ -393,8 +394,10 @@ A class rule generalises only over the request-line dimensions its members vary 
 its held-out members test. Every dimension all members share becomes a condition: `method`,
 `path` (the path part of the target, as the runtime splits it), the query (`query_present:
 false` when no member has one; `query_present: true` and `query` equal to the shared query
-when all have the same one) and `version`; the rule also excludes malformed requests
-(`unparseable`, `bad-version`, `missing-host`) when every member is well formed. Six directory
+when all have the same one) and `version`; the rule excludes every anomaly label (`not:
+anomaly:`) seen on any request of the compile that none of its members has (at most 64), and
+the parse anomalies `unparseable`, `bad-version` and `missing-host` when every member is well
+formed: a rule trained on well-formed headers does not answer a malformed one. Six directory
 listings of `/downloads/?<sort option>` thus give a rule for `/downloads/` with any query, not
 for every GET, and fifty missing `/<random>.<ext>` pages give a rule for any path without a
 query. Header lines are not conditions: a class rule's evidence about headers is whatever its
