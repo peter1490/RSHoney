@@ -11,10 +11,13 @@ mod common;
 
 mod bus;
 mod core_bus_contract;
+mod core_data_listener;
 mod core_datagram;
+mod core_handover;
 mod core_node_token;
 mod core_objects;
 mod core_reload;
+mod core_tunnel;
 mod core_visibility;
 mod e2e_http;
 mod proptests;

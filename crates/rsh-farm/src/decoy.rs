@@ -170,6 +170,33 @@ pub fn input_fingerprint(
     Ok(fingerprint(decoy, &persona, &digests, &docs))
 }
 
+/// One route per decoy address for `surface`.
+fn push_routes(
+    routes: &mut Vec<Route>,
+    seen: &mut HashSet<Endpoint>,
+    decoy: &Decoy,
+    surface: &rsh_core::fleet::Surface,
+    engine: &'static str,
+    instance: &Arc<dyn ServiceInstance>,
+) -> Result<(), String> {
+    for addr in &decoy.addresses {
+        let endpoint = Endpoint {
+            addr: SocketAddr::new(*addr, surface.port),
+            transport: surface.transport,
+        };
+        if !seen.insert(endpoint) {
+            return Err(format!("two surfaces on {endpoint}"));
+        }
+        routes.push(Route {
+            endpoint,
+            engine,
+            protocol: surface.protocol.clone(),
+            instance: instance.clone(),
+        });
+    }
+    Ok(())
+}
+
 /// Builds a decoy version.
 pub fn build(decoy: &Decoy, inputs: &BuildInputs<'_>) -> Result<BuiltDecoy, FarmError> {
     let id = decoy.id.to_string();
@@ -181,6 +208,12 @@ pub fn build(decoy: &Decoy, inputs: &BuildInputs<'_>) -> Result<BuiltDecoy, Farm
         .twins
         .as_ref()
         .and_then(|t| t.decoy_twin(decoy));
+    let handover = inputs
+        .shared
+        .config
+        .twins
+        .as_ref()
+        .and_then(|t| t.stream.as_ref());
     let mut routes = Vec::new();
     let mut unsupported = Vec::new();
     let mut bundle_digests = Vec::new();
@@ -191,6 +224,26 @@ pub fn build(decoy: &Decoy, inputs: &BuildInputs<'_>) -> Result<BuiltDecoy, Farm
         bundle_digests.push(format!("{}={}", binding.profile, bundle.digest()));
         for surface in &binding.surfaces {
             let Some(service) = inputs.registry.find(&surface.protocol, surface.transport) else {
+                // A protocol with no engine may still be relayed to a twin (twin first).
+                if let Some(instance) = crate::handover::wrap(
+                    None,
+                    decoy,
+                    surface,
+                    twin.as_ref(),
+                    inputs.shared.twins.as_ref(),
+                    handover,
+                ) {
+                    push_routes(
+                        &mut routes,
+                        &mut seen,
+                        decoy,
+                        surface,
+                        "twin-relay",
+                        &instance,
+                    )
+                    .map_err(|e| FarmError::build(&id, e))?;
+                    continue;
+                }
                 unsupported.push(format!(
                     "{}/{}:{}",
                     surface.protocol,
@@ -219,21 +272,24 @@ pub fn build(decoy: &Decoy, inputs: &BuildInputs<'_>) -> Result<BuiltDecoy, Farm
                     format!("{} port {}: {e}", surface.protocol, surface.port),
                 )
             })?;
-            for addr in &decoy.addresses {
-                let endpoint = Endpoint {
-                    addr: SocketAddr::new(*addr, surface.port),
-                    transport: surface.transport,
-                };
-                if !seen.insert(endpoint) {
-                    return Err(FarmError::build(&id, format!("two surfaces on {endpoint}")));
-                }
-                routes.push(Route {
-                    endpoint,
-                    engine: service.name(),
-                    protocol: surface.protocol.clone(),
-                    instance: instance.clone(),
-                });
-            }
+            let instance = crate::handover::wrap(
+                Some(instance.clone()),
+                decoy,
+                surface,
+                twin.as_ref(),
+                inputs.shared.twins.as_ref(),
+                handover,
+            )
+            .unwrap_or(instance);
+            push_routes(
+                &mut routes,
+                &mut seen,
+                decoy,
+                surface,
+                service.name(),
+                &instance,
+            )
+            .map_err(|e| FarmError::build(&id, e))?;
         }
     }
     if !unsupported.is_empty() {

@@ -1,7 +1,8 @@
 //! `rsh-farm` — thin binary over the library: run a farm node, or check its configuration.
 //!
 //! Configuration: a YAML file (`--config`, or `RSH_FARM_CONFIG`) plus `RSH_*` environment
-//! overrides (see the README). Logs are JSON on stderr; the filter comes from `RUST_LOG`.
+//! overrides (see the README). Logs are JSON on stderr; the filter comes from `RUST_LOG`, and
+//! the targets of `rsh_farm::logging::CAPPED_LOG_TARGETS` are capped whatever it says.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -29,13 +30,9 @@ struct Cli {
 }
 
 fn init_logging() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .json()
-        .with_writer(std::io::stderr)
-        .try_init();
+    // `RUST_LOG` (default `info`), with the bus client capped at info whatever the level:
+    // its trace output carries raw frames (see `rsh_farm::logging`).
+    rsh_farm::logging::init();
 }
 
 fn load(path: &std::path::Path) -> Result<NodeConfig, FarmError> {

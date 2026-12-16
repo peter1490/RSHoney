@@ -29,6 +29,8 @@ pub mod desired;
 pub mod error;
 pub mod events;
 pub mod frontend;
+pub mod handover;
+pub mod logging;
 pub mod metrics;
 pub mod node;
 pub mod objects;

@@ -15,7 +15,9 @@
 //! dropped and counted.
 
 pub mod channel;
+pub mod data;
 pub mod socket;
+pub mod tunnel;
 
 use std::fmt;
 use std::io;
@@ -164,6 +166,12 @@ pub trait Frontend: Send + Sync + 'static {
     /// back-pressure (the node waiting for a session slot) never delays or drops datagrams.
     /// Frontends without one deliver datagrams on the inbound channel.
     fn take_datagrams(&self) -> Option<mpsc::Receiver<Inbound>> {
+        None
+    }
+    /// Data listeners on decoy addresses (FTP passive mode), when this frontend can open
+    /// them (see [`data`]). Frontends without return `None`: sessions then get no
+    /// `SessionCtx::data_listeners`.
+    fn data_binder(&self) -> Option<Arc<dyn data::DataBinder>> {
         None
     }
     /// Counters.

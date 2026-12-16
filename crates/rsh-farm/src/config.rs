@@ -281,7 +281,8 @@ fn yes() -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FrontendConfig {
-    /// Frontend kind. Only `socket` exists today.
+    /// Frontend kind: `socket` (kernel sockets) or `tunnel` (sensors forward packets to the
+    /// node's hub; see `frontend::tunnel`).
     #[serde(default)]
     pub kind: FrontendKind,
     /// Decoy address → local address to bind instead (for example `0.0.0.0` behind a
@@ -301,6 +302,13 @@ pub struct FrontendConfig {
     /// `accept_queue`); beyond, dropped and counted.
     #[serde(default = "d_datagram_queue")]
     pub datagram_queue: usize,
+    /// Data listeners sessions open on decoy addresses (FTP passive mode): port range and
+    /// bounds (see `frontend::data`).
+    #[serde(default)]
+    pub data_listeners: crate::frontend::data::DataListenerConfig,
+    /// The tunnel hub and its userspace stacks (required with `kind: tunnel`).
+    #[serde(default)]
+    pub tunnel: Option<crate::frontend::tunnel::TunnelConfig>,
 }
 
 impl Default for FrontendConfig {
@@ -312,6 +320,8 @@ impl Default for FrontendConfig {
             accept_queue: d_accept_queue(),
             max_datagram_bytes: d_max_datagram(),
             datagram_queue: d_datagram_queue(),
+            data_listeners: Default::default(),
+            tunnel: None,
         }
     }
 }
@@ -334,6 +344,9 @@ pub enum FrontendKind {
     /// Kernel sockets.
     #[default]
     Socket,
+    /// Packets forwarded by sensors through WireGuard tunnels, terminated by a userspace
+    /// stack (`frontend.tunnel`).
+    Tunnel,
 }
 
 /// Budgets and session limits.
@@ -761,6 +774,10 @@ pub struct TwinsSection {
     /// operator must unfreeze it).
     #[serde(default)]
     pub auto_rearm: bool,
+    /// Stream hand-over beyond HTTP: protocols relayed to a twin byte for byte (see
+    /// `handover`).
+    #[serde(default)]
+    pub stream: Option<crate::handover::StreamHandoverConfig>,
 }
 
 fn d_exchange() -> rsh_twin::ExchangeLimits {
@@ -1121,6 +1138,17 @@ impl NodeConfig {
         {
             return bad("frontend queue sizes must be positive".into());
         }
+        self.frontend
+            .data_listeners
+            .validate()
+            .map_err(FarmError::Config)?;
+        match (&self.frontend.kind, &self.frontend.tunnel) {
+            (FrontendKind::Tunnel, None) => {
+                return bad("frontend.kind is tunnel but frontend.tunnel is missing".into());
+            }
+            (_, Some(t)) => t.validate().map_err(FarmError::Config)?,
+            (FrontendKind::Socket, None) => {}
+        }
         if self.bus.kind == BusKind::Nats && self.bus.nats.is_none() {
             return bad("bus.kind is nats but bus.nats is missing".into());
         }
@@ -1160,6 +1188,9 @@ impl NodeConfig {
                 .map_err(|e| FarmError::Config(format!("twins.exchange: {e}")))?;
             if t.maintain_interval_ms == 0 {
                 return bad("twins.maintain_interval_ms must be positive".into());
+            }
+            if let Some(stream) = &t.stream {
+                stream.validate().map_err(FarmError::Config)?;
             }
             if self.fakenet.is_none() && !t.pool.allow_without_probes {
                 // The recorder probe alone is accepted; the fake internet is optional.

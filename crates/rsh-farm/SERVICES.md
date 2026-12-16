@@ -210,20 +210,141 @@ token bucket. Services do nothing for this.
 | `smtp`, `imap`, `pop3` | `svc-mail` | TCP, implicit and STARTTLS | rsh-proto-smtp, rsh-proto-mailbox | CRAM-MD5, APOP, NTLM verified by `HoneyAuth`; see `src/services/smtp/README.md` |
 | `snmp` | `svc-datagram` | `snmp` (UDP) | rsh-proto-snmp | timer hook (expiry, aggregation windows), shutdown flush; see `src/services/snmp/README.md` |
 | `ike` | `svc-datagram` | `ike` (UDP 500/4500) | rsh-proto-ike | retransmissions sent through the timer hook; see `src/services/snmp/README.md` |
+| `ftp` | `svc-ftp` | `ftp`, `ftps` (TCP; AUTH TLS and implicit) | rsh-proto-ftp, rsh-vfs | passive through the data-listener hook; active mode never dialled; see `src/services/ftp/README.md` |
+| `smb` | `svc-windows` | `smb`, `netbios-ssn` (TCP) | rsh-proto-smb, rsh-vfs | descriptor `smb/<profile>`: SMB persona, NTLM persona, one manifest per share; `HoneyAuth`; private overlay per actor; written files stored; honeytokens; see `src/services/smb/README.md` |
+| `rdp` | `svc-windows` | `rdp` (TCP) | rsh-proto-rdp | descriptor `rdp/<profile>`: RDP persona, TLS persona and certificate (capture), NTLM persona (CredSSP); after authentication refuse or relay to a twin; see `src/services/rdp/README.md` |
+| `ldap` | `svc-directory` | `ldap`, `ldaps`, `cldap` | rsh-proto-ldap | descriptor kind `ldap` names the persona, directory and shapes; StartTLS and LDAPS from the descriptor's TLS; NTLM SASL; CLDAP within the node ratio, aggregated; see `src/services/ldap/README.md` |
+| `kerberos` | `svc-directory` | `kerberos`, `kpasswd` | rsh-proto-kerberos | descriptor kind `kerberos` names the persona and directory; bait keys from honey passwords only; ticket-granting keys from a kept per-decoy seed; see `src/services/kerberos/README.md` |
+| `redis` | `svc-redis` | `redis` (TCP) | rsh-proto-redis | `HoneyAuth` for AUTH and HELLO; one keyspace per actor in `shared.state`; dump files stored, replication and migration targets denied; see `src/services/redis/README.md` |
+| `tds` | `svc-tds` | `tds`, `mssql` (TCP) | rsh-proto-tds | pre-login and strict TLS through the farm's TLS personas; LOGIN7 and NTLM through `HoneyAuth`; recorded and captured answers; host statements stored, linked servers denied; see `src/services/tds/README.md` |
 
 ## Still to attach
 
-Placeholders (claim no protocol, surfaces stay closed): `ftp`, `smb`, `rdp`, `ldap`
-(and CLDAP), `kerberos`, `postgres`, `tds`, `mysql`, `redis`.
+Placeholders (claim no protocol, surfaces stay closed): `postgres`, `mysql`.
 
 | Service | Engine | Transport | Needs from the node |
 |---|---|---|---|
-| ftp | rsh-proto-ftp | TCP | FTP persona; `recording_upgrader` for AUTH TLS; `HoneyAuth`; VFS; `store_body` for uploads; data connections need frontend support for passive ports |
-| smb | rsh-proto-smb | TCP | SMB persona; NTLM/SPNEGO `TokenExchangeFactory`; VFS shares; `store_body` for written files |
-| rdp | rsh-proto-rdp | TCP | RDP persona; TLS upgrader (persona certificate); NTLM token exchange (CredSSP) |
-| ldap, cldap | rsh-proto-ldap | TCP and UDP | directory built from the persona/world; StartTLS; NTLM/SPNEGO binds; CLDAP through the datagram path |
-| kerberos | rsh-proto-kerberos | TCP and UDP | KDC persona; principals and keys from the persona accounts |
 | postgres | rsh-proto-postgres | TCP | persona; SSLRequest upgrader; `HoneyAuth` (+ verifier for `md5`/SCRAM); per-actor state |
-| mssql (tds) | rsh-proto-tds | TCP | persona; pre-login TLS upgrader; NTLM token exchange; `HoneyAuth` |
 | mysql | rsh-proto-mysql | TCP | persona; TLS upgrader; `HoneyAuth` (+ verifier for its scheme) |
-| redis | rsh-proto-redis | TCP | persona; `HoneyAuth`; per-actor state |
+
+## Data listeners (second connections back to the decoy)
+
+A session that must tell its client to open a second connection to the server (FTP passive
+mode) asks the node for a data listener; a service never binds. `SessionCtx::data_listeners`
+is `Some` for stream sessions when `frontend.data_listeners.enabled` is on and the frontend
+can open listeners (`Frontend::data_binder`), `None` otherwise (datagram sessions, the
+channel frontend): answer then as the persona does when no port is free.
+
+```rust
+// crate::frontend::data
+pub trait DataListeners: Send + Sync + 'static {
+    fn listen(&self, request: DataListenRequest)
+        -> BoxFuture<'_, Result<DataListener, DataListenError>>;
+}
+pub struct DataListenRequest {
+    pub ports: Option<(u16, u16)>,   // the product's range, intersected with the node's
+    pub wait: Option<Duration>,      // capped by max_wait_ms
+    pub any_peer: bool,              // default: only the control peer's address
+    pub label: Option<String>,       // label of the recorded stream
+}
+impl DataListener {
+    pub fn local_addr(&self) -> SocketAddr;   // decoy address and port: what to announce
+    pub fn bound_addr(&self) -> SocketAddr;   // where the frontend listens
+    pub async fn accept(&mut self) -> Result<DataConnection, DataListenError>; // cancel-safe
+}
+pub struct DataConnection { pub io: BoxedIo, pub peer: SocketAddr, pub local: SocketAddr,
+                            pub foreign: bool, pub stream: Option<StreamId> }
+pub enum DataListenError { Unavailable, SessionLimit, NodeLimit, NoPort(String), TimedOut,
+                           TooManyForeign, Cancelled, Closed }
+```
+
+What the node enforces (`DataListenerHub`, one per node):
+
+- the listener opens on the decoy address the session reached, with a random port of
+  `frontend.data_listeners.port_min..=port_max` narrowed by `request.ports` (the node's range
+  when they do not overlap; `frontend.ephemeral_ports` lets the kernel choose);
+- one connection, then the listener closes; it also closes at its time limit
+  (`request.wait`, at most `max_wait_ms`), awaited or not, and when the session is cancelled;
+- only a connection from the control connection's peer address is handed over unless
+  `request.any_peer` (then flagged `foreign`); others are closed at once, noted in the
+  recording (`data_listener_refused`) and counted; past `max_foreign_per_listener` the
+  listener closes with `TooManyForeign`;
+- bounds: `max_open_per_session` and `max_open_per_node` (listeners and their connections
+  open at once), `max_per_session` (over a session's life); refusals are counted;
+- the accepted stream is recorded in the session as a wire stream of its own (labelled, same
+  decoy and session), and fails reads and writes once `ctx.cancel` fires.
+
+Configuration (`frontend.data_listeners`, every field optional): `enabled` (true),
+`port_min` (49152), `port_max` (65535), `max_wait_ms` (120000), `max_open_per_session` (4),
+`max_per_session` (256), `max_open_per_node` (1024), `bind_attempts` (32),
+`max_foreign_per_listener` (64). Metrics: `data_listeners_opened`, `data_listeners_refused`,
+`data_listener_timeouts`, `data_connections_accepted`, `data_connections_foreign_refused`.
+
+A frontend offers the hook by implementing `DataBinder` (bind a logical decoy address,
+return a `DataSocket` whose `accept` is cancel-safe) and returning it from
+`Frontend::data_binder`; `SocketDataBinder` does it for kernel sockets (honouring
+`bind_map` and `ephemeral_ports`). Another frontend, or a test, may implement
+`DataListeners` itself and build listeners with `DataListener::from_parts`. Tests:
+`tests/it/core_data_listener.rs`.
+
+## Sessions that arrive through the tunnel (`frontend.kind: tunnel`)
+
+With the tunnel frontend a session's bytes come from rsh-netstack (a userspace TCP/IP stack
+per decoy address, fed by sensors over WireGuard) instead of a kernel socket. A service sees
+no difference in the API:
+
+- `ctx.conn.peer` is the attacker's true address and port as the sensor captured it, and
+  `ctx.conn.local` the decoy address and port the attacker reached (not the node's address);
+  datagram replies go back to that peer through the same sensor.
+- The stack's wire behaviour (ISN, options, window, TTL, closed and filtered ports) comes from
+  the address's `netstack` persona, not from the service. The open ports are the decoy's
+  surfaces; the rest of the address's surface comes from `frontend.tunnel.surface`.
+- Data listeners (above) work on tunnel addresses: `DataListener::local_addr()` is the decoy
+  address with the chosen port, opened on a companion stack for that port, and the peer rule,
+  time limits and bounds are the same (`core_tunnel::data_listeners_open_on_tunnel_addresses`).
+- `ctx.reset_connection()` does nothing yet through the stack (no abort hook): the connection
+  ends with an orderly close when the service returns. A persona that must answer with a
+  reset cannot do so through the tunnel.
+- Replies and timer sends are bounded twice: by the node's datagram guard (`PeerGuard`) and
+  by the tunnel's egress guard (only to a remote that sent to that decoy address through a
+  sensor, within the amplification budget). A dropped reply is counted, never an error to the
+  service.
+- Back-pressure is per stack: the stack's `bridge` buffers and `stack` limits apply before
+  the node's session budgets.
+
+## Stream hand-over to a twin (`twins.stream`)
+
+Any clear-text TCP protocol can be relayed to the decoy's twin instead of (or before) its
+engine, without the engine's help:
+
+```yaml
+twins:
+  stream:
+    protocols:
+      postgres: { service: postgres }                  # twin first, engine on refusal
+      vnc:      { service: vnc, on_refusal: close }    # relay only: no engine needed
+    relay: { max_duration_ms: 600000, idle_timeout_ms: 120000 }
+```
+
+For a surface whose `protocol` is listed, on a decoy whose policy grants a twin, the decoy
+build wraps the surface's engine (`handover::wrap`); a listed protocol with no engine in the
+build gets the route `twin-relay`. Each session then:
+
+1. is checked against the decoy's egress policy (a twin kind with a default route is refused
+   for `egress.mode: deny_all`) and the recorder (a recorder that must stop closes the gate);
+2. qualifies through `TwinManager::acquire` (node rules, then the decoy's grant; at the first
+   byte only the watch list and the exposure class are known), under the decoy's
+   `max_concurrent` and the pool's limits;
+3. is relayed byte for byte from its first byte to `lease.endpoint(service)` (never to an
+   address from the session), with the twin side recorded as a stream labelled `twin`;
+4. ends with the session (kill switch, removal, shutdown), the lease (gate trip), the gate
+   closing, or a relay limit (`relay`, `max_duration_ms` capped by the decoy's `max_session`).
+
+A refused session goes to the engine untouched (`on_refusal: engine`, the default; it has
+read nothing) or is closed (`close`, and always when there is no engine). Events: `rshoney.twin`
+`attached` (marked `rshoney.response.basis: twin`), `detached` (duration and byte counts),
+`unavailable` (reason); counters `rsh_farm_decoy_twin_sessions`, `rsh_farm_twin_refused`,
+`rsh_farm_twin_failures`. A service does nothing to be handed over. A service that wants to
+serve first and hand over later must give back the bytes it consumed, as the HTTP service
+(request replay) and the RDP service do; `twins.stream` does not cover that case. Tests:
+`tests/it/core_handover.rs`.

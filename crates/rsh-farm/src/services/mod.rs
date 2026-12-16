@@ -149,6 +149,9 @@ pub struct SessionCtx {
     pub env: Arc<dyn Env>,
     /// Counters.
     pub metrics: Arc<Metrics>,
+    /// Data listeners on the decoy's address (FTP passive mode), when the frontend offers
+    /// them; `None` for datagrams. See `frontend::data`.
+    pub data_listeners: Option<Arc<dyn crate::frontend::data::DataListeners>>,
 }
 
 impl std::fmt::Debug for SessionCtx {

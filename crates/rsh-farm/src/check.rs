@@ -53,6 +53,9 @@ pub struct CheckReport {
     pub fleet_issues: Vec<String>,
     /// Per-decoy results.
     pub decoys: Vec<DecoyCheck>,
+    /// `frontend.tunnel`, when configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<crate::frontend::tunnel::check::TunnelCheck>,
 }
 
 /// Runs the check.
@@ -159,6 +162,23 @@ pub async fn check(config: &NodeConfig, env: Arc<dyn Env>) -> CheckReport {
         parent: &parent,
     };
     let (served, skipped) = select(state, &issues, &config.node.name, config.node.assignment);
+    if let Some(t) = &config.frontend.tunnel {
+        let addresses: Vec<std::net::IpAddr> = served
+            .iter()
+            .flat_map(|d| d.addresses.iter().copied())
+            .collect();
+        let tc = crate::frontend::tunnel::check::check(
+            t,
+            &catalog,
+            Some(state),
+            &addresses,
+            env.clone(),
+        );
+        report
+            .errors
+            .extend(tc.errors.iter().map(|e| format!("frontend.tunnel: {e}")));
+        report.tunnel = Some(tc);
+    }
     for (id, why) in skipped {
         report.decoys.push(DecoyCheck {
             id,

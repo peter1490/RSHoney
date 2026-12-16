@@ -107,6 +107,11 @@ counters! {
     objects_upload_failures: "Object uploads that failed (retried).",
     objects_spool_refused: "Objects refused because the object spool was full.",
     objects_spool_evicted: "Spooled objects evicted to make room (policy drop_oldest).",
+    data_listeners_opened: "Data listeners opened for sessions (FTP passive mode).",
+    data_listeners_refused: "Data listener requests refused (session or node bound, no free port).",
+    data_listener_timeouts: "Data listeners closed at their time limit without a connection.",
+    data_connections_accepted: "Data connections accepted and handed to their session.",
+    data_connections_foreign_refused: "Connections to a data listener from another address than the control peer, refused.",
 }
 
 impl Metrics {

@@ -37,13 +37,14 @@ use tokio_util::task::TaskTracker;
 
 use crate::budget::{Budgets, Refusal as BudgetRefusal};
 use crate::catalog::Catalog;
-use crate::config::{BusKind, NodeConfig, OverBudget, RecorderSink, StateKind};
+use crate::config::{BusKind, FrontendKind, NodeConfig, OverBudget, RecorderSink, StateKind};
 use crate::datagram::{InFlight, InFlightRefusal};
 use crate::decoy::BuiltDecoy;
 use crate::desired::{DesiredStateManager, PollOutcome, StateSource, Verified, trusted_keys};
 use crate::error::FarmError;
 use crate::events::BusEventSink;
 use crate::frontend::socket::SocketFrontend;
+use crate::frontend::tunnel::TunnelFrontend;
 use crate::frontend::{Accepted, Datagram, Endpoint, Frontend, Inbound};
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::objects::{ObjectUploader, SpoolingObjectSink, StoreUploader, s3_store};
@@ -192,6 +193,7 @@ struct Inner {
     pipeline: Arc<Pipeline>,
     reconciler: Arc<Reconciler>,
     frontend: Arc<dyn Frontend>,
+    tunnel: Option<Arc<TunnelFrontend>>,
     budgets: RwLock<Arc<Budgets>>,
     node_cap: Mutex<Option<usize>>,
     desired: tokio::sync::Mutex<DesiredStateManager>,
@@ -492,9 +494,18 @@ impl Node {
         for s in options.services {
             registry = registry.with(s);
         }
+        let mut tunnel: Option<Arc<TunnelFrontend>> = None;
         let frontend: Arc<dyn Frontend> = match options.frontend.clone() {
             Some(f) => f,
-            None => Arc::new(SocketFrontend::new(config.frontend.clone())),
+            None => match config.frontend.kind {
+                FrontendKind::Socket => Arc::new(SocketFrontend::new(config.frontend.clone())),
+                FrontendKind::Tunnel => {
+                    let t = TunnelFrontend::start(&config.frontend, catalog.clone(), env.clone())
+                        .await?;
+                    tunnel = Some(t.clone());
+                    t
+                }
+            },
         };
         let sessions = CancellationToken::new();
         let reconciler = Arc::new(Reconciler::new(
@@ -516,6 +527,14 @@ impl Node {
             config.limits.clone(),
             config.state.actor_key,
         ));
+        if let Some(hub) = crate::frontend::data::DataListenerHub::for_frontend(
+            frontend.as_ref(),
+            &config.frontend.data_listeners,
+            env.clone(),
+            metrics.clone(),
+        ) {
+            pipeline.set_data_listeners(hub);
+        }
         let safety = Safety::new(&config.safety, gate);
         let desired = match options.sources {
             Some(sources) => DesiredStateManager::with_sources(
@@ -549,6 +568,7 @@ impl Node {
             pipeline,
             reconciler,
             frontend: frontend.clone(),
+            tunnel,
             node_cap: Mutex::new(None),
             desired: tokio::sync::Mutex::new(desired),
             safety,
@@ -641,6 +661,11 @@ impl Inner {
             }
         }
         self.safety.set_desired(node_stopped(state, name));
+        if let Some(t) = &self.tunnel {
+            // Sensors and stack personas first: the reconciler's endpoints are served on
+            // the addresses the sensors carry.
+            t.set_desired(state).await;
+        }
         let report = self.reconciler.apply(state, &issues).await;
         self.safety.sync(&self.reconciler.table());
         self.desired.lock().await.mark_applied(v);
@@ -1169,7 +1194,11 @@ impl Inner {
 
 impl OpsSource for Inner {
     fn metrics_text(&self) -> String {
-        self.metrics.render(&self.gauges())
+        let mut text = self.metrics.render(&self.gauges());
+        if let Some(t) = &self.tunnel {
+            t.render_metrics(&mut text);
+        }
+        text
     }
 
     fn readiness(&self) -> Result<(), String> {
@@ -1287,6 +1316,11 @@ impl NodeHandle {
             self.inner.pipeline.guard().stats(),
             self.inner.pipeline.datagram_telemetry(),
         )
+    }
+
+    /// The tunnel frontend, with `frontend.kind: tunnel`.
+    pub fn tunnel(&self) -> Option<&Arc<TunnelFrontend>> {
+        self.inner.tunnel.as_ref()
     }
 
     /// Sessions currently running.

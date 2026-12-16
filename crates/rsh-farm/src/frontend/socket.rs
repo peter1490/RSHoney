@@ -339,6 +339,12 @@ impl Frontend for SocketFrontend {
         self.drx.lock().take()
     }
 
+    fn data_binder(&self) -> Option<Arc<dyn super::data::DataBinder>> {
+        Some(Arc::new(super::data::SocketDataBinder::new(
+            self.cfg.clone(),
+        )))
+    }
+
     fn counters(&self) -> FrontendCounters {
         FrontendCounters {
             accepted: self.counters.accepted.load(Ordering::Relaxed),

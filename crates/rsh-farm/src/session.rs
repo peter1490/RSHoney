@@ -170,6 +170,7 @@ pub struct Pipeline {
     actor_key: ActorKey,
     guard: PeerGuard,
     telemetry: DatagramTelemetry,
+    data: std::sync::OnceLock<Arc<crate::frontend::data::DataListenerHub>>,
 }
 
 impl std::fmt::Debug for Pipeline {
@@ -233,7 +234,13 @@ impl Pipeline {
             actor_key,
             guard,
             telemetry,
+            data: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Gives stream sessions data listeners from `hub` (set once, at node start).
+    pub fn set_data_listeners(&self, hub: Arc<crate::frontend::data::DataListenerHub>) {
+        let _ = self.data.set(hub);
     }
 
     /// The recorder.
@@ -461,6 +468,10 @@ impl Pipeline {
         let wire = recorded.handle();
         emitter.emit(emitter.connection_open(engine)).await;
         let cancel = decoy.session_token();
+        let data_listeners = self
+            .data
+            .get()
+            .map(|h| h.session(&conn, rec.handle(), cancel.clone()));
         let ctx = SessionCtx {
             conn,
             actor: None,
@@ -471,6 +482,7 @@ impl Pipeline {
             cancel: cancel.clone(),
             env: self.env.clone(),
             metrics: self.metrics.clone(),
+            data_listeners,
         };
         let ctx = SessionCtx {
             actor: actor_for(self.actor_key, ctx.conn.peer.ip()),
@@ -637,6 +649,7 @@ impl Pipeline {
             cancel: cancel.clone(),
             env: self.env.clone(),
             metrics: self.metrics.clone(),
+            data_listeners: None,
         };
         let payload = DatagramIn {
             payload: datagram.payload.clone(),
@@ -706,6 +719,7 @@ impl Pipeline {
             cancel: cancel.clone(),
             env: self.env.clone(),
             metrics: self.metrics.clone(),
+            data_listeners: None,
         };
         let payload = DatagramIn {
             payload: datagram.payload.clone(),

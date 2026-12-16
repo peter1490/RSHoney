@@ -502,6 +502,22 @@ impl TwinManager {
         }))
     }
 
+    /// The network attachment of twin kind `kind` (pool configuration), to check it against
+    /// a decoy's egress policy.
+    pub fn kind_network(&self, kind: &TwinKind) -> Option<&rsh_twin::NetworkAttachment> {
+        self.cfg
+            .pool
+            .kinds
+            .iter()
+            .find(|k| k.spec.kind == *kind)
+            .map(|k| &k.spec.network)
+    }
+
+    /// Stream hand-over settings (`twins.stream`).
+    pub fn stream_handover(&self) -> Option<&crate::handover::StreamHandoverConfig> {
+        self.cfg.stream.as_ref()
+    }
+
     /// Whether the actor or source is on the watch list.
     pub fn watchlisted(&self, actor: Option<&str>, peer: IpAddr) -> bool {
         actor.is_some_and(|a| self.watchlist.contains(a))
