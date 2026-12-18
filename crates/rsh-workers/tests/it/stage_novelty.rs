@@ -464,13 +464,16 @@ async fn kill_and_restart_give_the_same_keys_and_records() {
         let ip = format!("203.0.113.{}", 50 + s % 6);
         let d = &decoys[s % 2];
         // Matched by an attribution rule (discounted), answered, a sequence, and one probe
-        // no rule matches.
+        // no rule matches. That probe carries a traversal and a command chain, so it is
+        // novel on its own: the attribute stage classifies each session from its own feature
+        // tracker, these sessions come out as exploit sprayers (no source-class bonus), and
+        // a traversal alone stays under the queue threshold.
         let targets = [
             PROBE.to_owned(),
             "/remote/login".to_owned(),
             format!("/eg-api/upload?name=a{s}.php"),
             "/eg-uploads/a.php".to_owned(),
-            format!("/remote/fgt_lang?lang=../../../../{s}"),
+            format!("/remote/fgt_lang?lang=../../../../{s};id"),
         ];
         for (j, t) in targets.iter().enumerate() {
             n += 1;

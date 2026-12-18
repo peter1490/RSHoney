@@ -362,21 +362,16 @@ desired state).
 - `Id::generate` is unchanged (random tail): only IDs drawn from one `IdGenerator` are ordered
   within a millisecond.
 - The OCSF exporter reads its table from `data/ocsf-mapping.yaml`, a copy of
-  `schemas/ocsf-mapping.yaml` that must be refreshed when the published table changes. The
-  published table has no entry for `rshoney.tunnel` yet (it should map to `class_uid: null`,
-  internal telemetry), so `tests/ocsf_mapping.rs` fails until it does; tunnel events are
-  skipped by the exporter (`OcsfSkip::DatasetNotMapped`).
-- `schemas/event.schema.json` predates the `rshoney.tunnel` dataset: regenerate it with
-  `RSH_UPDATE_SCHEMAS=1 cargo test --test schema_fresh`.
+  `schemas/ocsf-mapping.yaml` that must be refreshed when the published table changes.
 - `rsh_base::CapturedSecret` has no `JsonSchema`, so the schema uses a hand-written mirror
   (`CapturedSecretSchema`); a change to that enum in `rsh-base` must be mirrored here.
 - Persona checks cover dates, names and duplicates; product-specific consistency (for example a
   FortiOS build against its release date) belongs to profile descriptors.
 - The client SYN now has a typed home, `rshoney.connection.client_syn`
   (`ConnectionDetail::client_syn`, `ClientSynDetail`, wire-compatible with the farm's former
-  `extra` entry), and `TunnelAction::HubRestarted` (`hub_restarted`) exists: both change the
-  event schema, and `schemas/` was not regenerated. The SYN has no flat (ClickHouse) column
-  yet; its fields reach storage only through the JSON document.
+  `extra` entry), and `TunnelAction::HubRestarted` (`hub_restarted`) exists; both are in
+  `schemas/event.schema.json`. The SYN has no flat (ClickHouse) column yet; its fields reach
+  storage only through the JSON document.
 
 ## Tests
 

@@ -336,6 +336,29 @@ pub fn payloads(env: &TestEnv) -> Vec<Payload> {
             offset: Some(8193),
             ..Default::default()
         }),
+        Payload::Tunnel(TunnelActivity {
+            sensor_id: Some(SensorId::generate(env).to_string()),
+            detail: TunnelDetail {
+                action: Some(TunnelAction::Heartbeat),
+                endpoint: Some("198.51.100.77:51820".into()),
+                addresses: Some(3),
+                heartbeat: Some(SensorHeartbeat {
+                    version: Some(1),
+                    sequence: Some(42),
+                    clock_unix_ms: Some(1_797_822_764_218),
+                    uptime_ms: Some(86_400_000),
+                    tunnel_state: Some("up".into()),
+                    captured: Some(1_000),
+                    forwarded: Some(990),
+                    injected: Some(12),
+                    drops: Some([("queue_full".to_owned(), 10)].into_iter().collect()),
+                    queue_depth: Some(0),
+                    ..Default::default()
+                }),
+                farm_node: Some("farm-01".into()),
+                ..Default::default()
+            },
+        }),
     ]
 }
 

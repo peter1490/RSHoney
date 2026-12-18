@@ -23,8 +23,10 @@ use rsh_api::modules::sharing::ports::{
     DisclosureChannel, DisclosurePackager, HoldingDisclosureChannel, MemoryDisclosurePackager,
     MemoryPublicationEngine, PublicationEngine,
 };
+use rsh_api::modules::sharing::taxii::TaxiiMount;
 use rsh_api::store::{MemoryRepository, Repository};
 use rsh_base::TestEnv;
+use rsh_publish::taxii::{MemoryStore, TAXII_MEDIA_TYPE, TaxiiConfig, TaxiiWriteConfig};
 use serde_json::{Value, json};
 
 /// A decoy address (opsec inventory).
@@ -595,6 +597,16 @@ async fn external_feed_needs_two_people_and_sends_nothing() {
     assert_eq!(r.json["approval"]["requested_by"], "user:ann");
     assert_eq!(r.json["delivery"]["enabled"], false);
     let id = r.json["id"].as_str().unwrap().to_owned();
+    // One record per object the request writes: the approval request under the operation's
+    // name, the pending feed under its own action, both naming the approval.
+    let req = audited(h, "createFeed", "user:ann");
+    assert_eq!(req.len(), 1);
+    assert_eq!(req[0].object.as_ref().unwrap().kind, "approval");
+    let rec = audited(h, "sharing.feed.request_external", "user:ann");
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].object.as_ref().unwrap().id, id);
+    assert!(rec[0].approval.is_some());
+    assert_eq!(rec[0].approval, req[0].approval);
     let path = format!("/api/v1/feeds/{id}/decision");
     let etag = r.etag();
     let r = submit(h, &ann, &id, vec![candidate("address", ATTACKER)]).await;
@@ -753,7 +765,16 @@ async fn disclosure_needs_two_people_and_sends_nothing_by_default() {
     );
     let id = r.json["id"].as_str().unwrap().to_owned();
     let path = format!("/api/v1/disclosures/{id}/decision");
-    assert_eq!(audited(h, "createDisclosure", "user:ivy").len(), 1);
+    // One record per object the request writes: the approval request under the operation's
+    // name, the pending disclosure under its own action, both naming the approval.
+    let req = audited(h, "createDisclosure", "user:ivy");
+    assert_eq!(req.len(), 1);
+    assert_eq!(req[0].object.as_ref().unwrap().kind, "approval");
+    let rec = audited(h, "sharing.disclosure.request", "user:ivy");
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].object.as_ref().unwrap().id, id);
+    assert!(rec[0].approval.is_some());
+    assert_eq!(rec[0].approval, req[0].approval);
 
     let r = decide(h, &path, &ivy, &r.etag(), "approve").await;
     assert_eq!(r.code(), "self_approval_forbidden");
@@ -1151,4 +1172,109 @@ async fn request_examples_match_their_schemas() {
         }
     }
     assert!(checked >= 3, "{checked}");
+}
+
+/// A TAXII collection of the configured server.
+const TAXII_COLLECTION: &str = "8a1c3d47-5b2e-4f60-9d71-2c4e6f8a0b13";
+
+/// TAXII 2.1 under `/taxii2/`: without `[taxii]` every route is the API's own `404 not_found`
+/// (problem document, request id, declared in the contract); once configured, the server
+/// answers in TAXII's media type, its errors in TAXII's error form, behind the API's own
+/// authentication.
+#[tokio::test]
+async fn taxii_is_the_apis_not_found_until_configured() {
+    let h = Harness::with_config(relaxed()).await;
+    let c = h.contract();
+    let vic = h.token("vic", &["viewer"]);
+    let objects = format!("/taxii2/intel/collections/{TAXII_COLLECTION}/objects/");
+    for (method, path, op) in [
+        (Method::GET, "/taxii2/", "getTaxiiDiscovery"),
+        (Method::GET, "/taxii2/intel/", "getTaxiiApiRoot"),
+        (Method::GET, objects.as_str(), "getTaxiiObjects"),
+        (Method::POST, objects.as_str(), "addTaxiiObjects"),
+    ] {
+        let req = http::Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header("authorization", format!("Bearer {vic}"))
+            .header("accept", TAXII_MEDIA_TYPE)
+            .header("content-type", TAXII_MEDIA_TYPE)
+            .body(axum::body::Body::from(r#"{"objects":[]}"#))
+            .unwrap();
+        let r = h.send(req).await;
+        assert_eq!(
+            r.status,
+            StatusCode::NOT_FOUND,
+            "{method} {path}: {}",
+            r.text()
+        );
+        assert_eq!(r.code(), "not_found", "{method} {path}");
+        assert!(r.json["request_id"].is_string(), "{}", r.text());
+        assert!(r.text().contains("TAXII is not configured"), "{}", r.text());
+        c.check(op, &r);
+    }
+
+    let config: TaxiiConfig = serde_json::from_value(json!({
+        "title": "Intelligence",
+        "api_roots": [{
+            "name": "intel",
+            "title": "Indicators",
+            "collections": [{"id": TAXII_COLLECTION, "title": "Indicators"}],
+        }],
+    }))
+    .unwrap();
+    let mount = TaxiiMount::new(
+        config,
+        TaxiiWriteConfig::default(),
+        Vec::new(),
+        Box::new(MemoryStore::new()),
+        1 << 20,
+    )
+    .unwrap();
+    let h = Harness::build(relaxed(), move |b| {
+        b.with_port::<TaxiiMount>(Arc::new(mount))
+    })
+    .await;
+    let c = h.contract();
+    let vic = h.token("vic", &["viewer"]);
+    let accept = [("accept", TAXII_MEDIA_TYPE)];
+    let r = h
+        .call_with(Method::GET, "/taxii2/", Some(&vic), None, &accept)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.headers["content-type"], TAXII_MEDIA_TYPE);
+    assert_eq!(r.json["api_roots"], json!(["/taxii2/intel/"]));
+    c.check("getTaxiiDiscovery", &r);
+    let r = h
+        .call_with(Method::GET, &objects, Some(&vic), None, &accept)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    c.check("getTaxiiObjects", &r);
+    // The server's own errors keep TAXII's error form.
+    let r = h
+        .call_with(Method::GET, "/taxii2/nope/", Some(&vic), None, &accept)
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+    assert_eq!(r.headers["content-type"], TAXII_MEDIA_TYPE);
+    assert_eq!(r.json["http_status"], "404", "{}", r.text());
+    assert!(r.json["title"].is_string() && r.json.get("code").is_none());
+    // No collection is writable without a configured write permission.
+    let req = http::Request::builder()
+        .method(Method::POST)
+        .uri(&objects)
+        .header("authorization", format!("Bearer {vic}"))
+        .header("accept", TAXII_MEDIA_TYPE)
+        .header("content-type", TAXII_MEDIA_TYPE)
+        .body(axum::body::Body::from(r#"{"objects":[]}"#))
+        .unwrap();
+    let r = h.send(req).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert_eq!(r.headers["content-type"], TAXII_MEDIA_TYPE);
+    // Authentication stays the API's.
+    let r = h
+        .call_with(Method::GET, "/taxii2/", None, None, &accept)
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.code(), "unauthenticated");
+    c.check("getTaxiiDiscovery", &r);
 }

@@ -78,6 +78,7 @@ fn frontend_message() -> impl Strategy<Value = Vec<u8>> {
         "select id from accounts where name = $1",
         "select blob from files",
         "select amount from ledger",
+        "select addr from peers",
         "select 1; select 2",
         "SELECT * FROM vault",
         "drop table x; create table readme (m text)",

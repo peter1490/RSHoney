@@ -44,6 +44,11 @@ fn canary_key_never_leaks() {
         .with_ansi(false)
         .finish();
     let mut outputs: Vec<String> = Vec::new();
+    // While only one dispatcher exists, `tracing` decides a callsite's interest from the default
+    // of whichever thread reaches it first. Other tests run in parallel with no subscriber, so a
+    // callsite they reach first would be cached as disabled and this test would capture nothing.
+    // A second live dispatcher makes `tracing` ask every dispatcher instead.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
     tracing::subscriber::with_default(subscriber, || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

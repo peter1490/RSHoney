@@ -65,24 +65,61 @@ fn unknown_and_missing_fields_are_rejected() {
 fn validate_rejects_what_cannot_be_computed() {
     let base = persona("gateway-a");
 
-    let mut p = base.clone();
-    p.ikev2.as_mut().unwrap().proposals[0].dh.push(22);
-    assert_eq!(invalid(&p), "ikev2.proposals[0]");
+    // Groups 22 (RFC 5114 MODP) and 30 (Brainpool 512, README "Known gaps") have no
+    // implementation.
+    for group in [22, 30] {
+        let mut p = base.clone();
+        p.ikev2.as_mut().unwrap().proposals[0].dh.push(group);
+        assert_eq!(invalid(&p), "ikev2.proposals[0]", "group {group}");
+    }
 
+    // Camellia-CBC (23) is not implemented; AES-CTR (13, RFC 5930) is, but only with a valid
+    // AES key length; ChaCha20-Poly1305 (28) takes no key-length attribute (RFC 7634 §4).
+    for cipher in [
+        V2Cipher {
+            id: 23,
+            key_length: Some(128),
+        },
+        V2Cipher {
+            id: 13,
+            key_length: Some(100),
+        },
+        V2Cipher {
+            id: 13,
+            key_length: None,
+        },
+    ] {
+        let mut p = base.clone();
+        p.ikev2.as_mut().unwrap().proposals[0].encr.push(cipher);
+        assert_eq!(invalid(&p), "ikev2.proposals[0]", "{cipher:?}");
+    }
     let mut p = base.clone();
-    p.ikev2.as_mut().unwrap().proposals[0].encr.push(V2Cipher {
-        id: 13,
-        key_length: Some(128),
+    p.ikev2.as_mut().unwrap().proposals[1].encr.push(V2Cipher {
+        id: 28,
+        key_length: Some(256),
     });
-    assert_eq!(invalid(&p), "ikev2.proposals[0]");
+    assert_eq!(invalid(&p), "ikev2.proposals[1]");
 
     let mut p = base.clone();
     p.ikev2.as_mut().unwrap().proposals[1].integ.push(12);
     assert_eq!(invalid(&p), "ikev2.proposals[1]");
 
+    // PRF_HMAC_TIGER (3) is not implemented.
     let mut p = base.clone();
-    p.ikev2.as_mut().unwrap().proposals[0].prf.push(4);
+    p.ikev2.as_mut().unwrap().proposals[0].prf.push(3);
     assert_eq!(invalid(&p), "ikev2.proposals[0]");
+
+    // What the engine now computes is accepted: AES-CTR-128 (RFC 5930), AES-XCBC-PRF-128
+    // (RFC 4434), AES-CMAC-PRF-128 (RFC 4615) and Brainpool P256r1 (group 28, RFC 6954).
+    let mut p = base.clone();
+    let v2 = p.ikev2.as_mut().unwrap();
+    v2.proposals[0].encr.push(V2Cipher {
+        id: 13,
+        key_length: Some(128),
+    });
+    v2.proposals[0].prf.extend([4, 8]);
+    v2.proposals[0].dh.push(28);
+    p.validate().unwrap();
 
     let mut p = base.clone();
     p.ikev1.as_mut().unwrap().transforms[0].group.push(31);

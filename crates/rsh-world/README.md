@@ -191,6 +191,14 @@ Each finding carries a `Rule`, a `Severity` and an exact path such as
 `ManagerCycle`, `DisabledActivity`, `LimitExceeded`. One finding per rule and path (the most
 severe wins), capped by `CheckOptions::max_findings`.
 
+`Placeholder` matches the phrases of `placeholders.yaml` on whole words, case- and
+accent-insensitively, in every name and free-text field, and its `sequences` as substrings.
+The reserved example suffix that ends a domain name (`db01.corp.example`, `shop.test`,
+`example.com`) is part of that name, not a word: it forms no phrase with the text around it,
+so an SSH configuration with `HostName db01.corp.example` followed by `User alice` is not
+"example user". The rest of the name is still read (`john.doe@corp.example` is "john doe"),
+and a bare `example` or `test` outside a dotted name is an ordinary word.
+
 Deny lists (`DenyLists::from_yaml_str`, ≤ 8 MiB): `organisations`, `people`, `domains`,
 `address_ranges`, `words`. Matching is case- and accent-insensitive, on whole words, over
 every name and every free-text field of the world. Operators should list their own company,
@@ -215,9 +223,8 @@ holidays are not modelled.
 ## Known gaps
 
 - Behaviour added in this round (IPv6, background hosts, shell files with `ssh_key` slots,
-  wireless and printer roles, refresh evolution) compiles but has not been run: the golden
-  hash in `tests/fixtures/golden-world.sha256` must be regenerated
-  (`RSH_UPDATE_GOLDEN=1 cargo test --test determinism`) and the suite run.
+  wireless and printer roles, refresh evolution) passes the suite, including 300 property
+  cases, against the fictional test catalogue only; no real catalogue has exercised it yet.
 - No DNS zone content (`AAAA` records): IPv6 addresses live on interfaces only. Device
   configurations carry `ip6` per interface but no IPv6 policies or address objects.
 - Routers, switches, wireless and printers get addresses, names, patches and directory

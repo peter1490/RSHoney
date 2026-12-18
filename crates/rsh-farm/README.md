@@ -376,12 +376,14 @@ a document a service read rebuilds its decoy; other edits do not; a missing docu
 back), `core_node_token` (bearer token on a local HTTPS control plane, refused and missing
 tokens in `--check`), `core_tunnel` (TCP and UDP through a real sensor core and hub over
 loopback with the attacker's true address; unknown and mis-keyed sensors; a sensor removed
-from the desired state cut at the next reconcile; a flood stays inside the bounds and replies
+from the desired state cut at the next reconcile, and served again on the running hub once
+authorised again; a flood stays inside the bounds and replies
 go only to senders; replies beyond the amplification budget refused; data listeners on
 tunnel addresses; key-material canaries in logs, events, metrics, `Debug` and `--check`;
 arbitrary outer and inner bytes; address conflicts; a blind handshake on a predictable-ISN
 persona stays inside the amplification budget while an unpredictable persona serves a bulk
-transfer at full speed; an edited stack persona restarts its address), `core_handover` (twin first with both
+transfer at full speed; an edited stack persona reaches its running address without a
+restart, the next replies carry it and an open connection survives), `core_handover` (twin first with both
 sides recorded; refusal to the engine or closed; only lease endpoints; kill switches end
 relays promptly; a twin with egress refused for a `deny_all` decoy). The service suites (`svc_*`) need `--features all-services`.
 No test talks to a real S3 store: the RustFS image is not present on the build machine

@@ -185,10 +185,13 @@ impl View {
     }
 
     /// The first visible instance at or after store position `start`. Excluded subtrees
-    /// and gaps between families are skipped by binary search. With masked families the
-    /// skip goes past the shortest prefix of the current instance that no family can make
-    /// visible; only instances shorter than a compatible included masked family are stepped
-    /// one by one, bounded by `scan_budget` (exhausting it ends the view).
+    /// and gaps between families are skipped by binary search. With masked families each
+    /// invisible instance examined costs one unit of `scan_budget` (exhausting it ends the
+    /// view): the skip goes past the shortest prefix of the instance that no family can make
+    /// visible, or to the next instance when an included masked family longer than the
+    /// instance may still match below it. A skip may pass many entries for one unit, but
+    /// where every entry is its own invisible prefix (the unselected rows of a masked
+    /// column) the walk is linear, so the budget is what bounds the work.
     pub fn next_visible(&self, store: &ObjectStore, start: usize, scan_budget: usize) -> Next {
         let mut i = start;
         let mut budget = scan_budget;
@@ -207,18 +210,16 @@ impl View {
                     }
                     i = target.max(i + 1);
                 }
-                _ => match self.invisible_prefix(key).and_then(|l| key.get(..l)) {
-                    Some(prefix) => {
-                        i = store.subtree_end(prefix).max(i + 1);
+                _ => {
+                    if budget == 0 {
+                        return Next::End;
                     }
-                    None => {
-                        if budget == 0 {
-                            return Next::End;
-                        }
-                        budget -= 1;
-                        i += 1;
-                    }
-                },
+                    budget -= 1;
+                    i = match self.invisible_prefix(key).and_then(|l| key.get(..l)) {
+                        Some(prefix) => store.subtree_end(prefix).max(i + 1),
+                        None => i + 1,
+                    };
+                }
             }
         }
         Next::End
@@ -321,6 +322,34 @@ mod tests {
         assert!(!v.contains(&[1, 3, 6, 1, 2, 1, 2, 2, 1, 2, 1]));
         assert_eq!(v.next_visible(&s, 0, 10), Next::Found(1));
         assert_eq!(v.next_visible(&s, 2, 10), Next::Found(2));
+        assert_eq!(v.next_visible(&s, 0, 1), Next::Found(1));
         assert_eq!(v.next_visible(&s, 0, 0), Next::End);
+    }
+
+    #[test]
+    fn masked_view_budget_counts_examined_instances() {
+        // Five system-group instances, then ifDescr rows 1, 3, 4, 5 and ifType row 2.
+        let s = store(&[
+            "1.3.6.1.2.1.1.1.0",
+            "1.3.6.1.2.1.1.2.0",
+            "1.3.6.1.2.1.1.3.0",
+            "1.3.6.1.2.1.1.4.0",
+            "1.3.6.1.2.1.1.5.0",
+            "1.3.6.1.2.1.2.2.1.2.1",
+            "1.3.6.1.2.1.2.2.1.2.3",
+            "1.3.6.1.2.1.2.2.1.2.4",
+            "1.3.6.1.2.1.2.2.1.2.5",
+            "1.3.6.1.2.1.2.2.1.3.2",
+        ]);
+        let v = View::compile(&ViewDesc {
+            families: vec![fam("1.3.6.1.2.1.2.2.1.1.2", true, Some("ff:a0"))],
+        })
+        .unwrap();
+        // The whole system group is skipped for one unit; each unselected row costs one.
+        assert_eq!(v.next_visible(&s, 0, 5), Next::Found(9));
+        assert_eq!(v.next_visible(&s, 0, 4), Next::End);
+        assert_eq!(v.next_visible(&s, 5, 4), Next::Found(9));
+        assert_eq!(v.next_visible(&s, 5, 3), Next::End);
+        assert_eq!(v.next_visible(&s, 9, 0), Next::Found(9));
     }
 }

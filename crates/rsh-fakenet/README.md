@@ -125,7 +125,8 @@ etag, cache-control).
   SMTP with AUTH and STARTTLS, generic banner and IRC recording, per-name destination
   recovery; NTP and UDP catch-all; fetch default deny, redirect to loopback, private and
   metadata refused, names resolving to forbidden addresses refused before dialling,
-  IPv4-mapped IPv6, size, redirect, rate and quota limits, deny lists, HTTPS with
+  IPv4-mapped IPv6, size, redirect, rate and quota limits (a cache hit sends nothing out
+  and takes no rate token; anything that would go out is still refused), deny lists, HTTPS with
   verification on and off; event budget; drop and shutdown. Property tests: DNS parser and
   responder, builder round trip, sniffer, NTP, ClientHello framing, address guard, and the
   full dispatcher on arbitrary streams.
@@ -138,7 +139,8 @@ etag, cache-control).
 ## Known gaps
 
 - Nothing added this round has run: PROXY protocol, gateway listeners, `netfilter`/`tproxy`
-  modes, DoT/DoH, HTTP/2, line profiles and the fetch cache are compiled only (macOS); the
+  modes, DoT/DoH, HTTP/2, line profiles and the fetch cache (beyond a hit taking no rate
+  token) are compiled only (macOS); the
   Linux-only code (`transparent.rs`, socket2) was not even compiled for Linux, because
   `ring`'s C build needs an aarch64-linux sysroot this machine lacks. No tests were written.
 - No QUIC / HTTP/3. HTTP/2 streams are answered one at a time per connection (others wait in

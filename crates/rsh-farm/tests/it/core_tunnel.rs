@@ -1034,10 +1034,45 @@ async fn a_sensor_removed_from_the_desired_state_is_cut_at_the_next_reconcile() 
     );
     assert!(!sensor.is_up() || tf.metric("tunnel_packets_to_stack") <= 3);
 
-    // Re-adding the same key needs a restart (the hub's revocation is permanent).
-    tf.apply(|_| {}).await;
-    assert!(has_event(&tf.tunnel().events(), |e| matches!(e,
+    // Authorised again in the desired state: the revocation is lifted on the running hub (no
+    // refusal, no hub restart) and the sensor's addresses are served again.
+    drop(sensor);
+    let authorised = |tf: &TunnelFarm| {
+        tf.tunnel()
+            .events()
+            .iter()
+            .filter(|e| matches!(e, TunnelEvent::SensorAuthorised { sensor, .. } if *sensor == id))
+            .count()
+    };
+    assert_eq!(authorised(&tf), 1);
+    let report = tf.apply(|_| {}).await;
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(authorised(&tf), 2, "the key is authorised again");
+    let events = tf.tunnel().events();
+    assert!(!has_event(&events, |e| matches!(e,
         TunnelEvent::SensorRefused { sensor, .. } if *sensor == id)));
+    assert!(!has_event(&events, |e| matches!(
+        e,
+        TunnelEvent::HubRestarted { .. }
+    )));
+    let status = tf.tunnel().status().await;
+    assert_eq!(status.sensors.len(), 1, "{:?}", status.sensors);
+    assert_eq!(
+        status.hosts,
+        vec![(IpAddr::V4(DECOY), "illustrative-alpha".to_string())]
+    );
+    let mut sensor = tf.sensor().await;
+    assert!(
+        sensor
+            .exchange(
+                &udp_packet(peer, (DECOY, ECHO_PORT), b"three"),
+                Duration::from_secs(5),
+                |p| parse_udp(p).is_some()
+            )
+            .await
+            .is_some(),
+        "answered once authorised again"
+    );
     tf.farm.stop().await;
 }
 
@@ -1163,20 +1198,12 @@ fn bytes_to(packets: &[Vec<u8>], dst: IpAddr) -> u64 {
         .sum()
 }
 
-/// The persona of this test counts its initial sequence numbers (illustrative-alpha: a counter
-/// advanced by a fixed step). An attacker samples two numbers from connections of their own,
-/// predicts the next one, and completes a handshake from a spoofed address without ever
-/// seeing the SYN-ACK. The bulk service then has 64 KiB to send to the spoofed address.
-///
-/// Measured: every byte the node sent to the spoofed address (the packets the sensor would
-/// inject towards it) against `allowance + ratio × bytes received from it`, while the spoofer
-/// acknowledges everything that reaches it (the strongest blind spoofer: one that also
-/// predicts the server's output). Before the fix, the established segments were not budgeted
-/// and the whole 64 KiB left.
 /// A stack persona document edited in place (same name) is read again at the next
-/// reconciliation and its addresses restart with it; an unchanged document restarts nothing.
+/// reconciliation and applied to the running address (`NetStack::set_persona`): the address is
+/// not restarted, and the next replies carry the edited values. An unchanged document changes
+/// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_edited_stack_persona_restarts_its_address() {
+async fn an_edited_stack_persona_reaches_its_running_address() {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let persona = dir.path().join("alpha-copy.yaml");
     std::fs::copy(
@@ -1206,26 +1233,82 @@ async fn an_edited_stack_persona_restarts_its_address() {
             })
             .count()
     };
+    let stopped = |tf: &TunnelFarm| {
+        has_event(
+            &tf.tunnel().events(),
+            |e| matches!(e, TunnelEvent::HostStopped { address, .. } if *address == IpAddr::V4(DECOY)),
+        )
+    };
     assert_eq!(starts(&tf), 1);
-    // Unchanged: nothing restarts.
+    let mut sensor = tf.sensor().await;
+    let peer = (Ipv4Addr::new(203, 0, 113, 8), 6001);
+    assert_eq!(echo_reply_ttl(&mut sensor, peer, b"before").await, 128);
+    // A connection that stays open across both reconciliations.
+    let mut flow = TcpFlow::open(&mut sensor, (ATTACKER, 40_020), (DECOY, 80)).await;
+    // Unchanged: nothing restarts, nothing changes.
     let report = tf.apply(|_| {}).await;
     assert!(report.failed.is_empty(), "{report:?}");
     assert_eq!(starts(&tf), 1);
-    // Edited without a name change: the address restarts with the new document.
+    assert_eq!(echo_reply_ttl(&mut sensor, peer, b"same").await, 128);
+    // Edited without a name change: the running address takes the new document.
     let text = std::fs::read_to_string(&persona).unwrap_or_else(|e| panic!("{e}"));
     assert!(text.contains("ttl: 128"), "the fixture changed");
     std::fs::write(&persona, text.replacen("ttl: 128", "ttl: 64", 1))
         .unwrap_or_else(|e| panic!("{e}"));
     let report = tf.apply(|_| {}).await;
     assert!(report.failed.is_empty(), "{report:?}");
-    assert_eq!(starts(&tf), 2, "the edited persona was not read again");
-    assert!(tf.tunnel().events().iter().any(|e| matches!(
-        e,
-        TunnelEvent::HostStopped { address, .. } if *address == IpAddr::V4(DECOY)
-    )));
+    assert_eq!(
+        echo_reply_ttl(&mut sensor, peer, b"after").await,
+        64,
+        "the edited persona was not read again"
+    );
+    assert_eq!(starts(&tf), 1, "the address was restarted");
+    assert!(!stopped(&tf), "the address was stopped");
+    // The connection opened under the old document is still served.
+    flow.send(&mut sensor, &get_request("/"));
+    assert!(
+        flow.read_until(&mut sensor, Duration::from_secs(10), http_complete)
+            .await,
+        "the open connection did not survive the change: {:?}",
+        String::from_utf8_lossy(&flow.got)
+    );
+    flow.close(&mut sensor);
     tf.farm.stop().await;
 }
 
+/// TTL of the decoy's echo reply to `payload` sent from `peer` through the sensor.
+async fn echo_reply_ttl(sensor: &mut TestSensor, peer: (Ipv4Addr, u16), payload: &[u8]) -> u8 {
+    let reply = sensor
+        .exchange(
+            &udp_packet(peer, (DECOY, ECHO_PORT), payload),
+            Duration::from_secs(5),
+            |p| {
+                parse_udp(p).is_some_and(|(s, d, body)| {
+                    s == SocketAddr::from((DECOY, ECHO_PORT))
+                        && d == SocketAddr::from(peer)
+                        && body.ends_with(payload)
+                })
+            },
+        )
+        .await
+        .unwrap_or_else(|| panic!("no echo reply to {payload:?}"));
+    // IPv4 header: the TTL is byte 8.
+    reply
+        .get(8)
+        .copied()
+        .unwrap_or_else(|| panic!("short reply"))
+}
+
+/// The persona of this test counts its initial sequence numbers (illustrative-alpha: a counter
+/// advanced by a fixed step). An attacker samples two numbers from connections of their own,
+/// predicts the next one, and completes a handshake from a spoofed address without ever
+/// seeing the SYN-ACK. The bulk service then has 64 KiB to send to the spoofed address.
+///
+/// Measured: every byte the node sent to the spoofed address (the packets the sensor would
+/// inject towards it) against `allowance + ratio × bytes received from it`, while the spoofer
+/// acknowledges everything that reaches it (the strongest blind spoofer: one that also
+/// predicts the server's output). Before the fix, the established segments were not budgeted
+/// and the whole 64 KiB left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_blind_handshake_on_a_predictable_persona_stays_inside_the_budget() {
     const RATIO: u64 = 2;

@@ -318,7 +318,10 @@ the compile with the field and the probe named (`--partial` drops such probes an
 - Generators: `one_of` is emitted with uniform weights (the reference frequencies are not
   modelled), a varying length as a uniform range (`chars` with `min_length`/`max_length`, or
   random bytes), both capped at 4096; variable-length decimal/hex values and contiguous
-  integer enumerations compile to `random.integer`.
+  integer enumerations compile to `random.integer`. Variable-length padded base64 is refused
+  (a length range of characters would draw `=` anywhere; `bytes` with a base64 encoding is
+  not derived yet), and unpadded base64 of a varying length draws lengths no encoder
+  produces (≡ 1 mod 4).
 - Request position: `request_count` conditions on the routes of one key cover the positions
   observed, and values computed from the request count (Apache `Keep-Alive: max=N`) are
   emitted as counted values. `connection_policy.max_requests` is derived only when a capture

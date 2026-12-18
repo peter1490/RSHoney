@@ -374,7 +374,10 @@ fn set_payload_switches_dataset_and_keeps_identity() {
     let mut e = sample_events().remove(0);
     e.event.id = Some("evt-1".into());
     let env = TestEnv::default();
-    let anomaly = payloads(&env).pop().unwrap();
+    let anomaly = payloads(&env)
+        .into_iter()
+        .find(|p| p.dataset() == Dataset::Anomaly)
+        .unwrap();
     e.set_payload(anomaly);
     assert_eq!(e.dataset(), Dataset::Anomaly);
     assert_eq!(e.event.id.as_deref(), Some("evt-1"));

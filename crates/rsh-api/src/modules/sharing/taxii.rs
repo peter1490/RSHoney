@@ -20,7 +20,10 @@
 //! in-memory store, bounded by [`TaxiiWriteConfig`] (objects per request, object size, objects
 //! per collection, statuses).
 //!
-//! Without a `[taxii]` configuration every TAXII route answers `404` in TAXII's error form.
+//! **Errors.** Without a `[taxii]` configuration every TAXII route answers the API's own
+//! `404 not_found` (`application/problem+json`, like every other API error). With one, the
+//! server's answers, errors included, are TAXII 2.1's (`application/taxii+json;version=2.1`,
+//! TAXII error message); refusals before the handler (authentication, limits) stay the API's.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -312,10 +315,12 @@ pub fn register(r: &mut Registrar) {
         ),
     ];
     for (path, id, summary, describe) in reads {
+        // `not_found` on every route, discovery included: a deployment without `[taxii]`.
         let mut op = Op::get(path, id, auth)
             .summary(summary)
             .describe(describe)
-            .ok_media(200, TAXII_MEDIA_TYPE, None, "The TAXII resource.");
+            .ok_media(200, TAXII_MEDIA_TYPE, None, "The TAXII resource.")
+            .error(ErrorCode::NotFound);
         for (name, what) in [
             ("root", "API root name."),
             ("collection", "Collection identifier (UUID)."),
@@ -345,7 +350,8 @@ pub fn register(r: &mut Registrar) {
         .path_param::<String>("root", "API root name.")
         .path_param::<String>("collection", "Collection identifier (UUID).")
         .body_media::<TaxiiEnvelopeIn>(TAXII_MEDIA_TYPE)
-        .ok_media(202, TAXII_MEDIA_TYPE, None, "The status of the write."),
+        .ok_media(202, TAXII_MEDIA_TYPE, None, "The status of the write.")
+        .error(ErrorCode::NotFound),
         serve_post,
     );
 }
@@ -435,12 +441,12 @@ async fn serve(ctx: Ctx, method: Method, uri: Uri, headers: HeaderMap, body: Byt
         Ok(m) => m,
         Err(e) => return e.into_response(),
     };
+    // No TAXII server here: the API itself answers, in its own problem form, like any route
+    // whose resource does not exist. TAXII's error form is for the server's own answers.
     let Some(config) = &mount.config else {
-        return taxii_error(
-            StatusCode::NOT_FOUND,
-            "Not found",
-            "TAXII is not configured on this deployment",
-        );
+        return ApiError::new(ErrorCode::NotFound)
+            .detail("TAXII is not configured on this deployment")
+            .into_response();
     };
     let Some(path) = uri.path().strip_prefix(MOUNT) else {
         return taxii_error(StatusCode::NOT_FOUND, "Not found", "");

@@ -109,10 +109,10 @@ Per lane, two maps, each bounded with an explicit policy; overflow is counted in
   stage) and the finding keys already raised. Full: the least recently active session goes
   (`sessions_evicted`); idle for `session_idle_secs`: dropped (`sessions_expired`); a full key
   set refuses new keys (`reported_overflow`).
-- **sources**: what the classifier needs over a source's sessions (requests, decoys, branded
-  decoys, behaviours, exploits, user agents, interactive commands, furthest stage, tool, last
-  class). Same policy (`sources_evicted`, `sources_expired`); full sets stop growing
-  (`source_set_overflow`), so distinct counts are then lower bounds.
+- **sources**: the class decided last for a source (a change is reported once) and its request
+  count. Same policy (`sources_evicted`, `sources_expired`). The classifier's features come
+  from the feature trackers (one per session, below), not from an aggregate over a source's
+  sessions; the per-source sets of earlier versions are only read from old checkpoints.
 
 Eviction order is `(last activity, key)`: independent of hash order, so a restored lane evicts
 as the original would. `snapshot` writes both maps as JSON in key order (session states

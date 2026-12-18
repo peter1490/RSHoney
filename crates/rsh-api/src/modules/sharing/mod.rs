@@ -840,7 +840,15 @@ async fn create_feed(ctx: Ctx, ApiJson(body): ApiJson<NewFeed>) -> Result<Respon
     let key = feed.id.to_string();
     let mut ev = AuditEvent::object("feed", &key).after(&feed);
     if feed.audience == Audience::External {
-        ev = ev.detail(json!({"two_person": "requested", "recipient": feed.recipient}));
+        // The operation's own record (`createFeed`) is the approval request `file_approval`
+        // filed; the pending feed is recorded under its own action, so the request is audited
+        // once.
+        ev = ev
+            .action("sharing.feed.request_external")
+            .detail(json!({"two_person": "requested", "recipient": feed.recipient}));
+        if let Some(a) = feed.approval.as_ref().and_then(|t| t.approval_id) {
+            ev = ev.approval(a);
+        }
     }
     ctx.audit_write(ev).await?;
     let v = feeds(&ctx)?.insert(&key, feed).await?;
@@ -1157,10 +1165,17 @@ async fn create_disclosure(
         tlp: body.tlp,
     };
     let key = id.to_string();
+    // The operation's own record (`createDisclosure`) is the approval request `file_approval`
+    // filed; the disclosure is recorded under its own action, so the request is audited once.
+    let approval_id = d.approval.approval_id;
+    let mut ev = AuditEvent::object("disclosure", &key)
+        .after(&d)
+        .action("sharing.disclosure.request");
+    if let Some(a) = approval_id {
+        ev = ev.approval(a);
+    }
     ctx.audit_write(
-        AuditEvent::object("disclosure", &key)
-            .after(&d)
-            .detail(json!({
+        ev.detail(json!({
                 "two_person": "requested",
                 "recipient": d.recipient,
                 "include_internals": d.include_internals,

@@ -198,6 +198,9 @@ async fn cases_roles_contract_audit_and_listing() {
         c.check("createCase", &r);
     }
 
+    // Each case at its own time: cases of the same instant are ordered by identifier, whose
+    // low bits are random within a millisecond, not by when they were opened.
+    h.env.advance(std::time::Duration::from_secs(60));
     for (title, sev) in [("B low", "low"), ("A critical", "critical")] {
         open_case(h, &ann, json!({"title": title, "severity": sev})).await;
         h.env.advance(std::time::Duration::from_secs(60));

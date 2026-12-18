@@ -450,8 +450,21 @@ async fn binary_results_and_unconvertible_types() {
     // Text format for the same row.
     let ms = q(&mut h, "select blob from files").await;
     assert_eq!(ms[1].text_row(), [Some("\\x0102".to_owned())]);
-    // numeric has no binary form in the engine: anomaly + miss error.
+    // numeric is converted from its text form as numeric_send lays it out: ndigits 2,
+    // weight 0, sign +, dscale 2, base-10000 digits 12 and 5000.
     let mut b = parse("", "select amount from ledger", &[]);
+    b.extend(bind("", "", &[], &[1]));
+    b.extend(execute("", 0));
+    b.extend(sync());
+    send(&mut h.client, &b).await;
+    let ms = until_ready(&mut h.client).await;
+    assert_eq!(tags(&ms), "12DCZ");
+    assert_eq!(
+        ms[2].row(),
+        [Some(vec![0, 2, 0, 0, 0, 0, 0, 2, 0, 12, 0x13, 0x88])]
+    );
+    // inet has no binary form in the engine: anomaly + miss error.
+    let mut b = parse("", "select addr from peers", &[]);
     b.extend(bind("", "", &[], &[1]));
     b.extend(execute("", 0));
     b.extend(sync());
@@ -459,12 +472,16 @@ async fn binary_results_and_unconvertible_types() {
     let ms = until_ready(&mut h.client).await;
     assert_eq!(tags(&ms), "12EZ");
     let (_, ev) = finish(h).await;
-    assert!(ev.iter().any(|e| matches!(
-        e.kind,
-        PgEventKind::Anomaly {
-            kind: AnomalyKind::BinaryFormatUnavailable { type_oid: 1700 }
-        }
-    )));
+    let unavailable: Vec<u32> = ev
+        .iter()
+        .filter_map(|e| match e.kind {
+            PgEventKind::Anomaly {
+                kind: AnomalyKind::BinaryFormatUnavailable { type_oid },
+            } => Some(type_oid),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(unavailable, [869]);
 }
 
 #[tokio::test]
@@ -509,7 +526,9 @@ async fn copy_in_is_captured_and_capped() {
     b.extend(msg(b'c', &[]));
     send(&mut h.client, &b).await;
     let ms = until_ready(&mut h.client).await;
-    assert_eq!(ms[0].tag_text(), "COPY 0");
+    // The row count covers all the data, not just the stored part: like PostgreSQL's
+    // CopyReadLine, a last line without a line break is still a row.
+    assert_eq!(ms[0].tag_text(), "COPY 1");
     // Client abort.
     send(&mut h.client, &query("COPY loot FROM STDIN")).await;
     let _ = read_msg(&mut h.client).await.unwrap();

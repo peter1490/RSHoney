@@ -356,6 +356,45 @@ fn placeholder() {
     expect(&run(&w), Rule::Placeholder, Severity::Error, "body");
 }
 
+/// The reserved suffix ending a domain name is part of the name, not a word: it forms no
+/// placeholder phrase with the next word. Everything else still does.
+#[test]
+fn placeholder_phrases_and_reserved_suffixes() {
+    let placeholders_in = |body: &str| {
+        let mut w = base();
+        w.content.messages[0].body = body.to_owned();
+        let at = format!("messages[{}]", w.content.messages[0].id);
+        run(&w)
+            .into_iter()
+            .filter(|f| f.rule == Rule::Placeholder && f.path.contains(&at))
+            .map(|f| f.message)
+            .collect::<Vec<_>>()
+    };
+    // A home-directory SSH configuration naming a host of a world without operator domains.
+    for clean in [
+        "Host db01\n    HostName db01.corp.example\n    User alice\n",
+        "HostName shop01.decoy-shop.test\nUser bob",
+        "Reach DB01.CORP.EXAMPLE. User accounts are reviewed monthly.",
+        "mail bob@example.com user list",
+    ] {
+        assert_eq!(placeholders_in(clean), Vec::<String>::new(), "{clean:?}");
+    }
+    for (dirty, phrase) in [
+        ("Log on as example user first.", "example user"),
+        ("for example user accounts", "example user"),
+        ("Write to john.doe@corp.example today.", "john doe"),
+        ("HostName db01.test.user.example", "test user"),
+        ("ssh test.user@db01.corp.example", "test user"),
+        ("Lorem ipsum at www.corp.example", "lorem"),
+    ] {
+        let found = placeholders_in(dirty);
+        assert!(
+            found.iter().any(|m| m.contains(phrase)),
+            "{dirty:?}: {found:?}"
+        );
+    }
+}
+
 #[test]
 fn deny_listed() {
     let w = base();

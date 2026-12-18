@@ -401,7 +401,10 @@ fn heartbeats_reach_the_hub_and_carry_counters_only() {
     assert_eq!(hb.tunnel, TunnelState::Up);
     assert!(hb.clock_unix_ms >= 1_800_000_000_000);
     let json = serde_json::to_value(&hb).expect("json");
-    let keys: Vec<_> = json.as_object().expect("object").keys().cloned().collect();
+    // Exactly these fields, whatever order the map keeps them in (serde_json's
+    // `preserve_order`, turned on by another workspace member, keeps declaration order).
+    let mut keys: Vec<_> = json.as_object().expect("object").keys().cloned().collect();
+    keys.sort();
     assert_eq!(
         keys,
         [

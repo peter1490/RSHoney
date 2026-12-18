@@ -12,8 +12,9 @@ use common::*;
 use rsh_base::{Env, SystemEnv, Transport};
 use rsh_fakenet::fetch::ForbiddenRange;
 use rsh_fakenet::{
-    Answer, EventContext, FakeNetEvent, FetchOutcome, FetchPolicy, FetchProxy, FetchRefusal,
-    FetchRequest, MemoryArtifacts, MemoryObserver, NamePattern, Selector, StaticResolver,
+    Answer, EventContext, FakeNetEvent, FetchCacheConfig, FetchOutcome, FetchPolicy, FetchProxy,
+    FetchRefusal, FetchRequest, MemoryArtifacts, MemoryObserver, NamePattern, Selector,
+    StaticResolver,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -458,7 +459,27 @@ async fn session_selectors_quota_and_rate() {
         FetchOutcome::Refused(FetchRefusal::SessionQuotaExceeded)
     );
 
-    // Global rate: a burst of one and no refill.
+    // Global rate: a burst of one and no refill. Every fetch that goes out takes a token.
+    let rn = rig(FetchPolicy {
+        burst: 1,
+        rate_per_minute: 0,
+        cache: FetchCacheConfig {
+            max_entries: 0,
+            ..FetchCacheConfig::default()
+        },
+        ..allow_policy()
+    })
+    .await;
+    assert!(fetched(rn.proxy.fetch(req(url, "a"), &ctx()).await));
+    assert_eq!(
+        rn.proxy.fetch(req(url, "b"), &ctx()).await,
+        FetchOutcome::Refused(FetchRefusal::RateLimited)
+    );
+    assert_eq!(rn.dialer.dialed(), vec![public_dial(80)]);
+
+    // With the response cache (on by default), an object already fetched is answered from it:
+    // nothing goes out, so no token is taken (the session quota still counts it). Anything
+    // that would go out is still refused once the bucket is empty.
     let rr = rig(FetchPolicy {
         burst: 1,
         rate_per_minute: 0,
@@ -466,10 +487,30 @@ async fn session_selectors_quota_and_rate() {
     })
     .await;
     assert!(fetched(rr.proxy.fetch(req(url, "a"), &ctx()).await));
+    assert!(fetched(rr.proxy.fetch(req(url, "b"), &ctx()).await));
     assert_eq!(
-        rr.proxy.fetch(req(url, "b"), &ctx()).await,
+        rr.dialer.dialed(),
+        vec![public_dial(80)],
+        "a cache hit sends nothing out"
+    );
+    let cached: Vec<bool> = rr
+        .observer
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            FakeNetEvent::Fetch(f) => Some(f.cached),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cached, vec![false, true]);
+    assert_eq!(
+        rr.proxy
+            .fetch(req("http://good.test/big", "c"), &ctx())
+            .await,
         FetchOutcome::Refused(FetchRefusal::RateLimited)
     );
+    assert_eq!(rr.dialer.dialed(), vec![public_dial(80)]);
+    assert_eq!(rr.origin.requests.lock().len(), 1);
 }
 
 #[tokio::test]

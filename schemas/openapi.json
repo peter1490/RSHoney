@@ -85583,6 +85583,16 @@
             },
             "description": "Forbidden: `forbidden`."
           },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
           "414": {
             "content": {
               "application/problem+json": {
@@ -85671,6 +85681,7 @@
           "invalid_token",
           "token_expired",
           "forbidden",
+          "not_found",
           "rate_limited",
           "internal",
           "unavailable",

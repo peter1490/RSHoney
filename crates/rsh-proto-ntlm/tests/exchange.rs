@@ -128,13 +128,50 @@ fn honey_account_ntlmv2_with_mic_is_accepted_with_session_key() {
             NtlmEvent::Negotiate { .. } => "negotiate",
             NtlmEvent::ChallengeSent { .. } => "challenge",
             NtlmEvent::Authenticate { .. } => "authenticate",
+            NtlmEvent::ClientTimestamp { .. } => "client_timestamp",
+            NtlmEvent::ChannelBinding { .. } => "channel_binding",
             NtlmEvent::Verification { .. } => "verification",
             _ => "other",
         })
         .collect();
+    // The persona's authenticate checks report on every NTLMv2 response (README
+    // "Telemetry"); this client sends no MsvAvSingleHost, so there is no single_host event.
     assert_eq!(
         kinds,
-        ["negotiate", "challenge", "authenticate", "verification"]
+        [
+            "negotiate",
+            "challenge",
+            "authenticate",
+            "client_timestamp",
+            "channel_binding",
+            "verification"
+        ]
+    );
+    // The client reuses the server's MsvAvTimestamp, which is the decoy's own clock.
+    let NtlmEvent::ClientTimestamp { report } = &events[3] else {
+        unreachable!()
+    };
+    assert_eq!(
+        *report,
+        rsh_proto_ntlm::TimestampReport {
+            client_filetime: report.server_filetime,
+            server_filetime: (1_767_225_600 + 11_644_473_600) * 10_000_000,
+            skew_secs: 0,
+            echoes_server_timestamp: true,
+            within_window: true,
+        }
+    );
+    // No channel-binding source is configured: nothing to compare with, nothing enforced.
+    let NtlmEvent::ChannelBinding { report } = &events[4] else {
+        unreachable!()
+    };
+    assert_eq!(
+        *report,
+        rsh_proto_ntlm::ChannelBindingReport {
+            status: rsh_proto_ntlm::ChannelBindingStatus::NotChecked,
+            client_value: None,
+            expected: None,
+        }
     );
     let NtlmEvent::Authenticate { message, scheme } = &events[2] else {
         unreachable!()
@@ -147,7 +184,7 @@ fn honey_account_ntlmv2_with_mic_is_accepted_with_session_key() {
     );
     assert!(message.mic_announced());
     assert!(matches!(
-        events[3],
+        events[5],
         NtlmEvent::Verification {
             verification: Verification::Verified {
                 mic: rsh_proto_ntlm::MicStatus::Valid

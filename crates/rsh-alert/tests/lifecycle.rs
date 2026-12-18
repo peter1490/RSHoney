@@ -266,7 +266,58 @@ fn exclusive_group_keeps_the_most_severe() {
   - {id: x.high, version: 1, severity: high, exclusive: g, title: h, when: {field: k, eq: 1}}
   - {id: x.low, version: 1, severity: low, exclusive: g, title: l, when: {field: k, exists: true}}
 "#;
+    // Within one event: only the most severe firing of the group survives.
     let mut e = engine(pack(rules), env.clone());
+    let a = e.process(&ev(&env, json!({"k": 1})));
+    assert_eq!(kinds(&a), vec!["opened"]);
+    assert_eq!(opened_rules(&a), vec!["x.high"]);
+    let high_id = opened(&a)[0].id.clone();
+    assert_eq!(e.stats().rules["x.low"].superseded, 1);
+    assert_eq!(e.stats().superseded, 1);
+
+    // Across events (`exclusive_across_events`, on by default): a later lower firing for the
+    // same activity (same default deduplication values: no source IP, no decoy) is
+    // superseded while the more severe alert is open.
+    assert!(e.process(&ev(&env, json!({"k": 2}))).is_empty());
+    assert_eq!(e.stats().rules["x.low"].superseded, 2);
+    assert_eq!(e.stats().superseded, 2);
+    assert_eq!(e.stats().opened, 1);
+
+    // Another activity is not affected.
+    let a = e.process(&ev(&env, json!({"k": 2, "source": {"ip": "192.0.2.9"}})));
+    assert_eq!(kinds(&a), vec!["opened"]);
+    assert_eq!(opened_rules(&a), vec!["x.low"]);
+    assert_eq!(e.stats().superseded, 2);
+
+    // A lower alert already open closes as superseded when the group's more severe rule
+    // opens for the same activity, naming the alert that replaced it.
+    let mut e = engine(pack(rules), env.clone());
+    let a = e.process(&ev(&env, json!({"k": 2})));
+    assert_eq!(opened_rules(&a), vec!["x.low"]);
+    let low_id = opened(&a)[0].id.clone();
+    let a = e.process(&ev(&env, json!({"k": 1})));
+    assert_eq!(kinds(&a), vec!["opened", "closed"]);
+    assert_eq!(opened_rules(&a), vec!["x.high"]);
+    let high_id_2 = opened(&a)[0].id.clone();
+    assert_ne!(high_id_2, high_id);
+    match &a[1] {
+        AlertAction::Closed { alert, .. } => {
+            assert_eq!(alert.id, low_id);
+            assert_eq!(alert.close_reason, Some(CloseReason::Superseded));
+            assert_eq!(alert.superseded_by.as_deref(), Some(high_id_2.as_str()));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(e.alert(&low_id).is_none());
+    assert_eq!(e.stats().superseded, 1, "the low firing of the same event");
+    assert_eq!(e.stats().superseded_closed, 1);
+
+    // Turned off: the group applies within one event only.
+    let cfg = EngineConfig {
+        exclusive_across_events: false,
+        ..EngineConfig::default()
+    };
+    let mut e = engine_cfg(pack(rules), env.clone(), cfg);
     assert_eq!(
         opened_rules(&e.process(&ev(&env, json!({"k": 1})))),
         vec!["x.high"]
@@ -277,6 +328,7 @@ fn exclusive_group_keeps_the_most_severe() {
     );
     assert_eq!(e.stats().rules["x.low"].superseded, 1);
     assert_eq!(e.stats().superseded, 1);
+    assert_eq!(e.stats().superseded_closed, 0);
 }
 
 #[test]

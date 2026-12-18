@@ -1286,3 +1286,122 @@ fn before_body_rejects_unknown_fates() {
     let err = load_error(&[("routes/webserver.yaml", Some(&routes))]);
     assert!(err.to_string().contains("before_body"), "{err}");
 }
+
+// --- Digest nonces -----------------------------------------------------------------------------
+
+const DIGEST_EXTRACTOR: &str = r#"credentials:
+  - id: digest
+    when: { path: { equals: /secure } }
+    mechanism: http-digest
+    scheme:
+      digest:
+        realm: "gw"
+        algorithms: [md5]
+        nonce: { bytes: 16, encoding: hex, lifetime_secs: 300 }
+"#;
+
+const DIGEST_ROUTES: &str = r#"
+  - id: secure-ok
+    layer: framework
+    match: { exact: { method: GET, target: /secure } }
+    priority: 3
+    when: { auth: { state: accepted, extractor: digest } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Length, "0"]
+  - id: secure-mismatch
+    layer: framework
+    match: { exact: { method: GET, target: /secure } }
+    priority: 2
+    when: { auth: { state: failed, extractor: digest, failure: mismatch } }
+    response:
+      status: HTTP/1.1 400 Bad Request
+      headers:
+        - [Content-Length, "0"]
+  - id: secure
+    layer: framework
+    match: { exact: { method: GET, target: /secure } }
+    response:
+      status: HTTP/1.1 401 Unauthorized
+      headers:
+        - [WWW-Authenticate, 'Digest realm="gw", nonce="${auth.challenge}"']
+        - [Content-Length, "0"]
+"#;
+
+fn digest_harness(seed: u64) -> Harness {
+    let profile = replace_in("profile.yaml", "credentials:\n", DIGEST_EXTRACTOR);
+    let bundle = load_edited(&[
+        ("profile.yaml", Some(&profile)),
+        (
+            "routes/webserver.yaml",
+            Some(&with_rendered_route(DIGEST_ROUTES)),
+        ),
+    ]);
+    Harness::build(bundle, &[], seed)
+}
+
+/// `Authorization` for `GET /secure` (RFC 2069 form: MD5, no `qop`).
+fn digest_authorization(user: &str, password: &str, nonce: &str) -> String {
+    use md5::{Digest, Md5};
+    let h = |s: String| hex::encode(Md5::digest(s.as_bytes()));
+    let ha1 = h(format!("{user}:gw:{password}"));
+    let ha2 = h("GET:/secure".to_owned());
+    let response = h(format!("{ha1}:{nonce}:{ha2}"));
+    format!(
+        r#"Digest username="{user}", realm="gw", nonce="{nonce}", uri="/secure", response="{response}""#
+    )
+}
+
+async fn digest_nonce(h: &Harness) -> String {
+    let p = h.answer(&get("/secure")).await;
+    assert_eq!(p.annotations.route_id, "secure");
+    let challenge = header(&p, "WWW-Authenticate");
+    let nonce = challenge
+        .split("nonce=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("nonce in the challenge")
+        .to_owned();
+    assert_eq!(
+        nonce.len(),
+        2 * 16,
+        "16 bytes (issue time and keyed hash), in hex"
+    );
+    nonce
+}
+
+#[tokio::test]
+async fn digest_nonces_verify_with_the_key_of_the_runtime_that_issued_them() {
+    let h = digest_harness(7);
+    // The key is drawn once: a nonce issued by one request verifies on a later one.
+    let nonce = digest_nonce(&h).await;
+    h.env.advance(Duration::from_secs(5));
+    let second = digest_nonce(&h).await;
+    let ok = get("/secure").with_header(
+        "Authorization",
+        digest_authorization("alice", "correct-horse", &nonce),
+    );
+    let p = h.answer(&ok).await;
+    assert_eq!(p.annotations.route_id, "secure-ok");
+    assert!(matches!(
+        p.annotations.credentials[0].decision,
+        rsh_base::AuthDecision::Accept { .. }
+    ));
+    let ok = get("/secure").with_header(
+        "Authorization",
+        digest_authorization("alice", "correct-horse", &second),
+    );
+    assert_eq!(h.answer(&ok).await.annotations.route_id, "secure-ok");
+
+    // Another runtime (another key) did not issue it.
+    let other = digest_harness(8);
+    let replayed = get("/secure").with_header(
+        "Authorization",
+        digest_authorization("alice", "correct-horse", &nonce),
+    );
+    assert_eq!(
+        other.answer(&replayed).await.annotations.route_id,
+        "secure-mismatch"
+    );
+}

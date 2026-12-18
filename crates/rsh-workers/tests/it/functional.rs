@@ -638,8 +638,12 @@ async fn replay_is_idempotent() {
     use rsh_workers::config::WorkersConfig;
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("in.jsonl");
+    let samples = support::samples();
+    // One event per dataset.
+    let count = Dataset::ALL.len();
+    assert_eq!(samples.len(), count);
     let mut text = String::new();
-    for ev in support::samples() {
+    for ev in samples {
         text.push_str(&serde_json::to_string(&ev).unwrap());
         text.push('\n');
     }
@@ -667,9 +671,9 @@ async fn replay_is_idempotent() {
     )
     .await
     .unwrap();
-    assert_eq!(r1.committed, 20);
+    assert_eq!(r1.committed, count as u64);
     let (e1, d1) = (lines(&events_out), lines(&derived_out));
-    assert_eq!(e1.len(), 20);
+    assert_eq!(e1.len(), count);
     assert!(!d1.is_empty());
 
     // The same range again: nothing new.
@@ -716,7 +720,7 @@ async fn replay_is_idempotent() {
     .await
     .unwrap();
     let only = lines(&only_out);
-    assert_eq!(only.len(), 20);
+    assert_eq!(only.len(), count);
     assert!(only.iter().all(|l| !l.contains("\"visit_id\"")));
     // The credential stage did not run, the commit step still redacted the clear secret.
     assert!(only.iter().all(|l| !l.contains(support::SAMPLE_PASSWORD)));

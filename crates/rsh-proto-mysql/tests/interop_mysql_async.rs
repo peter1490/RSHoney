@@ -59,6 +59,11 @@ async fn server(
 }
 
 fn opts(port: u16, user: &str, pw: &str, db: Option<&str>) -> OptsBuilder {
+    // `mysql_async` builds its TLS client from rustls's process-level provider. Rustls picks
+    // one from its crate features only when exactly one of `ring` and `aws_lc_rs` is enabled;
+    // a workspace-wide build unifies both (another member enables `aws_lc_rs`), so name the
+    // provider the server side of these tests already uses. Fails only if one is installed.
+    let _ = rustls::crypto::CryptoProvider::install_default(Arc::unwrap_or_clone(provider()));
     OptsBuilder::default()
         .ip_or_hostname("127.0.0.1")
         .tcp_port(port)

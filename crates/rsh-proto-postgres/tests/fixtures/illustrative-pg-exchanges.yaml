@@ -110,11 +110,18 @@ exchanges:
         rows: [[{ text: "\\x0102", binary_hex: "0102" }]]
         tag: SELECT 1
 
-  - id: unconvertible
+  - id: numeric
     match: { normalized: "select amount from ledger" }
     results:
       - columns: [{ name: amount, type_oid: 1700, type_size: -1 }]
         rows: [["12.50"]]
+        tag: SELECT 1
+
+  - id: unconvertible
+    match: { normalized: "select addr from peers" }
+    results:
+      - columns: [{ name: addr, type_oid: 869, type_size: -1 }]
+        rows: [["192.0.2.7"]]
         tag: SELECT 1
 
   - id: copy-in

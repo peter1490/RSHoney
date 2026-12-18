@@ -137,8 +137,11 @@ impl Response {
         }
         let slice = bytes.get(..take).unwrap_or_default();
         self.total += take;
+        // A chunk already written by `Interaction::flush` is closed: what follows goes into a
+        // new chunk, or the session (which writes only the unflushed chunks) would drop it.
+        let last_open = self.chunks.len() > self.flushed;
         match self.chunks.last_mut() {
-            Some(last) if last.stream == stream && delay_ms == 0 => {
+            Some(last) if last_open && last.stream == stream && delay_ms == 0 => {
                 last.bytes.extend_from_slice(slice)
             }
             _ => self.chunks.push(OutputChunk {
@@ -484,5 +487,26 @@ impl SessionCtx {
             kind: "render_failed".to_owned(),
             detail: detail.to_owned(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_after_a_flush_starts_a_new_chunk() {
+        let mut r = Response::default();
+        // A delayed command: an empty chunk carrying the delay, written by a flush.
+        assert!(r.push(Stream::Stdout, b"", 460, 1024));
+        r.flushed = r.chunks.len();
+        assert!(r.unflushed().is_empty());
+        // What follows on the same stream must stay unwritten until the session writes it.
+        assert!(r.push(Stream::Stdout, b"out\n", 0, 1024));
+        assert!(r.push(Stream::Stdout, b"more\n", 0, 1024));
+        assert_eq!(r.unflushed().len(), 1);
+        assert_eq!(r.unflushed()[0].bytes, b"out\nmore\n");
+        assert_eq!(r.unflushed()[0].delay_ms, 0);
+        assert_eq!(r.stdout(), b"out\nmore\n");
     }
 }

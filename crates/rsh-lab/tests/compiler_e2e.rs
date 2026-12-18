@@ -491,12 +491,80 @@ const FLOW: &str = r#"  - id: account-anon
       - close: { mode: fin }
 "#;
 
+/// `FLOW` plus an anonymous `GET /account` that follows another request on its connection: the
+/// anonymous and the logged-in answers then share request position 2.
+const FLOW_AFTER_OTHER: &str = r#"  - id: root-then-account
+    steps:
+      - send: 'GET / HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: idle, idle_ms: 150, timeout_ms: 3000 }
+      - send: 'GET /account HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: idle, idle_ms: 150, timeout_ms: 3000 }
+      - close: { mode: fin }
+"#;
+
+/// Flow reports of one kind, sorted.
+fn flows_of(c: &rsh_lab::compiler::Compiled, kind: &str) -> Vec<String> {
+    let mut v: Vec<String> = c
+        .report
+        .flows
+        .iter()
+        .filter(|f| f.kind == kind)
+        .map(|f| f.detail.clone())
+        .collect();
+    v.sort();
+    v
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stateful_login_flow_compiled_and_replayed() {
+    // Request features cannot tell the anonymous `GET /account` (first request of its
+    // connection) from the logged-in one (second, after the login): their positions in the
+    // connection do, and position is tried before connection history (FORMATS.md, "Request
+    // position").
+    let c = login_flow(FLOW).await;
+    assert_eq!(
+        flows_of(&c, "request-count"),
+        vec![
+            "route flow.account-anon.0 answers request 1 of a connection only".to_owned(),
+            "route flow.login-then-account.1 answers request 2 of a connection only".to_owned(),
+        ],
+        "{:#?}",
+        c.report.flows
+    );
+    assert!(flows_of(&c, "history").is_empty(), "{:#?}", c.report.flows);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stateful_login_flow_told_apart_by_history_when_positions_overlap() {
+    // An anonymous `GET /account` in position 2 as well: positions no longer separate the
+    // answers, the route that answered the previous request does.
+    let c = login_flow(&format!("{FLOW}{FLOW_AFTER_OTHER}")).await;
+    assert!(
+        flows_of(&c, "request-count").is_empty(),
+        "{:#?}",
+        c.report.flows
+    );
+    assert_eq!(
+        flows_of(&c, "history"),
+        vec![
+            "route flow.account-anon.0 answers only in state start".to_owned(),
+            "route flow.login-then-account.1 answers only in state after-flow-login-then-account-0"
+                .to_owned(),
+            "route flow.root-then-account.1 answers only in state after-flow-root-then-account-0"
+                .to_owned(),
+        ],
+        "{:#?}",
+        c.report.flows
+    );
+}
+
+/// Captures the login server answering `probes`, checks the analysis, compiles (a session flow
+/// carrying the issued value), builds and gates the bundle; returns the compile.
+async fn login_flow(probes: &str) -> rsh_lab::compiler::Compiled {
     let tmp = tmp();
     let root = tmp.path.as_path();
     let env = ShiftEnv::new();
-    let corpus = common::write_set(root, "flow", FLOW);
+    let corpus = common::write_set(root, "flow", probes);
     let s = common::start_login(env.clone()).await;
     let t = common::write_target(root, "login", "A", s.addr, "web-l01");
     let dirs = vec![
@@ -535,13 +603,12 @@ async fn stateful_login_flow_compiled_and_replayed() {
         "{:?}",
         c.files.keys().collect::<Vec<_>>()
     );
-    assert!(
-        c.report.flows.iter().any(|f| f.kind == "issued-value"),
-        "{:#?}",
-        c.report.flows
-    );
-    assert!(
-        c.report.flows.iter().any(|f| f.kind == "history"),
+    assert_eq!(
+        flows_of(&c, "issued-value"),
+        vec![
+            "route flow.login-then-account.0 issues the value later routes read as flow.session.vars.e1"
+                .to_owned()
+        ],
         "{:#?}",
         c.report.flows
     );
@@ -562,6 +629,7 @@ async fn stateful_login_flow_compiled_and_replayed() {
         b.report,
         b.diffs.iter().map(|d| &d.probes).collect::<Vec<_>>()
     );
+    c
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

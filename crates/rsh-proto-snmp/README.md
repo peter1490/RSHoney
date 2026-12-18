@@ -199,8 +199,8 @@ Credentials are `rsh_base::CapturedCredential`:
 
 ## Known gaps
 
-* Tests for rows, masked-view jumps, the stream entry point, scheduled notifications and the
-  name map are still to be written.
+* Tests for rows, the stream entry point, scheduled notifications and the name map are
+  still to be written (masked-view jumps and their scan budget have unit tests in `view`).
 * No TSM/DTLS and no proxy forwarding. Scheduled notifications are v1/v2c only (no v3
   traps or informs).
 * The importer does not parse MIB files: textual names need a `NameMap`. Textual indexes

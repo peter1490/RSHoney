@@ -941,7 +941,8 @@ pub struct SafetyDesc {
     pub overlay: OverlayLimits,
     /// Samples kept per source (request-ids, starting points, bulk parameters).
     pub max_walk_samples: usize,
-    /// Store entries examined per get-next when a view needs linear scanning.
+    /// Invisible store entries examined per get-next in a view with masked families (a skip
+    /// past a whole invisible subtree counts once); exhausting it ends the view.
     pub max_scan_per_request: usize,
     /// Names reported per request event.
     pub max_event_oids: usize,

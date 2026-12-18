@@ -469,8 +469,21 @@ fn state_echo_across_steps() {
     );
 }
 
+/// The `i`-th permutation (factorial number system) of `items`.
+fn nth_permutation<T: Clone>(items: &[T], mut i: usize) -> Vec<T> {
+    let mut left = items.to_vec();
+    let mut out = Vec::new();
+    while !left.is_empty() {
+        let f: usize = (1..left.len()).product();
+        out.push(left.remove(i / f));
+        i %= f;
+    }
+    out
+}
+
 #[test]
-fn structural_and_order_variance_are_issues() {
+fn structural_variance_is_an_issue_and_header_order_variance_is_modelled_up_to_the_cap() {
+    // Two header sequences: modelled on the message (no issue); structure variance: an issue.
     let mut caps = Captures::default();
     caps.meta
         .push(meta("a", "A", ConditionKind::Immediate, &[]));
@@ -490,8 +503,56 @@ fn structural_and_order_variance_are_issues() {
         .push(run(0, 3, "q", T0, &one("x", "garbage\r\n".into()), &[]));
     let a = analyze(&caps, &AnalyzeOptions::default()).unwrap();
     let kinds: Vec<IssueKind> = a.issues.iter().map(|i| i.kind).collect();
-    assert!(kinds.contains(&IssueKind::HeaderOrder), "{kinds:?}");
+    assert!(!kinds.contains(&IssueKind::HeaderOrder), "{kinds:?}");
     assert!(kinds.contains(&IssueKind::Structure), "{kinds:?}");
+    assert!(a.issues.iter().all(|i| i.probe != "p"), "{:#?}", a.issues);
+    assert!(!a.verdict.ok);
+    let names = |v: &[&str]| -> Vec<crate::util::ByteString> {
+        v.iter()
+            .map(|&n| crate::util::ByteString::from(n))
+            .collect()
+    };
+    let m = &a.probe("p").unwrap().responses[0].messages[0];
+    assert_eq!(m.header_order, names(&["A", "B"]));
+    assert_eq!(
+        m.header_orders,
+        vec![names(&["A", "B"]), names(&["B", "A"])]
+    );
+    assert_eq!(
+        m.header_sequences(),
+        vec![names(&["A", "B"]).as_slice(), names(&["B", "A"]).as_slice()]
+    );
+
+    // One sequence more than the cap: the order variance is an issue again.
+    let shapes = MAX_SHAPES + 1;
+    let mut caps = Captures::default();
+    caps.meta
+        .push(meta("a", "A", ConditionKind::Immediate, &[]));
+    let headers = ["A: 1", "B: 2", "C: 3", "D: 4"];
+    for i in 0..shapes {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\n{}\r\n\r\n",
+            nth_permutation(&headers, i).join("\r\n")
+        );
+        caps.runs
+            .push(run(0, i as u64, "p", T0, &one("x", resp), &[]));
+    }
+    let a = analyze(&caps, &AnalyzeOptions::default()).unwrap();
+    let order: Vec<&Issue> = a
+        .issues
+        .iter()
+        .filter(|i| i.kind == IssueKind::HeaderOrder)
+        .collect();
+    assert_eq!(order.len(), 1, "{:#?}", a.issues);
+    assert_eq!(order[0].probe, "p");
+    assert_eq!(order[0].segment.as_deref(), Some("m0/headers"));
+    assert!(
+        order[0]
+            .reason
+            .contains(&format!("{shapes} different header sequences")),
+        "{}",
+        order[0].reason
+    );
     assert!(!a.verdict.ok);
 }
 

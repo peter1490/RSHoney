@@ -343,7 +343,10 @@ fn deviant_messages() -> Vec<(Vec<u8>, Deviation)> {
     // [APPLICATION 2] in high-tag form: 0x5f 0x02.
     let high = tlv(0x30, &cat(&[&tlv(0x02, &[3]), &[0x5f, 0x02, 0x00]]));
     let non_min_int = tlv(0x30, &cat(&[&tlv(0x02, &[0x00, 0x03]), &[0x42, 0x00]]));
-    // A bind whose name is a segmented (constructed) OCTET STRING.
+    // RFC 4511 §4.1.1 allows message IDs 0 to 2³¹−1 only; OpenLDAP 2.6.10 answers -127
+    // (captured scenario `mal-msgid-negative`), so a persona may tolerate it.
+    let negative_id = tlv(0x30, &cat(&[&tlv(0x02, &int(-1)), &[0x42, 0x00]]));
+    // A bind whose name is a segmented (constructed) OCTET STRING. Keep it last.
     let seg_name = tlv(0x24, &cat(&[&tlv(0x04, b"cn="), &tlv(0x04, b"a")]));
     let bind = tlv(
         0x30,
@@ -361,6 +364,7 @@ fn deviant_messages() -> Vec<(Vec<u8>, Deviation)> {
         (high, Deviation::HighTagForm),
         (non_min_int, Deviation::NonMinimalInteger),
         (search_types_only(0x01), Deviation::NonCanonicalBoolean),
+        (negative_id, Deviation::NegativeMessageId),
         (bind, Deviation::ConstructedString),
     ]
 }
@@ -381,6 +385,25 @@ fn deviations_rejected_or_tolerated_and_reported() {
     let (bind, _) = deviant_messages().pop().unwrap();
     let ok = decode_message(&bind, DecodeLimits::default(), Tolerance::lenient()).unwrap();
     assert!(matches!(&ok.message.op, ProtocolOp::BindRequest(b) if &b.name[..] == b"cn=a"));
+    // A tolerated negative message ID is kept as sent, so the answer can echo it.
+    let negative = tlv(0x30, &cat(&[&tlv(0x02, &int(-127)), &[0x42, 0x00]]));
+    let ok = decode_message(&negative, DecodeLimits::default(), Tolerance::lenient()).unwrap();
+    assert_eq!(ok.message.message_id, -127);
+    assert_eq!(ok.deviations, vec![Deviation::NegativeMessageId]);
+    // Tolerating only that deviation is enough; every other one stays refused.
+    let only_negative = Tolerance {
+        negative_message_id: true,
+        ..strict()
+    };
+    decode_message(&negative, DecodeLimits::default(), only_negative).unwrap();
+    for (bytes, dev) in deviant_messages() {
+        if dev != Deviation::NegativeMessageId {
+            assert!(
+                decode_message(&bytes, DecodeLimits::default(), only_negative).is_err(),
+                "{dev:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -388,13 +411,26 @@ fn malformed_messages_are_refused() {
     let lim = DecodeLimits::default();
     let cases: Vec<(&str, Vec<u8>)> = vec![
         ("not a sequence", tlv(0x04, b"x")),
+        // A negative ID is a deviation a persona may tolerate (see
+        // `deviations_rejected_or_tolerated_and_reported`); one outside 32 bits never is.
         (
-            "negative id",
-            tlv(0x30, &cat(&[&tlv(0x02, &int(-1)), &[0x42, 0x00]])),
+            "id too small",
+            tlv(
+                0x30,
+                &cat(&[&tlv(0x02, &int(-(1 << 31) - 1)), &[0x42, 0x00]]),
+            ),
         ),
         (
             "id too large",
             tlv(0x30, &cat(&[&tlv(0x02, &int(1 << 31)), &[0x42, 0x00]])),
+        ),
+        (
+            "id far too large",
+            tlv(0x30, &cat(&[&tlv(0x02, &int(i64::MAX)), &[0x42, 0x00]])),
+        ),
+        (
+            "id not an integer",
+            tlv(0x30, &cat(&[&tlv(0x04, &[1]), &[0x42, 0x00]])),
         ),
         ("missing op", tlv(0x30, &tlv(0x02, &[1]))),
         ("truncated", vec![0x30, 0x05, 0x02, 0x01]),

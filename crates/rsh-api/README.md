@@ -141,10 +141,14 @@ by one of them) and `[taxii]` (`[taxii.server]`: `rsh-publish`'s `TaxiiConfig`, 
 collections; `[taxii.write]`: its `TaxiiWriteConfig`, defaults of 10 000 objects per collection and
 64 KiB per object; `[[taxii.collections]]`: `root`, `collection`, `read` (default `data.read`) and
 `write` (default none) permissions; TAXII 2.1 is then served under `/taxii2/` behind the API's
-own authentication, and every write is audited).
+own authentication, and every write is audited; its answers, errors included, are TAXII's
+media type and error form. Without `[taxii.server]` every `/taxii2/` route answers the API's
+own `404 not_found` problem document).
 
 `rsh-api --print-openapi` prints the contract of the build (`schemas/openapi.json` is that
-output).
+output). The document does not depend on what else is compiled: every object is in key order
+and query parameters in name order, whether or not serde_json's `preserve_order` feature is on
+(another workspace crate enables it, so `cargo test --workspace` builds with it).
 
 - `--check` validates the configuration, prints it redacted and probes the stores and the
   identity provider; it opens nothing for writing. Exit 1 on a failed probe, 2 on bad config.
@@ -217,6 +221,11 @@ tokio::spawn(tail.run(Duration::from_secs(1), shutdown));   // the live feed on 
 - **Audit.** Each write is audited exactly once, in the same transaction on the state store
   (`audit_write`), before any outside effect otherwise (`audit`). A failed audit write fails
   the operation (`503 audit_unavailable`); a success without a record is `500 audit_missing`.
+  A request that files a platform approval writes two objects: the approval's record carries
+  the operation's name (`createDisclosure`, `createFeed`, `checkCredentialValidity`…), the module's
+  own object its named action (`sharing.disclosure.request`, `sharing.feed.request_external`,
+  `credentials.validity_check.request`, `profiles.version.override_request`), both naming the
+  approval.
 - **Profiles.** A version is registered in `development`; `canary` and `fleet` are reached
   only through `promoteProfileVersion` (fidelity gate, two-person override); replacement
   changes the channel only to `withdrawn`.

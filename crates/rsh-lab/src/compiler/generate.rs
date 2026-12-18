@@ -684,6 +684,16 @@ pub async fn generate(input: &GenInput<'_>, namer: &mut Namer) -> Result<Generat
                             ));
                         }
                         let vals: Vec<&[u8]> = values.iter().map(|v| v.as_ref()).collect();
+                        // Padding is not a character of the value: a length range of characters
+                        // drawn from an alphabet holding `=` would put it anywhere.
+                        if matches!(structure, Structure::Base64 { padded: true })
+                            || (matches!(alphabet, Alphabet::Base64 | Alphabet::Base64Url)
+                                && vals.iter().any(|v| v.contains(&b'=')))
+                        {
+                            return Err(format!(
+                                "padded base64 value of varying length {len_min}..{len_max} ({why}): no generator keeps the padding at the end"
+                            ));
+                        }
                         let (random, note) = if *alphabet == Alphabet::Bytes {
                             (
                                 RandomSpec::Bytes(RandomBytesSpec {

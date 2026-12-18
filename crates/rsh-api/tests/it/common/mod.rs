@@ -472,6 +472,23 @@ pub struct Contract {
     pub doc: Value,
 }
 
+/// The `type/subtype` (lower case) and the parameters (name lower case, value unquoted) of a
+/// media type such as `text/plain; version=0.0.4; charset=utf-8`.
+fn media_parts(media: &str) -> (String, Vec<(String, String)>) {
+    let mut parts = media.split(';');
+    let essence = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    let params = parts
+        .filter_map(|p| {
+            let (name, value) = p.split_once('=')?;
+            Some((
+                name.trim().to_ascii_lowercase(),
+                value.trim().trim_matches('"').to_owned(),
+            ))
+        })
+        .collect();
+    (essence, params)
+}
+
 impl Contract {
     pub fn of(app: &App) -> Contract {
         Contract {
@@ -518,16 +535,12 @@ impl Contract {
             "{op_id}: status {status} is not declared ({})",
             resp.text()
         );
-        let ctype = resp
+        let full_ctype = resp
             .headers
             .get("content-type")
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_owned();
+            .unwrap_or("");
+        let (ctype, ctype_params) = media_parts(full_ctype);
         if resp.status.as_u16() >= 400 {
             assert_eq!(
                 ctype,
@@ -549,9 +562,15 @@ impl Contract {
             assert!(resp.bytes.is_empty(), "{op_id}: {status} declares no body");
             return;
         };
-        let Some(media) = content.get(&ctype) else {
+        // A declared media type matches on its type and subtype, and every parameter it names
+        // (`version=0.0.4`, TAXII's `version=2.1`) must be in the answer with the same value;
+        // parameters the answer adds (`charset`) are not part of the declaration.
+        let Some(media) = content.iter().find_map(|(key, media)| {
+            let (essence, params) = media_parts(key);
+            (essence == ctype && params.iter().all(|p| ctype_params.contains(p))).then_some(media)
+        }) else {
             panic!(
-                "{op_id}: {status} does not declare {ctype} ({:?})",
+                "{op_id}: {status} does not declare {full_ctype} ({:?})",
                 content.keys()
             );
         };

@@ -155,9 +155,14 @@ mod tests {
     #[test]
     fn numbers_increase_and_survive_restarts() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-        let env = rsh_base::SystemEnv::new();
+        // A clock that moves only when told: the wall-clock starts below are exact, however
+        // fast the disk is (with the system clock, the whole test can run within the
+        // 2 × BLOCK microseconds its simulated crash skips, and the last check then fails).
+        let env = rsh_base::TestEnv::default();
         let m = Arc::new(Metrics::default());
         let s = EventSequencer::open(Some(dir.path()), &env, m.clone());
+        // No file yet: the wall clock.
+        assert_eq!(s.peek(), epoch_micros(&env));
         let first = s.next().unwrap_or(0);
         let second = s.next().unwrap_or(0);
         assert!(second == first + 1, "{first} {second}");
@@ -170,10 +175,13 @@ mod tests {
         s.close();
         let s2 = EventSequencer::open(Some(dir.path()), &env, m.clone());
         assert_eq!(s2.next(), Some(a + 1));
-        // Unreadable file: the wall clock, far above.
+        // Unreadable file, one second later: the wall clock, far above every number used or
+        // reserved so far.
+        env.advance(std::time::Duration::from_secs(1));
         std::fs::write(dir.path().join(SEQUENCE_FILE), b"garbage")
             .unwrap_or_else(|e| panic!("{e}"));
         let s3 = EventSequencer::open(Some(dir.path()), &env, m);
-        assert!(s3.peek() > a + BLOCK);
+        assert_eq!(s3.peek(), epoch_micros(&env));
+        assert!(s3.peek() > a + 1 + BLOCK);
     }
 }

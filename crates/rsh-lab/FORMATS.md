@@ -357,14 +357,15 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
 | `epoch` | `clock` with a Unix format in the observed unit (s, ms, µs) |
 | `elapsed` | `uptime` since fact `instance.boot_unix`, in the observed unit (1, 100, 1000 or 10⁶ per second) |
 | `counter` | `counter` (decoy scope) starting at the exemplar value, observed step, base 10 or 16, width and case (zero-padded decimal tokens of any width, such as a 20-digit multipart boundary, are read as numbers) |
-| `random` | `random` characters with the observed alphabet and length; GUIDs and padded base64 as such; fixed characters kept as literals; a variable length is an error |
+| `random` | `random` characters with the observed alphabet and length; GUIDs and padded base64 as such; fixed characters kept as literals. A variable length: `random.integer` when the values are integers (below), else `chars_range` (`bytes` for binary) over the observed lengths, uniform, at most 4096; with fixed characters or base64 padding it is an error |
 | `persona` | `fact: <path>` with the observed transform as a filter (`lower`, `upper`, hex, base64, URL encoding); first-label transforms read a derived `<fact>_first_label` fact; list facts read the matching index; the fact is listed under `required_facts` |
 | `client` | an expression on the request (`req.peer_ip`, `req.local_port`, the located header, target, path or query part) with its transform; a `target.host` that cannot be located in the request reads the `canonical_host` fact |
 | `length` (body, decimal, in the head) | `${body.length}` |
 | `length` (chunk, hex) | the chunk size line of the compiled chunked framing |
 | `state` (echo) | the issuing route sets `flow.session.vars.<v>` on its event; the echoing route reads it |
 | `explained` as `per-instance` / `instance` / `persona` | `fact: instance.<field>` |
-| `enumerated`, `state` (condition), other `explained`, `unclassified` | error: no generator |
+| `enumerated` | `random.integer` over the range when the values are every integer of a range, else `random.one_of` the observed values (uniform weights; 1–4096 values of at most 4096 bytes, more is an error) |
+| `state` (condition), other `explained`, `unclassified` | error: no generator |
 
 - **Connection fate** (`keep-alive`, `close`, `reset`, `hang`) per route from the captured
   outcome. A server FIN that comes more than `idle_close_ms` after the last response byte in

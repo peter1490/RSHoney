@@ -54,7 +54,11 @@ justify them; the allow-list; disclosure packages for vendors and CERTs. Status:
 
 - No matrix row exists for "include decoy internals in outbound material": `deception.manage`
   is required (decision to confirm in docs/05 §4).
-- The framework's approval kinds are closed, so the two-person flow lives in this module.
+- External feeds and disclosures file a platform approval (`feed.external_publication`,
+  `intel.disclosure`) decided through the module's decision routes or `/api/v1/approvals`.
+  Audit of a request: the approval's record under the operation's name (`createFeed`,
+  `createDisclosure`), the pending object under `sharing.feed.request_external` or
+  `sharing.disclosure.request`; both name the approval.
 - Disclosure packages are built before the audit record; an audit failure leaves an orphan
   package in the packager, never a disclosure.
 

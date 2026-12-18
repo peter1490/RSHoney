@@ -165,12 +165,48 @@ fn malformed_output_is_a_typed_error() {
 
 #[test]
 fn unknown_result_version_is_rejected() {
+    // A result is version 1, or version 2 when the reply carries effects (ABI.md §5.2). Any
+    // other version is refused, even around a body that would otherwise decode.
+    let valid = abi::encode_result(&HandlerResult::Miss).expect("encode");
+    for version in [0, abi::RESULT_EFFECTS_VERSION + 1, u16::MAX] {
+        let mut bytes = valid.clone();
+        bytes[4..6].copy_from_slice(&version.to_le_bytes());
+        let host = host(fast_config());
+        install(&host, &returning_wat(&bytes)).unwrap();
+        let Err(ScriptError::MalformedOutput { message }) = call(&host) else {
+            panic!("version {version}: expected malformed output");
+        };
+        assert!(
+            message.contains(&format!("unsupported ABI version {version}")),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn effects_travel_in_a_version_2_result() {
+    let mut reply = Reply::new().respond(ResponsePlan::new("HTTP/1.1 200 OK"));
+    reply.effects.flow_events.push(abi::FlowEvent {
+        flow: "login".into(),
+        event: "failure".into(),
+    });
+    reply.effects.latency_class = Some("slow".into());
+    let result = HandlerResult::Respond(reply.clone());
+    let bytes = abi::encode_result(&result).expect("encode");
+    assert_eq!(bytes[4..6], abi::RESULT_EFFECTS_VERSION.to_le_bytes());
     let host = host(fast_config());
-    install(&host, &returning_wat(b"RSHR\x02\x00\x00")).unwrap();
+    install(&host, &returning_wat(&bytes)).unwrap();
+    assert_eq!(call(&host), Ok(HandlerOutcome::Respond(reply)));
+
+    // Version 2 belongs to replies: effects after a miss are refused.
+    let mut miss = abi::encode_result(&HandlerResult::Miss).expect("encode");
+    miss[4..6].copy_from_slice(&abi::RESULT_EFFECTS_VERSION.to_le_bytes());
+    miss.extend_from_slice(&[0, 0]); // empty `Effects`
+    install(&host, &returning_wat(&miss)).unwrap();
     let Err(ScriptError::MalformedOutput { message }) = call(&host) else {
         panic!("expected malformed output");
     };
-    assert!(message.contains("unsupported ABI version 2"), "{message}");
+    assert!(message.contains("not a reply"), "{message}");
 }
 
 #[test]

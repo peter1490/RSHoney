@@ -293,23 +293,137 @@ async fn random_with_fixed_characters_maps_to_a_template_of_runs() {
     }
 }
 
-#[tokio::test]
-async fn random_of_varying_length_is_a_compile_error() {
-    let mut class = random(Alphabet::Alnum, 10, Structure::Token, Vec::new());
+/// A random class whose lengths range over `len`.
+fn random_range(
+    alphabet: Alphabet,
+    len: (usize, usize),
+    structure: Structure,
+    fixed: Vec<crate::analysis::model::FixedChar>,
+) -> FieldClass {
+    let mut class = random(alphabet, len.0, structure, fixed);
     if let FieldClass::Random { len_max, .. } = &mut class {
-        *len_max = 12;
+        *len_max = len.1;
     }
-    let f = field(class, &[], (10, 12));
-    assert!(
-        run_gen(&f, "abcdefghij")
-            .await
-            .unwrap_err()
-            .contains("varying length")
+    class
+}
+
+#[tokio::test]
+async fn random_of_varying_length_maps_to_a_length_range() {
+    // Characters: the observed alphabet, the length uniform in the observed range.
+    let f = field(
+        random_range(Alphabet::Alnum, (10, 12), Structure::Token, Vec::new()),
+        &["k2Jd9aZq0Xy", "Pq81mZx0aBcD"],
+        (10, 12),
+    );
+    let g = run_gen(&f, "abcdefghij").await.unwrap();
+    let (expr, spec, facts) = one_var(&g);
+    assert_eq!(expr, "v1");
+    assert!(facts.is_empty());
+    assert_eq!(
+        spec.random,
+        Some(RandomSpec::CharsRange(CharsRangeSpec {
+            min_length: 10,
+            max_length: 12,
+            alphabet: AlphabetSpec::Alnum,
+        }))
+    );
+    // Binary: random raw bytes in the observed length range.
+    let f = field(
+        random_range(Alphabet::Bytes, (3, 5), Structure::Binary, Vec::new()),
+        &["\u{1}\u{2}\u{3}\u{4}"],
+        (3, 5),
+    );
+    let g = run_gen(&f, "\u{5}\u{6}\u{7}").await.unwrap();
+    assert_eq!(
+        one_var(&g).1.random,
+        Some(RandomSpec::Bytes(RandomBytesSpec {
+            min_length: 3,
+            max_length: 5,
+            encoding: BytesEncodingSpec::Raw,
+        }))
+    );
+    // Decimal without leading zeros, lengths those of a uniform integer: an integer.
+    let f = field(
+        random_range(Alphabet::Digits, (2, 3), Structure::Decimal, Vec::new()),
+        &["815", "302", "999", "47"],
+        (2, 3),
+    );
+    let g = run_gen(&f, "123").await.unwrap();
+    assert_eq!(
+        one_var(&g).1.random,
+        Some(RandomSpec::Integer(IntegerSpec {
+            min: 10,
+            max: 999,
+            number: NumberFormatSpec {
+                base: NumberBaseSpec::Decimal,
+                upper: false,
+                width: 0,
+            },
+        }))
+    );
+    // A leading zero is not an integer: digits of a length range.
+    let f = field(
+        random_range(Alphabet::Digits, (2, 3), Structure::Decimal, Vec::new()),
+        &["815", "302", "999", "47"],
+        (2, 3),
+    );
+    let g = run_gen(&f, "012").await.unwrap();
+    assert_eq!(
+        one_var(&g).1.random,
+        Some(RandomSpec::CharsRange(CharsRangeSpec {
+            min_length: 2,
+            max_length: 3,
+            alphabet: AlphabetSpec::Digits,
+        }))
     );
 }
 
 #[tokio::test]
-async fn enumerated_values_are_a_compile_error() {
+async fn random_of_varying_length_without_a_form_is_a_compile_error() {
+    // Fixed characters in a value of varying length: no runtime form, reported as a need.
+    let fixed = vec![crate::analysis::model::FixedChar { pos: 4, byte: b'-' }];
+    let f = field(
+        random_range(Alphabet::Alnum, (10, 12), Structure::Text, fixed),
+        &["abcd-efghij"],
+        (10, 12),
+    );
+    let e = run_gen(&f, "abcd-efghi").await.unwrap_err();
+    assert!(e.contains("varying length 10..12"), "{e}");
+    assert_eq!(
+        runtime_need(&e),
+        Some("random characters with a length range"),
+        "{e}"
+    );
+    // Longer than the runtime draws.
+    let f = field(
+        random_range(Alphabet::Alnum, (10, 5000), Structure::Token, Vec::new()),
+        &[],
+        (10, 5000),
+    );
+    let e = run_gen(&f, "abcdefghij").await.unwrap_err();
+    assert!(e.contains("at most 4096"), "{e}");
+    // Padded base64: characters of a length range would put `=` anywhere.
+    let f = field(
+        random_range(
+            Alphabet::Base64,
+            (8, 12),
+            Structure::Base64 { padded: true },
+            Vec::new(),
+        ),
+        &["q83vEjQ=", "q83vEjRWeJA="],
+        (8, 12),
+    );
+    let e = run_gen(&f, "q83vEg==").await.unwrap_err();
+    assert!(
+        e.contains("padded base64 value of varying length 8..12"),
+        "{e}"
+    );
+    assert_eq!(runtime_need(&e), None, "{e}");
+}
+
+#[tokio::test]
+async fn enumerated_values_map_to_one_of() {
+    // Fixed values: a uniform choice among them, in the observed order.
     let f = field(
         FieldClass::Enumerated {
             values: vec!["a".into(), "b".into()],
@@ -317,7 +431,69 @@ async fn enumerated_values_are_a_compile_error() {
         &[],
         (1, 1),
     );
-    assert!(run_gen(&f, "a").await.is_err());
+    let g = run_gen(&f, "a").await.unwrap();
+    let (expr, spec, facts) = one_var(&g);
+    assert_eq!(expr, "v1");
+    assert!(facts.is_empty());
+    assert_eq!(
+        spec.random,
+        Some(RandomSpec::OneOf(OneOfSpec {
+            values: vec![
+                rsh_profile::ByteLit(b"a".to_vec()),
+                rsh_profile::ByteLit(b"b".to_vec()),
+            ],
+            weights: Vec::new(),
+        }))
+    );
+    // Integers that are not contiguous stay a choice among the observed values.
+    let f = field(
+        FieldClass::Enumerated {
+            values: vec!["1".into(), "3".into()],
+        },
+        &[],
+        (1, 1),
+    );
+    let g = run_gen(&f, "1").await.unwrap();
+    assert!(
+        matches!(&one_var(&g).1.random, Some(RandomSpec::OneOf(o)) if o.values.len() == 2),
+        "{g:?}"
+    );
+    // Every integer of a range observed: a random integer over the range.
+    let f = field(
+        FieldClass::Enumerated {
+            values: vec!["3".into(), "1".into(), "2".into()],
+        },
+        &[],
+        (1, 1),
+    );
+    let g = run_gen(&f, "2").await.unwrap();
+    assert_eq!(
+        one_var(&g).1.random,
+        Some(RandomSpec::Integer(IntegerSpec {
+            min: 1,
+            max: 3,
+            number: NumberFormatSpec::default(),
+        }))
+    );
+}
+
+#[tokio::test]
+async fn enumerated_values_beyond_the_runtime_bounds_are_a_compile_error() {
+    for values in [
+        Vec::new(),
+        (0..=MAX_ONE_OF)
+            .map(|i| crate::util::ByteString::from(format!("x{i}").as_str()))
+            .collect(),
+        vec![
+            "a".into(),
+            crate::util::ByteString::from("b".repeat(MAX_RANDOM_LENGTH + 1).as_str()),
+        ],
+    ] {
+        let n = values.len();
+        let f = field(FieldClass::Enumerated { values }, &[], (1, 1));
+        let e = run_gen(&f, "a").await.unwrap_err();
+        assert!(e.contains(&format!("one of {n} enumerated values")), "{e}");
+    }
 }
 
 #[tokio::test]

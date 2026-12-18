@@ -79,6 +79,62 @@ impl PhraseSet {
     }
 }
 
+/// Splits `text` around the reserved example suffixes that end its dotted names
+/// (`db01.corp.example`, `shop.test`, `example.com`; `suffixes` from `reserved.yaml`).
+///
+/// Those labels are the fiction mechanism the crate is documented to use, and that the
+/// `NonFictionalDomain` rule requires when the operator supplies no domain: they are part of
+/// a name, not words of the text, so a placeholder phrase must not be formed with them
+/// (`HostName db01.corp.example` then `User alice` is not "example user"). Only the suffix is
+/// cut out: the rest of the name stays in its segment (`john.doe@corp.example` still reads
+/// "john doe"), and a bare word (`for example user`) is not a name and stays as it is.
+fn split_reserved_suffixes<'t>(text: &'t str, suffixes: &[String]) -> Vec<&'t str> {
+    let is_name_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'.' || b == b'-';
+    let bytes = text.as_bytes();
+    let mut segments = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes.get(i).copied().is_some_and(is_name_byte) {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while bytes.get(i).copied().is_some_and(is_name_byte) {
+            i += 1;
+        }
+        // The run is ASCII, so every index inside it is a character boundary.
+        let Some(run) = text.get(run_start..i) else {
+            continue;
+        };
+        let trimmed_start = run
+            .len()
+            .saturating_sub(run.trim_start_matches(['.', '-']).len());
+        let name = run.trim_matches(['.', '-']);
+        if !name.contains('.') {
+            continue;
+        }
+        let longest = suffixes
+            .iter()
+            .map(|s| s.trim_end_matches('.'))
+            .filter(|s| !s.is_empty() && super::within(name, s))
+            .map(str::len)
+            .max();
+        if let Some(len) = longest {
+            let name_start = run_start + trimmed_start;
+            let cut = name_start + name.len().saturating_sub(len);
+            if let Some(before) = text.get(seg_start..cut) {
+                segments.push(before);
+            }
+            seg_start = name_start + name.len();
+        }
+    }
+    if let Some(rest) = text.get(seg_start..) {
+        segments.push(rest);
+    }
+    segments
+}
+
 fn domain_of(s: &str) -> Option<&str> {
     let s = s.trim();
     let host = if let Some((_, d)) = s.rsplit_once('@') {
@@ -170,7 +226,9 @@ pub(super) fn check(w: &World, options: &CheckOptions, sink: &mut Sink) {
             }
         }
         if !placeholders.is_empty()
-            && let Some(p) = placeholders.find(&stripped)
+            && let Some(p) = split_reserved_suffixes(&stripped, &options.example_suffixes)
+                .into_iter()
+                .find_map(|segment| placeholders.find(segment))
         {
             sink.error(Rule::Placeholder, at.clone(), format!("placeholder `{p}`"));
         }

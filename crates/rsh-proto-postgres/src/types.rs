@@ -779,7 +779,43 @@ mod tests {
             Some(3_600_000_000i64.to_be_bytes().to_vec())
         );
         assert_eq!(text_to_binary(23, b"x"), None);
-        assert_eq!(text_to_binary(1700, b"1"), None);
+        // numeric_send (src/backend/utils/adt/numeric.c): int16 ndigits, weight, sign,
+        // dscale, then base-10000 digits without leading or trailing zero groups.
+        let numeric = |ndigits: i16, weight: i16, sign: u16, dscale: i16, digits: &[i16]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&ndigits.to_be_bytes());
+            v.extend_from_slice(&weight.to_be_bytes());
+            v.extend_from_slice(&sign.to_be_bytes());
+            v.extend_from_slice(&dscale.to_be_bytes());
+            for d in digits {
+                v.extend_from_slice(&d.to_be_bytes());
+            }
+            Some(v)
+        };
+        assert_eq!(text_to_binary(1700, b"1"), numeric(1, 0, 0, 0, &[1]));
+        assert_eq!(
+            text_to_binary(1700, b"-12.340"),
+            numeric(2, 0, 0x4000, 3, &[12, 3400])
+        );
+        assert_eq!(
+            text_to_binary(1700, b"123456789.5"),
+            numeric(4, 2, 0, 1, &[1, 2345, 6789, 5000])
+        );
+        assert_eq!(text_to_binary(1700, b"10000"), numeric(1, 1, 0, 0, &[1]));
+        assert_eq!(
+            text_to_binary(1700, b"0.00000001"),
+            numeric(1, -2, 0, 8, &[1])
+        );
+        assert_eq!(text_to_binary(1700, b"0.00"), numeric(0, 0, 0, 2, &[]));
+        assert_eq!(text_to_binary(1700, b"NaN"), numeric(0, 0, 0xC000, 0, &[]));
+        assert_eq!(
+            text_to_binary(1700, b"-Infinity"),
+            numeric(0, 0, 0xF000, 0, &[])
+        );
+        assert_eq!(text_to_binary(1700, b"1.2.3"), None);
+        assert_eq!(text_to_binary(1700, b"-"), None);
+        // Network types have no binary conversion yet (README "Known gaps").
+        assert_eq!(text_to_binary(869, b"192.0.2.7"), None);
         assert_eq!(param_display(&[0, 0, 0, 7], true, 23), "7");
         assert_eq!(param_display(&[1, 2], true, 17), "\\x0102");
     }

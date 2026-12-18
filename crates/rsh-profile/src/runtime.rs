@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -170,8 +170,10 @@ pub struct Runtime {
     exchanges: ExchangeTable,
     /// Nonce counts of the Digest extractors that track them, by credential extractor.
     nonce_counts: Vec<Option<NonceCounts>>,
-    /// Key of the Digest nonces this instance issues.
-    nonce_key: [u8; 32],
+    /// Key of the Digest nonces this instance issues, drawn from the environment on first use so
+    /// that a profile without Digest extractors draws no key material (and its random stream,
+    /// hence every generated value, is the same as without the feature).
+    nonce_key: OnceLock<[u8; 32]>,
     /// Rendered Digest realm, by credential extractor (empty for other extractors).
     realms: Vec<Vec<u8>>,
     /// Texts (by index) whose rendering depends on nothing but facts and literals.
@@ -618,7 +620,6 @@ impl Runtime {
             .iter()
             .map(|p| p.seeded.iter().map(|s| body_fixed(c, &s.body)).collect())
             .collect();
-        let nonce_key = random_array::<32>(deps.env.as_ref());
         Ok(Runtime {
             early,
             head_interim,
@@ -633,13 +634,19 @@ impl Runtime {
             rendered,
             parametric,
             class,
-            nonce_key,
+            nonce_key: OnceLock::new(),
             realms,
             text_cacheable,
             seeded_cacheable,
             cache: Mutex::new(HashMap::new()),
             bundle,
         })
+    }
+
+    /// Key of the Digest nonces, drawn on first use (see the field).
+    fn nonce_key(&self) -> &[u8; 32] {
+        self.nonce_key
+            .get_or_init(|| random_array::<32>(self.deps.env.as_ref()))
     }
 
     /// The bundle.
@@ -1164,7 +1171,7 @@ impl Runtime {
         let realm = self.realms.get(i).map(Vec::as_slice).unwrap_or_default();
         out.summary
             .challenge
-            .get_or_insert_with(|| auth::issue_nonce(&self.nonce_key, &x.id, realm, now, nonce));
+            .get_or_insert_with(|| auth::issue_nonce(self.nonce_key(), &x.id, realm, now, nonce));
         let Some(value) = parts.header(header) else {
             return;
         };
@@ -1216,7 +1223,7 @@ impl Runtime {
         if p.realm.as_deref() != Some(realm) || uri != parts.view.target.as_ref() {
             return fail(out, AuthFailureSpec::Mismatch);
         }
-        match auth::check_nonce(&self.nonce_key, &x.id, realm, now, nonce, client_nonce) {
+        match auth::check_nonce(self.nonce_key(), &x.id, realm, now, nonce, client_nonce) {
             NonceCheck::Valid => {}
             NonceCheck::Stale => return fail(out, AuthFailureSpec::Stale),
             NonceCheck::Invalid => return fail(out, AuthFailureSpec::Mismatch),

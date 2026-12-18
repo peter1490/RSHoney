@@ -46,7 +46,10 @@ fn to_value(s: Schema) -> Value {
     s.to_value()
 }
 
-/// Expands an object schema's properties into parameters.
+/// Expands an object schema's properties into parameters, in name order. The order must not
+/// follow the map's own: serde_json keeps insertion (declaration) order when any crate of the
+/// build turns on its `preserve_order` feature, and sorted order otherwise, so the published
+/// contract would depend on what else is compiled with this crate.
 fn expand_query(schema: Value, out: &mut Vec<Value>) {
     let required: Vec<String> = schema
         .get("required")
@@ -58,6 +61,8 @@ fn expand_query(schema: Value, out: &mut Vec<Value>) {
         })
         .unwrap_or_default();
     if let Some(Value::Object(props)) = schema.get("properties") {
+        let mut props: Vec<(&String, &Value)> = props.iter().collect();
+        props.sort_by(|a, b| a.0.cmp(b.0));
         for (name, prop) in props {
             let mut prop = prop.clone();
             let description = prop
@@ -393,7 +398,7 @@ pub fn document(
             json!({"permission": p.as_str(), "capability": p.describe(), "roles": r})
         })
         .collect();
-    json!({
+    canonical(json!({
         "openapi": "3.1.0",
         "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
         "info": {
@@ -433,7 +438,28 @@ pub fn document(
             },
         },
         "x-rsh-role-matrix": matrix,
-    })
+    }))
+}
+
+/// `v` with the keys of every object in sorted order, whatever the map implementation: the
+/// document served and read in process then iterates as the committed file reads, in every
+/// build (serde_json's `preserve_order`, when another crate of the build enables it, would
+/// otherwise keep insertion order). The document's depth is fixed by the code, not by input.
+fn canonical(v: Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            let mut entries: Vec<(String, Value)> = m.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k, canonical(v)))
+                    .collect(),
+            )
+        }
+        Value::Array(a) => Value::Array(a.into_iter().map(canonical).collect()),
+        other => other,
+    }
 }
 
 /// A value whose objects serialise with sorted keys, whatever the map implementation.
