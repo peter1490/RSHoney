@@ -731,14 +731,8 @@ fn def(
     syntax: Option<rsh_proto_ldap::schema::Syntax>,
 ) -> rsh_proto_ldap::schema::AttributeTypeDef {
     rsh_proto_ldap::schema::AttributeTypeDef {
-        name: name.into(),
-        aliases: Vec::new(),
-        oid: None,
         syntax,
-        single_valued: false,
-        operational: false,
-        sensitive: false,
-        password: None,
+        ..rsh_proto_ldap::schema::AttributeTypeDef::named(name)
     }
 }
 
@@ -748,7 +742,6 @@ pub fn generated(n: usize, members: usize) -> MemDirectory {
     use rsh_proto_ldap::MemDirectoryBuilder;
     use rsh_proto_ldap::schema::{Schema, SchemaDescriptor, Syntax};
     let sd = SchemaDescriptor {
-        default_syntax: Syntax::CaseIgnore,
         attributes: vec![
             def("objectClass", None),
             def("uid", None),
@@ -756,7 +749,7 @@ pub fn generated(n: usize, members: usize) -> MemDirectory {
             def("employeeNumber", Some(Syntax::Integer)),
             def("member", Some(Syntax::Dn)),
         ],
-        matching_rules: Vec::new(),
+        ..SchemaDescriptor::new(Syntax::CaseIgnore)
     };
     let schema = Schema::from_descriptor(&sd).expect("schema");
     let mut b = MemDirectoryBuilder::new(schema, &[BASE.to_owned()]).expect("builder");

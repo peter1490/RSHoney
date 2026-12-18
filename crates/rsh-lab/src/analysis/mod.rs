@@ -292,6 +292,9 @@ impl<'a> Analyzer<'a> {
                             .is_some_and(|fv| fv.iter().any(|x| t.apply(x) == needle))
                     });
                     if everywhere {
+                        let index = (vs.len() > 1)
+                            .then(|| vs.iter().position(|x| t.apply(x) == needle))
+                            .flatten();
                         needles.push((
                             needle,
                             FieldClass::Persona {
@@ -299,6 +302,7 @@ impl<'a> Analyzer<'a> {
                                 transform: t,
                                 confirmed: false,
                                 alternatives: Vec::new(),
+                                index,
                             },
                             0,
                         ));
@@ -433,6 +437,18 @@ impl<'a> Analyzer<'a> {
         key: &str,
         vals_per_run: &[Option<SegVal<'_>>],
     ) -> SegmentModel {
+        self.segment_model_with(rc, key, vals_per_run, false)
+    }
+
+    /// `modelled`: absence in some runs is modelled by the message (observed header sequences,
+    /// observed body shapes), so it raises no presence issue.
+    fn segment_model_with(
+        &mut self,
+        rc: &mut Resp<'a, '_>,
+        key: &str,
+        vals_per_run: &[Option<SegVal<'_>>],
+        modelled: bool,
+    ) -> SegmentModel {
         let present: Vec<usize> = vals_per_run
             .iter()
             .enumerate()
@@ -441,7 +457,7 @@ impl<'a> Analyzer<'a> {
             .collect();
         let optional = present.len() < vals_per_run.len();
         let vals: Vec<SegVal<'_>> = vals_per_run.iter().flatten().copied().collect();
-        if optional {
+        if optional && !modelled {
             let mut examples = Vec::new();
             if let Some(v) = vals.first() {
                 examples.push(ByteString::from(v.value));
@@ -563,6 +579,7 @@ impl<'a> Analyzer<'a> {
         let mut head = Vec::new();
         let http = msgs.iter().any(|m| m.status.is_some());
         let mut header_order = Vec::new();
+        let mut header_orders: Vec<Vec<ByteString>> = Vec::new();
         if http {
             let status: Vec<Option<SegVal<'_>>> = (0..n)
                 .map(|r| {
@@ -603,39 +620,43 @@ impl<'a> Analyzer<'a> {
             }
             if let Some(o0) = orders.first() {
                 header_order = o0.iter().map(|n| ByteString::from(n.as_slice())).collect();
-                let differing: BTreeSet<&Vec<Vec<u8>>> = orders.iter().collect();
-                if differing.len() > 1 {
-                    let examples = differing
+                // Header sequences that vary between runs are modelled: the candidate must show
+                // one of the observed sequences.
+                let mut seen: Vec<&Vec<Vec<u8>>> = Vec::new();
+                for o in &orders {
+                    if !seen.contains(&o) {
+                        seen.push(o);
+                    }
+                }
+                if seen.len() > 1 {
+                    header_orders = seen
                         .iter()
-                        .take(4)
-                        .map(|o| {
-                            ByteString::from(
-                                o.iter()
-                                    .map(|n| String::from_utf8_lossy(n).into_owned())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                                    .as_str(),
-                            )
-                        })
+                        .take(MAX_SHAPES)
+                        .map(|o| o.iter().map(|n| ByteString::from(n.as_slice())).collect())
                         .collect();
-                    self.issue(Issue {
-                        kind: IssueKind::HeaderOrder,
-                        probe: rc.probe.to_owned(),
-                        step: Some(rc.step),
-                        segment: Some(format!("m{i}/headers")),
-                        field: None,
-                        reason: format!("{} different header sequences", differing.len()),
-                        hint: "header order or casing varies between reference runs; explain it"
-                            .into(),
-                        examples,
-                        explained: None,
-                    });
+                    if seen.len() > MAX_SHAPES {
+                        self.issue(Issue {
+                            kind: IssueKind::HeaderOrder,
+                            probe: rc.probe.to_owned(),
+                            step: Some(rc.step),
+                            segment: Some(format!("m{i}/headers")),
+                            field: None,
+                            reason: format!(
+                                "{} different header sequences (at most {MAX_SHAPES} are modelled)",
+                                seen.len()
+                            ),
+                            hint: "header order or casing varies between almost every reference run; explain it".into(),
+                            examples: Vec::new(),
+                            explained: None,
+                        });
+                    }
                 }
             }
+            let modelled = !header_orders.is_empty() && header_orders.len() <= MAX_SHAPES;
             for key in keys {
                 let vals: Vec<Option<SegVal<'_>>> =
                     per_run.iter().map(|m| m.get(&key).copied()).collect();
-                head.push(self.segment_model(rc, &key, &vals));
+                head.push(self.segment_model_with(rc, &key, &vals, modelled));
             }
             let eoh: Vec<Option<SegVal<'_>>> = (0..n)
                 .map(|r| {
@@ -657,7 +678,9 @@ impl<'a> Analyzer<'a> {
             .collect();
         let rows = align(&units);
         let mut body = Vec::new();
-        for row in rows {
+        // Rows present per run, for the observed body shapes.
+        let mut present: Vec<Vec<usize>> = vec![Vec::new(); msgs.len()];
+        for (ri, row) in rows.into_iter().enumerate() {
             let vals: Vec<Option<SegVal<'_>>> = row
                 .per_run
                 .iter()
@@ -689,7 +712,40 @@ impl<'a> Analyzer<'a> {
                     })
                 })
                 .collect();
-            body.push(self.segment_model(rc, &format!("m{i}/b{}", row.key), &vals));
+            for (r, v) in vals.iter().enumerate() {
+                if v.is_some()
+                    && let Some(p) = present.get_mut(r)
+                {
+                    p.push(ri);
+                }
+            }
+            body.push(self.segment_model_with(rc, &format!("m{i}/b{}", row.key), &vals, true));
+        }
+        // Optional body rows are modelled as the shapes the runs showed.
+        let mut body_variants: Vec<Vec<usize>> = Vec::new();
+        if present.iter().any(|p| p.len() < body.len()) {
+            for p in &present {
+                if !body_variants.contains(p) {
+                    body_variants.push(p.clone());
+                }
+            }
+            if body_variants.len() > MAX_SHAPES {
+                self.issue(Issue {
+                    kind: IssueKind::Presence,
+                    probe: rc.probe.to_owned(),
+                    step: Some(rc.step),
+                    segment: Some(format!("m{i}/body")),
+                    field: None,
+                    reason: format!(
+                        "{} different body shapes (rows present in some runs only; at most {MAX_SHAPES} are modelled)",
+                        body_variants.len()
+                    ),
+                    hint: "state, load balancing or a race; add state captures or explain it".into(),
+                    examples: Vec::new(),
+                    explained: None,
+                });
+                body_variants.truncate(MAX_SHAPES);
+            }
         }
         let framing = msgs.first().map_or(Framing::None, |m| m.framing);
         MessageModel {
@@ -697,6 +753,8 @@ impl<'a> Analyzer<'a> {
             header_order,
             head,
             body,
+            header_orders,
+            body_variants,
         }
     }
 
@@ -830,6 +888,9 @@ fn outcome_model(runs: &[&RunView]) -> OutcomeModel {
         consistent,
     }
 }
+
+/// Most header sequences or body shapes of one message that are modelled; more is an issue.
+pub const MAX_SHAPES: usize = 16;
 
 /// Runs the variability analysis over loaded reference captures.
 pub fn analyze(caps: &Captures, opts: &AnalyzeOptions) -> Result<Analysis, LabError> {

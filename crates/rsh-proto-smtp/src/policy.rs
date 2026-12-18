@@ -63,26 +63,40 @@ impl PersonaRecipientPolicy {
     /// The decision, synchronously.
     pub fn decide(query: &RecipientQuery<'_>) -> RecipientDecision {
         let dir = &query.persona.recipients;
+        let relay = || {
+            if query.authenticated_as.is_some() && dir.relay_for_authenticated {
+                RecipientDecision::Accept
+            } else {
+                RecipientDecision::RejectRelay
+            }
+        };
         let (local, domain) = match query.address.rsplit_once('@') {
             Some((l, d)) => (l, Some(d)),
             None => (query.address, None),
         };
+        if dir.routing_is_relay && local.contains(['%', '!', '@']) {
+            return relay();
+        }
         if local.eq_ignore_ascii_case("postmaster") && domain.is_none_or(|d| is_local(dir, d)) {
             return RecipientDecision::Accept;
         }
-        let Some(domain) = domain else {
-            return RecipientDecision::RejectUnknown;
-        };
-        if !is_local(dir, domain) {
-            return if query.authenticated_as.is_some() && dir.relay_for_authenticated {
-                RecipientDecision::Accept
-            } else {
-                RecipientDecision::RejectRelay
-            };
+        match domain {
+            None if !dir.bare_local_is_local => return RecipientDecision::RejectUnknown,
+            None => {}
+            Some(d) if !is_local(dir, d) => return relay(),
+            Some(_) => {}
         }
+        let user = match dir.delimiter.as_deref() {
+            Some(sep) if !sep.is_empty() => local.split_once(sep).map_or(local, |(u, _)| u),
+            _ => local,
+        };
         match &dir.users {
             None => RecipientDecision::Accept,
-            Some(users) if users.iter().any(|u| u.eq_ignore_ascii_case(local)) => {
+            Some(users)
+                if users
+                    .iter()
+                    .any(|u| u.eq_ignore_ascii_case(user) || u.eq_ignore_ascii_case(local)) =>
+            {
                 RecipientDecision::Accept
             }
             Some(_) => RecipientDecision::RejectUnknown,

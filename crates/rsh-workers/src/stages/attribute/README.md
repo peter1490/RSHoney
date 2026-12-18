@@ -149,3 +149,14 @@ Gaps: no request bodies (the event keeps only length and digest), so `http.body`
 and `automatic_follow_up` are not computed; IDS alerts are not passed (no field carries them
 yet); rarity of a source across lanes is per lane; the session finding keys are not shared
 with `sessionise`'s session record.
+
+Feature trackers (this round, untested): one rsh-attrib `FeatureTracker` per session (or per
+source address for events without a session), `state.max_feature_trackers` per lane, fed
+with every observation, its attribution, the decoy's response (HTTP response headers, line
+protocol reply code and text, bounded by the extractor's `max_response_bytes`), the
+source's ASN and reverse DNS, and branded decoys; the source is classified with
+`classify_tracked`. Class changes are still reported per source, so two sessions of one
+source can flip its class back and forth. `org_terms`, `org_domains`, `org_usernames`,
+`branded_decoys` and `branded_personas` in the stage section are merged into the classifier
+file's `features` (ignored, with a warning, without `classifier_file`). A restore keeps the
+trackers as checkpointed, even when `max_feature_trackers` was lowered.

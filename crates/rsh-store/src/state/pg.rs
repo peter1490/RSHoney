@@ -945,6 +945,24 @@ impl PgStateStore {
                 }
                 Ok(None)
             }
+            Op::RewriteHistory {
+                table: t,
+                id,
+                revision,
+                snapshot,
+            } => {
+                sqlx::query(AssertSqlSafe(format!(
+                    "UPDATE {} SET snapshot = $3 WHERE id = $1 AND revision = $2",
+                    t.history_table()
+                )))
+                .bind(id)
+                .bind(revision)
+                .bind(snapshot)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_err)?;
+                Ok(None)
+            }
         }
     }
 

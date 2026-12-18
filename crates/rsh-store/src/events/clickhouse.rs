@@ -1015,6 +1015,32 @@ impl EventStore for ClickHouseEventStore {
         })
     }
 
+    fn delete_rollup_network<'a>(
+        &'a self,
+        rollup: Rollup,
+        dim: &'a str,
+        network: ipnet::IpNet,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            let spec = rollup.spec();
+            let d = spec
+                .dim(dim)
+                .filter(|d| d.ty == DimType::Ip)
+                .ok_or_else(|| StoreError::invalid("unknown rollup address dimension"))?;
+            let net = network.trunc();
+            let mut b = Builder::new();
+            let lo = b.param("IPv6", ip_to_v6(net.network()).to_string());
+            let hi = b.param("IPv6", ip_to_v6(net.broadcast()).to_string());
+            let sql = b.finish(format!(
+                "ALTER TABLE {} DELETE WHERE {col} >= {lo} AND {col} <= {hi}",
+                ident(&spec.table(self.table())),
+                col = ident(d.name),
+            ));
+            self.execute(&sql, vec![("mutations_sync", "2".into())], "rollup_delete")
+                .await
+        })
+    }
+
     fn health(&self) -> BoxFuture<'_, HealthReport> {
         Box::pin(async move {
             let start = self.env.monotonic();

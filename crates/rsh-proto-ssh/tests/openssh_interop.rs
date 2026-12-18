@@ -508,6 +508,13 @@ async fn algorithm_matrix() {
     let cases: Vec<(&str, &str, &str)> = vec![
         // (fixture, ssh -Q query, option=value)
         ("modern", "kex", "KexAlgorithms=mlkem768x25519-sha256"),
+        // The illustrative personas do not offer sntrup761 or umac; the captured one does.
+        ("captured", "kex", "KexAlgorithms=sntrup761x25519-sha512"),
+        (
+            "captured",
+            "kex",
+            "KexAlgorithms=sntrup761x25519-sha512@openssh.com",
+        ),
         ("modern", "kex", "KexAlgorithms=curve25519-sha256"),
         (
             "modern",
@@ -550,6 +557,10 @@ async fn algorithm_matrix() {
         ("legacy", "mac", "MACs=hmac-sha1"),
         ("legacy", "mac", "MACs=hmac-sha1-96"),
         ("legacy", "mac", "MACs=hmac-md5"),
+        ("captured", "mac", "MACs=umac-64-etm@openssh.com"),
+        ("captured", "mac", "MACs=umac-128-etm@openssh.com"),
+        ("captured", "mac", "MACs=umac-64@openssh.com"),
+        ("captured", "mac", "MACs=umac-128@openssh.com"),
         ("modern", "key-sig", "HostKeyAlgorithms=ssh-ed25519"),
         ("modern", "key-sig", "HostKeyAlgorithms=ecdsa-sha2-nistp256"),
         ("modern", "key-sig", "HostKeyAlgorithms=rsa-sha2-256"),
@@ -559,15 +570,12 @@ async fn algorithm_matrix() {
     ];
     let mut tested = Vec::new();
     let mut skipped = Vec::new();
-    for fixture in ["modern", "legacy"] {
-        let persona = common::fixture(&format!(
-            "illustrative-{}.yaml",
-            if fixture == "modern" {
-                "modern"
-            } else {
-                "legacy-appliance"
-            }
-        ));
+    for fixture in ["modern", "legacy", "captured"] {
+        let persona = common::fixture(match fixture {
+            "modern" => "illustrative-modern.yaml",
+            "legacy" => "illustrative-legacy-appliance.yaml",
+            _ => "captured-openssh-10.0p1/persona.yaml",
+        });
         let (mut srv, handler) = server(persona).await;
         for (fx, query, opt) in cases.iter().filter(|c| c.0 == fixture) {
             let alg = opt.split_once('=').map(|(_, v)| v).unwrap_or("");

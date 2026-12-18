@@ -20,6 +20,7 @@ export {
 } from './contract';
 export {
   apiQueryKey,
+  DEFAULT_STREAM_BATCHING,
   etagOf,
   invalidateModules,
   isAccepted,
@@ -34,6 +35,8 @@ export {
   type ApiMutationOptions,
   type ApiQueryOptions,
   type ApiStreamOptions,
+  type ApiStreamState,
+  type StreamBatching,
 } from './hooks';
 export {
   IDLE_STREAM,

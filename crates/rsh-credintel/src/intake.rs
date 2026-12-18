@@ -14,15 +14,16 @@ use rsh_base::CapturedSecret;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::keys::{KeyError, KeyProvider, KeyedHash, domain, keyed_hash};
+use crate::keys::{KeyError, KeyId, KeyProvider, KeyedHash, domain, keyed_hash};
 use crate::names;
 use crate::observation::{
-    CredentialRecord, Observation, ObservationContext, ProtectedSecret, RawText, RecordId,
-    SecretKind, wipe_captured_secret,
+    AltHashes, CredentialRecord, Observation, ObservationContext, ProtectedSecret, RawText,
+    RecordId, SecretKind, wipe_captured_secret,
 };
 use crate::seal::{self, CryptoError, SecretMaterial};
 use crate::secret::SecretBytes;
 use crate::shape::{ShapeAnalyzer, ShapeConfig};
+use crate::timestamp::Timestamp;
 
 /// Current [`CredentialRecord::schema_version`].
 pub const RECORD_SCHEMA_VERSION: u16 = 1;
@@ -56,6 +57,56 @@ impl Default for IntakeLimits {
     }
 }
 
+/// Pepper rotation with a dual-hash period. Hashes are per pepper, so a rotation would
+/// otherwise split every grouping (detector windows, reuse, top secrets, honey matches, the
+/// pipeline's grouping by hash) at the switch. The rotation runs in two phases:
+///
+/// 1. **Before the switch**, set `next` to the new pepper (it must already be in the key
+///    provider). Every record is also hashed under it ([`CredentialRecord::alt_hashes`]) and
+///    the detectors keep those keys beside their own. Keep this phase at least as long as
+///    the longest detector window you care about.
+/// 2. **At the switch**, make the new pepper current in the key provider and move the old
+///    one to `previous` (with `previous_until`). The detectors re-key their state under the
+///    new pepper on the first record hashed under it; records keep carrying hashes under the
+///    old pepper until `previous_until`, so honey credentials registered before the switch
+///    and stored hashes still match.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PepperRotation {
+    /// Pepper that will become current.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<KeyId>,
+    /// Pepper that was current before the switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous: Option<KeyId>,
+    /// End of the period in which records are also hashed under `previous` (observation
+    /// time). Unset: until `previous` is removed from the configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_until: Option<Timestamp>,
+}
+
+impl PepperRotation {
+    /// Peppers to hash under besides `current`, for an observation at `at`.
+    pub fn extra_peppers(&self, current: &KeyId, at: Timestamp) -> Vec<KeyId> {
+        let mut out: Vec<KeyId> = Vec::new();
+        if let Some(n) = &self.next
+            && n != current
+        {
+            out.push(n.clone());
+        }
+        if let Some(p) = &self.previous
+            && p != current
+            && !out.contains(p)
+            && self
+                .previous_until
+                .is_none_or(|u| at.unix_millis() < u.unix_millis())
+        {
+            out.push(p.clone());
+        }
+        out
+    }
+}
+
 /// Failure of the intake. Carries no secret material.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum IntakeError {
@@ -72,6 +123,7 @@ pub struct Protector {
     keys: Arc<dyn KeyProvider>,
     shape: ShapeAnalyzer,
     limits: IntakeLimits,
+    rotation: PepperRotation,
 }
 
 impl std::fmt::Debug for Protector {
@@ -101,7 +153,74 @@ impl Protector {
             keys,
             shape: ShapeAnalyzer::new(shape),
             limits,
+            rotation: PepperRotation::default(),
         }
+    }
+
+    /// The same protector with a pepper rotation in progress.
+    pub fn with_rotation(mut self, rotation: PepperRotation) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    /// The pepper rotation in progress.
+    pub fn rotation(&self) -> &PepperRotation {
+        &self.rotation
+    }
+
+    /// Hashes of one captured secret under each extra pepper of the rotation. A pepper the
+    /// provider cannot supply is skipped (logged): the record keeps its current hashes.
+    fn alt_hashes(
+        &self,
+        secret: &CapturedSecret,
+        canonical: Option<&[u8]>,
+        current: &KeyId,
+        at: Timestamp,
+    ) -> Vec<AltHashes> {
+        let lim = &self.limits;
+        let mut out = Vec::new();
+        for id in self.rotation.extra_peppers(current, at) {
+            let pepper = match self.keys.pepper(&id) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(pepper = %id, error = %e, "rotation pepper unavailable; no dual hash");
+                    continue;
+                }
+            };
+            let h = |parts: &[&[u8]]| keyed_hash(&pepper, &id, domain::SECRET, parts);
+            let pair =
+                |m: &[u8]| canonical.map(|c| keyed_hash(&pepper, &id, domain::PAIR, &[c, m]));
+            let (secret_hash, pair_hash) = match secret {
+                CapturedSecret::None => (None, None),
+                CapturedSecret::Plaintext { password } => {
+                    (Some(h(&[password.as_bytes()])), pair(password.as_bytes()))
+                }
+                CapturedSecret::PlaintextBytes { password } => {
+                    (Some(h(&[password.as_slice()])), pair(password))
+                }
+                CapturedSecret::ChallengeResponse {
+                    scheme,
+                    challenge,
+                    response,
+                    ..
+                } => {
+                    let scheme = clip(scheme, lim.max_label_bytes);
+                    (Some(h(&[scheme.as_bytes(), challenge, response])), None)
+                }
+                CapturedSecret::Hash { scheme, value } => {
+                    let scheme = clip(scheme, lim.max_label_bytes);
+                    (Some(h(&[scheme.as_bytes(), value.as_bytes()])), None)
+                }
+                CapturedSecret::PublicKey { blob, .. } => (Some(h(&[b"publickey", blob])), None),
+            };
+            out.push(AltHashes {
+                pepper_id: id.clone(),
+                user_hash: canonical.map(|c| keyed_hash(&pepper, &id, domain::USER, &[c])),
+                secret_hash,
+                pair_hash,
+            });
+        }
+        out
     }
 
     /// The key provider.
@@ -308,6 +427,12 @@ impl Protector {
                 }
             }
         };
+        let alt_hashes = self.alt_hashes(
+            &secret.0,
+            canonical.as_deref(),
+            &pepper_id,
+            obs.context.observed_at,
+        );
         drop(secret);
 
         let record = CredentialRecord {
@@ -324,6 +449,7 @@ impl Protector {
                 .map(|w| RawText::new(w.as_bytes(), lim.max_name_bytes)),
             user_hash,
             secret: protected,
+            alt_hashes,
         };
         tracing::debug!(
             record = %record.record_id,

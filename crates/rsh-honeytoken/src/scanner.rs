@@ -138,6 +138,7 @@ pub struct Scanner {
     limits: ScanLimits,
     groups: Arc<Vec<Group>>,
     classes: Option<Arc<Vec<KindClass>>>,
+    challenge_budget: usize,
 }
 
 impl fmt::Debug for Scanner {
@@ -154,6 +155,15 @@ impl fmt::Debug for Scanner {
 }
 
 type TripKey = (String, String, PlacementId, Option<DiscriminatorCode>);
+
+/// Whether two trips name the same carrier of the same token.
+fn same_token(a: &TokenTrip, b: &TokenTrip) -> bool {
+    a.kind == b.kind
+        && a.role == b.role
+        && a.placement == b.placement
+        && a.discriminator == b.discriminator
+        && a.field == b.field
+}
 
 fn key_of(t: &TokenTrip) -> TripKey {
     (t.kind.clone(), t.role.clone(), t.placement, t.discriminator)
@@ -200,6 +210,7 @@ impl Scanner {
             limits: ScanLimits::default(),
             groups: Arc::new(groups),
             classes: None,
+            challenge_budget: 4096,
         }
     }
 
@@ -260,32 +271,177 @@ impl Scanner {
     }
 
     /// Checks every field of a captured credential (user name, domain, workstation, secret).
+    ///
+    /// * Plaintext passwords and hash values are scanned like any text.
+    /// * **Public keys** (SSH `publickey` offers): the blob is scanned (an RSA honey key's
+    ///   modulus verifies by MAC), and its base64 form and fingerprint are matched against the
+    ///   active set (Ed25519 and P-256 honey keys list their public blob there).
+    /// * **Challenge–response** exchanges (`cram-md5`, `apop`, `ntlmv2`, `mysql_native_password`,
+    ///   `caching_sha2_password`, `postgres-md5`): the response is recomputed from every
+    ///   candidate honey password — the active set's password values, and passwords re-sealed
+    ///   from a honey user name of the same kind found in this credential — at most
+    ///   [`Scanner::with_challenge_budget`] candidates. A match is reported with the
+    ///   [`Transformation::ChallengeResponse`] transformation.
     pub fn check_credential(&self, cred: &CapturedCredential) -> Vec<TokenTrip> {
-        let mut fields: Vec<(&str, &[u8])> = Vec::new();
+        let mut fields: Vec<(&str, Cow<'_, [u8]>)> = Vec::new();
         if let Some(u) = &cred.username {
-            fields.push(("username", u.as_bytes()));
+            fields.push(("username", Cow::Borrowed(u.as_bytes())));
         }
         if let Some(d) = &cred.domain {
-            fields.push(("domain", d.as_bytes()));
+            fields.push(("domain", Cow::Borrowed(d.as_bytes())));
         }
         if let Some(w) = &cred.workstation {
-            fields.push(("workstation", w.as_bytes()));
+            fields.push(("workstation", Cow::Borrowed(w.as_bytes())));
         }
         match &cred.secret {
             CapturedSecret::Plaintext { password } => {
-                fields.push(("password", password.as_bytes()))
+                fields.push(("password", Cow::Borrowed(password.as_bytes())))
             }
-            CapturedSecret::PlaintextBytes { password } => fields.push(("password", password)),
-            CapturedSecret::Hash { value, .. } => fields.push(("hash", value.as_bytes())),
-            CapturedSecret::None
-            | CapturedSecret::ChallengeResponse { .. }
-            | CapturedSecret::PublicKey { .. } => {}
+            CapturedSecret::PlaintextBytes { password } => {
+                fields.push(("password", Cow::Borrowed(password)))
+            }
+            CapturedSecret::Hash { value, .. } => {
+                fields.push(("hash", Cow::Borrowed(value.as_bytes())))
+            }
+            CapturedSecret::PublicKey {
+                fingerprint_sha256,
+                blob,
+                ..
+            } => {
+                use base64::Engine as _;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(blob);
+                fields.push(("public_key", Cow::Borrowed(blob)));
+                fields.push(("public_key", Cow::Owned(b64.into_bytes())));
+                fields.push(("public_key", Cow::Borrowed(fingerprint_sha256.as_bytes())));
+            }
+            CapturedSecret::None | CapturedSecret::ChallengeResponse { .. } => {}
         }
-        let mut out = Vec::new();
+        let mut out: Vec<TokenTrip> = Vec::new();
         for (name, bytes) in fields {
-            for mut t in self.scan(bytes).trips {
+            for mut t in self.scan(&bytes).trips {
                 t.field = Some(name.to_owned());
-                out.push(t);
+                if !out.iter().any(|o| same_token(o, &t)) {
+                    out.push(t);
+                }
+            }
+        }
+        if let CapturedSecret::ChallengeResponse {
+            scheme,
+            challenge,
+            response,
+            ..
+        } = &cred.secret
+        {
+            let proven = self.check_challenge(cred, scheme, challenge, response, &out);
+            out.extend(proven);
+        }
+        out
+    }
+
+    /// Sets how many candidate passwords [`Scanner::check_credential`] tries against one
+    /// challenge–response exchange (default 4096).
+    pub fn with_challenge_budget(mut self, candidates: usize) -> Self {
+        self.challenge_budget = candidates;
+        self
+    }
+
+    fn check_challenge(
+        &self,
+        cred: &CapturedCredential,
+        scheme: &str,
+        challenge: &[u8],
+        response: &[u8],
+        seen: &[TokenTrip],
+    ) -> Vec<TokenTrip> {
+        let mut out = Vec::new();
+        if !crate::challenge::supported(scheme) || response.len() > 64 * 1024 {
+            return out;
+        }
+        let mut budget = self.challenge_budget;
+        let now = unix_seconds(self.env.as_ref());
+        // Passwords re-sealed from MAC trips on the identity fields.
+        if let Some(engine) = &self.engine {
+            for trip in seen.iter().filter(|t| t.method == DetectionMethod::Mac) {
+                for (role, password) in engine.reseal_siblings(trip) {
+                    if budget == 0 {
+                        return out;
+                    }
+                    budget -= 1;
+                    if !crate::challenge::verify(scheme, &password, cred, challenge, response) {
+                        continue;
+                    }
+                    if let Some(mut t) =
+                        self.verify_candidate(&trip.kind, &role, password.as_bytes())
+                    {
+                        t.transformations = vec![Transformation::ChallengeResponse];
+                        t.field = Some("response".to_owned());
+                        t.location = Location {
+                            offset: 0,
+                            length: response.len() as u64,
+                            exact: false,
+                        };
+                        t.context = format!("«redacted {}/{}» via {scheme}", t.kind, t.role);
+                        if !out.iter().any(|o| same_token(o, &t)) {
+                            out.push(t);
+                        }
+                    }
+                }
+            }
+        }
+        // Passwords named by the active set.
+        if let Some(active) = &self.active {
+            for rec in active.records() {
+                if !self.class_allowed(rec.class) {
+                    continue;
+                }
+                if rec.expires_at.is_some_and(|e| e <= now) {
+                    continue;
+                }
+                for v in &rec.exact_values {
+                    let is_password = match v.role.as_deref() {
+                        Some(r) => r == "password" || rec.class == KindClass::Password,
+                        None => rec.class == KindClass::Password,
+                    };
+                    if !is_password {
+                        continue;
+                    }
+                    if budget == 0 {
+                        return out;
+                    }
+                    budget -= 1;
+                    if !crate::challenge::verify(scheme, &v.value, cred, challenge, response) {
+                        continue;
+                    }
+                    let part = v
+                        .role
+                        .as_ref()
+                        .and_then(|r| rec.parts.iter().find(|p| &p.role == r))
+                        .or_else(|| rec.parts.first());
+                    let t = TokenTrip {
+                        kind: rec.kind.clone(),
+                        class: rec.class,
+                        role: v.role.clone().unwrap_or_else(|| "value".to_owned()),
+                        placement: rec.placement,
+                        discriminator: part.and_then(|p| p.discriminator),
+                        key_id: Some(rec.key_id),
+                        key_standing: None,
+                        tier: part.map(|p| p.tier),
+                        issued_week: Some(rec.issued_week),
+                        location: Location {
+                            offset: 0,
+                            length: response.len() as u64,
+                            exact: false,
+                        },
+                        transformations: vec![Transformation::ChallengeResponse],
+                        context: format!("«redacted {}» via {scheme}", rec.kind),
+                        method: DetectionMethod::ActiveSet,
+                        token_id: Some(rec.token_id.clone()),
+                        field: Some("response".to_owned()),
+                    };
+                    if !out.iter().any(|o| same_token(o, &t)) {
+                        out.push(t);
+                    }
+                }
             }
         }
         out

@@ -197,6 +197,39 @@ pub trait TokenKind: Send + Sync + fmt::Debug {
     /// Finds integer-carrier candidates in a byte layer. Must be bounded in time and memory
     /// and never panic on hostile input.
     fn extract(&self, _layer: &[u8], _out: &mut Vec<Extracted>) {}
+    /// The asymmetric key pair the decoy application needs to accept this kind's tokens (an
+    /// RS*/ES* JWT signing key), derived from `secret(label, len)` — the per-kind secret of one
+    /// platform key. `None` for kinds without one.
+    fn decoy_key_pair(
+        &self,
+        _secret: &dyn Fn(&str, usize) -> Vec<u8>,
+    ) -> Option<Result<DecoyKeyPair>> {
+        None
+    }
+}
+
+/// An asymmetric key pair a decoy application is configured with (see
+/// [`TokenKind::decoy_key_pair`]). Treat `private_pem` as a secret.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DecoyKeyPair {
+    /// JOSE algorithm name (`RS256`, `ES256`…).
+    pub algorithm: String,
+    /// PKCS#8 private key, PEM.
+    pub private_pem: String,
+    /// `SubjectPublicKeyInfo`, PEM.
+    pub public_pem: String,
+    /// Public key as a JWK (RFC 7517), without `kid`.
+    pub jwk: serde_json::Value,
+}
+
+impl fmt::Debug for DecoyKeyPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecoyKeyPair")
+            .field("algorithm", &self.algorithm)
+            .field("private_pem", &"<redacted>")
+            .field("public_pem", &self.public_pem)
+            .finish()
+    }
 }
 
 /// Validates an identifier (kind id, role): 1..=128 printable ASCII bytes.

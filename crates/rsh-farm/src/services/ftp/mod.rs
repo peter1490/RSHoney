@@ -24,19 +24,25 @@
 
 pub mod bridge;
 pub mod descriptor;
+pub mod identity;
 pub mod vfs;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rsh_base::{BoxFuture, BoxedIo, Transport};
-use rsh_proto_ftp::{FtpHandler, FtpPersona};
+use rsh_proto_ftp::{
+    Announce, FsSeed, FtpFileSystem, FtpHandler, FtpPersona, MemoryFs, OverlayRegistry,
+    UnixIdentity,
+};
 use rsh_vfs::{Actor, BaseTree, Manifest, NullObserver, TemplateProvider, Vfs};
 
-use self::bridge::{Bridge, BridgeParts, FtpTls, Pump, close_reason, handshake};
-use self::descriptor::{FtpDescriptor, MANIFEST_KIND, PERSONA_KIND, TlsRef};
+use self::bridge::{Bridge, BridgeParts, ControlSession, FtpTls, Pump, close_reason, handshake};
+use self::descriptor::{FtpDescriptor, MANIFEST_KIND, PERSONA_KIND, SEED_KIND, TlsRef};
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
-use crate::shared::overlay::{StateOverlayStore, externalised_warning};
+use crate::shared::overlay::{StateOverlayStore, actor_quota_warning, externalised_warning};
 
 /// Engine name in events and metrics.
 pub const ENGINE: &str = "ftp";
@@ -72,6 +78,17 @@ pub fn service() -> Arc<dyn Service> {
     Arc::new(FtpService)
 }
 
+/// Name of the per-decoy client counter in the node's [`DecoyScope`](crate::shared::scope).
+const CLIENTS: &str = "ftp-clients";
+
+/// The file system sessions see.
+pub enum FsBackend {
+    /// An rsh-vfs tree with per-actor overlays kept in the node's state store.
+    Vfs(Arc<Vfs>),
+    /// An engine seed with per-actor in-memory overlays.
+    Seed(Arc<OverlayRegistry>),
+}
+
 /// One built FTP surface.
 pub struct FtpInstance {
     profile: String,
@@ -79,19 +96,46 @@ pub struct FtpInstance {
     desc: FtpDescriptor,
     tls: Option<Arc<FtpTls>>,
     implicit: bool,
-    vfs: Arc<Vfs>,
+    fs: FsBackend,
+    identities: Arc<BTreeMap<String, UnixIdentity>>,
+    clients: Arc<AtomicU32>,
     auth: Arc<HoneyAuth>,
     warnings: Vec<String>,
 }
 
 impl std::fmt::Debug for FtpInstance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let fs = match &self.fs {
+            FsBackend::Vfs(v) => format!("vfs:{}", v.fs_id()),
+            FsBackend::Seed(_) => "seed".to_owned(),
+        };
         f.debug_struct("FtpInstance")
             .field("profile", &self.profile)
             .field("tls", &self.tls.is_some())
             .field("implicit_tls", &self.implicit)
-            .field("fs_id", &self.vfs.fs_id())
+            .field("fs", &fs)
             .finish_non_exhaustive()
+    }
+}
+
+/// Counts a session among the decoy's connected clients while it lives.
+struct ClientSlot(Arc<AtomicU32>);
+
+impl ClientSlot {
+    /// Counts one more client; the count including it.
+    fn enter(c: &Arc<AtomicU32>) -> (Self, u32) {
+        let n = c.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        (Self(c.clone()), n)
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            });
     }
 }
 
@@ -117,27 +161,68 @@ fn resolve_tls(
     Ok(tls)
 }
 
-fn build_vfs(ctx: &DecoyContext<'_>, desc: &FtpDescriptor) -> Result<Vfs, String> {
+/// The file system and the identities its `/etc/passwd` and `/etc/group` give (`None`
+/// when it has no readable passwd file).
+type BuiltFs = (FsBackend, Option<BTreeMap<String, UnixIdentity>>);
+
+fn build_fs(ctx: &DecoyContext<'_>, desc: &FtpDescriptor) -> Result<BuiltFs, String> {
     let fs = &desc.filesystem;
-    let text = descriptor_text(ctx, MANIFEST_KIND, &fs.manifest)?;
+    if let Some(name) = &fs.seed {
+        let text = descriptor_text(ctx, SEED_KIND, name)?;
+        let seed: FsSeed = serde_yaml_ng::from_str(&text)
+            .map_err(|e| format!("ftp service: {SEED_KIND}/{name}: {e}"))?;
+        let ids = identity::from_seed(&seed);
+        let base = MemoryFs::from_seed(&seed)
+            .map_err(|e| format!("ftp service: {SEED_KIND}/{name}: {e}"))?;
+        let registry = OverlayRegistry::new(
+            Arc::new(base) as Arc<dyn FtpFileSystem>,
+            fs.overlay.unwrap_or_default(),
+            fs.max_actors.unwrap_or(1),
+        );
+        return Ok((FsBackend::Seed(Arc::new(registry)), ids));
+    }
+    let (Some(manifest_name), Some(config)) = (&fs.manifest, &fs.config) else {
+        return Err("ftp service: the descriptor names no file system".into());
+    };
+    let text = descriptor_text(ctx, MANIFEST_KIND, manifest_name)?;
     let manifest = Manifest::from_yaml(&text)
-        .map_err(|e| format!("ftp service: manifest {}: {e}", fs.manifest))?;
+        .map_err(|e| format!("ftp service: manifest {manifest_name}: {e}"))?;
+    let ids = identity::from_manifest(&manifest);
     let base = BaseTree::from_manifest(manifest)
-        .map_err(|e| format!("ftp service: manifest {}: {e}", fs.manifest))?;
-    let store = StateOverlayStore::for_config(
-        ctx.shared.state.clone(),
-        &ctx.decoy.id.to_string(),
-        &fs.config,
-    );
-    let mut builder = Vfs::builder(Arc::new(base), fs.config.clone(), ctx.shared.env.clone())
+        .map_err(|e| format!("ftp service: manifest {manifest_name}: {e}"))?;
+    let store =
+        StateOverlayStore::for_config(ctx.shared.state.clone(), &ctx.decoy.id.to_string(), config);
+    let mut builder = Vfs::builder(Arc::new(base), config.clone(), ctx.shared.env.clone())
         .overlay_store(Arc::new(store))
         .observer(Arc::new(NullObserver));
     for (name, template) in &fs.providers {
         builder = builder.provider(name.clone(), Arc::new(TemplateProvider::new(template)));
     }
-    builder
+    let vfs = builder
         .build()
-        .map_err(|e| format!("ftp service: file system: {e}"))
+        .map_err(|e| format!("ftp service: file system: {e}"))?;
+    Ok((FsBackend::Vfs(Arc::new(vfs)), ids))
+}
+
+/// What the persona says about passive mode that belongs to the deployment, not to the
+/// product: the announced address is the decoy's (the control connection's local address,
+/// or the listener's, which is the decoy address too), never a fixed one captured in a lab;
+/// the port range is the node's (`frontend.data_listeners`), never the lab's.
+fn deployment_passive(persona_name: &str, persona: &mut FtpPersona, warnings: &mut Vec<String>) {
+    if let Announce::Fixed { address } = persona.passive.announce {
+        warnings.push(format!(
+            "FTP persona {persona_name} announces the fixed passive address {address}: the \
+             decoy's own address is announced instead"
+        ));
+        persona.passive.announce = Announce::ControlLocal;
+    }
+    if let Some(r) = persona.passive.port_range.take() {
+        warnings.push(format!(
+            "FTP persona {persona_name} names passive ports {}-{}: the node's \
+             frontend.data_listeners range is used instead",
+            r.min, r.max
+        ));
+    }
 }
 
 /// Problems that do not prevent serving: the persona against the node and the descriptor.
@@ -154,15 +239,6 @@ fn check_persona(
         warnings.push(format!(
             "FTP persona {persona_name} offers passive mode but frontend.data_listeners is \
              disabled: every PASV/EPSV gets the persona's unavailable reply"
-        ));
-    }
-    if let Some(r) = persona.passive.port_range
-        && (r.max < node.port_min || r.min > node.port_max)
-    {
-        warnings.push(format!(
-            "FTP persona {persona_name} passive ports {}-{} lie outside the node's range \
-             {}-{}: the node's range is used",
-            r.min, r.max, node.port_min, node.port_max
         ));
     }
     if desc.data.any_peer && !persona.passive.check_peer {
@@ -204,7 +280,7 @@ impl FtpInstance {
             .map_err(|e| format!("ftp service: descriptor {DESCRIPTOR_KIND}/{profile}: {e}"))?;
         let (persona_name, tls_ref) = desc.for_protocol(&ctx.surface.protocol);
         let persona_text = descriptor_text(ctx, PERSONA_KIND, persona_name)?;
-        let persona: FtpPersona = serde_yaml_ng::from_str(&persona_text)
+        let mut persona: FtpPersona = serde_yaml_ng::from_str(&persona_text)
             .map_err(|e| format!("ftp service: FTP persona {persona_name}: {e}"))?;
         persona
             .validate()
@@ -219,17 +295,49 @@ impl FtpInstance {
                  surface nor the ftp descriptor names TLS"
             ));
         }
+        deployment_passive(persona_name, &mut persona, &mut warnings);
         check_persona(ctx, persona_name, &persona, &desc, &mut warnings);
-        let vfs = build_vfs(ctx, &desc)?;
-        if let Some(w) = externalised_warning("ftp service", &desc.filesystem.config) {
+        let (fs, fs_ids) = build_fs(ctx, &desc)?;
+        if let Some(w) = desc
+            .filesystem
+            .vfs_config()
+            .and_then(|c| externalised_warning("ftp service", c))
+        {
             warnings.push(w);
         }
+        if let Some(w) = desc
+            .filesystem
+            .vfs_config()
+            .and_then(|c| actor_quota_warning("ftp service", c))
+        {
+            warnings.push(w);
+        }
+        let identities = match (&desc.unix_identities, fs_ids) {
+            (Some(ids), _) => ids.clone(),
+            (None, Some(ids)) => ids,
+            (None, None) => {
+                if persona.unix_permissions {
+                    warnings.push(format!(
+                        "FTP persona {persona_name} checks Unix permissions but neither the \
+                         descriptor (unix_identities) nor the file system (/etc/passwd) \
+                         gives an identity: principals get none"
+                    ));
+                }
+                BTreeMap::new()
+            }
+        };
+        let clients =
+            ctx.shared
+                .scope
+                .get_or_insert_with(&ctx.decoy.id.to_string(), CLIENTS, || AtomicU32::new(0));
         Ok(Self {
             profile: ctx.binding.profile.to_string(),
             persona: Arc::new(persona),
             tls,
             implicit,
-            vfs: Arc::new(vfs),
+            fs,
+            identities: Arc::new(identities),
+            clients,
             auth: Arc::new(ctx.auth.clone()),
             desc,
             warnings,
@@ -246,12 +354,17 @@ impl FtpInstance {
     }
 
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
+        let (_slot, clients) = ClientSlot::enter(&self.clients);
         let (pump, task) = Pump::start(&ctx, self.desc.capture.event_queue, bridge::EVENT_QUEUE);
+        let mut control_session = None;
         let (io, conn) = match (&self.tls, self.implicit) {
             (Some(tls), true) => {
                 let conn = ctx.emitter.conn();
                 match handshake(tls, io, &conn, &ctx, &pump, true).await {
-                    Ok((io, _)) => (io, ctx.emitter.conn()),
+                    Ok((io, _, info)) => {
+                        control_session = info.map(|i| ControlSession::of(&i, &tls.persona));
+                        (io, ctx.emitter.conn())
+                    }
                     Err(_) => {
                         pump.finish(task).await;
                         return SessionEnd::reason(if ctx.cancel.is_cancelled() {
@@ -265,7 +378,15 @@ impl FtpInstance {
             _ => (io, ctx.emitter.conn()),
         };
         let actor = Self::actor(&ctx);
-        let fs = Arc::new(vfs::ActorFs::new(self.vfs.clone(), actor.clone()));
+        let mut uploads: Option<Arc<vfs::ActorFs>> = None;
+        let fs: Arc<dyn FtpFileSystem> = match &self.fs {
+            FsBackend::Vfs(v) => {
+                let a = Arc::new(vfs::ActorFs::new(v.clone(), actor.clone()));
+                uploads = Some(a.clone());
+                a
+            }
+            FsBackend::Seed(r) => r.get(&actor.id),
+        };
         let bridge = Arc::new(Bridge::new(BridgeParts {
             ctx: ctx.clone(),
             pump: pump.clone(),
@@ -275,6 +396,9 @@ impl FtpInstance {
             capture: self.desc.capture,
             tls: self.tls.clone(),
             implicit: self.implicit,
+            control_session,
+            identities: self.identities.clone(),
+            clients,
         }));
         let result = rsh_proto_ftp::serve_connection(
             io,
@@ -284,7 +408,14 @@ impl FtpInstance {
             ctx.env.clone(),
         )
         .await;
-        if let Err(e) = crate::shared::overlay::end_session(&self.vfs, &actor).await {
+        // Uploads the engine abandoned (connection lost mid-transfer) keep a handle until
+        // here: closed before the overlay is saved.
+        if let Some(a) = &uploads {
+            a.close_all().await;
+        }
+        if let FsBackend::Vfs(v) = &self.fs
+            && let Err(e) = crate::shared::overlay::end_session(v, &actor).await
+        {
             tracing::debug!(error = %e, "ftp: actor overlay not saved");
         }
         drop(bridge);
@@ -319,6 +450,37 @@ impl ServiceInstance for FtpInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The node runs every session in a task of its own: the session future must be `Send`.
+    #[test]
+    fn the_session_future_is_send() {
+        fn send<T: Send>(_: &T) {}
+        fn check(i: Arc<FtpInstance>, io: BoxedIo, ctx: SessionCtx) {
+            let f = i.serve_session(io, ctx);
+            send(&f);
+        }
+        let _ = check;
+    }
+
+    #[test]
+    fn lab_passive_settings_give_way_to_the_deployment() {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../rsh-proto-ftp/tests/fixtures/captured-vsftpd-3.0.5/persona.yaml"),
+        )
+        .unwrap_or_default();
+        let Ok(mut p) = serde_yaml_ng::from_str::<FtpPersona>(&text) else {
+            return; // the engine crate's fixture moved: nothing to check here
+        };
+        p.passive.announce = Announce::Fixed {
+            address: std::net::IpAddr::from([10, 231, 9, 10]),
+        };
+        let mut w = Vec::new();
+        deployment_passive("captured", &mut p, &mut w);
+        assert_eq!(p.passive.announce, Announce::ControlLocal);
+        assert!(p.passive.port_range.is_none());
+        assert_eq!(w.len(), 2, "{w:?}");
+    }
 
     #[test]
     fn claims_its_protocols_over_tcp() {

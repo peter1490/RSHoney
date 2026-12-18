@@ -3,19 +3,27 @@
 //! Sensor state changes (up, down, roamed, revoked, heartbeat), authorisation decisions,
 //! address conflicts and decoy addresses starting and stopping are [`TunnelEvent`]s: logged as
 //! JSON (target `rsh_farm::tunnel`), kept in a bounded ring ([`EventLog`]) for status and
-//! tests, and counted. Every drop and guard decision of the tunnel is a counter of
+//! tests, counted, and published on the bus as dataset `rshoney.tunnel` ([`to_event`]) once
+//! the node sets a sink. Every drop and guard decision of the tunnel is a counter of
 //! [`TunnelMetrics`], rendered with the node's metrics as `rsh_farm_tunnel_*`.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
+use rsh_base::Env;
+use rsh_core::Timestamp;
+use rsh_core::event::{
+    Event, Payload, SensorHeartbeat, TunnelAction, TunnelActivity, TunnelDetail,
+};
 use rsh_edge::heartbeat::Heartbeat;
 use rsh_netstack::NetEvent;
 use rsh_netstack::events::LimitKind;
 use serde::Serialize;
+use tokio::sync::mpsc;
 
 /// Where a sensor's authorisation came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -116,6 +124,15 @@ pub enum TunnelEvent {
         /// Why.
         reason: String,
     },
+    /// The hub was restarted in place: every sensor's session ends and is handshaken again.
+    /// No longer emitted by this node (a revoked key authorised again is reinstated on the
+    /// running hub); kept for readers of earlier events.
+    HubRestarted {
+        /// Why.
+        reason: String,
+        /// Sensors authorised on the new hub.
+        sensors: usize,
+    },
 }
 
 impl TunnelEvent {
@@ -133,7 +150,27 @@ impl TunnelEvent {
             TunnelEvent::AddressNotOwned { .. } => "address_not_owned",
             TunnelEvent::HostStarted { .. } => "host_started",
             TunnelEvent::HostStopped { .. } => "host_stopped",
+            TunnelEvent::HubRestarted { .. } => "hub_restarted",
         }
+    }
+}
+
+/// Where tunnel events go on the bus (`rshoney.tunnel`, [`TunnelFrontend::publish_events`]).
+///
+/// [`TunnelFrontend::publish_events`]: super::TunnelFrontend::publish_events
+#[derive(Clone)]
+pub struct BusOut {
+    /// Queue to the publishing task.
+    pub tx: mpsc::Sender<Event>,
+    /// Farm node name (`rshoney.tunnel.farm_node`).
+    pub node: String,
+    /// Clock and randomness (timestamps, event ids).
+    pub env: Arc<dyn Env>,
+}
+
+impl std::fmt::Debug for BusOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BusOut").field("node", &self.node).finish()
     }
 }
 
@@ -143,6 +180,136 @@ pub struct EventLog {
     cap: usize,
     items: Mutex<VecDeque<TunnelEvent>>,
     dropped: AtomicU64,
+    bus: RwLock<Option<BusOut>>,
+}
+
+/// The bus form of a tunnel event (dataset `rshoney.tunnel`).
+pub fn to_event(e: &TunnelEvent, node: &str, env: &dyn Env) -> Event {
+    let mut d = TunnelDetail {
+        farm_node: Some(node.to_owned()),
+        ..TunnelDetail::default()
+    };
+    let sensor = match e {
+        TunnelEvent::SensorAuthorised {
+            sensor,
+            addresses,
+            origin,
+        } => {
+            d.action = Some(TunnelAction::SensorAuthorised);
+            d.addresses = Some(u64::try_from(*addresses).unwrap_or(u64::MAX));
+            d.origin = Some(
+                match origin {
+                    SensorOrigin::DesiredState => "desired_state",
+                    SensorOrigin::Config => "config",
+                }
+                .to_owned(),
+            );
+            Some(sensor)
+        }
+        TunnelEvent::SensorRefused { sensor, reason } => {
+            d.action = Some(TunnelAction::SensorRefused);
+            d.reason = Some(reason.clone());
+            Some(sensor)
+        }
+        TunnelEvent::SensorUp { sensor, endpoint } => {
+            d.action = Some(TunnelAction::SensorUp);
+            d.endpoint = Some(endpoint.to_string());
+            Some(sensor)
+        }
+        TunnelEvent::SensorDown { sensor } => {
+            d.action = Some(TunnelAction::SensorDown);
+            Some(sensor)
+        }
+        TunnelEvent::SensorRoamed { sensor, from, to } => {
+            d.action = Some(TunnelAction::SensorRoamed);
+            d.previous_endpoint = Some(from.to_string());
+            d.endpoint = Some(to.to_string());
+            Some(sensor)
+        }
+        TunnelEvent::SensorRevoked { sensor, reason } => {
+            d.action = Some(TunnelAction::SensorRevoked);
+            d.reason.clone_from(reason);
+            Some(sensor)
+        }
+        TunnelEvent::Heartbeat { sensor, heartbeat } => {
+            d.action = Some(TunnelAction::Heartbeat);
+            d.heartbeat = Some(heartbeat_section(heartbeat));
+            Some(sensor)
+        }
+        TunnelEvent::AddressConflict { address, sensors } => {
+            d.action = Some(TunnelAction::AddressConflict);
+            d.address = Some(*address);
+            d.sensors = Some(sensors.clone());
+            None
+        }
+        TunnelEvent::AddressNotOwned { sensor, address } => {
+            d.action = Some(TunnelAction::AddressNotOwned);
+            d.address = Some(*address);
+            Some(sensor)
+        }
+        TunnelEvent::HostStarted {
+            address,
+            persona,
+            tcp,
+            udp,
+        } => {
+            d.action = Some(TunnelAction::HostStarted);
+            d.address = Some(*address);
+            d.persona = Some(persona.clone());
+            d.tcp_ports = Some(tcp.clone());
+            d.udp_ports = Some(udp.clone());
+            None
+        }
+        TunnelEvent::HostStopped { address, reason } => {
+            d.action = Some(TunnelAction::HostStopped);
+            d.address = Some(*address);
+            d.reason = Some(reason.clone());
+            None
+        }
+        // How many sensors the new hub carries travels in `extra` (the core schema counts
+        // addresses, not sensors).
+        TunnelEvent::HubRestarted { reason, sensors } => {
+            d.action = Some(TunnelAction::HubRestarted);
+            d.reason = Some(reason.clone());
+            d.extra.insert(
+                "hub_restarted".into(),
+                serde_json::json!({ "sensors": sensors }),
+            );
+            None
+        }
+    };
+    let mut ev = Event::from_payload(
+        Timestamp::now(env),
+        Payload::Tunnel(TunnelActivity {
+            sensor_id: sensor.cloned(),
+            detail: d,
+        }),
+    );
+    ev.event.id = Some(crate::events::event_id(env));
+    ev
+}
+
+fn heartbeat_section(h: &Heartbeat) -> SensorHeartbeat {
+    let state = serde_json::to_value(&h.tunnel)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned));
+    let drops: std::collections::BTreeMap<String, u64> = serde_json::to_value(&h.drops)
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    SensorHeartbeat {
+        version: Some(h.v),
+        sequence: Some(h.seq),
+        clock_unix_ms: Some(h.clock_unix_ms),
+        uptime_ms: Some(h.uptime_ms),
+        tunnel_state: state,
+        captured: Some(h.captured),
+        forwarded: Some(h.forwarded),
+        injected: Some(h.injected),
+        drops: Some(drops),
+        queue_depth: Some(u64::from(h.queue_depth)),
+        ..SensorHeartbeat::default()
+    }
 }
 
 impl EventLog {
@@ -152,12 +319,25 @@ impl EventLog {
             cap: cap.max(1),
             items: Mutex::new(VecDeque::new()),
             dropped: AtomicU64::new(0),
+            bus: RwLock::new(None),
         }
     }
 
-    /// Records, logs and counts `e`.
+    /// Publishes every later event on the bus too.
+    pub fn set_bus(&self, out: BusOut) {
+        *self.bus.write() = Some(out);
+    }
+
+    /// Records, logs and counts `e` (and queues it for the bus when one is set: never
+    /// waits, a full queue is counted).
     pub fn push(&self, e: TunnelEvent, metrics: &TunnelMetrics) {
         metrics.count_event(&e);
+        if let Some(out) = self.bus.read().as_ref() {
+            let ev = to_event(&e, &out.node, out.env.as_ref());
+            if out.tx.try_send(ev).is_err() {
+                TunnelMetrics::inc(&metrics.events_unpublished);
+            }
+        }
         let json = serde_json::to_string(&e).unwrap_or_default();
         if matches!(e, TunnelEvent::Heartbeat { .. }) {
             // Periodic: kept and counted, logged only at debug.
@@ -214,7 +394,7 @@ tunnel_counters! {
     dropped_not_owned: "Inner packets for an address the carrying sensor does not own.",
     dropped_conflict: "Inner packets for an address two sensors claim.",
     dropped_martian: "Inner packets from a source that can never be answered.",
-    dropped_no_host: "Inner packets for an address with no stack (not served or IPv6).",
+    dropped_no_host: "Inner packets for an address with no stack (not served).",
     dropped_flow_table_full: "Inner packets refused because the reflection guard was full.",
     dropped_stack_queue: "Inner packets dropped because the address's stack queue was full.",
     packets_out: "Packets sent to sensors.",
@@ -240,7 +420,7 @@ tunnel_counters! {
     limit_other: "Other stack limits reached.",
     hosts_started: "Decoy address stacks started.",
     hosts_stopped: "Decoy address stacks stopped.",
-    host_failures: "Decoy addresses that could not be served (persona, IPv6, limits).",
+    host_failures: "Decoy addresses or ports that could not be served (persona, limits, listen errors).",
     sensors_authorised: "Sensor keys authorised on the hub.",
     sensors_refused: "Sensor keys the hub refused.",
     sensors_revoked: "Sensors cut.",
@@ -250,6 +430,11 @@ tunnel_counters! {
     heartbeats: "Sensor heartbeats.",
     address_conflicts: "Decoy addresses claimed by two sensors.",
     data_listeners_opened: "Data listeners opened on tunnel addresses.",
+    hub_restarts: "Hub restarts in place (a revoked key authorised again).",
+    events_published: "Tunnel events handed to the bus.",
+    events_unpublished: "Tunnel events not published (bus queue full, or the sink refused them).",
+    client_syns_kept: "Client SYNs kept for the connection-open event of their session.",
+    client_syns_evicted: "Client SYNs forgotten before their connection reached the node.",
 }
 
 impl TunnelMetrics {
@@ -270,6 +455,7 @@ impl TunnelMetrics {
             TunnelEvent::AddressConflict { .. } => &self.address_conflicts,
             TunnelEvent::HostStarted { .. } => &self.hosts_started,
             TunnelEvent::HostStopped { .. } => &self.hosts_stopped,
+            TunnelEvent::HubRestarted { .. } => &self.hub_restarts,
             TunnelEvent::AddressNotOwned { .. } => return,
         };
         Self::inc(c);

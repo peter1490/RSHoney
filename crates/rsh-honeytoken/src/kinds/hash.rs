@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::alphabet::BCRYPT;
-use base64::engine::general_purpose::{GeneralPurpose, NO_PAD, STANDARD};
+use base64::engine::general_purpose::{GeneralPurpose, NO_PAD, STANDARD, STANDARD_NO_PAD};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::envelope::Tier;
 use crate::error::{HoneytokenError, Result};
@@ -47,6 +48,52 @@ fn default_pbkdf2_salt() -> usize {
     22
 }
 
+fn default_salt_bytes() -> usize {
+    16
+}
+
+fn default_yescrypt_n_log2() -> u32 {
+    12
+}
+
+fn default_yescrypt_r() -> u32 {
+    32
+}
+
+fn default_one() -> u32 {
+    1
+}
+
+fn default_argon2_output() -> usize {
+    32
+}
+
+/// Argon2 variant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Argon2Variant {
+    /// `$argon2id$`
+    #[default]
+    Argon2id,
+    /// `$argon2i$`
+    Argon2i,
+    /// `$argon2d$`
+    Argon2d,
+}
+
+impl Argon2Variant {
+    fn prefix(self) -> &'static str {
+        match self {
+            Argon2Variant::Argon2id => "$argon2id$",
+            Argon2Variant::Argon2i => "$argon2i$",
+            Argon2Variant::Argon2d => "$argon2d$",
+        }
+    }
+}
+
+/// Largest memory a hash computation may use when minting (bytes).
+const MAX_HASH_MEMORY: u64 = 256 * 1024 * 1024;
+
 /// Hash scheme and parameters (the persona's choice; nothing here is a product default).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "scheme", rename_all = "snake_case")]
@@ -60,8 +107,52 @@ pub enum HashScheme {
         #[serde(default = "default_sha_salt")]
         salt_len: usize,
     },
+    /// `$5$[rounds=N$]salt$hash`; salt of `salt_len` (1..=16) crypt64 characters.
+    Sha256Crypt {
+        /// Explicit rounds (written out); absent means 5000, not written.
+        #[serde(default)]
+        rounds: Option<u32>,
+        /// Salt length.
+        #[serde(default = "default_sha_salt")]
+        salt_len: usize,
+    },
     /// `$1$salt$hash`; 8-character crypt64 salt.
     Md5Crypt,
+    /// libxcrypt yescrypt `$y$<params>$salt$hash` (native read-write mode); the salt is
+    /// `salt_bytes` bytes in yescrypt's little-endian crypt64 encoding.
+    Yescrypt {
+        /// log2 of N (default 12, libxcrypt's default `j9T`).
+        #[serde(default = "default_yescrypt_n_log2")]
+        n_log2: u32,
+        /// Block size r (default 32).
+        #[serde(default = "default_yescrypt_r")]
+        r: u32,
+        /// Parallelism p (default 1).
+        #[serde(default = "default_one")]
+        p: u32,
+        /// Salt length in bytes (default 16, as libxcrypt generates).
+        #[serde(default = "default_salt_bytes")]
+        salt_bytes: usize,
+    },
+    /// PHC-format Argon2 `$argon2id$v=19$m=M,t=T,p=P$salt$hash`, unpadded base64.
+    Argon2 {
+        /// Variant.
+        #[serde(default)]
+        variant: Argon2Variant,
+        /// Memory cost in KiB.
+        m_cost: u32,
+        /// Iterations.
+        t_cost: u32,
+        /// Lanes.
+        #[serde(default = "default_one")]
+        p_cost: u32,
+        /// Salt length in bytes (default 16).
+        #[serde(default = "default_salt_bytes")]
+        salt_bytes: usize,
+        /// Hash length in bytes (default 32).
+        #[serde(default = "default_argon2_output")]
+        output_len: usize,
+    },
     /// `$2b$NN$` + 22-character salt + 31-character hash.
     Bcrypt {
         /// Cost (4..=31).
@@ -143,10 +234,69 @@ impl PasswordHashKind {
                     Case::Sensitive,
                 )?)
             }
+            HashScheme::Sha256Crypt { salt_len, .. } => {
+                if !(1..=16).contains(salt_len) {
+                    return err("sha256_crypt salt length must be 1..=16");
+                }
+                Some(SecretFormat::build(
+                    vec![vec![chars(crypt64, *salt_len)]],
+                    Case::Sensitive,
+                )?)
+            }
             HashScheme::Md5Crypt => Some(SecretFormat::build(
                 vec![vec![chars(crypt64, 8)]],
                 Case::Sensitive,
             )?),
+            HashScheme::Yescrypt {
+                n_log2,
+                r,
+                p,
+                salt_bytes,
+            } => {
+                if !(1..=30).contains(n_log2) || *r == 0 || *p == 0 || *p > 16 {
+                    return err("yescrypt needs n_log2 in 1..=30, r ≥ 1 and p in 1..=16");
+                }
+                let memory = 128u64
+                    .saturating_mul(u64::from(*r))
+                    .saturating_mul(1u64 << *n_log2)
+                    .saturating_mul(u64::from(*p).max(1));
+                if memory > MAX_HASH_MEMORY {
+                    return err("yescrypt parameters need more than 256 MiB");
+                }
+                if yescrypt_params(*n_log2, *r, *p).is_none() {
+                    return err("yescrypt rejects these parameters");
+                }
+                if !(4..=64).contains(salt_bytes) {
+                    return err("yescrypt salt must be 4..=64 bytes");
+                }
+                Some(packed_salt_format(crypt64, *salt_bytes, LsbTail)?)
+            }
+            HashScheme::Argon2 {
+                m_cost,
+                t_cost,
+                p_cost,
+                salt_bytes,
+                output_len,
+                ..
+            } => {
+                if u64::from(*m_cost).saturating_mul(1024) > MAX_HASH_MEMORY {
+                    return err("argon2 memory cost above 256 MiB");
+                }
+                if !(1..=64).contains(t_cost) || !(1..=16).contains(p_cost) {
+                    return err("argon2 needs t_cost in 1..=64 and p_cost in 1..=16");
+                }
+                if *m_cost < 8u32.saturating_mul(*p_cost) {
+                    return err("argon2 memory cost must be at least 8 × p_cost KiB");
+                }
+                if !(8..=64).contains(salt_bytes) || !(16..=64).contains(output_len) {
+                    return err("argon2 salt must be 8..=64 bytes and output 16..=64 bytes");
+                }
+                Some(packed_salt_format(
+                    NamedAlphabet::Base64.chars(),
+                    *salt_bytes,
+                    MsbTail,
+                )?)
+            }
             HashScheme::Bcrypt { cost, .. } => {
                 if !(4..=31).contains(cost) {
                     return err("bcrypt cost must be 4..=31");
@@ -250,9 +400,16 @@ impl TokenKind for PasswordHashKind {
         let b64 = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=';
         let prefixes: &[&[u8]] = match self.spec.hash {
             HashScheme::Sha512Crypt { .. } => &[b"$6$"],
+            HashScheme::Sha256Crypt { .. } => &[b"$5$"],
             HashScheme::Md5Crypt => &[b"$1$"],
             HashScheme::Bcrypt { .. } => &[b"$2a$", b"$2b$", b"$2y$"],
             HashScheme::Pbkdf2Sha256 { .. } => &[b"pbkdf2_sha256$"],
+            HashScheme::Yescrypt { .. } => &[b"$y$"],
+            HashScheme::Argon2 { variant, .. } => match variant {
+                Argon2Variant::Argon2id => &[b"$argon2id$"],
+                Argon2Variant::Argon2i => &[b"$argon2i$"],
+                Argon2Variant::Argon2d => &[b"$argon2d$"],
+            },
             _ => return,
         };
         let mut found = 0usize;
@@ -266,7 +423,49 @@ impl TokenKind for PasswordHashKind {
                 let at = |i: usize| layer.get(i).copied();
                 let salt: (usize, usize);
                 match self.spec.hash {
-                    HashScheme::Sha512Crypt { .. } | HashScheme::Md5Crypt => {
+                    HashScheme::Yescrypt { .. } => {
+                        // Parameters, salt and hash are crypt64 fields separated by `$`.
+                        let n = span(layer, i, 48, |b| b != b'$' && crypt64(b));
+                        if n == 0 || at(i + n) != Some(b'$') {
+                            continue;
+                        }
+                        i += n + 1;
+                        let n = span(layer, i, 128, |b| b != b'$' && crypt64(b));
+                        if at(i + n) != Some(b'$') {
+                            continue;
+                        }
+                        salt = (i, i + n);
+                        i += n + 1;
+                        i += span(layer, i, 128, crypt64);
+                    }
+                    HashScheme::Argon2 { .. } => {
+                        let b64_np = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
+                        if layer.get(i..).is_some_and(|r| r.starts_with(b"v=")) {
+                            i += 2;
+                            i += span(layer, i, 10, |b| b.is_ascii_digit());
+                            if at(i) != Some(b'$') {
+                                continue;
+                            }
+                            i += 1;
+                        }
+                        let n = span(layer, i, 96, |b| {
+                            b.is_ascii_alphanumeric() || b == b'=' || b == b','
+                        });
+                        if n == 0 || at(i + n) != Some(b'$') {
+                            continue;
+                        }
+                        i += n + 1;
+                        let n = span(layer, i, 128, b64_np);
+                        if at(i + n) != Some(b'$') {
+                            continue;
+                        }
+                        salt = (i, i + n);
+                        i += n + 1;
+                        i += span(layer, i, 128, b64_np);
+                    }
+                    HashScheme::Sha512Crypt { .. }
+                    | HashScheme::Sha256Crypt { .. }
+                    | HashScheme::Md5Crypt => {
                         if layer.get(i..).is_some_and(|r| r.starts_with(b"rounds=")) {
                             i += 7;
                             i += span(layer, i, 10, |b| b.is_ascii_digit());
@@ -339,7 +538,49 @@ impl TokenKind for PasswordHashKind {
             HashScheme::Sha512Crypt { rounds, .. } => {
                 crypt::sha512_crypt(pw.as_bytes(), salt.as_bytes(), *rounds)
             }
+            HashScheme::Sha256Crypt { rounds, .. } => {
+                crypt::sha256_crypt(pw.as_bytes(), salt.as_bytes(), *rounds)
+            }
             HashScheme::Md5Crypt => crypt::md5_crypt(pw.as_bytes(), salt.as_bytes()),
+            HashScheme::Yescrypt { n_log2, r, p, .. } => {
+                let params = yescrypt_params(*n_log2, *r, *p)
+                    .ok_or_else(|| fail("yescrypt parameters".into()))?;
+                let raw = crypt::decode64_le(salt.as_bytes())
+                    .ok_or_else(|| fail("yescrypt salt encoding".into()))?;
+                let mut out = Zeroizing::new([0u8; 32]);
+                yescrypt::yescrypt(pw.as_bytes(), &raw, &params, out.as_mut())
+                    .map_err(|e| fail(format!("yescrypt: {e}")))?;
+                format!("$y${params}${salt}${}", crypt::encode64_le(out.as_ref()))
+            }
+            HashScheme::Argon2 {
+                variant,
+                m_cost,
+                t_cost,
+                p_cost,
+                output_len,
+                ..
+            } => {
+                let raw = STANDARD_NO_PAD
+                    .decode(salt)
+                    .map_err(|e| fail(format!("argon2 salt: {e}")))?;
+                let params = argon2::Params::new(*m_cost, *t_cost, *p_cost, Some(*output_len))
+                    .map_err(|e| fail(format!("argon2 parameters: {e}")))?;
+                let algorithm = match variant {
+                    Argon2Variant::Argon2id => argon2::Algorithm::Argon2id,
+                    Argon2Variant::Argon2i => argon2::Algorithm::Argon2i,
+                    Argon2Variant::Argon2d => argon2::Algorithm::Argon2d,
+                };
+                let engine = argon2::Argon2::new(algorithm, argon2::Version::V0x13, params);
+                let mut out = Zeroizing::new(vec![0u8; *output_len]);
+                engine
+                    .hash_password_into(pw.as_bytes(), &raw, out.as_mut())
+                    .map_err(|e| fail(format!("argon2: {e}")))?;
+                format!(
+                    "{}v=19$m={m_cost},t={t_cost},p={p_cost}${salt}${}",
+                    variant.prefix(),
+                    STANDARD_NO_PAD.encode(out.as_slice())
+                )
+            }
             HashScheme::Bcrypt { cost, variant } => {
                 let engine = GeneralPurpose::new(&BCRYPT, NO_PAD);
                 let raw = engine
@@ -372,6 +613,54 @@ impl TokenKind for PasswordHashKind {
             extra_exact: Vec::new(),
         })
     }
+}
+
+/// Where the significant bits of a partial last character sit.
+#[derive(Clone, Copy)]
+enum Tail {
+    /// Little-endian packing (yescrypt): the last character holds the low bits.
+    Lsb,
+    /// Big-endian packing (RFC 4648 base64): the last character holds the high bits.
+    Msb,
+}
+use Tail::{Lsb as LsbTail, Msb as MsbTail};
+
+/// The text format of `bytes` bytes packed 6 bits per character of `alphabet`, with the
+/// partial last character restricted to the values a canonical encoder writes, so that every
+/// string of the format decodes and re-encodes to itself.
+fn packed_salt_format(alphabet: &str, bytes: usize, tail: Tail) -> Result<SecretFormat> {
+    let full = bytes / 3 * 4;
+    let rem = bytes % 3;
+    let mut segs = Vec::new();
+    let (extra_full, tail_bits) = match rem {
+        1 => (1, 2u32),
+        2 => (2, 4u32),
+        _ => (0, 0u32),
+    };
+    if full + extra_full > 0 {
+        segs.push(chars(alphabet, full + extra_full));
+    }
+    if tail_bits > 0 {
+        let a = alphabet.as_bytes();
+        let allowed: Vec<u8> = (0..64u32)
+            .filter(|v| match tail {
+                Tail::Lsb => *v < (1 << tail_bits),
+                Tail::Msb => v % (1 << (6 - tail_bits)) == 0,
+            })
+            .filter_map(|v| a.get(v as usize).copied())
+            .collect();
+        segs.push(SegmentDef::Chars {
+            alphabet: allowed,
+            len: 1,
+        });
+    }
+    SecretFormat::build(vec![segs], Case::Sensitive)
+}
+
+/// yescrypt parameters in native read-write mode.
+fn yescrypt_params(n_log2: u32, r: u32, p: u32) -> Option<yescrypt::Params> {
+    let n = 1u64.checked_shl(n_log2)?;
+    yescrypt::Params::new(yescrypt::Mode::Rw, n, r, p).ok()
 }
 
 /// Most hash strings examined per layer.

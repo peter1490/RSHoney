@@ -71,8 +71,54 @@ pub trait ObjectStore: Send + Sync + 'static {
     fn exists<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, Result<bool, PortError>>;
 }
 
+/// A live value and the revision of the write that produced it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revisioned {
+    /// The value.
+    pub value: Bytes,
+    /// Revision of the write that produced it. Revisions are positive, increase with every
+    /// write of the store, and are never reused for a key (a key deleted and written again gets
+    /// a fresh one), so a compare-and-swap cannot be fooled by an A-B-A sequence.
+    pub revision: u64,
+}
+
+/// Result of a conditional write ([`ActorStateStore::compare_and_swap`],
+/// [`ActorStateStore::delete_if_revision`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapOutcome {
+    /// The write happened. For a delete, `revision` is the revision that was deleted.
+    Applied {
+        /// Revision of the new value (or of the deleted one).
+        revision: u64,
+    },
+    /// The current revision is not the expected one; nothing was written.
+    Conflict {
+        /// Current revision (`None`: absent or expired).
+        current: Option<u64>,
+    },
+}
+
+impl SwapOutcome {
+    /// Whether the write happened.
+    pub fn is_applied(self) -> bool {
+        matches!(self, SwapOutcome::Applied { .. })
+    }
+}
+
+/// Message of the error the default revision methods return.
+pub const REVISIONS_UNSUPPORTED: &str = "this actor-state store does not support revisions";
+
 /// Namespaced key-value store with expiry, for per-actor state (docs/02 §8): what an attacker
 /// uploaded, created or was told, keyed by actor cluster.
+///
+/// Stores that keep revisions also implement [`get_revisioned`](Self::get_revisioned),
+/// [`compare_and_swap`](Self::compare_and_swap) and
+/// [`delete_if_revision`](Self::delete_if_revision), and return `true` from
+/// [`supports_revisions`](Self::supports_revisions), so two sessions of one actor updating the
+/// same key cannot lose each other's writes. The default bodies refuse with
+/// [`PortError::Invalid`] ([`REVISIONS_UNSUPPORTED`]): a compare-and-swap cannot be emulated
+/// atomically on top of `get` and `put`, and a silent last-write-wins fallback would hide lost
+/// updates.
 pub trait ActorStateStore: Send + Sync + 'static {
     /// The value under `namespace`/`key`, if present and not expired.
     fn get<'a>(
@@ -100,6 +146,48 @@ pub trait ActorStateStore: Send + Sync + 'static {
         namespace: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<String>, PortError>>;
+
+    /// Whether this store implements the revision methods below. Callers that need
+    /// compare-and-swap check it once at start-up rather than on the first conflict.
+    fn supports_revisions(&self) -> bool {
+        false
+    }
+
+    /// The live value under `namespace`/`key` with its revision.
+    fn get_revisioned<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Revisioned>, PortError>> {
+        let _ = (namespace, key);
+        Box::pin(async { Err(PortError::Invalid(REVISIONS_UNSUPPORTED.to_owned())) })
+    }
+
+    /// Writes `value` only if the current revision is `expected` (`None`: the key must be
+    /// absent or expired). `ttl` as in [`put`](Self::put). A conflict is an `Ok` outcome, not
+    /// an error: the caller re-reads and retries.
+    fn compare_and_swap<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+        expected: Option<u64>,
+        value: Bytes,
+        ttl: Option<Duration>,
+    ) -> BoxFuture<'a, Result<SwapOutcome, PortError>> {
+        let _ = (namespace, key, expected, value, ttl);
+        Box::pin(async { Err(PortError::Invalid(REVISIONS_UNSUPPORTED.to_owned())) })
+    }
+
+    /// Deletes the value only if its current revision is `expected`.
+    fn delete_if_revision<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+        expected: u64,
+    ) -> BoxFuture<'a, Result<SwapOutcome, PortError>> {
+        let _ = (namespace, key, expected);
+        Box::pin(async { Err(PortError::Invalid(REVISIONS_UNSUPPORTED.to_owned())) })
+    }
 }
 
 /// Field-level encryption and keyed hashing (attempted passwords, decision D7).

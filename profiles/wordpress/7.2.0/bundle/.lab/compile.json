@@ -1,0 +1,2333 @@
+{
+  "schema": "rsh-lab/compile@1",
+  "profile": "wordpress-7.2.0",
+  "digest": "b92e7b76642d0a06fb8fb940896a240c05ef80a9a7931215347813788394ab11",
+  "routes": 14,
+  "probes": [
+    {
+      "set": "wordpress",
+      "probe": "login-get",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-head",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-fail-admin",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-fail-rand",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-fail-email",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-fail-administrator",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-empty",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-no-cookie",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-lostpassword",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-lostpassword-unknown",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-register",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-logout",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-rp-invalid",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-interim",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-redirect-external",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-checkemail",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-rand-action",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "ajax-get",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "ajax-heartbeat",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "ajax-rand",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "admin-profile",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "admin-users",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "admin-plugins",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "admin-options",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "admin-authorize-app",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "admin-post-unauth",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-1",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-2",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-4",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-5",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-8",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-10",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-12",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-15",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-999",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "page-id-2",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "page-id-999",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "attachment-id-1",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "cat-1",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "cat-999",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "tag-rand",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "year-2024",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "year-2026",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "year-1999",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "month-2026-01",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "day-archive",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "paged-2",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "paged-query",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "page-about",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "page-contact",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "page-about-embed",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "page-about-feed",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "page-about-no-slash",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "category-rand",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-type-page",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-type-rand",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "preview-1",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "index-php-path-info",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "index-php-p",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "comments-post-get",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "comments-post-empty",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "replytocom",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-root",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-root-head",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-root-curl",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-readme",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-license",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-version-php",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-config",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-config-bak",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-config-tilde",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-config-swp",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-content-dir",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-uploads-dir",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-plugins-dir",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-themes-dir",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-includes-dir",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-mu-plugins-dir",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-languages-dir",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-upgrade-dir",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-debug-log",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin-no-slash",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin-install",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin-setup-config",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin-upgrade",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin-login-css",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin-load-scripts",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin-load-styles",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-cron",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-trackback",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-links-opml",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-signup",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-activate",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-mail",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-load",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-blog-header",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-settings",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-jquery",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-block-css",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-wlwmanifest",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-rsd",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-robots",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-favicon",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-theme-style",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-theme-readme",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-theme-bundled",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-theme-rand",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-404-dir",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-404-php",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-404-png",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-404-head",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-search",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-search-rand",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-search-reflect",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-feed",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-comments-feed",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-feed-atom",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-feed-rdf",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-feed-query",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-sitemap-xml",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-sitemap-index",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-core-sitemap",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-post-sitemap",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-page-sitemap",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-author-sitemap",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-category-sitemap",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-sitemap-xsl",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-cf7-readme",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-yoast-readme",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-classic-editor-readme",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-akismet-readme",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-akismet-php",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-hello-php",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-cf7-main",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-cf7-dir",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-yoast-dir",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-cf7-js",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-cf7-css",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-cf7-license",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-yoast-license",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-revslider",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-wp-file-manager",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-elementor",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-woocommerce",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-wpforms-lite",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-all-in-one-wp-migration",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-litespeed-cache",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-really-simple-ssl",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-duplicator",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-wp-super-cache",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-jetpack",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-updraftplus",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-rand-readme",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-rand-dir",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-rand-php",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "uploads-year",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-index",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-index-no-slash",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-index-route",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-wp-v2",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-posts",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-posts-1",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-posts-fields",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-pages",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-media",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-categories",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-tags",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-comments",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-types",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-statuses",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-taxonomies",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-settings",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-plugins",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-themes",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-search",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-rand-route",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-rand-endpoint",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-options",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-post-unauth",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-comment-unauth",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-cf7-forms",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-yoast-head",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-jsonp",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-envelope",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-batch",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-oembed-xml",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-bad-json",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-1",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-2",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-3",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-4",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-5",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-6",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-7",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-99",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-zero",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-non-numeric",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-rand-slug",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users-1",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users-per-page",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users-route-param",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users-999",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users-me",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users-search",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users-context-edit",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "oembed-author",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-get",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-head",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-list-methods",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-capabilities",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-say-hello",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-add",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-users-blogs-admin",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-users-blogs-rand",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-multicall",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-get-options",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-blogger",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-mt-methods",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-pingback-invalid",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-pingbacks-get",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-unknown",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-no-params",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-empty-array",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-malformed",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-not-xml",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-internal-entity",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-empty-post",
+      "tier": "skipped",
+      "routes": [],
+      "errors": [
+        "not compiled: transport tls (HTTP over TCP only)"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-root",
+      "tier": "exact",
+      "routes": [
+        "wordpress.http-root.0"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-login",
+      "tier": "exact",
+      "routes": [
+        "wordpress.http-login.0"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-readme",
+      "tier": "exact",
+      "routes": [
+        "wordpress.http-readme.0"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-rest-index",
+      "tier": "exact",
+      "routes": [
+        "wordpress.http-rest-index.0"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-rest-users",
+      "tier": "exact",
+      "routes": [
+        "wordpress.http-rest-users.0"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-feed",
+      "tier": "exact",
+      "routes": [
+        "wordpress.http-feed.0"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-author-1",
+      "tier": "exact",
+      "routes": [
+        "wordpress.http-author-1.0"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-404",
+      "tier": "parametric",
+      "routes": [
+        "wordpress.http-404.0"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-wp-admin",
+      "tier": "exact",
+      "routes": [
+        "wordpress.http-wp-admin.0"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-xmlrpc-list",
+      "tier": "exact",
+      "routes": [
+        "wordpress.http-xmlrpc-list.0"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-host-addr",
+      "tier": "exact",
+      "routes": [
+        "wordpress.http-host-addr.0"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-host-unknown",
+      "tier": "exact",
+      "routes": [
+        "wordpress.http-host-unknown.0"
+      ]
+    },
+    {
+      "set": "wordpress",
+      "probe": "http-keepalive-two",
+      "tier": "exact",
+      "routes": [
+        "wordpress.http-keepalive-two.0",
+        "wordpress.http-keepalive-two.1"
+      ]
+    }
+  ],
+  "proposals": [
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "wordpress/http-root#0",
+        "wordpress/http-login#0",
+        "wordpress/http-readme#0",
+        "wordpress/http-host-addr#0",
+        "wordpress/http-host-unknown#0"
+      ],
+      "trained": [
+        "wordpress/http-login#0",
+        "wordpress/http-root#0",
+        "wordpress/http-host-addr#0"
+      ],
+      "held_out": [
+        "wordpress/http-host-unknown#0",
+        "wordpress/http-readme#0"
+      ],
+      "accepted": false,
+      "reason": "wordpress/http-root#0 answers differently from wordpress/http-login#0: first differing byte 9: \"200 OK\\\\r\\\\nDate: Thu, 17 Dec 2026 15:25:35 …(+118629 bytes)\" vs \"302 Found\\\\r\\\\nDate: Thu, 17 Dec 2026 15:25:…(+208 bytes)\"; generalised forms differ: \"status: HTTP/1.1 200 OK\" vs \"status: HTTP/1.1 302 Found\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}/",
+      "route": "",
+      "members": [
+        "wordpress/http-rest-index#0",
+        "wordpress/http-feed#0",
+        "wordpress/http-wp-admin#0"
+      ],
+      "trained": [
+        "wordpress/http-feed#0",
+        "wordpress/http-rest-index#0"
+      ],
+      "held_out": [
+        "wordpress/http-wp-admin#0"
+      ],
+      "accepted": false,
+      "reason": "wordpress/http-rest-index#0 answers differently from wordpress/http-feed#0: first differing byte 86: \"X-Robots-Tag: noindex\\\\r\\\\nLink: <https://ww…(+350901 bytes)\" vs \"Last-Modified: Tue, 24 Feb 2026 11:30:00…(+13091 bytes)\"; generalised forms differ: \"- raw: 'X-Robots-Tag: noindex'\" vs \"- raw: 'Last-Modified: Tue, 24 Feb 2026 11:30:00 GMT'\""
+    }
+  ],
+  "flows": [
+    {
+      "kind": "request-count",
+      "detail": "route wordpress.http-feed.0 answers request 1 of a connection only"
+    },
+    {
+      "kind": "request-count",
+      "detail": "route wordpress.http-keepalive-two.1 answers request 2 of a connection only"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "limits.max_request_line: no refusal observed (largest accepted 35 bytes); engine default 16384"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "limits.max_header_line: no refusal observed (largest accepted 94 bytes); engine default 16384"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "limits.max_head: no refusal observed (largest accepted 237 bytes); engine default 65536"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "limits.max_headers: no refusal observed (largest accepted 6 header lines); engine default 200"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "non_http.request_line_rules: no request answered before its head ended"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "parse.version: no non-canonical version token captured"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "timeouts.initial_idle: no connection without a request was closed by the reference"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "timeouts.header: no incomplete head was closed by the reference"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "linger: no connection closed with unread client bytes"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "max_requests: not reached (at most 2 answers on one connection)"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "half_close: no request followed by a client half close was captured"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "eof.incomplete_head: no incomplete head followed by a client half close was captured"
+    }
+  ],
+  "unproven": [],
+  "required_facts": [
+    {
+      "path": "admin_login",
+      "note": "persona fact admin_login"
+    },
+    {
+      "path": "categories",
+      "note": "persona fact categories"
+    },
+    {
+      "path": "page_slugs",
+      "note": "persona fact page_slugs"
+    },
+    {
+      "path": "page_titles",
+      "note": "persona fact page_titles"
+    },
+    {
+      "path": "post_slugs",
+      "note": "persona fact post_slugs"
+    },
+    {
+      "path": "post_titles",
+      "note": "persona fact post_titles"
+    },
+    {
+      "path": "server_name",
+      "note": "persona fact server_name"
+    },
+    {
+      "path": "site_title",
+      "note": "persona fact site_title"
+    },
+    {
+      "path": "site_url",
+      "note": "persona fact site_url"
+    },
+    {
+      "path": "tagline",
+      "note": "persona fact tagline"
+    },
+    {
+      "path": "tls.l",
+      "note": "persona fact tls.l"
+    },
+    {
+      "path": "users.display_names",
+      "note": "persona fact users.display_names"
+    },
+    {
+      "path": "users.logins",
+      "note": "persona fact users.logins"
+    }
+  ],
+  "warnings": [],
+  "errors": []
+}

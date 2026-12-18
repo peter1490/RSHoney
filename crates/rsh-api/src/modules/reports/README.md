@@ -24,23 +24,40 @@ reports and refused for the others; schedules need `weekday` for weekly and `day
 internal host names (`redactions` counts them) and the renderer receives the opsec snapshot to
 scrub everything it writes. The refusal is audited.
 
+## Content
+
+`content::gather` reads, when the report is requested: the overview's computation for the
+period against the one before (activity, alerts by severity, honeytoken trips, novelty,
+exposure call-outs, decoy health, fidelity), the clustering engine (actors first seen and
+campaigns started in the period, an actor's profile, techniques and infrastructure), the session
+store (an actor's sessions in the period), the exploit statistics and the exposure correlator
+(a vulnerability's volume, stages, variants, sources and matching assets, counted, never named),
+the trip store and the feeds (entries first seen in the period, live entries). A source that does
+not answer is named in `unavailable`; its sections say so. Tables hold at most 200 rows, cells
+300 characters. Decoy identities and the systems where tokens were seen appear only with
+`include_internals`.
+
+`render::render` passes every text through the opsec filter and lays it out: HTML (escaped, a
+`Content-Security-Policy` meta that loads and runs nothing), Markdown (every character that
+opens markup, links or autolinks escaped), JSON, or PDF (`pdf.rs`, `pdf-writer`: A4, standard
+Helvetica in WinAnsi, text and rules only, at most 500 pages).
+
 ## Ports
 
 | Port | In-memory implementation | Should be implemented by |
 |---|---|---|
 | `Repository<Report>`, `Repository<ReportSchedule>` | `MemoryRepository` | the state store |
-| `render::ReportRenderer` (`enqueue` → job reference, `status`) | `MemoryReportRenderer`: renders at once (`default`) or on `run_pending` (`queued`); Markdown, HTML and JSON skeletons with the sections of each kind; PDF fails with a reason | the report worker (a `rsh-workers` stage reading the events store) |
+| `render::ReportRenderer` (`enqueue` → job reference, `status`) | `MemoryReportRenderer`: renders at once (`default`) or on `run_pending` (`queued`), keeps the bytes in memory | `StoredReportRenderer` (the store backend): renders on a blocking task, writes the output to the captures bucket, served by `downloadObject` |
 | `sharing::opsec::OpsecInventory` | shared with the sharing module | the fleet state |
 
 ## Assumptions
 
-- Sections of each kind follow docs/05 §2.15; the in-memory renderer writes their headings and
-  the period, not computed figures.
+- Sections of each kind follow docs/05 §2.15.
 - Schedules only compute `next_run_at` (UTC); delivery to recipients is not specified beyond
   principals of the organisation.
 
 ## Gaps
 
 - Nothing runs schedules yet (no scheduler port); no update or delete for reports or schedules.
-- No download route for rendered output; the renderer exposes its digest and size only.
-- PDF needs a real renderer.
+- The content is gathered in the request (bounded reads), not by a worker.
+- PDF text outside WinAnsi prints as `?` (no embedded font).

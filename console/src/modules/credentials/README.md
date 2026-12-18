@@ -22,14 +22,22 @@ Links (`src/app/paths.ts`): `paths.credentials`, `credentialAttempt(id)`,
 
 ## Operations used
 
-All eleven operations of the `credentials` API module: `listCredentialAttempts`,
+All eleven operations of the `credentials` API module (and `buildHuntQuery` of the sessions module): `listCredentialAttempts`,
 `getCredentialAttempt`, `revealCredentialSecret` (only through `useSecretMutation`: memory only,
 never cached, dropped on hide or navigation), `checkCredentialValidity`, `listDirectoryMatches`,
 `listHoneyCredentials`, `listCredentialPatterns`, `listValidityChecks`, `getValidityCheck`,
 `approveValidityCheck`, `rejectValidityCheck`. Also `getListFields` (catalog of each list).
 
 Secrets: passwords appear as keyed hashes everywhere. The reveal takes no reason of its own: the
-API records it under the caller's named grant, whose reason and expiry the confirmation shows.
+API records it under the caller's named grant, whose reason and expiry the confirmation shows. The
+revealed secret is shown as text in rsh-credintel's form (`type`): a password's clear text, or its
+bytes in hex when not UTF-8; a challenge and response (scheme, hex values, the offline-cracking
+line); a hash (scheme, text or hex); an offered public key (algorithm, fingerprint, key in hex).
+The older `kind` form is still read; anything else shows as JSON text.
+
+The directory matches page shows the "Spelling variant" strength (`format_variant`), and each
+match has its own "Hunt" (`buildHuntQuery` with `directory_match`, KQL and Lucene written by the
+API); "Hunt the loaded matches" still writes one hunt over every loaded match in the console.
 
 Validity checks: no operation says whether a deployment enabled them, so the pages never claim
 they are on. A request while they are off gets the API's refusal (422 `policy_violation`); an

@@ -22,6 +22,7 @@ path = "tests/it/main.rs"
 
 [dependencies]
 rsh-base = { workspace = true }
+base64 = { workspace = true }
 clap = { workspace = true }
 hex = { workspace = true }
 parking_lot = { workspace = true }
@@ -30,6 +31,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # HTTP client: rustls with the ring provider and the platform verifier (no OpenSSL, no aws-lc),
@@ -37,15 +39,22 @@ tracing-subscriber = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-platform-verifier = "0.7.1"
-# The official MCP SDK (Apache-2.0): server role and the stdio transport only.
-rmcp = { version = "3.15.0", default-features = false, features = ["server", "transport-io"] }
+# The official MCP SDK (Apache-2.0): server role, the stdio and the streamable-HTTP transports.
+rmcp = { version = "3.15.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+# HTTP server for the streamable-HTTP transport.
+axum = { workspace = true }
 # Operator configuration file.
 toml = "1.2.3"
 # General Category lookup for escaping invisible and control characters.
 unicode-general-category = "1.1.0"
+# Secrets wiped from memory when dropped.
+zeroize = "1.9"
+
+[target.'cfg(unix)'.dependencies]
+# Effective user id (owner check on secret files) without unsafe code.
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 
 [dev-dependencies]
-axum = { workspace = true }
 futures = { workspace = true }
 proptest = { workspace = true }
 regex = { workspace = true }

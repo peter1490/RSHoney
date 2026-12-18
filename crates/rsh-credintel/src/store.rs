@@ -118,6 +118,87 @@ pub trait CredStore: Send + Sync + 'static {
     fn purge_before(&self, before: Timestamp) -> usize;
     /// Health counters.
     fn stats(&self) -> StoreStats;
+    /// A serialisable copy of every aggregate and counter, for checkpointing. Stores that
+    /// persist on their own return `None` (the default).
+    fn snapshot(&self) -> Option<StoreSnapshot> {
+        None
+    }
+    /// Replaces the store's content with `snapshot` (taken by [`CredStore::snapshot`] of a
+    /// store with the same bucket length). The default refuses.
+    fn restore(&self, snapshot: &StoreSnapshot) -> Result<StoreRestoreReport, StoreError> {
+        let _ = snapshot;
+        Err(StoreError("this store does not restore snapshots".into()))
+    }
+}
+
+/// Current [`StoreSnapshot::version`].
+pub const STORE_SNAPSHOT_VERSION: u32 = 1;
+
+/// One aggregate of a [`StoreSnapshot`]. User names in display form, secrets as keyed
+/// hashes only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregateSnapshot {
+    /// Grouping.
+    pub dimension: Dimension,
+    /// Attempts counted.
+    pub attempts: u64,
+    /// First attempt, Unix milliseconds.
+    pub first_ms: u64,
+    /// Last attempt, Unix milliseconds.
+    pub last_ms: u64,
+    /// Space-Saving counters of user names (count and error bound).
+    #[serde(default)]
+    pub usernames: Vec<TopEntry<String>>,
+    /// Space-Saving counters of secrets by keyed hash.
+    #[serde(default)]
+    pub secrets: Vec<TopEntry<KeyedHash>>,
+}
+
+/// One time bucket of a [`StoreSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BucketSnapshot {
+    /// Bucket start, Unix milliseconds.
+    pub start_ms: u64,
+    /// Aggregates of the bucket, ordered by dimension.
+    pub aggregates: Vec<AggregateSnapshot>,
+}
+
+/// Serialisable content of an [`InMemoryCredStore`]. Holds no clear secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreSnapshot {
+    /// Format version ([`STORE_SNAPSHOT_VERSION`]).
+    pub version: u32,
+    /// Bucket length of the store that took it.
+    pub bucket_secs: u64,
+    /// Buckets, oldest first.
+    pub buckets: Vec<BucketSnapshot>,
+    /// Buckets dropped by eviction.
+    #[serde(default)]
+    pub evicted_buckets: u64,
+    /// Attempts counted in an `(other)` aggregate.
+    #[serde(default)]
+    pub overflowed: u64,
+    /// Late attempts not counted.
+    #[serde(default)]
+    pub dropped_late: u64,
+}
+
+/// What a restore kept and what the restoring store's limits made it drop.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreRestoreReport {
+    /// Buckets restored.
+    pub buckets: usize,
+    /// Aggregates restored.
+    pub aggregates: usize,
+    /// Buckets dropped (over `max_buckets`, misaligned or empty).
+    pub dropped_buckets: usize,
+    /// Aggregates dropped (over `max_values_per_bucket` or `max_aggregates`).
+    pub dropped_aggregates: usize,
+    /// Top-list counters dropped (over `top_k_capacity`).
+    pub dropped_counters: usize,
 }
 
 /// Limits of [`InMemoryCredStore`].
@@ -184,6 +265,38 @@ impl<T: Hash + Eq + Clone + Ord> SpaceSaving<T> {
             self.counts.remove(&k);
             self.counts.insert(item, (min.saturating_add(1), min));
         }
+    }
+
+    /// Counters ordered by value (deterministic snapshots).
+    fn entries(&self) -> Vec<TopEntry<T>> {
+        let mut v: Vec<TopEntry<T>> = self
+            .counts
+            .iter()
+            .map(|(k, (c, e))| TopEntry {
+                value: k.clone(),
+                count: *c,
+                error: *e,
+            })
+            .collect();
+        v.sort_by(|a, b| a.value.cmp(&b.value));
+        v
+    }
+
+    /// Restores counters, keeping the `cap` largest; returns how many were dropped.
+    fn restore(&mut self, entries: impl IntoIterator<Item = TopEntry<T>>) -> usize {
+        for e in entries {
+            let slot = self.counts.entry(e.value).or_insert((0, 0));
+            slot.0 = slot.0.saturating_add(e.count);
+            slot.1 = slot.1.saturating_add(e.error.min(e.count));
+        }
+        if self.counts.len() <= self.cap {
+            return 0;
+        }
+        let mut all: Vec<(T, (u64, u64))> = self.counts.drain().collect();
+        all.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+        let dropped = all.len().saturating_sub(self.cap);
+        self.counts = all.into_iter().take(self.cap).collect();
+        dropped
     }
 
     fn merge_into(&self, acc: &mut HashMap<T, (u64, u64)>) {
@@ -302,6 +415,158 @@ impl InMemoryCredStore {
 
     fn bucket_ms(&self) -> u64 {
         self.limits.bucket_secs.max(1).saturating_mul(1000)
+    }
+
+    /// A serialisable copy of the content (also available through [`CredStore::snapshot`]).
+    pub fn to_snapshot(&self) -> StoreSnapshot {
+        let st = self.state.lock();
+        let buckets = st
+            .buckets
+            .iter()
+            .map(|(&start_ms, b)| {
+                let mut aggregates: Vec<AggregateSnapshot> = b
+                    .aggs
+                    .iter()
+                    .map(|(d, a)| AggregateSnapshot {
+                        dimension: d.clone(),
+                        attempts: a.attempts,
+                        first_ms: a.first,
+                        last_ms: a.last,
+                        usernames: a.users.entries(),
+                        secrets: a.secrets.entries(),
+                    })
+                    .collect();
+                aggregates.sort_by(|x, y| x.dimension.cmp(&y.dimension));
+                BucketSnapshot {
+                    start_ms,
+                    aggregates,
+                }
+            })
+            .collect();
+        StoreSnapshot {
+            version: STORE_SNAPSHOT_VERSION,
+            bucket_secs: self.limits.bucket_secs.max(1),
+            buckets,
+            evicted_buckets: st.evicted_buckets,
+            overflowed: st.overflowed,
+            dropped_late: st.dropped_late,
+        }
+    }
+
+    /// Replaces the content with `snap` under this store's limits (also available through
+    /// [`CredStore::restore`]). The newest buckets are kept; within a bucket the
+    /// aggregates with the most attempts are kept; dimension values and user names are
+    /// clipped to `max_key_bytes` (values that collide after clipping are summed). Refuses a
+    /// snapshot of another version or bucket length.
+    pub fn restore_snapshot(&self, snap: &StoreSnapshot) -> Result<StoreRestoreReport, StoreError> {
+        if snap.version != STORE_SNAPSHOT_VERSION {
+            return Err(StoreError(format!(
+                "store snapshot version {} is not supported (expected {STORE_SNAPSHOT_VERSION})",
+                snap.version
+            )));
+        }
+        if snap.bucket_secs != self.limits.bucket_secs.max(1) {
+            return Err(StoreError(format!(
+                "store snapshot bucket length {} s differs from this store's {} s",
+                snap.bucket_secs,
+                self.limits.bucket_secs.max(1)
+            )));
+        }
+        let bms = self.bucket_ms();
+        let lim = &self.limits;
+        let k = lim.top_k_capacity;
+        let mut report = StoreRestoreReport::default();
+        let mut st = StoreState {
+            evicted_buckets: snap.evicted_buckets,
+            overflowed: snap.overflowed,
+            dropped_late: snap.dropped_late,
+            ..StoreState::default()
+        };
+        // Newest first, so the bucket and aggregate caps keep recent data.
+        let mut order: Vec<&BucketSnapshot> = snap.buckets.iter().collect();
+        order.sort_by(|a, b| b.start_ms.cmp(&a.start_ms));
+        let max_buckets = lim.max_buckets.max(1);
+        let max_aggs = lim.max_aggregates.max(1);
+        for bs in order {
+            if st.buckets.len() >= max_buckets
+                || bs.start_ms.checked_rem(bms) != Some(0)
+                || st.buckets.contains_key(&bs.start_ms)
+                || st.aggregates >= max_aggs
+            {
+                report.dropped_buckets = report.dropped_buckets.saturating_add(1);
+                report.dropped_aggregates = report
+                    .dropped_aggregates
+                    .saturating_add(bs.aggregates.len());
+                continue;
+            }
+            let mut ranked: Vec<&AggregateSnapshot> = bs.aggregates.iter().collect();
+            // `All` first, then by attempts, then by dimension.
+            ranked.sort_by(|a, b| {
+                let all_a = a.dimension != Dimension::All;
+                let all_b = b.dimension != Dimension::All;
+                all_a
+                    .cmp(&all_b)
+                    .then_with(|| b.attempts.cmp(&a.attempts))
+                    .then_with(|| a.dimension.cmp(&b.dimension))
+            });
+            let mut bucket = Bucket::default();
+            for a in ranked {
+                let dim = match &a.dimension {
+                    Dimension::All => Dimension::All,
+                    Dimension::Decoy(v) => Dimension::Decoy(clip(v, lim.max_key_bytes)),
+                    Dimension::Product(v) => Dimension::Product(clip(v, lim.max_key_bytes)),
+                    Dimension::Source(ip) => Dimension::Source(*ip),
+                    Dimension::Other(v) => match v.as_str() {
+                        "decoy" | "product" | "source" => Dimension::Other(v.clone()),
+                        _ => {
+                            report.dropped_aggregates = report.dropped_aggregates.saturating_add(1);
+                            continue;
+                        }
+                    },
+                };
+                let ty = type_name(&dim);
+                let exists = bucket.aggs.contains_key(&dim);
+                if !exists && ty != "all" {
+                    let type_count = bucket.per_type.get(ty).copied().unwrap_or(0);
+                    let over_type = ty != "other" && type_count >= lim.max_values_per_bucket;
+                    if over_type || st.aggregates >= max_aggs {
+                        report.dropped_aggregates = report.dropped_aggregates.saturating_add(1);
+                        continue;
+                    }
+                }
+                let agg = bucket.aggs.entry(dim.clone()).or_insert_with(|| {
+                    let e = bucket.per_type.entry(ty).or_insert(0);
+                    *e = e.saturating_add(1);
+                    st.aggregates = st.aggregates.saturating_add(1);
+                    Aggregate::new(k)
+                });
+                agg.attempts = agg.attempts.saturating_add(a.attempts);
+                if a.attempts > 0 {
+                    agg.first = agg.first.min(a.first_ms);
+                    agg.last = agg.last.max(a.last_ms);
+                }
+                let users = a.usernames.iter().map(|e| TopEntry {
+                    value: clip(&e.value, lim.max_key_bytes),
+                    count: e.count,
+                    error: e.error,
+                });
+                let d1 = agg.users.restore(users);
+                let d2 = agg.secrets.restore(a.secrets.iter().cloned());
+                report.dropped_counters = report
+                    .dropped_counters
+                    .saturating_add(d1)
+                    .saturating_add(d2);
+            }
+            if bucket.aggs.is_empty() {
+                report.dropped_buckets = report.dropped_buckets.saturating_add(1);
+                continue;
+            }
+            st.buckets.insert(bs.start_ms, bucket);
+        }
+        report.buckets = st.buckets.len();
+        report.aggregates = st.aggregates;
+        *self.state.lock() = st;
+        Ok(report)
     }
 
     fn evict_oldest(st: &mut StoreState, keep: u64) -> bool {
@@ -486,6 +751,14 @@ impl CredStore for InMemoryCredStore {
             overflowed: st.overflowed,
             dropped_late: st.dropped_late,
         }
+    }
+
+    fn snapshot(&self) -> Option<StoreSnapshot> {
+        Some(self.to_snapshot())
+    }
+
+    fn restore(&self, snapshot: &StoreSnapshot) -> Result<StoreRestoreReport, StoreError> {
+        self.restore_snapshot(snapshot)
     }
 }
 

@@ -1,6 +1,6 @@
 //! The command line behind both shell services: an rsh-clishell session (Unix-like shell
-//! over the actor's filesystem, or a network-OS CLI over the actor's configuration model)
-//! wired to the farm's credentials, honeytokens and telemetry.
+//! or Windows `cmd.exe` over the actor's filesystem, or a network-OS CLI over the actor's
+//! configuration model) wired to the farm's credentials, honeytokens and telemetry.
 //!
 //! [`CommandLine`] is built once per decoy version from the service descriptor;
 //! [`ConnRuntime`] is one connection's state (the actor's filesystem copy, the CLI
@@ -15,6 +15,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use rsh_base::{ConnInfo, Env};
 use rsh_clishell::cli::{CliDialect, CliPersona, CompiledCli};
+use rsh_clishell::cmd::{CmdDialect, CmdPersona, CompiledCmd};
 use rsh_clishell::engine::Stream;
 use rsh_clishell::event::TermSize;
 use rsh_clishell::hooks::{DenyFetch, FetchOutcome, HoneytokenHook, NoHoneytokens, SecretRequest};
@@ -31,8 +32,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::actorfs::{SharedFs, Workspace, World};
 use super::descriptor::{
-    CaptureSpec, EngineChoice, KIND_CLI_CONFIG, KIND_CLI_DIALECT, KIND_SHELL_DIALECT,
-    KIND_SHELL_FS, KIND_VFS_MANIFEST, ServiceDescriptor, parse_octal,
+    CaptureSpec, EngineChoice, KIND_CLI_CONFIG, KIND_CLI_DIALECT, KIND_CMD_DIALECT,
+    KIND_SHELL_DIALECT, KIND_SHELL_FS, KIND_VFS_MANIFEST, ServiceDescriptor, parse_octal,
 };
 use super::telemetry::{HoneytokenPaths, Note, Telemetry, TokenCtx};
 use crate::services::DecoyContext;
@@ -55,6 +56,14 @@ enum Prepared {
         name: String,
         config: Value,
         persist: bool,
+    },
+    Cmd {
+        dialect: Arc<CompiledCmd>,
+        /// Starting directory, Windows form.
+        cwd: String,
+        logins: BTreeMap<String, String>,
+        uid: u32,
+        gid: u32,
     },
 }
 
@@ -152,6 +161,11 @@ impl CommandLine {
             }
             None => None,
         };
+        if let Some(fs) = &desc.filesystem
+            && let Some(w) = crate::shared::overlay::actor_quota_warning("filesystem", &fs.config)
+        {
+            warnings.push(w);
+        }
 
         let engine = match spec.engine {
             EngineChoice::Shell => {
@@ -172,6 +186,13 @@ impl CommandLine {
                 };
                 if spec.config.is_some() || spec.persist_config {
                     warnings.push("command_line.config is ignored by the shell engine".into());
+                }
+                if spec.uid.is_some() || spec.gid.is_some() {
+                    warnings.push(
+                        "command_line uid and gid are ignored by the shell engine (owners come \
+                         from the login)"
+                            .into(),
+                    );
                 }
                 Prepared::Shell {
                     dialect,
@@ -207,7 +228,11 @@ impl CommandLine {
                 if world.is_some() {
                     warnings.push("the filesystem section is not used by the cli engine".into());
                 }
-                if spec.umask.is_some() || !spec.logins.is_empty() || spec.fallback_login.is_some()
+                if spec.umask.is_some()
+                    || !spec.logins.is_empty()
+                    || spec.fallback_login.is_some()
+                    || spec.uid.is_some()
+                    || spec.gid.is_some()
                 {
                     warnings.push("shell-only command_line settings are ignored by the cli".into());
                 }
@@ -216,6 +241,50 @@ impl CommandLine {
                     name: spec.dialect.clone(),
                     config,
                     persist: spec.persist_config,
+                }
+            }
+            EngineChoice::Cmd => {
+                // No built-in dialect: the descriptor names one, and a missing or invalid one
+                // stops the service here.
+                let text = ctx
+                    .catalog
+                    .descriptor(KIND_CMD_DIALECT, &spec.dialect)
+                    .map_err(|e| format!("cmd dialect: {e}"))?;
+                let dialect = CmdDialect::from_yaml(&text)
+                    .map_err(|e| format!("cmd dialect {}: {e}", spec.dialect))?
+                    .compile(limits.template_fuel)
+                    .map_err(|e| format!("cmd dialect {}: {e}", spec.dialect))?;
+                if world.is_none() {
+                    return Err("the cmd engine needs a `filesystem` section".into());
+                }
+                let Some(cwd) = spec.cwd.clone() else {
+                    return Err(
+                        "the cmd engine needs `command_line.cwd` (Windows form, `C:\\...`)".into(),
+                    );
+                };
+                let drive = cwd
+                    .chars()
+                    .next()
+                    .filter(|_| cwd.chars().nth(1) == Some(':'))
+                    .map(|c| c.to_ascii_uppercase());
+                if !drive.is_some_and(|d| dialect.drives.iter().any(|(l, _)| *l == d)) {
+                    return Err(format!(
+                        "command_line.cwd {cwd:?} is not on a drive of cmd dialect {}",
+                        spec.dialect
+                    ));
+                }
+                if spec.umask.is_some() || spec.fallback_login.is_some() {
+                    warnings.push("umask and fallback_login are ignored by the cmd engine".into());
+                }
+                if spec.config.is_some() || spec.persist_config {
+                    warnings.push("command_line.config is ignored by the cmd engine".into());
+                }
+                Prepared::Cmd {
+                    dialect,
+                    cwd,
+                    logins: spec.logins.clone(),
+                    uid: spec.uid.unwrap_or(0),
+                    gid: spec.gid.unwrap_or(0),
                 }
             }
         };
@@ -264,11 +333,62 @@ impl CommandLine {
         self.tokens.clone()
     }
 
+    /// Whether the command line works on the per-actor filesystem the POSIX way (the
+    /// `shell` engine): only then are SFTP and SCP served over it. The `cmd` engine works on
+    /// the world too, but through drive letters SFTP and SCP would not show.
+    pub fn has_filesystem(&self) -> bool {
+        matches!(self.engine, Prepared::Shell { .. }) && self.world.is_some()
+    }
+
+    /// Most bytes of file content the connection's copy of the world holds (0 without a
+    /// filesystem).
+    pub fn max_file_bytes(&self) -> u64 {
+        self.world.as_ref().map(|w| w.max_bytes()).unwrap_or(0)
+    }
+
+    /// The file-creation mask of the shell engine.
+    pub fn umask(&self) -> Option<u32> {
+        match &self.engine {
+            Prepared::Shell { umask, .. } => Some(*umask),
+            Prepared::Cli { .. } | Prepared::Cmd { .. } => None,
+        }
+    }
+
+    /// The virtual logins a typed user name maps to, in the order the shell tries them
+    /// (`logins`, then the name itself, then `fallback_login`).
+    pub fn login_candidates(&self, username: &str) -> Vec<String> {
+        match &self.engine {
+            Prepared::Shell {
+                logins, fallback, ..
+            } => {
+                let login = logins
+                    .get(username)
+                    .cloned()
+                    .unwrap_or_else(|| username.to_owned());
+                let mut out = vec![login];
+                if let Some(f) = fallback
+                    && !out.contains(f)
+                {
+                    out.push(f.clone());
+                }
+                out
+            }
+            Prepared::Cmd { logins, .. } => vec![
+                logins
+                    .get(username)
+                    .cloned()
+                    .unwrap_or_else(|| username.to_owned()),
+            ],
+            Prepared::Cli { .. } => Vec::new(),
+        }
+    }
+
     /// Whether the dialect shows a prompt to a client without a terminal (line-mode Telnet).
     pub fn prompts_without_pty(&self) -> bool {
         match &self.engine {
             Prepared::Shell { dialect, .. } => dialect.dialect.terminal.prompt_without_pty,
             Prepared::Cli { dialect, .. } => dialect.dialect.terminal.prompt_without_pty,
+            Prepared::Cmd { dialect, .. } => dialect.dialect.terminal.prompt_without_pty,
         }
     }
 }
@@ -428,6 +548,29 @@ impl ConnRuntime {
         &self.telemetry
     }
 
+    /// The command line of the instance.
+    pub fn command_line(&self) -> &CommandLine {
+        &self.cmd
+    }
+
+    /// Time and randomness.
+    pub fn env(&self) -> &Arc<dyn Env> {
+        &self.env
+    }
+
+    /// The connection's copy of the actor's world, loading it on first use (`None` without a
+    /// filesystem). The SFTP and SCP file system works on the same copy as the channels'
+    /// command lines, saved by [`ConnRuntime::finish`].
+    pub async fn files(&self) -> Option<Result<SharedFs, String>> {
+        let ws = self.workspace.as_ref()?;
+        Some(ws.fs().await)
+    }
+
+    /// The copy when it is already loaded.
+    pub fn loaded_files(&self) -> Option<SharedFs> {
+        self.workspace.as_ref().and_then(Workspace::loaded)
+    }
+
     fn cli_key(&self, name: &str) -> StateKey {
         StateKey {
             decoy: self.cmd.decoy.clone(),
@@ -570,6 +713,49 @@ impl ConnRuntime {
                     params,
                     options(),
                 ))
+            }
+            Prepared::Cmd {
+                dialect,
+                cwd,
+                logins,
+                uid,
+                gid,
+            } => {
+                let ws = self
+                    .workspace
+                    .as_ref()
+                    .ok_or_else(|| "no filesystem".to_owned())?;
+                let fs = ws.fs().await?;
+                let report = ws.load_report();
+                if report.skipped > 0 && channel_is_first(channel) {
+                    self.telemetry.send(Note::Anomaly {
+                        protocol: "service",
+                        code: "world_partly_loaded".into(),
+                        detail: format!(
+                            "{} entries left out of the session's copy: {}",
+                            report.skipped,
+                            report.first_error.unwrap_or_default()
+                        ),
+                    });
+                }
+                let persona = CmdPersona {
+                    facts: self.cmd.facts.clone(),
+                    user: logins
+                        .get(username)
+                        .cloned()
+                        .unwrap_or_else(|| username.to_owned()),
+                    cwd: cwd.clone(),
+                    uid: *uid,
+                    gid: *gid,
+                };
+                let params = SessionParams {
+                    conn: self.conn.clone(),
+                    env: self.env.clone(),
+                    hooks: self.hooks(channel, Some(fs.clone())),
+                    limits: self.cmd.limits.clone(),
+                };
+                ShellSession::cmd(dialect.clone(), persona, Box::new(fs), params, options())
+                    .map_err(|e| e.to_string())
             }
         }
     }

@@ -67,6 +67,29 @@ pub trait StateStore: Send + Sync + 'static {
         delta: i64,
         ttl: Option<Duration>,
     ) -> BoxFuture<'a, Result<i64, StateError>>;
+
+    /// Writes `value` only when the stored value equals `expected` (`None`: no live value);
+    /// returns whether the write happened.
+    ///
+    /// The default body reads, compares and writes in three steps, so it is atomic only
+    /// when the store serialises writers itself; stores shared between nodes override it
+    /// with a native compare-and-set ([`MemoryStateStore`] does it under its lock).
+    fn compare_and_swap<'a>(
+        &'a self,
+        key: &'a StateKey,
+        expected: Option<&'a serde_json::Value>,
+        value: serde_json::Value,
+        ttl: Option<Duration>,
+    ) -> BoxFuture<'a, Result<bool, StateError>> {
+        Box::pin(async move {
+            let current = self.get(key).await?;
+            if current.as_ref() != expected {
+                return Ok(false);
+            }
+            self.put(key, value, ttl).await?;
+            Ok(true)
+        })
+    }
 }
 
 struct Entry {
@@ -238,6 +261,23 @@ impl StateStore for MemoryStateStore {
             n
         });
         Box::pin(async move { result })
+    }
+
+    fn compare_and_swap<'a>(
+        &'a self,
+        key: &'a StateKey,
+        expected: Option<&'a serde_json::Value>,
+        value: serde_json::Value,
+        ttl: Option<Duration>,
+    ) -> BoxFuture<'a, Result<bool, StateError>> {
+        let now = self.env.monotonic();
+        let mut inner = self.inner.lock();
+        let current = Self::live(&inner.map, key, now).map(|e| &e.value);
+        let swapped = current == expected;
+        if swapped {
+            self.insert(&mut inner, key, value, ttl);
+        }
+        Box::pin(async move { Ok(swapped) })
     }
 }
 

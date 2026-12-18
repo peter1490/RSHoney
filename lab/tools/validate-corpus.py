@@ -3,7 +3,8 @@
 # requires-python = ">=3.10"
 # dependencies = ["pyyaml==6.0.3"]
 # ///
-"""Validate the Golden Lab corpus and target definitions against lab/corpus/FORMAT.md (v1).
+"""Validate the Golden Lab corpus and target definitions against lab/corpus/FORMAT.md (v1, and
+format 2 of section 2.1 in files that declare `format: 2`).
 
     lab/tools/validate-corpus.sh                 # everything under lab/corpus and lab/refs
     lab/tools/validate-corpus.sh lab/corpus/smtp # one set (or file, or target.yaml)
@@ -40,6 +41,11 @@ MAX_SEND = 16 * 1024 * 1024
 MAX_FILE = 8 * 1024 * 1024
 KEBAB = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 PH_OK = re.compile(r"^(target\.(host|addr|port)|client\.(addr|port)|rand\.(alnum|hex|digits):([0-9]+)(#([A-Za-z0-9_-]+))?)$")
+# Format 2 placeholders (FORMAT.md section 2.1).
+PH2_VAR = re.compile(r"^var\.([A-Za-z0-9_-]+)$")
+PH2_FACT = re.compile(r"^fact\.[A-Za-z0-9_.-]+$")
+PH2_REGION = re.compile(r"^(begin|end|len(?:\.(hex|u8|u16be|u16le|u24le|u32be|u32le))?):([A-Za-z0-9_-]+)$")
+VAR_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 TARGET_KEYS = {"ref", "reference", "name", "id", "variant", "description", "product", "host", "services", "facts",
                "persona", "persona_facts"}
 
@@ -86,10 +92,12 @@ def decode_escapes(s: str):
     return bytes(out), None
 
 
-def parse_send(s: str, where, rep: Report):
+def parse_send(s: str, where, rep: Report, fmt: int = 1, state: dict | None = None):
     """Split like rsh-lab: raw `{{...}}` are placeholders, escapes are decoded in literal parts only.
 
-    Returns a list of ("lit", bytes) and ("ph", kind, length-or-None) parts, or None on error."""
+    Returns a list of ("lit", bytes) and ("ph", kind, length-or-None) parts, or None on error.
+    With `fmt` 2, `state` holds the variables extracted so far (`vars`) and the regions begun
+    and ended (`begun`, `ended`, `lens`)."""
     parts = []
     named = {}
     rest = s
@@ -111,8 +119,35 @@ def parse_send(s: str, where, rep: Report):
         expr = rest[i + 2 : j].strip()
         rest = rest[j + 2 :]
         pm = PH_OK.match(expr)
+        if not pm and fmt == 2 and state is not None:
+            vm, rm = PH2_VAR.match(expr), PH2_REGION.match(expr)
+            if vm:
+                if vm.group(1) not in state["vars"]:
+                    rep.err(where, f"variable {vm.group(1)!r} is not extracted by an earlier recv step")
+                parts.append(("ph", expr, None))
+                continue
+            if PH2_FACT.match(expr):
+                parts.append(("ph", expr, None))
+                continue
+            if rm:
+                kind, name = rm.group(1), rm.group(3)
+                if kind == "begin":
+                    if name in state["begun"]:
+                        rep.err(where, f"region {name!r} begins twice")
+                    state["begun"].add(name)
+                elif kind == "end":
+                    if name not in state["begun"]:
+                        rep.err(where, f"region {name!r} ends before it begins")
+                    if name in state["ended"]:
+                        rep.err(where, f"region {name!r} ends twice")
+                    state["ended"].add(name)
+                else:
+                    state["lens"].add(name)
+                    parts.append(("ph", expr, None))
+                continue
         if not pm:
-            rep.err(where, f"unknown placeholder {{{{{expr}}}}}")
+            rep.err(where, f"unknown placeholder {{{{{expr}}}}}" + (" (format 2 only)" if fmt == 1 and (
+                PH2_VAR.match(expr) or PH2_FACT.match(expr) or PH2_REGION.match(expr)) else ""))
             return None
         if pm.group(4):
             n = int(pm.group(5))
@@ -251,13 +286,35 @@ def check_resp_stream(stream: str, where, tags, rep: Report):
             pos = e + 4 + size
 
 
-def check_recv(v, where, transport, rep):
+def check_recv(v, where, transport, rep, fmt: int = 1, state: dict | None = None):
     if not isinstance(v, dict):
         rep.err(where, "recv must be a map")
         return
     for k in v:
+        if k == "extract" and fmt == 2:
+            continue
         if k not in ("until", "idle_ms", "max_bytes", "timeout_ms", "bytes", "delimiter"):
-            rep.err(where, f"unknown recv key {k!r}")
+            rep.err(where, f"unknown recv key {k!r}" + (" (format 2 only)" if k == "extract" else ""))
+    if fmt == 2 and "extract" in v:
+        ex = v["extract"]
+        if not isinstance(ex, dict) or not ex:
+            rep.err(where, "recv.extract must be a non-empty map of variable to regular expression")
+        else:
+            for name, rx in ex.items():
+                if not isinstance(name, str) or not VAR_NAME.match(name):
+                    rep.err(where, f"extract: bad variable name {name!r}")
+                    continue
+                if not isinstance(rx, str) or not rx or len(rx.encode()) > 1024:
+                    rep.err(where, f"extract.{name}: a regular expression of 1..1024 bytes")
+                    continue
+                try:
+                    # Python's syntax approximates Rust's `regex` for the constructs the corpus uses.
+                    re.compile(rx)
+                except re.error as e:
+                    rep.err(where, f"extract.{name}: {e}")
+                    continue
+                if state is not None:
+                    state["vars"].add(name)
     until = v.get("until", "idle")
     if until not in ("close", "idle", "bytes", "delimiter"):
         rep.err(where, f"recv.until {until!r} invalid")
@@ -283,7 +340,7 @@ def check_recv(v, where, transport, rep):
         rep.warn(where, "until: close over udp behaves as idle")
 
 
-def check_probe(p, where, defaults, rep: Report, services_used: set):
+def check_probe(p, where, defaults, rep: Report, services_used: set, fmt: int = 1):
     if not isinstance(p, dict):
         rep.err(where, "probe must be a map")
         return None
@@ -293,8 +350,15 @@ def check_probe(p, where, defaults, rep: Report, services_used: set):
         return None
     w = f"{where} probe {pid}"
     for k in p:
+        if k == "fresh_server" and fmt == 2:
+            if not isinstance(p[k], bool):
+                rep.err(w, "fresh_server must be true or false")
+            continue
         if k not in ("id", "description", "tags", "transport", "service", "steps"):
-            rep.warn(w, f"unknown key {k!r}")
+            if k == "fresh_server":
+                rep.err(w, "fresh_server is format 2 only")
+            else:
+                rep.warn(w, f"unknown key {k!r}")
     tags = p.get("tags") or []
     if not isinstance(tags, list) or not all(isinstance(t, str) and t and not re.search(r"\s", t) for t in tags):
         rep.err(w, "tags must be a list of non-empty words")
@@ -316,9 +380,11 @@ def check_probe(p, where, defaults, rep: Report, services_used: set):
     if len(steps) > MAX_STEPS:
         rep.err(w, f"more than {MAX_STEPS} steps")
     closed = False
+    shut = False
     tls = transport == "tls"
     has_recv = False
     stream: list[str] = []
+    state = {"vars": set(), "begun": set(), "ended": set(), "lens": set()}
     for i, st in enumerate(steps):
         sw = f"{w} step {i}"
         if not isinstance(st, dict) or len(st) != 1:
@@ -327,13 +393,15 @@ def check_probe(p, where, defaults, rep: Report, services_used: set):
         (k, v), = st.items()
         if closed:
             rep.err(sw, "step after close")
+        if shut and k in ("send", "send_hex", "send_b64", "starttls"):
+            rep.err(sw, "nothing can be sent after shutdown")
         if k == "send":
             if not isinstance(v, str):
                 rep.err(sw, "send must be a string")
                 continue
             if any("\u0080" <= ch <= "ÿ" for ch in v):
                 rep.warn(sw, "send contains U+0080-U+00FF (sent as two UTF-8 bytes)")
-            parts = parse_send(v, sw, rep)
+            parts = parse_send(v, sw, rep, fmt, state)
             if parts is None:
                 continue
             if sum(len(p[1]) for p in parts if p[0] == "lit") > MAX_SEND:
@@ -359,7 +427,15 @@ def check_probe(p, where, defaults, rep: Report, services_used: set):
                 rep.err(sw, "send_b64 is not valid base64")
         elif k == "recv":
             has_recv = True
-            check_recv(v, sw, transport, rep)
+            check_recv(v, sw, transport, rep, fmt, state)
+        elif k == "shutdown" and fmt == 2:
+            if v not in ({}, None):
+                rep.err(sw, "shutdown takes an empty map")
+            if transport == "udp":
+                rep.err(sw, "shutdown is not possible over udp")
+            if shut:
+                rep.err(sw, "second shutdown")
+            shut = True
         elif k == "sleep_ms":
             if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= MAX_WAIT_MS:
                 rep.err(sw, f"sleep_ms must be an integer 0..={MAX_WAIT_MS}")
@@ -385,6 +461,10 @@ def check_probe(p, where, defaults, rep: Report, services_used: set):
             closed = True
         else:
             rep.err(sw, f"unknown step {k!r}")
+    for name in sorted(state["begun"] - state["ended"]):
+        rep.err(w, f"region {name!r} begins but does not end")
+    for name in sorted(state["lens"] - state["begun"]):
+        rep.err(w, f"length of region {name!r} that is never delimited")
     if not has_recv:
         rep.warn(w, "no recv step: the response will not be analysed")
     joined = "".join(stream)
@@ -418,8 +498,12 @@ def check_set_dir(d, rep: Report, services_used: set) -> int:
             rep.err(rel, "top level must be a map")
             continue
         for k in doc:
-            if k not in ("set", "version", "description", "defaults", "probes"):
+            if k not in ("set", "version", "description", "defaults", "probes", "format"):
                 rep.warn(rel, f"unknown top-level key {k!r}")
+        fmt = doc.get("format", 1)
+        if fmt not in (1, 2) or isinstance(fmt, bool):
+            rep.err(rel, f"format {fmt!r}: 1 or 2")
+            fmt = 1
         if doc.get("set") != name:
             rep.err(rel, f"set {doc.get('set')!r} differs from directory {name!r}")
         if not isinstance(doc.get("version"), int) or doc["version"] < 1:
@@ -437,7 +521,7 @@ def check_set_dir(d, rep: Report, services_used: set) -> int:
             rep.err(rel, "probes must be a non-empty list")
             continue
         for i, p in enumerate(probes):
-            pid = check_probe(p, f"{rel}#{i}", defaults, rep, services_used)
+            pid = check_probe(p, f"{rel}#{i}", defaults, rep, services_used, fmt)
             if pid:
                 if pid in ids:
                     rep.err(rel, f"probe id {pid} already used in {ids[pid]}")

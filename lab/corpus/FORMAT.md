@@ -1,7 +1,10 @@
-# Probe corpus and target definition — format v1
+# Probe corpus and target definition — formats 1 and 2
 
 This file is the reference for the files under `lab/corpus/` and `lab/refs/`. The loader and
 linter live in `crates/rsh-lab` (`rsh-lab corpus lint`). Plan background: `docs/03-fidelity-engine.md` §4–§5, §10.
+Format 2 (§2.1) extends format 1; the loader reads both. Every set of `lab/corpus/` is format 1
+today, and the published profiles are bound to the SHA-256 of their (format 1) set: new probes
+go into a new set version, written in format 2 when they need its features.
 
 ## 1. Layout
 
@@ -48,6 +51,7 @@ probes:
 |---|---|---|
 | `set` | yes | Set name, kebab-case, equal to the directory name |
 | `version` | yes | Integer ≥ 1 |
+| `format` | no | Corpus format, `1` (default) or `2`; the same in every file of the set |
 | `description` | no | Free text |
 | `defaults.transport` | no | `tcp` (default), `tls` (TLS from the first byte, permissive client) or `udp` |
 | `defaults.service` | no | Service name, resolved through the target definition (`services:` in `target.yaml`) |
@@ -131,6 +135,68 @@ capture so the analysis can recognise reflections.
 `N` is 1–4096. Two named placeholders with the same `#name` must have the same kind and length.
 To send a literal `{{`, write `\x7b\x7b`.
 
+## 2.1 Format 2
+
+A file with `format: 2` may use everything of format 1 plus the features below; using any of
+them in a format-1 file is an error.
+
+**Variables from an earlier response.** A `recv` step may extract values from the bytes it
+received; a later `send` inserts them with `{{var.<name>}}`:
+
+```yaml
+- send: "GET / HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n"
+- recv: { until: idle, extract: { etag: '(?m)^ETag: ("[^"\r\n]*")' } }
+- send: "GET / HTTP/1.1\r\nHost: {{target.host}}\r\nIf-None-Match: {{var.etag}}\r\n\r\n"
+- recv: {}
+```
+
+`extract` maps variable names (`[A-Za-z0-9_-]+`) to regular expressions (Rust `regex` syntax over
+bytes, at most 1024 bytes, compiled with a 1 MiB size limit). The value is capture group 1 when
+the expression has a group, else the whole match; the first match counts. Each extraction is
+recorded in the capture (`extractions`: variable, step, offset and length in the received
+stream). A variable must be extracted by a `recv` step before the step that uses it (linted). At
+run time a `send` whose variable was not extracted (no match) sends nothing and records the
+error in its step.
+
+**Persona facts.** `{{fact.<dotted.path>}}` inserts a fact of the target definition (§3, the
+flattened key); `{{fact.<path>.<n>}}` picks element `n` (from 0) of a list fact. A list fact
+without an index, or a missing fact, is a run-time error of that step. The value is recorded
+as an expansion (`fact.<path>`), so the analysis treats it as a request value and the
+compiler can tell it is persona-specific.
+
+**Computed lengths.** Regions of sent bytes are delimited by `{{begin:<name>}}` and
+`{{end:<name>}}` (no bytes); `{{len:<name>}}` writes the region's length in decimal,
+`{{len.hex:<name>}}` in lower-case hex (chunk sizes), and `{{len.u8:…}}`, `{{len.u16be:…}}`,
+`{{len.u16le:…}}`, `{{len.u24le:…}}`, `{{len.u32be:…}}`, `{{len.u32le:…}}` as fixed-width binary
+integers. A region may span later `send` steps of the probe; the steps up to its end are then
+expanded when the length is (so they may use only variables extracted before it). A
+fixed-width length may lie inside a region, its own included (PostgreSQL message lengths); a
+decimal or hex length may not (its width depends on its value). Each region begins once and
+ends once, after it begins.
+
+```yaml
+- send: "POST /xmlrpc.php HTTP/1.1\r\nHost: {{target.host}}\r\nContent-Length: {{len:body}}\r\n\r\n"
+- send: "{{begin:body}}<methodCall><methodName>pingback.ping</methodName>…<string>http://{{target.host}}/</string>…{{end:body}}"
+- recv: {}
+```
+
+**Fresh server.** `fresh_server: true` on a probe says that its answer depends on the
+server's state since start (host caches, penalty lists, connection counters). Before every run
+of such a probe the capture runs the target's restart command (`product.deployment.restart`,
+§3) and waits until the service accepts connections; without a restart command the probe is
+skipped and listed in the capture manifest's `skipped`.
+
+**Half-close, then read.** The step `shutdown: {}` half-closes the client's sending side
+(TCP FIN, TLS close_notify); later `recv` steps read what the server sends after it. Nothing can
+be sent after `shutdown`; `close: {mode: fin}` after it waits for the server's close without
+a second FIN.
+
+```yaml
+- send: "GET / HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n"
+- shutdown: {}
+- recv: { until: close }
+```
+
 ## 3. Target definition (`lab/refs/<ref>/target.yaml`)
 
 One file per reference instance. A second installation of the same product with a different
@@ -157,6 +223,12 @@ facts:                        # persona facts of THIS instance (aliases accepted
   addresses: [10.20.0.5]      # lists are allowed: every element is a fact value
   tls: { cn: www.example.test }   # nested maps are flattened to dotted keys: tls.cn
 ```
+
+`product.deployment.restart` (optional) is the command that restarts the reference for
+`fresh_server` probes: a list of strings run without a shell (for instance
+`[docker, restart, rshlab-mysql-8-4-13-db-1]`), with optional `restart_timeout_ms` (default
+120000), `restart_ready_ms` (default 60000: how long the service may take to accept connections
+again) and `restart_settle_ms` (default 500) beside it.
 
 Facts are what the variability analysis binds varying bytes to ("persona-derived"), directly or
 through an encoding (lower/upper case, hex, base64, URL encoding, first DNS label). Give every

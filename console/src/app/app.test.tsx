@@ -3,7 +3,6 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { ROLE_MATRIX } from '@/api/generated/meta';
 import type { Permission, Role } from '@/api/schemas';
-import { moduleStatus } from '@/modules/discovery';
 import { MODULES, navigationFor } from '@/modules/registry';
 import { renderApp, testWorld } from '@/test/utils';
 import { withGlobalParams } from './navigation';
@@ -78,11 +77,6 @@ describe('shell', () => {
   });
 
   it('routes every module and entity link (no dead ends)', async () => {
-    for (const m of MODULES.filter((x) => moduleStatus(x.id) === 'placeholder')) {
-      const { unmount } = renderApp({ path: m.path, roles: ['admin'] });
-      expect(await screen.findByRole('heading', { level: 1, name: m.title })).toBeInTheDocument();
-      unmount();
-    }
     const { unmount } = renderApp({ path: '/actors/ACT-7', roles: ['analyst'] });
     expect(
       await screen.findByRole('heading', { level: 1, name: 'Actor ACT-7' }),

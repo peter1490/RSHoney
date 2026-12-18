@@ -17,6 +17,10 @@ use super::alerts::AlertRepository;
 use super::artifacts::StoreArtifactCatalog;
 use super::audit::StateAuditLog;
 use super::credentials::EventCredentialStore;
+use super::credintel::{FindingsDirectoryIndex, StoreHoneyCredentials, StorePatternStore};
+use super::exploits::StoreExploitStats;
+use super::feeds::StorePipelineFeeds;
+use super::novelty::StoreNoveltyQueue;
 use super::objects::{BucketObjects, Buckets, ObjectIndex};
 use super::overview::{StoreActivity, StoreSignals};
 use super::sessions::EventSessionStore;
@@ -26,12 +30,19 @@ use super::{BackendLimits, StateShared};
 use crate::app::{ApiBuilder, RepoBackend};
 use crate::audit::AuditLog;
 use crate::modules::actors::store::ClusterPort;
+use crate::modules::admin::pipeline::PipelineMaintenance;
 use crate::modules::artifacts::model::ArtifactCatalog;
 use crate::modules::credentials::CredentialStore;
+use crate::modules::credentials::directory::DirectoryIndex;
+use crate::modules::credentials::honey::HoneyCredentialStore;
+use crate::modules::credentials::patterns::PatternStore;
 use crate::modules::detection::alerts::Alert;
+use crate::modules::exploits::novelty::NoveltyQueue;
+use crate::modules::exploits::stats::ExploitStats;
 use crate::modules::honeytokens::model::TripStore;
 use crate::modules::overview::ports::{ActivityStats, PlatformSignals};
 use crate::modules::sessions::model::SessionStore;
+use crate::modules::sharing::ports::PipelineFeeds;
 use crate::modules::system::{Check, ReadinessProbe};
 use crate::store::Repository;
 
@@ -47,6 +58,7 @@ pub struct StoreBackend {
     buckets: Buckets,
     env: Arc<dyn Env>,
     limits: BackendLimits,
+    actor_state: Option<Arc<dyn rsh_core::ports::ActorStateStore>>,
 }
 
 impl StoreBackend {
@@ -68,7 +80,21 @@ impl StoreBackend {
             buckets,
             env,
             limits,
+            actor_state: None,
         }
+    }
+
+    /// The keyed documents shared with the workers (revisions required): actor merge, split
+    /// and pins are queued there for the clustering engine (namespace `cluster_ops`).
+    pub fn with_actor_state(mut self, docs: Arc<dyn rsh_core::ports::ActorStateStore>) -> Self {
+        if docs.supports_revisions() {
+            self.actor_state = Some(docs);
+        } else {
+            tracing::warn!(
+                "actor-state store without revisions: actor merge, split and pins stay refused"
+            );
+        }
+        self
     }
 
     /// A backend on `rsh-store`'s in-memory doubles (tests and explicit development runs only).
@@ -127,10 +153,13 @@ impl StoreBackend {
 
     /// The session store on the pipeline's summaries, the events store behind it.
     pub fn summaries(&self) -> Arc<SummarySessionStore> {
-        Arc::new(SummarySessionStore::new(
-            self.shared.state.clone(),
-            self.sessions(),
-        ))
+        Arc::new(
+            SummarySessionStore::new(self.shared.state.clone(), self.sessions()).with_rollups(
+                self.events.clone(),
+                self.env.clone(),
+                self.limits.default_session_window,
+            ),
+        )
     }
 
     /// Alerts on the pipeline's `alerts` and `alert_details` rows.
@@ -140,10 +169,29 @@ impl StoreBackend {
 
     /// Actors and campaigns on the cluster stage's rows.
     pub fn actors(&self) -> Arc<StoreClusterPort> {
-        Arc::new(StoreClusterPort::new(
-            self.shared.state.clone(),
-            self.limits.max_collection_scan,
-        ))
+        let port =
+            StoreClusterPort::new(self.shared.state.clone(), self.limits.max_collection_scan)
+                .with_analyst_log(super::actors::AnalystLog {
+                    overlays: Arc::new(super::docs::DocRepository::new(
+                        self.shared.clone(),
+                        "actor_overlay",
+                        super::actors::MAX_OPERATIONS,
+                    )),
+                    operations: Arc::new(super::docs::DocRepository::new(
+                        self.shared.clone(),
+                        "actor_operation",
+                        super::actors::MAX_OPERATIONS,
+                    )),
+                    env: self.env.clone(),
+                });
+        Arc::new(match &self.actor_state {
+            Some(docs) => port.with_queue(super::actors::ClusterQueue {
+                docs: docs.clone(),
+                namespace: super::actors::CLUSTER_OPS_NAMESPACE.to_owned(),
+                env: self.env.clone(),
+            }),
+            None => port,
+        })
     }
 
     /// Credential attempts on the events store.
@@ -156,14 +204,31 @@ impl StoreBackend {
         ))
     }
 
+    /// The novelty queue on the novelty stage's findings, its examples' events and, with the
+    /// workers' document store, the verdict feed of the engine.
+    pub fn novelty(&self) -> StoreNoveltyQueue {
+        let queue = StoreNoveltyQueue::new(self.shared.clone(), super::novelty::MAX_SCAN)
+            .with_events(self.events.clone());
+        match &self.actor_state {
+            Some(docs) => queue.with_verdict_feed(super::novelty::VerdictFeed {
+                docs: docs.clone(),
+                namespace: super::novelty::NOVELTY_VERDICTS_NAMESPACE.to_owned(),
+            }),
+            None => queue,
+        }
+    }
+
     /// Artifacts on the objects rows and the malware stage's analyses.
     pub fn artifacts(&self) -> Arc<StoreArtifactCatalog> {
         let bucket: Arc<dyn ObjectStore> = self.buckets.artifacts.clone();
-        Arc::new(StoreArtifactCatalog::new(
-            self.shared.state.clone(),
-            bucket,
-            self.limits.max_collection_scan,
-        ))
+        Arc::new(
+            StoreArtifactCatalog::new(
+                self.shared.state.clone(),
+                bucket,
+                self.limits.max_collection_scan,
+            )
+            .with_events(self.events.clone()),
+        )
     }
 
     /// Honeytoken trips on the trip rows.
@@ -197,7 +262,18 @@ impl StoreBackend {
         let actors: Arc<dyn ClusterPort> = self.actors();
         let credentials: Arc<dyn CredentialStore> = self.credentials();
         let artifacts: Arc<dyn ArtifactCatalog> = self.artifacts();
-        let trips: Arc<dyn TripStore> = self.trips();
+        let trip_rows = self.trips();
+        let trips: Arc<dyn TripStore> = trip_rows.clone();
+        let scan = self.limits.max_collection_scan;
+        let patterns: Arc<dyn PatternStore> =
+            Arc::new(StorePatternStore::new(self.shared.state.clone(), scan));
+        let directory: Arc<dyn DirectoryIndex> =
+            Arc::new(FindingsDirectoryIndex::new(self.shared.state.clone(), scan));
+        let honey: Arc<dyn HoneyCredentialStore> = Arc::new(StoreHoneyCredentials::new(
+            self.shared.clone(),
+            trip_rows,
+            scan,
+        ));
         let objects: Arc<dyn ObjectStore> = Arc::new(BucketObjects::new(self.buckets.clone()));
         // The sessions module layers its session catalogue under this index.
         let index = Arc::new(ObjectIndex::new(
@@ -213,13 +289,117 @@ impl StoreBackend {
             .with_port::<dyn CredentialStore>(credentials)
             .with_port::<dyn ArtifactCatalog>(artifacts)
             .with_port::<dyn TripStore>(trips)
+            .with_port::<dyn PatternStore>(patterns)
+            .with_port::<dyn DirectoryIndex>(directory)
+            .with_port::<dyn HoneyCredentialStore>(honey)
+            .with_port::<dyn PipelineFeeds>(Arc::new(StorePipelineFeeds::new(
+                self.shared.state.clone(),
+                super::feeds::MAX_SCAN,
+            )))
+            .with_port::<dyn ExploitStats>(Arc::new(StoreExploitStats::new(
+                self.shared.state.clone(),
+                super::exploits::MAX_SCAN,
+            )))
+            .with_port::<dyn NoveltyQueue>(Arc::new(self.novelty()))
             .with_port::<dyn ActivityStats>(Arc::new(StoreActivity::new(self.shared.state.clone())))
             .with_port::<dyn PlatformSignals>(Arc::new(StoreSignals::new(
                 self.shared.state.clone(),
             )))
+            .with_port::<dyn PipelineMaintenance>(Arc::new(
+                super::maintenance::StorePipelineMaintenance::new(
+                    self.events.clone(),
+                    super::derived::DerivedRows::new(self.shared.state.clone()),
+                ),
+            ))
             .with_port::<dyn ObjectStore>(objects)
             .with_port::<ObjectIndex>(index)
             .with_port::<dyn ReadinessProbe>(Arc::new(Probe(self.clone())))
+    }
+}
+
+impl StoreBackend {
+    /// Injects the library engines a deployment runs, over these stores: `rsh-malware`'s
+    /// archive writer (AES-256 by default, its custody record inside) reading samples from the
+    /// artifacts bucket, `rsh-publish`'s disclosure packager (tar archives in the captures
+    /// bucket, indexed by reference on the state store) and the report renderer writing its
+    /// output to the captures bucket (served by `downloadObject`). Call it after
+    /// [`StoreBackend::install`]; the test suites keep the development ports instead (ZipCrypto
+    /// archives, an in-memory vault, in-memory packages and reports).
+    pub fn install_engines(&self, builder: ApiBuilder) -> ApiBuilder {
+        use crate::modules::artifacts::MAX_ARCHIVE_BYTES;
+        use crate::modules::artifacts::malware::{BucketSampleVault, MalwareArchiveBuilder};
+        use crate::modules::artifacts::model::{ArchiveBuilder, SampleVault};
+        use crate::modules::reports::render::{ReportRenderer, StoredReportRenderer};
+        use crate::modules::sharing::ports::DisclosurePackager;
+        use crate::modules::sharing::publish::PublishDisclosurePackager;
+        let bucket: Arc<dyn ObjectStore> = self.buckets.artifacts.clone();
+        // Packages the API builds go to the captures bucket, without the expiry tag.
+        let built: Arc<dyn ObjectStore> = self.buckets.captures.clone();
+        let index = Arc::new(super::docs::DocRepository::new(
+            self.shared.clone(),
+            "disclosure_archive",
+            self.limits.max_collection_scan,
+        ));
+        builder
+            .with_port::<dyn SampleVault>(Arc::new(BucketSampleVault::new(
+                bucket,
+                MAX_ARCHIVE_BYTES,
+            )))
+            .with_port::<dyn ArchiveBuilder>(Arc::new(MalwareArchiveBuilder::new(
+                self.env.clone(),
+                MAX_ARCHIVE_BYTES,
+            )))
+            .with_port::<dyn DisclosurePackager>(Arc::new(PublishDisclosurePackager::new(
+                built.clone(),
+                index,
+            )))
+            .with_port::<dyn ReportRenderer>(Arc::new(StoredReportRenderer::new(
+                built,
+                Arc::new(super::docs::DocRepository::new(
+                    self.shared.clone(),
+                    "report_job",
+                    self.limits.max_collection_scan,
+                )),
+                self.env.clone(),
+            )))
+    }
+
+    /// Injects `rsh-world` as the world builder's checker and content queue, generating with
+    /// `catalog` and checking against `policy`'s deny lists; the definitions, jobs and outputs
+    /// are documents on the state store. The world policy port is set to `policy` too.
+    pub fn install_world_engine(
+        &self,
+        builder: ApiBuilder,
+        catalog: rsh_world::Catalog,
+        policy: crate::modules::world::ports::WorldPolicy,
+    ) -> Result<ApiBuilder, String> {
+        use crate::modules::shared::Resource as _;
+        use crate::modules::world::engine::{WorldEngine, WorldStores};
+        use crate::modules::world::model::WorldDefinition;
+        use crate::modules::world::ports::{ContentQueue, WorldChecker, WorldPolicy};
+        let cap = self.limits.max_collection_scan;
+        let stores = WorldStores {
+            definitions: Arc::new(super::docs::DocRepository::new(
+                self.shared.clone(),
+                WorldDefinition::KIND,
+                cap,
+            )),
+            jobs: Arc::new(super::docs::DocRepository::new(
+                self.shared.clone(),
+                "content_job",
+                cap,
+            )),
+            generated: Arc::new(super::docs::DocRepository::new(
+                self.shared.clone(),
+                "generated_world",
+                cap,
+            )),
+        };
+        let engine = WorldEngine::new(catalog, &policy.deny, stores, self.env.clone())?;
+        Ok(builder
+            .with_port::<WorldPolicy>(Arc::new(policy))
+            .with_port::<dyn WorldChecker>(Arc::new(engine.clone()))
+            .with_port::<dyn ContentQueue>(Arc::new(engine)))
     }
 }
 

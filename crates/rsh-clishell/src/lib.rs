@@ -13,6 +13,10 @@
 //!   routed through a [`hooks::FetchHook`], and "execution" reported through an
 //!   [`hooks::ExecHook`]. Nothing an attacker types is ever executed on the host.
 //!
+//! * [`cmd`] — a **Windows `cmd.exe` emulator** for webshell sessions over the same
+//!   virtual filesystem: `%VAR%` and delayed expansion, `&` `&&` `||`, pipes and
+//!   redirections, one-line `if` and `for`, drive letters, and dialect-driven built-ins.
+//!
 //! [`term`] holds the line discipline (echo, editing keys, history, completion, inline help,
 //! paging), and [`session::ShellSession`] glues a terminal to an engine over generic async
 //! byte streams so an SSH or telnet engine can attach it.
@@ -28,6 +32,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+pub mod cmd;
 pub mod engine;
 pub mod error;
 pub mod event;

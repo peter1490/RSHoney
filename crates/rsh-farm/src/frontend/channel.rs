@@ -94,6 +94,7 @@ impl ChannelFrontend {
                 peer,
                 endpoint,
                 abort: None,
+                client_syn: None,
             }))
             .await
             .ok()?;

@@ -11,6 +11,7 @@ pub mod directory;
 pub mod honey;
 pub mod patterns;
 pub mod rows;
+pub mod seals;
 pub mod validity;
 
 use std::net::IpAddr;
@@ -108,6 +109,15 @@ pub trait CredentialStore: Send + Sync + 'static {
         &self,
         id: CredentialAttemptId,
     ) -> BoxFuture<'_, Result<Option<StoredAttempt>, StoreError>>;
+    /// One attempt with its sealed secret and the record identifier the pipeline bound the
+    /// seal to (`rshoney.credential.extra.credintel.record_id`), when the store knows it. By
+    /// default, [`CredentialStore::get`] without a binding.
+    fn get_bound(
+        &self,
+        id: CredentialAttemptId,
+    ) -> BoxFuture<'_, Result<Option<(StoredAttempt, Option<String>)>, StoreError>> {
+        Box::pin(async move { Ok(self.get(id).await?.map(|a| (a, None))) })
+    }
 }
 
 /// In-memory [`CredentialStore`], bounded.
@@ -223,7 +233,12 @@ pub fn attempt_fields() -> &'static FieldSet {
 pub struct Revealed {
     /// Attempt.
     pub id: CredentialAttemptId,
-    /// The secret as captured (`{"kind": "plaintext", "password": …}` and the other forms).
+    /// The secret in rsh-credintel's form (`RevealedSecret::to_json`), whichever key sealed
+    /// it: `{"type":"password","text":…|null,"hex":…}`,
+    /// `{"type":"challenge_response","scheme":…,"challenge":<hex>,"response":<hex>,
+    /// "crackable":…|null}`, `{"type":"hash","scheme":…,"text":…|null,"hex":…}`; an offered
+    /// public key (not a secret) as `{"type":"public_key","algorithm":…,
+    /// "fingerprint_sha256":…,"blob":<hex>}`.
     pub secret: Value,
     /// Named grant the reveal was made under.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -298,6 +313,10 @@ pub fn register(r: &mut Registrar) {
     r.port(|| Arc::new(validity::ValiditySettings::default()));
     r.port(|| Arc::new(validity::RefusingValidityChecker) as Arc<dyn validity::ValidityChecker>);
     r.repository::<validity::ValidityCheck>("validity_check", 10_000);
+    r.approval_executor(
+        crate::authz::approvals::ApprovalKind::CredentialValidityCheck,
+        Arc::new(validity::ValidityCheckExecutor),
+    );
     r.add(
         Op::get(
             "/api/v1/credentials/patterns",
@@ -632,9 +651,9 @@ async fn reveal(
     ApiPath(id): ApiPath<CredentialAttemptId>,
 ) -> Result<Json<Revealed>, ApiError> {
     let grant = ctx.req.decision.grant().cloned();
-    let stored = ctx
+    let (stored, binding) = ctx
         .port::<dyn CredentialStore>()?
-        .get(id)
+        .get_bound(id)
         .await?
         .ok_or_else(|| ApiError::not_found("credential attempt"))?;
     let SecretField::Sealed(sealed) = &stored.secret else {
@@ -642,14 +661,55 @@ async fn reveal(
             ApiError::not_found("stored secret").detail("no secret is stored for this attempt")
         );
     };
+    // The pipeline's record-bound seals open with rsh-credintel's opener when one is wired;
+    // anything else with the API's secret box.
+    let opener = binding
+        .as_deref()
+        .and_then(|b| ctx.state.port::<dyn seals::SealedSecretOpener>().map(|o| (b, o)));
     // Audit first: a reveal that cannot be recorded does not happen.
-    ctx.audit(AuditEvent::object("credential_attempt", id).detail(json!({
-        "grant": grant.as_ref().map(|g| g.id.to_string()),
-        "reason": grant.as_ref().map(|g| g.reason.clone()),
-        "session": stored.attempt.session_id.to_string(),
-        "username": stored.attempt.username,
-    })))
-    .await?;
+    let record = ctx
+        .audit(AuditEvent::object("credential_attempt", id).detail(json!({
+            "grant": grant.as_ref().map(|g| g.id.to_string()),
+            "reason": grant.as_ref().map(|g| g.reason.clone()),
+            "session": stored.attempt.session_id.to_string(),
+            "username": stored.attempt.username,
+            "record": binding,
+            "opener": if opener.is_some() { "rsh-credintel" } else { "secret_box" },
+        })))
+        .await?;
+    if let Some((record_id, opener)) = opener {
+        let grant_id = grant.as_ref().map(|g| g.id.to_string());
+        let audit_id = record.id.to_string();
+        let principal = ctx.principal().id.clone();
+        let reason = grant.as_ref().map(|g| g.reason.clone()).unwrap_or_default();
+        let secret = opener
+            .open(
+                record_id,
+                sealed,
+                seals::OpenAuthorization {
+                    principal: &principal,
+                    grant: grant_id.as_deref(),
+                    audit_id: &audit_id,
+                    reason: &reason,
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                seals::OpenError::Denied(m) => {
+                    ApiError::forbidden(Permission::CleartextPasswords).detail(m)
+                }
+                e => {
+                    tracing::error!(error = %e, attempt = %id, "credential seal did not open");
+                    ApiError::unavailable().detail("the secret cannot be opened now")
+                }
+            })?;
+        return Ok(Json(Revealed {
+            id,
+            secret,
+            grant: grant.as_ref().map(|g| g.id),
+            grant_expires_at: grant.map(|g| g.expires_at),
+        }));
+    }
     let bytes = ctx
         .port::<dyn SecretBox>()?
         .open(SECRET_CONTEXT, sealed)
@@ -658,10 +718,15 @@ async fn reveal(
             tracing::error!(error = %e, attempt = %id, "secret box refused to open a credential");
             ApiError::unavailable().detail("the secret cannot be opened now")
         })?;
-    let secret = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
-        tracing::error!(attempt = %id, "opened credential secret is not JSON");
-        ApiError::internal()
-    })?;
+    // Typed decoding (rsh-core's captured secret) into rsh-credintel's served form.
+    let secret = seals::served_secret(&bytes)
+        .map_err(|_| {
+            tracing::error!(attempt = %id, "opened credential secret is too large");
+            ApiError::internal()
+        })?
+        .ok_or_else(|| {
+            ApiError::not_found("stored secret").detail("no secret was presented in this attempt")
+        })?;
     Ok(Json(Revealed {
         id,
         secret,

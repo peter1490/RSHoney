@@ -111,6 +111,7 @@ fn ctx() -> EventContext {
         destination_port: 80,
         session: None,
         tls: false,
+        gateway: None,
     }
 }
 

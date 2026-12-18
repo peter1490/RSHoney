@@ -9,7 +9,7 @@ use crate::crypto::{HashAlg, ct_eq, derive_secret, hkdf_expand_label, hkdf_extra
 use crate::error::TlsErrorKind;
 use crate::hello::ClientHelloInfo;
 use crate::identity::ServerIdentity;
-use crate::kx::Ephemeral;
+use crate::kx;
 use crate::negotiate as neg;
 use crate::persona::{CompatCcs, Preference, SniAck, TlsPersona, When};
 use crate::record::{AeadKey, Cipher, DirState};
@@ -337,14 +337,21 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
                 &persona.reactions.bad_key_exchange,
             )
         })?;
-    let eph = Ephemeral::generate(group, env)
-        .ok_or_else(|| Fail::internal("group not implemented", persona))?;
-    let shared = eph.agree(&share.key_exchange).map_err(|_| {
-        Fail::react(
-            TlsErrorKind::BadKeyExchange,
-            &persona.reactions.bad_key_exchange,
-        )
-    })?;
+    if !kx::is_implemented(group) {
+        return Err(Fail::internal("group not implemented", persona));
+    }
+    let exponent_bits = persona
+        .dhe
+        .as_ref()
+        .map(|d| usize::from(d.exponent_bits))
+        .unwrap_or(0);
+    let (server_share, shared) = kx::respond13(group, &share.key_exchange, exponent_bits, env)
+        .map_err(|_| {
+            Fail::react(
+                TlsErrorKind::BadKeyExchange,
+                &persona.reactions.bad_key_exchange,
+            )
+        })?;
 
     let mut server_random = [0u8; 32];
     env.fill_random(&mut server_random);
@@ -355,7 +362,7 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             ext::KEY_SHARE => {
                 let mut w = Writer::new();
                 w.u16(group).vec16(|w| {
-                    w.bytes(&eph.public);
+                    w.bytes(&server_share);
                 });
                 w.finish().ok()
             }
@@ -399,10 +406,6 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             .iter()
             .any(|r| r.ext_type.0 == ext::RECORD_SIZE_LIMIT)
     });
-    let staple_listed = persona
-        .encrypted_extensions
-        .iter()
-        .any(|r| r.ext_type.0 == ext::STATUS_REQUEST);
     let ee_exts = neg::build_extensions(&persona.encrypted_extensions, &ch, |rule| {
         let data = rule.data.clone();
         match rule.ext_type.0 {
@@ -430,8 +433,13 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
                 }))
             }
             ext::HEARTBEAT => Some(data.unwrap_or_else(|| vec![1])),
-            // status_request in this list means "staple in the leaf CertificateEntry".
-            ext::STATUS_REQUEST | ext::SUPPORTED_VERSIONS | ext::KEY_SHARE | ext::COOKIE => None,
+            // status_request and signed_certificate_timestamp in this list mean "in the leaf
+            // CertificateEntry".
+            ext::STATUS_REQUEST
+            | ext::SCT
+            | ext::SUPPORTED_VERSIONS
+            | ext::KEY_SHARE
+            | ext::COOKIE => None,
             _ => Some(data.unwrap_or_default()),
         }
     });
@@ -447,8 +455,29 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
     )?;
     conn.queue_handshake(ee);
 
-    // Certificate.
-    let staple = staple_listed && ch.has_extension(ext::STATUS_REQUEST);
+    // Certificate. The leaf entry carries, in persona order, the OCSP staple and the SCT
+    // list the client asked for.
+    let mut leaf_exts: Vec<(u16, Vec<u8>)> = Vec::new();
+    for rule in &persona.encrypted_extensions {
+        let t = rule.ext_type.0;
+        if !matches!(t, ext::STATUS_REQUEST | ext::SCT) || !neg::offered(&ch, t) {
+            continue;
+        }
+        if t == ext::STATUS_REQUEST
+            && let Some(ocsp) = &cert.ocsp_response
+        {
+            let mut b = Writer::new();
+            b.u8(1).vec24(|w| {
+                w.bytes(ocsp);
+            });
+            leaf_exts.push((t, enc(b.finish(), persona, "CertificateStatus")?));
+        }
+        if t == ext::SCT
+            && let Some(list) = rule.data.as_ref().or(cert.sct_list.as_ref())
+        {
+            leaf_exts.push((t, list.clone()));
+        }
+    }
     let mut w = Writer::new();
     w.u8(0).vec24(|w| {
         for (i, c) in cert.chain.iter().enumerate() {
@@ -456,15 +485,12 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
                 w.bytes(c);
             });
             w.vec16(|w| {
-                if i == 0
-                    && staple
-                    && let Some(ocsp) = &cert.ocsp_response
-                {
-                    w.u16(ext::STATUS_REQUEST).vec16(|w| {
-                        w.u8(1).vec24(|w| {
-                            w.bytes(ocsp);
+                if i == 0 {
+                    for (t, body) in &leaf_exts {
+                        w.u16(*t).vec16(|w| {
+                            w.bytes(body);
                         });
-                    });
+                    }
                 }
             });
         }
@@ -635,5 +661,9 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             server_secret: s_ap,
         }),
         max_fragment,
+        resumed: false,
+        secure_renegotiation: false,
+        client_verify: Vec::new(),
+        server_verify: Vec::new(),
     })
 }

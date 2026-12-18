@@ -6,16 +6,21 @@
 //! request features, held by every run of that member, that no run of the other remaining
 //! routes satisfies (greedy: the feature excluding most of what is left first, simpler on
 //! ties). The route left last is the key's default and needs no condition. Routes that no
-//! request feature separates fall back to connection history (the route that answered the
-//! previous request); if that does not separate them either, they are reported as conflicts.
+//! request feature separates fall back to the request's position in its connection (a
+//! request-count condition), then to connection history (the route that answered the
+//! previous request); if neither separates them, they are reported as conflicts.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rsh_profile::ByteLit;
-use rsh_profile::spec::{ConditionSpec, FlowStateCondSpec, HeaderCondSpec, OccurrenceSpec};
+use rsh_profile::spec::{
+    ConditionSpec, CountScopeSpec, FlowStateCondSpec, HeaderCondSpec, OccurrenceSpec,
+    RequestCountSpec,
+};
 
 use crate::compiler::plan::SESSION_FLOW;
 use crate::compiler::plan::{self, Feature, ProbeIr};
+use crate::compiler::request::{asks_before_body, head_view};
 use crate::compiler::{FlowReport, RouteOut, flow_name};
 
 /// Most separating features combined for one member.
@@ -174,6 +179,7 @@ fn member_runs(
     r: &RouteOut,
     probes: &[ProbeIr<'_>],
     ref_values: &[Vec<u8>],
+    head: bool,
 ) -> Vec<Vec<Vec<Feature>>> {
     r.members
         .iter()
@@ -183,16 +189,46 @@ fn member_runs(
                     .iter()
                     .zip(&p.exchanges)
                     .filter_map(|(run, ex)| {
-                        ex.get(k).map(|e| {
-                            let mut f = plan::features(e, run);
-                            f.retain(|x| !holds_reference_value(x, ref_values));
-                            f
-                        })
+                        let e = ex.get(k)?;
+                        let mut f = if head {
+                            // The request as the engine offers it on its head (only when it
+                            // announces a body: otherwise the head is not offered).
+                            if !asks_before_body(&e.view) {
+                                return None;
+                            }
+                            let mut h = e.clone();
+                            h.view = head_view(&e.view);
+                            plan::features(&h, run)
+                        } else {
+                            plan::features(e, run)
+                        };
+                        f.retain(|x| !holds_reference_value(x, ref_values));
+                        Some(f)
                     })
                     .collect()
             })
         })
         .collect()
+}
+
+/// The requests route `j` must not take: every request of the other routes, and for a route
+/// that answers on the head (`before_body`), the heads of the other routes' requests too (the
+/// runtime selects on the head first).
+fn others_of<'a>(
+    j: usize,
+    among: &[usize],
+    runs: &'a [Vec<Vec<Vec<Feature>>>],
+    heads: &'a [Vec<Vec<Vec<Feature>>>],
+    early: &[bool],
+) -> Vec<&'a Vec<Feature>> {
+    let mut out = Vec::new();
+    for &o in among.iter().filter(|&&o| o != j) {
+        out.extend(runs[o].iter().flatten());
+        if early.get(j).copied().unwrap_or(false) && !early.get(o).copied().unwrap_or(false) {
+            out.extend(heads[o].iter().flatten());
+        }
+    }
+    out
 }
 
 /// A conjunction of separators that every run in `mine` satisfies and no run in `others` does;
@@ -277,16 +313,24 @@ fn add_condition(when: &mut Option<ConditionSpec>, cond: ConditionSpec) {
 
 /// The first route of `remaining` (positions into `runs`) whose every member separates from all
 /// other remaining routes, with its condition (`None`: no condition needed).
+#[cfg(test)]
 fn pick(
     remaining: &[usize],
     runs: &[Vec<Vec<Vec<Feature>>>],
 ) -> Option<(usize, usize, Option<ConditionSpec>)> {
+    pick_with(remaining, runs, &[], &[])
+}
+
+/// [`pick`] with the head features of every route's requests and which routes answer on the
+/// head (see [`others_of`]).
+fn pick_with(
+    remaining: &[usize],
+    runs: &[Vec<Vec<Vec<Feature>>>],
+    heads: &[Vec<Vec<Vec<Feature>>>],
+    early: &[bool],
+) -> Option<(usize, usize, Option<ConditionSpec>)> {
     'routes: for (pos, &j) in remaining.iter().enumerate() {
-        let others: Vec<&Vec<Feature>> = remaining
-            .iter()
-            .filter(|&&o| o != j)
-            .flat_map(|&o| runs[o].iter().flatten())
-            .collect();
+        let others = others_of(j, remaining, runs, heads, early);
         let mut alts: Vec<ConditionSpec> = Vec::new();
         for m in runs[j].iter().filter(|m| !m.is_empty()) {
             let Some(seps) = separate(m, &others) else {
@@ -337,6 +381,70 @@ fn history(
     disjoint.then_some(preds)
 }
 
+/// Positions in the connection (1 for the first request) of each route's members, when the
+/// routes' sets are pairwise disjoint: the request count then tells them apart.
+fn by_count(rest: &[usize], routes: &[RouteOut]) -> Option<Vec<BTreeSet<i64>>> {
+    let sets: Vec<BTreeSet<i64>> = rest
+        .iter()
+        .map(|&i| {
+            routes.get(i).map(|r| {
+                r.members
+                    .iter()
+                    .map(|&(_, k)| i64::try_from(k).unwrap_or(i64::MAX - 1).saturating_add(1))
+                    .collect()
+            })
+        })
+        .collect::<Option<_>>()?;
+    let disjoint =
+        (0..sets.len()).all(|a| (0..sets.len()).all(|b| a == b || sets[a].is_disjoint(&sets[b])));
+    disjoint.then_some(sets)
+}
+
+/// A request-count condition holding exactly for `counts` (contiguous runs become ranges).
+fn count_condition(counts: &BTreeSet<i64>) -> Option<ConditionSpec> {
+    let mut ranges: Vec<(i64, i64)> = Vec::new();
+    for &n in counts {
+        match ranges.last_mut() {
+            Some((_, hi)) if hi.checked_add(1) == Some(n) => *hi = n,
+            _ => ranges.push((n, n)),
+        }
+    }
+    let mut conds: Vec<ConditionSpec> = ranges
+        .into_iter()
+        .map(|(lo, hi)| {
+            ConditionSpec::RequestCount(RequestCountSpec {
+                scope: CountScopeSpec::Session,
+                min: Some(lo),
+                max: Some(hi),
+            })
+        })
+        .collect();
+    match conds.len() {
+        0 => None,
+        1 => conds.pop(),
+        _ => Some(ConditionSpec::Any(conds)),
+    }
+}
+
+/// Text of a set of request positions for reports.
+fn counts_text(counts: &BTreeSet<i64>) -> String {
+    let v: Vec<String> = counts.iter().map(i64::to_string).collect();
+    v.join(", ")
+}
+
+/// Routes of one key that no request feature, position or history tells apart.
+#[derive(Clone, Debug)]
+pub(crate) struct Conflict {
+    /// The route left out of the decision list.
+    pub route: usize,
+    /// A route it cannot be told from, when known.
+    pub twin: Option<usize>,
+    /// Positions in the route's members of those that cannot be told from the routes left;
+    /// the route's other members compile once these are removed.
+    pub members: Vec<usize>,
+    pub reason: String,
+}
+
 /// Orders and conditions the routes of each shared key. Returns the routes that cannot be
 /// told apart (with the route they cannot be told from, when known) and the reason.
 pub(crate) fn discriminate(
@@ -346,7 +454,7 @@ pub(crate) fn discriminate(
     ref_values: &[Vec<u8>],
     flow_states: &mut BTreeMap<String, Vec<String>>,
     report: &mut Vec<FlowReport>,
-) -> Vec<(usize, Option<usize>, String)> {
+) -> Vec<Conflict> {
     let mut conflicts = Vec::new();
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, r) in routes.iter().enumerate() {
@@ -355,7 +463,15 @@ pub(crate) fn discriminate(
     for idxs in groups.values().filter(|g| g.len() > 1) {
         let runs: Vec<Vec<Vec<Vec<Feature>>>> = idxs
             .iter()
-            .map(|&i| member_runs(&routes[i], probes, ref_values))
+            .map(|&i| member_runs(&routes[i], probes, ref_values, false))
+            .collect();
+        let heads: Vec<Vec<Vec<Vec<Feature>>>> = idxs
+            .iter()
+            .map(|&i| member_runs(&routes[i], probes, ref_values, true))
+            .collect();
+        let early: Vec<bool> = idxs
+            .iter()
+            .map(|&i| routes[i].spec.before_body.is_some())
             .collect();
         // Positions in `idxs`; routes with fewer runs are tried first, so the broadest route
         // tends to be left as the default.
@@ -368,9 +484,10 @@ pub(crate) fn discriminate(
         });
         let mut order: Vec<(usize, Option<ConditionSpec>)> = Vec::new();
         let mut by_history: Option<(Vec<usize>, Vec<Preds>)> = None;
+        let mut by_position: Option<(Vec<usize>, Vec<BTreeSet<i64>>)> = None;
         loop {
             while remaining.len() > 1 {
-                match pick(&remaining, &runs) {
+                match pick_with(&remaining, &runs, &heads, &early) {
                     Some((pos, j, cond)) => {
                         remaining.remove(pos);
                         order.push((j, cond));
@@ -381,8 +498,14 @@ pub(crate) fn discriminate(
             if remaining.len() <= 1 {
                 break;
             }
-            // Request features cannot separate what is left: connection history may.
+            // Request features cannot separate what is left: the request's position in its
+            // connection may, else connection history.
             let rest: Vec<usize> = remaining.iter().map(|&j| idxs[j]).collect();
+            if let Some(counts) = by_count(&rest, routes) {
+                by_position = Some((rest, counts));
+                remaining.clear();
+                break;
+            }
             if let Some(preds) = history(&rest, routes, cand_route) {
                 by_history = Some((rest, preds));
                 remaining.clear();
@@ -392,7 +515,7 @@ pub(crate) fn discriminate(
             // again: the smallest that has a true twin (a route it cannot be told from, nor
             // that route from it), else the smallest; the twin is reported with it.
             let inseparable = |a: usize, b: usize| {
-                let others: Vec<&Vec<Feature>> = runs[b].iter().flatten().collect();
+                let others = others_of(a, &[a, b], &runs, &heads, &early);
                 runs[a]
                     .iter()
                     .filter(|m| !m.is_empty())
@@ -429,6 +552,18 @@ pub(crate) fn discriminate(
                 }
             };
             let victim = remaining.remove(vpos);
+            // Only the members that no feature tells from what is left fail; the route's
+            // other members are compiled again without them.
+            let left = others_of(victim, &remaining, &runs, &heads, &early);
+            let mut failing: Vec<usize> = runs[victim]
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| !m.is_empty() && separate(m, &left).is_none())
+                .map(|(mi, _)| mi)
+                .collect();
+            if failing.is_empty() {
+                failing = (0..routes[idxs[victim]].members.len()).collect();
+            }
             let with = twin.map_or_else(String::new, |o| {
                 let r = &routes[idxs[o]];
                 let member = r
@@ -438,11 +573,12 @@ pub(crate) fn discriminate(
                     .unwrap_or_default();
                 format!(" (as route {} answering {member})", r.spec.id)
             });
-            conflicts.push((
-                idxs[victim],
-                twin.map(|o| idxs[o]),
-                format!("identical requests are answered differently{with} and neither a request feature nor the previous request of the connection explains it (request values that hold a reference-specific value are not usable: a condition cannot compare with a fact)"),
-            ));
+            conflicts.push(Conflict {
+                route: idxs[victim],
+                twin: twin.map(|o| idxs[o]),
+                members: failing,
+                reason: format!("identical requests are answered differently{with} and neither a request feature nor the previous request of the connection explains it (request values that hold a reference-specific value are not usable: a condition cannot compare with a fact)"),
+            });
         }
         if remaining.len() == 1 {
             order.extend(remaining.drain(..).map(|j| (j, None)));
@@ -453,6 +589,23 @@ pub(crate) fn discriminate(
             r.spec.priority = i32::try_from(n - pos).unwrap_or(i32::MAX);
             if let Some(c) = cond {
                 add_condition(&mut r.spec.when, c);
+            }
+        }
+        if let Some((rest, counts)) = by_position {
+            for (i, c) in rest.into_iter().zip(counts) {
+                let Some(cond) = count_condition(&c) else {
+                    continue;
+                };
+                let r = &mut routes[i];
+                add_condition(&mut r.spec.when, cond);
+                report.push(FlowReport {
+                    kind: "request-count".into(),
+                    detail: format!(
+                        "route {} answers request {} of a connection only",
+                        r.spec.id,
+                        counts_text(&c)
+                    ),
+                });
             }
         }
         let Some((rest, preds)) = by_history else {

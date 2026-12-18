@@ -27,6 +27,11 @@ impl ScriptHost {
     pub fn new(config: HostConfig, env: Arc<dyn rsh_base::Env>) -> Result<Self, LoadError>;
     pub fn install(&self, set: ModuleSet) -> Result<Vec<ModuleInfo>, LoadError>; // atomic swap
     pub fn upsert(&self, source: ModuleSource) -> Result<ModuleInfo, LoadError>;
+    // Same, with limits for this version of the module (module-wide and per handler); they
+    // win over `handler_limits` field by field and last until the module is replaced or removed.
+    pub fn upsert_with_limits(&self, source: ModuleSource, limits: ModuleLimits)
+        -> Result<ModuleInfo, LoadError>;
+    pub fn module_limits(&self, id: &str) -> Option<ModuleLimits>;
     pub fn remove(&self, id: &str) -> bool;
     pub fn modules(&self) -> Vec<ModuleInfo>;
     pub fn metrics(&self) -> Vec<HandlerMetrics>;
@@ -49,7 +54,15 @@ pub enum HandlerOutcome { Miss, Respond(Reply) }
 pub struct ModuleSource { pub id: String, pub wasm: Vec<u8>, pub signature: Option<Vec<u8>> }
 pub struct ModuleSet { pub modules: Vec<ModuleSource> }
 impl ModuleSet { pub fn from_dir(dir: &Path, max_module_bytes: u32) -> Result<Self, LoadError>; }
-pub fn signing_message(wasm: &[u8]) -> Vec<u8>;   // what the toolchain signs
+pub fn signing_message_for(id: &str, wasm: &[u8]) -> Vec<u8>; // what the toolchain signs (v2: id bound)
+pub fn signing_message(wasm: &[u8]) -> Vec<u8>;   // v1: bytes only (refused with bind_module_id)
+
+// Hot reload of a module directory (polling; the first install is synchronous)
+impl ScriptHost {
+    pub fn watch_dir(self: &Arc<Self>, dir: impl Into<PathBuf>, interval: Duration)
+        -> Result<DirWatcher, LoadError>;
+}
+impl DirWatcher { pub fn status(&self) -> WatchStatus; pub fn stop(self); }
 pub fn connection_facts(conn: &rsh_base::ConnInfo) -> ConnectionFacts;
 
 // Wire types (re-exported from rsh_handler_sdk::abi)
@@ -81,6 +94,10 @@ nothing in it is attacker-visible except through timing.
 | `max_cached_modules` | 64 | compiled modules kept beyond the active set |
 | `random_bytes_per_call` | 64 | size of `inputs.random` from `fresh_inputs` |
 | `signatures.required` / `signatures.trusted_keys` | false / [] | ed25519 policy, keys in hex |
+| `signatures.bind_module_id` | false | accept only signatures that bind the module id (v2) |
+| `handler_limits` | {} | per `<module>` or `<module>/<handler>`: `fuel_per_call`, `timeout_ms`, `max_memory_bytes`, `max_output_bytes`, `max_delay_ms` (most specific wins, field by field) |
+| `cache_dir` / `cache_max_bytes` | none / 512 MiB | on-disk cache of compiled modules (wasmtime cache) |
+| `pooling` | none | `{ max_instances: 64, max_unused_warm_slots: 16 }`: pooling instance allocator |
 
 Handler *behaviour* (status lines, headers, bodies, thresholds) is persona or profile data the
 handler reads from `persona_json`; see [handlers/](../../handlers/README.md).
@@ -120,14 +137,23 @@ to a response; the profile runtime owns response timing).
 
 ## Known gaps
 
-- `HoneytokenRequest::Mint` substitution and `StateMutation` storage are the profile runtime's
-  job; this crate returns them as data (`StateSnapshot::apply` in the SDK is the reference
-  semantics).
-- No on-disk compilation cache: each process compiles its modules once at install.
-- Hot reload is an API (`install`/`upsert`/`remove`); there is no file watcher.
-- Limits are per host, not per handler.
-- The default on-demand instance allocator is used; the pooling allocator would cut
-  instantiation cost if call rates demand it.
-- Concurrent `install` calls race (last one wins); callers serialise reloads.
-- The signature covers the module bytes, not the module id it is installed under; the profile
-  bundle's own signature (07 §4) binds ids to modules.
+- `HoneytokenRequest::Mint` substitution, `StateMutation` storage and the v2 effects (flow
+  events, latency class) are applied by the profile runtime when the caller's adapter maps a
+  `Reply` into `rsh_profile::HandlerHost::call_with_effects`; this crate returns them as data.
+- The module directory watcher polls (`watch_dir`, at least 50 ms); it uses no OS change
+  notification. Notifications need a dependency (`notify`: FSEvents, inotify, kqueue) that is
+  not in the workspace lockfile yet, and this crate forbids `unsafe`; the polling API would
+  keep its signature and stay the fallback.
+- Limits given at `upsert_with_limits` belong to that version of the module: a plain
+  `upsert`, an `install` or a directory reload of the same id falls back to
+  `HostConfig::handler_limits`, which stay fixed for the host's life. The initial-memory check
+  at load uses the host's `max_memory_bytes`, not the module's limits; the description at
+  load runs under them.
+- No streaming of request or response bodies: an invocation carries the request (body
+  included, up to `max_input_bytes`) and the reply carries the whole response
+  (`max_output_bytes`). Streaming would need host imports or a resumable guest, both against
+  the no-import, fresh-instance-per-call design; the ABI stays at its current version.
+- The pooling allocator reserves virtual memory for every slot at start, and a call beyond
+  `pooling.max_instances` fails rather than waits.
+- The on-disk cache executes what it finds: its directory must be writable by the host's
+  account only.

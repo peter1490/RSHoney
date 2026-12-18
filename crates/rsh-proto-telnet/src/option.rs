@@ -108,6 +108,8 @@ const NAMES: &[(u8, &str)] = &[
 pub struct TelnetOption(pub u8);
 
 impl TelnetOption {
+    /// `BINARY` (RFC 856).
+    pub const BINARY: Self = Self(0);
     /// `ECHO`.
     pub const ECHO: Self = Self(1);
     /// `SUPPRESS-GO-AHEAD`.
@@ -126,6 +128,10 @@ impl TelnetOption {
     pub const ENVIRON: Self = Self(36);
     /// `NEW-ENVIRON` (RFC 1572).
     pub const NEW_ENVIRON: Self = Self(39);
+    /// `CHARSET` (RFC 2066).
+    pub const CHARSET: Self = Self(42);
+    /// `START_TLS` (draft-altman-telnet-starttls).
+    pub const START_TLS: Self = Self(46);
 
     /// The IANA name, if the option has one.
     pub fn name(self) -> Option<&'static str> {

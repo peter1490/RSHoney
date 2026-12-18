@@ -59,6 +59,8 @@ pub struct SessionResponder {
     pub(super) statements: AtomicU64,
     pub(super) stored: Mutex<BTreeSet<String>>,
     pub(super) limit_hit: AtomicBool,
+    /// The node's twin manager, when the decoy may have a twin.
+    pub(super) twin: Option<Arc<crate::twin::TwinManager>>,
 }
 
 impl std::fmt::Debug for SessionResponder {
@@ -152,6 +154,16 @@ impl SessionResponder {
                     .collect(),
             ),
         );
+        extra.insert(
+            "paths".into(),
+            Value::Array(
+                c.paths
+                    .iter()
+                    .take(MAX_EVENT_ITEMS)
+                    .map(|p| Value::String(cap(p, 1024)))
+                    .collect(),
+            ),
+        );
         extra.insert("statement_cut".into(), json!(keep < bytes.len()));
         extra.insert("path".into(), json!(label(&path, "path")));
         extra.insert("captured".into(), json!("statement"));
@@ -160,7 +172,7 @@ impl SessionResponder {
             SYSTEM,
             ArtifactOrigin::Upload,
             FileFacts {
-                name: c.targets.first().map(|t| cap(t, 1024)),
+                name: first_name(c).map(|t| cap(t, 1024)),
                 stored,
                 sha256: Some(digest),
                 size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
@@ -193,7 +205,7 @@ impl SessionResponder {
             let source = format!("{SOURCE_CAPTURED}{}", rule.id);
             match &rule.answer {
                 CapturedAnswer::Error { key } => {
-                    let name = c.targets.first().map(|t| cap(t, 256)).unwrap_or_default();
+                    let name = first_name(&c).map(|t| cap(t, 256)).unwrap_or_default();
                     return error_result(
                         source,
                         key,
@@ -215,11 +227,39 @@ impl SessionResponder {
                     };
                     return Answer::Results(vec![r]);
                 }
-                CapturedAnswer::Recorded => return self.recorded.respond(req).await,
+                CapturedAnswer::Recorded => return self.recorded(req).await,
             }
         }
-        self.recorded.respond(req).await
+        self.recorded(req).await
     }
+
+    /// The dialect's answer. A miss (no exchange, or an exchange marked `miss`) after a
+    /// honey login qualifies the actor for the decoy's twin on its next connection.
+    async fn recorded(&self, req: &QueryRequest<'_>) -> Answer {
+        let answer = self.recorded.respond(req).await;
+        if matches!(answer, Answer::Miss)
+            && let Some(twin) = &self.twin
+            && req.session.principal.is_some()
+            && let Some(actor) = &self.ctx.actor
+        {
+            twin.qualify_actor(
+                &self.ctx.conn.decoy_id,
+                actor,
+                crate::twin::QualifiedActor {
+                    honey_credential_used: true,
+                    reason: "mysql statement without a recorded answer".into(),
+                    ..crate::twin::QualifiedActor::default()
+                },
+            );
+        }
+        answer
+    }
+}
+
+/// The name a captured statement is about: the file path it names (`INTO OUTFILE '/p'`,
+/// `LOAD_FILE('/p')`), else its first literal target (library, host).
+fn first_name(c: &Classification) -> Option<&String> {
+    c.paths.first().or_else(|| c.targets.first())
 }
 
 impl QueryResponder for SessionResponder {

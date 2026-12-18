@@ -47,7 +47,9 @@ mod attributor;
 mod classify;
 mod combine;
 mod condition;
+pub mod defaults;
 mod error;
+mod features;
 mod field;
 mod ids;
 mod library;
@@ -61,12 +63,13 @@ mod transform;
 
 pub use attributor::{Attributor, AttributorConfig, AttributorStats};
 pub use classify::{
-    ClassScore, Classification, Classifier, ClassifierConfig, DecidingFeature, SessionFeatures,
-    SourceClass, SourceList,
+    ClassScore, Classification, Classifier, ClassifierConfig, ClassifierWeights, DecidingFeature,
+    SessionFeatures, SourceClass, SourceList,
 };
 pub use combine::{Attribution, CombineConfig, Contribution, Finding, SourceKind, ToolAttribution};
 pub use condition::Condition;
 pub use error::RuleError;
+pub use features::{FeatureConfig, FeatureExtractor, FeatureTracker, FeatureTrackers};
 pub use field::{FIELD_NAMES, Field};
 pub use ids::{
     IdsAlert, IdsAlertIndex, IdsError, IdsMapping, MAX_ALERT_RECORD_BYTES, parse_timestamp_ms,

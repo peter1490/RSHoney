@@ -52,7 +52,8 @@ pub enum AnomalyKind {
     BadTransportType,
     /// Payload that is neither SMB1 nor SMB2.
     UnknownProtocol,
-    /// SMB2 transform (encrypted) message: not supported.
+    /// SMB2 transform (encrypted) message that could not be accepted: no session or cipher
+    /// for its session id, failed authentication, or a decrypted header naming another session.
     EncryptedMessage,
     /// SMB2 compressed message: not supported.
     CompressedMessage,
@@ -346,6 +347,14 @@ pub trait SmbHandler: Send + Sync + 'static {
     /// tree connect with `status.bad_network_name`.
     fn filesystem(&self, share: &str, session: &SessionPrincipal)
     -> Option<Arc<dyn SmbFilesystem>>;
+
+    /// Whether an account named `username` exists on the impersonated server: `Some(true)`
+    /// for a honey account, `Some(false)` for any other name, `None` when unknown. Used by
+    /// `session.guest_unknown_accounts_only` to tell a wrong password (logon failure) from an
+    /// unknown user (guest session). The default knows nothing.
+    fn account_exists(&self, _username: &str, _domain: Option<&str>) -> Option<bool> {
+        None
+    }
 }
 
 /// Event sink of a [`BasicHandler`].
@@ -357,6 +366,7 @@ pub struct BasicHandler {
     auth: Arc<dyn TokenExchangeFactory>,
     shares: HashMap<String, Arc<dyn SmbFilesystem>>,
     sink: EventSink,
+    accounts: Option<Vec<String>>,
 }
 
 impl fmt::Debug for BasicHandler {
@@ -374,6 +384,7 @@ impl BasicHandler {
             auth,
             shares: HashMap::new(),
             sink: Arc::new(|_, _| {}),
+            accounts: None,
         }
     }
 
@@ -386,6 +397,16 @@ impl BasicHandler {
     /// Sends events to `sink`.
     pub fn with_sink(mut self, sink: EventSink) -> Self {
         self.sink = sink;
+        self
+    }
+
+    /// Declares the accounts that exist (case-insensitive); any other name is unknown.
+    pub fn with_accounts<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.accounts = Some(names.into_iter().map(Into::into).collect());
         self
     }
 }
@@ -405,5 +426,11 @@ impl SmbHandler for BasicHandler {
         _session: &SessionPrincipal,
     ) -> Option<Arc<dyn SmbFilesystem>> {
         self.shares.get(&share.to_uppercase()).cloned()
+    }
+
+    fn account_exists(&self, username: &str, _domain: Option<&str>) -> Option<bool> {
+        self.accounts
+            .as_ref()
+            .map(|a| a.iter().any(|n| n.eq_ignore_ascii_case(username)))
     }
 }

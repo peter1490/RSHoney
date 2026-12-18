@@ -18,8 +18,10 @@ use rsh_base::{
     TokenStep,
 };
 
+use crate::checks::ChannelBindingSource;
 use crate::error::{NtlmError, PersonaError};
 use crate::events::{NtlmEvent, NtlmObserver, Verification};
+use crate::krb::{is_kerberos_oid, is_kerberos_token, parse_kerberos_token};
 use crate::messages::{AnomalyKind, is_ntlmssp};
 use crate::persona::{MechListMicPolicy, NtlmPersona};
 use crate::server::{AuthOutcome, NtlmServer, ServerStep};
@@ -62,6 +64,7 @@ pub struct NtlmFactory {
     policy: Arc<dyn AuthPolicy>,
     env: Arc<dyn Env>,
     observer: Option<Arc<dyn NtlmObserver>>,
+    channel_bindings: Option<Arc<dyn ChannelBindingSource>>,
 }
 
 impl std::fmt::Debug for NtlmFactory {
@@ -83,6 +86,7 @@ impl NtlmFactory {
             policy,
             env,
             observer: None,
+            channel_bindings: None,
         })
     }
 
@@ -90,6 +94,28 @@ impl NtlmFactory {
     pub fn with_observer(mut self, observer: Arc<dyn NtlmObserver>) -> Self {
         self.observer = Some(observer);
         self
+    }
+
+    /// Supplies the expected channel bindings of each connection, for the persona's
+    /// channel-binding (EPA) check. Without a source the check reports `not_checked`.
+    pub fn with_channel_bindings(mut self, source: Arc<dyn ChannelBindingSource>) -> Self {
+        self.channel_bindings = Some(source);
+        self
+    }
+
+    fn server(&self, service: &str, conn: &ConnInfo, connectionless: bool) -> NtlmServer {
+        let persona = Arc::clone(&self.persona);
+        let env = Arc::clone(&self.env);
+        let server = if connectionless {
+            NtlmServer::new_connectionless(persona, env)
+        } else {
+            NtlmServer::new(persona, env)
+        };
+        let bindings = self
+            .channel_bindings
+            .as_ref()
+            .and_then(|s| s.channel_bindings(conn, service));
+        server.with_channel_bindings(bindings)
     }
 
     /// The persona in use.
@@ -115,7 +141,19 @@ impl NtlmFactory {
     /// A raw NTLMSSP exchange (concrete type).
     pub fn start_ntlm(&self, service: &str, conn: &ConnInfo) -> NtlmExchange {
         NtlmExchange {
-            server: NtlmServer::new(Arc::clone(&self.persona), Arc::clone(&self.env)),
+            server: self.server(service, conn, false),
+            shared: self.shared(service, conn),
+            keys: None,
+        }
+    }
+
+    /// A connectionless (datagram) NTLMSSP exchange: the first `step(&[])` returns the
+    /// server-initiated CHALLENGE (persona `connectionless`), the second token is the
+    /// AUTHENTICATE. Fails on the first step when the persona has no `connectionless`
+    /// section.
+    pub fn start_connectionless(&self, service: &str, conn: &ConnInfo) -> NtlmExchange {
+        NtlmExchange {
+            server: self.server(service, conn, true),
             shared: self.shared(service, conn),
             keys: None,
         }
@@ -124,7 +162,7 @@ impl NtlmFactory {
     /// A SPNEGO (`Negotiate`) exchange (concrete type).
     pub fn start_spnego(&self, service: &str, conn: &ConnInfo) -> SpnegoExchange {
         SpnegoExchange {
-            server: NtlmServer::new(Arc::clone(&self.persona), Arc::clone(&self.env)),
+            server: self.server(service, conn, false),
             shared: self.shared(service, conn),
             state: SpState::Initial,
             first_resp_sent: false,
@@ -143,7 +181,10 @@ impl TokenExchangeFactory for NtlmFactory {
         match mechanism {
             Mechanism::Ntlm => Box::new(self.start_ntlm(service, conn)),
             Mechanism::Spnego => Box::new(self.start_spnego(service, conn)),
-            Mechanism::Other(name) => Box::new(UnsupportedExchange(name)),
+            Mechanism::Other(name) => Box::new(UnsupportedExchange {
+                name,
+                shared: self.shared(service, conn),
+            }),
         }
     }
 }
@@ -303,6 +344,10 @@ impl SpnegoExchange {
             self.state = SpState::Raw;
             return self.step_raw(token);
         }
+        if is_kerberos_token(token) {
+            self.report_kerberos(token, "Kerberos token on a Negotiate exchange");
+            return self.fail(NtlmError::NoAcceptableMechanism.to_string(), true);
+        }
         let mut anomalies = Vec::new();
         let parsed = parse_token(
             token,
@@ -343,17 +388,43 @@ impl SpnegoExchange {
         match (idx, init.mech_token) {
             (0, Some(t)) => self.step_inner(&t, None),
             (_, opt) => {
-                if opt.is_some() {
+                if let Some(t) = &opt {
                     self.server.anomaly(
                         AnomalyKind::OptimisticTokenIgnored,
                         "optimistic token for a mechanism other than NTLMSSP",
                     );
+                    let first_is_krb = init.mech_types.first().is_some_and(is_kerberos_oid);
+                    if first_is_krb || is_kerberos_token(t) {
+                        self.report_kerberos(t, "optimistic Kerberos token in NegTokenInit");
+                    }
                 }
                 let state = self.shared.persona.spnego.non_preferred_state;
                 let out = self.resp(state, None);
                 self.shared.emit(self.server.take_events());
                 TokenStep::Continue(out)
             }
+        }
+    }
+
+    /// Decodes a Kerberos token and reports it (event and anomaly). Never accepts it.
+    fn report_kerberos(&mut self, token: &[u8], context: &str) {
+        match parse_kerberos_token(token, &self.shared.persona.limits) {
+            Ok(k) => {
+                let detail = format!(
+                    "{context}: realm {:?}, service {:?}, etype {:?}",
+                    k.realm().unwrap_or_default(),
+                    k.service_name().unwrap_or_default(),
+                    k.ticket_etype()
+                );
+                self.server.anomaly(AnomalyKind::KerberosOffered, detail);
+                self.server.push_event(NtlmEvent::KerberosToken {
+                    token: k,
+                    raw: token.to_vec(),
+                });
+            }
+            Err(e) => self
+                .server
+                .anomaly(AnomalyKind::KerberosOffered, format!("{context}: {e}")),
         }
     }
 
@@ -512,14 +583,27 @@ impl TokenExchange for SpnegoExchange {
     }
 }
 
-/// Exchange for a mechanism this crate does not implement: fails on the first token.
-struct UnsupportedExchange(String);
+/// Exchange for a mechanism this crate does not implement: fails on the first token. A
+/// Kerberos token is decoded and reported first.
+struct UnsupportedExchange {
+    name: String,
+    shared: Shared,
+}
 
 impl TokenExchange for UnsupportedExchange {
-    fn step(&mut self, _client_token: &[u8]) -> TokenStep {
+    fn step(&mut self, client_token: &[u8]) -> TokenStep {
+        if client_token.len() <= self.shared.persona.limits.max_token_len
+            && is_kerberos_token(client_token)
+            && let Ok(token) = parse_kerberos_token(client_token, &self.shared.persona.limits)
+        {
+            self.shared.emit(vec![NtlmEvent::KerberosToken {
+                token,
+                raw: client_token.to_vec(),
+            }]);
+        }
         TokenStep::Failed {
             output: None,
-            reason: NtlmError::UnsupportedMechanism(self.0.clone()).to_string(),
+            reason: NtlmError::UnsupportedMechanism(self.name.clone()).to_string(),
         }
     }
 }

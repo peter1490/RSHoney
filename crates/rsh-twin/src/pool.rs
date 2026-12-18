@@ -13,17 +13,19 @@
 //! * A twin that cannot be destroyed is a containment failure: the pool freezes.
 //! * Every session ends with its twin destroyed; a twin is never handed to a second session.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use parking_lot::Mutex;
 use rsh_base::Env;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::driver::{ServiceEndpoint, TwinDriver, TwinHealth};
 use crate::error::TwinError;
@@ -34,6 +36,7 @@ use crate::events::{
 use crate::id::{TwinId, TwinKind};
 use crate::policy::{QualificationPolicy, SessionFacts};
 use crate::probe::{ContainmentProbe, ProbeStatus};
+use crate::quota::{Owner, QuotaBook, QuotaConfig, Requester};
 use crate::spec::{ResourceLimits, TwinSpec};
 
 const MAX_SESSION_ID_LEN: usize = 128;
@@ -47,6 +50,11 @@ fn d_probe_timeout() -> u64 {
 fn d_destroy_attempts() -> u32 {
     3
 }
+fn d_replenish_parallelism() -> usize {
+    2
+}
+/// Upper bound of `replenish_parallelism`.
+const MAX_REPLENISH_PARALLELISM: usize = 64;
 
 /// Pool configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,6 +79,12 @@ pub struct PoolConfig {
     /// Bounds on driver operations.
     #[serde(default)]
     pub timeouts: DriverTimeouts,
+    /// Per-actor and per-source quotas (all off by default).
+    #[serde(default)]
+    pub quotas: QuotaConfig,
+    /// Twins created at the same time by [`TwinPool::replenish`] (1..=64).
+    #[serde(default = "d_replenish_parallelism")]
+    pub replenish_parallelism: usize,
 }
 
 /// Bounds on driver operations, in milliseconds.
@@ -148,6 +162,13 @@ impl PoolConfig {
         .contains(&0)
         {
             return Err(TwinError::config("driver timeouts must be positive"));
+        }
+        self.quotas.validate()?;
+        if self.replenish_parallelism == 0 || self.replenish_parallelism > MAX_REPLENISH_PARALLELISM
+        {
+            return Err(TwinError::config(format!(
+                "replenish_parallelism must be 1..={MAX_REPLENISH_PARALLELISM}"
+            )));
         }
         let mut seen = std::collections::BTreeSet::new();
         for k in &self.kinds {
@@ -238,6 +259,61 @@ pub struct MaintenanceReport {
     pub unhealthy: usize,
     pub recycled: usize,
     pub created: usize,
+    /// Warm twins destroyed because their kind was above its warm target or twin cap.
+    #[serde(default)]
+    pub drained: usize,
+    /// Orphan twins (objects the pool does not know) destroyed by the orphan sweep.
+    #[serde(default)]
+    pub orphans_destroyed: usize,
+}
+
+/// What one [`TwinPool::sweep_orphans`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanSweepReport {
+    /// The driver can list the twins it holds objects for; otherwise nothing was done.
+    pub supported: bool,
+    /// Orphan twins whose objects were destroyed.
+    pub destroyed: Vec<TwinId>,
+    /// Orphan twins that could not be destroyed (the pool froze).
+    pub failed: Vec<TwinId>,
+    /// Objects naming no valid twin, removed.
+    pub unattributed: usize,
+}
+
+/// The sizing of one twin kind on a running pool: its warm target and its cap on twins in
+/// every state. Starts as the kind's [`KindConfig::warm`] and [`KindConfig::max_twins`];
+/// [`TwinPool::resize`] changes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KindSize {
+    /// Warm twins kept ready ahead of demand.
+    pub warm: usize,
+    /// Cap on twins of this kind in every state (at least 1, at least `warm`).
+    pub max_twins: usize,
+}
+
+impl KindSize {
+    /// Checks `1 <= max_twins` and `warm <= max_twins`, the rules of [`KindConfig`].
+    pub fn validate(&self) -> Result<(), TwinError> {
+        if self.max_twins == 0 || self.warm > self.max_twins {
+            return Err(TwinError::config(
+                "need 1 <= max_twins and warm <= max_twins",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What [`TwinPool::resize`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResizeReport {
+    /// The sizing before the call.
+    pub previous: KindSize,
+    /// The sizing now in force.
+    pub current: KindSize,
+    /// Surplus warm twins destroyed by the call (leased twins are never ended: a kind above
+    /// its new cap because of leased twins shrinks as their sessions end).
+    pub drained: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -266,6 +342,8 @@ struct TwinEntry {
     cancel: CancellationToken,
     /// Monotonic nanoseconds of the last relayed byte.
     activity: Arc<AtomicU64>,
+    /// Quota keys of the requester the twin is held for (reserved or assigned).
+    owner: Option<Owner>,
 }
 
 #[derive(Debug)]
@@ -275,6 +353,42 @@ struct State {
     pins: BTreeMap<(String, TwinKind), TwinId>,
     last_probe_ok: Option<Duration>,
     counters: PoolCounters,
+    quotas: QuotaBook,
+    /// Warm target and twin cap per kind, changed at run time by [`TwinPool::resize`].
+    sizes: BTreeMap<TwinKind, KindSize>,
+    /// Twins destroyed recently (bounded): the orphan sweep does not count a twin whose
+    /// destroy finished between its listing and its check of the pool.
+    recently_destroyed: RecentIds,
+    /// An orphan sweep has completed (listing done, every orphan destroyed).
+    orphans_swept: bool,
+}
+
+/// Most twin identifiers remembered as recently destroyed.
+const RECENTLY_DESTROYED: usize = 4096;
+
+/// A bounded set of identifiers, oldest evicted first.
+#[derive(Debug, Default)]
+struct RecentIds {
+    order: std::collections::VecDeque<TwinId>,
+    set: std::collections::HashSet<TwinId>,
+}
+
+impl RecentIds {
+    fn insert(&mut self, id: TwinId) {
+        if !self.set.insert(id.clone()) {
+            return;
+        }
+        self.order.push_back(id);
+        while self.order.len() > RECENTLY_DESTROYED {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+    }
+
+    fn contains(&self, id: &TwinId) -> bool {
+        self.set.contains(id)
+    }
 }
 
 struct Inner {
@@ -406,6 +520,7 @@ enum AcquireStep {
     Lease(TwinLease, bool),
     OnDemand(TwinId),
     Refuse(TwinError, RefusalReason),
+    Quota(String),
 }
 
 impl TwinPool {
@@ -425,6 +540,7 @@ impl TwinPool {
             ));
         }
         let mut kinds = BTreeMap::new();
+        let mut sizes = BTreeMap::new();
         for k in &config.kinds {
             let backend = k.spec.backend.driver_name();
             if driver.name() != "memory" && backend != driver.name() {
@@ -443,6 +559,13 @@ impl TwinPool {
                 );
             }
             kinds.insert(k.spec.kind.clone(), k.clone());
+            sizes.insert(
+                k.spec.kind.clone(),
+                KindSize {
+                    warm: k.warm,
+                    max_twins: k.max_twins,
+                },
+            );
         }
         Ok(Self {
             inner: Arc::new(Inner {
@@ -458,6 +581,10 @@ impl TwinPool {
                     pins: BTreeMap::new(),
                     last_probe_ok: None,
                     counters: PoolCounters::default(),
+                    quotas: QuotaBook::default(),
+                    sizes,
+                    recently_destroyed: RecentIds::default(),
+                    orphans_swept: false,
                 }),
                 wake: Notify::new(),
             }),
@@ -518,12 +645,98 @@ impl TwinPool {
                 reason: q.reason,
             });
         }
-        self.acquire(kind, &facts.session_id).await
+        self.acquire_inner(kind, &facts.session_id, None).await
+    }
+
+    /// [`qualify_and_acquire`](Self::qualify_and_acquire) for a known requester: the
+    /// per-actor and per-source quotas ([`PoolConfig::quotas`]) apply.
+    pub async fn qualify_and_acquire_for(
+        &self,
+        policy: &QualificationPolicy,
+        facts: &SessionFacts,
+        kind: &TwinKind,
+        requester: &Requester,
+    ) -> Result<TwinLease, TwinError> {
+        let q = policy.evaluate(facts, Some(kind));
+        self.emit(TwinEvent::QualificationDecided {
+            session_id: facts.session_id.clone(),
+            kind: Some(kind.clone()),
+            qualification: q.clone(),
+        });
+        if !q.granted() {
+            self.inner.state.lock().counters.sessions_refused += 1;
+            self.emit(TwinEvent::SessionRefused {
+                session_id: facts.session_id.clone(),
+                kind: kind.clone(),
+                refusal: RefusalReason::NotQualified {
+                    rule: q.rule.clone(),
+                },
+            });
+            return Err(TwinError::NotQualified {
+                rule: q.rule,
+                reason: q.reason,
+            });
+        }
+        self.acquire_inner(kind, &facts.session_id, Some(requester))
+            .await
     }
 
     /// Pins a twin of `kind` to `session_id`. A session asking again for the same kind gets
     /// the same twin. Refused when the pool is not ready, frozen, or out of capacity.
+    ///
+    /// No requester is known: when a quota needs one and `quotas.require_identity` is on,
+    /// the request is refused (use [`acquire_for`](Self::acquire_for)).
     pub async fn acquire(&self, kind: &TwinKind, session_id: &str) -> Result<TwinLease, TwinError> {
+        self.acquire_inner(kind, session_id, None).await
+    }
+
+    /// [`acquire`](Self::acquire) for a known requester: the per-actor and per-source quotas
+    /// apply. A session's repeated request for a kind it already holds is not a new grant.
+    pub async fn acquire_for(
+        &self,
+        kind: &TwinKind,
+        session_id: &str,
+        requester: &Requester,
+    ) -> Result<TwinLease, TwinError> {
+        self.acquire_inner(kind, session_id, Some(requester)).await
+    }
+
+    /// Twins currently held (reserved for, being created for, or assigned to) a requester
+    /// matching `owner`'s actor and source.
+    fn held(st: &State, owner: &Owner) -> (usize, usize) {
+        let mut by_actor = 0usize;
+        let mut by_source = 0usize;
+        for e in st.twins.values() {
+            let held = matches!(
+                e.state,
+                TwinState::Assigned { .. }
+                    | TwinState::Preparing {
+                        for_session: Some(_)
+                    }
+                    | TwinState::Warm {
+                        reserved_for: Some(_),
+                        ..
+                    }
+            );
+            let Some(o) = e.owner.as_ref().filter(|_| held) else {
+                continue;
+            };
+            if owner.actor.is_some() && o.actor == owner.actor {
+                by_actor = by_actor.saturating_add(1);
+            }
+            if owner.source.is_some() && o.source == owner.source {
+                by_source = by_source.saturating_add(1);
+            }
+        }
+        (by_actor, by_source)
+    }
+
+    async fn acquire_inner(
+        &self,
+        kind: &TwinKind,
+        session_id: &str,
+        requester: Option<&Requester>,
+    ) -> Result<TwinLease, TwinError> {
         if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_LEN {
             return Err(TwinError::config(format!(
                 "session id must be 1..={MAX_SESSION_ID_LEN} bytes"
@@ -533,6 +746,13 @@ impl TwinPool {
             self.refuse(kind, session_id, RefusalReason::UnknownKind);
             return Err(TwinError::UnknownKind(kind.to_string()));
         };
+        let quotas = &self.inner.config.quotas;
+        let owner = match QuotaBook::owner(quotas, requester) {
+            Ok(o) => o,
+            Err(refusal) => {
+                return Err(self.quota_refused(kind, session_id, refusal.0));
+            }
+        };
         let now = self.now();
         let step = {
             let mut st = self.inner.state.lock();
@@ -540,7 +760,22 @@ impl TwinPool {
                 AcquireStep::Refuse(err, why)
             } else if let Some(lease) = self.pinned_lease(&st, kind, session_id) {
                 AcquireStep::Lease(lease, false)
+            } else if let Err(refusal) = {
+                let (by_actor, by_source) = Self::held(&st, &owner);
+                // Only a request that can be served consumes a grant.
+                let servable = Self::pick_warm(&st, kind, session_id).is_some()
+                    || (kcfg.on_demand && self.capacity_ok(&st, kind));
+                if servable {
+                    st.quotas.admit(quotas, &owner, by_actor, by_source, now)
+                } else {
+                    Ok(())
+                }
+            } {
+                AcquireStep::Quota(refusal.0)
             } else if let Some(id) = Self::pick_warm(&st, kind, session_id) {
+                if let Some(e) = st.twins.get_mut(&id) {
+                    e.owner = Some(owner.clone());
+                }
                 AcquireStep::Lease(self.assign(&mut st, &id, kind, session_id, now), true)
             } else if kcfg.on_demand && self.capacity_ok(&st, kind) {
                 let id = self.new_id(&st);
@@ -554,6 +789,7 @@ impl TwinPool {
                         endpoints: Vec::new(),
                         cancel: CancellationToken::new(),
                         activity: Arc::new(AtomicU64::new(nanos(now))),
+                        owner: Some(owner.clone()),
                     },
                 );
                 AcquireStep::OnDemand(id)
@@ -568,6 +804,7 @@ impl TwinPool {
             }
         };
         match step {
+            AcquireStep::Quota(detail) => Err(self.quota_refused(kind, session_id, detail)),
             AcquireStep::Lease(lease, fresh) => {
                 if fresh {
                     self.emit(TwinEvent::TwinAssigned {
@@ -642,6 +879,27 @@ impl TwinPool {
                     }
                 }
             }
+        }
+    }
+
+    fn quota_refused(&self, kind: &TwinKind, session_id: &str, detail: String) -> TwinError {
+        self.inner.state.lock().counters.limit_hits += 1;
+        self.emit(TwinEvent::LimitHit {
+            limit: LimitKind::Quota,
+            session_id: Some(session_id.to_owned()),
+            twin_id: None,
+            kind: Some(kind.clone()),
+        });
+        self.refuse(
+            kind,
+            session_id,
+            RefusalReason::Quota {
+                detail: detail.clone(),
+            },
+        );
+        TwinError::NoCapacity {
+            kind: kind.to_string(),
+            reason: format!("quota: {detail}"),
         }
     }
 
@@ -781,11 +1039,11 @@ impl TwinPool {
     }
 
     fn capacity_ok(&self, st: &State, kind: &TwinKind) -> bool {
-        let Some(kcfg) = self.inner.kinds.get(kind) else {
+        let Some(size) = st.sizes.get(kind) else {
             return false;
         };
         let of_kind = st.twins.values().filter(|e| &e.kind == kind).count();
-        st.twins.len() < self.inner.config.max_total_twins && of_kind < kcfg.max_twins
+        st.twins.len() < self.inner.config.max_total_twins && of_kind < size.max_twins
     }
 
     fn new_id(&self, st: &State) -> TwinId {
@@ -1002,6 +1260,7 @@ impl TwinPool {
                     if let Some(entry) = st.twins.remove(id) {
                         entry.cancel.cancel();
                     }
+                    st.recently_destroyed.insert(id.clone());
                     st.counters.twins_destroyed += 1;
                 }
                 self.emit(TwinEvent::TwinDestroyed {
@@ -1177,6 +1436,7 @@ impl TwinPool {
                 let kind = {
                     let mut st = self.inner.state.lock();
                     st.counters.twins_destroyed += 1;
+                    st.recently_destroyed.insert(id.clone());
                     st.twins.remove(&id).map(|e| e.kind)
                 };
                 if let Some(kind) = kind {
@@ -1249,16 +1509,97 @@ impl TwinPool {
             }
         }
         self.retry_zombies().await;
+        // Leftovers of an earlier run go before anything is created, frozen or not; the
+        // sweep is retried each round until one completes.
+        let swept = self.inner.state.lock().orphans_swept;
+        if !swept && self.mode() != PoolMode::ShutDown {
+            match self.sweep_orphans().await {
+                Ok(r) => report.orphans_destroyed = r.destroyed.len(),
+                Err(e) => warn!(error = %e, "orphan sweep failed"),
+            }
+        }
         if self.mode() != PoolMode::Running {
             report.frozen = matches!(self.mode(), PoolMode::Frozen { .. });
             return report;
         }
+        {
+            let now = self.now();
+            let window = self.t(self.inner.config.quotas.window_ms);
+            self.inner.state.lock().quotas.expire(now, window);
+        }
         report.limit_hits = self.enforce_session_limits().await;
         report.unhealthy = self.check_twin_health().await;
         report.recycled = self.recycle_old_warm().await;
+        report.drained = self.drain_surplus(None).await;
         report.created = self.replenish().await;
         report.frozen = matches!(self.mode(), PoolMode::Frozen { .. });
         report
+    }
+
+    /// Destroys the objects of every twin the driver holds but the pool does not know: twins
+    /// of an earlier run of this driver instance, or of a destroy that was interrupted. Runs
+    /// on its own during the first [`maintain`](Self::maintain) rounds until it completes;
+    /// call it again at any time. An orphan that cannot be destroyed freezes the pool (fail
+    /// closed). Assumes one pool per driver instance: a second pool on the same instance
+    /// would see the first one's twins as orphans.
+    pub async fn sweep_orphans(&self) -> Result<OrphanSweepReport, TwinError> {
+        let ms = self.inner.config.timeouts.destroy_ms;
+        let mut report = OrphanSweepReport::default();
+        // Listed before the pool is read: a twin enters the pool before its objects exist and
+        // leaves it after they are gone, so a listed twin missing from the pool is an orphan
+        // (or one destroyed just now, which `recently_destroyed` remembers).
+        let Some(owned) = self
+            .bounded("list owned twins", ms, self.inner.driver.owned_twins())
+            .await?
+        else {
+            self.inner.state.lock().orphans_swept = true;
+            return Ok(report);
+        };
+        report.supported = true;
+        let orphans: BTreeSet<TwinId> = {
+            let st = self.inner.state.lock();
+            owned
+                .into_iter()
+                .filter(|id| !st.twins.contains_key(id) && !st.recently_destroyed.contains(id))
+                .collect()
+        };
+        for id in orphans {
+            match self.try_destroy(&id).await {
+                Ok(()) => {
+                    self.inner
+                        .state
+                        .lock()
+                        .recently_destroyed
+                        .insert(id.clone());
+                    info!(twin = %id, "orphan twin destroyed");
+                    self.emit(TwinEvent::OrphanDestroyed {
+                        twin_id: id.clone(),
+                    });
+                    report.destroyed.push(id);
+                }
+                Err(detail) => {
+                    warn!(twin = %id, %detail, "orphan twin could not be destroyed");
+                    self.emit(TwinEvent::OrphanDestroyFailed {
+                        twin_id: id.clone(),
+                        detail: detail.clone(),
+                    });
+                    report.failed.push(id.clone());
+                    self.freeze(format!("orphan twin {id} could not be destroyed: {detail}"))
+                        .await;
+                }
+            }
+        }
+        report.unattributed = self
+            .bounded(
+                "sweep unattributed objects",
+                ms,
+                self.inner.driver.sweep_unattributed(),
+            )
+            .await?;
+        if report.failed.is_empty() {
+            self.inner.state.lock().orphans_swept = true;
+        }
+        Ok(report)
     }
 
     async fn enforce_session_limits(&self) -> usize {
@@ -1422,62 +1763,189 @@ impl TwinPool {
         n
     }
 
-    /// Creates warm twins until every kind reaches its warm target or a capacity limit.
-    /// Returns the number created.
+    // -----------------------------------------------------------------------------------------
+    // Live sizing
+    // -----------------------------------------------------------------------------------------
+
+    /// The warm target and twin cap in force for `kind`, `None` for an unknown kind.
+    pub fn kind_size(&self, kind: &TwinKind) -> Option<KindSize> {
+        self.inner.state.lock().sizes.get(kind).copied()
+    }
+
+    /// Changes the warm target and twin cap of `kind` on the running pool, without a restart.
+    ///
+    /// Growing takes effect at the next replenishment (the maintenance loop is woken).
+    /// Shrinking destroys surplus *unreserved warm* twins at once, oldest first, until the
+    /// kind is within both its warm target and its cap; a twin leased to a session (or warm
+    /// and reserved for one) is never ended, so a kind held above its new cap by leased twins
+    /// shrinks as their sessions end, and no twin is created for it meanwhile. A twin still
+    /// being created when the call runs is drained by the next [`maintain`](Self::maintain)
+    /// round if it is surplus once ready. On a frozen pool only the sizing changes (its twins
+    /// are paused and destroyed at unfreeze). Refused for an unknown kind, an invalid size
+    /// ([`KindSize::validate`]) or a pool that was shut down.
+    pub async fn resize(&self, kind: &TwinKind, size: KindSize) -> Result<ResizeReport, TwinError> {
+        size.validate()?;
+        let previous = {
+            let mut st = self.inner.state.lock();
+            if st.mode == PoolMode::ShutDown {
+                return Err(TwinError::NotReady("pool shut down".into()));
+            }
+            let Some(slot) = st.sizes.get_mut(kind) else {
+                return Err(TwinError::UnknownKind(kind.to_string()));
+            };
+            std::mem::replace(slot, size)
+        };
+        if previous != size {
+            self.emit(TwinEvent::KindResized {
+                kind: kind.clone(),
+                warm: size.warm,
+                max_twins: size.max_twins,
+                previous_warm: previous.warm,
+                previous_max_twins: previous.max_twins,
+            });
+        }
+        let drained = self.drain_surplus(Some(kind)).await;
+        self.inner.wake.notify_one();
+        Ok(ResizeReport {
+            previous,
+            current: self.kind_size(kind).unwrap_or(size),
+            drained,
+        })
+    }
+
+    /// Destroys unreserved warm twins of `only` (every kind when `None`) beyond the kind's
+    /// warm target or twin cap, oldest first. Leased, reserved and in-creation twins are left
+    /// alone. Runs only on a running pool. Returns how many were destroyed.
+    async fn drain_surplus(&self, only: Option<&TwinKind>) -> usize {
+        let victims: Vec<(TwinId, TwinKind)> = {
+            let mut st = self.inner.state.lock();
+            if st.mode != PoolMode::Running {
+                return 0;
+            }
+            let mut out = Vec::new();
+            let sizes: Vec<(TwinKind, KindSize)> = st
+                .sizes
+                .iter()
+                .filter(|(k, _)| only.is_none_or(|o| o == *k))
+                .map(|(k, s)| (k.clone(), *s))
+                .collect();
+            for (kind, size) in sizes {
+                let mut free: Vec<(Duration, TwinId)> = Vec::new();
+                let mut of_kind = 0usize;
+                for (id, e) in st.twins.iter() {
+                    if e.kind != kind {
+                        continue;
+                    }
+                    // Twins on their way out do not hold a place under the cap.
+                    if !matches!(e.state, TwinState::Destroying | TwinState::Zombie) {
+                        of_kind = of_kind.saturating_add(1);
+                    }
+                    if let TwinState::Warm {
+                        ready_at,
+                        reserved_for: None,
+                    } = e.state
+                    {
+                        free.push((ready_at, id.clone()));
+                    }
+                }
+                let over_warm = free.len().saturating_sub(size.warm);
+                let over_cap = of_kind.saturating_sub(size.max_twins);
+                let surplus = over_warm.max(over_cap).min(free.len());
+                if surplus == 0 {
+                    continue;
+                }
+                free.sort();
+                for (_, id) in free.into_iter().take(surplus) {
+                    if let Some(entry) = st.twins.get_mut(&id) {
+                        entry.state = TwinState::Destroying;
+                        entry.cancel.cancel();
+                        out.push((id, kind.clone()));
+                    }
+                }
+            }
+            out
+        };
+        let n = victims.len();
+        for (id, kind) in victims {
+            self.destroy_twin(&id, &kind, None, DestroyReason::Drained)
+                .await;
+        }
+        n
+    }
+
+    /// Reserves the next warm twin to create, if a kind is below its warm target and within
+    /// capacity. Kinds in `failed` are skipped.
+    fn reserve_warm(
+        &self,
+        failed: &std::collections::BTreeSet<TwinKind>,
+    ) -> Option<(TwinId, TwinKind)> {
+        let mut st = self.inner.state.lock();
+        if st.mode != PoolMode::Running {
+            return None;
+        }
+        let mut pick = None;
+        for (kind, size) in &st.sizes {
+            if failed.contains(kind) {
+                continue;
+            }
+            let ready_or_coming = st
+                .twins
+                .values()
+                .filter(|e| {
+                    &e.kind == kind
+                        && matches!(
+                            e.state,
+                            TwinState::Warm {
+                                reserved_for: None,
+                                ..
+                            } | TwinState::Preparing { for_session: None }
+                        )
+                })
+                .count();
+            if ready_or_coming < size.warm && self.capacity_ok(&st, kind) {
+                pick = Some(kind.clone());
+                break;
+            }
+        }
+        let kind = pick?;
+        let id = self.new_id(&st);
+        let now = self.now();
+        st.twins.insert(
+            id.clone(),
+            TwinEntry {
+                kind: kind.clone(),
+                state: TwinState::Preparing { for_session: None },
+                endpoints: Vec::new(),
+                cancel: CancellationToken::new(),
+                activity: Arc::new(AtomicU64::new(nanos(now))),
+                owner: None,
+            },
+        );
+        Some((id, kind))
+    }
+
+    /// Creates warm twins until every kind reaches its warm target or a capacity limit, at
+    /// most `replenish_parallelism` at a time. A kind whose creation fails is not retried in
+    /// the same round. Returns the number created.
     pub async fn replenish(&self) -> usize {
+        let parallel = self.inner.config.replenish_parallelism.max(1);
         let mut created = 0;
         let mut failed: std::collections::BTreeSet<TwinKind> = Default::default();
+        let mut running = FuturesUnordered::new();
         loop {
-            let next = {
-                let mut st = self.inner.state.lock();
-                if st.mode != PoolMode::Running {
-                    None
-                } else {
-                    let mut pick = None;
-                    for (kind, kcfg) in &self.inner.kinds {
-                        if failed.contains(kind) {
-                            continue;
-                        }
-                        let ready_or_coming = st
-                            .twins
-                            .values()
-                            .filter(|e| {
-                                &e.kind == kind
-                                    && matches!(
-                                        e.state,
-                                        TwinState::Warm {
-                                            reserved_for: None,
-                                            ..
-                                        } | TwinState::Preparing { for_session: None }
-                                    )
-                            })
-                            .count();
-                        if ready_or_coming < kcfg.warm && self.capacity_ok(&st, kind) {
-                            pick = Some(kind.clone());
-                            break;
-                        }
-                    }
-                    pick.map(|kind| {
-                        let id = self.new_id(&st);
-                        let now = self.now();
-                        st.twins.insert(
-                            id.clone(),
-                            TwinEntry {
-                                kind: kind.clone(),
-                                state: TwinState::Preparing { for_session: None },
-                                endpoints: Vec::new(),
-                                cancel: CancellationToken::new(),
-                                activity: Arc::new(AtomicU64::new(nanos(now))),
-                            },
-                        );
-                        (id, kind)
-                    })
-                }
-            };
-            let Some((id, kind)) = next else {
+            while running.len() < parallel {
+                let Some((id, kind)) = self.reserve_warm(&failed) else {
+                    break;
+                };
+                running.push(async move {
+                    let ok = self.create_twin(&id, &kind).await.is_ok();
+                    (kind, ok)
+                });
+            }
+            let Some((kind, ok)) = running.next().await else {
                 break;
             };
-            if self.create_twin(&id, &kind).await.is_ok() {
+            if ok {
                 created += 1;
             } else {
                 failed.insert(kind);

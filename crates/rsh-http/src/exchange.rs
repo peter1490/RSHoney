@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::anomaly::{Anomaly, AnomalySink, NonHttpKind, Phase};
 use crate::body::{BodyFraming, BodyProgress, BodyReader, RequestBody, decide_framing};
-use crate::head::{HeadScanner, RequestHead, Scan, parse_head};
+use crate::grammar::{LineCheck, LineChecker};
+use crate::head::{HeadScanner, RequestHead, Scan, parse_head_with};
 use crate::policy::{ConnPolicy, SignatureAction};
 use crate::raw::RawBytes;
 use crate::sniff::{Sniff, invalid_method_byte, sniff};
@@ -40,7 +41,10 @@ pub struct Request {
 pub enum UnparseableCause {
     /// Another protocol was recognised.
     NonHttp,
-    /// `non_http.cutoff_on_invalid_method_byte` fired.
+    /// The request line was rejected before it ended: `non_http.cutoff_on_invalid_method_byte`
+    /// fired ([`Anomaly::InvalidMethodByte`] first), or the persona's request-line grammar
+    /// `non_http.request_line_rules` rejected a byte ([`Anomaly::RequestLineRejected`]
+    /// first).
     InvalidMethodByte,
     /// A size limit was broken before the head ended.
     Limit,
@@ -81,6 +85,11 @@ pub struct ExchangeInput {
     /// handler may want to say so (a `Connection: close` header, for example).
     pub last_allowed: bool,
     pub exchange: Exchange,
+    /// The engine had read the client's end of stream (half close) when it asked for this
+    /// answer. After a complete request it is looked for only when `half_close.detect_ms` is
+    /// set (then [`Anomaly::ClientHalfClosed`] is listed too).
+    #[serde(default)]
+    pub peer_closed: bool,
 }
 
 impl ExchangeInput {
@@ -129,6 +138,8 @@ pub(crate) struct HeadState {
     scanner: HeadScanner,
     sniffed: bool,
     tls_need: Option<usize>,
+    line: LineChecker,
+    line_done: bool,
     /// Anomalies found before the head was parsed (signature, cutoff byte).
     pub(crate) early: Vec<Anomaly>,
 }
@@ -176,6 +187,19 @@ impl HeadState {
             self.early.push(Anomaly::InvalidMethodByte { offset, byte });
             return HeadStep::Cutoff;
         }
+        if !self.line_done
+            && let Some(rules) = &policy.non_http.request_line_rules
+        {
+            match self.line.step(buf, rules) {
+                LineCheck::NeedMore => {}
+                LineCheck::Done => self.line_done = true,
+                LineCheck::Reject { offset, byte, part } => {
+                    self.early
+                        .push(Anomaly::RequestLineRejected { offset, byte, part });
+                    return HeadStep::Cutoff;
+                }
+            }
+        }
         match self
             .scanner
             .scan(buf, limits, policy.parse.http09_simple_request)
@@ -205,7 +229,7 @@ pub(crate) fn parse_complete_head(
     for a in early {
         sink.push(a);
     }
-    let head = parse_head(raw, http09, &mut sink);
+    let head = parse_head_with(raw, http09, &policy.parse.version, &mut sink);
     let (framing, expect_continue) =
         decide_framing(&head, policy.parse.framing_precedence, &mut sink);
     ParsedHead {
@@ -231,7 +255,12 @@ pub(crate) fn unparseable(
     let partial = if cause == UnparseableCause::NonHttp || raw.is_empty() {
         None
     } else {
-        Some(parse_head(raw.clone(), false, &mut sink))
+        Some(parse_head_with(
+            raw.clone(),
+            false,
+            &policy.parse.version,
+            &mut sink,
+        ))
     };
     Unparseable {
         raw: RawBytes(raw),

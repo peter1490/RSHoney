@@ -593,6 +593,92 @@ struct SpoolUpload {
     written: u64,
 }
 
+impl SpoolingObjectSink {
+    /// Read access to the objects of this sink: the spool's waiting objects first, then
+    /// `store` (the object store behind the spool, when the caller has one). For the
+    /// recorder's chain recovery at start-up.
+    pub fn object_source(
+        &self,
+        store: Option<Arc<dyn ObjectStoreExt>>,
+    ) -> Arc<dyn rsh_recorder::ObjectSource> {
+        Arc::new(SpoolSource {
+            dir: self.inner.cfg.dir.clone(),
+            store,
+        })
+    }
+}
+
+/// [`rsh_recorder::ObjectSource`] over the spool and the store behind it.
+struct SpoolSource {
+    dir: PathBuf,
+    store: Option<Arc<dyn ObjectStoreExt>>,
+}
+
+/// An object store stream read as bytes.
+struct StreamRead {
+    stream: ByteStream,
+    current: Bytes,
+}
+
+impl tokio::io::AsyncRead for StreamRead {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use futures::StreamExt as _;
+        use std::task::Poll;
+        loop {
+            if !self.current.is_empty() {
+                let n = self.current.len().min(buf.remaining());
+                let chunk = self.current.split_to(n);
+                buf.put_slice(&chunk);
+                return Poll::Ready(Ok(()));
+            }
+            match self.stream.poll_next_unpin(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Err(std::io::Error::other(
+                        store_error_kind(&e).to_owned(),
+                    )));
+                }
+                Poll::Ready(Some(Ok(b))) => self.current = b,
+            }
+        }
+    }
+}
+
+impl rsh_recorder::ObjectSource for SpoolSource {
+    fn open<'a>(
+        &'a self,
+        digest: &'a Sha256Digest,
+    ) -> BoxFuture<'a, Result<Option<rsh_recorder::sink::ObjectReader>, StorageError>> {
+        Box::pin(async move {
+            match tokio::fs::File::open(ready_path(&self.dir, &digest.0)).await {
+                Ok(f) => return Ok(Some(Box::new(f) as rsh_recorder::sink::ObjectReader)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StorageError::Io(e)),
+            }
+            let Some(store) = &self.store else {
+                return Ok(None);
+            };
+            match store
+                .get_stream(&rsh_core::digest::Sha256Digest(digest.0))
+                .await
+            {
+                Ok(Some(stream)) => Ok(Some(Box::new(StreamRead {
+                    stream,
+                    current: Bytes::new(),
+                })
+                    as rsh_recorder::sink::ObjectReader)),
+                Ok(None) => Ok(None),
+                Err(e) => Err(StorageError::Backend(store_error_kind(&e).to_owned())),
+            }
+        })
+    }
+}
+
 impl ObjectSink for SpoolingObjectSink {
     fn begin<'a>(
         &'a self,

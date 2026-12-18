@@ -761,14 +761,15 @@ async fn data_listeners_take_only_the_control_peer_unless_the_descriptor_says_ot
     );
     farm.stop().await;
 
-    // Lumen descriptor (`data.any_peer: true`, persona without peer check): served, and the
-    // announced address is the persona's fixed one.
+    // Lumen descriptor (`data.any_peer: true`, persona without peer check): served. The
+    // persona's fixed announce address is a deployment fact of the system it describes: the
+    // decoy announces its own address.
     let mut farm = Farm::start(masked_opts(Variant::Lumen, 5000)).await;
     let mut c = Ftp::tcp(farm.addr(DECOY_IP, FTP)).await;
     c.reply().await;
     c.login(ALICE.0, ALICE.1).await;
     let (addr, _) = c.pasv().await;
-    assert_eq!(addr.ip(), IpAddr::from([10, 20, 30, 40]));
+    assert_eq!(addr.ip(), IpAddr::from(DECOY_IP));
     let mut data = data_connect(addr.port()).await;
     c.send_line("NLST").await;
     assert_eq!(c.reply().await.code, 125);

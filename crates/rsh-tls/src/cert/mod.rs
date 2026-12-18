@@ -45,6 +45,9 @@ pub enum CertError {
     /// Key generation or signing failed.
     #[error(transparent)]
     Key(#[from] KeyError),
+    /// A signed certificate timestamp that cannot be encoded (what is wrong).
+    #[error("invalid signed certificate timestamp: {0}")]
+    BadSct(String),
 }
 
 /// X.509 version.
@@ -412,6 +415,15 @@ pub enum CertExtension {
         #[serde(default)]
         issuer_and_serial: bool,
     },
+    /// Certificate Transparency SCT list (1.3.6.1.4.1.11129.2.4.2, RFC 6962 §3.3): an
+    /// OCTET STRING holding the TLS-encoded `SignedCertificateTimestampList`.
+    SctList {
+        /// Mark the extension critical.
+        #[serde(default)]
+        critical: bool,
+        /// The timestamps, in list order.
+        scts: Vec<SctSpec>,
+    },
     /// Any other extension, with its DER value (the content of `extnValue`).
     Raw {
         /// Dotted OID.
@@ -422,6 +434,175 @@ pub enum CertExtension {
         /// DER extnValue contents, hexadecimal.
         value_hex: String,
     },
+}
+
+/// One signed certificate timestamp (RFC 6962 §3.2). A decoy cannot obtain a log's
+/// signature, so a generated SCT carries the reference's shape (log ID, timestamp offset,
+/// signature algorithm and length) with random signature bytes.
+///
+/// YAML: `{ mode: raw, hex: "00a4b9…" }` (one captured SCT, without its length prefix) or
+/// `{ mode: generated, log_id: "…", timestamp: { mode: after_not_before, millis: 3000 },
+/// signature_algorithm: ecdsa_secp256r1_sha256, signature: { mode: random_ecdsa, bytes: 32 } }`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "mode", deny_unknown_fields)]
+pub enum SctSpec {
+    /// A captured SCT, sent as is.
+    Raw {
+        /// The serialised SCT, hexadecimal.
+        hex: String,
+    },
+    /// An SCT built from its fields.
+    Generated {
+        /// `sct_version` (0 = v1).
+        #[serde(default)]
+        version: u8,
+        /// The 32-byte log ID (SHA-256 of the log's key), hexadecimal.
+        log_id: String,
+        /// The timestamp.
+        timestamp: SctTime,
+        /// `CtExtensions`, hexadecimal (usually empty).
+        #[serde(default)]
+        extensions_hex: String,
+        /// Hash and signature algorithm of the `digitally-signed` struct.
+        signature_algorithm: crate::codes::SignatureScheme,
+        /// The signature bytes.
+        signature: SctSignature,
+    },
+}
+
+/// SCT timestamp, milliseconds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "mode", deny_unknown_fields)]
+pub enum SctTime {
+    /// Offset from the certificate's notBefore (negative: before it).
+    AfterNotBefore {
+        /// Offset in milliseconds.
+        millis: i64,
+    },
+    /// Offset from the environment's current time.
+    Relative {
+        /// Offset in milliseconds.
+        millis: i64,
+    },
+    /// A fixed instant, milliseconds since the Unix epoch.
+    Absolute {
+        /// Milliseconds since the epoch.
+        millis: u64,
+    },
+}
+
+/// SCT signature bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "mode", deny_unknown_fields)]
+pub enum SctSignature {
+    /// Fixed bytes, hexadecimal.
+    Fixed {
+        /// The signature.
+        hex: String,
+    },
+    /// A DER `SEQUENCE { INTEGER r, INTEGER s }` of two random values of `bytes` octets each
+    /// (an ECDSA signature's shape: its length varies like a real one).
+    RandomEcdsa {
+        /// Size of `r` and `s` (32 for P-256).
+        bytes: u8,
+    },
+    /// Random opaque bytes (an RSA signature's shape).
+    Random {
+        /// Signature length.
+        length: u16,
+    },
+}
+
+/// Largest SCT list accepted (it must fit a TLS extension).
+const MAX_SCT_LIST: usize = 65_535;
+
+fn sct_bytes(spec: &SctSpec, not_before: i64, env: &dyn Env) -> Result<Vec<u8>, CertError> {
+    match spec {
+        SctSpec::Raw { hex } => crate::hexser::decode(hex).map_err(|_| CertError::BadHex("sct")),
+        SctSpec::Generated {
+            version,
+            log_id,
+            timestamp,
+            extensions_hex,
+            signature_algorithm,
+            signature,
+        } => {
+            let id = crate::hexser::decode(log_id).map_err(|_| CertError::BadHex("sct log_id"))?;
+            if id.len() != 32 {
+                return Err(CertError::BadSct("log_id must be 32 bytes".to_owned()));
+            }
+            let exts = crate::hexser::decode(extensions_hex)
+                .map_err(|_| CertError::BadHex("sct extensions"))?;
+            let now_ms = i64::try_from(rsh_base::unix_seconds(env))
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1000);
+            let ts = match timestamp {
+                SctTime::AfterNotBefore { millis } => {
+                    not_before.saturating_mul(1000).saturating_add(*millis)
+                }
+                SctTime::Relative { millis } => now_ms.saturating_add(*millis),
+                SctTime::Absolute { millis } => i64::try_from(*millis).unwrap_or(i64::MAX),
+            };
+            let ts = u64::try_from(ts.max(0)).unwrap_or(0);
+            let sig = match signature {
+                SctSignature::Fixed { hex } => {
+                    crate::hexser::decode(hex).map_err(|_| CertError::BadHex("sct signature"))?
+                }
+                SctSignature::RandomEcdsa { bytes } => {
+                    let n = usize::from((*bytes).max(1));
+                    let mut r = vec![0u8; n];
+                    let mut s = vec![0u8; n];
+                    env.fill_random(&mut r);
+                    env.fill_random(&mut s);
+                    der::seq(&[der::uint(&r), der::uint(&s)])
+                }
+                SctSignature::Random { length } => {
+                    let mut b = vec![0u8; usize::from(*length)];
+                    env.fill_random(&mut b);
+                    b
+                }
+            };
+            if exts.len() > 0xffff || sig.len() > 0xffff {
+                return Err(CertError::BadSct("field too long".to_owned()));
+            }
+            let mut out = vec![*version];
+            out.extend_from_slice(&id);
+            out.extend_from_slice(&ts.to_be_bytes());
+            out.extend_from_slice(&u16::try_from(exts.len()).unwrap_or(0).to_be_bytes());
+            out.extend_from_slice(&exts);
+            out.extend_from_slice(&signature_algorithm.0.to_be_bytes());
+            out.extend_from_slice(&u16::try_from(sig.len()).unwrap_or(0).to_be_bytes());
+            out.extend_from_slice(&sig);
+            Ok(out)
+        }
+    }
+}
+
+/// Encodes `scts` as a TLS `SignedCertificateTimestampList` (RFC 6962 §3.3): the body of the
+/// `signed_certificate_timestamp` TLS extension ([`CertifiedKey::with_sct_list`]) and the
+/// content of the certificate extension. `not_before` (Unix seconds) anchors
+/// `after_not_before` timestamps.
+pub fn sct_list(scts: &[SctSpec], not_before: i64, env: &dyn Env) -> Result<Vec<u8>, CertError> {
+    let mut inner = Vec::new();
+    for spec in scts {
+        let sct = sct_bytes(spec, not_before, env)?;
+        if sct.is_empty() || sct.len() > 0xffff {
+            return Err(CertError::BadSct(
+                "an SCT must be 1 to 65535 bytes".to_owned(),
+            ));
+        }
+        inner.extend_from_slice(&u16::try_from(sct.len()).unwrap_or(0).to_be_bytes());
+        inner.extend_from_slice(&sct);
+    }
+    if inner.len() > MAX_SCT_LIST.saturating_sub(2) {
+        return Err(CertError::BadSct("list too long".to_owned()));
+    }
+    let mut out = u16::try_from(inner.len())
+        .unwrap_or(0)
+        .to_be_bytes()
+        .to_vec();
+    out.extend_from_slice(&inner);
+    Ok(out)
 }
 
 /// Everything that shapes one certificate.
@@ -646,7 +827,11 @@ fn issue(
         }
         _ => HashAlg::Sha1.hash(&subject_key.public_key_bits()?),
     };
-    let validity = encode_validity(&t.validity, env)?;
+    let (not_before, not_after) = validity_times(&t.validity, env)?;
+    let validity = der::seq(&[
+        encode_time(not_before, t.validity.encoding)?,
+        encode_time(not_after, t.validity.encoding)?,
+    ]);
 
     let mut tbs_parts = Vec::new();
     if t.version == CertVersion::V3 {
@@ -667,6 +852,7 @@ fn issue(
                 issuer.as_ref(),
                 &issuer_name,
                 &serial_content,
+                not_before,
                 env,
             )?);
         }
@@ -805,7 +991,8 @@ fn encode_time(secs: i64, enc: TimeEncoding) -> Result<Vec<u8>, CertError> {
     }
 }
 
-fn encode_validity(v: &ValiditySpec, env: &dyn Env) -> Result<Vec<u8>, CertError> {
+/// notBefore and notAfter, Unix seconds.
+fn validity_times(v: &ValiditySpec, env: &dyn Env) -> Result<(i64, i64), CertError> {
     // Truncation applies to times computed from the clock; absolute times are exact.
     let nb = resolve_time(&v.not_before, 0, env)?;
     let nb = if matches!(v.not_before, TimeSpec::Relative { .. }) {
@@ -819,10 +1006,7 @@ fn encode_validity(v: &ValiditySpec, env: &dyn Env) -> Result<Vec<u8>, CertError
     } else {
         na
     };
-    Ok(der::seq(&[
-        encode_time(nb, v.encoding)?,
-        encode_time(na, v.encoding)?,
-    ]))
+    Ok((nb, na))
 }
 
 fn eku_oid(name: &str) -> &str {
@@ -852,7 +1036,8 @@ fn encode_extension(
     issuer: Option<&Issuer<'_>>,
     issuer_name: &[u8],
     own_serial: &[u8],
-    _env: &dyn Env,
+    not_before: i64,
+    env: &dyn Env,
 ) -> Result<Vec<u8>, CertError> {
     match e {
         CertExtension::BasicConstraints {
@@ -940,6 +1125,10 @@ fn encode_extension(
                 parts.push(der::tlv(0x82, &serial));
             }
             extension("2.5.29.35", false, der::seq(&parts))
+        }
+        CertExtension::SctList { critical, scts } => {
+            let list = sct_list(scts, not_before, env)?;
+            extension("1.3.6.1.4.1.11129.2.4.2", *critical, der::octets(&list))
         }
         CertExtension::Raw {
             oid,

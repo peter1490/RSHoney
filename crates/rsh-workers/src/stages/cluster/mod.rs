@@ -18,10 +18,19 @@
 //! **Partition.** `Single`: links join any two units, whatever their address, session or decoy;
 //! one engine sees everything, in the pipeline's global order, so its sequence numbers,
 //! actor identifiers and records are the same after a replay or a restart.
+//!
+//! **Maintenance.** Every `maintain_every_secs` (lane time) the engine forgets old weak
+//! evidence (`maintain`) and then sources past their retention (`expire`, continued on the
+//! next ticks while sources remain); the changes expiry causes become records like any other.
+//!
+//! **Analyst operations.** Actor operations requested through the API are queued as keyed
+//! documents in rsh-store (namespace `cluster_ops`) and applied by this stage at most once
+//! ([`ops`]).
 
 mod changes;
 mod clock;
 mod evidence;
+pub mod ops;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -50,6 +59,8 @@ use crate::stages::sessionise::activity_time;
 use self::changes::{ADDRESS_PREFIX, FINDING_TYPES, Output, SESSION_PREFIX};
 use self::clock::LaneClock;
 use self::evidence::{Bounds, EvidenceMap, Extract, Window, extract};
+use self::ops::{OpResult, OpsQueue, OpsTally};
+pub use self::ops::{ClusterOpsStore, OPS_NAMESPACE, OpStatus, OpsQueueConfig};
 
 /// Stage name.
 pub const NAME: &str = "cluster";
@@ -132,6 +143,8 @@ pub struct ClusterStageConfig {
     pub publish_links: bool,
     /// Publish finding records on the live feed.
     pub publish_findings: bool,
+    /// The analyst operation queue.
+    pub ops: OpsQueueConfig,
 }
 
 impl Default for ClusterStageConfig {
@@ -152,6 +165,7 @@ impl Default for ClusterStageConfig {
             max_listed: 32,
             publish_links: true,
             publish_findings: true,
+            ops: OpsQueueConfig::default(),
         }
     }
 }
@@ -189,7 +203,7 @@ impl ClusterStageConfig {
                 return Err(format!("{name} must be between {lo} and {hi}"));
             }
         }
-        Ok(())
+        self.ops.validate()
     }
 }
 
@@ -327,8 +341,27 @@ pub fn registration() -> StageRegistration {
             output,
         });
         let handle: ClusterHandle = setup.services.get::<ClusterHandle>().unwrap_or_default();
+        let ops_store = if shared.cfg.ops.enabled {
+            match setup.services.get::<ClusterOpsStore>() {
+                Some(s) if s.0.supports_revisions() => Some(s.0),
+                Some(_) => {
+                    return Err(fail(
+                        "ops: the operation-queue store does not support revisions".to_owned(),
+                    ));
+                }
+                None => {
+                    tracing::info!(
+                        stage = NAME,
+                        "no store for the analyst operation queue: queued operations are not applied"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let env = setup.env.clone();
-        let factory = move |_lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
+        let factory = move |lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
             let clock = Arc::new(LaneClock::new(env.clone()));
             let engine = Clusterer::new(shared.engine_cfg.clone(), clock.clone())
                 .map_err(|e| WorkerError::setup(NAME, format!("engine: {e}")))?;
@@ -342,6 +375,10 @@ pub fn registration() -> StageRegistration {
                 recent: VecDeque::new(),
                 recent_set: BTreeSet::new(),
                 last_maintain_ms: 0,
+                expire_backlog: false,
+                ops: ops_store
+                    .clone()
+                    .map(|store| OpsQueue::new(shared.cfg.ops.clone(), store, lane)),
             }))
         };
         Ok(Arc::new(factory) as Arc<dyn crate::stage::LaneFactory>)
@@ -359,6 +396,12 @@ struct Snapshot {
     windows: BTreeMap<String, Window>,
     recent: Vec<String>,
     engine: Option<EngineSnapshot>,
+    /// Analyst operation outcomes not yet written back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ops: Vec<OpResult>,
+    /// Sources left to expire.
+    #[serde(default)]
+    expire_backlog: bool,
 }
 
 /// The stage instance (one lane).
@@ -374,6 +417,10 @@ struct ClusterStage {
     recent: VecDeque<String>,
     recent_set: BTreeSet<String>,
     last_maintain_ms: u64,
+    /// `expire` left sources for the next tick.
+    expire_backlog: bool,
+    /// The analyst operation queue (absent without a store).
+    ops: Option<OpsQueue>,
 }
 
 fn ms_of(t: rsh_core::Timestamp) -> u64 {
@@ -643,6 +690,19 @@ impl Stage for ClusterStage {
 
     async fn on_tick(&mut self, cx: &mut StageContext<'_>) -> Result<(), StageError> {
         let shared = self.shared.clone();
+        // Store calls first, without the engine lock.
+        let mut ot = OpsTally::default();
+        let polled = match self.ops.as_mut() {
+            Some(q) => {
+                q.write_back(&mut ot).await;
+                if q.poll_due(cx.now().unix_millis()) {
+                    Some(q.poll(&mut ot).await)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         let handle = self.handle.clone();
         let mut guard = handle.lock();
         let Some(engine) = guard.as_mut() else {
@@ -654,6 +714,9 @@ impl Stage for ClusterStage {
         let ttl = self.cfg().pending_ttl_secs.saturating_mul(1000);
         let mut t = Tally::default();
         let mut changes = Vec::new();
+        if let (Some(q), Some(p)) = (self.ops.as_mut(), polled) {
+            changes.extend(q.apply(engine, p, &mut ot));
+        }
         while let Some((last, key)) = self.by_age.first().cloned()
             && last.saturating_add(ttl) < now
         {
@@ -663,18 +726,68 @@ impl Stage for ClusterStage {
         changes.extend(engine.settle(Some(self.cfg().settle_budget)).changes);
         changes.extend(engine.tick());
         let every = self.cfg().maintain_every_secs.saturating_mul(1000);
-        if now >= self.last_maintain_ms.saturating_add(every) {
-            engine.maintain();
+        let mut maint = (0u64, 0u64);
+        let mut expired = (0u64, 0u64);
+        let maintain_due = now >= self.last_maintain_ms.saturating_add(every);
+        if maintain_due {
+            let m = engine.maintain();
+            maint = (m.evidence_evicted, m.links_pruned);
             self.last_maintain_ms = now;
+        }
+        if maintain_due || self.expire_backlog {
+            let r = engine.expire();
+            expired = (
+                r.sources_expired,
+                u64::try_from(r.actors_retired.len()).unwrap_or(u64::MAX),
+            );
+            self.expire_backlog = r.remaining > 0;
+            changes.extend(r.changes);
         }
         let records = shared.output.records(&changes, engine);
         drop(guard);
         t.report(cx);
+        for (name, n) in [
+            ("evidence_evicted", maint.0),
+            ("links_pruned", maint.1),
+            ("sources_expired", expired.0),
+            ("actors_retired", expired.1),
+            ("ops_applied", ot.applied),
+            ("ops_refused", ot.refused),
+            ("ops_written_back", ot.written_back),
+            ("ops_write_conflicts", ot.write_conflicts),
+            ("ops_store_errors", ot.store_errors),
+            ("ops_malformed", ot.malformed),
+        ] {
+            if n > 0 {
+                cx.count(name, n);
+            }
+        }
+        if let Some(q) = &self.ops {
+            cx.gauge("ops_backlog", q.backlog() as f64);
+            cx.gauge(
+                "ops_listing_truncated",
+                if ot.listing_truncated { 1.0 } else { 0.0 },
+            );
+        }
         cx.gauge("pending_windows", self.windows.len() as f64);
         for d in records {
             cx.emit(d.key.clone(), PartitionHints::default(), vec![d]);
         }
         Ok(())
+    }
+
+    fn before_snapshot(&mut self, checkpoint: u64) {
+        if let Some(q) = self.ops.as_mut() {
+            q.before_snapshot(checkpoint);
+        }
+    }
+
+    async fn on_checkpoint_committed(&mut self, checkpoint: u64) {
+        if let Some(q) = self.ops.as_mut() {
+            q.committed(checkpoint);
+            let mut ot = OpsTally::default();
+            q.write_back(&mut ot).await;
+        }
     }
 
     fn snapshot(&self) -> Result<Option<Vec<u8>>, StageError> {
@@ -686,6 +799,8 @@ impl Stage for ClusterStage {
             windows: self.windows.clone(),
             recent: self.recent.iter().cloned().collect(),
             engine,
+            ops: self.ops.as_ref().map(OpsQueue::snapshot).unwrap_or_default(),
+            expire_backlog: self.expire_backlog,
         };
         serde_json::to_vec(&snap)
             .map(Some)
@@ -708,6 +823,16 @@ impl Stage for ClusterStage {
         }
         self.clock.set(snap.clock_ms);
         self.last_maintain_ms = snap.last_maintain_ms;
+        self.expire_backlog = snap.expire_backlog;
+        if let Some(q) = self.ops.as_mut() {
+            q.restore(snap.ops);
+        } else if !snap.ops.is_empty() {
+            tracing::warn!(
+                stage = NAME,
+                outcomes = snap.ops.len(),
+                "analyst operation outcomes in the checkpoint, but no queue store: not written back"
+            );
+        }
         self.by_age = snap
             .windows
             .iter()

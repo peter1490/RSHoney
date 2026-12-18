@@ -205,6 +205,7 @@ fn split_survives_reclustering_and_undo_is_exact() {
         .apply(op(AnalystAction::Split {
             actor: id.clone(),
             sources: vec![src("k3")],
+            name: None,
         }))
         .unwrap();
     assert_eq!(size_of(&c, "k0"), 3);
@@ -258,7 +259,8 @@ fn contradictory_constraints_are_refused() {
     assert!(matches!(
         c.apply(op(AnalystAction::Split {
             actor: bc.clone(),
-            sources: vec![src("c")]
+            sources: vec![src("c")],
+            name: None,
         })),
         Err(OpError::Conflict(_))
     ));

@@ -1,0 +1,36 @@
+# Share content and accounts of the lab reference `samba-4.22.11` (fictional Northwind Trading),
+# copied from lab/refs/samba-4.22.11 (Dockerfile and README): two Samba accounts, three files
+# with fixed times (2026-03-02 08:15:00 UTC). The passwords are lab-only values published in the
+# reference's README; they protect nothing.
+#
+# Not part of the SMB persona schema: the lab candidate (examples/lab_candidate.rs) and the
+# replay tests read it to build the honey accounts and the in-memory filesystems.
+
+accounts:
+  - { username: jsmith, password: "Northwind2026!" }
+  - { username: mlopez, password: "Welcome123" }
+
+# Entries are listed in the order the reference listed them (smbclient `ls`, tools/ref-1 05-07);
+# files the reference image created outside SMB carry no DOS attributes, so Samba reports
+# FILE_ATTRIBUTE_NORMAL (0x80, smbclient "N", allinfo "attributes:  (80)").
+#
+# FILETIME of 2026-03-02T08:15:00Z (Unix 1772439300).
+time: 134169129000000000
+
+shares:
+  - name: public
+    entries:
+      - { path: opening-hours.txt, content: "Opening hours: Mon-Fri 08:00-18:00\n", attributes: 0x80 }
+      - { path: brochures, dir: true }
+      - { path: brochures/catalogue-2026.txt, content: "Northwind Trading product brochure (placeholder)\n", attributes: 0x80 }
+  - name: finance
+    writable: true
+    entries:
+      - { path: "2026", dir: true }
+      - { path: 2026/revenue.csv, content: "month,revenue_gbp\n2026-01,184220\n2026-02,171940\n", attributes: 0x80 }
+  - name: print$
+    entries: []
+  - name: jsmith
+    entries: []
+  - name: mlopez
+    entries: []

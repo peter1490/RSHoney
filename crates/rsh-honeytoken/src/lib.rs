@@ -50,6 +50,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod challenge;
 pub mod envelope;
 pub mod error;
 pub mod export;
@@ -62,6 +63,7 @@ pub mod prp;
 pub mod registry;
 pub mod scanner;
 pub mod spec;
+pub mod store;
 mod transform;
 pub mod types;
 
@@ -70,13 +72,14 @@ pub use error::{HoneytokenError, Result};
 pub use export::{DetectionExport, ExportEntry, ExportMode, ExportOptions, export, export_records};
 pub use format::{Case, ChecksumAlgorithm, SecretFormat, WordCase};
 pub use keys::{KeyEntry, KeyId, KeyState, Keyring};
-pub use kind::{Carrier, CarrierDomain, TemplateKind, TokenKind};
+pub use kind::{Carrier, CarrierDomain, DecoyKeyPair, TemplateKind, TokenKind};
 pub use minter::{Minter, MinterConfig};
 pub use registry::{ActiveSet, RegistryRecord};
 pub use scanner::{ScanLimits, ScanReport, ScanStats, ScanStream, Scanner};
 pub use spec::{
     AlphabetSpec, CarrierSpec, FormatSpec, KindSpec, NamedAlphabet, PolicyRules, SegmentSpec,
 };
+pub use store::{FileRegistry, FileRegistryLimits, MemoryRegistry, RegistryStore};
 pub use types::{
     DetectionMethod, Discriminator, DiscriminatorCode, ExactValue, KeyStanding, KindClass,
     Location, Placement, PlacementId, Token, TokenPart, TokenTrip, Transformation,

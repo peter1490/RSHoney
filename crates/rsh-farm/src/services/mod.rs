@@ -79,6 +79,8 @@ pub struct SharedDeps {
     pub twins: Option<Arc<TwinManager>>,
     /// Honeytoken values planted by profiles and vuln packs.
     pub honeytokens: Arc<crate::shared::honeytokens::NodeHoneytokens>,
+    /// State kept per decoy across its versions (connection counters, caches).
+    pub scope: Arc<crate::shared::scope::DecoyScope>,
 }
 
 impl std::fmt::Debug for SharedDeps {

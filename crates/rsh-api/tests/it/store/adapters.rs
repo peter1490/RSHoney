@@ -730,3 +730,245 @@ async fn readiness_reports_the_stores() {
         );
     }
 }
+
+/// A credential-intelligence finding row as the workers' credentials stage writes it.
+fn credintel_row(env: &dyn Env, key: &str, finding: Value) -> rsh_store::state::FindingRow {
+    let kind = finding["kind"].as_str().unwrap().to_owned();
+    rsh_store::state::FindingRow {
+        id: rsh_core::ids::Id::generate(env),
+        record_key: key.to_owned(),
+        stage: "credentials".into(),
+        kind,
+        severity: Severity::High,
+        detected_at: Timestamp::from_unix_millis(1_797_000_000_000).unwrap(),
+        source_ip: Some("192.0.2.7".parse().unwrap()),
+        session_id: None,
+        decoy_id: None,
+        event_key: None,
+        summary: "credential finding".into(),
+        detail: finding,
+    }
+}
+
+#[tokio::test]
+async fn credential_intelligence_is_served_from_the_findings() {
+    use rsh_api::backend::credintel::{
+        FindingsDirectoryIndex, StoreHoneyCredentials, StorePatternStore,
+    };
+    use rsh_api::modules::credentials::directory::{AttemptedName, DirectoryIndex, MatchClass};
+    use rsh_api::modules::credentials::honey::{
+        HoneyCredential, HoneyCredentialStore, honey_fields,
+    };
+    use rsh_api::modules::credentials::patterns::{PatternKind, PatternStore, pattern_fields};
+    use rsh_store::state::StateStoreExt;
+
+    let env = Arc::new(TestEnv::new(common::START, 5));
+    let b = Arc::new(StoreBackend::memory(env.clone()));
+    let state = b.shared().state().clone();
+    let at = "2026-12-16T11:49:28.485Z";
+    let findings = [
+        json!({"kind": "default_credentials", "counts": {"attempts": 1},
+               "detail": {"type": "default_credential", "descriptor_id": "d-1", "product_matched": false},
+               "entities": {"usernames": ["root"], "source_ips": ["192.0.2.7"]},
+               "evidence": [], "severity": "medium", "finding_id": "fnd_a", "detected_at": at}),
+        json!({"kind": "brute_force", "variant": "burst", "counts": {"attempts": 12, "distinct_secrets": 12},
+               "detail": {"type": "pattern", "thresholds": {"secrets_per_user": 10.0},
+                          "real_accounts_targeted": true, "privileged_targeted": true},
+               "entities": {"usernames": ["admin"], "source_ips": ["192.0.2.7"]},
+               "evidence": [], "severity": "high", "finding_id": "fnd_b", "detected_at": at}),
+        json!({"kind": "directory_match", "counts": {"attempts": 1},
+               "detail": {"type": "directory", "class": "real_privileged", "strength": "exact",
+                          "flags": {"privileged": true}, "snapshot_version": 4},
+               "entities": {"usernames": ["Admin"], "accounts": ["acct-2"], "source_ips": ["192.0.2.7"]},
+               "evidence": [], "severity": "high", "finding_id": "fnd_c", "detected_at": at}),
+        json!({"kind": "honey_credential_used", "counts": {"attempts": 1},
+               "detail": {"type": "honey", "matched": "full", "planted_at": "web-01:/srv/.env",
+                          "planted_on": "2026-12-01T00:00:00Z", "secret_presented": true},
+               "entities": {"usernames": ["svc-backup"], "honey_credentials": ["honey-1"],
+                            "source_ips": ["192.0.2.7"], "decoys": ["dcy-a"]},
+               "evidence": [], "severity": "critical", "finding_id": "fnd_d", "detected_at": at}),
+        json!({"kind": "not_a_kind_this_api_knows", "detail": {"type": "none"}}),
+    ];
+    for (i, f) in findings.into_iter().enumerate() {
+        let row = credintel_row(env.as_ref(), &format!("evt:{i}/credentials/finding/0"), f);
+        state.create("system:workers", &row).await.unwrap();
+    }
+
+    let patterns = StorePatternStore::new(state.clone(), 100)
+        .search(&ListQuery::all(pattern_fields(), 50))
+        .await
+        .unwrap();
+    let kinds: Vec<PatternKind> = patterns.items.iter().map(|p| p.kind).collect();
+    assert_eq!(
+        patterns.total,
+        Some(2),
+        "two pattern findings, the rest are not patterns"
+    );
+    assert!(
+        kinds.contains(&PatternKind::BruteForce)
+            && kinds.contains(&PatternKind::DefaultCredentials)
+    );
+    let bf = patterns
+        .items
+        .iter()
+        .find(|p| p.kind == PatternKind::BruteForce)
+        .unwrap();
+    assert_eq!((bf.attempts, bf.distinct_secrets), (12, 12));
+    assert!(bf.real_accounts_targeted && bf.privileged_targeted);
+
+    let index = FindingsDirectoryIndex::new(state.clone(), 100);
+    let names = [
+        AttemptedName {
+            username: "admin".into(),
+            domain: None,
+        },
+        AttemptedName {
+            username: "nobody".into(),
+            domain: None,
+        },
+    ];
+    let m = index.classify(&names).await.unwrap();
+    assert_eq!(
+        m[0].class,
+        MatchClass::RealPrivileged,
+        "case-insensitive name match"
+    );
+    assert_eq!(m[0].account_ids, vec!["acct-2".to_owned()]);
+    assert_eq!(m[1].class, MatchClass::NoMatch);
+
+    let honey = StoreHoneyCredentials::new(b.shared().clone(), b.trips(), 100);
+    let planted = HoneyCredential {
+        id: "hc-api".into(),
+        username: "svc-report".into(),
+        domain: None,
+        planted_at: "share".into(),
+        planted_on: Timestamp::from_unix_millis(1_796_000_000_000).unwrap(),
+        decoy_id: None,
+        campaign: None,
+        honeytoken_id: None,
+        uses: 0,
+        partial_uses: 0,
+        last_used_at: None,
+        used_from: vec![],
+        used_on: vec![],
+    };
+    honey.register(planted, b"Planted-Secret").await.unwrap();
+    let all = honey
+        .search(&ListQuery::all(honey_fields(), 50))
+        .await
+        .unwrap();
+    assert_eq!(
+        all.total,
+        Some(2),
+        "one registered through the API, one the workers matched"
+    );
+    let used = all.items.iter().find(|c| c.id == "honey-1").unwrap();
+    assert_eq!((used.username.as_str(), used.uses), ("svc-backup", 1));
+    assert_eq!(used.used_on, vec!["dcy-a".to_owned()]);
+    let stored = serde_json::to_string(
+        &rows::<Setting>(&b)
+            .await
+            .iter()
+            .map(|s| &s.value)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(
+        !stored.contains("Planted-Secret"),
+        "the planted secret is never stored"
+    );
+}
+
+#[tokio::test]
+async fn pipeline_feeds_and_their_indicators_are_served_read_only() {
+    use rsh_store::state::StateStoreExt;
+    use rsh_store::state::model::{Feed as FeedRow, Indicator, Tlp};
+
+    let h = Harness::with_config(relaxed()).await;
+    let b = backend(&h);
+    let env: &dyn Env = h.env.as_ref();
+    let state = b.shared().state().clone();
+    let feed = FeedRow {
+        id: rsh_core::ids::Id::generate(env),
+        name: "rsh-workers-observed".into(),
+        format: "internal".into(),
+        audience: "internal".into(),
+        tlp: Tlp::Red,
+        enabled: false,
+    };
+    state.create("system:workers", &feed).await.unwrap();
+    let published = Timestamp::from_unix_millis(1_797_000_000_000).unwrap();
+    for (t, v) in [
+        (
+            "sha256",
+            "f7f8d9c9935624879b4f6ce2b8dd1c45ab871898d7d92686b245e8f0e01b2ecf",
+        ),
+        ("url", "http://203.0.113.50/kinsing.sh"),
+        ("ipv4", "203.0.113.50"),
+        ("file_path", "/tmp/.x"),
+    ] {
+        let row = Indicator {
+            id: rsh_core::ids::Id::generate(env),
+            feed_id: feed.id,
+            indicator_type: t.into(),
+            value: v.into(),
+            confidence: Some(0.9),
+            first_published: published,
+            expires_at: None,
+            withdrawn_at: None,
+        };
+        state.create("system:workers", &row).await.unwrap();
+    }
+    let ana = h.token("ana", &["analyst"]);
+    let fid = rsh_api::ids::FeedId::from_uuid(feed.id.uuid())
+        .unwrap()
+        .to_string();
+
+    let r = h.get("/api/v1/feeds", &ana).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    h.contract().check("listFeeds", &r);
+    let items = r.json["items"].as_array().unwrap();
+    let mine = items
+        .iter()
+        .find(|f| f["id"] == fid.as_str())
+        .expect("the pipeline feed is listed");
+    assert_eq!(mine["origin"], "pipeline");
+    assert_eq!(mine["tlp"], "red");
+
+    let r = h.get(&format!("/api/v1/feeds/{fid}"), &ana).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    h.contract().check("getFeed", &r);
+    assert_eq!(
+        r.json["entry_count"], 4,
+        "every live row counts; one has no kind in the contract"
+    );
+
+    let r = h
+        .get(&format!("/api/v1/feeds/{fid}/entries?limit=10"), &ana)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    h.contract().check("listFeedEntries", &r);
+    let keys: Vec<&str> = r.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys.len(), 3, "{keys:?}");
+    assert!(keys.contains(&"address:203.0.113.50"));
+    assert!(keys.iter().any(|k| k.starts_with("file_hash:sha256:")));
+    assert_eq!(r.json["total"], 3);
+
+    let admin = h.token("ada", &["admin"]);
+    let r = h
+        .post(
+            &format!("/api/v1/feeds/{fid}/entries"),
+            &admin,
+            json!({"entries": [{"indicator": {"kind": "address", "value": "203.0.113.9"}, "confidence": 90,
+                "first_seen": "2026-12-01T00:00:00Z", "last_seen": "2026-12-01T00:00:00Z",
+                "source_class": "exploit_sprayer",
+                "evidence": [{"session_id": "ses_1", "observed_at": "2026-12-01T00:00:00Z", "stage": "execution"}]}]}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+}

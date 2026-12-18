@@ -15,6 +15,7 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rsh_base::Env;
@@ -30,6 +31,7 @@ use crate::net::{
     ProtectedRange, builtin_protected_ranges, domain_matches_suffix, enclosing_net,
 };
 use crate::policy::{AllowCategory, AllowMatcher, FeedPolicy, FeedPurpose, PolicyError};
+use crate::psl::PublicSuffixList;
 use crate::timestamp::Timestamp;
 
 /// Which cap removed an entry.
@@ -120,6 +122,11 @@ pub enum RejectionReason {
         /// Whether any session used a honey credential.
         honey_credential: bool,
     },
+    /// The domain is itself a public suffix (a registry-level name) in the operator's list.
+    PublicSuffix {
+        /// The suffix.
+        suffix: String,
+    },
     /// Removed by a cap; higher-priority entries filled it.
     CapExceeded {
         /// Which cap.
@@ -148,6 +155,7 @@ impl RejectionReason {
             RejectionReason::NetworkTooBroad { .. } => "network_too_broad",
             RejectionReason::InsufficientEvidence { .. } => "insufficient_evidence",
             RejectionReason::CapExceeded { .. } => "cap_exceeded",
+            RejectionReason::PublicSuffix { .. } => "public_suffix",
         }
     }
 }
@@ -355,6 +363,7 @@ pub struct FeedCompiler {
     protected: Vec<ProtectedRange>,
     protected_domains: Vec<(String, ProtectedCategory)>,
     allow_domains: Vec<(String, AllowCategory)>,
+    public_suffixes: Option<Arc<PublicSuffixList>>,
 }
 
 impl FeedCompiler {
@@ -384,16 +393,45 @@ impl FeedCompiler {
                 allow_domains.push((c, e.category));
             }
         }
-        let policy_sha256 = hex::encode(Sha256::digest(
-            serde_json::to_vec(&policy).unwrap_or_default(),
-        ));
-        Ok(Self {
+        let public_suffixes = match &policy.public_suffix {
+            Some(p) => Some(Arc::new(PublicSuffixList::load(p)?)),
+            None => None,
+        };
+        let mut c = Self {
             policy,
-            policy_sha256,
+            policy_sha256: String::new(),
             protected,
             protected_domains,
             allow_domains,
-        })
+            public_suffixes,
+        };
+        c.policy_sha256 = c.compute_policy_sha256();
+        Ok(c)
+    }
+
+    /// The policy digest: the policy's JSON, plus the public-suffix list's digest when one is
+    /// in use (so a feed records which list refused or let through its domains).
+    fn compute_policy_sha256(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(serde_json::to_vec(&self.policy).unwrap_or_default());
+        if let Some(l) = &self.public_suffixes {
+            h.update(b"|public-suffix-list:");
+            h.update(l.sha256().as_bytes());
+        }
+        hex::encode(h.finalize())
+    }
+
+    /// Uses `list` as the public-suffix list (instead of, or without, the policy's file): one
+    /// list loaded once can be shared by many compilers.
+    pub fn with_public_suffix_list(mut self, list: Arc<PublicSuffixList>) -> Self {
+        self.public_suffixes = Some(list);
+        self.policy_sha256 = self.compute_policy_sha256();
+        self
+    }
+
+    /// The public-suffix list in use, if any.
+    pub fn public_suffix_list(&self) -> Option<&Arc<PublicSuffixList>> {
+        self.public_suffixes.as_ref()
     }
 
     /// The policy.
@@ -552,6 +590,11 @@ impl FeedCompiler {
 
         if let Some(reason) = self.protection(&value) {
             return Err(fail(reason));
+        }
+        if let (Some(list), IndicatorValue::Domain { value: d }) = (&self.public_suffixes, &value)
+            && list.is_public_suffix(d)
+        {
+            return Err(fail(RejectionReason::PublicSuffix { suffix: d.clone() }));
         }
         let kind = value.kind();
         if !p.kinds.contains(&kind) {

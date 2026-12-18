@@ -7,8 +7,9 @@ use std::time::{Duration, SystemTime};
 use rsh_base::{AuthPolicy, BoxFuture, ConnInfo, RejectAll, TlsUpgrader, TokenExchangeFactory};
 use tokio_util::sync::CancellationToken;
 
+use crate::codec::bulk::BulkLoad;
 use crate::events::TdsEvent;
-use crate::responder::{BatchResponder, NoResponder};
+use crate::responder::{BatchResponder, NoResponder, SessionView};
 use crate::sql::classify::ClassifierRules;
 
 /// Everything the engine calls back into. [`TdsServices`] is a ready-made implementation.
@@ -30,6 +31,52 @@ pub trait TdsHandler: Send + Sync + 'static {
     /// Resolves when the engine should stop. Level-triggered: a fresh call after the signal
     /// resolves at once.
     fn shutdown_signal(&self) -> BoxFuture<'_, ()>;
+    /// Relay to a real twin, used as the persona's `relay` mode says. `None`: no relay.
+    fn relay(&self) -> Option<&dyn BatchRelay> {
+        None
+    }
+    /// Receives the decoded data of every bulk load (`INSERT BULK`, `bcp`). Must not block.
+    fn on_bulk_load(&self, _conn: &ConnInfo, _load: &BulkLoad) {}
+}
+
+/// A request handed to a [`BatchRelay`]: the client's message exactly as reassembled.
+#[derive(Debug)]
+pub struct RelayRequest<'a> {
+    /// The connection.
+    pub conn: &'a ConnInfo,
+    /// Session state the engine keeps (database, options, transaction).
+    pub session: &'a SessionView,
+    /// Packet type of the message (`SQL_BATCH`, `RPC`).
+    pub packet_type: u8,
+    /// Status byte of its first packet (reset-connection bits).
+    pub status: u8,
+    /// The message payload (headers included).
+    pub payload: &'a [u8],
+    /// TDS version in use.
+    pub tds_version: u32,
+    /// SMP session the message came on (MARS).
+    pub mars_session: Option<u16>,
+}
+
+/// What a relay answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayAnswer {
+    /// Token-stream bytes to send as the response (the engine frames them).
+    Respond {
+        /// Tokens.
+        tokens: Vec<u8>,
+        /// Label for telemetry.
+        rule: Option<String>,
+    },
+    /// No answer: the engine goes on as without a relay.
+    Decline,
+}
+
+/// Passes requests to a real twin. One relay serves every connection; it keys its twin
+/// sessions by [`ConnInfo::session_id`] and ends them on the `session_end` event.
+pub trait BatchRelay: Send + Sync + 'static {
+    /// Relays one request.
+    fn relay<'a>(&'a self, req: &'a RelayRequest<'a>) -> BoxFuture<'a, RelayAnswer>;
 }
 
 /// Remembers failed logins per account across connections.
@@ -98,6 +145,8 @@ impl LoginTracker for MemoryLoginTracker {
 pub trait TdsObserver: Send + Sync + 'static {
     /// Called for every event, in order. Must not block.
     fn on_event(&self, conn: &ConnInfo, event: &TdsEvent);
+    /// Called with the decoded data of every bulk load. Must not block.
+    fn on_bulk_load(&self, _conn: &ConnInfo, _load: &BulkLoad) {}
 }
 
 /// Drops every event.
@@ -153,6 +202,7 @@ pub struct TdsServices {
     tracker: Arc<dyn LoginTracker>,
     classifier: Arc<ClassifierRules>,
     shutdown: CancellationToken,
+    relay: Option<Arc<dyn BatchRelay>>,
 }
 
 impl TdsServices {
@@ -168,7 +218,14 @@ impl TdsServices {
             tracker: Arc::new(MemoryLoginTracker::default()),
             classifier,
             shutdown: CancellationToken::new(),
+            relay: None,
         }
+    }
+
+    /// Sets the relay to a real twin.
+    pub fn with_relay(mut self, r: Arc<dyn BatchRelay>) -> Self {
+        self.relay = Some(r);
+        self
     }
 
     /// Sets the observer.
@@ -238,6 +295,12 @@ impl TdsHandler for TdsServices {
     }
     fn shutdown_signal(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.shutdown.cancelled())
+    }
+    fn relay(&self) -> Option<&dyn BatchRelay> {
+        self.relay.as_deref()
+    }
+    fn on_bulk_load(&self, conn: &ConnInfo, load: &BulkLoad) {
+        self.observer.on_bulk_load(conn, load);
     }
 }
 

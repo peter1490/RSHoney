@@ -125,6 +125,21 @@ pub(crate) mod bytes_serde {
     }
 }
 
+/// `#[serde(with = "...")]` helper writing a `Vec<u8>` in the [`ByteLit`] form.
+pub(crate) mod bytes_vec {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::{ByteLit, serialize_byte_str};
+
+    pub(crate) fn serialize<S: Serializer>(b: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        serialize_byte_str(b, s)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        ByteLit::deserialize(d).map(|b| b.0)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EncodedForm {

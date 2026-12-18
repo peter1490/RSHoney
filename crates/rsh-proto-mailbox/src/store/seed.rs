@@ -33,6 +33,9 @@ pub struct StoreSeed {
 pub struct MailboxSeed {
     /// Folders in display order. INBOX is added first when missing.
     pub folders: Vec<FolderSeed>,
+    /// Storage limit reported by IMAP QUOTA, in octets. Absent: no quota is reported.
+    #[serde(default)]
+    pub quota_bytes: Option<u64>,
 }
 
 fn yes() -> bool {
@@ -94,6 +97,7 @@ pub struct MessageSeed {
 #[derive(Clone, Debug)]
 pub(crate) struct MailboxState {
     pub folders: Vec<FolderState>,
+    pub quota_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -106,6 +110,12 @@ pub(crate) struct FolderState {
     pub uid_next: u32,
     pub messages: Vec<Msg>,
     pub keywords: Vec<String>,
+    /// Highest modification sequence (seeded content is at 1).
+    pub highest_modseq: u64,
+    /// Expunged UIDs with the modification sequence of their removal, oldest first, bounded.
+    pub vanished: Vec<(u32, u64)>,
+    /// Modification sequences at or below this one are no longer covered by `vanished`.
+    pub vanished_floor: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +126,7 @@ pub(crate) struct Msg {
     pub raw: Bytes,
     pub guid: String,
     pub recent: bool,
+    pub modseq: u64,
 }
 
 impl FolderState {
@@ -129,7 +140,16 @@ impl FolderState {
             uid_next: 1,
             messages: Vec::new(),
             keywords: Vec::new(),
+            highest_modseq: 1,
+            vanished: Vec::new(),
+            vanished_floor: 0,
         }
+    }
+
+    /// The next modification sequence, recorded as the folder's highest.
+    pub(crate) fn bump_modseq(&mut self) -> u64 {
+        self.highest_modseq = self.highest_modseq.saturating_add(1);
+        self.highest_modseq
     }
 }
 
@@ -233,6 +253,7 @@ impl MailboxSeed {
                     raw: Bytes::from(raw),
                     guid,
                     recent: m.recent,
+                    modseq: 1,
                 });
             }
             let next = last_uid.saturating_add(1);
@@ -247,6 +268,9 @@ impl MailboxSeed {
             let uv = folders.first().map(|f| f.uid_validity).unwrap_or(1);
             folders.insert(0, FolderState::empty("INBOX", uv));
         }
-        Ok(MailboxState { folders })
+        Ok(MailboxState {
+            folders,
+            quota_bytes: self.quota_bytes,
+        })
     }
 }

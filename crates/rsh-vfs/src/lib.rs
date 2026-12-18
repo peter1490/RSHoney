@@ -36,8 +36,8 @@ mod timestamp;
 
 pub use base::{BaseTree, BlobProblem};
 pub use config::{
-    Limits, NewEntryDefaults, PersistConfig, QuotaConfig, QuotaError, TtlConfig, VfsConfig,
-    WorldMode,
+    AtimeMode, Limits, NewEntryDefaults, PersistConfig, QuotaConfig, QuotaError, TtlConfig,
+    VfsConfig, WorldMode,
 };
 pub use content::{
     ContentProvider, GenerateRequest, Generated, MintedToken, ProviderError, TemplateProvider,
@@ -47,13 +47,21 @@ pub use events::{
     AnomalyKind, CollectingObserver, NullObserver, OpKind, OpResult, VfsEvent, VfsEventKind,
     VfsObserver,
 };
-pub use fs::{BuildError, CreateOptions, Ownership, RenameOptions, SetTimes, Vfs, VfsBuilder};
+pub use fs::{
+    BuildError, CreateOptions, FileHandle, OpenOptions, Ownership, RenameOptions, SetTimes,
+    StreamInfo, Vfs, VfsBuilder,
+};
 pub use manifest::{
     ContentSpec, Defaults, EntrySpec, EntryType, HoneytokenSpec, Manifest, ManifestError,
+    StreamSpec,
 };
-pub use meta::{Actor, Attributes, Creds, DirEntry, FileType, Metadata, Mode, Stat, attr};
+pub use meta::{
+    Actor, Attributes, Creds, DirEntry, FileType, Metadata, Mode, SecurityDescriptor,
+    SecurityFormat, Stat, attr,
+};
 pub use overlay::{
-    OverlaySnapshot, SNAPSHOT_VERSION, SnapBody, SnapContent, SnapEntry, SnapGenerated, Usage,
+    OverlaySnapshot, SNAPSHOT_VERSION, SnapBody, SnapContent, SnapEntry, SnapGenerated, SnapInode,
+    SnapStream, Usage,
 };
 pub use path::{DirLinkCount, DotDot, Flavor, PathRules, VPath};
 pub use state::{ActorStateStore, MemoryActorState, StateError, StateLimits, get_json, put_json};

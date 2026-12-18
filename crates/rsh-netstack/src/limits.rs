@@ -44,3 +44,38 @@ impl Default for StackLimits {
         }
     }
 }
+
+/// Bounds added after [`StackLimits`] was frozen (it is built field by field by its users, so
+/// it cannot grow). Pass them with [`crate::Stack::new_extended`] or
+/// [`crate::Stack::set_extended_limits`]; [`crate::Stack::new`] uses the defaults.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExtendedLimits {
+    /// Datagrams being reassembled from fragments, all hosts together; beyond, the oldest is
+    /// dropped.
+    pub max_fragment_queues: usize,
+    /// Fragments (pieces) held for one datagram; beyond, the datagram is dropped.
+    pub max_fragments_per_datagram: usize,
+    /// Bytes held by fragment reassembly, all datagrams together.
+    pub max_fragment_bytes: usize,
+    /// Client SYNs remembered for connections opened through SYN cookies (so that they can
+    /// be attached to the accepted connection); beyond, the oldest is forgotten.
+    pub max_cookie_syns: usize,
+    /// IPv6 extension headers walked per packet; more makes the packet malformed.
+    pub max_ipv6_extension_headers: usize,
+    /// SACK ranges remembered per connection (the scoreboard of `sack_recovery`).
+    pub max_sack_ranges: usize,
+}
+
+impl Default for ExtendedLimits {
+    fn default() -> Self {
+        ExtendedLimits {
+            max_fragment_queues: 64,
+            max_fragments_per_datagram: 64,
+            max_fragment_bytes: 2 * 1024 * 1024,
+            max_cookie_syns: 256,
+            max_ipv6_extension_headers: 8,
+            max_sack_ranges: 16,
+        }
+    }
+}

@@ -59,12 +59,21 @@ pub struct ReplayCmd {
     /// Read a JSON-lines file (raw events, or the event store's own lines).
     #[arg(long, conflicts_with_all = ["stream", "consumer"])]
     pub jsonl: Option<PathBuf>,
-    /// Read a bus stream through `--consumer` (created for the replay).
-    #[arg(long, requires = "consumer")]
+    /// Read a bus stream: through `--consumer` when given (created for the replay, read to
+    /// its end), else through an ephemeral consumer starting at `--from`.
+    #[arg(long)]
     pub stream: Option<String>,
-    /// The replay consumer.
+    /// The replay consumer (optional with `--stream`).
     #[arg(long, requires = "stream")]
     pub consumer: Option<String>,
+    /// Subject patterns the ephemeral replay consumer reads, comma separated (default: all).
+    #[arg(
+        long,
+        value_delimiter = ',',
+        requires = "stream",
+        conflicts_with = "consumer"
+    )]
+    pub subjects: Option<Vec<String>>,
     /// Start of the range (RFC 3339, inclusive).
     #[arg(long)]
     pub from: Option<String>,
@@ -254,9 +263,13 @@ async fn run_cli(cli: Cli) -> Result<(), WorkerError> {
                     stream: s.clone(),
                     consumer: c.clone(),
                 },
+                (None, Some(s), None) => ReplayInput::BusFrom {
+                    stream: s.clone(),
+                    filter_subjects: r.subjects.clone().unwrap_or_default(),
+                },
                 _ => {
                     return Err(WorkerError::config(
-                        "replay needs --jsonl FILE or --stream S --consumer C",
+                        "replay needs --jsonl FILE or --stream S [--consumer C]",
                     ));
                 }
             };

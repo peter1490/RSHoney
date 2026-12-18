@@ -16,7 +16,7 @@ use crate::error::PersonaError;
 use crate::flags::NegotiateFlags;
 use crate::messages::NtlmVersion;
 use crate::spnego::{NegState, Oid};
-use crate::wire::HexBytes;
+use crate::wire::{HexBytes, OemCodePage};
 
 /// Complete NTLM / SPNEGO persona of one decoy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +38,97 @@ pub struct NtlmPersona {
     /// Safety limits on client input.
     #[serde(default)]
     pub limits: Limits,
+    /// The OEM character set of strings exchanged without `NEGOTIATE_UNICODE`. Default:
+    /// decode as Latin-1, encode ASCII with `?`.
+    #[serde(default)]
+    pub oem_code_page: OemCodePage,
+    /// Checks applied to the AUTHENTICATE message (timestamp, channel bindings, single
+    /// host). Default: everything reported, nothing enforced.
+    #[serde(default)]
+    pub checks: AuthenticateChecks,
+    /// Connectionless (datagram) mode: the server speaks first with a CHALLENGE. `None`:
+    /// the product does not offer it and a connectionless exchange fails.
+    #[serde(default)]
+    pub connectionless: Option<ConnectionlessPolicy>,
+}
+
+/// What to do when a check of the AUTHENTICATE message fails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckAction {
+    /// Record the result, decide as if the check had passed.
+    #[default]
+    Report,
+    /// Reject the authentication (`Verification::Failed`) without consulting the policy.
+    Reject,
+}
+
+/// Checks of the AUTHENTICATE message beyond the response itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuthenticateChecks {
+    /// The NTLMv2 client timestamp against the decoy's clock.
+    pub timestamp: TimestampCheck,
+    /// `MsvAvChannelBindings` (Extended Protection for Authentication).
+    pub channel_bindings: ChannelBindingPolicy,
+    /// `MsvAvSingleHost`.
+    pub single_host: SingleHostPolicy,
+}
+
+/// Accepted window of the `NTLMv2_CLIENT_CHALLENGE` timestamp, relative to `Env::now`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TimestampCheck {
+    /// Largest accepted age of the client timestamp, in seconds. `None`: no limit.
+    pub max_past_secs: Option<u64>,
+    /// Largest accepted lead of the client timestamp over the decoy's clock, in seconds.
+    /// `None`: no limit.
+    pub max_future_secs: Option<u64>,
+    /// What a timestamp outside the window leads to.
+    pub on_violation: CheckAction,
+}
+
+/// How `MsvAvChannelBindings` is enforced when the caller knows the expected bindings of
+/// the channel (see [`crate::ChannelBindingSource`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelBindingEnforcement {
+    /// Report only.
+    #[default]
+    None,
+    /// A client that sends bindings must send the right ones; a client that sends none (or
+    /// sixteen zero bytes) is accepted.
+    WhenSupported,
+    /// Matching bindings are mandatory; NTLMv1 responses, which cannot carry them, fail.
+    Required,
+}
+
+/// Channel-binding policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ChannelBindingPolicy {
+    pub enforcement: ChannelBindingEnforcement,
+}
+
+/// `MsvAvSingleHost` policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SingleHostPolicy {
+    /// The decoy's own 32-byte `MachineID`. A client presenting it is replaying or
+    /// reflecting an authentication of the decoy itself. `None`: no comparison.
+    pub machine_id: Option<HexBytes>,
+    /// What a client presenting the decoy's machine identifier leads to.
+    pub on_local_machine: CheckAction,
+}
+
+/// Connectionless (datagram) NTLM: the server sends the CHALLENGE first (MS-NLMP 3.2.5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionlessPolicy {
+    /// The `NegotiateFlags` of the server-initiated CHALLENGE, as captured. Must contain
+    /// `NEGOTIATE_DATAGRAM`. A `target_name.when: if_requested` name is sent when these
+    /// flags contain `REQUEST_TARGET`.
+    pub flags: NegotiateFlags,
 }
 
 /// Host identity disclosed by NTLM. Filled by the caller from the persona fact sheet; a
@@ -248,10 +339,85 @@ pub struct ChallengeLayout {
     /// Zero bytes appended after the last payload item.
     #[serde(default)]
     pub trailing_padding: u16,
+    /// Which fixed header the CHALLENGE uses. Default: the full header (48 bytes, 56 with
+    /// the VERSION field).
+    #[serde(default)]
+    pub header: ChallengeHeader,
+    /// The `MaxLen` written in the payload field descriptors. Default: equal to `Len`.
+    #[serde(default)]
+    pub max_len: MaxLenPolicy,
 }
 
 fn one() -> u32 {
     1
+}
+
+/// The fixed header of the CHALLENGE.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChallengeHeader {
+    /// Target name, flags, challenge, reserved and target info fields: 48 bytes, 56 with
+    /// the VERSION field.
+    #[default]
+    Standard,
+    /// The 40-byte legacy header: no target info field. `NEGOTIATE_TARGET_INFO` is cleared
+    /// from the selected flags, since the message cannot carry target information.
+    Context,
+    /// The 32-byte legacy header: no reserved (context) and no target info field.
+    /// `NEGOTIATE_TARGET_INFO` is cleared as for `context`.
+    Minimal,
+}
+
+impl ChallengeHeader {
+    /// True when the header has a target info field.
+    pub fn has_target_info(self) -> bool {
+        matches!(self, Self::Standard)
+    }
+}
+
+/// `MaxLen` of the CHALLENGE payload fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MaxLenPolicy {
+    pub target_name: FieldMaxLen,
+    pub target_info: FieldMaxLen,
+}
+
+/// `MaxLen` of one payload field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FieldMaxLen {
+    /// `MaxLen` of a non-empty field.
+    pub filled: MaxLenRule,
+    /// `MaxLen` of an empty field.
+    pub empty: u16,
+}
+
+/// How `MaxLen` follows `Len` for a non-empty field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "rule", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MaxLenRule {
+    /// `MaxLen = Len`.
+    #[default]
+    EqualLen,
+    /// `MaxLen = Len + extra` (saturating).
+    Add { extra: u16 },
+    /// A fixed value whatever the length.
+    Fixed { value: u16 },
+}
+
+impl FieldMaxLen {
+    /// The `MaxLen` of a field of `len` bytes.
+    pub fn for_len(&self, len: u16) -> u16 {
+        if len == 0 {
+            return self.empty;
+        }
+        match self.filled {
+            MaxLenRule::EqualLen => len,
+            MaxLenRule::Add { extra } => len.saturating_add(extra),
+            MaxLenRule::Fixed { value } => value,
+        }
+    }
 }
 
 /// Server mechListMIC policy.
@@ -303,6 +469,8 @@ pub struct Limits {
     pub max_legs: usize,
     /// Largest number of mechanisms decoded from a NegTokenInit.
     pub max_mech_types: usize,
+    /// Largest number of name components decoded from a Kerberos principal name.
+    pub max_name_components: usize,
 }
 
 impl Default for Limits {
@@ -312,6 +480,7 @@ impl Default for Limits {
             max_av_pairs: 64,
             max_legs: 8,
             max_mech_types: 32,
+            max_name_components: 16,
         }
     }
 }
@@ -375,6 +544,25 @@ impl NtlmPersona {
         }
         if self.limits.max_token_len < 64 || self.limits.max_legs < 2 {
             return err("limits too small to complete an exchange".into());
+        }
+        self.oem_code_page.validate().map_err(PersonaError)?;
+        if !self.layout.header.has_target_info() && self.layout.version_field != VersionField::Omit
+        {
+            return err("layout.header context/minimal requires version_field: omit".into());
+        }
+        if self
+            .checks
+            .single_host
+            .machine_id
+            .as_ref()
+            .is_some_and(|m| m.0.len() != 32)
+        {
+            return err("checks.single_host.machine_id must be 32 bytes".into());
+        }
+        if let Some(c) = &self.connectionless
+            && !c.flags.contains(NegotiateFlags::NEGOTIATE_DATAGRAM)
+        {
+            return err("connectionless.flags must contain NEGOTIATE_DATAGRAM".into());
         }
         Ok(())
     }

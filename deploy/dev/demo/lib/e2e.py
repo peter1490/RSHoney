@@ -34,7 +34,13 @@ FARM_DATA_WAIT = float(E.get("DEMO_E2E_WAIT_SECS", "120"))
 WEB_DECOY = "dcy_01m9ytw77he23s75kdrpbnnnv8"
 PROTOCOLS = ["http", "ssh", "ftp", "redis", "smtp", "postgresql", "mysql"]
 # Known gaps: check name -> reason. A check listed here that fails is reported as GAP.
-KNOWN_GAPS = {}
+KNOWN_GAPS = {
+    "credentials.one_record_per_attempt": (
+        "rsh-proto-mysql records the response a client sends before an AuthSwitchRequest as an "
+        "attempt of its own (session.rs, capture_initial), so one MySQL login that switches "
+        "plugin counts twice; reported to the engine's owner"
+    ),
+}
 
 results = []
 
@@ -306,6 +312,53 @@ def main():
         return not missing, f"{len(manifest['credentials'])} attempts made, {len(attempts)} captured" + (f"; missing {missing}" if missing else "")
     check("credentials.captured", credentials)
 
+    def one_record_per_attempt():
+        # Per protocol, attempts that carry a secret: one record per attempt the attack made.
+        # Secret-less records are protocol messages, not guesses (an SSH client's `none` probe).
+        made, got, probes = {}, {}, {}
+        for c in manifest["credentials"]:
+            made[c["protocol"]] = made.get(c["protocol"], 0) + 1
+        for a in attempts:
+            bucket = probes if a.get("secret_kind") == "none" else got
+            bucket[a["service"]] = bucket.get(a["service"], 0) + 1
+        off = {p: (made.get(p, 0), got.get(p, 0)) for p in set(made) | set(got) if made.get(p, 0) != got.get(p, 0)}
+        detail = ", ".join(f"{p} {got.get(p, 0)}/{n}" for p, n in sorted(made.items()))
+        detail += "; secret-less probes " + (", ".join(f"{p}={n}" for p, n in sorted(probes.items())) or "none")
+        if off:
+            detail += "; differs: " + ", ".join(f"{p} made {m}, recorded {g}" for p, (m, g) in sorted(off.items()))
+        return not off, detail
+    check("credentials.one_record_per_attempt", one_record_per_attempt)
+
+    # Credential intelligence: what the workers' credentials stage concluded, served by the API
+    # on the store back end (illustrative directory, default list and planted credential).
+    def patterns():
+        items = api.list_all("/api/v1/credentials/patterns")
+        kinds = sorted({p["kind"] for p in items})
+        defaults = [p for p in items if p["kind"] == "default_credentials" and "admin" in p.get("usernames", [])]
+        reuse = [p for p in items if p["kind"] == "credential_reuse"]
+        return bool(defaults and reuse), f"{len(items)} pattern(s): {', '.join(kinds) or 'none'}; admin/admin default: {len(defaults)}, reuse: {len(reuse)}"
+    check("credentials.patterns_served", patterns)
+
+    def directory_matches():
+        items = api.list_all("/api/v1/credentials/directory-matches")
+        got = {m["username"]: m["class"] for m in items}
+        want = {"admin": "real_privileged", "alice": "real_account", "operator": "real_account",
+                "legacy": "disabled_or_former"}
+        wrong = {u: got.get(u) for u, c in want.items() if got.get(u) != c}
+        return not wrong, f"{len(items)} matched name(s): " + ", ".join(f"{u}={c}" for u, c in sorted(got.items())) + (f"; expected {wrong}" if wrong else "")
+    check("credentials.directory_matches_served", directory_matches)
+
+    def honey_credentials():
+        planted = attack.planted_credential()
+        if not planted or not manifest.get("honey_used"):
+            return False, "the attack did not present the planted credential"
+        items = api.list_all("/api/v1/credentials/honey")
+        mine = [c for c in items if c["username"] == planted[0]]
+        used = [c for c in mine if c.get("uses", 0) >= 1 and c.get("last_used_at") and parse_ts(c["last_used_at"]) >= started]
+        return bool(used), f"{len(items)} honey credential(s); {planted[0]}: " + (
+            f"{used[0]['uses']} use(s), last {used[0]['last_used_at']}, from {used[0].get('used_from')}" if used else f"no use in this run ({mine})")
+    check("credentials.honey_credentials_served", honey_credentials)
+
     def reveal():
         if not attempts:
             return False, "no attempt to try"
@@ -359,6 +412,25 @@ def main():
         ok = art.get("sha256") == up["sha256"] and art.get("size") == up["size"] and art.get("sample_held") is True
         return ok, f"{up['name']}: artifact {art.get('sha256', '')[:16]}… size {art.get('size')} (sent {up['size']}), sample held {art.get('sample_held')}"
     check("artifacts.ftp_upload", artifacts)
+
+    # Feeds: the indicators the pipeline published (its observed feed), served read-only.
+    def pipeline_feed():
+        feeds = [f for f in api.list_all("/api/v1/feeds") if f.get("origin") == "pipeline"]
+        if not feeds:
+            return False, "no pipeline feed listed"
+        want = {f"file_hash:sha256:{u['sha256']}" for u in manifest["uploads"]}
+
+        def entries():
+            keys = set()
+            for f in feeds:
+                keys |= {e["key"] for e in api.list_all(f"/api/v1/feeds/{f['id']}/entries")}
+            return keys if want <= keys else None
+        keys = demolib.wait_for("feed entries", entries, 30, 2) or entries() or set()
+        evil = sorted(k for k in keys if attack.EVIL in k)
+        return want <= keys and bool(evil), (
+            f"{len(feeds)} pipeline feed(s), {len(keys)} entries; uploaded sample published: {want <= keys}; "
+            f"entries naming {attack.EVIL}: {evil[:3]}")
+    check("feeds.pipeline_entries_served", pipeline_feed)
 
     def trips():
         ht = manifest.get("honeytoken")

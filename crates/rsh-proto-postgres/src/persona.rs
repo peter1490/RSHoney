@@ -57,8 +57,86 @@ pub struct PgPersona {
     /// Clock used by `{now:…}`.
     #[serde(default)]
     pub clock: Clock,
-    /// Error and notice messages by key (see [`REQUIRED_ERRORS`]).
+    /// Error and notice messages by key (see [`REQUIRED_ERRORS`] and [`OPTIONAL_ERRORS`]).
     pub errors: BTreeMap<String, ErrorSpec>,
+    /// Roles with the superuser attribute (for [`Setting::non_superuser_error`]).
+    #[serde(default)]
+    pub superusers: Vec<String>,
+    /// Databases that exist but refuse connections: name → error key, sent after
+    /// `AuthenticationOk` (`template0`).
+    #[serde(default)]
+    pub database_errors: BTreeMap<String, String>,
+    /// Names with a dot that are not settings (`rshlab.x`) are accepted as custom settings by
+    /// `SET` and the startup packet (otherwise: `setting_unknown`).
+    #[serde(default)]
+    pub custom_settings: bool,
+    /// SQL cursors (`DECLARE`, `FETCH`, `MOVE`, `CLOSE`) kept by the engine. `None`: those
+    /// statements go to the responder like any other.
+    #[serde(default)]
+    pub cursors: Option<CursorConfig>,
+    /// Settings that follow `SET ROLE` and `SET SESSION AUTHORIZATION`.
+    #[serde(default)]
+    pub roles: RoleConfig,
+}
+
+/// SQL cursors. The engine asks the responder for the cursor's query at `DECLARE`, keeps the
+/// rows it gets, and answers `FETCH`, `MOVE` and `CLOSE` from them. Error variables: `name`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CursorConfig {
+    /// Tag of `DECLARE`.
+    pub declare_tag: String,
+    /// Tag of `FETCH`, followed by a space and the row count.
+    pub fetch_tag: String,
+    /// Tag of `MOVE`, followed by a space and the row count.
+    pub move_tag: String,
+    /// Tag of `CLOSE name`.
+    pub close_tag: String,
+    /// Tag of `CLOSE ALL`.
+    pub close_all_tag: String,
+    /// A cursor declared with neither `SCROLL` nor `NO SCROLL` may move backwards.
+    #[serde(default)]
+    pub scroll_by_default: bool,
+    /// Error key: the cursor does not exist.
+    pub missing_error: String,
+    /// Error key: a cursor of that name exists already.
+    pub exists_error: String,
+    /// Error key: a cursor without `WITH HOLD` declared outside a transaction block (`None`:
+    /// allowed, closed at the end of the statement's implicit transaction).
+    #[serde(default)]
+    pub no_transaction_error: Option<String>,
+    /// Error key: a backward move on a cursor that cannot scroll.
+    pub no_scroll_error: String,
+    /// Error key: the declared statement returns no rows (`None`: the `DECLARE` is a miss).
+    #[serde(default)]
+    pub not_query_error: Option<String>,
+    /// Most cursors open at once (further `DECLARE`s fail with `too_many_prepared`).
+    #[serde(default = "default_max_cursors")]
+    pub max_cursors: usize,
+}
+
+fn default_max_cursors() -> usize {
+    64
+}
+
+/// Settings that report the session and current roles. Without them a role switch is still
+/// tracked (`SessionState::current_user`, `session_user`) and drives exchange conditions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleConfig {
+    /// Setting that holds the role chosen by `SET ROLE` (`role`).
+    #[serde(default)]
+    pub role_setting: Option<String>,
+    /// Its value when no role is set (`none`).
+    #[serde(default)]
+    pub no_role_value: String,
+    /// Setting that holds the session user (`session_authorization`).
+    #[serde(default)]
+    pub session_setting: Option<String>,
+    /// Settings recomputed for the new current role from their `per_user` entry (or
+    /// `value`) after a switch (`is_superuser`).
+    #[serde(default)]
+    pub follow_role: Vec<String>,
 }
 
 /// Protocol version handling.
@@ -76,6 +154,36 @@ pub struct ProtocolConfig {
     /// Type OID described for a `$n` parameter that neither the client nor the recorded
     /// exchange typed.
     pub default_param_type: u32,
+    /// Send `ParameterStatus` after a `SET` that leaves a reported value unchanged (servers
+    /// that only report changes: `false`).
+    #[serde(default = "yes")]
+    pub report_unchanged_settings: bool,
+    /// Row count in the command tag of an `Execute` that finishes a suspended portal.
+    #[serde(default)]
+    pub resumed_portal_tag: ResumedPortalTag,
+    /// `NegotiateProtocolVersion` carries the whole version number (`3 << 16 | minor`), as
+    /// PostgreSQL sends it; `false`: the minor number alone.
+    #[serde(default)]
+    pub negotiate_full_version: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Row count in the tag of the `Execute` that completes a portal suspended earlier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumedPortalTag {
+    /// The recorded tag, unchanged (all rows of the result).
+    #[default]
+    Total,
+    /// The number of rows sent by that last `Execute` replaces the tag's final number.
+    LastBatch,
 }
 
 /// What to do with a malformed or over-long packet.
@@ -114,6 +222,39 @@ pub struct StartupConfig {
     pub parameter_status: Vec<StatusEntry>,
     /// `BackendKeyData`.
     pub backend_key: BackendKeyRule,
+    /// Values of the `replication` startup option (`None`: the option only selects nothing).
+    #[serde(default)]
+    pub replication: Option<ReplicationConfig>,
+}
+
+/// Values of the `replication` startup option. `physical` and `off` values are compared
+/// ignoring case, `logical` values exactly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicationConfig {
+    /// Values that ask for a physical replication connection. Such a connection only
+    /// matches authentication rules with `replication: true`.
+    pub physical: Vec<String>,
+    /// Values that ask for a logical replication connection (matched like a normal one).
+    #[serde(default)]
+    pub logical: Vec<String>,
+    /// Values that ask for a normal connection.
+    #[serde(default)]
+    pub off: Vec<String>,
+    /// Error key for any other value (`name`, `value`), sent before authentication.
+    pub invalid_error: String,
+    /// Error key for a statement the responder cannot answer on a physical replication
+    /// connection (`None`: `miss`, as on other connections).
+    #[serde(default)]
+    pub physical_sql_error: Option<String>,
+    /// Error key for an extended-protocol message (`Parse`, `Bind`…) on a replication
+    /// connection (`None`: handled as on other connections).
+    #[serde(default)]
+    pub extended_query_error: Option<String>,
+    /// Error key for a fast-path function call on a replication connection (`None`:
+    /// handled as on other connections).
+    #[serde(default)]
+    pub function_call_error: Option<String>,
 }
 
 /// One `ParameterStatus` entry.
@@ -136,6 +277,21 @@ pub struct BackendKeyRule {
     pub pid_max: u32,
     /// Secret key length in bytes (4 for protocol 3.0).
     pub secret_len: usize,
+    /// Secret length by negotiated protocol minor version: the entry with the largest minor
+    /// not above the negotiated one applies; below every entry, `secret_len`.
+    #[serde(default)]
+    pub secret_len_by_minor: BTreeMap<u16, usize>,
+}
+
+impl BackendKeyRule {
+    /// Secret length for a session on protocol 3.`minor`.
+    pub fn secret_len_for(&self, minor: u16) -> usize {
+        self.secret_len_by_minor
+            .range(..=minor)
+            .next_back()
+            .map(|(_, l)| *l)
+            .unwrap_or(self.secret_len)
+    }
 }
 
 /// Answer to `SSLRequest`.
@@ -181,6 +337,38 @@ pub struct TlsConfig {
     /// (`None`: treated as an unsupported protocol version).
     #[serde(default)]
     pub repeated_request_error: Option<String>,
+    /// A second `SSLRequest` (or `GSSENCRequest`) after the first one was answered is treated
+    /// like a request on an encrypted connection (otherwise it is answered again).
+    #[serde(default)]
+    pub refuse_repeated_requests: bool,
+    /// Answer to `GSSENCRequest`.
+    #[serde(default)]
+    pub gssenc: GssEncConfig,
+}
+
+/// Answer to `GSSENCRequest`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GssEncAnswer {
+    /// `N`.
+    #[default]
+    Refuse,
+    /// `G` (a server built with GSSAPI). The engine has no GSSAPI acceptor: it reads the
+    /// client's first token frame (4-byte length, then the token) and closes without a word,
+    /// as a server without a usable keytab does.
+    Accept,
+}
+
+/// `GSSENCRequest` handling.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GssEncConfig {
+    /// Answer.
+    #[serde(default)]
+    pub answer: GssEncAnswer,
+    /// Largest token length accepted after `G`; a zero or larger length closes at once.
+    #[serde(default)]
+    pub max_token_bytes: u32,
 }
 
 /// Connection type condition of an authentication rule.
@@ -210,6 +398,42 @@ pub enum Method {
     /// SCRAM-SHA-256 (and -PLUS over TLS when configured).
     #[serde(rename = "scram-sha-256")]
     ScramSha256,
+    /// GSSAPI (`AuthenticationGSS`): the client's tokens are captured; NTLM and SPNEGO tokens
+    /// go through the handler's token exchange when [`GssAuthConfig::exchange`] allows it.
+    Gss,
+    /// SSPI (`AuthenticationSSPI`), handled like [`Method::Gss`].
+    Sspi,
+}
+
+/// GSSAPI and SSPI authentication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GssAuthConfig {
+    /// Run NTLM and SPNEGO tokens through [`crate::PgHandler::token_exchange`] when the
+    /// handler offers one (the exchange then decides); otherwise the first token is captured
+    /// and the policy decides on it alone.
+    #[serde(default = "yes")]
+    pub exchange: bool,
+    /// Most client tokens in one authentication (the next one fails it).
+    #[serde(default = "default_gss_tokens")]
+    pub max_tokens: usize,
+    /// Largest token message, length word included (`None`: `limits.auth_message_max`).
+    #[serde(default)]
+    pub max_token_bytes: Option<u32>,
+}
+
+impl Default for GssAuthConfig {
+    fn default() -> Self {
+        Self {
+            exchange: true,
+            max_tokens: default_gss_tokens(),
+            max_token_bytes: None,
+        }
+    }
+}
+
+fn default_gss_tokens() -> usize {
+    4
 }
 
 /// One authentication rule. The first rule whose conditions hold selects the method.
@@ -230,6 +454,10 @@ pub struct AuthRule {
     /// Default: `auth_failed` (or `rejected_by_rule` for `reject`).
     #[serde(default)]
     pub error: Option<String>,
+    /// The rule matches physical replication connections only (see
+    /// [`StartupConfig::replication`]); other rules never match them.
+    #[serde(default)]
+    pub replication: bool,
 }
 
 /// Authentication.
@@ -240,6 +468,9 @@ pub struct AuthConfig {
     pub rules: Vec<AuthRule>,
     /// SCRAM parameters.
     pub scram: ScramConfig,
+    /// GSSAPI and SSPI parameters.
+    #[serde(default)]
+    pub gss: GssAuthConfig,
 }
 
 /// What to do with SCRAM channel binding the engine cannot verify (no expected value).
@@ -275,6 +506,10 @@ pub struct ScramConfig {
     pub tls_server_end_point: Option<String>,
     /// Binding that cannot be verified.
     pub unverifiable_binding: UnverifiableBinding,
+    /// Prepare the honey password with SASLprep (RFC 4013) before deriving the SCRAM keys, as
+    /// RFC 5802 asks; a password SASLprep refuses is used as is.
+    #[serde(default)]
+    pub saslprep: bool,
 }
 
 /// A run-time parameter.
@@ -291,6 +526,126 @@ pub struct Setting {
     /// A change is reported with `ParameterStatus`.
     #[serde(default)]
     pub report: bool,
+    /// Initial value for particular users (user → template), instead of `value`.
+    #[serde(default)]
+    pub per_user: BTreeMap<String, Template>,
+    /// Error key `SET` fails with (before `read_only`). It also rejects the startup option
+    /// unless `startup_allowed`.
+    #[serde(default)]
+    pub set_error: Option<String>,
+    /// The startup packet may set the parameter even though `SET` cannot.
+    #[serde(default)]
+    pub startup_allowed: bool,
+    /// Error key for `SET` or a startup option by a role not in the persona's `superusers`.
+    #[serde(default)]
+    pub non_superuser_error: Option<String>,
+    /// Error key for `SHOW` of this setting by a role not in the persona's `superusers`
+    /// (`None`: every role may examine it). `SHOW ALL` comes from the recorded exchanges.
+    #[serde(default)]
+    pub show_error: Option<String>,
+    /// Keyword grammar of the value: canonical spelling and invalid values.
+    #[serde(default)]
+    pub keywords: Option<KeywordValue>,
+}
+
+/// A value made of keywords, each filling one slot (`DateStyle`: style, order), or a single
+/// keyword (enumerations). Keywords are compared ignoring case.
+///
+/// Errors use the variables `name` (canonical setting name), `value` (as given) and `word`.
+/// Startup options use the key prefixed with `startup_` when the persona defines it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeywordValue {
+    /// Number of slots in the canonical value.
+    pub slots: usize,
+    /// Text between slots in the canonical value (`", "`).
+    #[serde(default)]
+    pub join: String,
+    /// Character separating keywords in a given value (`None`: the whole value is one
+    /// keyword).
+    #[serde(default)]
+    pub split: Option<char>,
+    /// Keywords.
+    pub words: BTreeMap<String, KeywordSlot>,
+    /// Error key for an unknown keyword.
+    pub invalid_error: String,
+    /// Error key for a list that does not split (empty element, inner blank).
+    #[serde(default)]
+    pub syntax_error: Option<String>,
+    /// Error key for two different keywords for one slot.
+    #[serde(default)]
+    pub conflict_error: Option<String>,
+}
+
+/// What one keyword sets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeywordSlot {
+    /// Slot index.
+    pub slot: usize,
+    /// Canonical text of the slot.
+    pub text: String,
+    /// Other slots set by this keyword unless the value names them (slot → text).
+    #[serde(default)]
+    pub implies: BTreeMap<usize, String>,
+}
+
+/// Why a keyword value is rejected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeywordError {
+    /// Unknown keyword.
+    Invalid(String),
+    /// The list does not split.
+    Syntax,
+    /// Two keywords for one slot.
+    Conflict,
+}
+
+impl KeywordValue {
+    /// Canonical form of `value`, given the current canonical value.
+    pub fn canonical(&self, value: &str, current: &str) -> Result<String, KeywordError> {
+        let elements: Vec<&str> = match self.split {
+            Some(c) => value.split(c).map(str::trim).collect(),
+            None => vec![value.trim()],
+        };
+        let mut explicit: BTreeMap<usize, &str> = BTreeMap::new();
+        let mut implied: BTreeMap<usize, &str> = BTreeMap::new();
+        for e in &elements {
+            if self.split.is_some() && (e.is_empty() || e.contains(char::is_whitespace)) {
+                return Err(KeywordError::Syntax);
+            }
+            let Some(w) = self.words.get(&e.to_ascii_lowercase()) else {
+                return Err(KeywordError::Invalid((*e).to_owned()));
+            };
+            if w.slot >= self.slots {
+                return Err(KeywordError::Invalid((*e).to_owned()));
+            }
+            if let Some(prev) = explicit.insert(w.slot, w.text.as_str())
+                && prev != w.text
+            {
+                return Err(KeywordError::Conflict);
+            }
+            for (s, t) in &w.implies {
+                implied.entry(*s).or_insert(t.as_str());
+            }
+        }
+        let cur: Vec<&str> = if self.join.is_empty() {
+            vec![current]
+        } else {
+            current.split(self.join.as_str()).collect()
+        };
+        let mut out = Vec::with_capacity(self.slots);
+        for i in 0..self.slots {
+            let v = explicit
+                .get(&i)
+                .or_else(|| implied.get(&i))
+                .copied()
+                .or_else(|| cur.get(i).copied())
+                .unwrap_or_default();
+            out.push(v);
+        }
+        Ok(out.join(&self.join))
+    }
 }
 
 /// Size and count limits. `*_max` fields that describe the product come from captures; the
@@ -308,8 +663,17 @@ pub struct Limits {
     pub auth_message_max: u32,
     /// Message over the product limit.
     pub oversized: LimitAction,
+    /// Authentication message (`p`) over `auth_message_max` (`None`: `oversized`).
+    #[serde(default)]
+    pub auth_oversized: Option<LimitAction>,
     /// Largest message the engine buffers; larger ones are treated as over the product limit.
     pub engine_message_max: u32,
+    /// A message within the product limit but over `engine_message_max` is read and discarded
+    /// (memory stays bounded; `max_input_bytes` still applies), then the connection is closed
+    /// without a word. The client sees the server wait for the rest of the message, as the
+    /// product does. `false`: such a message is refused at once like an over-limit one.
+    #[serde(default)]
+    pub engine_drain: bool,
     /// Most options in a startup packet.
     pub max_startup_params: usize,
     /// Most parameters or format codes in one message.
@@ -387,15 +751,19 @@ pub struct Clock {
 pub struct ErrorSpec {
     /// `(code, value)` pairs in order: `S` severity, `V` non-localised severity, `C` SQLSTATE,
     /// `M` message, `D` detail, `H` hint, `P` position, `F` file, `L` line, `R` routine…
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<(String, Template)>,
     /// Exact message bytes (hex, type byte included) instead of `fields`, for old protocol
     /// formats.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_hex: Option<String>,
     /// The connection closes after this message when it is sent during a query.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub fatal: bool,
+    /// Pre-3.0 error format instead of `fields`: `E`, this text, a NUL (sent to clients that
+    /// asked for protocol 1 or 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy: Option<Template>,
 }
 
 impl ErrorSpec {
@@ -404,11 +772,18 @@ impl ErrorSpec {
         path: &str,
         known: &dyn Fn(&str) -> bool,
     ) -> Result<(), PersonaError> {
-        if self.fields.is_empty() == self.raw_hex.is_none() {
+        let forms = usize::from(!self.fields.is_empty())
+            + usize::from(self.raw_hex.is_some())
+            + usize::from(self.legacy.is_some());
+        if forms != 1 {
             return Err(perr(
                 path,
-                "exactly one of `fields` and `raw_hex` is required",
+                "exactly one of `fields`, `raw_hex` and `legacy` is required",
             ));
+        }
+        if let Some(t) = &self.legacy {
+            t.check(known)
+                .map_err(|e| perr(format!("{path}.legacy"), e.to_string()))?;
         }
         if let Some(h) = &self.raw_hex
             && (hex::decode(h).is_err() || h.is_empty())
@@ -462,6 +837,49 @@ pub const REQUIRED_ERRORS: &[&str] = &[
     "miss",
 ];
 
+/// Error keys the engine uses when the persona defines them, with the key it falls back to
+/// otherwise (`None`: nothing is sent, or the behaviour described).
+pub const OPTIONAL_ERRORS: &[(&str, &str)] = &[
+    (
+        "unsupported_protocol_legacy",
+        "unsupported_protocol (protocol 1 or 2)",
+    ),
+    ("no_hba_entry_tls", "no_hba_entry"),
+    (
+        "no_hba_entry_replication",
+        "no_hba_entry (physical replication)",
+    ),
+    ("no_hba_entry_replication_tls", "no_hba_entry_replication"),
+    ("sasl_unexpected_message", "protocol_violation (`type`)"),
+    ("password_unexpected_message", "protocol_violation (`type`)"),
+    ("scram_malformed", "protocol_violation"),
+    ("scram_authzid", "scram_malformed"),
+    ("scram_channel_binding_negotiation", "scram_malformed"),
+    ("scram_channel_binding_mismatch", "scram_malformed"),
+    ("scram_nonce_mismatch", "scram_malformed"),
+    ("setting_unknown_show", "setting_unknown (`SHOW`)"),
+    (
+        "startup_<key>",
+        "<key> (a startup option rejected with <key>)",
+    ),
+    ("portal_missing_execute", "portal_missing (`Execute`)"),
+    ("multiple_commands_in_prepared", "miss"),
+    ("copy_protocol_violation", "copy_fail"),
+    ("invalid_startup_layout", "protocol_violation"),
+    ("invalid_startup_packet", "protocol_violation"),
+    ("invalid_message_format", "protocol_violation"),
+    ("insufficient_data", "invalid_message_format"),
+    ("invalid_string", "invalid_message_format"),
+    ("too_many_prepared", "protocol_violation"),
+    ("portal_exists", "protocol_violation"),
+    ("shutdown", "silent close"),
+    ("query_canceled", "none: cancel requests are not acted upon"),
+    (
+        "gss_unexpected_message",
+        "password_unexpected_message (GSSAPI, SSPI)",
+    ),
+];
+
 /// Placeholder names a persona template may use (prefixes end with `.`).
 const PERSONA_PLACEHOLDERS: &[&str] = &[
     "user",
@@ -484,6 +902,13 @@ const PERSONA_PLACEHOLDERS: &[&str] = &[
     "now",
     "pid",
     "query",
+    "token",
+    "word",
+    "table",
+    "line",
+    "flag",
+    "current_user",
+    "session_user",
 ];
 const PERSONA_PREFIXES: &[&str] = &["fact.", "startup.", "setting."];
 
@@ -574,6 +999,75 @@ impl PgPersona {
                 need(&format!("auth.rules[{i}].error"), "rejected_by_rule")?;
             }
         }
+        if let Some(r) = &s.replication {
+            need("startup.replication.invalid_error", &r.invalid_error)?;
+            for (field, k) in [
+                ("physical_sql_error", &r.physical_sql_error),
+                ("extended_query_error", &r.extended_query_error),
+                ("function_call_error", &r.function_call_error),
+            ] {
+                if let Some(k) = k {
+                    need(&format!("startup.replication.{field}"), k)?;
+                }
+            }
+        }
+        if let Some(c) = &self.cursors {
+            for (field, k) in [
+                ("missing_error", Some(&c.missing_error)),
+                ("exists_error", Some(&c.exists_error)),
+                ("no_scroll_error", Some(&c.no_scroll_error)),
+                ("no_transaction_error", c.no_transaction_error.as_ref()),
+                ("not_query_error", c.not_query_error.as_ref()),
+            ] {
+                if let Some(k) = k {
+                    need(&format!("cursors.{field}"), k)?;
+                }
+            }
+            if c.max_cursors == 0 {
+                return Err(perr("cursors.max_cursors", "must be positive"));
+            }
+        }
+        for (path, name) in [
+            ("roles.role_setting", self.roles.role_setting.as_ref()),
+            ("roles.session_setting", self.roles.session_setting.as_ref()),
+        ] {
+            if let Some(n) = name
+                && self.setting(n).is_none()
+            {
+                return Err(perr(path, format!("setting `{n}` is not defined")));
+            }
+        }
+        for n in &self.roles.follow_role {
+            if self.setting(n).is_none() {
+                return Err(perr(
+                    "roles.follow_role",
+                    format!("setting `{n}` is not defined"),
+                ));
+            }
+        }
+        if self.auth.gss.max_tokens == 0 || self.auth.gss.max_tokens > 64 {
+            return Err(perr("auth.gss.max_tokens", "must be in 1..=64"));
+        }
+        if self.auth.gss.max_token_bytes.is_some_and(|m| m < 5) {
+            return Err(perr("auth.gss.max_token_bytes", "must be at least 5"));
+        }
+        for (m, l) in &bk.secret_len_by_minor {
+            if *l == 0 || *l > 256 {
+                return Err(perr(
+                    format!("startup.backend_key.secret_len_by_minor.{m}"),
+                    "secret length not in 1..=256",
+                ));
+            }
+        }
+        if self.tls.gssenc.answer == GssEncAnswer::Accept && self.tls.gssenc.max_token_bytes == 0 {
+            return Err(perr(
+                "tls.gssenc.max_token_bytes",
+                "must be positive when the request is accepted",
+            ));
+        }
+        for (db, k) in &self.database_errors {
+            need(&format!("database_errors.{db}"), k)?;
+        }
         let sc = &self.auth.scram;
         let seed =
             hex::decode(&sc.salt_seed).map_err(|_| perr("auth.scram.salt_seed", "not hex"))?;
@@ -617,9 +1111,35 @@ impl PgPersona {
             return Err(perr("auth.scram.tls_server_end_point", "not hex"));
         }
         for (i, st) in self.settings.iter().enumerate() {
+            let p = format!("settings[{i}]");
             st.value
                 .check(&known_placeholder)
-                .map_err(|r| perr(format!("settings[{i}]"), r.to_string()))?;
+                .map_err(|r| perr(&p, r.to_string()))?;
+            for (u, v) in &st.per_user {
+                v.check(&known_placeholder)
+                    .map_err(|r| perr(format!("{p}.per_user.{u}"), r.to_string()))?;
+            }
+            for (field, k) in [
+                ("set_error", &st.set_error),
+                ("non_superuser_error", &st.non_superuser_error),
+                ("show_error", &st.show_error),
+            ] {
+                if let Some(k) = k {
+                    need(&format!("{p}.{field}"), k)?;
+                }
+            }
+            if let Some(kw) = &st.keywords {
+                need(&format!("{p}.keywords.invalid_error"), &kw.invalid_error)?;
+                for k in [&kw.syntax_error, &kw.conflict_error].into_iter().flatten() {
+                    need(&format!("{p}.keywords"), k)?;
+                }
+                if kw.slots == 0 || kw.words.values().any(|w| w.slot >= kw.slots) {
+                    return Err(perr(
+                        format!("{p}.keywords"),
+                        "slots must be positive and every keyword slot below it",
+                    ));
+                }
+            }
         }
         let l = &self.limits;
         if l.small_message_max < 5
@@ -630,6 +1150,9 @@ impl PgPersona {
             return Err(perr("limits", "message limits are inconsistent"));
         }
         action("limits.oversized", &l.oversized)?;
+        if let Some(a) = &l.auth_oversized {
+            action("limits.auth_oversized", a)?;
+        }
         if l.max_fields == 0 || l.max_statements == 0 || l.max_tokens == 0 || l.max_event_bytes == 0
         {
             return Err(perr("limits", "counts must be positive"));

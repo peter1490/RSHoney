@@ -84,6 +84,7 @@ const FEED_COLS: &[(&str, &str)] = &[
 const EXPLOIT_COLS: &[(&str, &str)] = &[
     ("vuln", "/vuln"),
     ("title", "/title"),
+    ("products", "/products"),
     ("severity", "/severity"),
     ("sessions", "/sessions"),
     ("sources", "/sources"),
@@ -103,7 +104,8 @@ const EXPOSURE_COLS: &[(&str, &str)] = &[
     ("assessment", "/assessment"),
 ];
 
-async fn list_cmd(
+/// Lists with the given columns (`rsh … ls`).
+pub(crate) async fn list_cmd(
     ctx: &mut Ctx<'_>,
     op_id: &str,
     l: &ListArgs,
@@ -117,7 +119,13 @@ async fn list_cmd(
     Ok(Exit::Success)
 }
 
-async fn get_cmd(ctx: &mut Ctx<'_>, op_id: &str, key: &str, id: &str) -> Result<Exit, CliError> {
+/// Shows one object (`rsh … get`).
+pub(crate) async fn get_cmd(
+    ctx: &mut Ctx<'_>,
+    op_id: &str,
+    key: &str,
+    id: &str,
+) -> Result<Exit, CliError> {
     let op = ctx.op(op_id)?;
     let resp = send(ctx, &Call::new(op).path(key, id)).await?;
     print_object(ctx, &resp, None)?;
@@ -174,6 +182,13 @@ pub async fn sessions(ctx: &mut Ctx<'_>, c: SessionsCmd) -> Result<Exit, CliErro
     match c {
         SessionsCmd::Search(l) => list_cmd(ctx, "searchSessions", &l, SESSION_COLS).await,
         SessionsCmd::Get { id } => get_cmd(ctx, "getSession", "id", &id).await,
+        SessionsCmd::Custody { id } => super::evidence::custody(ctx, &id).await,
+        SessionsCmd::Lab {
+            id,
+            reference,
+            out,
+            force,
+        } => super::evidence::lab(ctx, &id, reference, out.as_deref(), force).await,
         SessionsCmd::Export {
             list,
             format,
@@ -209,6 +224,25 @@ pub async fn alerts(ctx: &mut Ctx<'_>, c: AlertsCmd) -> Result<Exit, CliError> {
             let resp = send(ctx, &Call::new(op).path("id", &id).if_match(Some(&tag))).await?;
             print_object(ctx, &resp, None)?;
             Ok(Exit::Success)
+        }
+        AlertsCmd::Link {
+            id,
+            case_id,
+            if_match,
+        } => {
+            super::workflows::change(
+                ctx,
+                super::workflows::Change {
+                    op: "linkAlertToCase",
+                    get: "getAlert",
+                    key: "id",
+                    id: &id,
+                    if_match,
+                    body: Some(json!({"case_id": case_id})),
+                    confirm: None,
+                },
+            )
+            .await
         }
         AlertsCmd::Close {
             id,
@@ -513,11 +547,80 @@ pub async fn feeds(ctx: &mut Ctx<'_>, c: FeedsCmd) -> Result<Exit, CliError> {
     }
 }
 
+/// The affected versions of an `AffectedProduct`: OSV-style ranges joined by `;` (`every
+/// version` when none is listed).
+fn version_ranges(p: &Value) -> String {
+    let ranges = p
+        .get("ranges")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if ranges.is_empty() {
+        return "every version".to_owned();
+    }
+    ranges
+        .iter()
+        .map(|r| {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(i) = r.get("introduced").and_then(Value::as_str) {
+                parts.push(format!(">={i}"));
+            }
+            if let Some(f) = r.get("fixed").and_then(Value::as_str) {
+                parts.push(format!("<{f}"));
+            }
+            if let Some(l) = r.get("last_affected").and_then(Value::as_str) {
+                parts.push(format!("<={l}"));
+            }
+            if parts.is_empty() {
+                "every version".to_owned()
+            } else {
+                parts.join(" ")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// `rsh exploits`.
 pub async fn exploits(ctx: &mut Ctx<'_>, c: ExploitsCmd) -> Result<Exit, CliError> {
     match c {
         ExploitsCmd::Ls(l) => list_cmd(ctx, "listExploits", &l, EXPLOIT_COLS).await,
-        ExploitsCmd::Get { vuln } => get_cmd(ctx, "getExploit", "vuln", &vuln).await,
+        ExploitsCmd::Get { vuln } => {
+            let op = ctx.op("getExploit")?;
+            let resp = send(ctx, &Call::new(op).path("vuln", &vuln)).await?;
+            if ctx.out.is_json() {
+                ctx.out.json_body(&resp.body)?;
+                return Ok(Exit::Success);
+            }
+            let v = resp.json()?;
+            let mut t = Table::new(["field", "value"]);
+            if let Value::Object(m) = &v {
+                for (k, x) in m {
+                    if k != "affected" {
+                        t.row(vec![k.clone(), table::cell(Some(x))]);
+                    }
+                }
+            }
+            ctx.out.table(&t)?;
+            let affected = v
+                .get("affected")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if !affected.is_empty() {
+                let mut a = Table::new(["vendor", "product", "affected versions"]);
+                for p in &affected {
+                    a.row(vec![
+                        table::at(p, "/vendor"),
+                        table::at(p, "/product"),
+                        version_ranges(p),
+                    ]);
+                }
+                ctx.out.line("")?;
+                ctx.out.table(&a)?;
+            }
+            Ok(Exit::Success)
+        }
         ExploitsCmd::Exposure { vuln } => {
             let op = ctx.op("getExposure")?;
             let resp = send(ctx, &Call::new(op).path("vuln", &vuln)).await?;

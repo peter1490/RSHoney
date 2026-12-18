@@ -44,7 +44,7 @@ pub struct Coverage {
     pub connection_outcomes: BTreeMap<String, usize>,
     pub stateful_flows: usize,
     pub families: Vec<Family>,
-    /// Probes per tier (`exact`, `parametric`, `class`, `failed`, `skipped`).
+    /// Probes per tier (`exact`, `parametric`, `class`, `policy`, `failed`, `skipped`).
     pub tiers: BTreeMap<String, usize>,
     /// Share of compiled probes answered by exact routes and by generalised routes.
     pub exact_share: f64,

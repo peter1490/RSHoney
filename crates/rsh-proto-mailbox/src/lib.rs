@@ -28,6 +28,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+mod compress;
 mod events;
 mod handler;
 pub mod imap;

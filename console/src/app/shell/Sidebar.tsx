@@ -1,7 +1,6 @@
 import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { Link, NavLink, useLocation } from 'react-router';
 import { useAuth } from '@/auth';
-import { moduleStatus } from '@/modules/discovery';
 import { MODULE_GROUP_LABEL } from '@/modules/types';
 import { navigationFor } from '@/modules/registry';
 import { paths } from '../paths';
@@ -50,9 +49,6 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
                     >
                       <Icon size={16} className={styles.navIcon} aria-hidden="true" />
                       <span className={styles.navLabel}>{m.title}</span>
-                      {moduleStatus(m.id) === 'placeholder' && (
-                        <span className={styles.soon}>soon</span>
-                      )}
                     </NavLink>
                   </li>
                 );

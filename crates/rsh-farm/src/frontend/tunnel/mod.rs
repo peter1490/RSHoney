@@ -30,13 +30,28 @@
 //!
 //! **Sensors** come from the desired state (`sensors`, filtered by group; `retired` or absent
 //! means cut) and/or the configuration. At every reconcile the hub authorises new keys and
-//! revokes removed or re-keyed ones (their flows are forgotten at once). Hub events (up, down,
-//! roamed, heartbeat) and the node's own decisions are [`TunnelEvent`]s.
+//! revokes removed or re-keyed ones (their flows are forgotten at once). A revoked key
+//! authorised again (a sensor back from `retired`, a key rotation undone) is reinstated on
+//! the running hub (`HubHandle::reinstate`: the revocation is lifted and the sensor added in
+//! one step); no other sensor's session is touched. Hub events (up, down, roamed,
+//! heartbeat) and the node's own decisions are [`TunnelEvent`]s, published on the bus as
+//! `rshoney.tunnel` once the node calls [`TunnelFrontend::publish_events`].
 //!
-//! **Stacks**: one per decoy address; its open ports are the decoy's endpoints, the rest of
-//! its surface comes from `frontend.tunnel.surface`, its persona from the catalogue
-//! (`netstack` descriptors, chosen by [`sensors::stack_personas`]). Changing an address's
-//! ports or persona rebuilds its stack (its live connections end).
+//! **Client SYNs** of connections to open ports are kept (bounded, `limits.client_syns_kept`)
+//! until the connection is handed to the node, which attaches it to the session's
+//! connection-open event: the raw material of a passive TCP fingerprint.
+//!
+//! **Stacks**: one per decoy address (so that one address's queue, limits and failures never
+//! touch another's); its open ports are the decoy's endpoints, the rest of its surface comes
+//! from `frontend.tunnel.surface`, its persona from the catalogue (`netstack` descriptors,
+//! chosen by [`sensors::stack_personas`]), IPv4 and IPv6 alike (an IPv6 address needs a
+//! persona that describes IPv6). Changes apply to the running stack: ports opened or closed
+//! through `NetStack::set_surface` (with their accept and datagram loops), a new persona
+//! through `NetStack::set_persona` (connections in progress keep theirs; the uptime, IP ID
+//! and ISN generators carry on), so live connections survive every change but the address's
+//! removal. Data listeners (FTP passive mode) are ports of the address's own stack, opened
+//! in its surface while they live. Accepted connections carry the stack's abort handle: a
+//! session that ends in a reset sends a real RST.
 
 pub mod check;
 pub mod config;
@@ -56,11 +71,12 @@ use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use rsh_base::{BoxFuture, Env, Transport};
 use rsh_core::fleet::DesiredState;
-use rsh_edge::hub::{HubCounters, SensorEntry, SensorStatus};
+use rsh_core::ports::EventSink;
+use rsh_edge::hub::{HubCounters, HubError, SensorEntry, SensorStatus};
 use rsh_edge::keys::PublicKey;
 use rsh_edge::{EdgeEvent, EdgeObserver, Hub, HubConfig, HubHandle, HubPacket, HubReceiver};
-use rsh_netstack::NetPersona;
 use rsh_netstack::bridge::NetStack;
+use rsh_netstack::{ClientSyn, NetPersona};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -68,7 +84,7 @@ use tokio_util::sync::CancellationToken;
 pub use config::TunnelConfig;
 pub use events::{SensorOrigin, TunnelEvent, TunnelMetrics};
 
-use self::events::EventLog;
+use self::events::{BusOut, EventLog};
 use self::flows::{Bucket, EgressRefusal, FlowLimits, FlowStats, FlowTable};
 use self::host::{QueueKey, StackSpec};
 use self::sensors::{Owner, PlannedSensor};
@@ -95,22 +111,73 @@ pub(crate) struct Shared {
     env: Arc<dyn Env>,
     metrics: Arc<TunnelMetrics>,
     events: Arc<EventLog>,
-    hub: HubHandle,
+    /// The running hub (replaced when the hub restarts in place).
+    hub: RwLock<HubHandle>,
     flows: Mutex<FlowTable>,
     routes: RwLock<HashMap<IpAddr, Owner>>,
     queues: RwLock<HashMap<QueueKey, mpsc::Sender<Bytes>>>,
     specs: RwLock<HashMap<IpAddr, StackSpec>>,
+    /// The running stack of every served address.
+    nets: RwLock<HashMap<IpAddr, NetStack>>,
+    /// Serialises surface changes (endpoints and data listeners of one address).
+    surface_lock: tokio::sync::Mutex<()>,
     data_reserved: Mutex<HashSet<(IpAddr, u16)>>,
     data_open: AtomicUsize,
     buckets: Mutex<HashMap<Arc<str>, Bucket>>,
     not_owned_last: Mutex<HashMap<Arc<str>, Duration>>,
     hub_snapshot: Mutex<Option<(HubCounters, u64)>>,
     counters: Counters,
+    syns: Mutex<SynTable>,
+}
+
+/// Client SYNs waiting for their connection, keyed (peer, decoy address and port), oldest
+/// first.
+#[derive(Debug, Default)]
+struct SynTable {
+    map: HashMap<(SocketAddr, SocketAddr), Box<ClientSyn>>,
+    order: std::collections::VecDeque<(SocketAddr, SocketAddr)>,
 }
 
 impl Shared {
     fn event(&self, e: TunnelEvent) {
         self.events.push(e, &self.metrics);
+    }
+
+    fn hub(&self) -> HubHandle {
+        self.hub.read().clone()
+    }
+
+    /// Keeps the first SYN of a connection attempt until the connection reaches the node.
+    fn keep_syn(&self, syn: &ClientSyn) {
+        let cap = self.cfg.limits.client_syns_kept;
+        if cap == 0 {
+            return;
+        }
+        let key = (syn.peer, syn.local);
+        let mut t = self.syns.lock();
+        if t.map.contains_key(&key) {
+            return;
+        }
+        while t.map.len() >= cap {
+            let Some(old) = t.order.pop_front() else {
+                break;
+            };
+            if t.map.remove(&old).is_some() {
+                TunnelMetrics::inc(&self.metrics.client_syns_evicted);
+            }
+        }
+        if t.order.len() >= cap.saturating_mul(2) {
+            let SynTable { map, order } = &mut *t;
+            order.retain(|k| map.contains_key(k));
+        }
+        t.map.insert(key, Box::new(syn.clone()));
+        t.order.push_back(key);
+        TunnelMetrics::inc(&self.metrics.client_syns_kept);
+    }
+
+    /// The SYN that opened the connection from `peer` to `local`, if it was kept.
+    pub(crate) fn take_syn(&self, peer: SocketAddr, local: SocketAddr) -> Option<Box<ClientSyn>> {
+        self.syns.lock().map.remove(&(peer, local))
     }
 
     /// One packet from a sensor (see the module documentation for the order of checks).
@@ -160,13 +227,7 @@ impl Shared {
                 return;
             }
         }
-        let queue = {
-            let q = self.queues.read();
-            flows::tcp_dst_port(&p.packet)
-                .and_then(|port| q.get(&QueueKey::Data(dst, port)))
-                .or_else(|| q.get(&QueueKey::Host(dst)))
-                .cloned()
-        };
+        let queue = self.queues.read().get(&QueueKey::Host(dst)).cloned();
         let Some(queue) = queue else {
             TunnelMetrics::inc(&m.dropped_no_host);
             return;
@@ -237,7 +298,7 @@ impl Shared {
                     TunnelMetrics::inc(&m.egress_predictable_isn);
                 }
             }
-            Ok(sensor) => match self.hub.send(&sensor, packet.clone()) {
+            Ok(sensor) => match self.hub().send(&sensor, packet.clone()) {
                 Ok(()) => TunnelMetrics::inc(&m.packets_out),
                 Err(_) => TunnelMetrics::inc(&m.egress_hub_refused),
             },
@@ -282,7 +343,12 @@ struct HostRun {
     spec: StackSpec,
     net: NetStack,
     cancel: CancellationToken,
+    ports: host::HostPorts,
+    predictable_isn: Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// Ports of an address that could not be served: (transport, port, reason).
+type PortFailures = Vec<(Transport, u16, String)>;
 
 /// Status of the tunnel (`NodeHandle::tunnel`).
 #[derive(Clone, Debug)]
@@ -366,6 +432,9 @@ impl TunnelFrontend {
         let local_addr = socket
             .local_addr()
             .map_err(|e| FarmError::Config(format!("frontend.tunnel.listen: {e}")))?;
+        let dup = |e: io::Error| FarmError::Config(format!("frontend.tunnel.listen: {e}"));
+        let std_socket = socket.into_std().map_err(dup)?;
+        let socket = tokio::net::UdpSocket::from_std(std_socket).map_err(dup)?;
         let (handle, receiver, hub_task) = rsh_edge::hub::spawn(hub, socket);
         let l = &cfg.limits;
         let flows = FlowTable::new(FlowLimits {
@@ -380,17 +449,20 @@ impl TunnelFrontend {
             env: env.clone(),
             metrics,
             events,
-            hub: handle,
+            hub: RwLock::new(handle),
             flows: Mutex::new(flows),
             routes: RwLock::new(HashMap::new()),
             queues: RwLock::new(HashMap::new()),
             specs: RwLock::new(HashMap::new()),
+            nets: RwLock::new(HashMap::new()),
+            surface_lock: tokio::sync::Mutex::new(()),
             data_reserved: Mutex::new(HashSet::new()),
             data_open: AtomicUsize::new(0),
             buckets: Mutex::new(HashMap::new()),
             not_owned_last: Mutex::new(HashMap::new()),
             hub_snapshot: Mutex::new(None),
             counters: Counters::default(),
+            syns: Mutex::new(SynTable::default()),
             cfg,
         });
         let (tx, rx) = mpsc::channel(frontend.accept_queue.max(1));
@@ -398,17 +470,7 @@ impl TunnelFrontend {
         let shutdown = CancellationToken::new();
         let mut tasks = vec![
             tokio::spawn(dispatch(receiver, shared.clone(), shutdown.clone())),
-            tokio::spawn(async move {
-                match hub_task.await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        tracing::error!(target: "rsh_farm::tunnel", error = %e, "tunnel hub stopped")
-                    }
-                    Err(e) => {
-                        tracing::error!(target: "rsh_farm::tunnel", error = %e, "tunnel hub task failed")
-                    }
-                }
-            }),
+            tokio::spawn(watch_hub(hub_task)),
         ];
         let socket_fe = if shared.cfg.socket_for_unowned {
             let s = SocketFrontend::new(frontend.clone());
@@ -465,6 +527,45 @@ impl TunnelFrontend {
         self.shared.events.snapshot()
     }
 
+    /// Publishes every later tunnel event on `sink` as dataset `rshoney.tunnel`
+    /// ([`events::to_event`]), observed by farm node `node`: queued (at most
+    /// `limits.bus_queue`, beyond counted in `events_unpublished`) and handed to the sink by
+    /// a task of its own, never waiting in the hub or a stack.
+    pub fn publish_events(&self, sink: Arc<dyn EventSink>, node: String, env: Arc<dyn Env>) {
+        let (tx, mut rx) =
+            mpsc::channel::<rsh_core::event::Event>(self.shared.cfg.limits.bus_queue.max(1));
+        let metrics = self.shared.metrics.clone();
+        let cancel = self.shutdown.clone();
+        let task = tokio::spawn(async move {
+            let publish = |ev: rsh_core::event::Event| {
+                let sink = sink.clone();
+                let metrics = metrics.clone();
+                async move {
+                    match sink.publish(&ev).await {
+                        Ok(()) => TunnelMetrics::inc(&metrics.events_published),
+                        Err(_) => TunnelMetrics::inc(&metrics.events_unpublished),
+                    }
+                }
+            };
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    ev = rx.recv() => match ev {
+                        Some(ev) => publish(ev).await,
+                        None => return,
+                    },
+                }
+            }
+            // What was queued before the node stopped still goes out.
+            rx.close();
+            while let Ok(ev) = rx.try_recv() {
+                publish(ev).await;
+            }
+        });
+        self.shared.events.set_bus(BusOut { tx, node, env });
+        self.tasks.lock().push(task);
+    }
+
     /// Tunnel counters.
     pub fn metrics(&self) -> &TunnelMetrics {
         &self.shared.metrics
@@ -479,7 +580,7 @@ impl TunnelFrontend {
     pub async fn status(&self) -> TunnelStatus {
         let (sensors, hub, hub_inbound_dropped) = self
             .shared
-            .hub
+            .hub()
             .status()
             .await
             .unwrap_or_else(|| (Vec::new(), HubCounters::default(), 0));
@@ -574,7 +675,7 @@ impl TunnelFrontend {
             .collect();
         for (id, reason) in gone {
             applied.remove(&id);
-            shared.hub.revoke(&id).await;
+            shared.hub().revoke(&id).await;
             shared.flows.lock().forget_sensor(&id);
             shared.buckets.lock().remove(id.as_str());
             shared.event(TunnelEvent::SensorRevoked {
@@ -587,12 +688,7 @@ impl TunnelFrontend {
                 cur.addresses = p.addresses;
                 continue;
             }
-            let entry = SensorEntry {
-                id: id.clone(),
-                public_key: p.public_key,
-                preshared_key_file: p.preshared_key_file.clone(),
-            };
-            match shared.hub.add_sensor(entry).await {
+            match shared.hub().add_sensor(entry_of(&p)).await {
                 Ok(()) => {
                     shared.event(TunnelEvent::SensorAuthorised {
                         sensor: id.clone(),
@@ -601,6 +697,23 @@ impl TunnelFrontend {
                     });
                     applied.insert(id, p);
                 }
+                // Revoked earlier in this process: lift the revocation and add it, as one
+                // step on the running hub (other sensors keep their sessions).
+                Err(HubError::Revoked) => match shared.hub().reinstate(entry_of(&p)).await {
+                    Ok(()) => {
+                        tracing::info!(target: "rsh_farm::tunnel", sensor = %id, "revoked sensor key authorised again");
+                        shared.event(TunnelEvent::SensorAuthorised {
+                            sensor: id.clone(),
+                            addresses: p.addresses.len(),
+                            origin: p.origin,
+                        });
+                        applied.insert(id, p);
+                    }
+                    Err(e) => shared.event(TunnelEvent::SensorRefused {
+                        sensor: id,
+                        reason: format!("public key was revoked and could not be reinstated: {e}"),
+                    }),
+                },
                 Err(e) => shared.event(TunnelEvent::SensorRefused {
                     sensor: id,
                     reason: e.to_string(),
@@ -645,6 +758,7 @@ impl TunnelFrontend {
         h.cancel.cancel();
         self.shared.queues.write().remove(&QueueKey::Host(address));
         self.shared.specs.write().remove(&address);
+        self.shared.nets.write().remove(&address);
         h.net.shutdown().await;
         self.shared.event(TunnelEvent::HostStopped {
             address,
@@ -652,44 +766,153 @@ impl TunnelFrontend {
         });
     }
 
-    async fn start_host(&self, spec: StackSpec) -> Result<HostRun, String> {
+    fn loop_targets(&self) -> host::LoopTargets {
+        host::LoopTargets {
+            tx: self.tx.clone(),
+            dtx: self.dtx.clone(),
+            max_datagram: self.frontend_cfg.max_datagram_bytes,
+        }
+    }
+
+    /// Opens `tcp` and `udp` on a running stack (listeners and loops), returning the ports
+    /// that failed.
+    async fn open_ports(
+        &self,
+        run: &mut HostRun,
+        tcp: impl Iterator<Item = u16>,
+        udp: impl Iterator<Item = u16>,
+    ) -> PortFailures {
+        let to = self.loop_targets();
+        let address = run.spec.address;
+        let mut failed = Vec::new();
+        for p in tcp {
+            if let Err(e) = run
+                .ports
+                .open_tcp(&run.net, address, p, &run.cancel, &to, &self.shared)
+                .await
+            {
+                failed.push((Transport::Tcp, p, e));
+            }
+        }
+        for p in udp {
+            if let Err(e) = run
+                .ports
+                .open_udp(&run.net, address, p, &run.cancel, &to, &self.shared)
+                .await
+            {
+                failed.push((Transport::Udp, p, e));
+            }
+        }
+        failed
+    }
+
+    async fn start_host(&self, spec: StackSpec) -> Result<(HostRun, PortFailures), String> {
         let address = spec.address;
-        let run = host::start_stack(&self.shared, &spec, QueueKey::Host(address)).await?;
-        let cancel = self.shutdown.child_token();
-        for (port, l) in run.listeners {
-            tokio::spawn(host::accept_loop(
-                l,
-                Endpoint::tcp(SocketAddr::new(address, port)),
-                self.tx.clone(),
-                cancel.clone(),
-                self.shared.clone(),
-            ));
-        }
-        for (port, s) in run.sockets {
-            tokio::spawn(host::udp_loop(
-                s,
-                Endpoint::udp(SocketAddr::new(address, port)),
-                self.dtx.clone(),
-                cancel.clone(),
-                self.shared.clone(),
-                self.frontend_cfg.max_datagram_bytes,
-            ));
-        }
         self.shared.specs.write().insert(address, spec.clone());
+        let started = match host::start_stack(&self.shared, &spec).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.shared.specs.write().remove(&address);
+                return Err(e);
+            }
+        };
+        let mut run = HostRun {
+            spec: spec.clone(),
+            net: started.net,
+            cancel: self.shutdown.child_token(),
+            ports: host::HostPorts::new(),
+            predictable_isn: started.predictable_isn,
+        };
+        let failed = self
+            .open_ports(&mut run, spec.tcp.iter().copied(), spec.udp.iter().copied())
+            .await;
         self.shared.event(TunnelEvent::HostStarted {
             address,
             persona: spec.persona_name.clone(),
             tcp: spec.tcp.iter().copied().collect(),
             udp: spec.udp.iter().copied().collect(),
         });
-        Ok(HostRun {
-            spec,
-            net: run.net,
-            cancel,
-        })
+        Ok((run, failed))
     }
 
-    /// Serves `address` with exactly these ports (starting or rebuilding its stack).
+    /// Changes a running address to these ports and persona in place: the surface first
+    /// (new SYNs see the new port states), then the listeners; the persona through
+    /// `set_persona`. Returns the ports that could not be opened.
+    async fn change_host(
+        &self,
+        run: &mut HostRun,
+        tcp: BTreeSet<u16>,
+        udp: BTreeSet<u16>,
+        persona: Option<(String, Arc<NetPersona>)>,
+    ) -> PortFailures {
+        let address = run.spec.address;
+        if let Some((name, persona)) = persona {
+            let mut next = run.spec.clone();
+            next.persona_name = name;
+            next.persona = persona;
+            match host::change_persona(
+                &run.net,
+                &next,
+                &run.predictable_isn,
+                self.shared.cfg.limits.unpredictable_isn_bits,
+            )
+            .await
+            {
+                Ok(()) => {
+                    run.spec.persona_name = next.persona_name;
+                    run.spec.persona = next.persona;
+                }
+                // The running persona stays; the next reconcile tries again.
+                Err(e) => {
+                    TunnelMetrics::inc(&self.shared.metrics.host_failures);
+                    tracing::warn!(target: "rsh_farm::tunnel", %address, persona = %next.persona_name, error = %e, "stack persona not changed; the running one stays");
+                }
+            }
+        }
+        let added_tcp: Vec<u16> = tcp.difference(&run.spec.tcp).copied().collect();
+        let removed_tcp: Vec<u16> = run.spec.tcp.difference(&tcp).copied().collect();
+        let added_udp: Vec<u16> = udp.difference(&run.spec.udp).copied().collect();
+        let removed_udp: Vec<u16> = run.spec.udp.difference(&udp).copied().collect();
+        let ports_changed = !(added_tcp.is_empty()
+            && removed_tcp.is_empty()
+            && added_udp.is_empty()
+            && removed_udp.is_empty());
+        run.spec.tcp = tcp;
+        run.spec.udp = udp;
+        self.shared.specs.write().insert(address, run.spec.clone());
+        if !ports_changed {
+            return Vec::new();
+        }
+        if let Err(e) = host::apply_surface(&self.shared, address).await {
+            let mut failed = Vec::new();
+            for p in added_tcp {
+                failed.push((Transport::Tcp, p, format!("surface: {e}")));
+            }
+            for p in added_udp {
+                failed.push((Transport::Udp, p, format!("surface: {e}")));
+            }
+            return failed;
+        }
+        for p in removed_tcp {
+            run.ports.close_tcp(p);
+        }
+        for p in removed_udp {
+            run.ports.close_udp(p);
+        }
+        let failed = self
+            .open_ports(run, added_tcp.into_iter(), added_udp.into_iter())
+            .await;
+        self.shared.event(TunnelEvent::HostStarted {
+            address,
+            persona: run.spec.persona_name.clone(),
+            tcp: run.spec.tcp.iter().copied().collect(),
+            udp: run.spec.udp.iter().copied().collect(),
+        });
+        failed
+    }
+
+    /// Serves `address` with exactly these ports (starting its stack, or changing the
+    /// running one in place). `Ok` carries the ports that could not be served.
     async fn ensure_host(
         &self,
         hosts: &mut HashMap<IpAddr, HostRun>,
@@ -697,37 +920,32 @@ impl TunnelFrontend {
         tcp: BTreeSet<u16>,
         udp: BTreeSet<u16>,
         persona_name: Option<String>,
-    ) -> Result<(), String> {
-        if address.is_ipv6() {
-            return Err("IPv6 decoy addresses are not served through the tunnel yet".into());
-        }
+    ) -> Result<PortFailures, String> {
         let Some(persona_name) = persona_name else {
             return Err(
                 "no stack persona for this address (frontend.tunnel.stack_personas)".into(),
             );
         };
         // The persona document is read again every time, so an edit that keeps its name
-        // restarts the address too.
+        // reaches the address too.
         let loaded = self.load_persona(&persona_name);
-        if let Some(h) = hosts.get(&address)
-            && h.spec.persona_name == persona_name
-            && h.spec.tcp == tcp
-            && h.spec.udp == udp
-        {
-            match &loaded {
-                Ok(p) if **p != *h.spec.persona => {}
-                Ok(_) => return Ok(()),
+        if let Some(run) = hosts.get_mut(&address) {
+            let persona = match loaded {
+                Ok(p) if run.spec.persona_name != persona_name || *p != *run.spec.persona => {
+                    Some((persona_name, p))
+                }
+                Ok(_) => None,
                 Err(e) => {
                     tracing::warn!(target: "rsh_farm::tunnel", %address, error = %e, "stack persona not re-read; the running one stays");
-                    return Ok(());
+                    None
                 }
-            }
+            };
+            return Ok(self.change_host(run, tcp, udp, persona).await);
         }
-        if !hosts.contains_key(&address) && hosts.len() >= self.shared.cfg.limits.max_addresses {
+        if hosts.len() >= self.shared.cfg.limits.max_addresses {
             return Err("frontend.tunnel.limits.max_addresses reached".into());
         }
         let persona = loaded?;
-        let previous = hosts.remove(&address);
         let u = &self.shared.cfg.uptime;
         let uptime = host::address_uptime(
             &self.catalog,
@@ -736,9 +954,6 @@ impl TunnelFrontend {
             u.min_secs,
             u.max_secs,
         );
-        if let Some(h) = previous {
-            self.stop_host(h, "ports or stack persona changed").await;
-        }
         let spec = StackSpec {
             address,
             persona_name,
@@ -747,9 +962,30 @@ impl TunnelFrontend {
             tcp,
             udp,
         };
-        let run = self.start_host(spec).await?;
+        let (run, failed) = self.start_host(spec).await?;
         hosts.insert(address, run);
-        Ok(())
+        Ok(failed)
+    }
+}
+
+fn entry_of(p: &PlannedSensor) -> SensorEntry {
+    SensorEntry {
+        id: p.id.clone(),
+        public_key: p.public_key,
+        preshared_key_file: p.preshared_key_file.clone(),
+    }
+}
+
+/// Logs how the hub task ended and signals `done`.
+async fn watch_hub(task: JoinHandle<io::Result<()>>) {
+    match task.await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::error!(target: "rsh_farm::tunnel", error = %e, "tunnel hub stopped")
+        }
+        Err(e) => {
+            tracing::error!(target: "rsh_farm::tunnel", error = %e, "tunnel hub task failed")
+        }
     }
 }
 
@@ -767,7 +1003,8 @@ async fn dispatch(mut rx: HubReceiver, shared: Arc<Shared>, cancel: Cancellation
             _ = tick.tick() => {
                 let now = shared.env.monotonic();
                 shared.flows.lock().sweep(now);
-                if let Some((_, c, dropped)) = shared.hub.status().await {
+                let hub = shared.hub();
+                if let Some((_, c, dropped)) = hub.status().await {
                     *shared.hub_snapshot.lock() = Some((c, dropped));
                 }
             }
@@ -827,25 +1064,40 @@ impl Frontend for TunnelFrontend {
                 self.shared.flows.lock().forget_local(a);
             }
             let mut results: HashMap<IpAddr, Result<(), String>> = HashMap::new();
+            let mut port_failures: HashMap<(IpAddr, Transport, u16), String> = HashMap::new();
             for (address, (tcp, udp)) in wanted {
                 let persona = sensors::persona_for(&self.shared.cfg, &personas, address);
                 let r = self
                     .ensure_host(&mut hosts, address, tcp, udp, persona)
                     .await;
-                if let Err(e) = &r {
-                    TunnelMetrics::inc(&self.shared.metrics.host_failures);
-                    tracing::error!(target: "rsh_farm::tunnel", %address, error = %e, "cannot serve decoy address");
-                }
+                let r = match r {
+                    Ok(failed) => {
+                        for (t, p, e) in failed {
+                            TunnelMetrics::inc(&self.shared.metrics.host_failures);
+                            tracing::error!(target: "rsh_farm::tunnel", %address, port = p, error = %e, "cannot serve decoy port");
+                            port_failures.insert((address, t, p), e);
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        TunnelMetrics::inc(&self.shared.metrics.host_failures);
+                        tracing::error!(target: "rsh_farm::tunnel", %address, error = %e, "cannot serve decoy address");
+                        Err(e)
+                    }
+                };
                 results.insert(address, r);
             }
             drop(hosts);
             let mut out = Vec::with_capacity(tunnel.len().saturating_add(other.len()));
             let mut bound = Vec::new();
             for e in tunnel {
-                let r = results
-                    .get(&e.addr.ip())
-                    .cloned()
-                    .unwrap_or_else(|| Err("not served".into()));
+                let r = match port_failures.get(&(e.addr.ip(), e.transport, e.addr.port())) {
+                    Some(why) => Err(why.clone()),
+                    None => results
+                        .get(&e.addr.ip())
+                        .cloned()
+                        .unwrap_or_else(|| Err("not served".into())),
+                };
                 if r.is_ok() {
                     bound.push((e, e.addr));
                 }
@@ -923,7 +1175,7 @@ impl Frontend for TunnelFrontend {
             if let Some(s) = &self.socket {
                 s.shutdown().await;
             }
-            self.shared.hub.shutdown().await;
+            self.shared.hub().shutdown().await;
             self.bound.lock().clear();
             for t in self.tasks.lock().drain(..) {
                 t.abort();
@@ -932,8 +1184,9 @@ impl Frontend for TunnelFrontend {
     }
 }
 
-/// Data listeners on tunnel addresses (a stack of their own, see [`host::TunnelDataSocket`]),
-/// and on kernel sockets for the other addresses when `socket_for_unowned` is on.
+/// Data listeners on tunnel addresses (ports of the address's own stack, see
+/// [`host::TunnelDataSocket`]), and on kernel sockets for the other addresses when
+/// `socket_for_unowned` is on.
 struct TunnelDataBinder {
     shared: Arc<Shared>,
     socket: Option<SocketDataBinder>,
@@ -944,7 +1197,8 @@ impl DataBinder for TunnelDataBinder {
         Box::pin(async move {
             let ip = local.ip();
             let base = self.shared.specs.read().get(&ip).cloned();
-            let Some(base) = base else {
+            let net = self.shared.nets.read().get(&ip).cloned();
+            let (Some(base), Some(net)) = (base, net) else {
                 return match &self.socket {
                     Some(b) => b.bind(local).await,
                     None => Err(io::Error::new(
@@ -960,32 +1214,21 @@ impl DataBinder for TunnelDataBinder {
             if !self.shared.data_reserved.lock().insert((ip, port)) {
                 return Err(io::Error::new(io::ErrorKind::AddrInUse, "port in use"));
             }
-            let key = QueueKey::Data(ip, port);
-            let spec = StackSpec {
-                tcp: BTreeSet::from([port]),
-                udp: BTreeSet::new(),
-                ..base
-            };
-            let mut run = match host::start_stack(&self.shared, &spec, key).await {
-                Ok(r) => r,
-                Err(e) => {
-                    self.shared.data_reserved.lock().remove(&(ip, port));
-                    return Err(io::Error::other(e));
-                }
-            };
-            let Some((_, listener)) = run.listeners.pop() else {
-                self.shared.queues.write().remove(&key);
-                self.shared.data_reserved.lock().remove(&(ip, port));
-                run.net.shutdown().await;
-                return Err(io::Error::other("data listener did not start"));
-            };
             self.shared.data_open.fetch_add(1, Ordering::Relaxed);
-            TunnelMetrics::inc(&self.shared.metrics.data_listeners_opened);
+            // From here the guard frees the port (and closes it in the surface) on any exit.
             let guard = Arc::new(host::DataGuard {
-                key,
+                address: ip,
+                port,
                 shared: self.shared.clone(),
-                net: run.net,
             });
+            if let Err(e) = host::apply_surface(&self.shared, ip).await {
+                return Err(io::Error::other(e));
+            }
+            let listener = match net.listen(port).await {
+                Ok(l) => l,
+                Err(e) => return Err(io::Error::other(e.to_string())),
+            };
+            TunnelMetrics::inc(&self.shared.metrics.data_listeners_opened);
             Ok(Box::new(host::TunnelDataSocket {
                 logical: local,
                 listener,
@@ -1039,17 +1282,20 @@ mod tests {
             env,
             metrics,
             events,
-            hub: handle,
+            hub: RwLock::new(handle),
             flows: Mutex::new(flows),
             routes: RwLock::new(routes),
             queues: RwLock::new(queues),
             specs: RwLock::new(HashMap::new()),
+            nets: RwLock::new(HashMap::new()),
+            surface_lock: tokio::sync::Mutex::new(()),
             data_reserved: Mutex::new(HashSet::new()),
             data_open: AtomicUsize::new(0),
             buckets: Mutex::new(HashMap::new()),
             not_owned_last: Mutex::new(HashMap::new()),
             hub_snapshot: Mutex::new(None),
             counters: Counters::default(),
+            syns: Mutex::new(SynTable::default()),
             cfg,
         });
         (shared, rx)

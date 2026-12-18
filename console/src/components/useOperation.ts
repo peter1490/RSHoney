@@ -20,16 +20,24 @@ export function useOperation(onStale?: () => void) {
     setFieldErrors([]);
   };
 
-  /** Runs `fn` once; on success shows `success` and resolves true. */
-  const run = async (
-    fn: () => Promise<unknown>,
-    success: { title: string; description?: string },
+  /**
+   * Runs `fn` once; on success shows `success` (or what it returns for the result, e.g. "queued"
+   * for a 202) and resolves true.
+   */
+  const run = async <T>(
+    fn: () => Promise<T>,
+    success:
+      | { title: string; description?: string }
+      | ((result: T) => { title: string; description?: string }),
   ): Promise<boolean> => {
     setBusy(true);
     reset();
     try {
-      await fn();
-      toast.show({ ...success, tone: 'success' });
+      const result = await fn();
+      toast.show({
+        ...(typeof success === 'function' ? success(result) : success),
+        tone: 'success',
+      });
       return true;
     } catch (err) {
       const d = describeApiError(err);

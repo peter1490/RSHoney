@@ -7,6 +7,7 @@
 
 pub mod build;
 pub mod config;
+pub mod counted;
 pub mod coverage;
 mod discriminate;
 pub mod drift;
@@ -17,6 +18,7 @@ pub mod ir;
 pub mod learn;
 pub mod persona;
 pub mod plan;
+pub mod policy;
 pub mod predict;
 pub mod provenance;
 pub mod request;
@@ -150,6 +152,36 @@ pub struct CompileReport {
     pub required_facts: Vec<RequiredFact>,
     pub warnings: Vec<String>,
     pub errors: Vec<ProbeError>,
+    /// Runtime forms rsh-profile or rsh-http do not offer yet, with the probes each would let
+    /// compile (from the errors marked [`generate::NEEDS_MARKER`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_needs: Vec<RuntimeNeed>,
+}
+
+/// A runtime form the compile needed and the runtime lacks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeNeed {
+    pub form: String,
+    /// `<set>/<probe>`, sorted.
+    pub probes: Vec<String>,
+}
+
+/// Aggregates the runtime forms named by compile errors.
+pub fn runtime_needs(errors: &[ProbeError]) -> Vec<RuntimeNeed> {
+    let mut by: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for e in errors {
+        if let Some(form) = generate::runtime_need(&e.message) {
+            by.entry(form.to_owned())
+                .or_default()
+                .insert(format!("{}/{}", e.set, e.probe));
+        }
+    }
+    by.into_iter()
+        .map(|(form, probes)| RuntimeNeed {
+            form,
+            probes: probes.into_iter().collect(),
+        })
+        .collect()
 }
 
 /// A compiled bundle in memory.
@@ -516,6 +548,102 @@ fn latency(
     }
 }
 
+/// The engine's interim policy (`connection_policy.interim`) from the probes that send
+/// `Expect: 100-continue`: the `100 Continue` bytes every such request received, restricted to
+/// what the evidence covers (requests that declare a body, when all observed ones did; the
+/// lowest HTTP version observed). Requests with the expectation that received no interim
+/// response contradict one policy: those probes fail. Errors are by probe index.
+fn interim_policy(probes: &[ProbeIr<'_>]) -> (Option<serde_json::Value>, Vec<(usize, ProbeError)>) {
+    let mut bytes: Option<Vec<Vec<u8>>> = None;
+    let mut all_with_body = true;
+    let mut min_version: Option<(u8, u8)> = None;
+    let mut errors = Vec::new();
+    let mut with: Vec<(usize, usize)> = Vec::new();
+    let mut without: Vec<(usize, usize)> = Vec::new();
+    for (pi, p) in probes.iter().enumerate() {
+        let Some(ex) = p.exchanges.first() else {
+            continue;
+        };
+        for (k, e) in ex.iter().enumerate().take(p.reachable) {
+            if !plan::expects_continue(&e.view) {
+                continue;
+            }
+            let got = p.interim.get(k).map_or(&[][..], Vec::as_slice);
+            if got.is_empty() {
+                // An answer given on the head, before the body, needs no interim response.
+                if p.early.get(k).copied().flatten().is_none() {
+                    without.push((pi, k));
+                }
+                continue;
+            }
+            with.push((pi, k));
+            match &bytes {
+                None => bytes = Some(got.to_vec()),
+                Some(b) if b.as_slice() != got => errors.push((
+                    pi,
+                    ProbeError {
+                        set: p.set.clone(),
+                        probe: p.model.probe.clone(),
+                        field: None,
+                        message: format!(
+                            "request {k}: interim responses differ from another probe's (one engine policy)"
+                        ),
+                    },
+                )),
+                Some(_) => {}
+            }
+            all_with_body &= e.view.body_length > 0
+                || e.view.headers.iter().any(|(n, _)| {
+                    n.eq_ignore_ascii_case(b"content-length")
+                        || n.eq_ignore_ascii_case(b"transfer-encoding")
+                });
+            let v = &e.view.version;
+            if v.len() == 8
+                && v.starts_with(b"HTTP/")
+                && v[5].is_ascii_digit()
+                && v[6] == b'.'
+                && v[7].is_ascii_digit()
+            {
+                let ver = (v[5] - b'0', v[7] - b'0');
+                min_version = Some(min_version.map_or(ver, |m| m.min(ver)));
+            }
+        }
+    }
+    let Some(bytes) = bytes else {
+        return (None, errors);
+    };
+    for (pi, k) in without {
+        if let Some(p) = probes.get(pi) {
+            errors.push((
+                pi,
+                ProbeError {
+                    set: p.set.clone(),
+                    probe: p.model.probe.clone(),
+                    field: None,
+                    message: format!(
+                        "request {k}: Expect: 100-continue without an interim response, while {} other request(s) received one (one engine policy)",
+                        with.len()
+                    ),
+                },
+            ));
+        }
+    }
+    let policy = rsh_http::InterimPolicy {
+        expect_continue: bytes
+            .into_iter()
+            .map(|b| rsh_http::Interim {
+                delay_ms: 0,
+                payload: rsh_http::Payload::Raw {
+                    segments: vec![rsh_http::Segment::new(b)],
+                },
+            })
+            .collect(),
+        only_with_body: all_with_body,
+        min_version: min_version.map(|(major, minor)| rsh_http::HttpVersion { major, minor }),
+    };
+    (serde_json::to_value(policy).ok(), errors)
+}
+
 /// Compiles `sources` into a bundle.
 pub async fn compile(
     sources: &[Source],
@@ -529,6 +657,9 @@ pub async fn compile(
     let (profile_id, product, source_spec) = identity(cfg, sources)?;
     let mut errors: Vec<ProbeError> = Vec::new();
     let mut skipped: Vec<ProbeReport> = Vec::new();
+    // 0. The connection policy the captures show (limits, request-line grammar, version
+    // syntax, timeouts, lingering close, request maximum, half close).
+    let mut derived = policy::derive(sources, cfg.idle_close_ms.saturating_mul(1000));
     // 1. Prepare probes.
     let mut probes: Vec<ProbeIr<'_>> = Vec::new();
     for (si, s) in sources.iter().enumerate() {
@@ -539,16 +670,22 @@ pub async fn compile(
                 &s.captures,
                 m,
                 cfg.idle_close_ms.saturating_mul(1000),
+                &derived.policy,
             ) {
                 Ok(p) => probes.push(p),
                 Err(e) => {
-                    let transport_only =
-                        e.len() == 1 && e.iter().all(|x| x.message.starts_with(plan::NOT_COMPILED));
-                    if transport_only {
+                    let only = |prefix: &str| {
+                        e.len() == 1 && e.iter().all(|x| x.message.starts_with(prefix))
+                    };
+                    if only(plan::NOT_COMPILED) || only(plan::POLICY_ONLY) {
                         skipped.push(ProbeReport {
                             set: s.analysis.corpus.set.clone(),
                             probe: m.probe.clone(),
-                            tier: "skipped".into(),
+                            tier: if only(plan::POLICY_ONLY) {
+                                "policy".into()
+                            } else {
+                                "skipped".into()
+                            },
                             routes: Vec::new(),
                             errors: e.iter().map(|x| x.message.clone()).collect(),
                         });
@@ -577,6 +714,17 @@ pub async fn compile(
             }
         }
     }
+    // Values computed from the request count, and the edits of the last request allowed.
+    let counted = counted::apply(&mut cands, &probes, &mut derived.policy);
+    if let Some(lr) = &counted.last_request {
+        derived.json.insert("last_request".into(), lr.clone());
+    }
+    // Interim responses: one engine policy for every `Expect: 100-continue` request.
+    let (interim_policy, interim_errors) = interim_policy(&probes);
+    for (pi, e) in interim_errors {
+        failed_probes.insert(pi);
+        errors.push(e);
+    }
     if !errors.is_empty() && !cfg.partial {
         return Err(CompileError::Probes(errors));
     }
@@ -604,14 +752,21 @@ pub async fn compile(
         .filter_map(|p| p.idle_gap_us)
         .min()
         .map(|us| us / 1000);
-    let connection_policy = match keepalive_idle_ms {
+    let mut connection_policy = match keepalive_idle_ms {
         Some(ms) => serde_json::json!({ "timeouts": { "keepalive_idle": { "after_ms": ms } } }),
         None => serde_json::Value::Object(Default::default()),
     };
+    policy::merge(&mut connection_policy, derived.json.clone());
+    if let (Some(ip), Some(obj)) = (interim_policy, connection_policy.as_object_mut()) {
+        obj.insert("interim".into(), ip);
+    }
     let mut warnings = Vec::new();
     let mut flow_report;
     let mut proposals;
     let mut attempt = 0;
+    // Each failed attempt removes at least one probe; conflicts remove members one route at a
+    // time, so a partial compile may take several attempts.
+    const MAX_ATTEMPTS: u32 = 8;
     // Latency classes of one answer that no request feature tells apart: each maps to the
     // class it was merged into (see `merged_latency`).
     let mut latency_alias: HashMap<String, String> = HashMap::new();
@@ -691,6 +846,38 @@ pub async fn compile(
                 answer_sig,
             });
         }
+        // Requests beyond a head size limit reach the runtime as unparseable, with the method
+        // and target tokens of their request line: routes of well-formed requests must not
+        // answer them before the class route of the limit does.
+        if routes.iter().any(|r| r.key.starts_with("limit ")) {
+            for r in &mut routes {
+                if r.key.starts_with("limit ") {
+                    continue;
+                }
+                let parsed = r.members.iter().all(|&(pi, k)| {
+                    probes
+                        .get(pi)
+                        .and_then(|p| p.exchanges.first())
+                        .and_then(|ex| ex.get(k))
+                        .is_some_and(|e| e.parsed)
+                });
+                // A route with unparseable members (none of them beyond a limit: those have
+                // routes of their own) still must not answer a request beyond a limit.
+                let not = ConditionSpec::Not(Box::new(ConditionSpec::Anomaly(if parsed {
+                    "unparseable".into()
+                } else {
+                    "limit".into()
+                })));
+                r.spec.when = Some(match r.spec.when.take() {
+                    Some(ConditionSpec::All(mut v)) => {
+                        v.push(not);
+                        ConditionSpec::All(v)
+                    }
+                    Some(c) => ConditionSpec::All(vec![c, not]),
+                    None => not,
+                });
+            }
+        }
         // Unique identifiers.
         let mut seen: HashSet<String> = HashSet::new();
         for r in &mut routes {
@@ -716,8 +903,9 @@ pub async fn compile(
         // Routes that differ only by latency and that no request feature separates are one
         // route after all: compile again with those two latency classes merged.
         let mut merged = false;
-        for (ri, twin, _) in &conflicts {
-            let (Some(a), Some(b)) = (routes.get(*ri), twin.and_then(|t| routes.get(t))) else {
+        for c in &conflicts {
+            let (Some(a), Some(b)) = (routes.get(c.route), c.twin.and_then(|t| routes.get(t)))
+            else {
                 continue;
             };
             let (Some(la), Some(lb)) = (a.spec.latency.as_deref(), b.spec.latency.as_deref())
@@ -755,8 +943,12 @@ pub async fn compile(
         }
         if !conflicts.is_empty() {
             let mut errs = Vec::new();
-            for (ri, _, msg) in &conflicts {
-                for &(pi, _) in &routes[*ri].members {
+            for c in &conflicts {
+                let Some(route) = routes.get(c.route) else {
+                    continue;
+                };
+                let msg = &c.reason;
+                for &(pi, _) in c.members.iter().filter_map(|&m| route.members.get(m)) {
                     failed_probes.insert(pi);
                     if let Some(p) = probes.get(pi) {
                         errs.push(ProbeError {
@@ -772,11 +964,13 @@ pub async fn compile(
             if !cfg.partial {
                 return Err(CompileError::Probes(errors));
             }
-            if attempt < 4 {
+            if attempt < MAX_ATTEMPTS {
                 continue;
             }
         }
         flow_report = fr;
+        flow_report.extend(derived.reports.iter().cloned());
+        flow_report.extend(counted.reports.iter().cloned());
         if let Some(ms) = keepalive_idle_ms {
             let from: Vec<String> = probes
                 .iter()
@@ -787,6 +981,29 @@ pub async fn compile(
                 kind: "connection-policy".into(),
                 detail: format!(
                     "keep-alive idle timeout {ms} ms (shortest gap from the last response byte to the server's FIN in {})",
+                    from.join(", ")
+                ),
+            });
+        }
+        if let Some(ip) = connection_policy.get("interim") {
+            let from: Vec<String> = probes
+                .iter()
+                .filter(|p| p.interim.iter().any(|i| !i.is_empty()))
+                .map(|p| format!("{}/{}", p.set, p.model.probe))
+                .collect();
+            let only_body = ip
+                .get("only_with_body")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let ver = ip
+                .get("min_version")
+                .map(|v| format!("HTTP/{}.{}", v["major"], v["minor"]))
+                .unwrap_or_else(|| "any".into());
+            flow_report.push(FlowReport {
+                kind: "connection-policy".into(),
+                detail: format!(
+                    "interim 100 Continue for Expect: 100-continue ({}, version {ver} and later) from {}",
+                    if only_body { "requests declaring a body" } else { "any request" },
                     from.join(", ")
                 ),
             });
@@ -1029,7 +1246,7 @@ pub async fn compile(
             }
         }
         if !check_errs.is_empty() {
-            if !cfg.partial || attempt >= 4 {
+            if !cfg.partial || attempt >= MAX_ATTEMPTS {
                 return Err(CompileError::SelfCheck(check_errs));
             }
             failed_probes.extend(newly_failed);
@@ -1230,6 +1447,7 @@ pub async fn compile(
             required_facts: facts.required(),
             warnings: warnings.clone(),
             errors: errors.clone(),
+            runtime_needs: runtime_needs(&errors),
         };
         let mut sidecar = BTreeMap::new();
         sidecar.insert(

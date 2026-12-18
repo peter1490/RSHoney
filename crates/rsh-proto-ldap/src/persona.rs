@@ -102,9 +102,185 @@ pub enum Outcome {
     SaslLayerRefused,
     StrongerAuthRequired,
     ConfidentialityRequired,
+    // ---------------------------------------------------------------------------------------
+    // Optional outcomes: a persona may give them a result; when it does not, the outcome
+    // answers like its [`Outcome::fallback`] (so personas written before they existed keep
+    // their behaviour).
+    // ---------------------------------------------------------------------------------------
+    /// A bind with one of `bind.historical_versions` (falls back to `bind_version_unsupported`).
+    BindVersionHistorical,
+    /// A context-tagged authentication choice the persona does not declare (falls back to
+    /// `bind_method_unsupported`).
+    BindAuthChoiceUnsupported,
+    /// A SASL bind with an empty mechanism name (falls back to `bind_method_unsupported`).
+    BindSaslMechanismMissing,
+    /// An add outside every naming context when `writes.checks_before_refusal` (falls back
+    /// to `no_such_object`).
+    WriteOutsideNamingContexts,
+    /// Refused add / delete / modify / modify-DN (fall back to `write_refused`).
+    AddRefused,
+    DeleteRefused,
+    ModifyRefused,
+    ModifyDnRefused,
+    /// A paged-results control value that does not decode (falls back to `protocol_error`).
+    PagingBadValue,
+    /// Invalid deref, negative size or time limit (fall back to `search.bad_scope`).
+    SearchBadDeref,
+    SearchBadSizeLimit,
+    SearchBadTimeLimit,
+    /// A request value sent to an extended operation that takes none, or missing where one
+    /// is required (fall back to `protocol_error`).
+    ExtendedValueUnexpected,
+    ExtendedValueMissing,
+    /// An operation to cancel that is not outstanding (falls back to `protocol_error`).
+    CancelNoSuchOperation,
+    /// Usable in `malformed` reactions: an operation the server does not know (falls back to
+    /// `protocol_error`).
+    UnknownRequest,
+    /// Alias problems (fall back to `no_such_object`).
+    AliasProblem,
+    AliasDereferencingProblem,
+    /// Schema violations of overlay writes (fall back to `unwilling_to_perform`, except
+    /// `undefined_attribute_type` which falls back to `undefined_attribute`).
+    ObjectClassViolation,
+    UndefinedAttributeType,
+    ConstraintViolation,
+    NotAllowedOnRdn,
+    AttributeOrValueExists,
+    InvalidAttributeSyntax,
+    /// A virtual list view without server-side sort, or one that cannot be served (fall back
+    /// to `unavailable_critical_extension`).
+    VlvSortMissing,
+    VlvError,
+    /// A content-synchronisation cookie that cannot be honoured (falls back to
+    /// `unwilling_to_perform`).
+    SyncRefreshRequired,
+    /// A control the persona restricts to privileged identities (falls back to
+    /// `insufficient_access`).
+    ControlDenied,
+    /// A persistent or synchronising search ended by the server (connection limit, falls
+    /// back to `busy`).
+    SearchEnded,
+    /// The final result of a search cancelled by the cancel operation (falls back to
+    /// `search_ended`), and the cancel operation's own success (falls back to
+    /// `extended_success`).
+    Canceled,
+    CancelSuccess,
+    /// A paging cookie older than the connection's current one (falls back to
+    /// `paging_invalid_cookie`).
+    PagingOldCookie,
+    /// A page size of 0 with a live cookie, with `paging.zero_size_abandon` (falls back to
+    /// `success`).
+    PagingAbandoned,
+    /// Notices for controls and search attribute selections that do not decode (fall back
+    /// to `notice_of_disconnection`).
+    NoticeBadControls,
+    NoticeBadAttributes,
+    /// The assertion control's filter does not hold (falls back to `unwilling_to_perform`).
+    AssertionFailed,
+    /// Compare of an attribute without an equality rule (falls back to
+    /// `undefined_attribute`).
+    InappropriateMatching,
+    /// Invalid search scope; usable as `search.bad_scope` (falls back to `protocol_error`).
+    SearchBadScope,
+    /// Cancel without a request value (falls back to `extended_value_missing`).
+    CancelMissingId,
+    /// Password modify carrying an old password, when the persona refuses to verify it
+    /// (falls back to `password_modify_refused`).
+    PasswordModifyOldRefused,
 }
 
 impl Outcome {
+    /// Optional outcomes (see [`Outcome::fallback`]).
+    pub const OPTIONAL: [Outcome; 40] = [
+        Outcome::BindVersionHistorical,
+        Outcome::BindAuthChoiceUnsupported,
+        Outcome::BindSaslMechanismMissing,
+        Outcome::WriteOutsideNamingContexts,
+        Outcome::AddRefused,
+        Outcome::DeleteRefused,
+        Outcome::ModifyRefused,
+        Outcome::ModifyDnRefused,
+        Outcome::PagingBadValue,
+        Outcome::SearchBadDeref,
+        Outcome::SearchBadSizeLimit,
+        Outcome::SearchBadTimeLimit,
+        Outcome::ExtendedValueUnexpected,
+        Outcome::ExtendedValueMissing,
+        Outcome::CancelNoSuchOperation,
+        Outcome::UnknownRequest,
+        Outcome::AliasProblem,
+        Outcome::AliasDereferencingProblem,
+        Outcome::ObjectClassViolation,
+        Outcome::UndefinedAttributeType,
+        Outcome::ConstraintViolation,
+        Outcome::NotAllowedOnRdn,
+        Outcome::AttributeOrValueExists,
+        Outcome::InvalidAttributeSyntax,
+        Outcome::VlvSortMissing,
+        Outcome::VlvError,
+        Outcome::SyncRefreshRequired,
+        Outcome::ControlDenied,
+        Outcome::SearchEnded,
+        Outcome::Canceled,
+        Outcome::CancelSuccess,
+        Outcome::PagingOldCookie,
+        Outcome::PagingAbandoned,
+        Outcome::NoticeBadControls,
+        Outcome::NoticeBadAttributes,
+        Outcome::AssertionFailed,
+        Outcome::InappropriateMatching,
+        Outcome::SearchBadScope,
+        Outcome::CancelMissingId,
+        Outcome::PasswordModifyOldRefused,
+    ];
+
+    /// The outcome an optional outcome answers like when the persona gives it no result
+    /// (`None` for the required ones and for those whose fallback depends on the persona).
+    pub fn fallback(self) -> Option<Outcome> {
+        Some(match self {
+            Outcome::BindVersionHistorical => Outcome::BindVersionUnsupported,
+            Outcome::BindAuthChoiceUnsupported | Outcome::BindSaslMechanismMissing => {
+                Outcome::BindMethodUnsupported
+            }
+            Outcome::WriteOutsideNamingContexts
+            | Outcome::AliasProblem
+            | Outcome::AliasDereferencingProblem => Outcome::NoSuchObject,
+            Outcome::AddRefused
+            | Outcome::DeleteRefused
+            | Outcome::ModifyRefused
+            | Outcome::ModifyDnRefused => Outcome::WriteRefused,
+            Outcome::PagingBadValue
+            | Outcome::ExtendedValueUnexpected
+            | Outcome::ExtendedValueMissing
+            | Outcome::CancelNoSuchOperation
+            | Outcome::UnknownRequest => Outcome::ProtocolError,
+            Outcome::ObjectClassViolation
+            | Outcome::ConstraintViolation
+            | Outcome::NotAllowedOnRdn
+            | Outcome::AttributeOrValueExists
+            | Outcome::InvalidAttributeSyntax
+            | Outcome::SyncRefreshRequired => Outcome::UnwillingToPerform,
+            Outcome::UndefinedAttributeType => Outcome::UndefinedAttribute,
+            Outcome::VlvSortMissing | Outcome::VlvError => Outcome::UnavailableCriticalExtension,
+            Outcome::ControlDenied => Outcome::InsufficientAccess,
+            Outcome::SearchEnded => Outcome::Busy,
+            Outcome::Canceled => Outcome::SearchEnded,
+            Outcome::CancelSuccess => Outcome::ExtendedSuccess,
+            Outcome::PagingOldCookie => Outcome::PagingInvalidCookie,
+            Outcome::PagingAbandoned => Outcome::Success,
+            Outcome::NoticeBadControls | Outcome::NoticeBadAttributes => {
+                Outcome::NoticeOfDisconnection
+            }
+            Outcome::AssertionFailed => Outcome::UnwillingToPerform,
+            Outcome::InappropriateMatching => Outcome::UndefinedAttribute,
+            Outcome::SearchBadScope => Outcome::ProtocolError,
+            Outcome::CancelMissingId => Outcome::ExtendedValueMissing,
+            Outcome::PasswordModifyOldRefused => Outcome::PasswordModifyRefused,
+            _ => return None,
+        })
+    }
+
     /// All outcomes, for completeness checks.
     pub const ALL: [Outcome; 53] = [
         Outcome::Success,
@@ -227,6 +403,10 @@ pub struct RootDse {
     pub attributes: Vec<RootAttribute>,
     /// Who may read it.
     pub anonymous_readable: bool,
+    /// Compare operations on the empty DN are evaluated against these attributes (otherwise
+    /// the root entry is not an entry for compare).
+    #[serde(default)]
+    pub comparable: bool,
 }
 
 /// Bind name forms and the attribute used to find the account.
@@ -285,6 +465,15 @@ pub struct BindPolicy {
     /// Account-state table, first match wins.
     #[serde(default)]
     pub state_rules: Vec<StateRule>,
+    /// Versions answered with [`Outcome::BindVersionHistorical`] rather than
+    /// [`Outcome::BindVersionUnsupported`].
+    #[serde(default)]
+    pub historical_versions: Vec<i64>,
+    /// A bind name that is not a valid DN and that no identity form resolves is an invalid
+    /// DN ([`Outcome::BindInvalidDn`]) even when it contains no `=` (otherwise it is an
+    /// unknown account).
+    #[serde(default)]
+    pub reject_non_dn_names: bool,
 }
 
 /// What a SASL mechanism does.
@@ -424,6 +613,256 @@ pub enum ControlKind {
     ManageDsaIt,
     /// Recognised and ignored.
     Ignore,
+    /// Assertion (RFC 4528): the filter in the value must hold for the target entry (the
+    /// search base, the compared or written entry), otherwise [`Outcome::AssertionFailed`].
+    Assertion,
+    /// Subentries (RFC 3672): the BOOLEAN value TRUE returns only entries of `object_class`,
+    /// FALSE only the others.
+    Subentries { object_class: String },
+    /// Persistent search (draft-ietf-ldapext-psearch): after the initial results the search
+    /// stays open and changes the principal makes in its write overlay are sent as entries.
+    PersistentSearch {
+        /// OID of the entry-change-notification response control (`None`: never sent).
+        #[serde(default)]
+        ecn_oid: Option<String>,
+        /// Open persistent or synchronising searches per connection; beyond, the request
+        /// is answered with [`Outcome::SearchEnded`].
+        max_per_connection: u32,
+    },
+    /// Content synchronisation (RFC 4533), refreshOnly and refreshAndPersist, served from
+    /// the principal's overlay changes.
+    ContentSync {
+        /// OID of the Sync State control on entries.
+        state_oid: String,
+        /// OID of the Sync Done control on the final result.
+        done_oid: String,
+        /// responseName of the syncInfo intermediate responses (`None`: omitted).
+        #[serde(default)]
+        info_name: Option<String>,
+        /// Attribute holding the entry UUID as RFC 4122 text; entries without one get a
+        /// UUID derived from their normalised DN.
+        #[serde(default)]
+        uuid_attribute: Option<String>,
+        /// Text of the sync cookie, with `{seq}` standing for the change sequence number
+        /// (exactly once).
+        cookie_template: String,
+        /// Open persistent or synchronising searches per connection.
+        max_per_connection: u32,
+    },
+    /// Virtual list view (draft-ietf-ldapext-ldapv3-vlv), served over a server-side sort.
+    Vlv {
+        /// OID of the VLV response control.
+        response_oid: String,
+        /// Largest `beforeCount + afterCount` served.
+        max_window: u32,
+        /// virtualListViewResult when the window is larger than `max_window`.
+        too_large_result: i64,
+        /// virtualListViewResult when the offset is out of range.
+        offset_range_result: i64,
+        /// virtualListViewResult when the request has no sort control.
+        sort_missing_result: i64,
+    },
+    /// A control declared by the persona (vendor change-tracking controls such as dirsync,
+    /// show-deleted, server notification, ...): recognised on searches, optionally
+    /// restricted to privileged identities, and answered with a response control built from
+    /// a BER template.
+    Declared {
+        /// Refused ([`Outcome::ControlDenied`]) for identities that are not privileged.
+        #[serde(default)]
+        privileged_only: bool,
+        /// Response control added to the search result.
+        #[serde(default)]
+        response: Option<DeclaredResponse>,
+    },
+}
+
+/// A response control declared by the persona.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredResponse {
+    pub oid: String,
+    /// Explicit criticality (`None`: omitted).
+    #[serde(default)]
+    pub criticality: Option<bool>,
+    /// Control value (`None`: no value).
+    #[serde(default)]
+    pub value: Option<BerTemplate>,
+}
+
+/// A BER value built from data, encoded with minimal lengths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum BerTemplate {
+    /// Raw bytes (hex), inserted as they are.
+    Hex(String),
+    /// An INTEGER.
+    Integer(i64),
+    /// An ENUMERATED.
+    Enumerated(i64),
+    /// A BOOLEAN.
+    Boolean(bool),
+    /// An OCTET STRING with this text.
+    Text(String),
+    /// An OCTET STRING of `length` random bytes from the environment.
+    RandomOctets { length: u16 },
+    /// An OCTET STRING holding a big-endian counter of `length` bytes that grows by one
+    /// with every response on the connection.
+    CounterOctets { length: u8 },
+    /// An OCTET STRING holding the request control's value.
+    RequestValue,
+    /// A SEQUENCE of the items.
+    Sequence(Vec<BerTemplate>),
+    /// An element with a context-specific tag: primitive around the bytes of a
+    /// primitive item, constructed around those of a sequence.
+    Context { tag: u32, item: Box<BerTemplate> },
+}
+
+/// What a [`BerTemplate`] draws on when it is rendered.
+pub struct TemplateInput<'a> {
+    /// Fills a buffer with random bytes (the environment's randomness).
+    pub random: &'a mut dyn FnMut(&mut [u8]),
+    /// The connection's response counter (incremented by every counter item).
+    pub counter: &'a mut u64,
+    /// The request control's value.
+    pub request_value: &'a [u8],
+}
+
+impl BerTemplate {
+    /// Checks hex, depth and sizes.
+    pub fn validate(&self) -> Result<(), String> {
+        self.check(0)
+    }
+
+    fn check(&self, depth: u32) -> Result<(), String> {
+        if depth > 16 {
+            return Err("template nested too deeply".into());
+        }
+        match self {
+            BerTemplate::Hex(h) => {
+                let b = hex::decode(h).map_err(|e| e.to_string())?;
+                if b.len() > 4096 {
+                    return Err("hex item above 4096 bytes".into());
+                }
+            }
+            BerTemplate::Text(t) if t.len() > 4096 => return Err("text above 4096 bytes".into()),
+            BerTemplate::RandomOctets { length } if *length > 1024 => {
+                return Err("random octets above 1024 bytes".into());
+            }
+            BerTemplate::CounterOctets { length } if *length == 0 || *length > 16 => {
+                return Err("counter length must be 1..16".into());
+            }
+            BerTemplate::Sequence(items) => {
+                if items.len() > 64 {
+                    return Err("sequence above 64 items".into());
+                }
+                for i in items {
+                    i.check(depth + 1)?;
+                }
+            }
+            BerTemplate::Context { tag, item } => {
+                if *tag > 30 {
+                    return Err("context tag above 30".into());
+                }
+                item.check(depth + 1)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Encodes the template (minimal lengths).
+    pub fn encode(&self, input: &mut TemplateInput<'_>) -> Vec<u8> {
+        use crate::ber::{LengthForm, Tag, int_content, tlv};
+        let m = LengthForm::Minimal;
+        match self {
+            BerTemplate::Hex(h) => hex::decode(h).unwrap_or_default(),
+            BerTemplate::Integer(i) => tlv(Tag::INTEGER, &int_content(*i), m),
+            BerTemplate::Enumerated(i) => tlv(Tag::ENUMERATED, &int_content(*i), m),
+            BerTemplate::Boolean(b) => tlv(Tag::BOOLEAN, &[if *b { 0xff } else { 0 }], m),
+            BerTemplate::Text(t) => tlv(Tag::OCTET_STRING, t.as_bytes(), m),
+            BerTemplate::RandomOctets { length } => {
+                let mut v = vec![0u8; usize::from(*length)];
+                (input.random)(&mut v);
+                tlv(Tag::OCTET_STRING, &v, m)
+            }
+            BerTemplate::CounterOctets { length } => {
+                *input.counter = input.counter.wrapping_add(1);
+                let n = u128::from(*input.counter).to_be_bytes();
+                let len = usize::from(*length).min(16);
+                tlv(Tag::OCTET_STRING, n.get(16 - len..).unwrap_or_default(), m)
+            }
+            BerTemplate::RequestValue => tlv(Tag::OCTET_STRING, input.request_value, m),
+            BerTemplate::Sequence(items) => {
+                let mut c = Vec::new();
+                for i in items {
+                    c.extend(i.encode(input));
+                }
+                tlv(Tag::SEQUENCE, &c, m)
+            }
+            BerTemplate::Context { tag, item } => {
+                let inner = item.encode(input);
+                match &**item {
+                    BerTemplate::Sequence(_) => {
+                        // Constructed: the sequence's contents under the context tag.
+                        let content = crate::ber::content_of(&inner).unwrap_or_default();
+                        tlv(Tag::ctx(*tag, true), content, m)
+                    }
+                    BerTemplate::Hex(_) => tlv(Tag::ctx(*tag, false), &inner, m),
+                    _ => {
+                        let content = crate::ber::content_of(&inner).unwrap_or_default();
+                        tlv(Tag::ctx(*tag, false), content, m)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One intermediate response sent before an extended operation's final response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntermediateSpec {
+    /// responseName (`None`: omitted).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// responseValue (`None`: omitted).
+    #[serde(default)]
+    pub value: Option<BerTemplate>,
+}
+
+/// How the password-modify operation generates a password when the request has none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedPassword {
+    /// Characters of the generated password.
+    pub length: u8,
+    /// Characters drawn from (uniformly, randomness from the environment).
+    pub alphabet: String,
+}
+
+/// Alias dereferencing (RFC 4512 §2.6, RFC 4511 §4.5.1.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AliasPolicy {
+    /// objectClass value of alias entries.
+    pub object_class: String,
+    /// Attribute naming the aliased entry.
+    pub target_attribute: String,
+    /// Most aliases followed in a chain; beyond (or on a loop) the search ends with
+    /// [`Outcome::AliasDereferencingProblem`].
+    pub max_hops: u32,
+    /// Most aliases dereferenced while searching one subtree (bounds the extra work).
+    pub max_dereferenced: u32,
+}
+
+/// CLDAP answers beyond the root entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CldapDirectory {
+    /// Most entries in one reply (also bounded by the amplification limit).
+    pub max_entries: u32,
+    /// Scopes answered (0 base, 1 one level, 2 subtree).
+    pub max_scope: i64,
 }
 
 /// A control the persona recognises.
@@ -447,12 +886,34 @@ pub enum ExtendedKind {
         anonymous_value: String,
     },
     /// Password modify (value parsed and captured); `accept` decides the answer for
-    /// authenticated principals.
+    /// authenticated principals. With `generate`, an accepted request without a new
+    /// password gets a generated one (RFC 3062 genPasswd), which is also captured.
     PasswordModify {
         accept: bool,
+        #[serde(default)]
+        generate: Option<GeneratedPassword>,
+        /// Outcome for a request naming another user than the bound one (`None`: decided
+        /// by `accept`).
+        #[serde(default)]
+        other_users: Option<Outcome>,
+        /// Outcome for a request carrying an old password (`None`: decided by `accept`).
+        #[serde(default)]
+        with_old_password: Option<Outcome>,
     },
     Refuse {
         outcome: Outcome,
+    },
+    /// Cancel (RFC 3909): cancels an open persistent or synchronising search; anything else
+    /// is [`Outcome::CancelNoSuchOperation`].
+    Cancel,
+    /// A fixed answer: `intermediates` first (intermediate responses, RFC 4511 §4.13), then
+    /// the final response with `outcome` and `value`.
+    Static {
+        outcome: Outcome,
+        #[serde(default)]
+        value: Option<BerTemplate>,
+        #[serde(default)]
+        intermediates: Vec<IntermediateSpec>,
     },
 }
 
@@ -468,6 +929,13 @@ pub struct ExtendedSpec {
     pub anonymous: bool,
     /// Echo the OID as responseName in the answer.
     pub response_name: bool,
+    /// A request value is refused with [`Outcome::ExtendedValueUnexpected`] (operations that
+    /// take none, such as StartTLS and who am I).
+    #[serde(default)]
+    pub reject_value: bool,
+    /// A request without a value is refused with [`Outcome::ExtendedValueMissing`].
+    #[serde(default)]
+    pub require_value: bool,
 }
 
 /// Access policy of one identity class.
@@ -489,6 +957,9 @@ pub struct ClassPolicy {
     pub size_limit: u32,
     /// Server time limit in seconds (0: none).
     pub time_limit_secs: u32,
+    /// Attributes shown to this class only on the bound identity's own entry.
+    #[serde(default)]
+    pub self_only_attributes: Vec<String>,
 }
 
 /// Who may read what.
@@ -517,6 +988,11 @@ pub enum CookieFormat {
     Random { length: u8 },
     /// A big-endian counter of `length` bytes starting at `start`.
     Counter { length: u8, start: u64 },
+    /// The position (1-based load order) of the last entry sent, in `length` bytes; the next
+    /// page resumes after that entry, whatever the request. A cookie below the connection's
+    /// current one is [`Outcome::PagingOldCookie`], any other mismatch
+    /// [`Outcome::PagingInvalidCookie`].
+    EntryId { length: u8, little_endian: bool },
 }
 
 /// Paged-results behaviour.
@@ -535,6 +1011,21 @@ pub struct PagingPolicy {
     pub bypasses_size_limit: bool,
     /// A cookie must come with the same base, scope, filter and attributes.
     pub strict_cookie: bool,
+    /// Cookie (hex) answered to a page size of 0 without a cookie, and again to any request
+    /// that sends it back (`None`: such requests get an empty cookie).
+    #[serde(default)]
+    pub zero_size_cookie: Option<String>,
+    /// A page size of 0 with a live cookie ends the paged search with
+    /// [`Outcome::PagingAbandoned`] and no response control.
+    #[serde(default)]
+    pub zero_size_abandon: bool,
+    /// The response control is sent when the search ends on the size limit.
+    #[serde(default = "yes")]
+    pub control_on_size_limit: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Reactions to malformed input. Each must be one of [`Reaction`].
@@ -556,6 +1047,19 @@ pub struct MalformedPolicy {
     pub response_from_client: Reaction,
     /// responseName of notices of disconnection (`None`: omitted).
     pub notice_name: Option<String>,
+    /// Reactions to operations that fail to decode in a given part, before `bad_operation`.
+    #[serde(default)]
+    pub bad_parts: Vec<PartReaction>,
+}
+
+pub use crate::msg::DecodePart;
+
+/// A reaction for one [`DecodePart`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartReaction {
+    pub part: DecodePart,
+    pub reaction: Reaction,
 }
 
 /// Transport for a security rule.
@@ -696,6 +1200,20 @@ pub struct WritePolicy {
     pub max_entries_per_principal: u32,
     pub max_bytes_per_principal: usize,
     pub max_principals: u32,
+    /// In `refuse` mode, check the DN, the naming context, the bind and the target entry
+    /// (as the overlay mode does) before refusing, and refuse with the per-operation
+    /// outcomes ([`Outcome::AddRefused`], ...).
+    #[serde(default)]
+    pub checks_before_refusal: bool,
+    /// Modify-DN of an entry with children renames the whole subtree in the overlay
+    /// (otherwise [`Outcome::NotAllowedOnNonLeaf`]); bounded by the overlay limits.
+    #[serde(default)]
+    pub rename_subtrees: bool,
+    /// Overlay writes are checked against the schema's object classes and attribute types
+    /// (structural class, required and allowed attributes, single values, user
+    /// modification, RDN values, value syntax).
+    #[serde(default)]
+    pub schema_checks: bool,
 }
 
 /// Attribute selection keywords.
@@ -748,6 +1266,13 @@ pub struct SearchPolicy {
     pub work_exhausted: Outcome,
     /// Outcome of an invalid scope or deref value.
     pub bad_scope: Outcome,
+    /// Entries (DNs) answered only with base scope; other scopes get
+    /// [`Outcome::RootDseNonBase`] (subschema subentries, for example).
+    #[serde(default)]
+    pub base_only_entries: Vec<String>,
+    /// Scope 3 (children: the subtree without its base) is served.
+    #[serde(default)]
+    pub children_scope: bool,
 }
 
 /// Encoding choices beyond lengths.
@@ -810,6 +1335,11 @@ pub struct CldapPolicy {
     pub ping_attributes: Vec<PingAttribute>,
     /// Entry and done in one datagram (`true`) or two.
     pub single_datagram: bool,
+    /// Searches of directory entries (not only the root entry) are answered as for an
+    /// anonymous client, within these bounds and the amplification limit (`None`: only
+    /// the root entry is answered).
+    #[serde(default)]
+    pub directory: Option<CldapDirectory>,
 }
 
 /// The LDAP persona.
@@ -846,6 +1376,9 @@ pub struct LdapPersona {
     pub search: SearchPolicy,
     #[serde(default)]
     pub cldap: Option<CldapPolicy>,
+    /// Alias dereferencing (`None`: the deref field is accepted and ignored).
+    #[serde(default)]
+    pub aliases: Option<AliasPolicy>,
 }
 
 /// Engine work limits.
@@ -859,6 +1392,10 @@ pub struct Limits {
     pub max_filter_steps: u64,
     /// Bytes of raw input copied into one event.
     pub max_event_bytes: usize,
+    /// Largest message (header included) once the connection is bound; `None`: the same as
+    /// `decode.max_message_bytes`.
+    #[serde(default)]
+    pub max_message_bytes_authenticated: Option<usize>,
 }
 
 /// A persona that does not validate.
@@ -986,9 +1523,23 @@ impl LdapPersona {
         Ok(p)
     }
 
-    /// The result spec of `o` (validated to exist).
+    /// The result spec of `o` (validated to exist), or that of its fallback for an optional
+    /// outcome the persona does not list.
     pub fn result(&self, o: Outcome) -> Option<&ResultSpec> {
-        self.results.get(&o)
+        let mut cur = o;
+        // Fallback chains are at most a few steps long; the bound only guards the loop.
+        for _ in 0..8 {
+            if let Some(r) = self.results.get(&cur) {
+                return Some(r);
+            }
+            cur = cur.fallback()?;
+        }
+        None
+    }
+
+    /// Whether the persona gives `o` a result of its own (not through a fallback).
+    pub fn defines(&self, o: Outcome) -> bool {
+        self.results.contains_key(&o)
     }
 
     /// Checks completeness and bounds.
@@ -1001,6 +1552,21 @@ impl LdapPersona {
                 .results
                 .get(&o)
                 .ok_or_else(|| perr("results", format!("missing outcome {o:?}")))?;
+            if !(0..=i64::from(i32::MAX)).contains(&r.code) {
+                return Err(perr("results", format!("{o:?}: code out of range")));
+            }
+            check_template(&r.message).map_err(|e| perr("results", format!("{o:?}: {e}")))?;
+            if r.message.len() > 4096 {
+                return Err(perr("results", format!("{o:?}: message too long")));
+            }
+            for u in r.referral.iter().flatten() {
+                check_template(u).map_err(|e| perr("results", format!("{o:?}: {e}")))?;
+            }
+        }
+        for o in Outcome::OPTIONAL {
+            let Some(r) = self.results.get(&o) else {
+                continue;
+            };
             if !(0..=i64::from(i32::MAX)).contains(&r.code) {
                 return Err(perr("results", format!("{o:?}: code out of range")));
             }
@@ -1030,6 +1596,14 @@ impl LdapPersona {
         if d.max_message_bytes < 64 || d.max_message_bytes > 64 * 1024 * 1024 {
             return Err(perr(
                 "limits.decode.max_message_bytes",
+                "must be 64 B..64 MiB",
+            ));
+        }
+        if let Some(n) = self.limits.max_message_bytes_authenticated
+            && !(64..=64 * 1024 * 1024).contains(&n)
+        {
+            return Err(perr(
+                "limits.max_message_bytes_authenticated",
                 "must be 64 B..64 MiB",
             ));
         }
@@ -1087,14 +1661,120 @@ impl LdapPersona {
             if c.kind == ControlKind::PagedResults && self.paging.is_none() {
                 return Err(perr("paging", "required when paged results are supported"));
             }
+            match &c.kind {
+                ControlKind::PersistentSearch {
+                    ecn_oid,
+                    max_per_connection,
+                } => {
+                    if ecn_oid.as_deref().is_some_and(|o| !is_oid(o)) {
+                        return Err(perr("controls", "bad entry change notification OID"));
+                    }
+                    if *max_per_connection == 0 || *max_per_connection > 64 {
+                        return Err(perr("controls", "max_per_connection must be 1..64"));
+                    }
+                }
+                ControlKind::ContentSync {
+                    state_oid,
+                    done_oid,
+                    info_name,
+                    max_per_connection,
+                    cookie_template,
+                    ..
+                } => {
+                    if !is_oid(state_oid)
+                        || !is_oid(done_oid)
+                        || info_name.as_deref().is_some_and(|o| !is_oid(o))
+                    {
+                        return Err(perr("controls", "bad content sync OID"));
+                    }
+                    if cookie_template.matches("{seq}").count() != 1 || cookie_template.len() > 256
+                    {
+                        return Err(perr(
+                            "controls",
+                            "cookie_template must hold {seq} exactly once (≤256 bytes)",
+                        ));
+                    }
+                    if *max_per_connection == 0 || *max_per_connection > 64 {
+                        return Err(perr("controls", "max_per_connection must be 1..64"));
+                    }
+                }
+                ControlKind::Vlv {
+                    response_oid,
+                    max_window,
+                    ..
+                } => {
+                    if !is_oid(response_oid) {
+                        return Err(perr("controls", format!("bad OID {response_oid:?}")));
+                    }
+                    if *max_window == 0 || *max_window > 100_000 {
+                        return Err(perr("controls", "vlv max_window must be 1..100000"));
+                    }
+                }
+                ControlKind::Declared {
+                    response: Some(r), ..
+                } => {
+                    if !is_oid(&r.oid) {
+                        return Err(perr("controls", format!("bad OID {:?}", r.oid)));
+                    }
+                    if let Some(v) = &r.value {
+                        v.validate().map_err(|e| perr("controls", e))?;
+                    }
+                }
+                _ => {}
+            }
         }
         for e in &self.extended {
             if !is_oid(&e.oid) {
                 return Err(perr("extended", format!("bad OID {:?}", e.oid)));
             }
-            if let ExtendedKind::WhoAmI { template, .. } = &e.kind {
-                check_template(template).map_err(|x| perr("extended", x))?;
+            match &e.kind {
+                ExtendedKind::WhoAmI { template, .. } => {
+                    check_template(template).map_err(|x| perr("extended", x))?;
+                }
+                ExtendedKind::PasswordModify {
+                    generate: Some(g), ..
+                } => {
+                    if g.length == 0 || g.alphabet.is_empty() || g.alphabet.chars().count() > 256 {
+                        return Err(perr(
+                            "extended.generate",
+                            "length must be positive and the alphabet 1..256 characters",
+                        ));
+                    }
+                }
+                ExtendedKind::Static {
+                    value,
+                    intermediates,
+                    ..
+                } => {
+                    if intermediates.len() > 64 {
+                        return Err(perr("extended", "at most 64 intermediate responses"));
+                    }
+                    if let Some(v) = value {
+                        v.validate().map_err(|x| perr("extended", x))?;
+                    }
+                    for i in intermediates {
+                        if i.name.as_deref().is_some_and(|o| !is_oid(o)) {
+                            return Err(perr("extended", "bad intermediate responseName"));
+                        }
+                        if let Some(v) = &i.value {
+                            v.validate().map_err(|x| perr("extended", x))?;
+                        }
+                    }
+                }
+                _ => {}
             }
+        }
+        if let Some(a) = &self.aliases
+            && (a.object_class.is_empty()
+                || a.target_attribute.is_empty()
+                || a.max_hops == 0
+                || a.max_hops > 64
+                || a.max_dereferenced == 0)
+        {
+            return Err(perr(
+                "aliases",
+                "names must be set, max_hops 1..64 and max_dereferenced positive",
+            ));
         }
         if let Some(n) = &self.malformed.notice_name
             && !is_oid(n)
@@ -1124,9 +1804,20 @@ impl LdapPersona {
             }
             let len = match p.cookie {
                 CookieFormat::Random { length } | CookieFormat::Counter { length, .. } => length,
+                CookieFormat::EntryId { length, .. } => {
+                    if length > 8 {
+                        return Err(perr("paging.cookie", "entry_id length must be 1..8"));
+                    }
+                    length
+                }
             };
             if len == 0 || len > 64 {
                 return Err(perr("paging.cookie", "length must be 1..64"));
+            }
+            if let Some(z) = &p.zero_size_cookie
+                && hex::decode(z).map_or(true, |b| b.is_empty() || b.len() > 64)
+            {
+                return Err(perr("paging.zero_size_cookie", "1..64 bytes of hex"));
             }
         }
         // Connection.
@@ -1199,6 +1890,14 @@ impl LdapPersona {
             }
             if c.rate.burst == 0 || c.rate.max_peers == 0 {
                 return Err(perr("cldap.rate", "burst and max_peers must be positive"));
+            }
+            if let Some(d) = &c.directory
+                && (d.max_entries == 0 || d.max_entries > 1000 || !(0..=2).contains(&d.max_scope))
+            {
+                return Err(perr(
+                    "cldap.directory",
+                    "max_entries must be 1..1000 and max_scope 0..2",
+                ));
             }
             for a in &c.ping_attributes {
                 for p in &a.parts {

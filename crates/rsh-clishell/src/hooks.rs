@@ -83,6 +83,10 @@ pub struct FetchRequest {
     pub method: String,
     /// Working directory in the virtual filesystem.
     pub cwd: String,
+    /// What the command sends: a `tftp put` file, `curl -d`/`-T`, `wget --post-*`
+    /// (read from the virtual filesystem, cut at `max_fetch_bytes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Vec<u8>>,
 }
 
 /// What the policy let the attacker see.

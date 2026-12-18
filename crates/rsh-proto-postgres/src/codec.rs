@@ -453,26 +453,38 @@ pub struct FieldDesc {
     /// Column name.
     pub name: String,
     /// OID of the source table, or 0.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub table_oid: u32,
     /// Attribute number in the source table, or 0.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_i16")]
     pub column: i16,
     /// Data type OID.
     pub type_oid: u32,
     /// Data type size (negative: variable width).
     pub type_size: i16,
     /// Type modifier.
-    #[serde(default = "minus_one")]
+    #[serde(default = "minus_one", skip_serializing_if = "is_minus_one")]
     pub type_modifier: i32,
     /// Format code as recorded (0 text, 1 binary). Replaced by the requested format on the
     /// extended path.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_i16")]
     pub format: i16,
 }
 
 fn minus_one() -> i32 {
     -1
+}
+
+fn is_minus_one(v: &i32) -> bool {
+    *v == -1
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_i16(v: &i16) -> bool {
+    *v == 0
 }
 
 /// An output buffer of backend messages.

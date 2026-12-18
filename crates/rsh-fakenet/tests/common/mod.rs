@@ -36,10 +36,12 @@ pub fn base_config() -> FakeNetConfig {
     cfg.listen.tcp = vec![ListenSpec {
         address: LOCALHOST,
         ports: vec![PortRange::single(0)],
+        original_destination: Default::default(),
     }];
     cfg.listen.udp = vec![ListenSpec {
         address: LOCALHOST,
         ports: vec![PortRange::single(0)],
+        original_destination: Default::default(),
     }];
     cfg.dns.sink = SinkAddressing::Fixed {
         v4: vec!["10.66.0.1".parse().unwrap()],

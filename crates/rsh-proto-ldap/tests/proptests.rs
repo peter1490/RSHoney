@@ -223,11 +223,7 @@ proptest! {
 
     #[test]
     fn ldif_never_panics(text in "[a-zA-Z0-9:=,;# \\-\n]{0,300}") {
-        let sd = SchemaDescriptor {
-            default_syntax: Syntax::CaseIgnore,
-            attributes: Vec::new(),
-            matching_rules: Vec::new(),
-        };
+        let sd = SchemaDescriptor::new(Syntax::CaseIgnore);
         let _ = MemDirectory::from_ldif(&sd, &[BASE.to_owned()], &[], &[], &format!("dn: {BASE}\nobjectClass: top\n\n{text}"));
     }
 }

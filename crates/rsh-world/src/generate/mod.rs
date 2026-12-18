@@ -6,12 +6,13 @@
 
 mod cms;
 mod device;
-mod directory;
-mod files;
+pub(crate) mod directory;
+pub(crate) mod evolve;
+pub(crate) mod files;
 pub(crate) mod hosts;
 pub(crate) mod mail;
 mod org;
-mod people;
+pub(crate) mod people;
 pub(crate) mod shell;
 
 use std::collections::BTreeSet;
@@ -64,6 +65,7 @@ pub fn generate_with_report(
     people::people(&mut ctx)?;
     org::partners(&mut ctx)?;
     hosts::hosts(&mut ctx)?;
+    hosts::ipv6(&mut ctx)?;
     people::service_accounts(&mut ctx)?;
     people::groups(&mut ctx)?;
     hosts::certificates(&mut ctx)?;

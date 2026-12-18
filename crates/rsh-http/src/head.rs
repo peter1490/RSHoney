@@ -10,8 +10,104 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::anomaly::{Anomaly, AnomalySink};
-use crate::policy::Limits;
+use crate::policy::{Limits, LineCutoff, VersionSyntax};
 use crate::raw::RawBytes;
+
+/// The version token split into its parts, exactly as received. Every part is a slice of the
+/// token; nothing is normalised, so `HTTP/1.01`, `http/1.1` and `HTTP/1.1` stay distinct.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionToken {
+    /// The bytes before the first `/` (the protocol name), the whole token without one.
+    pub name: RawBytes,
+    /// Whether the token has a `/`.
+    pub has_slash: bool,
+    /// The bytes between the `/` and the first `.` after it.
+    pub major: RawBytes,
+    /// Whether a `.` follows the `/`.
+    pub has_dot: bool,
+    /// The bytes after that `.`.
+    pub minor: RawBytes,
+    /// `major` as a decimal number, when it is 1 to 9 ASCII digits.
+    pub major_value: Option<u32>,
+    /// `minor` as a decimal number, when it is 1 to 9 ASCII digits.
+    pub minor_value: Option<u32>,
+    /// The token is exactly `HTTP/` DIGIT `.` DIGIT.
+    pub canonical: bool,
+    /// Whitespace between the token and the line terminator (empty when none).
+    pub trailing: RawBytes,
+}
+
+impl VersionToken {
+    /// Splits a version token. `trailing` is the whitespace after it on the line.
+    pub fn split(token: &RawBytes, trailing: RawBytes) -> Self {
+        let t = token.as_slice();
+        let bytes = token.bytes();
+        let slash = t.iter().position(|&b| b == b'/');
+        let (name, rest_start) = match slash {
+            Some(s) => (bytes.slice(..s), Some(s.saturating_add(1))),
+            None => (bytes.clone(), None),
+        };
+        let mut out = Self {
+            name: RawBytes(name),
+            has_slash: slash.is_some(),
+            trailing,
+            ..Self::default()
+        };
+        if let Some(rs) = rest_start {
+            let rest = t.get(rs..).unwrap_or_default();
+            match rest.iter().position(|&b| b == b'.') {
+                Some(d) => {
+                    let dot = rs.saturating_add(d);
+                    out.major = RawBytes(bytes.slice(rs.min(t.len())..dot.min(t.len())));
+                    out.has_dot = true;
+                    out.minor = RawBytes(bytes.slice(dot.saturating_add(1).min(t.len())..));
+                }
+                None => out.major = RawBytes(bytes.slice(rs.min(t.len())..)),
+            }
+        }
+        out.major_value = decimal(&out.major);
+        out.minor_value = decimal(&out.minor);
+        out.canonical = parse_version(t).is_some();
+        out
+    }
+
+    /// The version this token stands for under `syntax`, if it parses.
+    pub fn version_under(&self, syntax: &VersionSyntax) -> Option<HttpVersion> {
+        let name_ok = if syntax.case_insensitive_name {
+            self.name.eq_ignore_ascii_case(b"HTTP")
+        } else {
+            self.name == "HTTP"
+        };
+        if !name_ok || !self.has_slash || !self.has_dot {
+            return None;
+        }
+        let number = |digits: &RawBytes, value: Option<u32>| -> Option<u8> {
+            let d = digits.as_slice();
+            if d.is_empty() || d.len() > usize::from(syntax.max_digits.max(1)) {
+                return None;
+            }
+            if d.len() > 1 && d.first() == Some(&b'0') && !syntax.leading_zeros {
+                return None;
+            }
+            u8::try_from(value?).ok()
+        };
+        Some(HttpVersion {
+            major: number(&self.major, self.major_value)?,
+            minor: number(&self.minor, self.minor_value)?,
+        })
+    }
+}
+
+/// 1 to 9 ASCII digits as a number.
+fn decimal(d: &[u8]) -> Option<u32> {
+    if d.is_empty() || d.len() > 9 || !d.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    d.iter().try_fold(0u32, |acc, &b| {
+        acc.checked_mul(10)?
+            .checked_add(u32::from(b.saturating_sub(b'0')))
+    })
+}
 
 /// `HTTP/` major `.` minor, from a well-formed version token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -79,10 +175,14 @@ pub struct RequestHead {
     /// The bytes between the method and the version token (between the first and last
     /// whitespace runs when there are more than three tokens).
     pub target: RawBytes,
-    /// The last token when the request line has at least three.
+    /// The last token when the request line has at least three, exactly as received.
     pub version: Option<RawBytes>,
-    /// `version` when it is well-formed.
+    /// `version` when it parses under the policy's `parse.version` syntax (by default
+    /// `HTTP/` DIGIT `.` DIGIT, case-sensitive).
     pub parsed_version: Option<HttpVersion>,
+    /// `version` split into its parts, raw (present whenever `version` is).
+    #[serde(default)]
+    pub version_token: Option<VersionToken>,
     /// Form of `target`.
     pub target_form: TargetForm,
     /// Header fields in received order.
@@ -153,6 +253,11 @@ impl HeadScanner {
             let end = nl.saturating_add(1);
             let line = buf.get(self.line_start..end).unwrap_or_default();
             let content = strip_terminator(line);
+            let measured = if limits.count_terminator {
+                line.len()
+            } else {
+                content.len()
+            };
             self.pos = end;
             if !self.seen_request_line {
                 if content.is_empty() {
@@ -160,7 +265,7 @@ impl HeadScanner {
                     continue;
                 }
                 self.seen_request_line = true;
-                if line.len() > limits.max_request_line {
+                if measured > limits.max_request_line {
                     return Scan::Limit(Anomaly::RequestLineTooLong {
                         limit: limits.max_request_line,
                     });
@@ -172,7 +277,7 @@ impl HeadScanner {
                 if content.is_empty() {
                     return self.finish(end, false, limits);
                 }
-                if line.len() > limits.max_header_line {
+                if measured > limits.max_header_line {
                     return Scan::Limit(Anomaly::HeaderLineTooLong {
                         line: self.header_lines,
                         limit: limits.max_header_line,
@@ -188,14 +293,14 @@ impl HeadScanner {
             self.line_start = end;
         }
         self.pos = buf.len();
-        let partial = buf.len().saturating_sub(self.line_start);
+        let partial = buf.get(self.line_start..).unwrap_or_default();
         if !self.seen_request_line {
-            if partial > limits.max_request_line {
+            if partial_exceeds(partial, limits.max_request_line, limits) {
                 return Scan::Limit(Anomaly::RequestLineTooLong {
                     limit: limits.max_request_line,
                 });
             }
-        } else if partial > limits.max_header_line {
+        } else if partial_exceeds(partial, limits.max_header_line, limits) {
             return Scan::Limit(Anomaly::HeaderLineTooLong {
                 line: self.header_lines,
                 limit: limits.max_header_line,
@@ -216,6 +321,29 @@ impl HeadScanner {
             })
         } else {
             Scan::Complete { end, http09 }
+        }
+    }
+}
+
+/// Whether a line still arriving (`partial`, no LF yet) is cut off by `limit`.
+fn partial_exceeds(partial: &[u8], limit: usize, limits: &Limits) -> bool {
+    match limits.line_cutoff {
+        LineCutoff::LineEnd => false,
+        LineCutoff::Exceeded => {
+            if limits.count_terminator {
+                partial.len() > limit
+            } else {
+                // A final CR may be the start of the terminator.
+                partial.strip_suffix(b"\r").unwrap_or(partial).len() > limit
+            }
+        }
+        LineCutoff::Certain => {
+            if limits.count_terminator {
+                // The LF still has to come, so the line will be at least one byte longer.
+                partial.len() >= limit
+            } else {
+                partial.strip_suffix(b"\r").unwrap_or(partial).len() > limit
+            }
         }
     }
 }
@@ -331,7 +459,18 @@ fn split_lines(raw: &[u8]) -> Vec<Line> {
 
 /// Parses head bytes. `raw` is the exact head (or, for an incomplete head, every byte
 /// received). `http09` says the scanner ended the head after a two-token request line.
+#[cfg(test)]
 pub(crate) fn parse_head(raw: Bytes, http09: bool, sink: &mut AnomalySink) -> RequestHead {
+    parse_head_with(raw, http09, &VersionSyntax::default(), sink)
+}
+
+/// [`parse_head`] with the policy's version syntax.
+pub(crate) fn parse_head_with(
+    raw: Bytes,
+    http09: bool,
+    syntax: &VersionSyntax,
+    sink: &mut AnomalySink,
+) -> RequestHead {
     let lines = split_lines(&raw);
     let slice = |a: usize, b: usize| RawBytes(raw.slice(a.min(raw.len())..b.min(raw.len())));
 
@@ -371,6 +510,7 @@ pub(crate) fn parse_head(raw: Bytes, http09: bool, sink: &mut AnomalySink) -> Re
         target: RawBytes::new(),
         version: None,
         parsed_version: None,
+        version_token: None,
         target_form: TargetForm::Other,
         headers: Vec::new(),
         terminator: RawBytes::new(),
@@ -382,7 +522,7 @@ pub(crate) fn parse_head(raw: Bytes, http09: bool, sink: &mut AnomalySink) -> Re
         return head;
     };
     head.request_line = slice(rl.start, rl.end);
-    parse_request_line(&raw, rl, &mut head, sink);
+    parse_request_line(&raw, rl, &mut head, syntax, sink);
 
     if http09 && rl.term != Term::None {
         head.complete = true;
@@ -422,7 +562,13 @@ fn check_host(head: &RequestHead, sink: &mut AnomalySink) {
 /// A `(start, end)` byte range.
 type Span = (usize, usize);
 
-fn parse_request_line(raw: &Bytes, rl: &Line, head: &mut RequestHead, sink: &mut AnomalySink) {
+fn parse_request_line(
+    raw: &Bytes,
+    rl: &Line,
+    head: &mut RequestHead,
+    syntax: &VersionSyntax,
+    sink: &mut AnomalySink,
+) {
     let content = raw.get(rl.start..rl.content_end).unwrap_or_default();
     let base = rl.start;
     let at = |i: usize| base.saturating_add(i);
@@ -541,7 +687,14 @@ fn parse_request_line(raw: &Bytes, rl: &Line, head: &mut RequestHead, sink: &mut
         }
         Some((s, e)) => {
             let v = RawBytes(raw.slice(at(s)..at(e)));
-            match parse_version(&v) {
+            let trailing = RawBytes(raw.slice(at(e)..at(content.len())));
+            let token = VersionToken::split(&v, trailing);
+            let parsed = token.version_under(syntax);
+            if parsed.is_some() && !token.canonical {
+                sink.push(Anomaly::NonCanonicalVersion { raw: v.clone() });
+            }
+            head.version_token = Some(token);
+            match parsed {
                 Some(pv) => {
                     head.parsed_version = Some(pv);
                     if pv != HttpVersion::HTTP_10 && pv != HttpVersion::HTTP_11 {
@@ -562,7 +715,7 @@ fn parse_request_line(raw: &Bytes, rl: &Line, head: &mut RequestHead, sink: &mut
 }
 
 /// `HTTP/` DIGIT `.` DIGIT, case-sensitive.
-pub(crate) fn parse_version(v: &[u8]) -> Option<HttpVersion> {
+fn parse_version(v: &[u8]) -> Option<HttpVersion> {
     match v {
         [b'H', b'T', b'T', b'P', b'/', ma, b'.', mi]
             if ma.is_ascii_digit() && mi.is_ascii_digit() =>

@@ -65,12 +65,12 @@ export function usePinFields() {
 
 /**
  * The live feed (`streamSessions`): server-sent events filtered by `q`, reconnected by the
- * stream helper. `null` disconnects.
+ * stream helper and delivered in bounded batches (`onBatch`, back-pressure). `null` disconnects.
  */
 export function useLiveSessions(
   q: string | null,
   handlers: {
-    onEvent: (event: StreamEvent<'streamSessions'>) => void;
+    onBatch: (events: StreamEvent<'streamSessions'>[], skipped: number) => void;
     onLagged?: (dropped: number) => void;
   },
 ) {

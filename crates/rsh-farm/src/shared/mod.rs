@@ -14,6 +14,7 @@ pub mod honeytokens;
 pub mod mail;
 pub mod overlay;
 pub mod pump;
+pub mod scope;
 pub mod sqlcommon;
 pub mod state;
 pub mod text;

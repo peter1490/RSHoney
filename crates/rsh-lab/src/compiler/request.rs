@@ -41,6 +41,18 @@ pub struct ExchangeView {
     pub target_span: Range<usize>,
     /// `false` when the bytes could not be delimited as an HTTP request.
     pub parsed: bool,
+    /// The body is not waiting for more bytes: it arrived completely by its framing, or its
+    /// framing broke (the engine answers either way). `false`: the client's bytes ended inside
+    /// the body, so the engine never delivers the request. `true` for unparseable bytes.
+    pub body_complete: bool,
+}
+
+impl ExchangeView {
+    /// Whether the engine delivered these bytes as unparseable because a head size limit was
+    /// broken.
+    pub fn is_limit(&self) -> bool {
+        !self.parsed && self.view.anomalies.iter().any(|a| a == "limit")
+    }
 }
 
 /// Bytes after the last complete request.
@@ -134,6 +146,50 @@ pub fn view_of_head(head: &RequestHead, anomalies: &[Anomaly]) -> HttpRequestVie
     }
 }
 
+/// Anomalies the engine finds only while reading a body or after it: absent from the view of
+/// its `before_body` call.
+const BODY_PHASE: [&str; 14] = [
+    "body-too-large",
+    "trailers-too-large",
+    "bad-chunk-size",
+    "chunk-size-overflow",
+    "chunk-line-too-long",
+    "chunk-size-whitespace",
+    "chunk-extension",
+    "chunk-missing-crlf",
+    "chunk-bare-lf",
+    "incomplete-at-timeout",
+    "incomplete-at-eof",
+    "client-half-closed",
+    "pipelined-data",
+    "trailing-garbage",
+];
+
+/// The view of a complete request as the engine's `before_body` call shows it: the head and
+/// its framing anomalies, no body (see [`view_of_head`]).
+pub fn head_view(v: &HttpRequestView) -> HttpRequestView {
+    let mut h = v.clone();
+    h.body = Bytes::new();
+    h.body_length = 0;
+    h.anomalies.retain(|a| !BODY_PHASE.contains(&a.as_str()));
+    h
+}
+
+/// Whether the engine asks the handler for an answer on the head (`before_body`): the head
+/// announces a body (`Transfer-Encoding`, or a `Content-Length` other than 0) or carries
+/// `Expect`.
+pub fn asks_before_body(v: &HttpRequestView) -> bool {
+    v.headers.iter().any(|(n, val)| {
+        n.eq_ignore_ascii_case(b"transfer-encoding")
+            || n.eq_ignore_ascii_case(b"expect")
+            || (n.eq_ignore_ascii_case(b"content-length")
+                && std::str::from_utf8(val)
+                    .ok()
+                    .and_then(|t| t.trim().parse::<u64>().ok())
+                    .is_none_or(|l| l > 0))
+    })
+}
+
 /// First two whitespace-delimited tokens of the first line (bounded).
 fn tokens(raw: &[u8]) -> (Range<usize>, Range<usize>) {
     let line_end = raw
@@ -177,6 +233,23 @@ pub fn view_of_unparseable(u: &Unparseable) -> HttpRequestView {
         body_length: 0,
         anomalies,
     }
+}
+
+/// Anomalies after which the engine stops reading a body and answers the request.
+const BODY_BREAKS: [&str; 6] = [
+    "body-too-large",
+    "trailers-too-large",
+    "bad-chunk-size",
+    "chunk-size-overflow",
+    "chunk-line-too-long",
+    "chunk-missing-crlf",
+];
+
+/// Whether the request's body framing broke (rather than the input ending inside it).
+fn body_broken(r: &Request) -> bool {
+    r.anomalies
+        .iter()
+        .any(|a| BODY_BREAKS.contains(&anomaly_name(a).as_str()))
 }
 
 /// View of an exchange delivered by the engine.
@@ -225,6 +298,58 @@ pub fn bodiless_in_step(r: &RunView, step: usize) -> Vec<usize> {
 /// are the ends of send bursts ([`send_bounds`]); each request is parsed with only the bytes
 /// up to the end of the burst it ends in, so stream-context anomalies (`pipelined-data`) are
 /// the ones the engine reports live. Empty `bounds`: all bytes arrive at once.
+/// The exchange the engine hands to the handler for an incomplete head when the client
+/// half-closed after it and the policy delegates (`eof.incomplete_head: delegate`): unparseable,
+/// cause end of stream. `None` when the tail is not an incomplete head or the engine closes.
+pub fn eof_exchange(
+    tx: &[u8],
+    tail: &Tail,
+    index: usize,
+    policy: &ConnPolicy,
+) -> Option<ExchangeView> {
+    if !tail.incomplete || policy.eof.incomplete_head != rsh_http::OnEof::Delegate {
+        return None;
+    }
+    let raw = bytes::Bytes::copy_from_slice(tx.get(tail.tx.clone())?);
+    let phase = rsh_http::Phase::Head;
+    let u = Unparseable {
+        raw: rsh_http::RawBytes(raw.clone()),
+        cause: UnparseableCause::Eof { phase },
+        anomalies: vec![Anomaly::IncompleteAtEof { phase }],
+        partial: None,
+        first_byte_us: None,
+    };
+    let (m, t) = tokens(&raw);
+    let pos = tail.tx.start;
+    Some(ExchangeView {
+        index,
+        tx: tail.tx.clone(),
+        view: view_of_unparseable(&u),
+        method_span: pos + m.start..pos + m.end,
+        target_span: pos + t.start..pos + t.end,
+        parsed: false,
+        body_complete: true,
+    })
+}
+
+/// [`split_exchanges`] of a run's client bytes, plus the exchange the engine delegates for an
+/// incomplete head the client half-closed after (format-2 `shutdown`), when the policy says so.
+pub fn split_run(
+    tx: &[u8],
+    run: &ProbeRun,
+    policy: &ConnPolicy,
+) -> (Vec<ExchangeView>, Option<Tail>) {
+    let (mut ex, tail) = split_exchanges(tx, &send_bounds(run), policy);
+    if run.steps.iter().any(|s| s.kind == "shutdown")
+        && let Some(t) = &tail
+        && let Some(e) = eof_exchange(tx, t, ex.len(), policy)
+    {
+        ex.push(e);
+        return (ex, None);
+    }
+    (ex, tail)
+}
+
 pub fn split_exchanges(
     tx: &[u8],
     bounds: &[usize],
@@ -278,6 +403,7 @@ pub fn split_exchanges(
                     method_span: m_start..m_end,
                     target_span: t_start..t_end,
                     parsed: true,
+                    body_complete: request.body.complete || body_broken(&request),
                 });
                 pos += consumed;
             }
@@ -291,6 +417,7 @@ pub fn split_exchanges(
                     method_span: pos + m.start..pos + m.end,
                     target_span: pos + t.start..pos + t.end,
                     parsed: false,
+                    body_complete: true,
                 });
                 return (out, None);
             }

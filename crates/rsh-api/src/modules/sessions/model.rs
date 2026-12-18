@@ -102,6 +102,92 @@ pub struct SessionRecord {
 /// Why a session store call failed.
 pub type SessionStoreError = StoreError;
 
+/// A protected credential record of a session, as the credentials stage stored it (rsh-store's
+/// `credential_records`): capture context, the user name as received and the shape of the
+/// secret. No clear secret and no sealed material are ever in it; the reveal path is in the
+/// credentials module.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CredentialRecordView {
+    /// rsh-credintel record identifier (`cred_…`).
+    pub record_id: String,
+    /// Capture time.
+    pub observed_at: Timestamp,
+    /// Engine protocol (`ssh`, `http`…).
+    pub service: String,
+    /// Mechanism (`password`, `ntlm`, `basic`…).
+    pub mechanism: String,
+    /// User name as received (attacker-supplied text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Domain, realm or database as received (attacker-supplied text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_domain: Option<String>,
+    /// Client-declared workstation (attacker-supplied text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstation: Option<String>,
+    /// Kind of secret (`none`, `plaintext`, `challenge_response`, `hash`, `public_key`).
+    pub secret_kind: String,
+    /// Scheme of a challenge–response or hash, algorithm of a public key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_scheme: Option<String>,
+    /// Keyed hash of the full secret, `<key id>:<hex>` (grouping and equality only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_hash: Option<String>,
+    /// SHA-256 fingerprint of an offered public key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_fingerprint: Option<String>,
+    /// Length of the secret as received, bytes.
+    pub secret_len: u64,
+    /// Whether sealed material includes an offline-cracking line.
+    pub crackable: bool,
+    /// Whether a sealed copy of the secret exists (revealed only through the credentials module).
+    pub sealed: bool,
+}
+
+/// An enrichment result for the session's source that completed after its events were
+/// processed (rsh-store's `enrichment_updates`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EnrichmentUpdateView {
+    /// When the enrichment completed.
+    pub enriched_at: Timestamp,
+    /// Source address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<IpAddr>,
+    /// Fields that differ from the context the events were processed with.
+    #[serde(default)]
+    pub changed: Vec<String>,
+    /// Autonomous system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<u32>,
+    /// Its organisation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_org: Option<String>,
+    /// Country (ISO 3166 alpha-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    /// Reverse DNS name (data from the network, not checked by the API).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverse_dns: Option<String>,
+    /// Whether the name resolves back to the address.
+    pub reverse_dns_confirmed: bool,
+    /// Network classes (`hosting`, `tor`, `research_scanner`…).
+    #[serde(default)]
+    pub classes: Vec<String>,
+    /// Whether the address is on an allow-list.
+    pub allow_listed: bool,
+}
+
+/// What the pipeline recorded about a session beside its events.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionIntake {
+    /// Protected credential records, oldest first.
+    #[serde(default)]
+    pub credential_records: Vec<CredentialRecordView>,
+    /// Late enrichment updates, oldest first.
+    #[serde(default)]
+    pub enrichment_updates: Vec<EnrichmentUpdateView>,
+}
+
 /// Read side of the events store.
 pub trait SessionStore: Send + Sync + 'static {
     /// Sessions matching `query` (fields of [`session_fields`]).
@@ -115,6 +201,16 @@ pub trait SessionStore: Send + Sync + 'static {
         id: SessionId,
         max_transactions: usize,
     ) -> BoxFuture<'a, Result<Option<(SessionRecord, bool)>, StoreError>>;
+    /// The protected credential records and late enrichment of a session, at most `max` of
+    /// each (stores that keep none answer empty).
+    fn intake<'a>(
+        &'a self,
+        id: SessionId,
+        max: usize,
+    ) -> BoxFuture<'a, Result<SessionIntake, StoreError>> {
+        let _ = (id, max);
+        Box::pin(async { Ok(SessionIntake::default()) })
+    }
 }
 
 /// In-memory [`SessionStore`] (tests, development), bounded.

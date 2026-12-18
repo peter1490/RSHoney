@@ -13,6 +13,8 @@ pub(crate) enum Kx {
     /// TLS 1.3: key exchange is negotiated separately.
     Tls13,
     Ecdhe,
+    /// Finite-field ephemeral Diffie–Hellman (needs the persona's `dhe` section).
+    Dhe,
     /// Static RSA key transport.
     Rsa,
 }
@@ -175,6 +177,15 @@ static SUITES: &[SuiteInfo] = &[
     suite!(0xc028, Ecdhe, Rsa, Aes256Cbc, Sha384, Sha384, V12, V12),
     suite!(0xc008, Ecdhe, Ecdsa, TripleDesCbc, Sha1, Sha256, V10, V12),
     suite!(0xc012, Ecdhe, Rsa, TripleDesCbc, Sha1, Sha256, V10, V12),
+    // DHE-RSA (finite-field; negotiable only when the persona has a `dhe` section)
+    suite!(0x009e, Dhe, Rsa, Aes128Gcm, Aead, Sha256, V12, V12),
+    suite!(0x009f, Dhe, Rsa, Aes256Gcm, Aead, Sha384, V12, V12),
+    suite!(0xccaa, Dhe, Rsa, Chacha20Poly1305, Aead, Sha256, V12, V12),
+    suite!(0x0033, Dhe, Rsa, Aes128Cbc, Sha1, Sha256, V10, V12),
+    suite!(0x0039, Dhe, Rsa, Aes256Cbc, Sha1, Sha256, V10, V12),
+    suite!(0x0067, Dhe, Rsa, Aes128Cbc, Sha256, Sha256, V12, V12),
+    suite!(0x006b, Dhe, Rsa, Aes256Cbc, Sha256, Sha256, V12, V12),
+    suite!(0x0016, Dhe, Rsa, TripleDesCbc, Sha1, Sha256, V10, V12),
     // Static RSA
     suite!(0x009c, Rsa, Rsa, Aes128Gcm, Aead, Sha256, V12, V12),
     suite!(0x009d, Rsa, Rsa, Aes256Gcm, Aead, Sha384, V12, V12),

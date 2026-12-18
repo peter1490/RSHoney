@@ -2,8 +2,9 @@
 
 These services connect the SSH engine (`rsh-proto-ssh`) and the Telnet engine (`rsh-proto-telnet`)
 to the farm node. A decoy with an `ssh` or `telnet` surface serves real sessions: the client logs in
-against the persona's honey accounts, gets a Unix-like shell or a network-OS CLI (`rsh-clishell`)
-over a per-actor filesystem (`rsh-vfs`), and every step is reported as a typed `rsh_core` event.
+against the persona's honey accounts, gets a Unix-like shell, a Windows `cmd.exe` or a network-OS CLI
+(`rsh-clishell`) over a per-actor filesystem (`rsh-vfs`), and every step is reported as a typed
+`rsh_core` event.
 
 The code that both services share lives here, in `services/ssh/`. `services/telnet/` imports it.
 
@@ -43,8 +44,14 @@ or wrong. `warnings()` (shown by `--check`) lists problems that do not stop the 
 - `host_keys` set on a Telnet descriptor;
 - Telnet line input mode with a dialect that shows no prompt without a terminal;
 - settings that the chosen engine ignores (shell settings with `cli`, `config` with `shell`,
-  `filesystem` with `cli`, `cli` without a configuration model);
+  `filesystem` with `cli`, `cli` without a configuration model, `uid`/`gid` with `shell`,
+  `umask`/`fallback_login`/`config` with `cmd`);
+- a `filesystem.config.actor_quota` with `world_mode: private` (it applies to shared worlds);
 - `download_outcome: fetched`, which answers every download with the same body.
+
+With `engine: cmd`, a missing or invalid `cmd-dialect/<name>` document, a missing `filesystem`
+section, a missing `command_line.cwd` or a `cwd` that is not on one of the dialect's drives stops
+the build (the decoy version is refused with the message). There is no built-in `cmd` dialect.
 
 ## Descriptors
 
@@ -58,22 +65,27 @@ host_keys:                      # SSH only, one entry per key type
   - { type: ssh-rsa, bits: 2048 }         # bits required for a generated RSA key
   - { type: ecdsa-sha2-nistp256, openssh: <name> }   # supplied: ssh-hostkey/<name>
 command_line:
-  engine: shell | cli
-  dialect: <name>               # shell-dialect/<name> or cli-dialect/<name>
+  engine: shell | cli | cmd
+  dialect: <name>               # shell-dialect/<name>, cli-dialect/<name> or cmd-dialect/<name>
   download_outcome: { outcome: connection_refused }  # rsh-clishell FetchOutcome; nothing is fetched
   facts: { ... }                # merged over the persona's runtime facts (the descriptor wins)
   limits: { ... }               # rsh-clishell Limits (its defaults when absent)
   umask: "0022"                 # shell
   cwd: /root                    # shell; the login's home when absent
+                                # cmd: required, Windows form ('C:\Users\admin'), on a dialect drive
   logins: { admin: root }       # shell: typed user name -> virtual login in /etc/passwd
+                                # cmd: typed user name -> account the session runs as
   fallback_login: root          # shell: login used when the typed name has no passwd entry
+  uid: 0                        # cmd: owner of the files the session creates (default none = 0)
+  gid: 0                        # cmd: group of those files (default none = 0)
   config: <name>                # cli: cli-config/<name>
   persist_config: false         # cli: keep each actor's configuration across sessions
   honeytokens: { <placement>: <kind> }   # values derived by the node's honeytoken key
-filesystem:                     # required by the shell engine
+filesystem:                     # required by the shell and cmd engines
   manifest: <name>              # vfs-manifest/<name> (rsh-vfs Manifest, unix flavour)
   special: <name>               # shell-fs/<name> (rsh-clishell FsSpec: devices, FIFOs; never saved)
-  config: { ... }               # rsh_vfs::VfsConfig (fs_id, world_mode, quota, ttl, new_entries, limits)
+  config: { ... }               # rsh_vfs::VfsConfig (fs_id, world_mode, quota, actor_quota, ttl,
+                                # new_entries, limits); actor_quota bounds each actor of a shared world
   providers: { <name>: <template> }      # content providers named by the manifest
   load: { max_nodes: 4096, max_bytes: 4194304, max_snapshot_bytes: 33554432 }
   keep_secs: 604800             # expiry of a saved world in the state store; none = no expiry
@@ -89,8 +101,10 @@ cancel_grace_ms: 2000           # time a cancelled session gets to save the acto
 ```
 
 Catalogue kinds: `ssh-persona`, `telnet-persona`, `ssh-hostkey`, `shell-dialect`, `cli-dialect`,
-`cli-config`, `vfs-manifest`, `shell-fs`. The shell's facts are the persona's runtime fact tree
-without `accounts`, plus `hostname` from `host.hostname`, merged with `command_line.facts`.
+`cmd-dialect`, `cli-config`, `vfs-manifest`, `shell-fs`. The shell's (and cmd's) facts are the
+persona's runtime fact tree without `accounts`, plus `hostname` from `host.hostname`, merged with
+`command_line.facts`. A `cmd-dialect` document is a file the catalogue maps
+(`catalog.descriptors.cmd-dialect.<name>: <path>` or `descriptors_dir/cmd-dialect/<name>.yaml`).
 
 Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
 
@@ -99,8 +113,20 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
 - **Login.** Both engines check credentials through `ctx.auth` (the persona's honey accounts). Every
   attempt becomes a `rshoney.credential` event, accepted or rejected, with `honey_account` set. A
   `DOMAIN\user` principal is reduced to `user`.
+- **Windows `cmd`.** With `engine: cmd`, the session is `rsh_clishell::ShellSession::cmd` over the
+  same per-actor world copy as the shell (its drives are directories of the unix-flavour world, as
+  the dialect maps them), with the shell's facts, the mapped login as the account, `cwd`, `uid` and
+  `gid`. Files it writes are captured as for the shell. SFTP and SCP are not served over it.
+- **Hard links.** The world copy forwards `ln` (without `-s`) to the in-memory tree when that tree
+  can link (`ShellFs::supports_links`); world files with several names load as links of the copy,
+  and the save recreates the copy's link groups with `Vfs::link` (a link broken in the session is
+  broken in the world, as a separate file).
 - **Sessions.** An SSH `shell` or `exec` request, or a Telnet login, runs an `rsh_clishell` session.
-  SSH subsystems (SFTP) are refused. A Telnet terminal is a pty only in the engine's raw input mode.
+  SFTP and SCP are served (when the SSH persona has `sftp`/`scp`) over the actor's shell world by
+  `files::ActorFiles`: permissions from the world's `/etc/passwd` and `/etc/group`, uploads stored
+  in the recording and kept in the world. Forwarding follows the descriptor's `forwarding` section
+  (`forward::ConnForward`): persona, refuse, discard, close or the decoy's twin service, never the
+  requested host. A Telnet terminal is a pty only in the engine's raw input mode.
   Window changes are passed on. Exit codes are clamped to 0..=255. A command line that fails
   internally gives exit status 1 and a `command_line_unavailable` anomaly. A cancelled run gives no
   exit status.
@@ -150,12 +176,20 @@ from a reference device.
 ## Known gaps
 
 - No twin hand-over. `ctx.twin` relays HTTP requests and has no way to hand over a stream session.
-- SSH subsystems (SFTP) are refused. SCP works only if the dialect implements `scp`.
+- SFTP `statvfs` and hard links are not supported (the engine's defaults answer). Uploads of
+  unknown users are refused. SFTP over a world without a filesystem is refused (build warning).
 - rsh-core has no Telnet section. The negotiation fingerprint is sent as `Payload::Line` with verb
   `negotiation` and a `client_fingerprint` extra.
 - The state store cannot list keys, so `OverlayStore::list` returns nothing. Superseded chunks are
   overwritten with a 1-second TTL instead of being deleted.
 - A rename is saved as a delete followed by a create. Inode numbers are not kept across sessions.
+- Hard links in the shell need rsh-clishell's `MemFs` to implement `ShellFs::link` and
+  `supports_links`; today it keeps the trait defaults (no links), so `ln` without `-s` stays a miss
+  and linked world files load and save as separate files. The farm side (forwarding, link-aware load
+  and save) is in place. A broken link group is saved by rewriting its names as separate files.
+- The `cmd` engine reports POSIX paths of the world copy (`/c/...`) in its file events, and no `cmd`
+  dialect exists in the repository other than rsh-clishell's illustrative test fixture, which the
+  farm never loads.
 - A command event is emitted when the command completes, not when it starts.
 - Credential events carry the secret in clear, as rsh-core and the HTTP service do.
 - `rsh-world` is not used at runtime. Facts come from the persona fact tree and the descriptor.

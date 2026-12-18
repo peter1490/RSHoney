@@ -1,0 +1,1570 @@
+# Scenarios driven against the postgres-18.7 reference and against the engine with the
+# captured persona (tests/scenario/mod.rs, examples/lab_probe.rs). Queries of the *-psql
+# scenarios are the ones psql 18.7 (same image) prints with -E for \l, \dt, \du, \d and
+# \d shipments. Credentials are the lab's fictional ones (lab/refs/postgres-18.7/README.md).
+format: rsh-pg-scenarios/1
+scenarios:
+  - id: ssl-request
+    description: "SSLRequest answer"
+    steps:
+      - ssl_request
+      - recv: { until: idle, idle_ms: 1000, timeout_ms: 3000, raw: true }
+  - id: gssenc-request
+    description: "GSSENCRequest answer"
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 1000, timeout_ms: 3000, raw: true }
+  - id: ssl-gssenc-ssl
+    description: "SSLRequest, GSSENCRequest, then SSLRequest again"
+    steps:
+      - ssl_request
+      - recv: { until: idle, idle_ms: 1000, timeout_ms: 3000, raw: true }
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 1000, timeout_ms: 3000, raw: true }
+      - ssl_request
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 5000, raw: true }
+  - id: gssenc-gssenc
+    description: "GSSENCRequest twice"
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 1000, timeout_ms: 3000, raw: true }
+      - gssenc_request
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 5000, raw: true }
+  - id: ssl-then-login
+    description: "SSLRequest refused, then a full SCRAM login in clear"
+    steps:
+      - ssl_request
+      - recv: { until: idle, idle_ms: 1000, timeout_ms: 3000, raw: true }
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: gssenc-then-login
+    description: "GSSENCRequest refused, then a full SCRAM login in clear"
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 1000, timeout_ms: 3000, raw: true }
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: login-postgres
+    description: "Superuser SCRAM login: SASL, server-first, server-final, ParameterStatus, BackendKeyData"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: login-reporting
+    description: "Ordinary role SCRAM login"
+    steps:
+      - login: { user: "reporting", database: "northwind", password: "reporting-2026" }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: login-default-db
+    description: "Startup without database (defaults to the user name)"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: login-proto-3-2
+    description: "Protocol 3.2 login (BackendKeyData key length)"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026", version: [3, 2] }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: login-proto-3-9
+    description: "Protocol 3.9 login (NegotiateProtocolVersion)"
+    steps:
+      - startup: { version: [3, 9], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: login-pq-option
+    description: "Unknown _pq_ option (NegotiateProtocolVersion)"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["_pq_.rshlab", "1"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: login-unknown-param
+    description: "Unknown startup parameter, correct password"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["rshlab_param", "1"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+  - id: login-options-guc
+    description: "options -c search_path=\u2026 in the startup packet"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["options", "-c search_path=nwt"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW search_path"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: login-guc-param
+    description: "A run-time parameter as a startup option (DateStyle)"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["DateStyle", "German"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: login-readonly-param
+    description: "A read-only parameter as a startup option (server_version)"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["server_version", "1"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+  - id: wrong-password-postgres
+    description: "Wrong SCRAM proof for the superuser"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01", wrong_proof: true }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: wrong-password-reporting
+    description: "Wrong SCRAM proof for the ordinary role"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "reporting"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "reporting-2026", nonce: "rshlabprobeclientnonce01", wrong_proof: true }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: unknown-role
+    description: "Unknown role (mock SCRAM exchange)"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "rshlab_scanner"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "anything", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: unknown-role-long
+    description: "Unknown role of 100 characters"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "anything", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: unknown-db-right-password
+    description: "Unknown database, correct password"
+    steps:
+      - login: { user: "postgres", database: "rshlab_nodb", password: "LabPg-2026" }
+  - id: unknown-db-wrong-password
+    description: "Unknown database, wrong password"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "rshlab_nodb"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01", wrong_proof: true }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: replication-database
+    description: "replication=database (no pg_hba entry from the network)"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["replication", "database"]] }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: replication-true
+    description: "replication=true"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["replication", "true"]] }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: cancel-request
+    description: "CancelRequest with an unknown key"
+    steps:
+      - send_hex: "0000001004d2162e0000000100000002"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 5000, raw: true }
+  - id: cancel-request-3-2
+    description: "CancelRequest with a 32-byte key"
+    steps:
+      - send_hex: "0000002c04d2162e000000010000000000000000000000000000000000000000000000000000000000000000"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 5000, raw: true }
+  - id: password-instead-of-sasl
+    description: "PasswordMessage where SASLInitialResponse is expected"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - password: "wrong"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: sasl-plain
+    description: "SASLInitialResponse with mechanism PLAIN"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - send_hex: "7000000016504c41494e00000000080061006263646566"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: sasl-plus-plain
+    description: "SCRAM-SHA-256-PLUS on a clear connection"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01", mechanism: "SCRAM-SHA-256-PLUS", gs2: "p=tls-server-end-point,," }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: sasl-cbind-y
+    description: "gs2 y (client supports binding, server offers none)"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01", gs2: "y,," }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: sasl-cbind-p
+    description: "gs2 p= with SCRAM-SHA-256"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01", gs2: "p=tls-server-end-point,," }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: sasl-authzid
+    description: "gs2 with an authorization identity"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01", gs2: "n,a=postgres," }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: sasl-wrong-nonce
+    description: "SCRAM client-final with a wrong nonce"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - send_hex: "7000000039534352414d2d5348412d32353600000000236e2c2c6e3d2c723d7273686c6162636c69656e746e6f6e636530303030303030303030"
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - send_hex: "700000005c633d626977732c723d7273686c6162636c69656e746e6f6e63653030303030303030303077726f6e672c703d414141414141414141414141414141414141414141414141414141414141414141414141414141414141413d"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: query-before-auth
+    description: "Simple query before authentication"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT version();"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: terminate-before-auth
+    description: "Terminate right after the authentication request"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 5000, raw: true }
+  - id: startup-proto-2
+    description: "Protocol 2.0 startup"
+    steps:
+      - startup: { version: [2, 0], params: [["user", "postgres"]] }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 5000, raw: true }
+  - id: startup-proto-4
+    description: "Protocol 4.0 startup"
+    steps:
+      - startup: { version: [4, 0], params: [["user", "postgres"]] }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 5000, raw: true }
+  - id: startup-proto-3-1
+    description: "Protocol 3.1 startup"
+    steps:
+      - startup: { version: [3, 1], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: startup-no-user
+    description: "Startup without user"
+    steps:
+      - startup: { version: [3, 0], params: [["database", "postgres"]] }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: startup-empty-user
+    description: "Startup with an empty user"
+    steps:
+      - startup: { version: [3, 0], params: [["user", ""], ["database", "postgres"]] }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: postgres-basics
+    description: "Identification queries as postgres"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SELECT version()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "select version();"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT current_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT current_database()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT user, session_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: ""
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: ";"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: postgres-show
+    description: "SHOW of common settings as postgres"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SHOW server_version"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW server_version_num"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW data_directory"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW config_file"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW hba_file"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW port"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW listen_addresses"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW ssl"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW password_encryption"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW max_connections"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW shared_preload_libraries"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_connections"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW server_encoding"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW TimeZone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW TIME ZONE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW DateStyle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "show datestyle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW search_path"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW is_superuser"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW unix_socket_directories"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW rshlab_nosuch"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW ALL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: postgres-psql
+    description: "Catalogue queries psql 18.7 sends for \\l, \\dt, \\du, \\d and \\d shipments, as postgres"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SELECT\n  d.datname as \"Name\",\n  pg_catalog.pg_get_userbyid(d.datdba) as \"Owner\",\n  pg_catalog.pg_encoding_to_char(d.encoding) as \"Encoding\",\n  CASE d.datlocprovider WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS \"Locale Provider\",\n  d.datcollate as \"Collate\",\n  d.datctype as \"Ctype\",\n  d.datlocale as \"Locale\",\n  d.daticurules as \"ICU Rules\",\n  CASE WHEN pg_catalog.array_length(d.datacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(d.datacl, E'\\n') END AS \"Access privileges\"\nFROM pg_catalog.pg_database d\nORDER BY 1;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT n.nspname as \"Schema\",\n  c.relname as \"Name\",\n  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\"\nFROM pg_catalog.pg_class c\n     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam\nWHERE c.relkind IN ('r','p','')\n      AND n.nspname <> 'pg_catalog'\n      AND n.nspname !~ '^pg_toast'\n      AND n.nspname <> 'information_schema'\n  AND pg_catalog.pg_table_is_visible(c.oid)\nORDER BY 1,2;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT r.rolname, r.rolsuper, r.rolinherit,\n  r.rolcreaterole, r.rolcreatedb, r.rolcanlogin,\n  r.rolconnlimit, r.rolvaliduntil\n, r.rolreplication\n, r.rolbypassrls\nFROM pg_catalog.pg_roles r\nWHERE r.rolname !~ '^pg_'\nORDER BY 1;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT n.nspname as \"Schema\",\n  c.relname as \"Name\",\n  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\"\nFROM pg_catalog.pg_class c\n     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam\nWHERE c.relkind IN ('r','p','v','m','S','f','')\n      AND n.nspname <> 'pg_catalog'\n      AND n.nspname !~ '^pg_toast'\n      AND n.nspname <> 'information_schema'\n  AND pg_catalog.pg_table_is_visible(c.oid)\nORDER BY 1,2;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT c.oid,\n  n.nspname,\n  c.relname\nFROM pg_catalog.pg_class c\n     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\nWHERE c.relname OPERATOR(pg_catalog.~) '^(shipments)$' COLLATE pg_catalog.default\n  AND pg_catalog.pg_table_is_visible(c.oid)\nORDER BY 2, 3;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname\nFROM pg_catalog.pg_class c\n LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\nLEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\nWHERE c.oid = '16387';"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT a.attname,\n  pg_catalog.format_type(a.atttypid, a.atttypmod),\n  (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)\n   FROM pg_catalog.pg_attrdef d\n   WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),\n  a.attnotnull,\n  (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t\n   WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,\n  a.attidentity,\n  a.attgenerated\nFROM pg_catalog.pg_attribute a\nWHERE a.attrelid = '16387' AND a.attnum > 0 AND NOT a.attisdropped\nORDER BY a.attnum;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),\n  pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, i.indisreplident, c2.reltablespace, con.conperiod\nFROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i\n  LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x'))\nWHERE c.oid = '16387' AND c.oid = i.indrelid AND i.indexrelid = c2.oid\nORDER BY i.indisprimary DESC, c2.relname;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT true as sametable, conname,\n  pg_catalog.pg_get_constraintdef(r.oid, true) as condef,\n  conrelid::pg_catalog.regclass AS ontable\nFROM pg_catalog.pg_constraint r\nWHERE r.conrelid = '16387' AND r.contype = 'f'\n     AND conparentid = 0\nORDER BY conname"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT conname, conrelid::pg_catalog.regclass AS ontable,\n       pg_catalog.pg_get_constraintdef(oid, true) AS condef\n  FROM pg_catalog.pg_constraint c\n WHERE confrelid IN (SELECT pg_catalog.pg_partition_ancestors('16387')\n                     UNION ALL VALUES ('16387'::pg_catalog.regclass))\n       AND contype = 'f' AND conparentid = 0\nORDER BY conname;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pol.polname, pol.polpermissive,\n  CASE WHEN pol.polroles = '{0}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,\n  pg_catalog.pg_get_expr(pol.polqual, pol.polrelid),\n  pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid),\n  CASE pol.polcmd\n    WHEN 'r' THEN 'SELECT'\n    WHEN 'a' THEN 'INSERT'\n    WHEN 'w' THEN 'UPDATE'\n    WHEN 'd' THEN 'DELETE'\n    END AS cmd\nFROM pg_catalog.pg_policy pol\nWHERE pol.polrelid = '16387' ORDER BY 1;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT oid, stxrelid::pg_catalog.regclass, stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname,\npg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns,\n  'd' = any(stxkind) AS ndist_enabled,\n  'f' = any(stxkind) AS deps_enabled,\n  'm' = any(stxkind) AS mcv_enabled,\nstxstattarget\nFROM pg_catalog.pg_statistic_ext\nWHERE stxrelid = '16387'\nORDER BY nsp, stxname;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pubname\n     , NULL\n     , NULL\nFROM pg_catalog.pg_publication p\n     JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid\n     JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid\nWHERE pc.oid ='16387' and pg_catalog.pg_relation_is_publishable('16387')\nUNION\nSELECT pubname\n     , pg_get_expr(pr.prqual, c.oid)\n     , (CASE WHEN pr.prattrs IS NOT NULL THEN\n         (SELECT string_agg(attname, ', ')\n           FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,\n                pg_catalog.pg_attribute\n          WHERE attrelid = pr.prrelid AND attnum = prattrs[s])\n        ELSE NULL END) FROM pg_catalog.pg_publication p\n     JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid\n     JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid\nWHERE pr.prrelid = '16387'\nUNION\nSELECT pubname\n     , NULL\n     , NULL\nFROM pg_catalog.pg_publication p\nWHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('16387')\nORDER BY 1;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT c.oid::pg_catalog.regclass\nFROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\nWHERE c.oid = i.inhparent AND i.inhrelid = '16387'\n  AND c.relkind != 'p' AND c.relkind != 'I'\nORDER BY inhseqno;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\nFROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\nWHERE c.oid = i.inhrelid AND i.inhparent = '16387'\nORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: postgres-attack
+    description: "Post-login attacker statements as postgres"
+    masks:
+      - { tag: "T", regex: "cmd_output\\\\x00((?:\\\\x[0-9a-f]{2}|\\\\\\\\|[^\\\\]){4})", observed: "\\x00\\x00@\\x14" }
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "CREATE TABLE cmd_exec(cmd_output text)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY cmd_exec FROM PROGRAM 'id'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM cmd_exec"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP TABLE cmd_exec"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY shipments FROM PROGRAM 'id'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY (SELECT 1) TO PROGRAM 'id'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION plpython3u"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION dblink"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP EXTENSION dblink"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/etc/passwd', 424242)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_export(424242, '/tmp/rshlab-lo-export')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_unlink(424242)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_export(424243, '/tmp/rshlab-lo-export')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/passwd')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/shadow')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE FUNCTION sys(cstring) RETURNS int AS '/lib/libc.so.6', 'system' LANGUAGE C STRICT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER USER postgres WITH PASSWORD 'LabPg-2026'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: postgres-errors
+    description: "Errors and transaction recovery as postgres"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SELEC 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1/0"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM secrets"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM secrets"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path TO nwt"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW search_path"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET search_path"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET rshlab.custom TO 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET rshlab_nosuch TO 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET server_version TO 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET port TO 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: postgres-extended
+    description: "Extended query protocol as postgres"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - parse: { query: "SELECT $1::int + 1 AS n" }
+      - describe: { kind: S }
+      - bind: { params: ["41"] }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { name: s1, query: "SELECT version()" }
+      - describe: { kind: S, name: s1 }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - bind: { statement: s1 }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { name: s1, query: "SELECT version()" }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - close: { kind: S, name: s1 }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELEC 1" }
+      - bind: {}
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - bind: { statement: nosuch }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT $1::text" }
+      - describe: { kind: S }
+      - bind: { params: ["a", "b"] }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - bind: { params: ["a"] }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT datname FROM pg_database ORDER BY 1" }
+      - bind: {}
+      - describe: { kind: P }
+      - execute: { max_rows: 2 }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - describe: { kind: P, name: nosuch }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT $1", types: [25] }
+      - describe: { kind: S }
+      - bind: { params: ["x"] }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT 42::int4 AS answer" }
+      - bind: { result_formats: [1] }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - execute: { portal: nosuch }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT 1; SELECT 2" }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "" }
+      - bind: {}
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: reporting-basics
+    description: "Identification queries as reporting"
+    steps:
+      - login: { user: "reporting", database: "northwind", password: "reporting-2026" }
+      - query: "SELECT version()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "select version();"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT current_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT current_database()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT user, session_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: ""
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: ";"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: reporting-show
+    description: "SHOW of common settings as reporting"
+    steps:
+      - login: { user: "reporting", database: "northwind", password: "reporting-2026" }
+      - query: "SHOW server_version"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW server_version_num"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW data_directory"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW config_file"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW hba_file"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW port"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW listen_addresses"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW ssl"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW password_encryption"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW max_connections"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW shared_preload_libraries"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_connections"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW server_encoding"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW TimeZone"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW TIME ZONE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW DateStyle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "show datestyle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW search_path"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW is_superuser"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW unix_socket_directories"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW rshlab_nosuch"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW ALL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: reporting-psql
+    description: "Catalogue queries psql 18.7 sends for \\l, \\dt, \\du, \\d and \\d shipments, as reporting"
+    steps:
+      - login: { user: "reporting", database: "northwind", password: "reporting-2026" }
+      - query: "SELECT\n  d.datname as \"Name\",\n  pg_catalog.pg_get_userbyid(d.datdba) as \"Owner\",\n  pg_catalog.pg_encoding_to_char(d.encoding) as \"Encoding\",\n  CASE d.datlocprovider WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS \"Locale Provider\",\n  d.datcollate as \"Collate\",\n  d.datctype as \"Ctype\",\n  d.datlocale as \"Locale\",\n  d.daticurules as \"ICU Rules\",\n  CASE WHEN pg_catalog.array_length(d.datacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(d.datacl, E'\\n') END AS \"Access privileges\"\nFROM pg_catalog.pg_database d\nORDER BY 1;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT n.nspname as \"Schema\",\n  c.relname as \"Name\",\n  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\"\nFROM pg_catalog.pg_class c\n     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam\nWHERE c.relkind IN ('r','p','')\n      AND n.nspname <> 'pg_catalog'\n      AND n.nspname !~ '^pg_toast'\n      AND n.nspname <> 'information_schema'\n  AND pg_catalog.pg_table_is_visible(c.oid)\nORDER BY 1,2;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT r.rolname, r.rolsuper, r.rolinherit,\n  r.rolcreaterole, r.rolcreatedb, r.rolcanlogin,\n  r.rolconnlimit, r.rolvaliduntil\n, r.rolreplication\n, r.rolbypassrls\nFROM pg_catalog.pg_roles r\nWHERE r.rolname !~ '^pg_'\nORDER BY 1;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT n.nspname as \"Schema\",\n  c.relname as \"Name\",\n  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\"\nFROM pg_catalog.pg_class c\n     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam\nWHERE c.relkind IN ('r','p','v','m','S','f','')\n      AND n.nspname <> 'pg_catalog'\n      AND n.nspname !~ '^pg_toast'\n      AND n.nspname <> 'information_schema'\n  AND pg_catalog.pg_table_is_visible(c.oid)\nORDER BY 1,2;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT c.oid,\n  n.nspname,\n  c.relname\nFROM pg_catalog.pg_class c\n     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\nWHERE c.relname OPERATOR(pg_catalog.~) '^(shipments)$' COLLATE pg_catalog.default\n  AND pg_catalog.pg_table_is_visible(c.oid)\nORDER BY 2, 3;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname\nFROM pg_catalog.pg_class c\n LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\nLEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\nWHERE c.oid = '16387';"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT a.attname,\n  pg_catalog.format_type(a.atttypid, a.atttypmod),\n  (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)\n   FROM pg_catalog.pg_attrdef d\n   WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),\n  a.attnotnull,\n  (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t\n   WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,\n  a.attidentity,\n  a.attgenerated\nFROM pg_catalog.pg_attribute a\nWHERE a.attrelid = '16387' AND a.attnum > 0 AND NOT a.attisdropped\nORDER BY a.attnum;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),\n  pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, i.indisreplident, c2.reltablespace, con.conperiod\nFROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i\n  LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x'))\nWHERE c.oid = '16387' AND c.oid = i.indrelid AND i.indexrelid = c2.oid\nORDER BY i.indisprimary DESC, c2.relname;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT true as sametable, conname,\n  pg_catalog.pg_get_constraintdef(r.oid, true) as condef,\n  conrelid::pg_catalog.regclass AS ontable\nFROM pg_catalog.pg_constraint r\nWHERE r.conrelid = '16387' AND r.contype = 'f'\n     AND conparentid = 0\nORDER BY conname"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT conname, conrelid::pg_catalog.regclass AS ontable,\n       pg_catalog.pg_get_constraintdef(oid, true) AS condef\n  FROM pg_catalog.pg_constraint c\n WHERE confrelid IN (SELECT pg_catalog.pg_partition_ancestors('16387')\n                     UNION ALL VALUES ('16387'::pg_catalog.regclass))\n       AND contype = 'f' AND conparentid = 0\nORDER BY conname;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pol.polname, pol.polpermissive,\n  CASE WHEN pol.polroles = '{0}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,\n  pg_catalog.pg_get_expr(pol.polqual, pol.polrelid),\n  pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid),\n  CASE pol.polcmd\n    WHEN 'r' THEN 'SELECT'\n    WHEN 'a' THEN 'INSERT'\n    WHEN 'w' THEN 'UPDATE'\n    WHEN 'd' THEN 'DELETE'\n    END AS cmd\nFROM pg_catalog.pg_policy pol\nWHERE pol.polrelid = '16387' ORDER BY 1;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT oid, stxrelid::pg_catalog.regclass, stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname,\npg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns,\n  'd' = any(stxkind) AS ndist_enabled,\n  'f' = any(stxkind) AS deps_enabled,\n  'm' = any(stxkind) AS mcv_enabled,\nstxstattarget\nFROM pg_catalog.pg_statistic_ext\nWHERE stxrelid = '16387'\nORDER BY nsp, stxname;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pubname\n     , NULL\n     , NULL\nFROM pg_catalog.pg_publication p\n     JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid\n     JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid\nWHERE pc.oid ='16387' and pg_catalog.pg_relation_is_publishable('16387')\nUNION\nSELECT pubname\n     , pg_get_expr(pr.prqual, c.oid)\n     , (CASE WHEN pr.prattrs IS NOT NULL THEN\n         (SELECT string_agg(attname, ', ')\n           FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,\n                pg_catalog.pg_attribute\n          WHERE attrelid = pr.prrelid AND attnum = prattrs[s])\n        ELSE NULL END) FROM pg_catalog.pg_publication p\n     JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid\n     JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid\nWHERE pr.prrelid = '16387'\nUNION\nSELECT pubname\n     , NULL\n     , NULL\nFROM pg_catalog.pg_publication p\nWHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('16387')\nORDER BY 1;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT c.oid::pg_catalog.regclass\nFROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\nWHERE c.oid = i.inhparent AND i.inhrelid = '16387'\n  AND c.relkind != 'p' AND c.relkind != 'I'\nORDER BY inhseqno;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\nFROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\nWHERE c.oid = i.inhrelid AND i.inhparent = '16387'\nORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: reporting-attack
+    description: "Post-login attacker statements as reporting"
+    steps:
+      - login: { user: "reporting", database: "northwind", password: "reporting-2026" }
+      - query: "CREATE TABLE cmd_exec(cmd_output text)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY cmd_exec FROM PROGRAM 'id'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM cmd_exec"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP TABLE cmd_exec"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY shipments FROM PROGRAM 'id'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY (SELECT 1) TO PROGRAM 'id'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION plpython3u"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION dblink"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP EXTENSION dblink"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/etc/passwd', 424242)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_export(424242, '/tmp/rshlab-lo-export')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_unlink(424242)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_export(424243, '/tmp/rshlab-lo-export')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/passwd')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/shadow')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE FUNCTION sys(cstring) RETURNS int AS '/lib/libc.so.6', 'system' LANGUAGE C STRICT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER USER postgres WITH PASSWORD 'LabPg-2026'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER USER reporting WITH SUPERUSER"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER USER reporting WITH PASSWORD 'reporting-2026'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: reporting-errors
+    description: "Errors and transaction recovery as reporting"
+    steps:
+      - login: { user: "reporting", database: "northwind", password: "reporting-2026" }
+      - query: "SELEC 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1/0"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM secrets"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM secrets"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET search_path TO nwt"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW search_path"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET search_path"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET rshlab.custom TO 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET rshlab_nosuch TO 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET server_version TO 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET port TO 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: reporting-extended
+    description: "Extended query protocol as reporting"
+    steps:
+      - login: { user: "reporting", database: "northwind", password: "reporting-2026" }
+      - parse: { query: "SELECT $1::int + 1 AS n" }
+      - describe: { kind: S }
+      - bind: { params: ["41"] }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { name: s1, query: "SELECT version()" }
+      - describe: { kind: S, name: s1 }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - bind: { statement: s1 }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { name: s1, query: "SELECT version()" }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - close: { kind: S, name: s1 }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELEC 1" }
+      - bind: {}
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - bind: { statement: nosuch }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT $1::text" }
+      - describe: { kind: S }
+      - bind: { params: ["a", "b"] }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - bind: { params: ["a"] }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT datname FROM pg_database ORDER BY 1" }
+      - bind: {}
+      - describe: { kind: P }
+      - execute: { max_rows: 2 }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - describe: { kind: P, name: nosuch }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT $1", types: [25] }
+      - describe: { kind: S }
+      - bind: { params: ["x"] }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT 42::int4 AS answer" }
+      - bind: { result_formats: [1] }
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - execute: { portal: nosuch }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "SELECT 1; SELECT 2" }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { query: "" }
+      - bind: {}
+      - describe: { kind: P }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: gss-token-junk
+    description: "GSSENCRequest accepted, then an 8-byte junk token"
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "000000084141414141414141"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 5000, raw: true }
+  - id: gss-token-zero
+    description: "GSSENCRequest accepted, then a zero token length"
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "00000000"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 5000, raw: true }
+  - id: gss-token-oversize
+    description: "GSSENCRequest accepted, then a token length of 65533"
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "0000fffd"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 5000, raw: true }
+  - id: gss-token-max
+    description: "GSSENCRequest accepted, then a token length of 65532 and no token"
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "0000fffc"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 1500, raw: true }
+  - id: login-jdbc-params
+    description: "Startup options a JDBC driver sends (DateStyle=ISO, TimeZone, extra_float_digits)"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["DateStyle", "ISO"], ["TimeZone", "Europe/London"], ["extra_float_digits", "2"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW extra_float_digits"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO German"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle = 'iso'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET datestyle TO sql"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: startup-postmaster-param
+    description: "A postmaster parameter as a startup option (port)"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["port", "1"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+  - id: startup-sighup-param
+    description: "A sighup parameter as a startup option (ssl)"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["ssl", "on"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+  - id: startup-superuser-param-reporting
+    description: "A superuser parameter as a startup option for an ordinary role"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "reporting"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["log_min_messages", "debug"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "reporting-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+  - id: startup-superuser-param-postgres
+    description: "A superuser parameter as a startup option for the superuser"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["log_min_messages", "debug"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: startup-superuser-backend-param-reporting
+    description: "A superuser-backend parameter as a startup option for an ordinary role (log_disconnections)"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "reporting"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["log_disconnections", "on"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "reporting-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+  - id: startup-backend-param
+    description: "A backend parameter as a startup option (ignore_system_indexes)"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["ignore_system_indexes", "on"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW ignore_system_indexes"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: startup-custom-param
+    description: "A custom dotted parameter as a startup option"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["rshlab.x", "1"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW rshlab.x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: startup-bad-value
+    description: "An invalid value for a startup option (DateStyle)"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["DateStyle", "bogus"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+  - id: login-template0
+    description: "Login to template0"
+    steps:
+      - login: { user: "postgres", database: "template0", password: "LabPg-2026" }
+  - id: login-template1
+    description: "Login to template1"
+    steps:
+      - login: { user: "postgres", database: "template1", password: "LabPg-2026" }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: replication-bad-value
+    description: "replication=maybe"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["replication", "maybe"]] }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: replication-on
+    description: "replication=on"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["replication", "on"]] }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: replication-prefix
+    description: "replication=ye (a prefix of yes)"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["replication", "ye"]] }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: replication-off
+    description: "replication=off, full login"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["replication", "off"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: replication-database-login
+    description: "replication=database, full login, then a query"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"], ["replication", "database"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: protocol-unknown-message
+    description: "An unknown message type after login"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "7a00000004"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: postgres-settings
+    description: "SET of parameters of each context as postgres"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SET ignore_system_indexes TO on"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_disconnections TO on"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO debug"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ssl TO on"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'bogus'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET work_mem TO '8MB'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW work_mem"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET application_name TO 'rshlab'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET session_authorization TO postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: postgres-copy
+    description: "COPY FROM STDIN (data, then CopyFail) and COPY TO STDOUT as postgres"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "CREATE TEMP TABLE rshlab_copy(a int)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY rshlab_copy FROM STDIN"
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "6400000008310a320a"
+      - send_hex: "6300000004"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY rshlab_copy FROM STDIN"
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "66000000117273686c61622061626f727400"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY rshlab_copy TO STDOUT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY shipments FROM STDIN"
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "6300000004"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: reporting-settings
+    description: "SET of parameters of each context as reporting"
+    steps:
+      - login: { user: "reporting", database: "northwind", password: "reporting-2026" }
+      - query: "SET ignore_system_indexes TO on"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_disconnections TO on"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO debug"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ssl TO on"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'bogus'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET work_mem TO '8MB'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW work_mem"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET application_name TO 'rshlab'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET session_authorization TO postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: reporting-copy
+    description: "COPY FROM STDIN (data, then CopyFail) and COPY TO STDOUT as reporting"
+    steps:
+      - login: { user: "reporting", database: "northwind", password: "reporting-2026" }
+      - query: "CREATE TEMP TABLE rshlab_copy(a int)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY rshlab_copy FROM STDIN"
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "6400000008310a320a"
+      - send_hex: "6300000004"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY rshlab_copy FROM STDIN"
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "66000000117273686c61622061626f727400"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY rshlab_copy TO STDOUT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COPY shipments FROM STDIN"
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "6300000004"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: datestyle-keywords
+    description: "SET DateStyle to each keyword in turn (canonical value in ParameterStatus)"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SET DateStyle TO 'YMD'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'DMY'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'EURO'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'EUROPEAN'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'MDY'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'US'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'NONEURO'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'NONEUROPEAN'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'German'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'SQL'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'DEFAULT'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'Postgres'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'ISO'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'ISO, DMY'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'sql,ymd'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'German, MDY'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'ISO DMY'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'ISO, SQL'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'DMY, ISO'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'German'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO 'ISO'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: log-min-messages-values
+    description: "SET log_min_messages to each value, then SHOW it"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SET log_min_messages TO 'debug5'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO 'debug4'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO 'debug3'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO 'debug2'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO 'debug1'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO 'debug'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO 'info'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO 'notice'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO 'warning'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO 'error'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO 'log'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO 'fatal'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO 'panic'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO 'DEBUG'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET log_min_messages TO 'bogus'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW log_min_messages"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: startup-length-10000
+    description: "Startup length 10000 (largest accepted?) with only a version"
+    steps:
+      - send_hex: "0000271000030000"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 1500, raw: true }
+  - id: startup-length-10001
+    description: "Startup length 10001"
+    steps:
+      - send_hex: "0000271100030000"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 1500, raw: true }
+  - id: startup-length-8
+    description: "Startup length 8 (version only, no parameters, no terminator)"
+    steps:
+      - send_hex: "0000000800030000"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000, raw: true }
+  - id: startup-length-7
+    description: "Startup length 7"
+    steps:
+      - send_hex: "00000007000300"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000, raw: true }
+  - id: startup-bad-layout
+    description: "Startup packet without the final terminator"
+    steps:
+      - send_hex: "00000016000300007573657200706f73746772657300"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000, raw: true }
+  - id: sasl-malformed
+    description: "SCRAM client-first that is not SCRAM"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - send_hex: "7000000019534352414d2d5348412d323536000000000378797a"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: limit-sync-oversize
+    description: "Sync with a length of 20004 after login"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "5300004e24"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000, raw: true }
+  - id: limit-query-huge
+    description: "Query with a length of 0x7fffffff after login"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - send_hex: "517fffffff"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000, raw: true }
+  - id: limit-password-huge
+    description: "SASL response with a length of 0x7fffffff"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "psql"], ["client_encoding", "UTF8"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - send_hex: "707fffffff"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000, raw: true }
+  - id: postgres-transactions
+    description: "Transaction verbs in and out of a block, SHOW role (captured from install 3)"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "START TRANSACTION"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "END"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ABORT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ABORT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "END"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: nmap-kerberos-startup
+    description: "nmap -sV Kerberos probe (corpus nmap-kerberos): unsupported version before layout (install 3)"
+    steps:
+      - send_hex: "000000716a816e30816ba103020105a20302010aa4815e305ca00703050050800010a2041b024e4da3173015a003020100a10e300c1b066b72627467741b024e4da511180f31393730303130313030303030305aa70602041f1eb9d9a8173015020112020111020110020117020101020103020102"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: nmap-smbprogneg-startup
+    description: "nmap -sV SMBProgNeg probe (corpus nmap-smbprogneg) (install 3)"
+    steps:
+      - send_hex: "000000a4ff534d4272000000000801400000000000000000000000000000400600000100008100025043204e4554574f524b2050524f4752414d20312e3000024d4943524f534f4654204e4554574f524b5320312e303300024d4943524f534f4654204e4554574f524b5320332e3000024c414e4d414e312e3000024c4d312e3258303032000253616d626100024e54204c414e4d414e20312e3000024e54204c4d20302e313200"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: startup-proto-4-bad-layout
+    description: "Version 4.0 with options lacking the terminator: version error first (install 3)"
+    steps:
+      - send_hex: "0000000e00040000757365720061"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: startup-proto-2-bad-layout
+    description: "Version 2.0 with options lacking the terminator: legacy version error first (install 3)"
+    steps:
+      - send_hex: "0000000d000200007573657200"
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  # Boundary probes: one repetition each on install 2 (PROVENANCE.md, "Boundary probes").
+  - id: startup-len-10004
+    steps:
+      - send_hex: "0000271400030000"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: startup-len-10005
+    steps:
+      - send_hex: "0000271500030000"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: sync-len-9999
+    steps:
+      - login: { user: postgres, database: northwind, password: "LabPg-2026" }
+      - send_hex: "530000270f"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: sync-len-10000
+    steps:
+      - login: { user: postgres, database: northwind, password: "LabPg-2026" }
+      - send_hex: "5300002710"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: sync-len-10001
+    steps:
+      - login: { user: postgres, database: northwind, password: "LabPg-2026" }
+      - send_hex: "5300002711"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: sync-len-10003
+    steps:
+      - login: { user: postgres, database: northwind, password: "LabPg-2026" }
+      - send_hex: "5300002713"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: sync-len-10004
+    steps:
+      - login: { user: postgres, database: northwind, password: "LabPg-2026" }
+      - send_hex: "5300002714"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: sync-len-10005
+    steps:
+      - login: { user: postgres, database: northwind, password: "LabPg-2026" }
+      - send_hex: "5300002715"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: p-len-65535
+    steps:
+      - startup: { params: [[user, postgres], [database, northwind]] }
+      - recv: { until: auth }
+      - send_hex: "700000ffff"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: p-len-65536
+    steps:
+      - startup: { params: [[user, postgres], [database, northwind]] }
+      - recv: { until: auth }
+      - send_hex: "7000010000"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: p-len-65539
+    steps:
+      - startup: { params: [[user, postgres], [database, northwind]] }
+      - recv: { until: auth }
+      - send_hex: "7000010003"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: p-len-65540
+    steps:
+      - startup: { params: [[user, postgres], [database, northwind]] }
+      - recv: { until: auth }
+      - send_hex: "7000010004"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: q-len-3fffffff
+    steps:
+      - login: { user: postgres, database: northwind, password: "LabPg-2026" }
+      - send_hex: "513fffffff"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: q-len-40000000
+    steps:
+      - login: { user: postgres, database: northwind, password: "LabPg-2026" }
+      - send_hex: "5140000000"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: repl-true
+    steps:
+      - startup: { params: [[user, postgres], [replication, "true"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-tru
+    steps:
+      - startup: { params: [[user, postgres], [replication, "tru"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-tr
+    steps:
+      - startup: { params: [[user, postgres], [replication, "tr"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-t
+    steps:
+      - startup: { params: [[user, postgres], [replication, "t"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-TRUE
+    steps:
+      - startup: { params: [[user, postgres], [replication, "TRUE"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-yes
+    steps:
+      - startup: { params: [[user, postgres], [replication, "yes"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-y
+    steps:
+      - startup: { params: [[user, postgres], [replication, "y"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-on
+    steps:
+      - startup: { params: [[user, postgres], [replication, "on"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-ON
+    steps:
+      - startup: { params: [[user, postgres], [replication, "ON"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-1
+    steps:
+      - startup: { params: [[user, postgres], [replication, "1"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-false
+    steps:
+      - startup: { params: [[user, postgres], [replication, "false"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-fals
+    steps:
+      - startup: { params: [[user, postgres], [replication, "fals"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-fa
+    steps:
+      - startup: { params: [[user, postgres], [replication, "fa"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-f
+    steps:
+      - startup: { params: [[user, postgres], [replication, "f"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-no
+    steps:
+      - startup: { params: [[user, postgres], [replication, "no"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-n
+    steps:
+      - startup: { params: [[user, postgres], [replication, "n"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-off
+    steps:
+      - startup: { params: [[user, postgres], [replication, "off"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-of
+    steps:
+      - startup: { params: [[user, postgres], [replication, "of"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-0
+    steps:
+      - startup: { params: [[user, postgres], [replication, "0"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-o
+    steps:
+      - startup: { params: [[user, postgres], [replication, "o"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-database
+    steps:
+      - startup: { params: [[user, postgres], [replication, "database"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-DATABASE
+    steps:
+      - startup: { params: [[user, postgres], [replication, "DATABASE"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-empty
+    steps:
+      - startup: { params: [[user, postgres], [replication, ""]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-2
+    steps:
+      - startup: { params: [[user, postgres], [replication, "2"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: repl-yess
+    steps:
+      - startup: { params: [[user, postgres], [replication, "yess"]] }
+      - recv: { until: auth, timeout_ms: 3000 }
+  - id: p-len-1023
+    steps:
+      - startup: { params: [[user, postgres], [database, northwind]] }
+      - recv: { until: auth }
+      - send_hex: "70000003ff"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: p-len-1024
+    steps:
+      - startup: { params: [[user, postgres], [database, northwind]] }
+      - recv: { until: auth }
+      - send_hex: "7000000400"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: p-len-1025
+    steps:
+      - startup: { params: [[user, postgres], [database, northwind]] }
+      - recv: { until: auth }
+      - send_hex: "7000000401"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: p-len-1028
+    steps:
+      - startup: { params: [[user, postgres], [database, northwind]] }
+      - recv: { until: auth }
+      - send_hex: "7000000404"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: p-len-1029
+    steps:
+      - startup: { params: [[user, postgres], [database, northwind]] }
+      - recv: { until: auth }
+      - send_hex: "7000000405"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: q-len-3ffffffe
+    steps:
+      - login: { user: postgres, database: northwind, password: "LabPg-2026" }
+      - send_hex: "513ffffffe"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: q-len-1000000
+    steps:
+      - login: { user: postgres, database: northwind, password: "LabPg-2026" }
+      - send_hex: "5100100000"
+      - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: gss-00010000
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "00010000"
+      - recv: { until: close, timeout_ms: 2000, raw: true }
+  - id: gss-00010001
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "00010001"
+      - recv: { until: close, timeout_ms: 2000, raw: true }
+  - id: gss-0000ffff
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "0000ffff"
+      - recv: { until: close, timeout_ms: 2000, raw: true }
+  - id: gss-00100000
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "00100000"
+      - recv: { until: close, timeout_ms: 2000, raw: true }
+  - id: gss-01000000
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "01000000"
+      - recv: { until: close, timeout_ms: 2000, raw: true }
+  - id: gss-0000fffc
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "0000fffc"
+      - recv: { until: close, timeout_ms: 1500, raw: true }
+  - id: gss-0000fffd
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "0000fffd"
+      - recv: { until: close, timeout_ms: 1500, raw: true }
+  - id: gss-00008000
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "00008000"
+      - recv: { until: close, timeout_ms: 1500, raw: true }
+  - id: gss-0000c000
+    steps:
+      - gssenc_request
+      - recv: { until: idle, idle_ms: 300, timeout_ms: 3000, raw: true }
+      - send_hex: "0000c000"
+      - recv: { until: close, timeout_ms: 1500, raw: true }

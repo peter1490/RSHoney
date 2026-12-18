@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::alert::EventRef;
 use crate::lru::LruMap;
-use crate::rule::{ThresholdSpec, WindowKind};
+use crate::rule::{FireMode, ThresholdSpec, WindowKind};
 use crate::time::{Millis, Timestamp};
 
 /// One event in a sliding window.
@@ -31,6 +31,9 @@ pub(crate) struct Bucket {
     pub sample: Vec<EventRef>,
     pub first_t: i64,
     pub last_t: i64,
+    /// The bucket already fired (rules with `fire: once_per_window`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fired: bool,
 }
 
 /// Per-group window state.
@@ -39,6 +42,10 @@ pub(crate) struct Bucket {
 pub(crate) enum Group {
     Sliding {
         entries: VecDeque<Entry>,
+        /// With `fire: once_per_window`: windows ending before this event time do not fire
+        /// (set to the end of the window that fired plus the window length).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiet_until: Option<i64>,
     },
     Tumbling {
         #[serde(with = "bucket_list")]
@@ -146,6 +153,7 @@ impl ThresholdState {
             let fresh = match spec.kind {
                 WindowKind::Sliding => Group::Sliding {
                     entries: VecDeque::new(),
+                    quiet_until: None,
                 },
                 WindowKind::Tumbling => Group::Tumbling {
                     buckets: BTreeMap::new(),
@@ -159,7 +167,10 @@ impl ThresholdState {
             return out;
         };
         match g {
-            Group::Sliding { entries } => {
+            Group::Sliding {
+                entries,
+                quiet_until,
+            } => {
                 out.entries_evicted += pop_expired(entries, horizon);
                 let pos = entries.partition_point(|e| (e.t, e.seq) <= (entry.t, entry.seq));
                 if pos == entries.len() {
@@ -171,8 +182,22 @@ impl ThresholdState {
                     entries.pop_front();
                     out.entries_evicted += 1;
                 }
-                out.hit =
-                    evaluate_sliding(entries.make_contiguous(), &entry, spec, lim.max_evidence);
+                let min_end = match spec.fire {
+                    FireMode::EveryEvent => None,
+                    FireMode::OncePerWindow => *quiet_until,
+                };
+                out.hit = evaluate_sliding(
+                    entries.make_contiguous(),
+                    &entry,
+                    spec,
+                    lim.max_evidence,
+                    min_end,
+                );
+                if spec.fire == FireMode::OncePerWindow
+                    && let Some(h) = &out.hit
+                {
+                    *quiet_until = Some(h.last_t.saturating_add(spec.window.0));
+                }
             }
             Group::Tumbling { buckets } => {
                 let w = spec.window.0;
@@ -205,7 +230,11 @@ impl ThresholdState {
                 } else {
                     b.count
                 };
-                if metric >= spec.min {
+                let quiet = spec.fire == FireMode::OncePerWindow && b.fired;
+                if metric >= spec.min && !quiet {
+                    if spec.fire == FireMode::OncePerWindow {
+                        b.fired = true;
+                    }
                     let mut refs = b.sample.clone();
                     if !refs.iter().any(|r| r.digest == entry.ev.digest) {
                         if refs.len() >= lim.max_evidence && !refs.is_empty() {
@@ -235,7 +264,7 @@ impl ThresholdState {
         let mut n = 0u64;
         for (_, g) in self.groups.iter_mut() {
             match g {
-                Group::Sliding { entries } => n += pop_expired(entries, horizon),
+                Group::Sliding { entries, .. } => n += pop_expired(entries, horizon),
                 Group::Tumbling { buckets } => {
                     let before = buckets.len();
                     let w = spec.window.0;
@@ -245,7 +274,10 @@ impl ThresholdState {
             }
         }
         self.groups.retain(|_, g| match g {
-            Group::Sliding { entries } => !entries.is_empty(),
+            Group::Sliding {
+                entries,
+                quiet_until,
+            } => !entries.is_empty() || quiet_until.is_some_and(|q| q > horizon),
             Group::Tumbling { buckets } => !buckets.is_empty(),
         });
         n
@@ -272,16 +304,19 @@ pub(crate) fn bucket_start(t: i64, w: i64) -> i64 {
 }
 
 /// Evaluates every sliding window `(x - W, x]` that contains the new event, i.e. every
-/// `x` among entry times in `[t, t + W)`. Returns the first window that meets the threshold.
+/// `x` among entry times in `[t, t + W)`, skipping windows that end before `min_end`.
+/// Returns the first window that meets the threshold.
 fn evaluate_sliding(
     entries: &[Entry],
     new: &Entry,
     spec: &ThresholdSpec,
     max_evidence: usize,
+    min_end: Option<i64>,
 ) -> Option<Hit> {
     let w = spec.window.0;
     let t = new.t;
-    let first_candidate = entries.partition_point(|e| e.t < t);
+    let from = min_end.map_or(t, |m| m.max(t));
+    let first_candidate = entries.partition_point(|e| e.t < from);
     let end_candidate = entries.partition_point(|e| e.t < t.saturating_add(w));
     let mut c = first_candidate;
     while c < end_candidate {
@@ -346,6 +381,7 @@ mod tests {
             by: vec![],
             distinct: distinct.then(|| FieldPath::parse("user.name").unwrap()),
             min,
+            fire: FireMode::EveryEvent,
         }
     }
     fn entry(t_s: i64, seq: u64, d: Option<&str>) -> Entry {

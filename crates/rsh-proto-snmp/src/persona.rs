@@ -444,6 +444,46 @@ pub struct WritesDesc {
     pub wrong_length: VersionedError,
     /// Error when the source's overlay is full.
     pub overlay_full: VersionedError,
+    /// Tables whose rows a manager may create and destroy through a RowStatus column
+    /// (RFC 2579), in overlay mode. Empty: sets only replace existing instances.
+    #[serde(default)]
+    pub rows: Vec<RowCreationDesc>,
+}
+
+/// A table that accepts row creation through its RowStatus column.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowCreationDesc {
+    /// The conceptual row (`…Entry`); instances are `entry.column.index…`. Must lie under
+    /// one of `writes.writable`.
+    pub entry: Oid,
+    /// Column of the RowStatus object.
+    pub status_column: u32,
+    /// Columns a manager may set in a created row (the status column excluded).
+    pub columns: Vec<RowColumnDesc>,
+    /// Most index sub-identifiers after the column (1..=32).
+    pub max_index_arcs: usize,
+    /// Error for a transition the row's state does not allow: creating an existing row,
+    /// activating a row with required columns missing, changing a missing row.
+    pub inconsistent_value: VersionedError,
+    /// Error for a RowStatus value that may never be set (notReady, out of range).
+    pub wrong_value: VersionedError,
+    /// Error for a cell of a missing row, or a column the table does not let managers set.
+    pub no_creation: VersionedError,
+}
+
+/// One settable column of a creatable row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowColumnDesc {
+    /// Column sub-identifier.
+    pub column: u32,
+    /// Type a set must carry.
+    #[serde(rename = "type")]
+    pub value_type: crate::value::ValueType,
+    /// Must be set before the row can become active.
+    #[serde(default)]
+    pub required: bool,
 }
 
 /// A delay distribution in microseconds.
@@ -493,12 +533,108 @@ pub enum InformHandling {
     Acknowledge,
 }
 
-/// Notifications sent to the decoy.
+/// Notifications sent to the decoy, and those it sends on its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotificationsDesc {
     /// InformRequest handling.
     pub inform: InformHandling,
+    /// Notifications the device sends unsolicited, on a schedule, to receivers the
+    /// operator configures (never to an address taken from traffic). Empty: none.
+    #[serde(default)]
+    pub send: Vec<SendDesc>,
+    /// Informs awaiting acknowledgement at once; beyond, the oldest is given up.
+    #[serde(default = "default_outstanding_informs")]
+    pub max_outstanding_informs: usize,
+}
+
+fn default_outstanding_informs() -> usize {
+    16
+}
+
+/// One scheduled notification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendDesc {
+    /// Receiver (a trap sink of the decoy's configuration).
+    pub to: std::net::SocketAddr,
+    /// Message version: v1 (Trap-PDU) or v2c (SNMPv2-Trap or InformRequest).
+    pub version: Version,
+    /// Community of the message.
+    pub community: Octets,
+    /// Trap or inform.
+    pub kind: SendKind,
+    /// First sending, seconds after the agent starts.
+    pub after_secs: u64,
+    /// Interval of the following sendings; `None`: once.
+    #[serde(default)]
+    pub every_secs: Option<u64>,
+    /// Most sendings with `every_secs` (`None`: no bound).
+    #[serde(default)]
+    pub count: Option<u32>,
+    /// snmpTrapOID.0 value (v2c).
+    pub trap_oid: Oid,
+    /// The Trap-PDU fields (v1).
+    #[serde(default)]
+    pub v1: Option<V1TrapDesc>,
+    /// Varbinds after sysUpTime.0 and snmpTrapOID.0 (v2c), or the whole list (v1).
+    #[serde(default)]
+    pub varbinds: Vec<SendVarBind>,
+    /// Tree instance whose value is the time stamp (sysUpTime.0 in MIB-II).
+    #[serde(default = "default_uptime_instance")]
+    pub uptime_instance: Oid,
+    /// Name of the trap-identity varbind (snmpTrapOID.0, RFC 3418).
+    #[serde(default = "default_trap_oid_instance")]
+    pub trap_oid_instance: Oid,
+}
+
+fn default_uptime_instance() -> Oid {
+    Oid::from(vec![1, 3, 6, 1, 2, 1, 1, 3, 0])
+}
+
+fn default_trap_oid_instance() -> Oid {
+    Oid::from(vec![1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0])
+}
+
+/// Trap or inform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SendKind {
+    /// Sent once per occurrence, never acknowledged.
+    Trap,
+    /// Resent every `timeout_ms` until acknowledged, at most `retries` more times.
+    Inform {
+        /// Wait for the acknowledgement.
+        timeout_ms: u64,
+        /// Resendings after the first.
+        retries: u32,
+    },
+}
+
+/// The v1 Trap-PDU fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V1TrapDesc {
+    /// enterprise.
+    pub enterprise: Oid,
+    /// agent-addr.
+    pub agent_addr: std::net::Ipv4Addr,
+    /// generic-trap.
+    pub generic: i32,
+    /// specific-trap.
+    pub specific: i32,
+}
+
+/// One varbind of a scheduled notification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendVarBind {
+    /// Name.
+    pub oid: Oid,
+    /// The value element in hex; `None`: the instance's value in the tree (left out when
+    /// the tree has no such instance).
+    #[serde(default)]
+    pub raw: Option<String>,
 }
 
 /// Security levels, ordered.
@@ -762,6 +898,31 @@ pub struct OverlayLimits {
     pub ttl_secs: u64,
 }
 
+/// Bounds of one SNMP-over-TCP connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamDesc {
+    /// Close after this long without a complete message.
+    pub idle_secs: u64,
+    /// Close after this long in all.
+    pub max_connection_secs: u64,
+    /// Close after this many messages.
+    pub max_messages: u64,
+    /// Longest response delay honoured on a stream (longer delays are cut to it).
+    pub max_delay_ms: u64,
+}
+
+impl Default for StreamDesc {
+    fn default() -> Self {
+        Self {
+            idle_secs: 120,
+            max_connection_secs: 3600,
+            max_messages: 10_000,
+            max_delay_ms: 5_000,
+        }
+    }
+}
+
 /// Abuse controls and state bounds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -784,6 +945,9 @@ pub struct SafetyDesc {
     pub max_scan_per_request: usize,
     /// Names reported per request event.
     pub max_event_oids: usize,
+    /// SNMP over TCP (RFC 3430) connection bounds.
+    #[serde(default)]
+    pub stream: StreamDesc,
 }
 
 /// A parsed `address/prefix` network.
@@ -859,6 +1023,93 @@ impl SnmpPersona {
         let inv = |m: String| Err(PersonaError::Invalid(m));
         let mut warnings = Vec::new();
         let view_ok = |v: &str| self.views.contains_key(v);
+        for (i, n) in self.notifications.send.iter().enumerate() {
+            n.community.to_bytes()?;
+            if n.to.ip().is_unspecified() || n.to.port() == 0 {
+                return inv(format!("notifications.send[{i}].to must be a full address"));
+            }
+            match (n.version, n.kind) {
+                (Version::V1, SendKind::Trap) => {
+                    if n.v1.is_none() {
+                        return inv(format!("notifications.send[{i}]: v1 needs the v1 fields"));
+                    }
+                }
+                (Version::V2c, SendKind::Trap) => {}
+                (
+                    Version::V2c,
+                    SendKind::Inform {
+                        timeout_ms,
+                        retries,
+                    },
+                ) => {
+                    if timeout_ms == 0 || retries > 16 {
+                        return inv(format!(
+                            "notifications.send[{i}]: inform timeout_ms > 0, retries <= 16"
+                        ));
+                    }
+                }
+                _ => {
+                    return inv(format!(
+                        "notifications.send[{i}]: traps over v1 or v2c, informs over v2c"
+                    ));
+                }
+            }
+            if n.every_secs == Some(0) {
+                return inv(format!("notifications.send[{i}].every_secs must be > 0"));
+            }
+            if n.varbinds.len() > self.limits.max_varbinds {
+                return inv(format!("notifications.send[{i}]: too many varbinds"));
+            }
+            for v in &n.varbinds {
+                if let Some(r) = &v.raw {
+                    let b = parse_hex(r)?;
+                    if b.len() < 2 {
+                        return inv(format!("notifications.send[{i}]: raw value too short"));
+                    }
+                }
+            }
+        }
+        if self.notifications.max_outstanding_informs == 0
+            || self.notifications.max_outstanding_informs > 1024
+        {
+            return inv("notifications.max_outstanding_informs must be 1..=1024".into());
+        }
+        for (i, r) in self.writes.rows.iter().enumerate() {
+            if r.entry.arcs().is_empty() || r.status_column == 0 {
+                return inv(format!(
+                    "writes.rows[{i}]: entry and status_column required"
+                ));
+            }
+            if !(1..=32).contains(&r.max_index_arcs) {
+                return inv(format!("writes.rows[{i}].max_index_arcs must be 1..=32"));
+            }
+            if !self.writes.writable.iter().any(|w| r.entry.starts_with(w)) {
+                return inv(format!(
+                    "writes.rows[{i}].entry is not under writes.writable"
+                ));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for c in &r.columns {
+                if c.column == 0 || c.column == r.status_column || !seen.insert(c.column) {
+                    return inv(format!(
+                        "writes.rows[{i}]: column {} is zero, the status column or repeated",
+                        c.column
+                    ));
+                }
+            }
+            if self
+                .writes
+                .rows
+                .iter()
+                .take(i)
+                .any(|o| o.entry.starts_with(&r.entry) || r.entry.starts_with(&o.entry))
+            {
+                return inv(format!("writes.rows[{i}] overlaps another table"));
+            }
+        }
+        if !self.writes.rows.is_empty() && self.writes.mode == WriteMode::Refuse {
+            warnings.push("writes.rows has no effect in refuse mode".into());
+        }
         for c in &self.communities {
             c.community.to_bytes()?;
             if !view_ok(&c.read_view) {

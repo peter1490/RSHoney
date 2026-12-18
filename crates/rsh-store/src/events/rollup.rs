@@ -36,17 +36,27 @@ pub enum Rollup {
     UsernameDaily,
     /// Daily activity per vulnerability, profile and stage (exploit intelligence).
     VulnDaily,
+    /// Daily summary of each session: events, credential attempts, commands, exploit
+    /// events, highest novelty, first and last event, by session, decoy and source address.
+    /// The session lists at scale (one row per session and day, in ClickHouse; see
+    /// [`SessionSummary`]). Keyed by address: follows the source roll-up retention and is
+    /// erased with the source.
+    SessionDaily,
 }
 
 impl Rollup {
     /// Every roll-up.
-    pub const ALL: [Rollup; 5] = [
+    pub const ALL: [Rollup; 6] = [
         Rollup::EventsHourly,
         Rollup::SourceDaily,
         Rollup::CredentialDaily,
         Rollup::UsernameDaily,
         Rollup::VulnDaily,
+        Rollup::SessionDaily,
     ];
+
+    /// The roll-ups keyed by source address (erased with a source).
+    pub const BY_SOURCE: [Rollup; 2] = [Rollup::SourceDaily, Rollup::SessionDaily];
 
     /// Its specification.
     pub fn spec(self) -> &'static RollupSpec {
@@ -56,6 +66,7 @@ impl Rollup {
             Rollup::CredentialDaily => &CREDENTIAL_DAILY,
             Rollup::UsernameDaily => &USERNAME_DAILY,
             Rollup::VulnDaily => &VULN_DAILY,
+            Rollup::SessionDaily => &SESSION_DAILY,
         }
     }
 }
@@ -341,6 +352,135 @@ static VULN_DAILY: RollupSpec = RollupSpec {
     ],
     retention: RollupRetention::Aggregates,
 };
+
+static SESSION_DAILY: RollupSpec = RollupSpec {
+    rollup: Rollup::SessionDaily,
+    suffix: "session_daily",
+    bucket: Bucket::Day,
+    filter: RowFilter::NotNull("rshoney_session_id"),
+    dims: &[
+        dim("rshoney_session_id", DimType::Text),
+        dim("rshoney_decoy_id", DimType::Text),
+        dim("source_ip", DimType::Ip),
+    ],
+    metrics: &[
+        metric("events", MetricKind::Count),
+        metric(
+            "credential_attempts",
+            MetricKind::CountIfDataset("rshoney.credential"),
+        ),
+        metric("commands", MetricKind::CountIfDataset("rshoney.command")),
+        metric("files", MetricKind::CountIfDataset("rshoney.file")),
+        metric(
+            "exploit_events",
+            MetricKind::CountIfNotEmpty("rshoney_attribution_vuln"),
+        ),
+        metric("max_novelty", MetricKind::MaxFloat("rshoney_novelty")),
+        FIRST,
+        LAST,
+    ],
+    retention: RollupRetention::SourceRollup,
+};
+
+/// Summary of one session over a time range, read from [`Rollup::SessionDaily`] (ClickHouse
+/// at scale; the PostgreSQL session rows stay the detailed record).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SessionSummary {
+    /// Session id.
+    pub session_id: String,
+    /// Decoy.
+    pub decoy_id: String,
+    /// Source address (canonical text; empty when the events carried none).
+    pub source_ip: String,
+    /// Events.
+    pub events: u64,
+    /// Credential attempts.
+    pub credential_attempts: u64,
+    /// Commands.
+    pub commands: u64,
+    /// File events.
+    pub files: u64,
+    /// Events attributed to a vulnerability.
+    pub exploit_events: u64,
+    /// Highest novelty score.
+    pub max_novelty: Option<f64>,
+    /// First event.
+    pub first_seen: Option<Timestamp>,
+    /// Last event.
+    pub last_seen: Option<Timestamp>,
+}
+
+/// Order of a session summary list (always descending).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionOrder {
+    /// Most recent last event first.
+    #[default]
+    LastSeen,
+    /// Most events first.
+    Events,
+    /// Most credential attempts first.
+    CredentialAttempts,
+    /// Most commands first.
+    Commands,
+    /// Highest novelty first.
+    Novelty,
+}
+
+impl SessionSummary {
+    /// The roll-up query listing sessions active in `range` (filters on `rshoney_session_id`,
+    /// `rshoney_decoy_id` or `source_ip`), at most `limit`, in `order`.
+    pub fn query(
+        range: TimeRange,
+        filters: Vec<DimFilter>,
+        order: SessionOrder,
+        limit: u32,
+    ) -> RollupQuery {
+        let order_by = match order {
+            SessionOrder::LastSeen => "last_seen",
+            SessionOrder::Events => "events",
+            SessionOrder::CredentialAttempts => "credential_attempts",
+            SessionOrder::Commands => "commands",
+            SessionOrder::Novelty => "max_novelty",
+        };
+        RollupQuery {
+            rollup: Rollup::SessionDaily,
+            range,
+            filters,
+            group_by: SESSION_DAILY
+                .dims
+                .iter()
+                .map(|d| d.name.to_owned())
+                .collect(),
+            order_by: Some(order_by.to_owned()),
+            limit,
+        }
+    }
+
+    /// A summary from a row of [`SessionSummary::query`]; `None` for rows of other queries.
+    pub fn from_row(row: &RollupRow) -> Option<Self> {
+        let time = |name: &str| match row.metric(name) {
+            Some(MetricValue::Time(t)) => t,
+            _ => None,
+        };
+        Some(Self {
+            session_id: row.dim("rshoney_session_id")?.to_owned(),
+            decoy_id: row.dim("rshoney_decoy_id")?.to_owned(),
+            source_ip: row.dim("source_ip")?.to_owned(),
+            events: row.count("events"),
+            credential_attempts: row.count("credential_attempts"),
+            commands: row.count("commands"),
+            files: row.count("files"),
+            exploit_events: row.count("exploit_events"),
+            max_novelty: match row.metric("max_novelty") {
+                Some(MetricValue::Float(f)) => f,
+                _ => None,
+            },
+            first_seen: time("first_seen"),
+            last_seen: time("last_seen"),
+        })
+    }
+}
 
 impl RollupSpec {
     /// Table of this roll-up for the events table `events_table`.

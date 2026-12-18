@@ -11,7 +11,112 @@ pub mod sec {
     pub const ENCRYPT: u16 = 0x0008;
     pub const INFO_PKT: u16 = 0x0040;
     pub const LICENSE_PKT: u16 = 0x0080;
+    pub const LICENSE_ENCRYPT_CS: u16 = 0x0200;
+    pub const SECURE_CHECKSUM: u16 = 0x0800;
     pub const FLAGSHI_VALID: u16 = 0x8000;
+}
+
+/// Length of the MAC signature of a non-FIPS security header.
+pub const MAC_LEN: usize = 8;
+
+/// A PDU protected by standard RDP security: the security header, the MAC and the
+/// cipher text (`TS_SECURITY_HEADER1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncryptedPdu<'a> {
+    pub header: SecurityHeader,
+    pub mac: [u8; MAC_LEN],
+    pub cipher: &'a [u8],
+}
+
+/// Splits the bytes after a basic security header whose flags contain `SEC_ENCRYPT`.
+pub fn parse_encrypted_body(
+    header: SecurityHeader,
+    body: &[u8],
+) -> Result<EncryptedPdu<'_>, DecodeError> {
+    let mut r = Reader::new(body);
+    let mac = r.array::<MAC_LEN>("security header dataSignature")?;
+    Ok(EncryptedPdu {
+        header,
+        mac,
+        cipher: r.take_rest(),
+    })
+}
+
+/// Appends a basic security header.
+pub fn put_security_header(out: &mut Vec<u8>, flags: u16, flags_hi: u16) {
+    out.put_u16_le(flags);
+    out.put_u16_le(flags_hi);
+}
+
+/// A Security Exchange PDU (`TS_SECURITY_PACKET`, [MS-RDPBCGR] 2.2.1.10.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityExchange {
+    /// Declared `length`.
+    pub length: u32,
+    /// `encryptedClientRandom` as sent, padding included.
+    pub encrypted_client_random: Vec<u8>,
+    /// Bytes after the declared length.
+    pub trailing: usize,
+}
+
+/// Parses the body of a Security Exchange PDU (after the basic security header). At most
+/// `max_len` bytes of encrypted random are accepted.
+pub fn parse_security_exchange(
+    body: &[u8],
+    max_len: usize,
+) -> Result<SecurityExchange, DecodeError> {
+    let mut r = Reader::new(body);
+    let length = r.u32_le("security exchange length")?;
+    let n = usize::try_from(length).unwrap_or(usize::MAX);
+    if n > max_len {
+        return Err(r.invalid(
+            "security exchange length",
+            format!("{n} bytes exceed {max_len}"),
+        ));
+    }
+    let encrypted_client_random = r
+        .take(n, "security exchange encryptedClientRandom")?
+        .to_vec();
+    Ok(SecurityExchange {
+        length,
+        encrypted_client_random,
+        trailing: r.remaining(),
+    })
+}
+
+/// The client's auto-reconnect cookie (`ARC_CS_PRIVATE_PACKET`, [MS-RDPBCGR] 2.2.4.3): the
+/// logon id of the session it wants back and the HMAC-MD5 verifier computed from the
+/// server's cookie.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoReconnectCookie {
+    /// `cbLen` (28 when well formed).
+    pub cb_len: Option<u32>,
+    /// `Version` (1 when well formed).
+    pub version: Option<u32>,
+    /// `LogonId`: the session the client was connected to.
+    pub logon_id: Option<u32>,
+    /// `SecurityVerifier` (16 bytes), hexadecimal.
+    pub security_verifier: Option<String>,
+    /// The cookie as sent, hexadecimal.
+    pub raw: String,
+}
+
+impl AutoReconnectCookie {
+    /// Decodes the cookie bytes; fields beyond the input are `None`.
+    pub fn parse(bytes: &[u8]) -> Self {
+        let mut r = Reader::new(bytes);
+        let cb_len = r.u32_le("arc cbLen").ok();
+        let version = r.u32_le("arc Version").ok();
+        let logon_id = r.u32_le("arc LogonId").ok();
+        let security_verifier = r.take(16, "arc SecurityVerifier").ok().map(hex::encode);
+        Self {
+            cb_len,
+            version,
+            logon_id,
+            security_verifier,
+            raw: hex::encode(bytes),
+        }
+    }
 }
 
 /// `TS_INFO_PACKET` flags used by the parser.
@@ -57,6 +162,9 @@ pub struct ExtendedInfo {
     pub client_session_id: Option<u32>,
     pub performance_flags: Option<u32>,
     pub auto_reconnect_cookie_len: Option<u16>,
+    /// The auto-reconnect cookie, decoded.
+    #[serde(default)]
+    pub auto_reconnect_cookie: Option<AutoReconnectCookie>,
     pub dynamic_dst_time_zone_key_name: Option<String>,
     pub dynamic_daylight_time_disabled: Option<u16>,
 }
@@ -223,8 +331,11 @@ fn parse_extended(ir: &mut InfoReader<'_, '_>) -> Result<ExtendedInfo, DecodeErr
     });
     opt!(2, {
         let cb = ir.r.u16_le("info cbAutoReconnectCookie")?;
-        ir.r.skip(usize::from(cb), "info autoReconnectCookie")?;
+        let cookie = ir.r.take(usize::from(cb), "info autoReconnectCookie")?;
         ext.auto_reconnect_cookie_len = Some(cb);
+        if !cookie.is_empty() {
+            ext.auto_reconnect_cookie = Some(AutoReconnectCookie::parse(cookie));
+        }
     });
     opt!(4, { ir.r.skip(4, "info reserved")? });
     opt!(2, {
@@ -255,6 +366,13 @@ pub fn encode_license_error(p: &LicenseErrorAlert) -> Vec<u8> {
     let mut out = Vec::with_capacity(20);
     out.put_u16_le(p.security_flags);
     out.put_u16_le(p.security_flags_hi);
+    out.extend_from_slice(&encode_license_error_body(p));
+    out
+}
+
+/// The License Error PDU after its security header (preamble and error message).
+pub fn encode_license_error_body(p: &LicenseErrorAlert) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
     out.put_u8(0xFF); // ERROR_ALERT
     out.put_u8(p.preamble_flags);
     out.put_u16_le(16);

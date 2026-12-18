@@ -35,7 +35,7 @@ cluster → malware → alert → publish`. Every stage is always built; an anal
 | enrich | source | rsh-enrich fast path inline; full path in a bounded side lane with a deadline (late results become `EnrichmentUpdate` records attached to the session); source class and scanner claims; client fingerprints through rsh-fingerprint; honeytoken recognition in credentials, bounded text fields and the request body. |
 | credentials | single | rsh-credintel intake for every credential event (keyed hash, seal, detectors, directory match, honey credentials). After it, the event carries only what the protected record exposes; copies of the secret elsewhere in the event, the raw bytes and the canonical forms are redacted. |
 | attribute | source | rsh-attrib: vulnerability, attack stage, techniques, tool and actor on the event (`rshoney.attribution`, `rshoney.actor`); findings. |
-| novelty | source | rsh-novelty: scores against a baseline shared through `Services` (`rshoney.novelty`); candidate findings. |
+| novelty | source | rsh-novelty: scores against a baseline shared through `Services` (`rshoney.novelty`); candidate findings. With `store.novelty_baseline.enabled`, each lane hands what it learnt since the last hand-over to a periodic job that merges it into one baseline in rsh-store, which every lane (and the next start) reads. With the store, each lane polls the analysts' verdicts rsh-api writes in the keyed documents (namespace `novelty_verdicts`) and applies those on candidates its engine holds with `Engine::apply_verdict` (state, priors, suppression), once per checkpointed engine state. |
 | sessionise | session | Session summaries from transactions; out-of-order, late and duplicate events; sessions across restarts; closes by inactivity, connection close, maximum duration and capacity, with a reason; rate-limited opened/updated/closed records on the live feed. |
 | visits | source | Sessions of one source across decoys within a gap window. |
 | cluster | single | rsh-cluster: links between sessions and sources, actors and campaigns (created, merged, split, ended) as `Link` and `Finding` records. |
@@ -100,9 +100,9 @@ cluster → malware → alert → publish`. Every stage is always built; an anal
 | `Indicator` | `published_indicators` in the feed `rsh-workers-observed` (disabled, TLP red) | `indicator`, once |
 | `Publication` (delivered) | `published_indicators` in the destination's feed, when that feed is a known id | `publication`, once |
 | `Link` | `source_links` row (unique `type|from|to`; strength and evidence follow) | `link`, once |
-| `Credential` | none | `credential`, once (90 days) |
-| `EnrichmentUpdate` | none | `enrichment_update`, once |
-| `Quarantine` | none | `quarantine`, once |
+| `Credential` | `credential_records` row, once (record id, observation context, user name, keyed `user_hash`/`secret_hash`/`pair_hash` as `<key id>:<hex>`, secret kind, scheme, length, flags, shape features; never the clear secret nor the sealed material, which stay in the restricted document); purged with `credentials_days` | `credential`, once (90 days) |
+| `EnrichmentUpdate` | `enrichment_updates` row, once (source, session, event key, changed fields, ASN, organisation, country, reverse DNS, network classes, allow-listing, the bounded context) | `enrichment_update`, once |
+| `Quarantine` | `quarantines` row, once (stage, code, detail, subject, stream position, producer, payload digest and length) | `quarantine`, once |
 | `Custom` | none | `custom`, once |
 | `Event` | the event store | — |
 
@@ -114,10 +114,45 @@ a namespace, a bucket or a key: those come from the record kind and digests. Ret
 kind (`store.sinks.retention`): 400 days by default, credentials 90, delivery ledger 30,
 checkpoints and cluster actor mappings kept. Other documents: `projection_failure` (a typed
 row the store refused, with the reason), `rejected_event`, `cluster_actor` (cluster actor →
-row id), `delivery_ledger`, and the checkpoint chunks (`rsh-workers/checkpoint/<name>`).
+row id), `delivery_ledger`, the checkpoint chunks (`rsh-workers/checkpoint/<name>`) and the
+novelty baseline (`rsh-workers/novelty-baseline/<name>`: chunks `b<generation>.<n>` and a
+`head` written under compare-and-set).
+
+Checkpoints (store and KV backends) are incremental: each stage-lane snapshot is cut into
+content-defined chunks (gear rolling hash, at most `chunk_bytes`) stored once under their
+SHA-256 (`k<digest>`); a manifest lists each blob's length, digest and chunks; the head
+(`format: manifest/1`) names the manifest and is written last. A commit writes only the chunks
+the previous checkpoint did not have and then deletes the chunks nothing references any more,
+so an idle lane, or the unchanged part of a large one, is not written again. Every chunk, blob
+and the manifest are verified on load. Checkpoints written whole by earlier versions are still
+loaded.
+
+The novelty baseline hand-over is exactly once across restarts: at each checkpoint barrier a
+lane moves what it learnt into a numbered pending layer (still read for scoring, saved in the
+lane snapshot), submits it to the job only once the checkpoint holding it is committed, and
+drops it once the job reports it stored. The job merges deltas in order per contributor
+(`<name>/lane-<i>.<epoch>`), skips sequence numbers it has already merged, and writes the
+merged baseline with its per-contributor high-water marks in one compare-and-set.
+
+Analyst verdicts on novelty candidates come the other way. rsh-api writes each verdict once,
+in the `rsh_novelty::Verdict` JSON form, as a keyed document: namespace `novelty_verdicts`, key
+the verdict id (`nvd_…`, equal to its `id` field). It never changes or deletes it. Every
+novelty lane lists the namespace every `poll_interval_ms`. It reads the keys it has not
+settled, at most `max_reads_per_poll` per poll, and keeps the verdicts whose candidate its
+engine does not hold for `unknown_retry_secs`. It hands at most `max_applies_per_poll` to
+`Engine::apply_verdict`, oldest analyst time first. The keys it settled (applied, already in
+the engine, refused, malformed, not held) are saved in the lane snapshot next to the engine
+state they changed. After a restart, a verdict applied after the checkpoint is applied again,
+because its effect was lost with that state; the others are not read again. Above
+`max_tracked` keys, the lowest leave the set and become a floor: every key at or below the
+floor counts as settled.
 
 Read side: `StoreSinks::reader` (`DerivedReader`: `session(id)`, `records(kind, max)`,
-`rows::<Entity>(max)`), or rsh-store's own query API on the same backends.
+`rows::<Entity>(max)`; typed, field-queryable reads `query::<Entity>(&RowQuery)` (filters,
+sort, keyset paging in the store) and `aggregate::<Entity>(&RowFilter, &RowAggregate)`, and
+the shortcuts `session_row(id)`, `credentials_of_session(id, max)`,
+`enrichment_of_session(id, max)`, `quarantines_by_code(code, max)`), or rsh-store's own query
+API on the same backends. The intake tables come with rsh-store migration 0004.
 
 ## Running it
 
@@ -128,7 +163,9 @@ rsh-workers --config workers.yaml --check --offline   # the same without contact
 rsh-workers --config workers.yaml --dev      # allow in-memory outputs (development only)
 rsh-workers --config workers.yaml replay --jsonl events.jsonl --from 2026-12-01T00:00:00Z \
     --to 2026-12-02T00:00:00Z --stages ingest,normalise,sessionise --derived-out derived.jsonl
-rsh-workers replay --stream EVENTS --consumer replay-1 …   # from the bus (dedicated consumer)
+rsh-workers replay --stream EVENTS --from 2026-12-01T00:00:00Z --to … # from the bus: ephemeral
+                                             # consumer starting at --from, ends at --to
+rsh-workers replay --stream EVENTS --consumer replay-1 …   # through a dedicated durable consumer
 ```
 
 `run` refuses to start when an output would not survive the process (memory or no event or
@@ -184,6 +221,8 @@ store:
     retention: { default_days: 400, per_kind: { credential: 90 } }
   objects: true                               # the malware stage reads samples from S3
   delivery_ledger: true                       # the publish stage's ledger in rsh-store
+  novelty_baseline: { enabled: false, name: workers, interval_ms: 300000,
+                      chunk_bytes: 1048576, max_queued: 4096 }  # + limits (rsh-novelty BaselineLimits)
 development: false
 ops: { listen: "127.0.0.1:9102" }     # non-loopback needs allow_non_loopback: true
 log: { format: json, level: info }
@@ -205,6 +244,21 @@ stages:
   sessionise:  { inactivity_secs: 900, connection_grace_secs: 60, max_duration_secs: 86400,
                  update_interval_ms: 5000 }
   visits:      { gap_secs: 1800 }
+  novelty:
+    deltas: { interval_ms: 300000, max_pending: 4 }  # lane hand-over cadence
+    verdicts:                         # analysts' verdicts from rsh-api (needs the store)
+      enabled: true
+      namespace: novelty_verdicts
+      poll_interval_ms: 10000         # per lane
+      max_keys_per_poll: 100000       # rsh-store's default cap on a namespace
+      max_reads_per_poll: 256
+      max_applies_per_poll: 64        # batch handed to the engine per poll
+      max_doc_bytes: 65536            # larger documents are skipped as malformed
+      max_held: 4096                  # read, not applied yet (candidate not held here yet)
+      unknown_retry_secs: 3600        # then settled as not held
+      max_tracked: 100000             # settled keys kept in the lane snapshot
+      store_timeout_ms: 500           # per store call
+      poll_budget_ms: 1000            # per poll (at most 1500: the tick's deadline is 2 s)
 ```
 
 Environment overrides (deploy/dev/README.md): `RSH_NATS_URL` (sets `bus.kind: nats`),
@@ -279,6 +333,15 @@ let pipeline_sinks = sinks.sinks();                 // Sinks { events, derived, 
 sinks.reader.records(DocKind::Session, 1000).await?; sinks.reader.rows::<Alert>(1000).await?;
 StoreStateBackend::new(backends.docs.clone(), "workers", 512 * 1024)?;  // checkpoints
 StoreDeliveryLedger::spawn(sinks.docs.clone(), 4096);                    // publish ledger
+
+// Novelty shared baseline (stages::novelty); app::run does this when enabled
+let job = BaselineJob::open(backends.docs.clone(), &settings, state_limits, env).await?;
+services.insert(job.sink());                        // Arc<dyn DeltaSink>: the lanes hand over
+let task = job.clone().spawn(cancel.clone());       // merges every interval_ms
+job.flush().await?;                                 // -> FlushReport { merged, duplicates, .. }
+// Analysts' verdicts for the novelty lanes; app::store_services inserts it with the store
+services.insert(NoveltyVerdictStore(backends.docs.clone()));  // Arc<dyn ActorStateStore>
+// config: stages.novelty.verdicts = VerdictFeedConfig (namespace VERDICTS_NAMESPACE)
 app::check_reachability(&cfg, env).await;           // -> Vec<Reach { what, ok, detail }>
 
 // Outputs
@@ -376,22 +439,78 @@ Assumed, not verified against a production system:
 
 ## Known gaps
 
-- Snapshots are full, not incremental: a lane with tens of thousands of open sessions writes
-  them all at every checkpoint (chunked in the KV backend). Fine at the documented scale; an
-  incremental format is the next step if checkpoints grow.
-- rsh-credintel's store aggregates (per-secret counters) are rebuilt on restore by replaying a
-  bounded ring of recent records (`replay_records`), not checkpointed exactly: rsh-credintel
-  has no snapshot and restore of its aggregates. Record and finding ids are made
-  deterministic through the item environment.
-- Novelty's shared baseline is not yet written by a periodic job into rsh-store: rsh-novelty
-  has no way to merge per-lane state into a baseline (no merge for its distinct counters and
-  count-min sketches).
-- Sessions, visits, findings, links, credential records, enrichment updates and quarantines
-  have no typed rsh-store table: they live in the generic document form, readable through
-  `DerivedReader` but not queryable by field.
+- Incremental checkpoints still serialise each lane's whole snapshot at every checkpoint
+  (only the writes are incremental), and a stage whose encoding reorders its state (hash
+  maps) changes more chunks than it changed data. Chunks left by a crash between the head
+  write and the clean-up, or by a commit whose previous manifest could not be read, are
+  removed by the orphan sweep (`state.{kv,store}.orphan_sweep`: every 100 commits by
+  default, first commit after start included, listing bounded by `max_keys`, deletes by
+  `max_deletes`, counters `rsh_workers_checkpoint_orphan_*`). A bus bucket whose `KvStore`
+  cannot list keys (`Unsupported`) is not swept. The sweep runs inside the commit, so a
+  large namespace delays that commit by up to `list_timeout_ms` plus the deletes. The file
+  backend writes whole checkpoints.
+- The credentials stage checkpoints rsh-credintel's own snapshot (`format: credentials/2`).
+  A snapshot of another rsh-credintel version starts empty (counter `restore_dropped`);
+  checkpoints of the earlier format are replayed through the bounded ring
+  (`replay_records`). Pepper `rotation` is checked against the key file's pepper ids at
+  start only.
+- The cluster stage's analyst queue (`cluster_ops` documents) is listed with rsh-store's
+  `keys(namespace, limit)`, which has no cursor: settled documents get a TTL
+  (`settled_ttl_secs`, 30 days) and are remembered (bounded), and a listing that reaches
+  `max_keys_per_poll` is reported (`ops_listing_truncated`). Operations are applied at most
+  once (outcomes held in the checkpoint, written back after it commits); the rsh-api side
+  that writes the documents is not part of this crate.
+- The alert stage writes its engine state to rsh-store after each committed checkpoint and
+  reloads it in the background at start: the first item waits up to `warm_wait_ms`; state
+  arriving later is merged (`state_reload_late`). A `ClearNamespace` write deletes at most
+  64 000 keys. Writes taken but not yet written at a crash are in the checkpoint and
+  requeued on restore.
+- The attribution stage's feature trackers (`max_feature_trackers` per lane) are restored
+  from the checkpoint as they were, without re-applying a smaller cap until the next
+  eviction.
+- The enrichment list refresher and provider retry run from lane 0 only; their refresh state
+  is in lane 0's checkpoint. Lists are fetched only from their configured `refresh.location`
+  (HTTPS, no redirect, no proxy, `list_fetch.max_bytes`, `timeout_ms`).
+- rsh-fingerprint's JA4+ kinds are not computed here (the `ja4plus` feature is off and no
+  packet-trace, DHCP or NTP material is built); when they arrive in annotations they are
+  carried by name (`rshoney.ssh.ja4ssh`, cluster evidence map, publishable `ja4ssh`, `ja4d`,
+  `ja4n`). Session summaries keep only JA3, JA4, HASSH and JA4H.
+- The novelty baseline job runs in every workers process that enables it, all writing the
+  same baseline under compare-and-set (reloaded and merged on conflict); contributors are per
+  lane and epoch, so a lane whose snapshot is lost starts a new contributor and the old one's
+  high-water mark stays in the baseline. A delta the baseline refuses (limits) is counted and
+  dropped. Replay never hands over.
+- Novelty verdicts (`stages.novelty.verdicts`) have these limits:
+  - **Listing.** `keys(namespace, limit)` has no cursor, and the API never deletes a verdict.
+    So every lane lists the whole namespace at each poll, up to `max_keys_per_poll`. A
+    truncated listing is counted (`verdicts_listings_truncated`), and the keys past it are not
+    seen. Lanes do not share the listing.
+  - **Lanes.** Candidate ids are per engine (`c1-<template>-<n>`), and the API groups the
+    lanes' findings by that id. So a verdict goes to every lane whose engine holds a
+    candidate of that id, even when two lanes' candidates of one id are different payload
+    clusters. A lane that only creates the candidate after `unknown_retry_secs` does not get
+    the verdict.
+  - **Order.** Verdicts are applied in the order they are read, and each poll's batch is
+    sorted by analyst time. A verdict delivered late (the API re-sends a failed delivery at
+    the candidate's next triage) is applied after newer ones. A key at or below the
+    `max_tracked` floor is never read.
+  - **Rescoring.** Verdicts are applied on wall-clock ticks, so a lane restored from a
+    checkpoint applies the later verdicts again at a different point among the replayed
+    events. Its scores can then differ slightly from the first run. Replay turns ticks off
+    and applies no verdicts.
+  - **Write-back and reverts.** Nothing is written back to the API's documents; the counters
+    are the only report. `Engine::revert_verdict` is not driven: the API has no revert.
+  - **Notes.** The engine keeps each verdict's note in its log (`engine.priors.max_log`), so
+    the note is part of the lane snapshot.
 - PostgreSQL's keyed-document store counts a namespace's entries on every insert; 256 shards
   per kind keep each namespace small.
-- Clear secrets live briefly in rsh-core `String`s during intake and are not zeroised there.
-- Bus replay selects by publish time through a dedicated consumer that reads the stream from
-  the start; a start-time consumer in rsh-bus would avoid the scan.
+- Clear secrets are zeroised where this crate owns the buffer (the credential detail, the
+  captured secret, scrub needles and intermediate copies, replaced header and line values,
+  the key file text and parsed keys), but copies inside rsh-core `Event` strings made before
+  intake, the shared `Bytes` of the raw payload and allocator reallocations cannot be wiped
+  from here.
 - Visit session and decoy counts are lower bounds once the tracking limits are reached.
+- No new tests were written for this round's additions (cluster operation queue, alert
+  state persistence, digests, feature trackers, list fetcher, durable delivery state,
+  signed packages, orphan sweep) or for the novelty verdict feed: only `cargo check
+  --all-targets` was run.

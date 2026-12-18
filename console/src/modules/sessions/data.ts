@@ -3,24 +3,30 @@
  * these hooks and never call the transport themselves.
  */
 
-import { useMemo } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { useMemo, useState } from 'react';
 import {
+  apiQueryKey,
   etagOf,
+  operation,
   rangeParams,
   useApiInfiniteList,
   useApiMutation,
   useApiQuery,
+  useApiStream,
   useDownloadHref,
   useExport,
 } from '@/api';
+import { QUERY_ROOT } from '@/api/hooks';
 import type {
   FieldCatalog,
+  LiveEvent,
   ReplayKind,
   SessionAction,
   SessionActionBody,
   SavedSearchView,
 } from '@/api/schemas';
-import type { FieldDescriptor } from '@/lib/query';
+import { quoteValue, type FieldDescriptor } from '@/lib/query';
 
 /** Rows per page of the session search (the API accepts up to 500). */
 export const SESSION_PAGE_SIZE = 100;
@@ -78,6 +84,42 @@ export function useSession(id: string) {
   return useApiQuery('getSession', id ? { path: { id } } : null);
 }
 
+/** Shortest interval between two refreshes of a followed session, ms. */
+export const FOLLOW_REFRESH_MS = 3_000;
+
+/**
+ * Follows a session in progress (docs/05 §2.2): the live feed (`streamSessions`) filtered on the
+ * session's identifier, delivered in batches; each batch refreshes the session and its replay at
+ * most every `FOLLOW_REFRESH_MS`. `false` (an ended session) disconnects.
+ */
+export function useFollowSession(id: string, ongoing: boolean) {
+  const qc = useQueryClient();
+  const [last, setLast] = useState<LiveEvent | null>(null);
+  const stream = useApiStream(
+    'streamSessions',
+    ongoing && id ? { query: { q: `id:${quoteValue(id)}` } } : null,
+    {
+      batching: { intervalMs: FOLLOW_REFRESH_MS, maxQueued: 50 },
+      onBatch: (events) => {
+        const latest = events.filter((e) => e.data.session.id === id).at(-1);
+        if (!latest) return;
+        setLast(latest.data);
+        void qc.invalidateQueries({ queryKey: apiQueryKey('getSession', { path: { id } }) });
+        // Partial key: this session's replay pages, whatever their kind and paging.
+        void qc.invalidateQueries({
+          queryKey: [
+            QUERY_ROOT,
+            operation('getSessionReplay').module,
+            'getSessionReplay',
+            { path: { id } },
+          ],
+        });
+      },
+    },
+  );
+  return { stream, last };
+}
+
 /** Replay frames of a session (attacker bytes as base64 data; never rendered as markup). */
 export function useSessionReplay(id: string, kind: ReplayKind | null, enabled = true) {
   return useApiQuery(
@@ -98,6 +140,38 @@ export function useSessionAction(id: string) {
     run: (action: SessionAction, body: SessionActionBody) =>
       mutation.mutateAsync({ path: { id, action }, body }),
   };
+}
+
+/** The audit-log filter of everything done to a session and its recording. */
+export function custodyQuery(sessionId: string, digests: readonly string[]): string {
+  return [sessionId, ...digests]
+    .filter((v, i, all) => v && all.indexOf(v) === i)
+    .map((v) => `object_id:${quoteValue(v)}`)
+    .join(' OR ');
+}
+
+/**
+ * The custody record of a session (`getSessionCustody`, an audited read): the recorder's sealed
+ * manifest re-hashed by the API, the seal check, the manifest's position in its decoy's chain,
+ * the recorded artifacts, and the audit trail of the session and its recording. `enabled`
+ * false (another tab is open) skips the call.
+ */
+export function useSessionCustody(sessionId: string, enabled = true) {
+  return useApiQuery('getSessionCustody', sessionId ? { path: { id: sessionId } } : null, {
+    enabled,
+    staleTime: 60_000,
+  });
+}
+
+/**
+ * Lab evidence of a session (`getSessionLabEvidence`, an audited read): what the reference
+ * systems answered to its requests (bytes as base64 data, never rendered) and each lab replay.
+ */
+export function useSessionLabEvidence(sessionId: string, enabled = true) {
+  return useApiQuery('getSessionLabEvidence', sessionId ? { path: { id: sessionId } } : null, {
+    enabled,
+    staleTime: 60_000,
+  });
 }
 
 /** Downloads an evidence link: only the platform's recordings, through `downloadObject`. */

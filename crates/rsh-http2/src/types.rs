@@ -39,6 +39,14 @@ pub struct StreamMeta {
     pub body_truncated: bool,
     /// Stream 1 created by an `Upgrade: h2c` request (fields come from HTTP/1).
     pub upgraded: bool,
+    /// The request was handed over before its body ([`H2Handler::stream_request`]); the
+    /// body arrives through a [`crate::RequestBodyStream`].
+    #[serde(default)]
+    pub body_streamed: bool,
+    /// A request the server promised (PUSH_PROMISE, persona `push`): the client stream it
+    /// was promised on. The request's fields were built by the engine, not received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_from: Option<u32>,
 }
 
 /// One request, as received.
@@ -244,6 +252,40 @@ pub trait H2Handler: Send + Sync + 'static {
 
     /// Receives telemetry. Must not block.
     fn on_event(&self, _conn: &ConnInfo, _event: &H2Event) {}
+
+    /// Asked once the header block of a request with a body is complete: `true` hands the
+    /// request over at once to [`H2Handler::handle_stream`], its body following as it
+    /// arrives (CONNECT tunnels, uploads). Default: `false` (the body is buffered and
+    /// [`H2Handler::handle`] gets the complete request).
+    fn stream_request(&self, _conn: &ConnInfo, _request: &H2Request) -> bool {
+        false
+    }
+
+    /// Produces the plan for a request handed over before its body. Body bytes are
+    /// credited back to the client (WINDOW_UPDATE, per `flow_control`) only as
+    /// [`crate::RequestBodyStream::next`] returns them, so a handler that stops reading
+    /// stalls the client instead of filling memory. The response can be written
+    /// progressively with the [`crate::ResponseWriter`]; once used, return
+    /// [`ResponsePlan::NoResponse`] (or `Reset`, `Goaway`, `Close` to end after what was
+    /// written). The default collects the body (up to `limits.max_request_body_bytes`,
+    /// the rest counted and dropped) and calls [`H2Handler::handle`].
+    fn handle_stream<'a>(
+        &'a self,
+        conn: &'a ConnInfo,
+        stream: crate::stream::StreamingRequest,
+    ) -> BoxFuture<'a, ResponsePlan> {
+        Box::pin(async move {
+            let crate::stream::StreamingRequest {
+                mut request, body, ..
+            } = stream;
+            let limit = body.collect_limit();
+            let collected = body.collect(limit).await;
+            request.body = collected.data;
+            request.trailers = collected.trailers;
+            request.meta.body_truncated |= collected.truncated;
+            self.handle(conn, request).await
+        })
+    }
 }
 
 /// How the connection reached (or failed to reach) HTTP/2.
@@ -408,6 +450,16 @@ pub enum H2Event {
         stream_id: u32,
         credential: CapturedCredential,
     },
+    /// Emitted once per violation kind when the connection ends: `Anomaly` events past
+    /// `limits.max_anomaly_events_per_kind` that were counted instead of emitted.
+    AnomaliesSuppressed { violation: Violation, count: u32 },
+    /// A PUSH_PROMISE was sent (persona `push`).
+    PushPromised {
+        stream_id: u32,
+        promised_stream_id: u32,
+        method: String,
+        path: String,
+    },
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -465,6 +517,9 @@ pub struct H2Summary {
     /// request bodies, pending output).
     pub peak_buffered_bytes: u64,
     pub close: CloseReason,
+    /// PUSH_PROMISE frames sent.
+    #[serde(default)]
+    pub pushes_promised: u32,
 }
 
 /// Errors that prevent serving at all. Once serving has started, every outcome (including

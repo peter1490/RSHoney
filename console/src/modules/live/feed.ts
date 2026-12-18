@@ -56,7 +56,13 @@ export function applyEvents(feed: Feed, events: readonly LiveEvent[], max = MAX_
 
 /** Queues an event while paused; the oldest waiting events go when the queue is full. */
 export function queueEvent(feed: Feed, event: LiveEvent, max = MAX_FEED_ROWS): Feed {
-  const pending = [...feed.pending, event];
+  return queueEvents(feed, [event], max);
+}
+
+/** Queues a batch of events while paused (oldest first), bounded like `queueEvent`. */
+export function queueEvents(feed: Feed, events: readonly LiveEvent[], max = MAX_FEED_ROWS): Feed {
+  if (events.length === 0) return feed;
+  const pending = [...feed.pending, ...events];
   const overflow = Math.max(0, pending.length - max);
   return {
     ...feed,

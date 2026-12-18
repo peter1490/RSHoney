@@ -10,12 +10,13 @@ from `rsh_base::Env`.
 
 | Module | What it holds |
 |---|---|
-| `ids` | Typed, prefixed, time-sortable IDs (`dcy_`, `prs_`, `sns_`, `ses_`, `txn_`, `act_`, `cmp_`, `art_`, `tok_`, `alr_`, `cas_`) |
+| `ids` | Typed, prefixed, time-sortable IDs (`dcy_`, `prs_`, `sns_`, `ses_`, `txn_`, `act_`, `cmp_`, `art_`, `tok_`, `alr_`, `cas_`); `IdGenerator` for strictly increasing IDs |
 | `event` | The event envelope (ECS names plus `rshoney.*`), typed per-dataset payloads, the flat projection |
 | `schema` | JSON Schema generation (`schemas/event.schema.json`) and field-path listing |
 | `persona` | Typed persona fact sheet, YAML loading with precise errors, dotted-path facts, consistency checker |
 | `fleet` | Desired state (decoys, sensors, farm nodes, twin pools), validation, ed25519 signing |
-| `ports` | Object-safe async traits `EventSink`, `ObjectStore`, `ActorStateStore`, `SecretBox`, plus in-memory doubles |
+| `ports` | Object-safe async traits `EventSink`, `ObjectStore`, `ActorStateStore` (with optional revisions and compare-and-swap), `SecretBox`, plus in-memory doubles |
+| `ocsf` | OCSF exporter driven by the mapping table (`schemas/ocsf-mapping.yaml`, bundled as `data/ocsf-mapping.yaml`) |
 | `vocab` | `Severity` (docs/05 §6), `SourceClass` (docs/06 §4.4), `ResponseSource`, `Fidelity`, `AttackStage`, `ExposureClass` |
 | `timestamp`, `digest`, `profile_ref` | `Timestamp` (UTC, canonical RFC 3339), `Sha256Digest`, `ProfileRef` (`name@version`) |
 
@@ -27,6 +28,14 @@ let decoy = DecoyId::generate(env);              // time from env.now(), randomn
 let parsed: DecoyId = "dcy_01h455vb4pex5vsknk084sn02q".parse()?;  // strict: prefix, v7, variant
 let any: AnyId = text.parse()?;                  // any of the 11 kinds
 decoy.created_at(); decoy.uuid(); decoy.cast::<kind::Persona>();
+static IDS: IdGenerator = IdGenerator::new();   // RFC 9562 method 2: strictly increasing,
+let s: SessionId = IDS.generate(env);           // also within one millisecond or a clock step back
+let s = SessionId::generate_with(&IDS, env);
+
+// OCSF export (redacted view; the credential secret is never exported).
+let exporter = OcsfExporter::bundled(OcsfOptions::default())?;  // or OcsfExporter::new(&OcsfMapping::from_yaml_str(y)?, opts)
+match exporter.export(&event) { OcsfExport::Event(obj) => {}, OcsfExport::Skipped(why) => {} }
+let v: Option<serde_json::Value> = exporter.export_value(&event);
 
 // Events.
 let mut e = Event::from_payload(Timestamp::now(env), Payload::Ssh(detail)); // sets dataset, kind, category, type, protocol
@@ -61,7 +70,11 @@ let desired = DesiredState::verify(&doc, &trusted_keys)?;   // kind-bound, stric
 // Ports (all return rsh_base::BoxFuture, usable as Arc<dyn Trait>).
 trait EventSink       { fn publish(&self, &Event) -> Result<(), PortError>; }
 trait ObjectStore     { fn put(&self, Bytes) -> StoredObject; fn get(&self, &Sha256Digest) -> Option<Bytes>; fn exists(..) -> bool; }
-trait ActorStateStore { fn get(ns, key) -> Option<Bytes>; fn put(ns, key, Bytes, ttl: Option<Duration>); fn delete(ns, key); fn keys(ns, limit) -> Vec<String>; }
+trait ActorStateStore { fn get(ns, key) -> Option<Bytes>; fn put(ns, key, Bytes, ttl: Option<Duration>); fn delete(ns, key); fn keys(ns, limit) -> Vec<String>;
+                        // optional (defaults refuse with PortError::Invalid(REVISIONS_UNSUPPORTED)):
+                        fn supports_revisions() -> bool; fn get_revisioned(ns, key) -> Option<Revisioned>;
+                        fn compare_and_swap(ns, key, expected: Option<u64>, Bytes, ttl) -> SwapOutcome;
+                        fn delete_if_revision(ns, key, expected: u64) -> SwapOutcome; }
 trait SecretBox       { fn seal(context, &[u8]) -> SealedSecret; fn open(context, &SealedSecret) -> Vec<u8>; fn keyed_hash(context, &[u8]) -> String; }
 ```
 
@@ -120,6 +133,7 @@ Wire rules:
 | `rshoney.twin` | Twin lifecycle. | `rshoney.twin` | `state` | `host` |
 | `rshoney.alert` | Alert raised. | `rshoney.alert` | `alert` | `intrusion_detection` |
 | `rshoney.anomaly` | Protocol anomaly. | `rshoney.anomaly` | `event` | `network` |
+| `rshoney.tunnel` | Sensor tunnel and decoy address lifecycle: sensors authorised, up, down, roamed, revoked, heartbeats, address conflicts, decoy hosts started and stopped. | `rshoney.tunnel` | `event` | `network` |
 <!-- datasets:end -->
 
 ## Flat projection
@@ -342,13 +356,27 @@ desired state).
 
 ## Known gaps
 
-- `ActorStateStore` has no compare-and-swap or revision; concurrent writers last-write-win.
-- IDs generated within the same millisecond are not ordered among themselves (random tail).
-- The OCSF mapping is a correspondence table; there is no exporter in this crate.
+- Revisions and compare-and-swap on `ActorStateStore` are opt-in: only
+  `MemoryActorStateStore` implements them here; a store adapter that does not override them
+  refuses with `REVISIONS_UNSUPPORTED` (no non-atomic emulation). `put` stays last-write-wins.
+- `Id::generate` is unchanged (random tail): only IDs drawn from one `IdGenerator` are ordered
+  within a millisecond.
+- The OCSF exporter reads its table from `data/ocsf-mapping.yaml`, a copy of
+  `schemas/ocsf-mapping.yaml` that must be refreshed when the published table changes. The
+  published table has no entry for `rshoney.tunnel` yet (it should map to `class_uid: null`,
+  internal telemetry), so `tests/ocsf_mapping.rs` fails until it does; tunnel events are
+  skipped by the exporter (`OcsfSkip::DatasetNotMapped`).
+- `schemas/event.schema.json` predates the `rshoney.tunnel` dataset: regenerate it with
+  `RSH_UPDATE_SCHEMAS=1 cargo test --test schema_fresh`.
 - `rsh_base::CapturedSecret` has no `JsonSchema`, so the schema uses a hand-written mirror
   (`CapturedSecretSchema`); a change to that enum in `rsh-base` must be mirrored here.
 - Persona checks cover dates, names and duplicates; product-specific consistency (for example a
   FortiOS build against its release date) belongs to profile descriptors.
+- The client SYN now has a typed home, `rshoney.connection.client_syn`
+  (`ConnectionDetail::client_syn`, `ClientSynDetail`, wire-compatible with the farm's former
+  `extra` entry), and `TunnelAction::HubRestarted` (`hub_restarted`) exists: both change the
+  event schema, and `schemas/` was not regenerated. The SYN has no flat (ClickHouse) column
+  yet; its fields reach storage only through the JSON document.
 
 ## Tests
 

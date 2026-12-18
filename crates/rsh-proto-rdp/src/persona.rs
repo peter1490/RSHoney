@@ -30,6 +30,37 @@ pub struct RdpPersona {
     pub timeouts: TimeoutsPersona,
     pub limits: LimitsPersona,
     pub violations: ViolationsPersona,
+    /// Standard RDP security (RSA key exchange, RC4 encryption and MAC), used when a rule
+    /// selects `rdp`. Required in that case.
+    #[serde(default)]
+    pub standard_security: Option<StandardSecurityPersona>,
+    /// RDSTLS, used when a rule selects `rdstls`. Required in that case.
+    #[serde(default)]
+    pub rdstls: Option<RdstlsPersona>,
+    /// Capability exchange and connection finalisation after licensing. `None`: the
+    /// persona's ending follows licensing directly.
+    #[serde(default)]
+    pub activation: Option<ActivationPersona>,
+}
+
+/// Byte strings written as hexadecimal text in persona documents.
+pub mod hex_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// Serialises bytes as lower-case hexadecimal.
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(bytes))
+    }
+
+    /// Parses hexadecimal, ignoring ASCII whitespace and `:` separators.
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(d)?;
+        let digits: String = text
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && *c != ':')
+            .collect();
+        hex::decode(digits).map_err(serde::de::Error::custom)
+    }
 }
 
 /// X.224 Connection Confirm fields.
@@ -61,6 +92,10 @@ pub enum RefPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecurityProtocol {
+    /// `PROTOCOL_RDP` (value 0): standard RDP security, RSA key exchange and RC4. Selecting
+    /// it needs [`RdpPersona::standard_security`]. Not part of [`Self::ALL`], which lists the
+    /// protocols that have a bit.
+    Rdp,
     /// `PROTOCOL_SSL` (TLS).
     Ssl,
     /// `PROTOCOL_HYBRID` (CredSSP).
@@ -83,9 +118,10 @@ impl SecurityProtocol {
         Self::Rdsaad,
     ];
 
-    /// The protocol's bit in `requestedProtocols` / `selectedProtocol`.
+    /// The protocol's bit in `requestedProtocols` / `selectedProtocol` (0 for `rdp`).
     pub const fn bit(self) -> u32 {
         match self {
+            Self::Rdp => 0x00,
             Self::Ssl => 0x01,
             Self::Hybrid => 0x02,
             Self::Rdstls => 0x04,
@@ -96,7 +132,18 @@ impl SecurityProtocol {
 
     /// Whether this engine can carry the protocol after selecting it.
     pub const fn implemented(self) -> bool {
-        matches!(self, Self::Ssl | Self::Hybrid | Self::HybridEx)
+        matches!(
+            self,
+            Self::Rdp | Self::Ssl | Self::Hybrid | Self::HybridEx | Self::Rdstls
+        )
+    }
+
+    /// Whether the protocol runs over TLS.
+    pub const fn needs_tls(self) -> bool {
+        matches!(
+            self,
+            Self::Ssl | Self::Hybrid | Self::HybridEx | Self::Rdstls | Self::Rdsaad
+        )
     }
 
     /// Whether the protocol runs CredSSP.
@@ -349,7 +396,8 @@ pub struct ServerCorePersona {
     pub early_capability_flags: Option<u32>,
 }
 
-/// `TS_UD_SC_SEC1`. Both values must be zero: standard RDP security is not implemented.
+/// `TS_UD_SC_SEC1` under enhanced security (TLS, CredSSP, RDSTLS). Both values must be zero;
+/// standard RDP security has its own section, [`StandardSecurityPersona`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerSecurityPersona {
@@ -442,6 +490,13 @@ pub struct LimitsPersona {
     pub max_credssp_rounds: u32,
     /// Most MCS domain PDUs before the Client Info PDU.
     pub max_mcs_pdus: u32,
+    /// Largest field of an RDSTLS Authentication Request, in bytes.
+    #[serde(default = "default_max_rdstls_field_len")]
+    pub max_rdstls_field_len: u16,
+}
+
+fn default_max_rdstls_field_len() -> u16 {
+    4096
 }
 
 /// What the server does on a protocol violation.
@@ -486,6 +541,20 @@ pub enum ViolationKind {
     BadClientInfo,
     /// A configured limit was exceeded.
     LimitExceeded,
+    /// The client supports none of the persona's standard-security encryption methods.
+    NoCommonEncryptionMethod,
+    /// Malformed Security Exchange PDU, or a client random that does not decrypt.
+    BadSecurityExchange,
+    /// An encrypted PDU whose MAC does not verify, or a PDU that cannot be decrypted.
+    BadEncryptedPdu,
+    /// Malformed or unexpected RDSTLS PDU.
+    BadRdstlsMessage,
+    /// Malformed or unexpected PDU during capability exchange and finalisation.
+    BadActivationPdu,
+}
+
+fn close_action() -> ViolationAction {
+    ViolationAction::Close
 }
 
 /// One [`ViolationAction`] per [`ViolationKind`].
@@ -504,6 +573,16 @@ pub struct ViolationsPersona {
     pub unexpected_mcs_pdu: ViolationAction,
     pub bad_client_info: ViolationAction,
     pub limit_exceeded: ViolationAction,
+    #[serde(default = "close_action")]
+    pub no_common_encryption_method: ViolationAction,
+    #[serde(default = "close_action")]
+    pub bad_security_exchange: ViolationAction,
+    #[serde(default = "close_action")]
+    pub bad_encrypted_pdu: ViolationAction,
+    #[serde(default = "close_action")]
+    pub bad_rdstls_message: ViolationAction,
+    #[serde(default = "close_action")]
+    pub bad_activation_pdu: ViolationAction,
 }
 
 impl ViolationsPersona {
@@ -522,6 +601,11 @@ impl ViolationsPersona {
             ViolationKind::UnexpectedMcsPdu => self.unexpected_mcs_pdu,
             ViolationKind::BadClientInfo => self.bad_client_info,
             ViolationKind::LimitExceeded => self.limit_exceeded,
+            ViolationKind::NoCommonEncryptionMethod => self.no_common_encryption_method,
+            ViolationKind::BadSecurityExchange => self.bad_security_exchange,
+            ViolationKind::BadEncryptedPdu => self.bad_encrypted_pdu,
+            ViolationKind::BadRdstlsMessage => self.bad_rdstls_message,
+            ViolationKind::BadActivationPdu => self.bad_activation_pdu,
         }
     }
 }
@@ -536,7 +620,14 @@ impl RdpPersona {
     pub fn may_select_tls(&self) -> bool {
         self.negotiation
             .outcomes()
-            .any(|o| matches!(o, SelectionOutcome::Select { .. }))
+            .any(|o| matches!(o, SelectionOutcome::Select { protocol, .. } if protocol.needs_tls()))
+    }
+
+    /// Whether any outcome selects `protocol`.
+    pub fn may_select(&self, protocol: SecurityProtocol) -> bool {
+        self.negotiation
+            .outcomes()
+            .any(|o| matches!(o, SelectionOutcome::Select { protocol: p, .. } if *p == protocol))
     }
 
     /// Whether any outcome selects CredSSP (and so needs a [`rsh_base::TokenExchangeFactory`]).
@@ -622,6 +713,301 @@ impl RdpPersona {
         if l.max_credssp_message_len < 16 || l.max_credssp_rounds == 0 || l.max_mcs_pdus == 0 {
             return err("limits too small".to_owned());
         }
+        if self.may_select(SecurityProtocol::Rdp) && !m.block_order.contains(&ServerBlock::Security)
+        {
+            return err("selecting rdp requires a security block in mcs.block_order".to_owned());
+        }
+        match &self.standard_security {
+            Some(ss) => ss.validate()?,
+            None if self.may_select(SecurityProtocol::Rdp) => {
+                return err("selecting rdp requires standard_security".to_owned());
+            }
+            None => {}
+        }
+        if self.rdstls.is_none() && self.may_select(SecurityProtocol::Rdstls) {
+            return err("selecting rdstls requires rdstls".to_owned());
+        }
+        if let Some(a) = &self.activation {
+            a.validate()?;
+        }
         Ok(())
     }
+}
+
+/// `ENCRYPTION_METHOD_40BIT`.
+pub const ENCRYPTION_METHOD_40BIT: u32 = 0x0000_0001;
+/// `ENCRYPTION_METHOD_128BIT`.
+pub const ENCRYPTION_METHOD_128BIT: u32 = 0x0000_0002;
+/// `ENCRYPTION_METHOD_56BIT`.
+pub const ENCRYPTION_METHOD_56BIT: u32 = 0x0000_0008;
+/// `ENCRYPTION_METHOD_FIPS` (not implemented).
+pub const ENCRYPTION_METHOD_FIPS: u32 = 0x0000_0010;
+
+/// Standard RDP security ([MS-RDPBCGR] 5.3): what `TS_UD_SC_SEC1` carries and how the server
+/// protects its PDUs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StandardSecurityPersona {
+    /// Encryption methods the server accepts, most preferred first: `0x01` (40-bit), `0x02`
+    /// (128-bit), `0x08` (56-bit). The first one the client offers is selected. FIPS is not
+    /// implemented.
+    pub method_preference: Vec<u32>,
+    /// `encryptionLevel`: 1 (low: client-to-server only), 2 (client compatible) or 3 (high).
+    /// 0 (none) selects no method and sends no random or certificate.
+    pub encryption_level: u32,
+    /// When the client's `encryptionMethods` is zero, read `extEncryptionMethods` instead
+    /// (the French-locale clients of [MS-RDPBCGR] 2.2.1.3.3).
+    #[serde(default)]
+    pub use_ext_encryption_methods: bool,
+    /// `serverCertificate` exactly as sent: a proprietary certificate (`dwVersion` 1) or an
+    /// X.509 chain (`dwVersion` 2). Built offline; the engine never signs anything.
+    #[serde(with = "hex_bytes")]
+    pub server_certificate: Vec<u8>,
+    /// The RSA private key matching the certificate's public key, used to decrypt the
+    /// client random.
+    pub private_key: RsaPrivateKeyPersona,
+    /// Server PDUs use the salted MAC (`SEC_SECURE_CHECKSUM`).
+    #[serde(default)]
+    pub secure_checksum: bool,
+    /// At level 1, server-to-client PDUs are not encrypted: the flags of the basic security
+    /// header they carry, or `None` for no header.
+    #[serde(default)]
+    pub low_level_server_header: Option<u16>,
+    /// When the License Error PDU is encrypted (its security flags gain `SEC_ENCRYPT`) at
+    /// levels 2 and 3.
+    #[serde(default)]
+    pub license_encryption: LicenseEncryption,
+}
+
+/// When the server encrypts its licensing PDU under standard security.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LicenseEncryption {
+    /// Never (the licensing PDU keeps the persona's flags).
+    #[default]
+    Never,
+    /// Always.
+    Always,
+    /// When the client set `SEC_LICENSE_ENCRYPT_CS` in its Security Exchange or Client Info
+    /// PDU.
+    WhenClientRequests,
+}
+
+/// An RSA private key: big-endian modulus and private exponent.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RsaPrivateKeyPersona {
+    #[serde(with = "hex_bytes")]
+    pub modulus: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub private_exponent: Vec<u8>,
+}
+
+impl std::fmt::Debug for RsaPrivateKeyPersona {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RsaPrivateKeyPersona")
+            .field("modulus_bytes", &self.modulus.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Largest RSA modulus accepted, in bytes (4096 bits).
+pub const MAX_RSA_MODULUS_LEN: usize = 512;
+/// Largest server certificate accepted, in bytes.
+pub const MAX_SERVER_CERTIFICATE_LEN: usize = 16 * 1024;
+
+impl StandardSecurityPersona {
+    /// Checks that the engine can honour every value.
+    pub fn validate(&self) -> Result<(), PersonaError> {
+        let err = |m: &str| Err(PersonaError(format!("standard_security: {m}")));
+        if self.encryption_level > 3 {
+            return err("encryption_level must be 0..=3 (FIPS is not implemented)");
+        }
+        if self.encryption_level > 0 {
+            if self.method_preference.is_empty() {
+                return err("method_preference is empty");
+            }
+            if self.method_preference.iter().any(|m| {
+                ![
+                    ENCRYPTION_METHOD_40BIT,
+                    ENCRYPTION_METHOD_56BIT,
+                    ENCRYPTION_METHOD_128BIT,
+                ]
+                .contains(m)
+            }) {
+                return err("method_preference holds a method other than 0x01, 0x02, 0x08");
+            }
+        }
+        if self.server_certificate.is_empty()
+            || self.server_certificate.len() > MAX_SERVER_CERTIFICATE_LEN
+        {
+            return err("server_certificate must hold 1 to 16384 bytes");
+        }
+        let k = &self.private_key;
+        let modulus = k.modulus.iter().skip_while(|b| **b == 0).count();
+        if !(32..=MAX_RSA_MODULUS_LEN).contains(&modulus) {
+            return err("private_key.modulus must be 256 to 4096 bits");
+        }
+        if k.private_exponent.iter().all(|b| *b == 0) || k.private_exponent.len() > k.modulus.len()
+        {
+            return err("private_key.private_exponent is zero or longer than the modulus");
+        }
+        if let Ok(cert) = crate::stdsec::parse_proprietary_certificate(&self.server_certificate)
+            && crate::stdsec::trim_be(&cert.modulus_be) != crate::stdsec::trim_be(&k.modulus)
+        {
+            return err("the proprietary certificate's modulus differs from private_key.modulus");
+        }
+        Ok(())
+    }
+}
+
+/// RDSTLS ([MS-RDPBCGR] 5.4.5.3): the capabilities the server announces and its answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RdstlsPersona {
+    /// `Version` of the server's RDSTLS PDUs.
+    pub version: u16,
+    /// `SupportedVersions` of the Capabilities PDU.
+    pub supported_versions: u16,
+    /// `ResultCode` when the policy accepts the credential.
+    pub accepted_result: u32,
+    /// `ResultCode` when the policy rejects it.
+    pub rejected_result: u32,
+    /// Close after a rejection (otherwise the connection continues to MCS like Windows
+    /// does with a logon screen).
+    pub close_after_rejection: bool,
+}
+
+/// Capability exchange and connection finalisation ([MS-RDPBCGR] 1.3.1.1 phases 9–10),
+/// without a graphical session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivationPersona {
+    /// Run the activation only after an accepted credential (otherwise always).
+    #[serde(default)]
+    pub only_when_accepted: bool,
+    /// `shareId` of the Demand Active PDU.
+    pub share_id: u32,
+    /// `pduSource` of the Demand Active PDU.
+    pub pdu_source: u16,
+    /// `sourceDescriptor` bytes.
+    #[serde(with = "hex_bytes")]
+    pub source_descriptor: Vec<u8>,
+    /// `pad2Octets` of the Demand Active PDU.
+    #[serde(default)]
+    pub pad2_octets: u16,
+    /// Capability sets in emission order.
+    pub capability_sets: Vec<CapabilitySetPersona>,
+    /// `sessionId` of the Demand Active PDU.
+    pub session_id: u32,
+    /// Server PDUs of the finalisation, each sent after the client PDU it names.
+    pub finalisation: Vec<FinalisationStep>,
+    /// The client PDU that completes the activation; the ending follows.
+    pub complete_after: ClientActivationPdu,
+    /// Most client PDUs accepted during the activation.
+    pub max_client_pdus: u32,
+}
+
+impl ActivationPersona {
+    fn validate(&self) -> Result<(), PersonaError> {
+        let err = |m: &str| Err(PersonaError(format!("activation: {m}")));
+        if self.max_client_pdus == 0 {
+            return err("max_client_pdus must be positive");
+        }
+        if self.source_descriptor.len() > 256 || self.capability_sets.len() > 64 {
+            return err("too many capability sets or source descriptor too long");
+        }
+        let total: usize = self
+            .capability_sets
+            .iter()
+            .map(|c| c.data.len().saturating_add(4))
+            .sum();
+        if total > 32 * 1024 || self.capability_sets.iter().any(|c| c.data.len() > 0xFFFB) {
+            return err("capability sets too large");
+        }
+        for step in &self.finalisation {
+            if let ServerActivationPdu::Raw { payload, .. } = &step.send
+                && payload.len() > 8 * 1024
+            {
+                return err("raw finalisation payload too large");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One server capability set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilitySetPersona {
+    /// `capabilitySetType`.
+    pub capability_type: u16,
+    /// The capability data after the four-byte header.
+    #[serde(with = "hex_bytes")]
+    pub data: Vec<u8>,
+}
+
+/// A client PDU of the activation, used as a trigger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientActivationPdu {
+    ConfirmActive,
+    Synchronize,
+    ControlCooperate,
+    ControlRequestControl,
+    PersistentKeyList,
+    FontList,
+}
+
+/// A server PDU sent after a client PDU.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalisationStep {
+    pub after: ClientActivationPdu,
+    pub send: ServerActivationPdu,
+}
+
+/// Where a channel or user id written in a finalisation PDU comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum IdSource {
+    /// A constant.
+    Fixed { value: u32 },
+    /// The client's MCS user channel.
+    UserChannel,
+    /// [`McsPersona::server_initiator`].
+    ServerInitiator,
+    /// The I/O channel.
+    IoChannel,
+}
+
+/// A server data PDU of the finalisation, carried in a Share Data PDU with the
+/// [`McsPersona::share`] header.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "pdu", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ServerActivationPdu {
+    /// Synchronize PDU (`PDUTYPE2_SYNCHRONIZE`).
+    Synchronize {
+        message_type: u16,
+        target_user: IdSource,
+    },
+    /// Control PDU (`PDUTYPE2_CONTROL`).
+    Control {
+        action: u16,
+        grant_id: IdSource,
+        control_id: IdSource,
+    },
+    /// Font Map PDU (`PDUTYPE2_FONTMAP`).
+    FontMap {
+        number_entries: u16,
+        total_num_entries: u16,
+        map_flags: u16,
+        entry_size: u16,
+    },
+    /// Any other data PDU, verbatim (for example a Save Session Info PDU).
+    Raw {
+        pdu_type2: u8,
+        #[serde(with = "hex_bytes")]
+        payload: Vec<u8>,
+    },
 }

@@ -22,7 +22,9 @@ pub const BUILTINS: &[&str] = &[
     "cd", "pwd", "echo", "printf", "export", "unset", "env", "true", "false", "exit", "history",
     "which", "type", "command", "sleep", "ls", "cat", "head", "tail", "wc", "grep", "sort", "uniq",
     "cut", "tr", "awk", "base64", "touch", "mkdir", "rm", "rmdir", "cp", "mv", "chmod", "ln",
-    "wget", "curl", "tftp", "ftpget", "sh", "source", "busybox", "nohup",
+    "wget", "curl", "tftp", "ftpget", "sh", "source", "busybox", "nohup", "test", "read", "local",
+    "return", "shift", "set", "break", "continue", "eval", "let", "jobs", "wait", "seq", "expr",
+    "stat",
 ];
 
 /// A shell dialect (bash on a distribution, busybox `ash` on an appliance…).
@@ -40,6 +42,15 @@ pub struct ShellDialect {
     /// Prompt template. Context: `user`, `uid`, `hostname`, `cwd`, `cwd_tilde`, `home`,
     /// `status`, `facts`, `env`.
     pub prompt: String,
+    /// Prompt of continuation lines (`PS2`, template, same context as `prompt`). When set,
+    /// an interactive session keeps reading lines while the command is unfinished (open
+    /// quote, compound command, here-document, trailing `&&` or `|`); when absent such a
+    /// line is answered at once, as before.
+    #[serde(default)]
+    pub continuation_prompt: Option<String>,
+    /// Shell grammar beyond simple commands (all off by default).
+    #[serde(default)]
+    pub grammar: super::syntax::Grammar,
     /// Printed after login (template).
     #[serde(default)]
     pub banner: Option<String>,
@@ -258,7 +269,11 @@ impl ShellDialect {
         self.terminal.validate("terminal")?;
         let templates = Templates::new(&self.templates, &self.syntax, fuel, &self.locale)?;
         templates.check_inline(&self.prompt, "prompt")?;
-        for (k, t) in [("banner", &self.banner), ("logout_text", &self.logout_text)] {
+        for (k, t) in [
+            ("banner", &self.banner),
+            ("logout_text", &self.logout_text),
+            ("continuation_prompt", &self.continuation_prompt),
+        ] {
             if let Some(t) = t {
                 templates.check_inline(t, k)?;
             }

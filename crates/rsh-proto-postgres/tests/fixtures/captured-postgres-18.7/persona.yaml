@@ -1,0 +1,664 @@
+# PostgreSQL 18.7 (official image postgres:18.7-alpine3.25), lab reference postgres-18.7.
+# Every attacker-observable value below was read from the reference's answers; the scenario or
+# corpus probe that shows it is named next to it (scenarios.yaml, reference-transcripts.json,
+# lab/corpus/postgres). PROVENANCE.md lists the captures and what is not verified.
+# The settings between the GENERATED markers are written by `lab_probe derive` from the
+# reference's SHOW ALL and pg_settings; edit the scenarios and derive again instead.
+
+facts:
+  product: PostgreSQL
+  version: "18.7"
+
+protocol:
+  min_minor: 0                 # startup-proto-3-1 accepted; startup-proto-2/-4 refused
+  max_minor: 2                 # login-proto-3-9: NegotiateProtocolVersion offers 3.2
+  negotiate: true              # login-pq-option: unknown _pq_ option listed in NegotiateProtocolVersion
+  default_param_type: 25       # not observed (an untyped $n of an unrecorded statement is a miss)
+  report_unchanged_settings: false   # datestyle-keywords: no ParameterStatus when the value stays
+  resumed_portal_tag: last_batch     # *-extended: Execute after PortalSuspended ends with "SELECT 2"
+  negotiate_full_version: true       # login-proto-3-9: NegotiateProtocolVersion carries 0x00030002
+
+startup:
+  max_packet_bytes: 10004      # startup-length-10000 (body 10004 with the length word) waits, -10001 closes
+  min_packet_bytes: 8          # startup-length-8 answered, startup-length-7 closed
+  invalid_length: { action: close }        # silent close (corpus startup-huge-length, -short-length)
+  identifier_max_bytes: 63     # unknown-role-long: the name in the error is cut to 63 bytes
+  special_params: [user, database, options, replication]
+  unknown_param_error: startup_setting_unknown   # login-unknown-param
+  replication:                 # replication-* scenarios, corpus startup-replication
+    physical: ["true", "tru", "tr", "t", "yes", "ye", "y", "on", "1"]   # any case
+    logical: [database]                                                   # exact case
+    off: ["false", "fals", "fal", "fa", "f", "no", "n", "off", "of", "0"] # any case
+    invalid_error: replication_invalid
+  parameter_status:            # login-postgres, login-reporting, login-default-db (order as sent)
+    - { name: in_hot_standby, value: "{setting.in_hot_standby}" }
+    - { name: integer_datetimes, value: "{setting.integer_datetimes}" }
+    - { name: TimeZone, value: "{setting.TimeZone}" }
+    - { name: IntervalStyle, value: "{setting.IntervalStyle}" }
+    - { name: search_path, value: "{setting.search_path}" }
+    - { name: is_superuser, value: "{setting.is_superuser}" }
+    - { name: application_name, value: "{setting.application_name}" }
+    - { name: default_transaction_read_only, value: "{setting.default_transaction_read_only}" }
+    - { name: scram_iterations, value: "{setting.scram_iterations}" }
+    - { name: DateStyle, value: "{setting.DateStyle}" }
+    - { name: standard_conforming_strings, value: "{setting.standard_conforming_strings}" }
+    - { name: session_authorization, value: "{setting.session_authorization}" }
+    - { name: client_encoding, value: "{setting.client_encoding}" }
+    - { name: server_version, value: "{setting.server_version}" }
+    - { name: server_encoding, value: "{setting.server_encoding}" }
+  backend_key:
+    pid_min: 400               # observed pids 4xx-9xx on fresh installs (sequential on the reference)
+    pid_max: 9000
+    secret_len: 4              # protocol 3.0 and 3.1
+    secret_len_by_minor: { 2: 32 }   # login-proto-3-2, login-proto-3-9
+
+tls:
+  ssl_request: refuse          # ssl-request: N (ssl = off)
+  direct: false                # corpus direct-tls: silent close
+  early_data: { action: carry }        # not reachable: SSLRequest is refused
+  refuse_repeated_requests: true       # corpus ssl-request-twice: unsupported frontend protocol 1234.5679
+  gssenc:
+    answer: accept             # gssenc-request: G (server built with GSSAPI)
+    max_token_bytes: 65532     # gss-token-max waits, gss-token-oversize (65533) and -zero close
+
+auth:
+  rules:                       # pg_hba "host all all all scram-sha-256"; no replication line
+    - { connection: any, method: scram-sha-256 }
+  scram:
+    iterations: 4096           # login-*: i=4096
+    salt_len: 16               # 24 base64 characters
+    salt_seed: "9c41d2a07be35f8810c6e4b2d97a3f5e61c08b2d4fa7e9133b5d02c86e1f4a7b"  # per decoy
+    nonce_len: 18              # 24 base64 characters after the client nonce
+    mechanisms_plain: [SCRAM-SHA-256]  # login-*: AuthenticationSASL offers only this
+    mechanisms_tls: [SCRAM-SHA-256-PLUS, SCRAM-SHA-256]   # not reachable: no TLS
+    unverifiable_binding: reject
+
+superusers: [postgres]         # \du (postgres-psql): postgres is Superuser
+custom_settings: true          # SET rshlab.custom, startup-custom-param
+databases: [postgres, northwind, template1, template0]   # SELECT datname FROM pg_database
+database_errors:
+  template0: database_not_accepting   # login-template0
+
+settings:
+  # Hand-written: values that depend on the user or have a keyword grammar.
+  - name: is_superuser         # login-postgres on, login-reporting off
+    value: "off"
+    read_only: true
+    report: true
+    per_user: { postgres: "on" }
+  - name: session_authorization   # login-*: the user's name
+    value: "{user}"
+    report: true
+  - name: role                 # postgres-transactions: SHOW role (not in SHOW ALL)
+    value: none
+  - name: application_name     # login-default-db: empty when the startup packet has none
+    value: ""
+    report: true
+  - name: DateStyle            # datestyle-keywords, login-guc-param, startup-bad-value
+    value: "ISO, MDY"
+    report: true
+    keywords:
+      slots: 2
+      join: ", "
+      split: ","
+      invalid_error: setting_invalid_keyword
+      syntax_error: setting_invalid_list
+      conflict_error: setting_conflicting_keywords
+      words:
+        iso: { slot: 0, text: ISO }
+        sql: { slot: 0, text: SQL }
+        postgres: { slot: 0, text: Postgres }
+        german: { slot: 0, text: German, implies: { 1: DMY } }
+        default: { slot: 0, text: ISO, implies: { 1: MDY } }
+        ymd: { slot: 1, text: YMD }
+        dmy: { slot: 1, text: DMY }
+        euro: { slot: 1, text: DMY }
+        european: { slot: 1, text: DMY }
+        mdy: { slot: 1, text: MDY }
+        us: { slot: 1, text: MDY }
+        noneuro: { slot: 1, text: MDY }
+        noneuropean: { slot: 1, text: MDY }
+  - name: log_min_messages     # log-min-messages-values, *-settings
+    value: warning
+    non_superuser_error: setting_permission
+    keywords:
+      slots: 1
+      invalid_error: setting_invalid_enum_log_min_messages
+      words:
+        debug5: { slot: 0, text: debug5 }
+        debug4: { slot: 0, text: debug4 }
+        debug3: { slot: 0, text: debug3 }
+        debug2: { slot: 0, text: debug2 }
+        debug1: { slot: 0, text: debug1 }
+        debug: { slot: 0, text: debug2 }
+        info: { slot: 0, text: info }
+        notice: { slot: 0, text: notice }
+        warning: { slot: 0, text: warning }
+        error: { slot: 0, text: error }
+        log: { slot: 0, text: log }
+        fatal: { slot: 0, text: fatal }
+        panic: { slot: 0, text: panic }
+  # BEGIN GENERATED SETTINGS
+  - { name: "allow_alter_system", value: "on", set_error: setting_sighup }
+  - { name: "allow_in_place_tablespaces", value: "off", non_superuser_error: setting_permission }
+  - { name: "allow_system_table_mods", value: "off", non_superuser_error: setting_permission }
+  - { name: "archive_cleanup_command", value: "", set_error: setting_sighup }
+  - { name: "archive_command", value: "(disabled)", set_error: setting_sighup }
+  - { name: "archive_library", value: "", set_error: setting_sighup }
+  - { name: "archive_mode", value: "off", set_error: setting_restart }
+  - { name: "archive_timeout", value: "0", set_error: setting_sighup }
+  - { name: "array_nulls", value: "on" }
+  - { name: "authentication_timeout", value: "1min", set_error: setting_sighup }
+  - { name: "autovacuum", value: "on", set_error: setting_sighup }
+  - { name: "autovacuum_analyze_scale_factor", value: "0.1", set_error: setting_sighup }
+  - { name: "autovacuum_analyze_threshold", value: "50", set_error: setting_sighup }
+  - { name: "autovacuum_freeze_max_age", value: "200000000", set_error: setting_restart }
+  - { name: "autovacuum_max_workers", value: "3", set_error: setting_sighup }
+  - { name: "autovacuum_multixact_freeze_max_age", value: "400000000", set_error: setting_restart }
+  - { name: "autovacuum_naptime", value: "1min", set_error: setting_sighup }
+  - { name: "autovacuum_vacuum_cost_delay", value: "2ms", set_error: setting_sighup }
+  - { name: "autovacuum_vacuum_cost_limit", value: "-1", set_error: setting_sighup }
+  - { name: "autovacuum_vacuum_insert_scale_factor", value: "0.2", set_error: setting_sighup }
+  - { name: "autovacuum_vacuum_insert_threshold", value: "1000", set_error: setting_sighup }
+  - { name: "autovacuum_vacuum_max_threshold", value: "100000000", set_error: setting_sighup }
+  - { name: "autovacuum_vacuum_scale_factor", value: "0.2", set_error: setting_sighup }
+  - { name: "autovacuum_vacuum_threshold", value: "50", set_error: setting_sighup }
+  - { name: "autovacuum_work_mem", value: "-1", set_error: setting_sighup }
+  - { name: "autovacuum_worker_slots", value: "16", set_error: setting_restart }
+  - { name: "backend_flush_after", value: "0" }
+  - { name: "backslash_quote", value: "safe_encoding" }
+  - { name: "backtrace_functions", value: "", non_superuser_error: setting_permission }
+  - { name: "bgwriter_delay", value: "200ms", set_error: setting_sighup }
+  - { name: "bgwriter_flush_after", value: "512kB", set_error: setting_sighup }
+  - { name: "bgwriter_lru_maxpages", value: "100", set_error: setting_sighup }
+  - { name: "bgwriter_lru_multiplier", value: "2", set_error: setting_sighup }
+  - { name: "block_size", value: "8192", read_only: true }
+  - { name: "bonjour", value: "off", set_error: setting_restart }
+  - { name: "bonjour_name", value: "", set_error: setting_restart }
+  - { name: "bytea_output", value: "hex" }
+  - { name: "check_function_bodies", value: "on" }
+  - { name: "checkpoint_completion_target", value: "0.9", set_error: setting_sighup }
+  - { name: "checkpoint_flush_after", value: "256kB", set_error: setting_sighup }
+  - { name: "checkpoint_timeout", value: "5min", set_error: setting_sighup }
+  - { name: "checkpoint_warning", value: "30s", set_error: setting_sighup }
+  - { name: "client_connection_check_interval", value: "0" }
+  - { name: "client_encoding", value: "UTF8", report: true }
+  - { name: "client_min_messages", value: "notice" }
+  - { name: "cluster_name", value: "", set_error: setting_restart }
+  - { name: "commit_delay", value: "0", non_superuser_error: setting_permission }
+  - { name: "commit_siblings", value: "5" }
+  - { name: "commit_timestamp_buffers", value: "256kB", set_error: setting_restart }
+  - { name: "composite_type_mismatch", value: "error", non_superuser_error: setting_permission }
+  - { name: "compute_query_id", value: "auto", non_superuser_error: setting_permission }
+  - { name: "config_file", value: "/var/lib/postgresql/18/docker/postgresql.conf", show_error: setting_show_permission, set_error: setting_restart }
+  - { name: "constraint_exclusion", value: "partition" }
+  - { name: "cpu_index_tuple_cost", value: "0.005" }
+  - { name: "cpu_operator_cost", value: "0.0025" }
+  - { name: "cpu_tuple_cost", value: "0.01" }
+  - { name: "createrole_self_grant", value: "" }
+  - { name: "cursor_tuple_fraction", value: "0.1" }
+  - { name: "data_checksums", value: "on", read_only: true }
+  - { name: "data_directory", value: "/var/lib/postgresql/18/docker", show_error: setting_show_permission, set_error: setting_restart }
+  - { name: "data_directory_mode", value: "0700", read_only: true }
+  - { name: "data_sync_retry", value: "off", set_error: setting_restart }
+  - { name: "deadlock_timeout", value: "1s", non_superuser_error: setting_permission }
+  - { name: "debug_assertions", value: "off", read_only: true }
+  - { name: "debug_discard_caches", value: "0", non_superuser_error: setting_permission }
+  - { name: "debug_io_direct", value: "", set_error: setting_restart }
+  - { name: "debug_logical_replication_streaming", value: "buffered" }
+  - { name: "debug_parallel_query", value: "off" }
+  - { name: "debug_pretty_print", value: "on" }
+  - { name: "debug_print_parse", value: "off" }
+  - { name: "debug_print_plan", value: "off" }
+  - { name: "debug_print_rewritten", value: "off" }
+  - { name: "default_statistics_target", value: "100" }
+  - { name: "default_table_access_method", value: "heap" }
+  - { name: "default_tablespace", value: "" }
+  - { name: "default_text_search_config", value: "pg_catalog.english" }
+  - { name: "default_toast_compression", value: "pglz" }
+  - { name: "default_transaction_deferrable", value: "off" }
+  - { name: "default_transaction_isolation", value: "read committed" }
+  - { name: "default_transaction_read_only", value: "off", report: true }
+  - { name: "dynamic_library_path", value: "$libdir", show_error: setting_show_permission, non_superuser_error: setting_permission }
+  - { name: "dynamic_shared_memory_type", value: "posix", set_error: setting_restart }
+  - { name: "effective_cache_size", value: "4GB" }
+  - { name: "effective_io_concurrency", value: "16" }
+  - { name: "enable_async_append", value: "on" }
+  - { name: "enable_bitmapscan", value: "on" }
+  - { name: "enable_distinct_reordering", value: "on" }
+  - { name: "enable_gathermerge", value: "on" }
+  - { name: "enable_group_by_reordering", value: "on" }
+  - { name: "enable_hashagg", value: "on" }
+  - { name: "enable_hashjoin", value: "on" }
+  - { name: "enable_incremental_sort", value: "on" }
+  - { name: "enable_indexonlyscan", value: "on" }
+  - { name: "enable_indexscan", value: "on" }
+  - { name: "enable_material", value: "on" }
+  - { name: "enable_memoize", value: "on" }
+  - { name: "enable_mergejoin", value: "on" }
+  - { name: "enable_nestloop", value: "on" }
+  - { name: "enable_parallel_append", value: "on" }
+  - { name: "enable_parallel_hash", value: "on" }
+  - { name: "enable_partition_pruning", value: "on" }
+  - { name: "enable_partitionwise_aggregate", value: "off" }
+  - { name: "enable_partitionwise_join", value: "off" }
+  - { name: "enable_presorted_aggregate", value: "on" }
+  - { name: "enable_self_join_elimination", value: "on" }
+  - { name: "enable_seqscan", value: "on" }
+  - { name: "enable_sort", value: "on" }
+  - { name: "enable_tidscan", value: "on" }
+  - { name: "escape_string_warning", value: "on" }
+  - { name: "event_source", value: "PostgreSQL", set_error: setting_restart }
+  - { name: "event_triggers", value: "on", non_superuser_error: setting_permission }
+  - { name: "exit_on_error", value: "off" }
+  - { name: "extension_control_path", value: "$system", show_error: setting_show_permission, non_superuser_error: setting_permission }
+  - { name: "external_pid_file", value: "", show_error: setting_show_permission, set_error: setting_restart }
+  - { name: "extra_float_digits", value: "1" }
+  - { name: "file_copy_method", value: "copy" }
+  - { name: "file_extend_method", value: "posix_fallocate", set_error: setting_sighup }
+  - { name: "from_collapse_limit", value: "8" }
+  - { name: "fsync", value: "on", set_error: setting_sighup }
+  - { name: "full_page_writes", value: "on", set_error: setting_sighup }
+  - { name: "geqo", value: "on" }
+  - { name: "geqo_effort", value: "5" }
+  - { name: "geqo_generations", value: "0" }
+  - { name: "geqo_pool_size", value: "0" }
+  - { name: "geqo_seed", value: "0" }
+  - { name: "geqo_selection_bias", value: "2" }
+  - { name: "geqo_threshold", value: "12" }
+  - { name: "gin_fuzzy_search_limit", value: "0" }
+  - { name: "gin_pending_list_limit", value: "4MB" }
+  - { name: "gss_accept_delegation", value: "off", set_error: setting_sighup }
+  - { name: "hash_mem_multiplier", value: "2" }
+  - { name: "hba_file", value: "/var/lib/postgresql/18/docker/pg_hba.conf", show_error: setting_show_permission, set_error: setting_restart }
+  - { name: "hot_standby", value: "on", set_error: setting_restart }
+  - { name: "hot_standby_feedback", value: "off", set_error: setting_sighup }
+  - { name: "huge_page_size", value: "0", set_error: setting_restart }
+  - { name: "huge_pages", value: "try", set_error: setting_restart }
+  - { name: "huge_pages_status", value: "off", read_only: true }
+  - { name: "icu_validation_level", value: "warning" }
+  - { name: "ident_file", value: "/var/lib/postgresql/18/docker/pg_ident.conf", show_error: setting_show_permission, set_error: setting_restart }
+  - { name: "idle_in_transaction_session_timeout", value: "0" }
+  - { name: "idle_replication_slot_timeout", value: "0", set_error: setting_sighup }
+  - { name: "idle_session_timeout", value: "0" }
+  - { name: "ignore_checksum_failure", value: "off", non_superuser_error: setting_permission }
+  - { name: "ignore_invalid_pages", value: "off", set_error: setting_restart }
+  - { name: "ignore_system_indexes", value: "off", set_error: setting_after_start, startup_allowed: true }
+  - { name: "in_hot_standby", value: "off", report: true, read_only: true }
+  - { name: "integer_datetimes", value: "on", report: true, read_only: true }
+  - { name: "IntervalStyle", value: "postgres", report: true }
+  - { name: "io_combine_limit", value: "128kB" }
+  - { name: "io_max_combine_limit", value: "128kB", set_error: setting_restart }
+  - { name: "io_max_concurrency", value: "64", set_error: setting_restart }
+  - { name: "io_method", value: "worker", set_error: setting_restart }
+  - { name: "io_workers", value: "3", set_error: setting_sighup }
+  - { name: "jit", value: "on" }
+  - { name: "jit_above_cost", value: "100000" }
+  - { name: "jit_debugging_support", value: "off", set_error: setting_after_start, startup_allowed: true, non_superuser_error: setting_permission_backend }
+  - { name: "jit_dump_bitcode", value: "off", non_superuser_error: setting_permission }
+  - { name: "jit_expressions", value: "on" }
+  - { name: "jit_inline_above_cost", value: "500000" }
+  - { name: "jit_optimize_above_cost", value: "500000" }
+  - { name: "jit_profiling_support", value: "off", set_error: setting_after_start, startup_allowed: true, non_superuser_error: setting_permission_backend }
+  - { name: "jit_provider", value: "llvmjit", show_error: setting_show_permission, set_error: setting_restart }
+  - { name: "jit_tuple_deforming", value: "on" }
+  - { name: "join_collapse_limit", value: "8" }
+  - { name: "krb_caseins_users", value: "off", set_error: setting_sighup }
+  - { name: "krb_server_keyfile", value: "FILE:/usr/local/etc/postgresql/krb5.keytab", show_error: setting_show_permission, set_error: setting_sighup }
+  - { name: "lc_messages", value: "en_US.utf8", non_superuser_error: setting_permission }
+  - { name: "lc_monetary", value: "en_US.utf8" }
+  - { name: "lc_numeric", value: "en_US.utf8" }
+  - { name: "lc_time", value: "en_US.utf8" }
+  - { name: "listen_addresses", value: "*", set_error: setting_restart }
+  - { name: "lo_compat_privileges", value: "off", non_superuser_error: setting_permission }
+  - { name: "local_preload_libraries", value: "" }
+  - { name: "lock_timeout", value: "0" }
+  - { name: "log_autovacuum_min_duration", value: "10min", set_error: setting_sighup }
+  - { name: "log_checkpoints", value: "on", set_error: setting_sighup }
+  - { name: "log_connections", value: "", set_error: setting_after_start, startup_allowed: true, non_superuser_error: setting_permission_backend }
+  - { name: "log_destination", value: "stderr", set_error: setting_sighup }
+  - { name: "log_directory", value: "log", show_error: setting_show_permission, set_error: setting_sighup }
+  - { name: "log_disconnections", value: "off", set_error: setting_after_start, startup_allowed: true, non_superuser_error: setting_permission_backend }
+  - { name: "log_duration", value: "off", non_superuser_error: setting_permission }
+  - { name: "log_error_verbosity", value: "default", non_superuser_error: setting_permission }
+  - { name: "log_executor_stats", value: "off", non_superuser_error: setting_permission }
+  - { name: "log_file_mode", value: "0600", set_error: setting_sighup }
+  - { name: "log_filename", value: "postgresql-%Y-%m-%d_%H%M%S.log", show_error: setting_show_permission, set_error: setting_sighup }
+  - { name: "log_hostname", value: "off", set_error: setting_sighup }
+  - { name: "log_line_prefix", value: "%m [%p] ", set_error: setting_sighup }
+  - { name: "log_lock_failures", value: "off", non_superuser_error: setting_permission }
+  - { name: "log_lock_waits", value: "off", non_superuser_error: setting_permission }
+  - { name: "log_min_duration_sample", value: "-1", non_superuser_error: setting_permission }
+  - { name: "log_min_duration_statement", value: "-1", non_superuser_error: setting_permission }
+  - { name: "log_min_error_statement", value: "error", non_superuser_error: setting_permission }
+  - { name: "log_parameter_max_length", value: "-1", non_superuser_error: setting_permission }
+  - { name: "log_parameter_max_length_on_error", value: "0" }
+  - { name: "log_parser_stats", value: "off", non_superuser_error: setting_permission }
+  - { name: "log_planner_stats", value: "off", non_superuser_error: setting_permission }
+  - { name: "log_recovery_conflict_waits", value: "off", set_error: setting_sighup }
+  - { name: "log_replication_commands", value: "off", non_superuser_error: setting_permission }
+  - { name: "log_rotation_age", value: "1d", set_error: setting_sighup }
+  - { name: "log_rotation_size", value: "10MB", set_error: setting_sighup }
+  - { name: "log_startup_progress_interval", value: "10s", set_error: setting_sighup }
+  - { name: "log_statement", value: "none", non_superuser_error: setting_permission }
+  - { name: "log_statement_sample_rate", value: "1", non_superuser_error: setting_permission }
+  - { name: "log_statement_stats", value: "off", non_superuser_error: setting_permission }
+  - { name: "log_temp_files", value: "-1", non_superuser_error: setting_permission }
+  - { name: "log_timezone", value: "UTC", set_error: setting_sighup }
+  - { name: "log_transaction_sample_rate", value: "0", non_superuser_error: setting_permission }
+  - { name: "log_truncate_on_rotation", value: "off", set_error: setting_sighup }
+  - { name: "logging_collector", value: "off", set_error: setting_restart }
+  - { name: "logical_decoding_work_mem", value: "64MB" }
+  - { name: "maintenance_io_concurrency", value: "16" }
+  - { name: "maintenance_work_mem", value: "64MB" }
+  - { name: "max_active_replication_origins", value: "10", set_error: setting_restart }
+  - { name: "max_connections", value: "100", set_error: setting_restart }
+  - { name: "max_files_per_process", value: "1000", set_error: setting_restart }
+  - { name: "max_function_args", value: "100", read_only: true }
+  - { name: "max_identifier_length", value: "63", read_only: true }
+  - { name: "max_index_keys", value: "32", read_only: true }
+  - { name: "max_locks_per_transaction", value: "64", set_error: setting_restart }
+  - { name: "max_logical_replication_workers", value: "4", set_error: setting_restart }
+  - { name: "max_notify_queue_pages", value: "1048576", set_error: setting_restart }
+  - { name: "max_parallel_apply_workers_per_subscription", value: "2", set_error: setting_sighup }
+  - { name: "max_parallel_maintenance_workers", value: "2" }
+  - { name: "max_parallel_workers", value: "8" }
+  - { name: "max_parallel_workers_per_gather", value: "2" }
+  - { name: "max_pred_locks_per_page", value: "2", set_error: setting_sighup }
+  - { name: "max_pred_locks_per_relation", value: "-2", set_error: setting_sighup }
+  - { name: "max_pred_locks_per_transaction", value: "64", set_error: setting_restart }
+  - { name: "max_prepared_transactions", value: "0", set_error: setting_restart }
+  - { name: "max_replication_slots", value: "10", set_error: setting_restart }
+  - { name: "max_slot_wal_keep_size", value: "-1", set_error: setting_sighup }
+  - { name: "max_stack_depth", value: "2MB", non_superuser_error: setting_permission }
+  - { name: "max_standby_archive_delay", value: "30s", set_error: setting_sighup }
+  - { name: "max_standby_streaming_delay", value: "30s", set_error: setting_sighup }
+  - { name: "max_sync_workers_per_subscription", value: "2", set_error: setting_sighup }
+  - { name: "max_wal_senders", value: "10", set_error: setting_restart }
+  - { name: "max_wal_size", value: "1GB", set_error: setting_sighup }
+  - { name: "max_worker_processes", value: "8", set_error: setting_restart }
+  - { name: "md5_password_warnings", value: "on" }
+  - { name: "min_dynamic_shared_memory", value: "0", set_error: setting_restart }
+  - { name: "min_parallel_index_scan_size", value: "512kB" }
+  - { name: "min_parallel_table_scan_size", value: "8MB" }
+  - { name: "min_wal_size", value: "80MB", set_error: setting_sighup }
+  - { name: "multixact_member_buffers", value: "256kB", set_error: setting_restart }
+  - { name: "multixact_offset_buffers", value: "128kB", set_error: setting_restart }
+  - { name: "notify_buffers", value: "128kB", set_error: setting_restart }
+  - { name: "num_os_semaphores", value: "174", read_only: true }
+  - { name: "oauth_validator_libraries", value: "", show_error: setting_show_permission, set_error: setting_sighup }
+  - { name: "output_plugin_libraries", value: "pgoutput, test_decoding", show_error: setting_show_permission, non_superuser_error: setting_permission }
+  - { name: "parallel_leader_participation", value: "on" }
+  - { name: "parallel_setup_cost", value: "1000" }
+  - { name: "parallel_tuple_cost", value: "0.1" }
+  - { name: "password_encryption", value: "scram-sha-256" }
+  - { name: "plan_cache_mode", value: "auto" }
+  - { name: "port", value: "5432", set_error: setting_restart }
+  - { name: "post_auth_delay", value: "0", set_error: setting_after_start, startup_allowed: true }
+  - { name: "pre_auth_delay", value: "0", set_error: setting_sighup }
+  - { name: "primary_conninfo", value: "", show_error: setting_show_permission, set_error: setting_sighup }
+  - { name: "primary_slot_name", value: "", set_error: setting_sighup }
+  - { name: "quote_all_identifiers", value: "off" }
+  - { name: "random_page_cost", value: "4" }
+  - { name: "recovery_end_command", value: "", set_error: setting_sighup }
+  - { name: "recovery_init_sync_method", value: "fsync", set_error: setting_sighup }
+  - { name: "recovery_min_apply_delay", value: "0", set_error: setting_sighup }
+  - { name: "recovery_prefetch", value: "try", set_error: setting_sighup }
+  - { name: "recovery_target", value: "", set_error: setting_restart }
+  - { name: "recovery_target_action", value: "pause", set_error: setting_restart }
+  - { name: "recovery_target_inclusive", value: "on", set_error: setting_restart }
+  - { name: "recovery_target_lsn", value: "", set_error: setting_restart }
+  - { name: "recovery_target_name", value: "", set_error: setting_restart }
+  - { name: "recovery_target_time", value: "", set_error: setting_restart }
+  - { name: "recovery_target_timeline", value: "latest", set_error: setting_restart }
+  - { name: "recovery_target_xid", value: "", set_error: setting_restart }
+  - { name: "recursive_worktable_factor", value: "10" }
+  - { name: "remove_temp_files_after_crash", value: "on", set_error: setting_sighup }
+  - { name: "reserved_connections", value: "0", set_error: setting_restart }
+  - { name: "restart_after_crash", value: "on", set_error: setting_sighup }
+  - { name: "restore_command", value: "", set_error: setting_sighup }
+  - { name: "restrict_nonsystem_relation_kind", value: "" }
+  - { name: "row_security", value: "on" }
+  - { name: "scram_iterations", value: "4096", report: true }
+  - { name: "search_path", value: "\"$user\", public", report: true }
+  - { name: "segment_size", value: "1GB", read_only: true }
+  - { name: "send_abort_for_crash", value: "off", set_error: setting_sighup }
+  - { name: "send_abort_for_kill", value: "off", set_error: setting_sighup }
+  - { name: "seq_page_cost", value: "1" }
+  - { name: "serializable_buffers", value: "256kB", set_error: setting_restart }
+  - { name: "server_encoding", value: "UTF8", report: true, read_only: true }
+  - { name: "server_version", value: "18.7", report: true, read_only: true }
+  - { name: "server_version_num", value: "180007", read_only: true }
+  - { name: "session_preload_libraries", value: "", show_error: setting_show_permission, non_superuser_error: setting_permission }
+  - { name: "session_replication_role", value: "origin", non_superuser_error: setting_permission }
+  - { name: "shared_buffers", value: "128MB", set_error: setting_restart }
+  - { name: "shared_memory_size", value: "150MB", read_only: true }
+  - { name: "shared_memory_size_in_huge_pages", value: "75", read_only: true }
+  - { name: "shared_memory_type", value: "mmap", set_error: setting_restart }
+  - { name: "shared_preload_libraries", value: "", show_error: setting_show_permission, set_error: setting_restart }
+  - { name: "ssl", value: "off", set_error: setting_sighup }
+  - { name: "ssl_ca_file", value: "", set_error: setting_sighup }
+  - { name: "ssl_cert_file", value: "server.crt", set_error: setting_sighup }
+  - { name: "ssl_ciphers", value: "HIGH:MEDIUM:+3DES:!aNULL", show_error: setting_show_permission, set_error: setting_sighup }
+  - { name: "ssl_crl_dir", value: "", set_error: setting_sighup }
+  - { name: "ssl_crl_file", value: "", set_error: setting_sighup }
+  - { name: "ssl_dh_params_file", value: "", show_error: setting_show_permission, set_error: setting_sighup }
+  - { name: "ssl_groups", value: "X25519:prime256v1", show_error: setting_show_permission, set_error: setting_sighup }
+  - { name: "ssl_key_file", value: "server.key", set_error: setting_sighup }
+  - { name: "ssl_library", value: "OpenSSL", read_only: true }
+  - { name: "ssl_max_protocol_version", value: "", show_error: setting_show_permission, set_error: setting_sighup }
+  - { name: "ssl_min_protocol_version", value: "TLSv1.2", show_error: setting_show_permission, set_error: setting_sighup }
+  - { name: "ssl_passphrase_command", value: "", show_error: setting_show_permission, set_error: setting_sighup }
+  - { name: "ssl_passphrase_command_supports_reload", value: "off", set_error: setting_sighup }
+  - { name: "ssl_prefer_server_ciphers", value: "on", set_error: setting_sighup }
+  - { name: "ssl_tls13_ciphers", value: "", show_error: setting_show_permission, set_error: setting_sighup }
+  - { name: "standard_conforming_strings", value: "on", report: true }
+  - { name: "statement_timeout", value: "0" }
+  - { name: "stats_fetch_consistency", value: "cache" }
+  - { name: "subtransaction_buffers", value: "256kB", set_error: setting_restart }
+  - { name: "summarize_wal", value: "off", set_error: setting_sighup }
+  - { name: "superuser_reserved_connections", value: "3", set_error: setting_restart }
+  - { name: "sync_replication_slots", value: "off", set_error: setting_sighup }
+  - { name: "synchronize_seqscans", value: "on" }
+  - { name: "synchronized_standby_slots", value: "", set_error: setting_sighup }
+  - { name: "synchronous_commit", value: "on" }
+  - { name: "synchronous_standby_names", value: "", set_error: setting_sighup }
+  - { name: "syslog_facility", value: "local0", set_error: setting_sighup }
+  - { name: "syslog_ident", value: "postgres", set_error: setting_sighup }
+  - { name: "syslog_sequence_numbers", value: "on", set_error: setting_sighup }
+  - { name: "syslog_split_messages", value: "on", set_error: setting_sighup }
+  - { name: "tcp_keepalives_count", value: "9" }
+  - { name: "tcp_keepalives_idle", value: "7200" }
+  - { name: "tcp_keepalives_interval", value: "75" }
+  - { name: "tcp_user_timeout", value: "0" }
+  - { name: "temp_buffers", value: "8MB" }
+  - { name: "temp_file_limit", value: "-1", non_superuser_error: setting_permission }
+  - { name: "temp_tablespaces", value: "" }
+  - { name: "TimeZone", value: "UTC", report: true }
+  - { name: "timezone_abbreviations", value: "Default" }
+  - { name: "trace_connection_negotiation", value: "off", set_error: setting_restart }
+  - { name: "trace_notify", value: "off" }
+  - { name: "trace_sort", value: "off" }
+  - { name: "track_activities", value: "on", non_superuser_error: setting_permission }
+  - { name: "track_activity_query_size", value: "1kB", set_error: setting_restart }
+  - { name: "track_commit_timestamp", value: "off", set_error: setting_restart }
+  - { name: "track_cost_delay_timing", value: "off", non_superuser_error: setting_permission }
+  - { name: "track_counts", value: "on", non_superuser_error: setting_permission }
+  - { name: "track_functions", value: "none", non_superuser_error: setting_permission }
+  - { name: "track_io_timing", value: "off", non_superuser_error: setting_permission }
+  - { name: "track_wal_io_timing", value: "off", non_superuser_error: setting_permission }
+  - { name: "transaction_buffers", value: "256kB", set_error: setting_restart }
+  - { name: "transaction_deferrable", value: "off" }
+  - { name: "transaction_isolation", value: "read committed" }
+  - { name: "transaction_read_only", value: "off" }
+  - { name: "transaction_timeout", value: "0" }
+  - { name: "transform_null_equals", value: "off" }
+  - { name: "unix_socket_directories", value: "/run/postgresql", show_error: setting_show_permission, set_error: setting_restart }
+  - { name: "unix_socket_group", value: "", set_error: setting_restart }
+  - { name: "unix_socket_permissions", value: "0777", set_error: setting_restart }
+  - { name: "update_process_title", value: "on", non_superuser_error: setting_permission }
+  - { name: "vacuum_buffer_usage_limit", value: "2MB" }
+  - { name: "vacuum_cost_delay", value: "0" }
+  - { name: "vacuum_cost_limit", value: "200" }
+  - { name: "vacuum_cost_page_dirty", value: "20" }
+  - { name: "vacuum_cost_page_hit", value: "1" }
+  - { name: "vacuum_cost_page_miss", value: "2" }
+  - { name: "vacuum_failsafe_age", value: "1600000000" }
+  - { name: "vacuum_freeze_min_age", value: "50000000" }
+  - { name: "vacuum_freeze_table_age", value: "150000000" }
+  - { name: "vacuum_max_eager_freeze_failure_rate", value: "0.03" }
+  - { name: "vacuum_multixact_failsafe_age", value: "1600000000" }
+  - { name: "vacuum_multixact_freeze_min_age", value: "5000000" }
+  - { name: "vacuum_multixact_freeze_table_age", value: "150000000" }
+  - { name: "vacuum_truncate", value: "on" }
+  - { name: "wal_block_size", value: "8192", read_only: true }
+  - { name: "wal_buffers", value: "4MB", set_error: setting_restart }
+  - { name: "wal_compression", value: "off", non_superuser_error: setting_permission }
+  - { name: "wal_consistency_checking", value: "", non_superuser_error: setting_permission }
+  - { name: "wal_decode_buffer_size", value: "512kB", set_error: setting_restart }
+  - { name: "wal_init_zero", value: "on", non_superuser_error: setting_permission }
+  - { name: "wal_keep_size", value: "0", set_error: setting_sighup }
+  - { name: "wal_level", value: "replica", set_error: setting_restart }
+  - { name: "wal_log_hints", value: "off", set_error: setting_restart }
+  - { name: "wal_receiver_create_temp_slot", value: "off", set_error: setting_sighup }
+  - { name: "wal_receiver_status_interval", value: "10s", set_error: setting_sighup }
+  - { name: "wal_receiver_timeout", value: "1min", set_error: setting_sighup }
+  - { name: "wal_recycle", value: "on", non_superuser_error: setting_permission }
+  - { name: "wal_retrieve_retry_interval", value: "5s", set_error: setting_sighup }
+  - { name: "wal_segment_size", value: "16MB", read_only: true }
+  - { name: "wal_sender_timeout", value: "1min" }
+  - { name: "wal_skip_threshold", value: "2MB" }
+  - { name: "wal_summary_keep_time", value: "10d", set_error: setting_sighup }
+  - { name: "wal_sync_method", value: "fdatasync", set_error: setting_sighup }
+  - { name: "wal_writer_delay", value: "200ms", set_error: setting_sighup }
+  - { name: "wal_writer_flush_after", value: "1MB", set_error: setting_sighup }
+  - { name: "work_mem", value: "4MB" }
+  - { name: "xmlbinary", value: "base64" }
+  - { name: "xmloption", value: "content" }
+  - { name: "zero_damaged_pages", value: "off", non_superuser_error: setting_permission }
+  # END GENERATED SETTINGS
+
+limits:
+  small_message_max: 10000     # limit probes: Sync of length 10000 waits, 10001 closes
+  large_message_max: 1073741822   # limit probes: Query of length 0x3ffffffe waits, 0x3fffffff closes
+  large_types: QPBFd           # PostgreSQL's large-message types after login
+  auth_message_max: 1024       # limit probes: SASLResponse of length 1024 waits, 1025 is refused
+  auth_oversized: { action: error, error: auth_failed }   # ... with password authentication failed
+  oversized: { action: close }
+  engine_message_max: 1048576  # engine memory bound (not a product value)
+  engine_drain: true           # q-len-3ffffffe: the product waits for a large body; so does the engine
+  max_startup_params: 64
+  max_fields: 1024
+  max_statements: 64
+  max_tokens: 20000
+  max_prepared: 64
+  max_portals: 64
+  max_upload_bytes: 1048576
+  max_input_bytes: 67108864
+  max_event_bytes: 4096
+
+timeouts:
+  authentication: { ms: 60000 }    # corpus idle-no-startup, idle-after-startup: silent close at 60 s
+  session_ms: 3600000          # engine bound
+
+pacing:                        # corpus timings (PROVENANCE.md, "Timing")
+  auth_ok_ms: 0                # no added delay on success or failure (sasl-* timings)
+  auth_failure_ms: 0
+  query_ms: [0, 0]
+
+errors:
+  unsupported_protocol:        # startup-proto-4, corpus ssl-request-twice
+    fields: [[S, FATAL], [V, FATAL], [C, "0A000"], [M, "unsupported frontend protocol {major}.{minor}: server supports 3.0 to 3.2"], [F, backend_startup.c], [L, "756"], [R, ProcessStartupPacket]]
+  unsupported_protocol_legacy: # startup-proto-2 (pre-3.0 error format)
+    legacy: "FATAL:  unsupported frontend protocol {major}.{minor}: server supports 3.0 to 3.2\n"
+  invalid_startup_layout:      # startup-length-8, startup-bad-layout
+    fields: [[S, FATAL], [V, FATAL], [C, "08P01"], [M, "invalid startup packet layout: expected terminator as last byte"], [F, backend_startup.c], [L, "860"], [R, ProcessStartupPacket]]
+  no_user:                     # startup-no-user, startup-empty-user
+    fields: [[S, FATAL], [V, FATAL], [C, "28000"], [M, "no PostgreSQL user name specified in startup packet"], [F, backend_startup.c], [L, "877"], [R, ProcessStartupPacket]]
+  replication_invalid:         # replication-bad-value
+    fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "invalid value for parameter \"replication\": \"{value}\""], [H, "Valid values are: \"false\", 0, \"true\", 1, \"database\"."], [F, backend_startup.c], [L, "816"], [R, ProcessStartupPacket]]
+  no_hba_entry:                # NOT VERIFIED: no rule of this persona leads here (see PROVENANCE.md)
+    fields: [[S, FATAL], [V, FATAL], [C, "28000"], [M, "no pg_hba.conf entry for host \"{host}\", user \"{user}\", database \"{database}\", no encryption"], [F, auth.c], [R, ClientAuthentication]]
+  no_hba_entry_replication:    # replication-true, replication-on, replication-prefix
+    fields: [[S, FATAL], [V, FATAL], [C, "28000"], [M, "no pg_hba.conf entry for replication connection from host \"{host}\", user \"{user}\", no encryption"], [F, auth.c], [L, "522"], [R, ClientAuthentication]]
+  auth_failed:                 # wrong-password-*, unknown-role*, unknown-db-wrong-password
+    fields: [[S, FATAL], [V, FATAL], [C, "28P01"], [M, "password authentication failed for user \"{user}\""], [F, auth.c], [L, "317"], [R, auth_failed]]
+  unknown_database:            # unknown-db-right-password
+    fields: [[S, FATAL], [V, FATAL], [C, "3D000"], [M, "database \"{database}\" does not exist"], [F, postinit.c], [L, "1014"], [R, InitPostgres]]
+  database_not_accepting:      # login-template0
+    fields: [[S, FATAL], [V, FATAL], [C, "55000"], [M, "database \"{database}\" is not currently accepting connections"], [F, postinit.c], [L, "362"], [R, CheckMyDatabase]]
+  too_many_connections:        # too-many-connections probe (PROVENANCE.md)
+    fields: [[S, FATAL], [V, FATAL], [C, "53300"], [M, "sorry, too many clients already"], [F, proc.c], [L, "455"], [R, InitProcess]]
+  protocol_violation:          # protocol-unknown-message
+    fields: [[S, FATAL], [V, FATAL], [C, "08P01"], [M, "invalid frontend message type {type}"], [F, postgres.c], [L, "454"], [R, SocketBackend]]
+    fatal: true
+  sasl_unexpected_message:     # query-before-auth (81), terminate-before-auth (88)
+    fields: [[S, FATAL], [V, FATAL], [C, "08P01"], [M, "expected SASL response, got message type {type}"], [F, auth-sasl.c], [L, "87"], [R, CheckSASLAuth]]
+  scram_invalid_mechanism:     # password-instead-of-sasl, sasl-plain, sasl-plus-plain
+    fields: [[S, FATAL], [V, FATAL], [C, "08P01"], [M, "client selected an invalid SASL authentication mechanism"], [F, auth-scram.c], [L, "265"], [R, scram_init]]
+  scram_malformed:             # sasl-malformed
+    fields: [[S, FATAL], [V, FATAL], [C, "08P01"], [M, "malformed SCRAM message"], [D, "Unexpected channel-binding flag \"{flag}\"."], [F, auth-scram.c], [L, "1062"], [R, read_client_first_message]]
+  scram_channel_binding_negotiation:   # sasl-cbind-p
+    fields: [[S, FATAL], [V, FATAL], [C, "08P01"], [M, "malformed SCRAM message"], [D, "The client selected SCRAM-SHA-256 without channel binding, but the SCRAM message includes channel binding data."], [F, auth-scram.c], [L, "1044"], [R, read_client_first_message]]
+  scram_authzid:               # sasl-authzid
+    fields: [[S, FATAL], [V, FATAL], [C, "0A000"], [M, "client uses authorization identity, but it is not supported"], [F, auth-scram.c], [L, "1073"], [R, read_client_first_message]]
+  scram_nonce_mismatch:        # sasl-wrong-nonce
+    fields: [[S, FATAL], [V, FATAL], [C, "08P01"], [M, "invalid SCRAM response"], [D, "Nonce does not match."], [F, auth-scram.c], [L, "418"], [R, scram_exchange]]
+  in_failed_transaction:       # *-errors: SELECT 1 after an error in a block
+    fields: [[S, ERROR], [V, ERROR], [C, "25P02"], [M, "current transaction is aborted, commands ignored until end of transaction block"], [F, postgres.c], [L, "1136"], [R, exec_simple_query]]
+  prepared_exists:             # *-extended
+    fields: [[S, ERROR], [V, ERROR], [C, "42P05"], [M, "prepared statement \"{name}\" already exists"], [F, prepare.c], [L, "412"], [R, StorePreparedStatement]]
+  prepared_missing:            # *-extended
+    fields: [[S, ERROR], [V, ERROR], [C, "26000"], [M, "prepared statement \"{name}\" does not exist"], [F, prepare.c], [L, "451"], [R, FetchPreparedStatement]]
+  portal_missing:              # *-extended: Describe of a missing portal
+    fields: [[S, ERROR], [V, ERROR], [C, "34000"], [M, "portal \"{name}\" does not exist"], [F, postgres.c], [L, "2754"], [R, exec_describe_portal_message]]
+  portal_missing_execute:      # *-extended: Execute of a missing portal
+    fields: [[S, ERROR], [V, ERROR], [C, "34000"], [M, "portal \"{name}\" does not exist"], [F, postgres.c], [L, "2140"], [R, exec_execute_message]]
+  bind_param_count:            # *-extended
+    fields: [[S, ERROR], [V, ERROR], [C, "08P01"], [M, "bind message supplies {count} parameters, but prepared statement \"{name}\" requires {expected}"], [F, postgres.c], [L, "1728"], [R, exec_bind_message]]
+  multiple_commands_in_prepared:   # *-extended
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "cannot insert multiple commands into a prepared statement"], [F, postgres.c], [L, "1473"], [R, exec_parse_message]]
+  copy_fail:                   # *-copy: CopyFail
+    fields: [[S, ERROR], [V, ERROR], [C, "57014"], [M, "COPY from stdin failed: {reason}"], [W, "COPY {table}, line {line}"], [F, copyfromparse.c], [L, "315"], [R, CopyGetData]]
+  setting_unknown:             # *-errors: SET rshlab_nosuch
+    fields: [[S, ERROR], [V, ERROR], [C, "42704"], [M, "unrecognized configuration parameter \"{name}\""], [F, guc.c], [L, "1166"], [R, assignable_custom_variable_name]]
+  startup_setting_unknown:     # login-unknown-param
+    fields: [[S, FATAL], [V, FATAL], [C, "42704"], [M, "unrecognized configuration parameter \"{name}\""], [F, guc.c], [L, "1166"], [R, assignable_custom_variable_name]]
+  setting_unknown_show:        # *-show: SHOW rshlab_nosuch
+    fields: [[S, ERROR], [V, ERROR], [C, "42704"], [M, "unrecognized configuration parameter \"{name}\""], [F, guc.c], [L, "1276"], [R, find_option]]
+  setting_read_only:           # *-errors: SET server_version
+    fields: [[S, ERROR], [V, ERROR], [C, "55P02"], [M, "parameter \"{name}\" cannot be changed"], [F, guc.c], [L, "3476"], [R, set_config_with_handle]]
+  startup_setting_read_only:   # login-readonly-param
+    fields: [[S, FATAL], [V, FATAL], [C, "55P02"], [M, "parameter \"{name}\" cannot be changed"], [F, guc.c], [L, "3476"], [R, set_config_with_handle]]
+  setting_restart:             # *-errors: SET port
+    fields: [[S, ERROR], [V, ERROR], [C, "55P02"], [M, "parameter \"{name}\" cannot be changed without restarting the server"], [F, guc.c], [L, "3499"], [R, set_config_with_handle]]
+  startup_setting_restart:     # startup-postmaster-param
+    fields: [[S, FATAL], [V, FATAL], [C, "55P02"], [M, "parameter \"{name}\" cannot be changed without restarting the server"], [F, guc.c], [L, "3499"], [R, set_config_with_handle]]
+  setting_sighup:              # *-settings: SET ssl
+    fields: [[S, ERROR], [V, ERROR], [C, "55P02"], [M, "parameter \"{name}\" cannot be changed now"], [F, guc.c], [L, "3509"], [R, set_config_with_handle]]
+  startup_setting_sighup:      # startup-sighup-param
+    fields: [[S, FATAL], [V, FATAL], [C, "55P02"], [M, "parameter \"{name}\" cannot be changed now"], [F, guc.c], [L, "3509"], [R, set_config_with_handle]]
+  setting_after_start:         # *-settings: SET ignore_system_indexes, SET log_disconnections
+    fields: [[S, ERROR], [V, ERROR], [C, "55P02"], [M, "parameter \"{name}\" cannot be set after connection start"], [F, guc.c], [L, "3578"], [R, set_config_with_handle]]
+  setting_permission:          # reporting-settings: SET log_min_messages
+    fields: [[S, ERROR], [V, ERROR], [C, "42501"], [M, "permission denied to set parameter \"{name}\""], [F, guc.c], [L, "3598"], [R, set_config_with_handle]]
+  startup_setting_permission:  # startup-superuser-param-reporting
+    fields: [[S, FATAL], [V, FATAL], [C, "42501"], [M, "permission denied to set parameter \"{name}\""], [F, guc.c], [L, "3598"], [R, set_config_with_handle]]
+  setting_permission_backend:  # NOT VERIFIED for SET (a SET of these answers setting_after_start first)
+    fields: [[S, ERROR], [V, ERROR], [C, "42501"], [M, "permission denied to set parameter \"{name}\""], [F, guc.c], [L, "3536"], [R, set_config_with_handle]]
+  startup_setting_permission_backend:   # startup-superuser-backend-param-reporting
+    fields: [[S, FATAL], [V, FATAL], [C, "42501"], [M, "permission denied to set parameter \"{name}\""], [F, guc.c], [L, "3536"], [R, set_config_with_handle]]
+  setting_show_permission:     # reporting-show: SHOW data_directory, config_file, hba_file...
+    fields: [[S, ERROR], [V, ERROR], [C, "42501"], [M, "permission denied to examine \"{name}\""], [D, "Only roles with privileges of the \"pg_read_all_settings\" role may examine this parameter."], [F, guc.c], [L, "5451"], [R, GetConfigOptionByName]]
+  setting_invalid_keyword:     # *-settings: SET DateStyle TO 'bogus'
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "Unrecognized key word: \"{word}\"."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  startup_setting_invalid_keyword:   # startup-bad-value
+    fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "Unrecognized key word: \"{word}\"."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  setting_invalid_list:        # datestyle-keywords: 'ISO DMY'
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "List syntax is invalid."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  setting_conflicting_keywords:    # datestyle-keywords: 'ISO, SQL'
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "Conflicting \"{name}\" specifications."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  setting_invalid_enum_log_min_messages:   # log-min-messages-values: 'bogus'
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [H, "Available values: debug5, debug4, debug3, debug2, debug1, info, notice, warning, error, log, fatal, panic."], [F, guc.c], [L, "3278"], [R, parse_and_validate_value]]
+  miss:                        # HEURISTIC: the reference's answer to an unknown leading word (*-errors: SELEC 1)
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "syntax error at or near \"{token}\""], [P, "1"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]

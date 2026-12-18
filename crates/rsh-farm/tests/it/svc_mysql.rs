@@ -182,20 +182,25 @@ async fn caching_sha2_full_authentication_over_rsa_on_a_plain_connection() {
     assert!(l.ok, "{l:?}");
     assert_eq!(l.fast_auth, Some(4));
     assert!(pem.starts_with("-----BEGIN PUBLIC KEY-----"), "{pem}");
-    // The key the persona carries, not one made up by the node.
+    // The decoy's own key: the one in the persona is a checked-in lab key, never served.
     let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
     let persona_text: String = persona.split_whitespace().collect();
-    assert!(persona_text.contains(&body), "the persona's public key");
+    assert!(persona.contains("BEGIN PUBLIC KEY"), "fixture has a key");
+    assert!(
+        !persona_text.contains(&body),
+        "the persona's lab key was served"
+    );
     let r = c.query("SELECT VERSION()").await;
     assert_eq!(r.first(), Some("7.3.0-illustrative-alpha"), "{r:?}");
     c.quit().await;
     drop(c);
 
     let mut c = MyConn::connect(addr).await;
-    let (l, _) = c
+    let (l, again) = c
         .login_rsa(APPUSER.0, "not-the-password", "guess-over-rsa")
         .await;
     assert!(!l.ok, "{l:?}");
+    assert_eq!(again, pem, "one key per decoy, not per connection");
     drop(c);
 
     let v = farm.wait_summaries(2).await;

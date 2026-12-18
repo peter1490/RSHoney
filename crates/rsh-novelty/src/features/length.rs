@@ -42,6 +42,27 @@ impl LengthStats {
         }
     }
 
+    /// Combines two summaries of disjoint samples (Chan's parallel formula): the result is
+    /// what one summary fed both sample sets would hold, up to rounding. A non-finite result
+    /// (from a crafted snapshot) keeps `self` unchanged.
+    pub fn merge(&mut self, other: &LengthStats) {
+        if other.n == 0 {
+            return;
+        }
+        if self.n == 0 {
+            *self = *other;
+            return;
+        }
+        let n = self.n.saturating_add(other.n);
+        let (na, nb, nn) = (self.n as f64, other.n as f64, n as f64);
+        let delta = other.mean - self.mean;
+        let mean = self.mean + delta * nb / nn;
+        let m2 = self.m2 + other.m2 + delta * delta * na * nb / nn;
+        if mean.is_finite() && m2.is_finite() {
+            *self = LengthStats { n, mean, m2 };
+        }
+    }
+
     /// Standard score of `len` against this baseline (std floored at 0.25).
     pub fn z(&self, len: usize) -> f64 {
         ((len as f64).ln_1p() - self.mean) / self.std().max(0.25)

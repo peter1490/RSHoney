@@ -13,6 +13,12 @@
 //!    seed (written and deleted keys); the last session of the actor also empties the
 //!    principal's overlay in memory (the state store is the source of truth).
 //!
+//! The actor's server-wide state (`CONFIG SET`, `REPLICAOF`, ACL users and log, persistence
+//! counters) lives in the engine store's shared state under a scope of its own,
+//! `actor:<actor key>`, without the generation number: it is loaded with the overlay by the
+//! actor's first session, saved with it at every session end, and reset in memory after the
+//! actor's last session, so it survives reconnections and is never seen by another actor.
+//!
 //! A saved overlay is JSON cut into base64 chunks of [`CHUNK`] bytes under a small record
 //! naming its SHA-256; one that fails its digest, does not parse or exceeds
 //! `keyspace.max_saved_bytes` is ignored (the actor starts from the seed) and reported.
@@ -27,6 +33,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use rsh_profile::{ScopeKey, StateKey, StateStore};
 use rsh_proto_redis::keyspace::{Data, Entry, Store, View, unix_ms};
+use rsh_proto_redis::state::{ServerState, SharedState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -84,6 +91,9 @@ struct SavedKey {
 struct Snapshot {
     entries: Vec<SavedEntry>,
     deleted: Vec<SavedKey>,
+    /// The actor's server-wide state, when it differs from the persona's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server: Option<ServerState>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -220,6 +230,8 @@ pub struct Ticket {
     pub actor: String,
     /// Principal key of the engine's store.
     pub key: String,
+    /// Scope of the actor's server-wide state in the engine's shared state.
+    pub scope: String,
     /// What loading found.
     pub load: LoadOutcome,
 }
@@ -323,11 +335,27 @@ impl ActorKeyspaces {
         Ticket {
             actor: actor.to_owned(),
             key,
+            scope: Self::scope(actor),
             load,
         }
     }
 
+    /// The scope of `actor`'s server-wide state: stable across its sessions.
+    pub fn scope(actor: &str) -> String {
+        format!("actor:{actor}")
+    }
+
+    fn set_server(&self, scope: &str, state: ServerState) {
+        let mut state = Some(state);
+        self.store
+            .shared_state()
+            .update(scope, &mut |s| *s = state.take().unwrap_or_default());
+    }
+
     async fn load(&self, actor: &str, key: &str, now_ms: u64) -> LoadOutcome {
+        // Whatever the store holds, the saved state is the truth: start from the persona's.
+        let scope = Self::scope(actor);
+        self.set_server(&scope, ServerState::default());
         let record = match self.state.get(&self.meta_key(actor)).await {
             Ok(Some(v)) => match serde_json::from_value::<Record>(v) {
                 Ok(r) => r,
@@ -367,6 +395,9 @@ impl ActorKeyspaces {
             return LoadOutcome::Problem("saved keyspace does not parse".into());
         };
         let entries = snap.entries.len().saturating_add(snap.deleted.len());
+        if let Some(server) = snap.server.clone() {
+            self.set_server(&scope, server);
+        }
         let complete = self
             .store
             .with_view(key, now_ms, |v| apply(v, &snap, self.databases));
@@ -380,10 +411,14 @@ impl ActorKeyspaces {
     /// Leaves a session: saves the actor's changes and, after the actor's last session,
     /// empties its overlay in memory.
     pub async fn leave(&self, ticket: &Ticket, now_ms: u64) -> SaveOutcome {
-        let snap = self.store.with_view(&ticket.key, now_ms, |v| {
+        let mut snap = self.store.with_view(&ticket.key, now_ms, |v| {
             self.seed
                 .with_view("seed", now_ms, |s| diff(v, s, self.databases))
         });
+        let server = self.store.shared_state().snapshot(&ticket.scope);
+        if server != ServerState::default() {
+            snap.server = Some(server);
+        }
         let last = {
             let mut g = self.active.lock();
             match g.get_mut(&ticket.actor) {
@@ -405,6 +440,7 @@ impl ActorKeyspaces {
                     v.flush(db);
                 }
             });
+            self.set_server(&ticket.scope, ServerState::default());
         }
         match tokio::time::timeout(STORE_TIMEOUT, self.save(&ticket.actor, &snap)).await {
             Ok(o) => o,

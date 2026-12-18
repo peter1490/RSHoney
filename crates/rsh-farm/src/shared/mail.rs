@@ -123,12 +123,15 @@ pub fn check_hostname(
 // ---------------------------------------------------------------------------------------------
 
 /// The NTLM/SPNEGO exchange factory named by a descriptor. `offered` lists the persona's
-/// token-exchange mechanisms: when it is not empty the descriptor must name a persona.
+/// token-exchange mechanisms: when it is not empty the descriptor must name a persona. With
+/// `tls` (STARTTLS or implicit TLS), NTLMv2 channel bindings are checked against the
+/// certificate the connection was served.
 pub fn ntlm_factory(
     ctx: &DecoyContext<'_>,
     name: Option<&str>,
     offered: &[String],
     auth: Arc<HoneyAuth>,
+    tls: Option<&MailTls>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Arc<dyn TokenExchangeFactory>>, String> {
     crate::shared::credentials::ntlm_factory_for(
@@ -137,6 +140,7 @@ pub fn ntlm_factory(
         (!offered.is_empty()).then(|| format!("the engine persona offers {}", offered.join(", "))),
         "the engine persona offers no token exchange",
         auth,
+        crate::shared::credentials::tls_bindings(tls),
         warnings,
     )
 }

@@ -45,6 +45,10 @@ pub const IMAP_VERBS: &[&str] = &[
     "COPY",
     "MOVE",
     "UID",
+    "GETQUOTA",
+    "GETQUOTAROOT",
+    "SETQUOTA",
+    "COMPRESS",
 ];
 
 /// Complete description of one IMAP product build as served by one decoy.
@@ -106,6 +110,65 @@ pub struct ImapPersona {
     pub flags: ImapFlags,
     /// Responses of commands with a single outcome.
     pub replies: ImapReplies,
+    /// CONDSTORE and QRESYNC (RFC 7162). Required when either capability is advertised.
+    #[serde(default)]
+    pub condstore: Option<ImapCondstore>,
+    /// GETQUOTA, GETQUOTAROOT, SETQUOTA (RFC 9208). Required when QUOTA is advertised.
+    #[serde(default)]
+    pub quota: Option<ImapQuota>,
+    /// COMPRESS (RFC 4978). Required when COMPRESS=DEFLATE is advertised.
+    #[serde(default)]
+    pub compress: Option<ImapCompress>,
+}
+
+/// QUOTA responses (RFC 9208). The store reports usage and the limit
+/// ([`crate::MailStore::storage_quota`]); STORAGE is sent in units of 1024 octets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapQuota {
+    /// Name of the principal's single quota root as sent (often `""`).
+    pub root: String,
+    /// Tagged OK of GETQUOTA and GETQUOTAROOT.
+    pub ok: ImapReply,
+    /// GETQUOTA of a root other than `root`, or of a principal without quota.
+    pub no_such_root: ImapReply,
+    /// SETQUOTA, which a decoy never allows.
+    pub set_refused: ImapReply,
+}
+
+/// COMPRESS responses (RFC 4978).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapCompress {
+    /// Tagged OK; compression starts after it.
+    pub ok: ImapReply,
+    /// Compression is already active.
+    pub already_active: ImapReply,
+    /// An algorithm other than DEFLATE.
+    pub unknown_algorithm: ImapReply,
+}
+
+/// CONDSTORE and QRESYNC responses (RFC 7162). The extensions are active only where the
+/// capability list of the state advertises them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapCondstore {
+    /// Untagged line (after `* `) that SELECT and EXAMINE add once CONDSTORE is enabled,
+    /// after the `select.untagged` lines (`{modseq}`).
+    pub highest_modseq: Template,
+    /// Untagged line (after `* `) sent when a QRESYNC session selects a mailbox while
+    /// another one is selected.
+    pub closed: Template,
+    /// Tagged response of a STORE whose UNCHANGEDSINCE test failed for some messages
+    /// (`{set}`: their UIDs for UID STORE, their numbers otherwise).
+    pub modified: ImapReply,
+    /// Most ranges listed in one VANISHED response; the rest of the list is dropped.
+    #[serde(default = "default_vanished_ranges")]
+    pub vanished_ranges_max: usize,
+}
+
+fn default_vanished_ranges() -> usize {
+    1024
 }
 
 /// The greeting.
@@ -120,6 +183,10 @@ pub struct ImapGreeting {
     pub delay_ms: u64,
     /// Behaviour for a client that talks before the greeting (only detectable with a delay).
     pub early_talker: ViolationAction<ImapReply>,
+    /// Principal of a session greeted with PREAUTH (the store's mailbox it opens). Default:
+    /// the empty principal.
+    #[serde(default)]
+    pub preauth_principal: String,
 }
 
 /// Capability lists, each in the exact order sent. The engine derives what it supports from
@@ -191,6 +258,63 @@ pub struct ImapSyntax {
     /// Strings in responses (envelope fields, ID values) longer than this are sent as
     /// literals; strings with CR, LF, NUL or 8-bit bytes always are.
     pub max_quoted_len: usize,
+    /// Order of the checks a tagged command goes through after its verb is recognised.
+    /// Each check appears once. Default: `[enabled, state, arguments]`.
+    #[serde(default = "default_imap_checks")]
+    pub check_order: Vec<ImapCheck>,
+    /// Order of the untagged EXPUNGE responses when several messages go at once.
+    #[serde(default)]
+    pub expunge_order: ExpungeOrder,
+}
+
+/// One check before an IMAP command runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImapCheck {
+    /// The verb is enabled by the persona (`errors.unknown_command`).
+    Enabled,
+    /// The verb is allowed in the current state (`errors.needs_auth`, …).
+    State,
+    /// The arguments parse (`errors.syntax_error`, `errors.command_too_large`).
+    Arguments,
+}
+
+fn default_imap_checks() -> Vec<ImapCheck> {
+    vec![ImapCheck::Enabled, ImapCheck::State, ImapCheck::Arguments]
+}
+
+/// Order of untagged EXPUNGE responses for several messages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpungeOrder {
+    /// Lowest first, each number adjusted for the messages expunged before it
+    /// (`* 3 EXPUNGE`, `* 3 EXPUNGE` for messages 3 and 4).
+    #[default]
+    Ascending,
+    /// Highest first, numbers as they were (`* 4 EXPUNGE`, `* 3 EXPUNGE`).
+    Descending,
+}
+
+/// How BODY[…] section data is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionStrings {
+    /// Always as a literal.
+    #[default]
+    Literal,
+    /// As a quoted string when `syntax.max_quoted_len` and the bytes allow, else a literal.
+    Quoted,
+}
+
+/// How a BODY[…] section of a part that does not exist is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingSection {
+    /// `NIL`.
+    #[default]
+    Nil,
+    /// An empty string, in the form `section_strings` gives.
+    Empty,
 }
 
 /// Size and count limits. Every buffer and list the engine builds from input is bounded here.
@@ -487,6 +611,13 @@ pub struct ImapList {
     pub special_use_attributes: bool,
     /// Special-use attributes come before the others.
     pub special_use_first: bool,
+    /// Attributes of the reply to `LIST "" ""` (the hierarchy delimiter query).
+    #[serde(default = "default_root_attributes")]
+    pub root_attributes: Vec<String>,
+}
+
+fn default_root_attributes() -> Vec<String> {
+    vec!["\\Noselect".into()]
 }
 
 /// STATUS.
@@ -510,6 +641,10 @@ pub enum SelectCondition {
     ReadWrite,
     /// Only for EXAMINE.
     ReadOnly,
+    /// Only while IMAP4rev2 is not enabled (for `{recent} RECENT`).
+    Imap4rev1,
+    /// Only once the client enabled IMAP4rev2 (RFC 9051).
+    Imap4rev2,
 }
 
 /// One untagged SELECT line: the text after `* `, with `{flags}`, `{permanent_flags}`,
@@ -624,6 +759,22 @@ pub enum BodyCase {
     Lower,
 }
 
+/// How RFC 2231 parameters (`name*0=…; name*1=…`, `name*=utf-8''%E2%82%AC`) appear in
+/// BODYSTRUCTURE.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rfc2231Mode {
+    /// As in the message, one parameter per segment.
+    #[default]
+    Raw,
+    /// Continuations joined into one parameter; an extended value keeps its `name*` form
+    /// (`charset'language'percent-encoded`).
+    Merge,
+    /// Continuations joined and the value decoded to text (UTF-8, US-ASCII and ISO-8859-1;
+    /// other charsets stay merged, as with `merge`).
+    Decode,
+}
+
 /// FETCH layout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -640,6 +791,24 @@ pub struct ImapFetch {
     pub internaldate_day: DayPadding,
     /// BODYSTRUCTURE case.
     pub bodystructure_case: BodyCase,
+    /// Tagged reply of a FETCH whose BINARY item met a transfer encoding the engine cannot
+    /// remove (`NO [UNKNOWN-CTE] …`, RFC 3516); the item is sent as NIL. Required when
+    /// BINARY is advertised.
+    #[serde(default)]
+    pub unknown_cte: Option<ImapReply>,
+    /// RFC 2231 parameters in BODYSTRUCTURE.
+    #[serde(default)]
+    pub rfc2231_params: Rfc2231Mode,
+    /// Host of an ENVELOPE address without a domain (`""` by default; a NIL host would read
+    /// as group syntax).
+    #[serde(default)]
+    pub envelope_missing_host: String,
+    /// How BODY[…] data is sent.
+    #[serde(default)]
+    pub section_strings: SectionStrings,
+    /// How a BODY[…] section of a missing part is sent.
+    #[serde(default)]
+    pub missing_section: MissingSection,
 }
 
 /// SEARCH.
@@ -654,6 +823,10 @@ pub struct ImapSearch {
     pub bad_charset: ImapReply,
     /// Write `* SEARCH ` (trailing space) for an empty result instead of `* SEARCH`.
     pub empty_trailing_space: bool,
+    /// Order of the ESEARCH result items (`MIN`, `MAX`, `COUNT`, `ALL`; RFC 4731). Absent:
+    /// the order the client asked for them.
+    #[serde(default)]
+    pub esearch_order: Option<Vec<String>>,
 }
 
 /// STORE.
@@ -698,6 +871,11 @@ pub struct ImapAppend {
     pub over_quota: ImapReply,
     /// Check the destination and the quota before sending the continuation.
     pub early_checks: bool,
+    /// Tagged OK of a MULTIAPPEND of several messages when UIDPLUS is advertised
+    /// (`{uid_validity}`, `{set}`: the new UIDs). Required when both MULTIAPPEND and UIDPLUS
+    /// are advertised.
+    #[serde(default)]
+    pub multi_ok_uidplus: Option<ImapReply>,
 }
 
 /// Periodic untagged response during IDLE.
@@ -912,6 +1090,125 @@ impl ImapPersona {
                 return Err(perr(format!("enable.enableable[{i}]"), "must be an atom"));
             }
         }
+        let advertises = |c: &str| {
+            [
+                Some(&self.capabilities.plain),
+                Some(&self.capabilities.tls),
+                Some(&self.capabilities.authenticated),
+                self.capabilities.tls_authenticated.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|x| x.eq_ignore_ascii_case(c))
+        };
+        if advertises("BINARY") && self.fetch.unknown_cte.is_none() {
+            return Err(perr(
+                "fetch.unknown_cte",
+                "required when BINARY is advertised",
+            ));
+        }
+        if advertises("MULTIAPPEND")
+            && advertises("UIDPLUS")
+            && self.append.multi_ok_uidplus.is_none()
+        {
+            return Err(perr(
+                "append.multi_ok_uidplus",
+                "required when MULTIAPPEND and UIDPLUS are advertised",
+            ));
+        }
+        let checks = &self.syntax.check_order;
+        for c in [ImapCheck::Enabled, ImapCheck::State, ImapCheck::Arguments] {
+            if checks.iter().filter(|x| **x == c).count() != 1 {
+                return Err(perr(
+                    "syntax.check_order",
+                    "must list enabled, state and arguments once each",
+                ));
+            }
+        }
+        if self
+            .fetch
+            .envelope_missing_host
+            .bytes()
+            .any(|b| b.is_ascii_control())
+        {
+            return Err(perr(
+                "fetch.envelope_missing_host",
+                "must not contain control characters",
+            ));
+        }
+        for a in &self.list.root_attributes {
+            if a.is_empty()
+                || a.len() > 64
+                || !a
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() && !b"()\"".contains(&b))
+            {
+                return Err(perr(
+                    "list.root_attributes",
+                    format!("{a:?} is not a mailbox attribute"),
+                ));
+            }
+        }
+        if self.greeting.preauth_principal.len() > 256
+            || self
+                .greeting
+                .preauth_principal
+                .bytes()
+                .any(|b| b.is_ascii_control())
+        {
+            return Err(perr(
+                "greeting.preauth_principal",
+                "at most 256 bytes, no control characters",
+            ));
+        }
+        if (advertises("QUOTA") || advertises("QUOTA=RES-STORAGE")) && self.quota.is_none() {
+            return Err(perr("quota", "required when QUOTA is advertised"));
+        }
+        if advertises("COMPRESS=DEFLATE") && self.compress.is_none() {
+            return Err(perr(
+                "compress",
+                "required when COMPRESS=DEFLATE is advertised",
+            ));
+        }
+        if let Some(q) = &self.quota
+            && q.root.contains(['\r', '\n', '"', '\\'])
+        {
+            return Err(perr(
+                "quota.root",
+                "must not contain CR, LF, quote or backslash",
+            ));
+        }
+        if (advertises("CONDSTORE") || advertises("QRESYNC")) && self.condstore.is_none() {
+            return Err(perr(
+                "condstore",
+                "required when CONDSTORE or QRESYNC is advertised",
+            ));
+        }
+        if let Some(c) = &self.condstore {
+            for (p, t) in [
+                ("condstore.highest_modseq", &c.highest_modseq),
+                ("condstore.closed", &c.closed),
+            ] {
+                if t.source().is_empty() || t.source().contains(['\r', '\n']) {
+                    return Err(perr(p, "must be a non-empty single line"));
+                }
+            }
+            check_range(
+                "condstore.vanished_ranges_max",
+                c.vanished_ranges_max as u64,
+                1,
+                1 << 20,
+            )?;
+        }
+        for (i, o) in self.search.esearch_order.iter().flatten().enumerate() {
+            if !matches!(o.as_str(), "MIN" | "MAX" | "COUNT" | "ALL") {
+                return Err(perr(
+                    format!("search.esearch_order[{i}]"),
+                    "must be MIN, MAX, COUNT or ALL",
+                ));
+            }
+        }
         if let Some(fields) = &self.id.fields {
             for (i, f) in fields.iter().enumerate() {
                 if f.name.is_empty() || f.name.contains(['\r', '\n', '"', '\\']) {
@@ -1042,6 +1339,25 @@ impl ImapPersona {
         }
         if let Some(r) = &self.copy.move_copyuid {
             f("copy.move_copyuid", false, r);
+        }
+        if let Some(c) = &self.condstore {
+            f("condstore.modified", true, &c.modified);
+        }
+        if let Some(r) = &self.fetch.unknown_cte {
+            f("fetch.unknown_cte", true, r);
+        }
+        if let Some(r) = &self.append.multi_ok_uidplus {
+            f("append.multi_ok_uidplus", true, r);
+        }
+        if let Some(q) = &self.quota {
+            f("quota.ok", true, &q.ok);
+            f("quota.no_such_root", true, &q.no_such_root);
+            f("quota.set_refused", true, &q.set_refused);
+        }
+        if let Some(c) = &self.compress {
+            f("compress.ok", true, &c.ok);
+            f("compress.already_active", true, &c.already_active);
+            f("compress.unknown_algorithm", true, &c.unknown_algorithm);
         }
         if let Some(k) = &self.idle.keepalive {
             f("idle.keepalive.reply", false, &k.reply);

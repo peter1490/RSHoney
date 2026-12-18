@@ -365,7 +365,7 @@ pub(crate) fn unique_name(
 }
 
 /// A unique phone extension starting with the site prefix.
-fn extension(
+pub(crate) fn extension(
     rng: &mut crate::rng::Rng,
     prefix: &str,
     digits: usize,

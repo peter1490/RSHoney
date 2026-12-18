@@ -1,16 +1,18 @@
-//! Shell histories and process lists of decoy hosts, and their log streams.
+//! Shell histories, process lists and home-directory files of decoy hosts and of a few
+//! lived-in background servers, and their log streams.
 //!
 //! Logs are segments of entries ending shortly before the reference time; a refresh appends
 //! segments with [`extend_logs`] and never rewrites an existing one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::calendar::{DAY, HOUR, MINUTE};
 use crate::catalog::{LogDescriptor, ProductDescriptor, ShellMaterial};
 use crate::error::WorldError;
 use crate::model::{
     Host, HostRole, LogEntry, LogSegment, LogStream, LogStreamId, Person, ProcessEntry, SegmentId,
-    ShellHistory, ShellId, ShellState, SlotContext, SlotLocation, World, Zone, next_number,
+    ShellFile, ShellHistory, ShellId, ShellState, SlotContext, SlotLocation, World, Zone,
+    next_number,
 };
 use crate::rng::Rng;
 use crate::text::Slots;
@@ -24,17 +26,69 @@ fn products<'c>(ctx: &'c Ctx<'_>, h: &Host) -> Vec<&'c ProductDescriptor> {
         .collect()
 }
 
-/// Hosts that get shells and logs: decoys, or the first jump host when there is no decoy.
-fn shell_hosts(w: &World) -> Vec<&Host> {
-    let decoys: Vec<&Host> = w.hosts.iter().filter(|h| h.decoy).collect();
-    if !decoys.is_empty() {
-        return decoys;
+/// Hosts that get shells and logs: decoys, or the first jump host when there is no decoy;
+/// then up to `content.background_hosts` other servers whose products have shell material or
+/// logs, jump hosts first, so that a pivot from a decoy lands on lived-in hosts.
+fn shell_hosts<'w>(ctx: &Ctx<'_>, w: &'w World) -> Vec<&'w Host> {
+    let mut out: Vec<&Host> = w.hosts.iter().filter(|h| h.decoy).collect();
+    if out.is_empty() {
+        out.extend(
+            hosts_of_role(w, HostRole::JumpHost)
+                .into_iter()
+                .take(1)
+                .filter_map(|i| w.hosts.get(i)),
+        );
     }
-    hosts_of_role(w, HostRole::JumpHost)
-        .into_iter()
-        .take(1)
-        .filter_map(|i| w.hosts.get(i))
-        .collect()
+    let want = usize::try_from(ctx.spec.content.background_hosts).unwrap_or(usize::MAX);
+    if want == 0 {
+        return out;
+    }
+    let taken: BTreeSet<&str> = out.iter().map(|h| h.id.as_str()).collect();
+    let eligible = |h: &&Host| {
+        !h.decoy
+            && !taken.contains(h.id.as_str())
+            && h.role != HostRole::Workstation
+            && !h.role.is_network_device()
+            && !h.role.is_embedded()
+            && products(ctx, h)
+                .iter()
+                .any(|p| p.shell.is_some() || !p.logs.is_empty())
+    };
+    let jump: Vec<&Host> = w
+        .hosts
+        .iter()
+        .filter(|h| h.role == HostRole::JumpHost)
+        .filter(eligible)
+        .collect();
+    let others: Vec<&Host> = w
+        .hosts
+        .iter()
+        .filter(|h| h.role != HostRole::JumpHost)
+        .filter(eligible)
+        .collect();
+    let mut rng = ctx.stream("background-hosts");
+    let mut chosen: Vec<&Host> = jump.into_iter().take(want).collect();
+    let rest = want.saturating_sub(chosen.len()).min(others.len());
+    let mut picks = rng.sample_indices(others.len(), rest);
+    picks.sort_unstable();
+    chosen.extend(picks.into_iter().filter_map(|i| others.get(i).copied()));
+    chosen.sort_by_key(|h| h.id.number());
+    out.extend(chosen);
+    out
+}
+
+/// A neighbour the host plausibly talks to: the target of its first flow, else a domain
+/// controller.
+fn target_of<'w>(w: &'w World, h: &Host) -> Option<&'w Host> {
+    w.flows
+        .iter()
+        .find(|f| matches!(&f.from, crate::model::FlowSource::Host(x) if x == &h.id))
+        .and_then(|f| w.hosts.iter().find(|x| x.id == f.to))
+        .or_else(|| {
+            w.hosts
+                .iter()
+                .find(|x| x.role == HostRole::DomainController)
+        })
 }
 
 fn host_slots(ctx: &Ctx<'_>, w: &World, h: &Host, slots: &mut Slots) {
@@ -49,18 +103,7 @@ fn host_slots(ctx: &Ctx<'_>, w: &World, h: &Host, slots: &mut Slots) {
                 .map(|a| a.ip.to_string())
                 .unwrap_or_default(),
         );
-    // A neighbour the host plausibly talks to.
-    let target = w
-        .flows
-        .iter()
-        .find(|f| matches!(&f.from, crate::model::FlowSource::Host(x) if x == &h.id))
-        .and_then(|f| w.hosts.iter().find(|x| x.id == f.to))
-        .or_else(|| {
-            w.hosts
-                .iter()
-                .find(|x| x.role == HostRole::DomainController)
-        });
-    if let Some(t) = target {
+    if let Some(t) = target_of(w, h) {
         slots
             .set("target.hostname", t.hostname.clone())
             .set("target.fqdn", t.fqdn.clone())
@@ -74,12 +117,80 @@ fn host_slots(ctx: &Ctx<'_>, w: &World, h: &Host, slots: &mut Slots) {
     }
 }
 
+/// Home-directory files of one account, from the product's file templates.
+#[allow(clippy::too_many_arguments)]
+fn account_files(
+    ctx: &Ctx<'_>,
+    tokens: &mut crate::model::TokenLedger,
+    mat: &ShellMaterial,
+    h: &Host,
+    target: Option<&Host>,
+    shell_id: &ShellId,
+    account: &str,
+    who: Option<&Person>,
+    since: i64,
+    slots: &Slots,
+    rng: &mut Rng,
+) -> Result<Vec<ShellFile>, WorldError> {
+    let now = ctx.now;
+    let mut out = Vec::new();
+    let mut written: BTreeSet<&str> = BTreeSet::new();
+    for t in &mat.files {
+        if t.people_only && who.is_none() {
+            continue;
+        }
+        if t.requires.as_deref().is_some_and(|r| !written.contains(r)) {
+            continue;
+        }
+        if !rng.chance(t.permille) {
+            continue;
+        }
+        written.insert(t.path.as_str());
+        let path = ctx.render("shell.file.path", &t.path, slots, rng)?;
+        let hi = (now - DAY).max(since);
+        let created = rng.range_i64(since.min(hi), hi).min(now - HOUR);
+        let mut file_slots = slots.clone();
+        if t.text.contains("{token.") {
+            let location = SlotLocation {
+                collection: "shells".into(),
+                entity: shell_id.to_string(),
+                field: format!("files[{account}:{path}].text"),
+            };
+            let context = SlotContext {
+                planted_on: Some(h.id.clone()),
+                target_host: target.map(|x| x.id.clone()),
+                service: Some("ssh".into()),
+                account: Some(account.to_owned()),
+                person: who.map(|p| p.id.clone()),
+                purpose: "client key or secret in a home directory".into(),
+            };
+            plant_tokens(
+                tokens,
+                "shell.file.text",
+                &t.text,
+                &location,
+                &context,
+                created,
+                &mut file_slots,
+            )?;
+        }
+        out.push(ShellFile {
+            account: account.to_owned(),
+            path,
+            mode: t.mode.clone(),
+            text: ctx.render("shell.file.text", &t.text, &file_slots, rng)?,
+            created: ts(created),
+        });
+    }
+    Ok(out)
+}
+
 pub(super) fn shells(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
     let w = ctx.w()?;
     let now = ctx.now;
     let mut tokens = w.tokens.clone();
     let mut out = Vec::new();
-    for h in shell_hosts(w) {
+    for h in shell_hosts(ctx, w) {
         let mats: Vec<&ShellMaterial> = products(ctx, h)
             .into_iter()
             .filter_map(|p| p.shell.as_ref())
@@ -92,24 +203,28 @@ pub(super) fn shells(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
         let mut base = Slots::new();
         host_slots(ctx, w, h, &mut base);
         // Accounts with a history: the host's administrators, then the local administrator.
-        let mut accounts: Vec<(String, Option<&Person>)> = w
+        let mut accounts: Vec<(String, Option<&Person>, i64)> = w
             .admin_relations
             .iter()
             .filter(|r| r.host == h.id)
-            .filter_map(|r| person(w, &r.person))
-            .filter(|p| !p.disabled)
-            .map(|p| {
+            .filter_map(|r| person(w, &r.person).map(|p| (p, secs(r.since))))
+            .filter(|(p, _)| !p.disabled)
+            .map(|(p, since)| {
                 (
                     p.admin_account.clone().unwrap_or_else(|| p.account.clone()),
                     Some(p),
+                    since,
                 )
             })
             .collect();
         if let Some(l) = &h.local_admin {
-            accounts.push((l.clone(), None));
+            accounts.push((l.clone(), None, secs(h.installed) + HOUR));
         }
+        let target = target_of(w, h);
+        let mut frng = ctx.stream(&format!("shell-files:{}", h.id));
+        let mut files = Vec::new();
         let mut histories = Vec::new();
-        for (account, who) in accounts {
+        for (account, who, since) in accounts {
             let mut slots = base.clone();
             slots.set("account", account.clone());
             if let Some(svc) = w
@@ -162,38 +277,34 @@ pub(super) fn shells(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
                 }
                 commands.push(ctx.render("shell.history", src, &cmd_slots, &mut rng)?);
             }
+            if !mat.files.is_empty() {
+                files.extend(account_files(
+                    ctx,
+                    &mut tokens,
+                    mat,
+                    h,
+                    target,
+                    &shell_id,
+                    &account,
+                    who,
+                    since,
+                    &slots,
+                    &mut frng,
+                )?);
+            }
             histories.push(ShellHistory {
                 account,
                 person: who.map(|p| p.id.clone()),
                 commands,
             });
         }
-        // Processes: boot-time daemons first, then later ones.
-        let boot = secs(h.last_boot);
-        let mut processes = Vec::new();
-        let mut pid: u32 = 1;
-        for (k, t) in mat.processes.iter().enumerate() {
-            pid = pid.saturating_add(rng.range_u32(1, if k == 0 { 1 } else { 400 }));
-            let started = if t.at_boot {
-                boot + rng.range_i64(1, 90)
-            } else {
-                rng.range_i64(boot + MINUTE, (now - MINUTE).max(boot + MINUTE))
-            };
-            let mut slots = base.clone();
-            slots.set("account", t.user.clone());
-            processes.push(ProcessEntry {
-                pid,
-                ppid: if k == 0 { 0 } else { 1 },
-                user: t.user.clone(),
-                command: ctx.render("shell.process", &t.command, &slots, &mut rng)?,
-                started: ts(started.min(now - MINUTE)),
-            });
-        }
+        let processes = processes_for(ctx, h, mat, &base, now, &mut rng)?;
         out.push(ShellState {
             id: shell_id,
             host: h.id.clone(),
             histories,
             processes,
+            files,
         });
     }
     let wm = ctx.wm()?;
@@ -202,11 +313,78 @@ pub(super) fn shells(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
     Ok(())
 }
 
+/// The process list of `h` at `now`: boot-time daemons first, then later ones.
+fn processes_for(
+    ctx: &Ctx<'_>,
+    h: &Host,
+    mat: &ShellMaterial,
+    base: &Slots,
+    now: i64,
+    rng: &mut Rng,
+) -> Result<Vec<ProcessEntry>, WorldError> {
+    let boot = secs(h.last_boot);
+    let mut processes = Vec::new();
+    let mut pid: u32 = 1;
+    for (k, t) in mat.processes.iter().enumerate() {
+        pid = pid.saturating_add(rng.range_u32(1, if k == 0 { 1 } else { 400 }));
+        let started = if t.at_boot {
+            boot + rng.range_i64(1, 90)
+        } else {
+            rng.range_i64(boot + MINUTE, (now - MINUTE).max(boot + MINUTE))
+        };
+        let mut slots = base.clone();
+        slots.set("account", t.user.clone());
+        processes.push(ProcessEntry {
+            pid,
+            ppid: if k == 0 { 0 } else { 1 },
+            user: t.user.clone(),
+            command: ctx.render("shell.process", &t.command, &slots, rng)?,
+            started: ts(started.min(now - MINUTE).max(boot)),
+        });
+    }
+    Ok(processes)
+}
+
+/// Rebuilds the process list of every shell whose host booted after `since` (a refresh that
+/// rebooted it); returns the number of shells rebuilt.
+pub(crate) fn restart_processes(
+    ctx: &mut Ctx<'_>,
+    since: i64,
+    label: &str,
+) -> Result<usize, WorldError> {
+    let w = ctx.w()?;
+    let now = ctx.now;
+    let mut rebuilt: Vec<(usize, Vec<ProcessEntry>)> = Vec::new();
+    for (i, s) in w.content.shells.iter().enumerate() {
+        let Some(h) = w.hosts.iter().find(|h| h.id == s.host) else {
+            continue;
+        };
+        if secs(h.last_boot) <= since {
+            continue;
+        }
+        let Some(mat) = products(ctx, h).into_iter().find_map(|p| p.shell.as_ref()) else {
+            continue;
+        };
+        let mut rng = ctx.stream(&format!("{label}:processes:{}", s.id));
+        let mut base = Slots::new();
+        host_slots(ctx, w, h, &mut base);
+        rebuilt.push((i, processes_for(ctx, h, mat, &base, now, &mut rng)?));
+    }
+    let n = rebuilt.len();
+    let wm = ctx.wm()?;
+    for (i, p) in rebuilt {
+        if let Some(s) = wm.content.shells.get_mut(i) {
+            s.processes = p;
+        }
+    }
+    Ok(n)
+}
+
 pub(super) fn logs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
     let w = ctx.w()?;
     let now = ctx.now;
     let mut streams = Vec::new();
-    for h in shell_hosts(w) {
+    for h in shell_hosts(ctx, w) {
         for p in products(ctx, h) {
             for d in &p.logs {
                 streams.push(LogStream {
@@ -313,10 +491,11 @@ fn entries_for(
 ) -> Result<Vec<LogEntry>, WorldError> {
     let cal = &w.organisation.calendar;
     let weights: Vec<u32> = desc.events.iter().map(|e| e.weight).collect();
+    // People employed over the whole segment: nobody logs on after leaving.
     let users: Vec<&Person> = w
         .people
         .iter()
-        .filter(|p| active_at(p, from) && !p.disabled)
+        .filter(|p| active_at(p, from) && p.left.is_none_or(|l| secs(l) >= to) && !p.disabled)
         .collect();
     let user_nets: Vec<&crate::model::Subnet> = w
         .address_plan

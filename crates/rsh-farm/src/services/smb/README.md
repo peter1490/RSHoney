@@ -37,8 +37,13 @@ shares:                                 # one entry per reachable disk share of 
     manifest: illustrative-share-public # descriptor kind vfs-manifest: windows flavour, drives: []
     config: { ... }                     # rsh_vfs::VfsConfig: world_mode (private|shared),
                                         # read_only, quota (+ which error each quota gives),
+                                        # actor_quota (shared worlds: what each actor may
+                                        # add; ignored in private mode, with a warning),
                                         # ttl, persist, new_entries, host-protection limits
+                                        # (limits.max_open_handles bounds open files)
     providers: {}                       # content providers the manifest names (templates)
+    alternate_streams: false            # default false: keep the manifest's rules;
+                                        # true: NTFS named streams in this share's world
 errors:                                 # VFS errors with no single SMB meaning -> engine error
   invalid_name: not_found               # one of: not_found, path_not_found, not_a_directory,
   reserved_name: not_found              #   is_a_directory, already_exists, not_empty,
@@ -65,7 +70,19 @@ the persona must validate; every share of the descriptor must be a disk share of
 every disk share some session kind may reach (any non-null `access`) must have a filesystem.
 Warnings (reported by `--check`): no account accepts `smb` while anonymous and guest are off;
 the persona's NetBIOS name is not the decoy persona's host name; a writable share on a
-read-only filesystem.
+read-only filesystem; an `actor_quota` on a private world.
+
+**Open files are rsh-vfs handles.** A file the engine opens at `CREATE` is opened in the
+actor's overlay, read-only (a mere open never copies a base file up); its first write or
+truncation reopens it for writing. Reads, writes and truncations of the open go through the
+handle, so a file renamed or deleted while open stays readable and writable through it, and
+a file deleted on close is still read back for the recording. The handle is closed when the
+engine reports the open closed (`CLOSE`, tree disconnect, logoff), when the engine refuses the
+`CREATE` it was opened for, and at the end of the connection for every open the engine never
+closed (connection lost, cancelled). The world's `limits.max_open_handles` bounds them; past
+it, or with a handle rsh-vfs no longer knows (world evicted), the path is used as before.
+The `rshoney.file` event of a written file is emitted at close exactly as before: the path
+is read back first, the handle only when the path no longer names the file.
 
 Limits come from documents, never from code: frame size, compound depth, sessions, trees, opens,
 directory entries, pipe buffers, connection lifetime and idle time from the engine persona's
@@ -127,3 +144,15 @@ are plausible, not observed. No Windows, Samba or impacket client was run agains
   the engine offers (status answers from the persona).
 * Status names in events are hex codes, not `STATUS_*` names.
 * macOS `smbutil` share listing and anonymous logon fail in the engine (see above).
+* Alternate data streams: `alternate_streams: true` turns on rsh-vfs named streams in the
+  share's world (the manifest's own `rules.alternate_streams` is kept when the field is
+  false), but `rsh-proto-smb` still refuses named streams in `CREATE` names
+  (`STATUS_OBJECT_NAME_NOT_FOUND` from its persona) and answers `FileStreamInformation` from
+  its persona's `default_stream_name`; its `SmbFilesystem` trait has no stream hook, so
+  `Vfs::list_streams` is not reached. Needs an engine hook (open by stream name, stream
+  listing) in `rsh-proto-smb`.
+* Handles are matched to engine opens by share and path (the engine's filesystem trait has
+  no open identifier): two opens of one file share the newest handle for reads and writes;
+  a rename moves every handle of the renamed path; the handles of a `CREATE` are kept only
+  when the engine's `CREATE` event (emitted in order, synchronously) reports success. An
+  `rsh-proto-smb` open/close hook carrying the open's identity would remove the matching.

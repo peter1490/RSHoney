@@ -83,22 +83,24 @@ Modules shared verbatim with `rsh-proto-postgres`: `sqltok`, `template`, `upload
 | Section | What it controls |
 |---|---|
 | `facts` | Free values for templates (`{fact.x}`) |
-| `greeting` | **Byte layout** of the initial handshake as a list of items (`u8`/`u16`/`u32`/`hex`/`zeros`/`cstr`/`str` templated, `scramble: [from, to]`, computed fields `conn_id`, `caps_low`, `caps_high`, `caps_ext`, `charset`, `status`, `scramble_len_plus_one`, `default_plugin`); capability names; `advertised_only` (advertised, never negotiated: zstd, optional metadata, multi-factor authentication); extended capabilities; charset; status; scramble length and byte range with exclusions; connection-id range; admission check before the greeting or after the response; whether pre-handshake errors carry `#SQLSTATE` |
+| `greeting` | **Byte layout** of the initial handshake as a list of items (`u8`/`u16`/`u32`/`hex`/`zeros`/`cstr`/`str` templated, `scramble: [from, to]`, computed fields `conn_id`, `caps_low`, `caps_high`, `caps_ext`, `charset`, `status`, `scramble_len_plus_one`, `default_plugin`); capability names; `advertised_only` (advertised, never negotiated); extended capabilities; charset; status; scramble length and byte range with exclusions; connection-id range; admission check before the greeting or after the response; whether pre-handshake errors carry `#SQLSTATE` |
 | `tls` | Non-TLS bytes pipelined after the SSL request: `reject` (optional clear-text error) / `discard` / `carry`. TLS is offered only when the handler has an upgrader |
-| `auth` | Plugin named in the greeting; rules (first match on connection type, users and `account: any/known/unknown` → `mysql_native_password`, `caching_sha2_password`, `sha256_password`, `mysql_clear_password`, `reject`, with an error key and an optional per-rule switch scramble); switch scramble `same`/`new`; caching_sha2 fast path `never`/`when_verified`/`cached` (the handler's cache); error for a client without `PLUGIN_AUTH`; a caching_sha2 token of the wrong length: full authentication or failure; `COM_CHANGE_USER` always switches with a new scramble or only when needed; the decoy's RSA key pair (public PEM sent verbatim) |
-| `compression` | zlib on/off, minimum length to compress, level |
-| `session` | Databases and per-user `database_access`; variables (templated value, read-only, tracked, stored value per written value, per-variable error for SET and for `= DEFAULT` with exempt users, warnings per SET); autocommit; `implicit_transaction_words`; session-tracking switches (schema, state change, system variables, schema in the login OK); `COM_SET_OPTION` reply (EOF, OK or end packet); `COM_STATISTICS` text (`{uptime}`); parameter column definition sent after a prepare; behaviour of a prepare that misses (`error` / `accept`); `diagnostics.carry` (warning count of non-statement commands) |
+| `auth` | Plugin named in the greeting; rules (first match on connection type, users and `account: any/known/unknown` → `mysql_native_password`, `caching_sha2_password`, `sha256_password`, `mysql_clear_password`, `client_ed25519` (alias `ed25519`; never the greeting's plugin), `reject`, with an error key and an optional per-rule switch scramble); switch scramble `same`/`new`; caching_sha2 fast path `never`/`when_verified`/`cached` (the handler's cache); error for a client without `PLUGIN_AUTH`; a caching_sha2 token of the wrong length: full authentication or failure; `COM_CHANGE_USER` always switches with a new scramble or only when needed; the decoy's RSA key pair (public PEM sent verbatim); `factors` (multi-factor authentication, at most two: `users`, `plugin`, `data_hex` sent in the `AuthNextFactor` packet, `answer` `password` (checked by the policy) / `token` (accepted) / `refuse`, `error`) |
+| `compression` | zlib on/off, zstd on/off (zlib wins when a client asks for both), minimum length to compress, zlib level |
+| `session` | Databases and per-user `database_access`; variables (templated value, read-only, tracked, stored value per written value, per-variable error for SET and for `= DEFAULT` with exempt users, warnings per SET); autocommit; `implicit_transaction_words`; session-tracking switches (schema, state change, system variables, schema in the login OK); `COM_SET_OPTION` reply (EOF, OK or end packet); `COM_STATISTICS` text (`{uptime}`); parameter column definition sent after a prepare; behaviour of a prepare that misses (`error` / `accept`); `diagnostics.carry` (warning count of non-statement commands); `cursors` (server-side cursors: `max_open`, `max_bytes`; beyond them the rows are sent at once); `optional_metadata` (`variable`, the `none` values that leave column definitions out, `eof_without_metadata`) |
 | `limits` | Payload size and oversized action, attributes kept, statements per query, tokens, prepared statements, parameters, upload cap, total input, event text size, auth rounds |
 | `timeouts` | Connect, wait, interactive (each with optional error and an optional session variable that overrides it), session |
-| `protocol` | Sequence number of the out-of-order error; refusal of pre-4.1 responses; command byte → error key; error for an empty packet and for a command byte without a body; `COM_INIT_DB` name cut at NUL; capability flags used for the response after TLS (`response` / `ssl_request`) |
+| `protocol` | Sequence number of the out-of-order error; refusal of pre-4.1 responses; command byte → error key; error for an empty packet and for a command byte without a body; `COM_INIT_DB` name cut at NUL; capability flags used for the response after TLS (`response` / `ssl_request`); `replication` (`register`, `dump`: `unknown` / `ok` / `eof` / `{error: key}`, for replication commands not in `command_errors`) |
 | `charsets` | Collation table (id, character set, name) and character sets (default collation, bytes per character); character sets a client may not name (error key, `{value}`, sent instead of authentication); variables a client collation (handshake byte, `COM_CHANGE_USER`) sets to its character set and to its collation; the results variable whose character set converts string-column metadata (number → results collation, length → characters × bytes per character); linked variables (`character_set_connection` → `collation_connection`). Empty: no change (the earlier behaviour) |
 | `pacing` | Delay before the login OK, after a failure, per query (range) |
 | `clock` | UTC offset for `{now:…}` |
+| `mariadb` | MariaDB extensions, each acted upon only when its extended capability is advertised in `greeting.extended_capabilities`, the greeting clears `long_password`, the client asks for it and the section is set (otherwise the bit stays advertised only, the earlier behaviour): `bulk` (`COM_STMT_BULK_EXECUTE` for `stmt_bulk_operations`: `max_rows`, `error`, `result_set_error`, `insert_id` `first`/`last` for the combined OK, `unit_results` columns with `value` `affected_rows`/`insert_id` for `SEND_UNIT_RESULTS` under `bulk_unit_results`); `extended_metadata` (column definitions carry the responder's `extended_type`/`extended_format`); `cache_metadata` (`metadata follows` byte; `skip_unchanged` leaves out the columns of an execution equal to those the client last received for the statement; `eof_without_metadata`); `last_statement_id` (statement id `0xFFFFFFFF` names the last statement prepared) |
 | `errors` | Every error: code, SQLSTATE, templated message, or `raw_hex` (an ERR packet only), `fatal`. Required keys are `REQUIRED_ERRORS`; optional keys used when present: `malformed_packet`, `packets_out_of_order`, `public_key_unavailable`, `shutdown`, timeout keys. Placeholders: `user`, `host`, `database`, `using_password`, `name`, `command`, `statement`, `count`, `expected`, `max`, `plugin`, `value`, `query`, `now`, `now_unix`, `conn_id`, `uptime` |
 
-Validation refuses capabilities the engine does not implement (zstd, optional metadata,
-multi-factor authentication) unless they are listed in `advertised_only`, `compress` without
-zlib, a missing `protocol_41`, unknown error keys and placeholders, an unparsable key pair,
+Validation refuses `zstd_compression_algorithm` without `compression.zstd`,
+`optional_resultset_metadata` without `session.optional_metadata`,
+`multi_factor_authentication` without `auth.factors` (unless listed in `advertised_only`),
+`compress` without zlib, a missing `protocol_41`, unknown error keys and placeholders, an unparsable key pair,
 and inconsistent ranges and limits. Every field added for the captured persona has a default
 that keeps the earlier behaviour.
 
@@ -108,16 +110,21 @@ that keeps the earlier behaviour.
 `prefix` (normalised) | `pattern` (regex on normalised, captures `{match.N}`)), `when`
 (`database`, `user`, `in_transaction`, `variables`, `params` — decided at execute time; a
 prepare sees the description), `results[]`: `columns` (catalog, schema, table, org_table,
-templated name, org_name, charset, length, type name, flags, decimals) with `rows` (text,
+templated name, org_name, charset, length, type name, flags, decimals, MariaDB
+`extended_type`/`extended_format`) with `rows` (text,
 `null`, `{hex}`, `{template}`), or `ok` (affected rows, last insert id, templated info), or
 `error` (persona key with variables, or inline code/state/message); `warnings`, `status_add`,
-`effects` (`use`, `set`, `begin`, `commit`, `rollback`, `flush_auth_cache`); or `miss: true`
+`effects` (`use`, `set`, `begin`, `commit`, `rollback`, `flush_auth_cache`; the engine also
+emits `user_variable_kind` after a `SET @x`); or `miss: true`
 without results: the statement is handed over (a miss, for a twin) even when a broader rule
 below would answer it (tables that exist on the reference). `max_rows` (default 10 000).
 `session` (optional): transaction verbs, `set` and `use_database` handled by the engine
 (default on), `select_variables` (`SELECT @@x [AS alias], … [LIMIT n]`, with `typed` column
 groups and value maps per variable, and `deprecated` variables that add a warning) and
-`show_variables` (`SHOW [SESSION] VARIABLES [LIKE 'p']`, `status_add`) column definitions. Substitutions: `conn.id`, `conn.peer_ip`,
+`show_variables` (`SHOW [SESSION] VARIABLES [LIKE 'p']`, `status_add`) and
+`select_user_variables` (`SELECT @x [AS alias], …` from the session: `string` column, and
+optional `integer`, `decimal`, `real`, `null` columns chosen by the literal that set the
+variable) column definitions. Substitutions: `conn.id`, `conn.peer_ip`,
 `conn.peer_port`, `session.user`, `session.database`, `var.*`, `uservar.*`, `fact.*`,
 `now:<format>`, `now_unix`, `match.N`, `param.N`, `rows`. Precedence: exact → normalised →
 literals → prefix → pattern; a multi-statement query is first offered whole (exact rules
@@ -132,6 +139,7 @@ text cells and the column type; a cell that does not fit its type is an anomaly 
 | `caching_sha2_password` fast path | `ChallengeResponse{scheme:"caching_sha2_password"}`, `crackable: None` (no standard cracking format) | against `known_password`; fast success only with `fast_auth: when_verified` |
 | `caching_sha2_password` full / `sha256_password` | `Plaintext` (or `PlaintextBytes`): over TLS, RSA-encrypted with the persona key (OAEP or PKCS#1 v1.5, only a plaintext that ends in NUL after the scramble XOR is accepted), or clear text on a plain connection (captured, never accepted) | policy decides; a honey account must match |
 | `mysql_clear_password` | `Plaintext` | policy decides |
+| `client_ed25519` (MariaDB) | `ChallengeResponse{scheme:"client_ed25519"}`, challenge = the 32-byte nonce of the switch, response = the 64-byte signature, `crackable: None`; another length is `PlaintextBytes`, refused | Ed25519 verification with the key derived from SHA-512 of `known_password`; never accepted otherwise |
 | any, switched away | the initial response for the client's plugin is captured too (decision `reject`) | — |
 
 An empty response is the empty password. A client is never offered a weaker plugin than the
@@ -233,7 +241,15 @@ varies from run to run on the reference too.
   statements open an implicit transaction (words that name a table), root's exemption from the
   1227 checks for SET SESSION, a SET value other than DEFAULT getting the DEFAULT error.
 - zstd compression, optional result-set metadata and multi-factor authentication are
-  advertised (as the reference does) but not negotiated.
+  advertised (as the reference does) but not negotiated: the captured persona keeps them in
+  `advertised_only`, as none of them was exercised on the reference.
+- Built this round with `cargo check` only (no test run, no reference comparison): server-side
+  cursors, zstd, optional metadata, `SELECT @x`, binary pass-through of string-typed values,
+  replication-command capture and replies, the multi-factor exchange. Their wire shapes follow
+  the protocol documentation, not a capture: the cursor open answer (column definitions, then
+  the end packet with `CURSOR_EXISTS`, no rows), `LAST_ROW_SENT` only on the fetch that reads
+  past the last row, the `metadata_follows` byte after the column count and at the end of
+  the prepare OK, the `AuthNextFactor` packet (0x02, plugin, NUL, data).
 
 ### Illustrative personas and interoperability
 
@@ -270,12 +286,26 @@ fatal statement error ends the session.
 
 ## Known gaps
 
-Server-side cursors (`COM_STMT_FETCH` on a prepared statement answers `cursor_unsupported`), zstd compression,
-optional result-set metadata, multi-factor authentication, MariaDB extensions (ed25519 and
-parsec plugins, `COM_STMT_BULK_EXECUTE`, metadata caching; extended capabilities are a greeting
-field only), replication commands (unknown command), X Protocol, socket/PAM/LDAP/Kerberos
-plugins, binary conversion for DECIMAL-as-binary, JSON and geometry types (anomaly + miss),
-user variables are not session-tracked.
+MariaDB: the `parsec` plugin; `MARIADB_CLIENT_PROGRESS` (no progress reports are sent) and
+`COM_MULTI`. The MariaDB extensions were written from the MariaDB protocol documentation and
+the `auth_ed25519` and `sql_acl.cc` sources (fetched 2026-12), not checked against a running
+MariaDB server, and no captured MariaDB persona exists: the bulk reply (sum of affected rows,
+which insert id), the unit-results columns, when cached metadata is skipped and the EOF after
+it are persona choices with no captured values. The ed25519 key derivation matches the
+documentation's `ed25519_password("secret")` example (checked with an independent Python
+implementation); signatures are verified with `ed25519-dalek`, which rejects a non-canonical
+`S` that MariaDB's ref10 check may accept. Bulk rows with `DEFAULT`/`IGNORE` reach the
+responder as value-less parameters named by their display text; long data sent before a bulk
+command is recorded as an upload but not bound to the rows. X Protocol; socket, PAM, LDAP and
+Kerberos plugins. Replication commands are captured (anomaly, registration password as a
+credential) and answered by `command_errors` or `protocol.replication`, but no binary log
+events are ever sent. The ed25519 check of a further factor and any per-factor plugin
+exchange beyond one round are not modelled. Cursors are read-only and materialised (the rows
+the responder gave, held in memory within `session.cursors` limits); a cursor on a `CALL`
+with several results is not opened (the rows go at once). `SELECT @x` evaluates no
+expression: a variable set from one is a string. With optional metadata `NONE`, the prepare
+response leaves out the definitions with the same `eof_without_metadata` rule as results
+(not captured).
 
 ## Tests
 

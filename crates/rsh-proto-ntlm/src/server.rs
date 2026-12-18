@@ -11,13 +11,14 @@ use std::sync::Arc;
 use rsh_base::{AuthPolicy, CapturedCredential, Env, random_array};
 
 use crate::capture::captured_credential;
-use crate::challenge::{BuiltChallenge, build_challenge};
+use crate::challenge::{BuiltChallenge, build_challenge, build_connectionless_challenge};
+use crate::checks::{ChannelBindings, CheckResults, run_checks};
 use crate::error::NtlmError;
 use crate::events::{NtlmEvent, Verification};
 use crate::flags::NegotiateFlags;
 use crate::messages::{
     AUTHENTICATE_TYPE, Anomaly, AnomalyKind, AuthenticateMessage, NEGOTIATE_TYPE, message_type,
-    parse_authenticate, parse_negotiate,
+    parse_authenticate_with, parse_negotiate_with,
 };
 use crate::persona::NtlmPersona;
 use crate::verify::{
@@ -50,10 +51,14 @@ pub struct AuthOutcome {
     pub keys: Option<SessionKeys>,
     /// The decoded message.
     pub message: AuthenticateMessage,
+    /// Timestamp, channel-binding and single-host check results.
+    pub checks: CheckResults,
 }
 
 #[derive(Debug)]
 enum State {
+    /// Connectionless mode, before the server-initiated CHALLENGE.
+    ConnectionlessStart,
     AwaitNegotiate,
     AwaitAuthenticate(Box<Pending>),
     Done,
@@ -72,6 +77,7 @@ pub struct NtlmServer {
     state: State,
     legs: usize,
     events: Vec<NtlmEvent>,
+    channel_bindings: Option<ChannelBindings>,
 }
 
 impl std::fmt::Debug for NtlmServer {
@@ -92,7 +98,30 @@ impl NtlmServer {
             state: State::AwaitNegotiate,
             legs: 0,
             events: Vec::new(),
+            channel_bindings: None,
         }
+    }
+
+    /// A connectionless (datagram) acceptor (MS-NLMP 3.2.5.2): the first [`Self::step`],
+    /// with an empty token, returns the server-initiated CHALLENGE built from the persona's
+    /// `connectionless` section; the next token is the AUTHENTICATE. The MIC then covers
+    /// CHALLENGE ‖ AUTHENTICATE.
+    pub fn new_connectionless(persona: Arc<NtlmPersona>, env: Arc<dyn Env>) -> Self {
+        let mut s = Self::new(persona, env);
+        s.state = State::ConnectionlessStart;
+        s
+    }
+
+    /// The expected channel bindings of the connection, for the persona's channel-binding
+    /// check. Without them the check reports `not_checked` and never rejects.
+    pub fn set_channel_bindings(&mut self, bindings: Option<ChannelBindings>) {
+        self.channel_bindings = bindings;
+    }
+
+    /// Builder form of [`Self::set_channel_bindings`].
+    pub fn with_channel_bindings(mut self, bindings: Option<ChannelBindings>) -> Self {
+        self.channel_bindings = bindings;
+        self
     }
 
     /// True once the exchange has finished (successfully or not).
@@ -141,6 +170,9 @@ impl NtlmServer {
                 limit: limits.max_token_len,
             });
         }
+        if token.is_empty() && matches!(self.state, State::ConnectionlessStart) {
+            return self.on_connectionless_start();
+        }
         match message_type(token) {
             None => self.fail(NtlmError::BadSignature),
             Some(NEGOTIATE_TYPE) => self.on_negotiate(token),
@@ -169,11 +201,43 @@ impl NtlmServer {
         }
     }
 
+    fn on_connectionless_start(&mut self) -> ServerStep {
+        let server_challenge: [u8; 8] = random_array(&*self.env);
+        let built =
+            match build_connectionless_challenge(&self.persona, server_challenge, self.env.now()) {
+                Ok(b) => b,
+                Err(e) => return self.fail(e),
+            };
+        self.push_event(NtlmEvent::ConnectionlessChallenge {
+            flags: built.flags,
+            server_challenge,
+        });
+        self.push_event(NtlmEvent::ChallengeSent {
+            flags: built.flags,
+            server_challenge,
+        });
+        let bytes = built.bytes.clone();
+        self.state = State::AwaitAuthenticate(Box::new(Pending {
+            negotiate_raw: Vec::new(),
+            challenge: built,
+        }));
+        ServerStep::Challenge(bytes)
+    }
+
     fn on_negotiate(&mut self, token: &[u8]) -> ServerStep {
-        if matches!(self.state, State::AwaitAuthenticate(_)) {
-            self.anomaly(AnomalyKind::Renegotiate, "second NEGOTIATE in one exchange");
+        match self.state {
+            State::AwaitAuthenticate(_) => {
+                self.anomaly(AnomalyKind::Renegotiate, "second NEGOTIATE in one exchange");
+            }
+            State::ConnectionlessStart => {
+                self.anomaly(
+                    AnomalyKind::UnexpectedMessage,
+                    "NEGOTIATE on a connectionless exchange",
+                );
+            }
+            _ => {}
         }
-        let msg = match parse_negotiate(token) {
+        let msg = match parse_negotiate_with(token, &self.persona.oem_code_page) {
             Ok(m) => m,
             Err(e) => return self.fail(e),
         };
@@ -215,7 +279,12 @@ impl NtlmServer {
         service: &str,
     ) -> ServerStep {
         let chal = pending.challenge.server_challenge;
-        let msg = match parse_authenticate(token, pending.challenge.flags, &self.persona.limits) {
+        let msg = match parse_authenticate_with(
+            token,
+            pending.challenge.flags,
+            &self.persona.limits,
+            &self.persona.oem_code_page,
+        ) {
             Ok(m) => m,
             Err(e) => return self.fail(e),
         };
@@ -247,10 +316,19 @@ impl NtlmServer {
             );
         }
         let credential = captured_credential(&msg, scheme, &chal);
+        let checks = run_checks(
+            &self.persona.checks,
+            &msg,
+            scheme,
+            self.env.now(),
+            self.channel_bindings.as_ref(),
+        );
 
         let mut keys = None;
         let verification = if scheme == ResponseScheme::Anonymous {
             Verification::Anonymous
+        } else if let Some(reason) = checks.failure {
+            Verification::Failed { reason }
         } else if msg.user.is_empty() {
             Verification::UnknownAccount
         } else {
@@ -277,6 +355,22 @@ impl NtlmServer {
             message: Box::new(msg.clone()),
             scheme,
         });
+        for a in &checks.anomalies {
+            self.push_event(NtlmEvent::Anomaly { anomaly: a.clone() });
+        }
+        if let Some(report) = checks.timestamp {
+            self.push_event(NtlmEvent::ClientTimestamp { report });
+        }
+        if let Some(report) = &checks.channel_binding {
+            self.push_event(NtlmEvent::ChannelBinding {
+                report: report.clone(),
+            });
+        }
+        if let Some(report) = &checks.single_host {
+            self.push_event(NtlmEvent::SingleHost {
+                report: report.clone(),
+            });
+        }
         self.push_event(NtlmEvent::Verification { verification });
         self.state = State::Done;
         ServerStep::Authenticated(Box::new(AuthOutcome {
@@ -285,6 +379,7 @@ impl NtlmServer {
             verification,
             keys,
             message: msg,
+            checks,
         }))
     }
 }

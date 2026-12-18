@@ -1,6 +1,7 @@
-//! Emission: IP header fields per reply class, stateless TCP replies, ICMP replies and errors.
+//! Emission: IP header fields per reply class (IPv4 and IPv6), stateless TCP replies, ICMP and
+//! ICMPv6 replies and errors, neighbour advertisements.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -8,14 +9,15 @@ use bytes::Bytes;
 use super::conn::{SegOut, urgent_value};
 use super::{Host, Output};
 use crate::events::{LimitKind, LimitReached, NetEvent};
-use crate::generators::Rng;
+use crate::generators::{Rng, ip_bytes, keyed_hash};
 use crate::persona::{
-    AckRule, ChecksumRule, CodeRule, DfRule, FieldRule16, IpOverride, OptionValues,
-    PayloadIntegrity, PayloadRule, QuoteRule, ReplyClass, SeqRule, TcpReply, TosRule,
-    layout_render_slots,
+    AckRule, ChecksumRule, CodeRule, DfRule, EchoSpec, FieldRule16, FlowLabelRule, IpOverride,
+    NeighborSpec, OptionValues, PayloadIntegrity, PayloadRule, QuoteRule, ReplyClass, SackBlocks,
+    SeqRule, TcpReply, TosRule, layout_render_slots,
 };
+use crate::wire::icmp6::{self, Solicitation};
 use crate::wire::tcp::{self, ParsedOptions, TcpFlags, TcpHeader, TcpOut};
-use crate::wire::{checksum, icmp, ipv4, udp};
+use crate::wire::{checksum, icmp, ipv4, ipv6, udp};
 
 /// IP-level facts about the packet being answered.
 #[derive(Clone, Copy, Debug, Default)]
@@ -23,9 +25,11 @@ pub(crate) struct ReqMeta {
     pub df: bool,
     pub tos: u8,
     pub id: Option<u16>,
+    /// IPv6 flow label (0 for IPv4).
+    pub flow: u32,
 }
 
-/// Resolved IP-level fields of one class.
+/// Resolved IPv4 fields of one class.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ClassIp {
     pub ttl: u8,
@@ -34,8 +38,16 @@ pub(crate) struct ClassIp {
     pub id_gen: usize,
 }
 
+/// Resolved IPv6 fields of one class.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClassIp6 {
+    pub hop_limit: u8,
+    pub tclass: TosRule,
+    pub flow: FlowLabelRule,
+}
+
 impl Host {
-    /// Fields for `class`, with an optional per-reply override.
+    /// IPv4 fields for `class`, with an optional per-reply override.
     pub(crate) fn class_ip(&self, class: ReplyClass, ov: Option<&IpOverride>) -> ClassIp {
         let mut c = self
             .class_ip
@@ -59,6 +71,29 @@ impl Host {
             }
             if let Some(g) = o.ip_id.as_ref().and_then(|n| self.gen_index.get(n)) {
                 c.id_gen = *g;
+            }
+        }
+        c
+    }
+
+    /// IPv6 fields for `class`. A per-reply IPv4 override's TTL and TOS apply to the hop
+    /// limit and traffic class.
+    pub(crate) fn class_ip6(&self, class: ReplyClass, ov: Option<&IpOverride>) -> ClassIp6 {
+        let mut c = self
+            .class_ip6
+            .get(class.index())
+            .copied()
+            .unwrap_or(ClassIp6 {
+                hop_limit: 64,
+                tclass: TosRule::Zero,
+                flow: FlowLabelRule::Zero,
+            });
+        if let Some(o) = ov {
+            if let Some(t) = o.ttl {
+                c.hop_limit = t;
+            }
+            if let Some(t) = o.tos {
+                c.tclass = t;
             }
         }
         c
@@ -87,51 +122,95 @@ impl Output {
     }
 }
 
-/// Wraps an L4 payload in an IP header for `class` and queues it.
+fn tos_of(rule: TosRule, req: Option<ReqMeta>) -> u8 {
+    match rule {
+        TosRule::Zero => 0,
+        TosRule::Echo => req.map(|r| r.tos).unwrap_or(0),
+        TosRule::Fixed(v) => v,
+    }
+}
+
+/// Wraps an L4 payload in an IP header for `class` and queues it. `protocol` is the IPv4
+/// protocol or IPv6 next header. `hop_override` forces the TTL or hop limit (neighbour
+/// discovery).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_ip(
     host: &mut Host,
     rng: &mut Rng,
     out: &mut Output,
-    cls: ClassIp,
+    class: ReplyClass,
+    ov: Option<&IpOverride>,
     dst: IpAddr,
     protocol: u8,
     l4: &[u8],
     req: Option<ReqMeta>,
     tos_or: u8,
+    hop_override: Option<u8>,
 ) {
-    let (IpAddr::V4(src), IpAddr::V4(dst4)) = (host.addr, dst) else {
-        return;
-    };
-    let req_df = req.map(|r| r.df);
-    let df = match cls.df {
-        DfRule::Set => true,
-        DfRule::Clear => false,
-        DfRule::Echo => req_df.unwrap_or(false),
-        DfRule::Invert => !req_df.unwrap_or(false),
-    };
-    let tos = match cls.tos {
-        TosRule::Zero => 0,
-        TosRule::Echo => req.map(|r| r.tos).unwrap_or(0),
-        TosRule::Fixed(v) => v,
-    } | tos_or;
-    let id = match host.gens.get_mut(cls.id_gen) {
-        Some(g) => g.next(rng, dst, req.and_then(|r| r.id)),
-        None => 0,
-    };
-    let pkt = ipv4::build(
-        &ipv4::Ipv4Out {
-            tos,
-            id,
-            df,
-            ttl: cls.ttl,
-            protocol,
-            src,
-            dst: dst4,
-        },
-        l4,
-    );
-    out.packet(pkt);
+    match (host.addr, dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst4)) => {
+            let cls = host.class_ip(class, ov);
+            let req_df = req.map(|r| r.df);
+            let df = match cls.df {
+                DfRule::Set => true,
+                DfRule::Clear => false,
+                DfRule::Echo => req_df.unwrap_or(false),
+                DfRule::Invert => !req_df.unwrap_or(false),
+            };
+            let tos = tos_of(cls.tos, req) | tos_or;
+            let id = match host.gens.get_mut(cls.id_gen) {
+                Some(g) => g.next(rng, dst, req.and_then(|r| r.id)),
+                None => 0,
+            };
+            let pkt = ipv4::build(
+                &ipv4::Ipv4Out {
+                    tos,
+                    id,
+                    df,
+                    ttl: hop_override.unwrap_or(cls.ttl),
+                    protocol,
+                    src,
+                    dst: dst4,
+                },
+                l4,
+            );
+            out.packet(pkt);
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst6)) => {
+            let cls = host.class_ip6(class, ov);
+            let tclass = tos_of(cls.tclass, req) | tos_or;
+            let flow = match cls.flow {
+                FlowLabelRule::Zero => 0,
+                FlowLabelRule::Echo => req.map(|r| r.flow).unwrap_or(0),
+                FlowLabelRule::PerFlow => {
+                    let ports = if protocol == ipv6::next::TCP || protocol == ipv6::next::UDP {
+                        l4.get(..4).unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
+                    let h = keyed_hash(
+                        host.flow_key,
+                        &[&ip_bytes(host.addr), &ip_bytes(dst), &[protocol], ports],
+                    );
+                    u32::try_from(h & 0x000f_ffff).unwrap_or(0)
+                }
+                FlowLabelRule::Random => rng.u32() & 0x000f_ffff,
+            };
+            let pkt = ipv6::build(
+                &ipv6::Ipv6Out {
+                    traffic_class: tclass,
+                    flow_label: flow,
+                    next_header: protocol,
+                    hop_limit: hop_override.unwrap_or(cls.hop_limit),
+                    src,
+                    dst: dst6,
+                },
+                l4,
+            );
+            out.packet(pkt);
+        }
+        _ => {}
+    }
 }
 
 /// Builds and queues a TCP segment.
@@ -162,18 +241,19 @@ pub(crate) fn send_tcp(
         local.ip(),
         remote.ip(),
     );
-    let cls = host.class_ip(seg.class, ov);
     let ect = if seg.ect { 0x02 } else { 0 };
     emit_ip(
         host,
         rng,
         out,
-        cls,
+        seg.class,
+        ov,
         remote.ip(),
         ipv4::proto::TCP,
         &bytes,
         req,
         ect,
+        None,
     );
 }
 
@@ -218,12 +298,13 @@ pub(crate) fn tcp_stateless(
     let persona = host.persona.clone();
     let ts_off = host.ts.offset(rng, local.ip(), remote.ip());
     let values = OptionValues {
-        mss: persona.tcp.syn_ack.mss.value,
+        mss: host.own_mss(),
         window_scale: persona.tcp.syn_ack.window_scale,
         timestamp: (
             host.ts.value(now, ts_off),
             probe_opts.timestamp.map(|t| t.0).unwrap_or(0),
         ),
+        sack_blocks: SackBlocks::default(),
     };
     let opts = layout_render_slots(reply.options.iter(), reply.padding, &values);
     let seg = SegOut {
@@ -250,14 +331,15 @@ pub(crate) fn tcp_stateless(
     );
 }
 
-/// Destination unreachable quoting `packet` (the offending IP packet, header first).
-/// Returns whether it was sent (rate limits may refuse).
+/// An ICMPv4 error (`kind`, `code`) quoting `packet` (the offending IP packet, header first)
+/// per the persona's quoting rules. Returns whether it was sent (rate limits may refuse).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn icmp_unreachable(
+pub(crate) fn icmp_error(
     host: &mut Host,
     rng: &mut Rng,
     out: &mut Output,
     now: Duration,
+    kind: u8,
     code: u8,
     peer: IpAddr,
     packet: &[u8],
@@ -328,23 +410,19 @@ pub(crate) fn icmp_unreachable(
             rest.fill(0);
         }
     }
-    let msg = icmp::build(
-        icmp::kind::DEST_UNREACHABLE,
-        code,
-        spec.unused.to_be_bytes(),
-        &q,
-    );
-    let cls = host.class_ip(ReplyClass::IcmpError, None);
+    let msg = icmp::build(kind, code, spec.unused.to_be_bytes(), &q);
     emit_ip(
         host,
         rng,
         out,
-        cls,
+        ReplyClass::IcmpError,
+        None,
         peer,
         ipv4::proto::ICMP,
         &msg,
         Some(req),
         0,
+        None,
     );
     true
 }
@@ -388,6 +466,34 @@ fn recompute_udp(packet: &[u8], ihl: usize) -> Option<[u8; 2]> {
     Some(c.to_be_bytes())
 }
 
+/// Data of an echo reply per `spec`, or `None` when the request is not answered.
+fn echo_data(spec: &EchoSpec, msg: &icmp::IcmpMessage<'_>) -> Option<(u8, Vec<u8>)> {
+    if !spec.respond || (msg.code != 0 && !spec.respond_to_nonzero_code) {
+        return None;
+    }
+    if let Some(max) = spec.max_request_payload
+        && msg.data.len() > usize::from(max)
+    {
+        return None;
+    }
+    let code = match spec.code {
+        CodeRule::Zero => 0,
+        CodeRule::Echo => msg.code,
+        CodeRule::Fixed(v) => v,
+    };
+    let data: Vec<u8> = match spec.payload {
+        PayloadRule::Echo => msg.data.to_vec(),
+        PayloadRule::Truncate { max } => msg
+            .data
+            .get(..msg.data.len().min(usize::from(max)))
+            .unwrap_or(&[])
+            .to_vec(),
+        PayloadRule::Zero => vec![0; msg.data.len()],
+        PayloadRule::Empty => Vec::new(),
+    };
+    Some((code, data))
+}
+
 /// Echo reply per the persona. Returns whether one was sent.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn icmp_echo_reply(
@@ -400,15 +506,9 @@ pub(crate) fn icmp_echo_reply(
     req: ReqMeta,
 ) -> bool {
     let persona = host.persona.clone();
-    let e = &persona.icmp.echo;
-    if !e.respond || (msg.code != 0 && !e.respond_to_nonzero_code) {
+    let Some((code, data)) = echo_data(&persona.icmp.echo, msg) else {
         return false;
-    }
-    if let Some(max) = e.max_request_payload
-        && msg.data.len() > usize::from(max)
-    {
-        return false;
-    }
+    };
     if let Some(rl) = host.echo_rl.as_mut()
         && !rl.allow(now, peer)
     {
@@ -418,33 +518,19 @@ pub(crate) fn icmp_echo_reply(
         }));
         return false;
     }
-    let code = match e.code {
-        CodeRule::Zero => 0,
-        CodeRule::Echo => msg.code,
-        CodeRule::Fixed(v) => v,
-    };
-    let data: Vec<u8> = match e.payload {
-        PayloadRule::Echo => msg.data.to_vec(),
-        PayloadRule::Truncate { max } => msg
-            .data
-            .get(..msg.data.len().min(usize::from(max)))
-            .unwrap_or(&[])
-            .to_vec(),
-        PayloadRule::Zero => vec![0; msg.data.len()],
-        PayloadRule::Empty => Vec::new(),
-    };
     let reply = icmp::build(icmp::kind::ECHO_REPLY, code, msg.rest, &data);
-    let cls = host.class_ip(ReplyClass::IcmpEchoReply, None);
     emit_ip(
         host,
         rng,
         out,
-        cls,
+        ReplyClass::IcmpEchoReply,
+        None,
         peer,
         ipv4::proto::ICMP,
         &reply,
         Some(req),
         0,
+        None,
     );
     true
 }
@@ -462,17 +548,18 @@ pub(crate) fn icmp_info_reply(
     req: ReqMeta,
 ) {
     let reply = icmp::build(kind, 0, rest, data);
-    let cls = host.class_ip(ReplyClass::IcmpInfoReply, None);
     emit_ip(
         host,
         rng,
         out,
-        cls,
+        ReplyClass::IcmpInfoReply,
+        None,
         peer,
         ipv4::proto::ICMP,
         &reply,
         Some(req),
         0,
+        None,
     );
 }
 
@@ -492,16 +579,170 @@ pub(crate) fn send_udp(
         local.ip(),
         remote.ip(),
     );
-    let cls = host.class_ip(ReplyClass::Udp, None);
     emit_ip(
         host,
         rng,
         out,
-        cls,
+        ReplyClass::Udp,
+        None,
         remote.ip(),
         ipv4::proto::UDP,
         &d,
         None,
         0,
+        None,
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// ICMPv6
+// ---------------------------------------------------------------------------------------------
+
+/// An ICMPv6 error quoting as much of `packet` as fits in the persona's maximum error size.
+/// Returns whether it was sent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn icmp6_error(
+    host: &mut Host,
+    rng: &mut Rng,
+    out: &mut Output,
+    now: Duration,
+    kind: u8,
+    code: u8,
+    rest: Option<[u8; 4]>,
+    peer: IpAddr,
+    packet: &[u8],
+    req: ReqMeta,
+) -> bool {
+    let (IpAddr::V6(src), IpAddr::V6(dst)) = (host.addr, peer) else {
+        return false;
+    };
+    let persona = host.persona.clone();
+    let Some(v6) = persona.ipv6.as_ref() else {
+        return false;
+    };
+    if let Some(rl) = host.err6_rl.as_mut()
+        && !rl.allow(now, peer)
+    {
+        out.event(NetEvent::Limit(LimitReached {
+            kind: LimitKind::IcmpRate,
+            peer: Some(peer),
+        }));
+        return false;
+    }
+    let room = usize::from(v6.errors.max_reply_len).saturating_sub(ipv6::HEADER_LEN + 8);
+    let q = packet.get(..packet.len().min(room)).unwrap_or(&[]);
+    let rest = rest.unwrap_or(v6.errors.unused.to_be_bytes());
+    let msg = icmp6::build(src, dst, kind, code, rest, q);
+    emit_ip(
+        host,
+        rng,
+        out,
+        ReplyClass::IcmpError,
+        None,
+        peer,
+        ipv6::next::ICMPV6,
+        &msg,
+        Some(req),
+        0,
+        None,
+    );
+    true
+}
+
+/// ICMPv6 echo reply per the persona's IPv6 echo rules. Returns whether one was sent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn icmp6_echo_reply(
+    host: &mut Host,
+    rng: &mut Rng,
+    out: &mut Output,
+    now: Duration,
+    peer: IpAddr,
+    msg: &icmp::IcmpMessage<'_>,
+    req: ReqMeta,
+) -> bool {
+    let (IpAddr::V6(src), IpAddr::V6(dst)) = (host.addr, peer) else {
+        return false;
+    };
+    let persona = host.persona.clone();
+    let Some(v6) = persona.ipv6.as_ref() else {
+        return false;
+    };
+    let Some((code, data)) = echo_data(&v6.echo, msg) else {
+        return false;
+    };
+    if let Some(rl) = host.echo6_rl.as_mut()
+        && !rl.allow(now, peer)
+    {
+        out.event(NetEvent::Limit(LimitReached {
+            kind: LimitKind::IcmpRate,
+            peer: Some(peer),
+        }));
+        return false;
+    }
+    let reply = icmp6::build(src, dst, icmp6::kind::ECHO_REPLY, code, msg.rest, &data);
+    emit_ip(
+        host,
+        rng,
+        out,
+        ReplyClass::IcmpEchoReply,
+        None,
+        peer,
+        ipv6::next::ICMPV6,
+        &reply,
+        Some(req),
+        0,
+        None,
+    );
+    true
+}
+
+/// Neighbour advertisement answering `ns` from `peer` (the unspecified address for duplicate
+/// address detection, answered to all nodes). Hop limit 255 (RFC 4861 §7.1.2).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn neighbor_advert(
+    host: &mut Host,
+    rng: &mut Rng,
+    out: &mut Output,
+    spec: &NeighborSpec,
+    peer: Ipv6Addr,
+    ns: &Solicitation,
+    req: ReqMeta,
+) {
+    let IpAddr::V6(src) = host.addr else {
+        return;
+    };
+    let dad = peer.is_unspecified();
+    let dst = if dad {
+        Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1)
+    } else {
+        peer
+    };
+    let (rest, data) = icmp6::advertisement(
+        spec.router,
+        !dad,
+        spec.override_flag,
+        ns.target,
+        spec.link_address.as_ref().map(|l| l.0.as_slice()),
+    );
+    let msg = icmp6::build(
+        src,
+        dst,
+        icmp6::kind::NEIGHBOR_ADVERTISEMENT,
+        0,
+        rest,
+        &data,
+    );
+    emit_ip(
+        host,
+        rng,
+        out,
+        ReplyClass::IcmpInfoReply,
+        None,
+        IpAddr::V6(dst),
+        ipv6::next::ICMPV6,
+        &msg,
+        Some(req),
+        0,
+        Some(255),
     );
 }

@@ -50,6 +50,18 @@ pub enum OpKind {
     SetTimes,
     /// [`crate::Vfs::set_attributes`].
     SetAttributes,
+    /// [`crate::Vfs::security`].
+    GetSecurity,
+    /// [`crate::Vfs::set_security`].
+    SetSecurity,
+    /// [`crate::Vfs::link`].
+    Link,
+    /// [`crate::Vfs::open`].
+    Open,
+    /// [`crate::Vfs::close`].
+    Close,
+    /// [`crate::Vfs::list_streams`].
+    ListStreams,
 }
 
 /// Outcome of an operation.
@@ -99,6 +111,8 @@ pub enum AnomalyKind {
     ShortNameLookup,
     /// Symbolic-link resolution hit the hop limit.
     SymlinkLoop,
+    /// A named alternate data stream (`name:stream`) was addressed.
+    AlternateStream,
 }
 
 /// Payload of a [`VfsEvent`].
@@ -179,6 +193,19 @@ pub enum VfsEventKind {
         nodes: u64,
         /// Content bytes restored.
         bytes: u64,
+    },
+    /// A stored overlay was restored without the entries that failed validation
+    /// ([`crate::PersistConfig::partial_restore`]); entries below a dropped directory are
+    /// dropped with it.
+    OverlayPartiallyRestored {
+        /// Overlay entries restored.
+        nodes: u64,
+        /// Content bytes restored.
+        bytes: u64,
+        /// Entries and cached generated files left out.
+        dropped: u64,
+        /// The first distinct reasons.
+        reasons: Vec<String>,
     },
     /// A stored overlay could not be restored; the actor starts from the base layer.
     OverlayRestoreFailed {

@@ -11,6 +11,8 @@
 
 pub(crate) mod actorfs;
 pub(crate) mod descriptor;
+pub(crate) mod files;
+pub(crate) mod forward;
 pub(crate) mod hostkeys;
 pub(crate) mod shell;
 pub(crate) mod telemetry;
@@ -24,10 +26,15 @@ use rsh_proto_ssh::backend::{
     BackendRefusal, ExitStatus, SessionBackend, SessionIo, SessionKind, SessionRequest,
     SessionSignal,
 };
-use rsh_proto_ssh::{EndReason, HostKeySet, SshEvent, SshHandler, SshPersona};
+use rsh_proto_ssh::{
+    EndReason, FileEvent, FileSink, ForwardPolicy, HostKeySet, SshEvent, SshFileSystem, SshHandler,
+    SshPersona,
+};
 use tokio::sync::watch;
 
 use self::descriptor::{CaptureSpec, KIND_SSH_PERSONA, ServiceDescriptor};
+use self::files::ActorFiles;
+use self::forward::Forwarding;
 use self::shell::{CommandLine, ConnRuntime, RunEnd, on_own_task};
 use self::telemetry::{Note, Pump, PumpConfig, Telemetry};
 use crate::services::{BoxedIo, DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
@@ -101,6 +108,7 @@ pub struct SshInstance {
     auth: Arc<HoneyAuth>,
     capture: CaptureSpec,
     grace: Duration,
+    forwarding: Option<Arc<Forwarding>>,
     warnings: Vec<String>,
 }
 
@@ -146,6 +154,17 @@ impl SshInstance {
         }
         let cmd = CommandLine::build(&desc, ctx)?;
         warnings.extend(cmd.warnings().iter().cloned());
+        if (persona.sftp.is_some() || persona.scp.is_some()) && !cmd.has_filesystem() {
+            warnings.push(
+                "the persona serves SFTP or SCP but the command line has no filesystem: \
+                 those requests go to the command line and are refused"
+                    .into(),
+            );
+        }
+        if desc.tls.is_some() {
+            warnings.push("tls is ignored by the ssh service".into());
+        }
+        let forwarding = Forwarding::build(&desc.forwarding, ctx, &mut warnings);
         Ok(Self {
             profile: ctx.binding.profile.to_string(),
             persona: Arc::new(persona),
@@ -154,6 +173,7 @@ impl SshInstance {
             auth: Arc::new(ctx.auth.clone()),
             capture: desc.capture.clone(),
             grace: Duration::from_millis(desc.cancel_grace_ms),
+            forwarding,
             warnings,
         })
     }
@@ -179,11 +199,21 @@ impl SshInstance {
             ctx.cancel.clone(),
             ctx.actor.as_deref(),
         ));
+        let files = if self.persona.sftp.is_some() || self.persona.scp.is_some() {
+            ActorFiles::new(rt.clone()).map(Arc::new)
+        } else {
+            None
+        };
         let handler = Arc::new(Handler {
             keys: self.keys.clone(),
             auth: self.auth.clone(),
             backend: Backend { rt: rt.clone() },
             telemetry: telemetry.clone(),
+            files,
+            forward: self
+                .forwarding
+                .as_ref()
+                .map(|f| f.for_connection(ctx.clone()) as Arc<dyn ForwardPolicy>),
         });
         let driver = async {
             let mut engine = Box::pin(rsh_proto_ssh::serve_connection(
@@ -257,6 +287,10 @@ struct Handler {
     auth: Arc<HoneyAuth>,
     backend: Backend,
     telemetry: Telemetry,
+    /// SFTP and SCP over the actor's world (personas that serve them, shell engine only).
+    files: Option<Arc<ActorFiles>>,
+    /// The descriptor's forwarding decisions.
+    forward: Option<Arc<dyn ForwardPolicy>>,
 }
 
 impl SshHandler for Handler {
@@ -285,6 +319,22 @@ impl SshHandler for Handler {
         }
         self.telemetry.send(Note::Ssh(Box::new(event)));
     }
+
+    fn file_system(&self) -> Option<Arc<dyn SshFileSystem>> {
+        self.files.clone().map(|f| f as Arc<dyn SshFileSystem>)
+    }
+
+    fn file_sink(&self) -> Option<Arc<dyn FileSink>> {
+        self.files.clone().map(|f| f as Arc<dyn FileSink>)
+    }
+
+    fn file_event(&self, _conn: &ConnInfo, event: FileEvent) {
+        self.telemetry.send(Note::SshFile(Box::new(event)));
+    }
+
+    fn forward_policy(&self) -> Option<Arc<dyn ForwardPolicy>> {
+        self.forward.clone()
+    }
 }
 
 /// Runs the channels of one connection.
@@ -297,7 +347,7 @@ fn clamp16(v: u32) -> u16 {
 }
 
 /// The account name of a principal (`DOMAIN\user` → `user`).
-fn account(principal: &str, username: &str) -> String {
+pub(crate) fn account(principal: &str, username: &str) -> String {
     let p = principal.rsplit('\\').next().unwrap_or(principal);
     if p.is_empty() {
         username.to_owned()

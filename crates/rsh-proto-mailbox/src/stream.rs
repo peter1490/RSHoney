@@ -276,6 +276,11 @@ impl Stream {
         Ok(self.buf.split_to(n))
     }
 
+    /// Takes the unconsumed bytes, to pass them through a new transport layer (DEFLATE).
+    pub fn take_buffer(&mut self) -> Vec<u8> {
+        self.buf.split().to_vec()
+    }
+
     /// Takes the transport for an in-band upgrade. Unconsumed bytes stay in the buffer.
     pub fn take_io(&mut self) -> Option<BoxedIo> {
         self.io.take()

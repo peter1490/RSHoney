@@ -125,7 +125,14 @@ fn decode_inner(
     budget.take(depth)?;
     let tag = tlv.tag;
     if tag.class != ber::Class::Context {
-        return Err(BerError::malformed("filter choice is not context-specific"));
+        if r.ctx().deviate(ber::Deviation::NonContextFilter).is_err() {
+            return Err(BerError::malformed("filter choice is not context-specific"));
+        }
+        return Ok(Filter::Unknown {
+            tag: tag.number,
+            constructed: tag.constructed,
+            content: Octets(tlv.value.to_vec()),
+        });
     }
     let f = match (tag.number, tag.constructed) {
         (0 | 1, true) => {

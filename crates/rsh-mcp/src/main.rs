@@ -1,23 +1,38 @@
 //! `rsh-mcp`: the read-only MCP server, over stdio.
 //!
 //! ```text
-//! rsh-mcp [--config FILE] [--check]
+//! rsh-mcp [--config FILE] [--transport stdio|http] [--check]
 //! ```
 //!
 //! The API key is read from the variable named in the configuration (default
 //! `RSH_MCP_API_KEY`) or from a file (`api.key = { file = "…" }` or `RSH_MCP_API_KEY_FILE`); it
-//! is never accepted on the command line. Standard output carries the protocol; logs go to
-//! standard error (`RSH_MCP_LOG`, default `info,rmcp=warn`; `RSH_LOG_FORMAT=json` for JSON).
+//! is never accepted on the command line. Over stdio, standard output carries the protocol.
+//! Over HTTP (`--transport http`), the server listens on `http.listen` (loopback by default)
+//! and every request must carry the bearer token of `http.token` (default variable
+//! `RSH_MCP_HTTP_TOKEN`). Logs go to standard error (`RSH_MCP_LOG`, default `info,rmcp=warn`;
+//! `RSH_LOG_FORMAT=json` for JSON).
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use rsh_base::{Env, SystemEnv};
-use rsh_mcp::{ApiClient, ApiKey, Config, McpServer, ProcessEnv, SearchParams, Tools, serve_stdio};
+use rsh_mcp::{
+    ApiClient, ApiKey, Config, HttpOptions, HttpToken, McpServer, ProcessEnv, SearchParams, Tools,
+    serve_http, serve_stdio,
+};
 use tracing_subscriber::EnvFilter;
+
+/// How MCP clients reach this server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Transport {
+    /// Standard input and output (the client starts this process).
+    Stdio,
+    /// Streamable HTTP on `http.listen`, bearer-token authenticated.
+    Http,
+}
 
 /// Read-only MCP server over the RSHoney API's assist operations.
 #[derive(Debug, Parser)]
@@ -26,6 +41,9 @@ struct Args {
     /// Configuration file (TOML).
     #[arg(long, env = "RSH_MCP_CONFIG")]
     config: Option<PathBuf>,
+    /// Transport.
+    #[arg(long, value_enum, default_value_t = Transport::Stdio, env = "RSH_MCP_TRANSPORT")]
+    transport: Transport,
     /// Validate the configuration and the API (reachability, key, permission), then exit.
     #[arg(long)]
     check: bool,
@@ -67,6 +85,16 @@ async fn main() -> ExitCode {
     if !key.is_api_key() {
         tracing::warn!("the credential is not an `rshk_` API key; an access token expires");
     }
+    let http_token = match args.transport {
+        Transport::Http => match HttpToken::load(&settings.config.http.token, &ProcessEnv) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("rsh-mcp: http.token: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        Transport::Stdio => None,
+    };
     let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
     let client = match ApiClient::new(&settings, key, env.clone()) {
         Ok(c) => c,
@@ -86,9 +114,22 @@ async fn main() -> ExitCode {
         .iter()
         .map(|t| t.as_str())
         .collect();
-    tracing::info!(tools = ?enabled, "serving over stdio");
+    let opts = http_token.map(|t| HttpOptions::from_settings(&settings, t));
     let server = McpServer::new(Tools::new(client, settings, env));
-    match serve_stdio(server, max).await {
+    let served = match opts {
+        Some(opts) => {
+            tracing::info!(tools = ?enabled, "serving over streamable HTTP");
+            serve_http(server, opts, async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+        }
+        None => {
+            tracing::info!(tools = ?enabled, "serving over stdio");
+            serve_stdio(server, max).await
+        }
+    };
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(error = %e, "server stopped");

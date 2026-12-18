@@ -126,8 +126,27 @@ pub async fn check(config: &NodeConfig, env: Arc<dyn Env>) -> CheckReport {
             return report;
         }
     };
+    // Fixed values and the platform minter's files (read, not written: a check never creates
+    // key or placement files).
+    let honeytokens = {
+        let base = crate::shared::honeytokens::NodeHoneytokens::new(&config.honeytokens, None);
+        match base
+            .clone()
+            .with_platform_minter(&config.honeytokens, None, env.clone())
+        {
+            Ok(h) => h,
+            Err(e) => {
+                report.errors.push(e.to_string());
+                base
+            }
+        }
+    };
     let handlers: Option<Arc<dyn rsh_profile::HandlerHost>> = if config.http.handlers {
-        match ScriptHandlers::new(rsh_script::HostConfig::default(), env.clone()) {
+        match ScriptHandlers::new(
+            rsh_script::HostConfig::default(),
+            env.clone(),
+            config.http.handler_state.clone(),
+        ) {
             Ok(h) => Some(Arc::new(h)),
             Err(e) => {
                 report
@@ -147,11 +166,8 @@ pub async fn check(config: &NodeConfig, env: Arc<dyn Env>) -> CheckReport {
         config: Arc::new(config.clone()),
         metrics: Arc::new(Metrics::default()),
         twins: None,
-        // Fixed values only: a check never creates key files.
-        honeytokens: Arc::new(crate::shared::honeytokens::NodeHoneytokens::new(
-            &config.honeytokens,
-            None,
-        )),
+        honeytokens: Arc::new(honeytokens),
+        scope: Arc::new(crate::shared::scope::DecoyScope::new()),
     };
     let registry = Registry::builtin();
     let parent = CancellationToken::new();
@@ -224,10 +240,14 @@ pub async fn check(config: &NodeConfig, env: Arc<dyn Env>) -> CheckReport {
             }),
         }
     }
-    if config.twins.is_some() {
+    if let Some(twins) = &config.twins {
         report
             .warnings
             .push("twins are configured; --check does not start the pool or its driver".into());
+        match crate::twin::gateway_wiring(twins, config.fakenet.as_ref()) {
+            Ok(w) => report.warnings.extend(w),
+            Err(e) => report.errors.push(e),
+        }
     }
     report.ok = report.errors.is_empty() && report.decoys.iter().all(|d| d.status != "failed");
     report

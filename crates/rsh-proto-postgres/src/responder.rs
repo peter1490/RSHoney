@@ -121,6 +121,23 @@ pub struct SessionState {
     pub statements: u64,
     /// Classes of earlier statements.
     pub history: BTreeSet<StatementClass>,
+    /// Current role (`current_user`): the session user, or the role chosen by `SET ROLE`.
+    /// Empty: [`SessionState::user`].
+    #[serde(default)]
+    pub current_user: String,
+    /// Session user (`session_user`), changed by `SET SESSION AUTHORIZATION`. Empty:
+    /// [`SessionState::user`].
+    #[serde(default)]
+    pub session_user: String,
+    /// Role chosen by `SET ROLE` (`None`: none).
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Open SQL cursors by name.
+    #[serde(default)]
+    pub cursors: BTreeMap<String, CursorInfo>,
+    /// Kind of connection.
+    #[serde(default)]
+    pub connection: ConnectionKind,
 }
 
 impl SessionState {
@@ -130,6 +147,54 @@ impl SessionState {
             .get(&name.to_ascii_lowercase())
             .map(|(_, v)| v.as_str())
     }
+
+    /// The role privileges are checked against (`current_user`).
+    pub fn effective_user(&self) -> &str {
+        if self.current_user.is_empty() {
+            &self.user
+        } else {
+            &self.current_user
+        }
+    }
+
+    /// The session user (`session_user`).
+    pub fn session_user_name(&self) -> &str {
+        if self.session_user.is_empty() {
+            &self.user
+        } else {
+            &self.session_user
+        }
+    }
+}
+
+/// What a connection was opened for (the `replication` startup option).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionKind {
+    /// An ordinary connection.
+    #[default]
+    Normal,
+    /// Physical replication (no database).
+    Physical,
+    /// Logical replication (a database, SQL and replication commands).
+    Logical,
+}
+
+/// An open SQL cursor as the session sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorInfo {
+    /// The declared query (truncated for telemetry).
+    pub query: String,
+    /// Rows the cursor holds.
+    pub rows: usize,
+    /// Position: 0 before the first row, `rows + 1` after the last.
+    pub position: usize,
+    /// Declared `BINARY`.
+    pub binary: bool,
+    /// May move backwards.
+    pub scroll: bool,
+    /// Declared `WITH HOLD`.
+    pub hold: bool,
 }
 
 /// One statement, in the forms responders match against.
@@ -249,6 +314,51 @@ pub enum Effect {
     },
     /// Reset every setting.
     ResetAll,
+    /// Open a cursor over these rows (produced by the engine for `DECLARE`).
+    DeclareCursor {
+        /// Cursor name.
+        name: String,
+        /// The declared query, for telemetry.
+        query: String,
+        /// Row description.
+        columns: Vec<FieldDesc>,
+        /// Rows.
+        rows: Vec<Vec<Cell>>,
+        /// Tag of the declared query (`SELECT 3`), for `Execute` on the cursor's portal.
+        tag: Option<String>,
+        /// `BINARY`.
+        binary: bool,
+        /// May move backwards.
+        scroll: bool,
+        /// `WITH HOLD`.
+        hold: bool,
+    },
+    /// Move a cursor (0 before the first row, rows + 1 after the last).
+    MoveCursor {
+        /// Cursor name.
+        name: String,
+        /// New position.
+        position: usize,
+    },
+    /// Close a cursor (`None`: all of them).
+    CloseCursor {
+        /// Cursor name.
+        name: Option<String>,
+    },
+    /// `SET ROLE` (`None`: `NONE` or `RESET ROLE`).
+    SetRole {
+        /// The role.
+        role: Option<String>,
+        /// `SET LOCAL`: undone at the end of the transaction block.
+        local: bool,
+    },
+    /// `SET SESSION AUTHORIZATION` (`None`: `DEFAULT` or `RESET`); also resets the role.
+    SetSessionAuthorization {
+        /// The session user.
+        user: Option<String>,
+        /// `SET LOCAL`: undone at the end of the transaction block.
+        local: bool,
+    },
 }
 
 /// A COPY sub-protocol the statement starts.
@@ -274,6 +384,19 @@ pub enum CopyDirective {
         data: Vec<Vec<u8>>,
         /// Command tag.
         tag: String,
+    },
+    /// `CopyBothResponse` (streaming replication): the data messages are sent, then client
+    /// data is streamed to the upload sink until the client's `CopyDone`, answered with
+    /// `CopyDone` and the tag.
+    Both {
+        /// Overall format.
+        format: u8,
+        /// Per-column format codes.
+        columns: Vec<i16>,
+        /// Data messages sent first.
+        data: Vec<Vec<u8>>,
+        /// Command tag after the closing `CopyDone` (`None`: none).
+        tag: Option<String>,
     },
 }
 
@@ -447,7 +570,7 @@ pub enum ErrorRef {
         /// Key in the persona's `errors`.
         key: String,
         /// Template variables.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         vars: BTreeMap<String, Template>,
     },
     /// Inline fields.
@@ -496,38 +619,63 @@ pub struct CopyOutSpec {
     pub tag: Template,
 }
 
+/// `COPY BOTH` (`START_REPLICATION`) recorded answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopyBothSpec {
+    /// Overall format.
+    #[serde(default)]
+    pub format: u8,
+    /// Per-column formats.
+    #[serde(default)]
+    pub columns: Vec<i16>,
+    /// Data messages sent after `CopyBothResponse`.
+    #[serde(default)]
+    pub data: Vec<ValueSpec>,
+    /// Tag after the closing `CopyDone`.
+    #[serde(default)]
+    pub tag: Option<Template>,
+}
+
 /// One recorded result set.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResultSpec {
     /// Notices sent before the result.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<ErrorSpec>,
     /// Row description.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub columns: Option<Vec<FieldDesc>>,
     /// Rows.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rows: Vec<Vec<Option<ValueSpec>>>,
     /// Command tag (`{rows}` is the row count). Absent with no error: `EmptyQueryResponse`
     /// when `empty_query`, otherwise nothing.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<Template>,
     /// Answer with `EmptyQueryResponse`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub empty_query: bool,
     /// Error after the rows.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorRef>,
     /// State changes.
-    #[serde(default, with = "serde_yaml_ng::with::singleton_map_recursive")]
+    #[serde(
+        default,
+        with = "serde_yaml_ng::with::singleton_map_recursive",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub effects: Vec<EffectSpec>,
     /// COPY FROM STDIN.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_in: Option<CopyInSpec>,
     /// COPY TO STDOUT.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_out: Option<CopyOutSpec>,
+    /// COPY BOTH (`START_REPLICATION`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_both: Option<CopyBothSpec>,
 }
 
 /// Conditions on the session for an exchange to apply.
@@ -535,20 +683,35 @@ pub struct ResultSpec {
 #[serde(deny_unknown_fields)]
 pub struct When {
     /// Transaction states. Absent: idle and in a block (not in a failed block).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transaction: Option<Vec<TxStatus>>,
     /// Databases.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<Vec<String>>,
-    /// Users.
-    #[serde(default)]
+    /// Users: the current role (`current_user`, the startup user until `SET ROLE` or `SET
+    /// SESSION AUTHORIZATION` changes it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<Vec<String>>,
+    /// Kinds of connection (absent: any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<Vec<ConnectionKind>>,
     /// Setting values (name → value).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, String>,
     /// Bound parameter texts, in order (`null` matches NULL); execution path only.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Vec<Option<String>>>,
+}
+
+impl When {
+    /// No condition at all.
+    pub fn is_empty(&self) -> bool {
+        *self == When::default()
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// One recorded exchange.
@@ -561,10 +724,10 @@ pub struct Exchange {
     #[serde(rename = "match", with = "serde_yaml_ng::with::singleton_map")]
     pub rule: MatchRule,
     /// Conditions.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "When::is_empty")]
     pub when: When,
     /// Parameter types for the extended path.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub param_types: Option<Vec<u32>>,
     /// Result sets.
     pub results: Vec<ResultSpec>,
@@ -592,6 +755,10 @@ pub struct TxRule {
     pub kind: TxKind,
     /// Command tag.
     pub tag: String,
+    /// Notice for a commit or rollback outside a block (`None`: the session's
+    /// `no_transaction_notice`). PostgreSQL names a different function for each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_transaction_notice: Option<ErrorSpec>,
 }
 
 /// `SHOW` result column.
@@ -713,6 +880,8 @@ const DESCRIPTOR_PLACEHOLDERS: &[&str] = &[
     "conn.peer_port",
     "session.user",
     "session.database",
+    "session.current_user",
+    "session.session_user",
     "now",
     "now_unix",
     "rows",
@@ -822,19 +991,25 @@ impl Exchanges {
                     n.check(&format!("{rp}.notices[{k}]"), &known_descriptor_placeholder)
                         .map_err(|e| derr(e.path, e.reason))?;
                 }
-                if r.tag.is_none()
-                    && !r.empty_query
-                    && r.error.is_none()
-                    && r.copy_in.is_none()
-                    && r.copy_out.is_none()
-                {
+                let copies = usize::from(r.copy_in.is_some())
+                    + usize::from(r.copy_out.is_some())
+                    + usize::from(r.copy_both.is_some());
+                if r.tag.is_none() && !r.empty_query && r.error.is_none() && copies == 0 {
                     return Err(derr(
                         &rp,
                         "a result needs a tag, empty_query, an error or a copy",
                     ));
                 }
-                if r.copy_in.is_some() && r.copy_out.is_some() {
-                    return Err(derr(&rp, "copy_in and copy_out are exclusive"));
+                if copies > 1 {
+                    return Err(derr(&rp, "copy_in, copy_out and copy_both are exclusive"));
+                }
+                if let Some(c) = &r.copy_both {
+                    for (k, v) in c.data.iter().enumerate() {
+                        check_value(v, &format!("{rp}.copy_both.data[{k}]"))?;
+                    }
+                    if let Some(t) = &c.tag {
+                        check_tpl(t, &format!("{rp}.copy_both.tag"))?;
+                    }
                 }
                 if let Some(c) = &r.copy_out {
                     for (k, v) in c.data.iter().enumerate() {
@@ -897,6 +1072,12 @@ impl Common<'_> {
             "conn.peer_port" => Some(self.conn.peer.port().to_string()),
             "session.user" | "user" => Some(self.session.user.clone()),
             "session.database" | "database" => Some(self.session.database.clone()),
+            "session.current_user" | "current_user" => {
+                Some(self.session.effective_user().to_owned())
+            }
+            "session.session_user" | "session_user" => {
+                Some(self.session.session_user_name().to_owned())
+            }
             "now" => {
                 let nanos = self
                     .now
@@ -1017,7 +1198,12 @@ fn when_holds(w: &When, req: &QueryRequest<'_>) -> bool {
         return false;
     }
     if let Some(us) = &w.user
-        && !us.contains(&s.user)
+        && !us.iter().any(|u| u == s.effective_user())
+    {
+        return false;
+    }
+    if let Some(kinds) = &w.connection
+        && !kinds.contains(&s.connection)
     {
         return false;
     }
@@ -1123,24 +1309,32 @@ impl RecordedResponder {
                 (None, true) => Completion::EmptyQuery,
                 (None, false) => Completion::None,
             };
+            let data_of = |list: &[ValueSpec]| -> Vec<Vec<u8>> {
+                list.iter()
+                    .map(|v| match s.cell(&Some(v.clone())) {
+                        Cell::Value { text, .. } => text,
+                        Cell::Null => Vec::new(),
+                    })
+                    .collect()
+            };
             let copy = if let Some(c) = &r.copy_in {
                 Some(CopyDirective::In {
                     format: c.format,
                     columns: c.columns.clone(),
                     tag_prefix: c.tag_prefix.clone(),
                 })
+            } else if let Some(c) = &r.copy_both {
+                Some(CopyDirective::Both {
+                    format: c.format,
+                    columns: c.columns.clone(),
+                    data: data_of(&c.data),
+                    tag: c.tag.as_ref().map(|t| s.render(t)),
+                })
             } else {
                 r.copy_out.as_ref().map(|c| CopyDirective::Out {
                     format: c.format,
                     columns: c.columns.clone(),
-                    data: c
-                        .data
-                        .iter()
-                        .map(|v| match s.cell(&Some(v.clone())) {
-                            Cell::Value { text, .. } => text,
-                            Cell::Null => Vec::new(),
-                        })
-                        .collect(),
+                    data: data_of(&c.data),
                     tag: s.render(&c.tag),
                 })
             };
@@ -1210,7 +1404,8 @@ impl RecordedResponder {
                 }
                 (TxKind::Begin, TxStatus::Failed) => return None,
                 (TxKind::Commit | TxKind::Rollback, TxStatus::Idle) => {
-                    if let Some(n) = &rules.no_transaction_notice {
+                    let notice = tr.no_transaction_notice.as_ref();
+                    if let Some(n) = notice.or(rules.no_transaction_notice.as_ref()) {
                         r.notices.push(s.fields(n));
                     }
                     r.completion = Completion::Tag(tr.tag.clone());
@@ -1335,7 +1530,7 @@ impl RecordedResponder {
                 }
                 None => {
                     r.error = Some(ErrorOut::Persona {
-                        key: "setting_unknown".into(),
+                        key: "setting_unknown_show".into(),
                         vars: vec![("name".into(), name)],
                     });
                 }

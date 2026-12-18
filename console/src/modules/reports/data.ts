@@ -76,8 +76,8 @@ export function useCreateSchedule() {
 
 /**
  * Saves a rendered report by its digest through `downloadObject` (as an attachment, never opened
- * in the console). The contract has no route for rendered output; this assumes the renderer
- * stores it in the object store under its digest.
+ * in the console): `ReportOutput.sha256` is the object the API serves at
+ * `/api/v1/objects/{sha256}`, whatever the format (HTML, Markdown, JSON, PDF).
  */
 export function useReportDownload() {
   const download = useDownload();

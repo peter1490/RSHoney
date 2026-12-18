@@ -201,3 +201,12 @@ than `no_match`; the tick lag (60 s) as a sensible bound on how far event time m
 * rsh-alert's key rendering (`(none)`, `,` joins, long-value cut) is ambiguous by design; only
   rule hygiene protects against it. Escaping in rsh-alert would remove the hazard.
 * Mutes and maintenance windows are configuration only (file reload at restart); no API.
+* Digests: rsh-alert's held notifications are released as `alert` records with action
+  `digest` (no `alert_id`, documents only: not written to the alerts table) when
+  `flush_digests()` runs, every `digests.flush_every_secs` (3600) of lane time; the period
+  is an assumption, not tuned.
+* Engine state (first-seen, throttles, digests) goes to rsh-store (`state`, namespace
+  `rsh-workers/alert-state/<name>/…`) after each committed checkpoint and is reloaded in the
+  background at start. Items processed before the reload arrives (after `warm_wait_ms`)
+  see an empty memory; the late state is merged. `ClearNamespace` deletes at most 64 000
+  keys. No test covers persistence or digests yet.

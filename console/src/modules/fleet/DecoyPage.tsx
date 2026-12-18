@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react';
 import type { ExposureClass, KillSwitch, DecoyView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
+import { useTimeRange } from '@/app/time';
 import {
   Badge,
   Card,
@@ -22,6 +23,7 @@ import {
   useEngagedKillSwitches,
   useFleetHealth,
   usePersona,
+  useLastDegradedSession,
   useProfileVersion,
 } from './data';
 import { DecoyActions } from './DecoyActions';
@@ -64,6 +66,9 @@ export function DecoyPage() {
   const health = useFleetHealth();
   const switches = useEngagedKillSwitches();
   const approvals = useApprovalsFor(id, !!resource.data);
+  const { now } = useTimeRange();
+  const lastDegraded = useLastDegradedSession(id, now, !!resource.data);
+  const suspect = lastDegraded.data?.items[0];
   const decoy = resource.data?.body ?? null;
   const etag = resource.data?.etag ?? decoy?.meta.etag ?? '';
   const burn = useMemo(() => health.data?.decoys.find((d) => d.id === id), [health.data, id]);
@@ -239,6 +244,14 @@ export function DecoyPage() {
             >
               Sessions with degraded answers
             </Link>
+            {suspect && (
+              <Link
+                to={link(paths.session(suspect.id))}
+                title="The session that most likely identified the decoy: replay it in the lab from its page"
+              >
+                Last degraded answer ({formatTimestamp(suspect.started_at)})
+              </Link>
+            )}
           </p>
         </Card>
         <PersonaCard id={spec.persona} />

@@ -9,9 +9,11 @@ use rsh_base::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::codec::activation::{ClientDataPdu, ConfirmActive};
 use crate::codec::gcc::ClientData;
 use crate::codec::mcs::ConnectInitial;
-use crate::codec::rdp::ClientInfo;
+use crate::codec::rdp::{ClientInfo, SecurityExchange};
+use crate::codec::rdstls::RdstlsRequestSummary;
 use crate::codec::x224::ConnectionRequest;
 use crate::persona::{SecurityProtocol, ViolationKind};
 use crate::sealing::{NtlmSealOptions, NtlmSessionSecurity, Role, SessionSecurity};
@@ -28,6 +30,10 @@ pub enum Stage {
     McsDomain,
     Licensing,
     Finished,
+    /// RDSTLS authentication inside TLS.
+    Rdstls,
+    /// Capability exchange and connection finalisation.
+    Activation,
 }
 
 /// What the server answered to the Connection Request.
@@ -57,6 +63,8 @@ pub enum CredentialSource {
     CredsspTsCredentials,
     /// The Client Info PDU.
     ClientInfo,
+    /// The RDSTLS Authentication Request (redirection credentials).
+    Rdstls,
 }
 
 /// Variant of the CredSSP public-key binding.
@@ -160,10 +168,61 @@ pub enum RdpEvent {
     },
 }
 
+/// Telemetry of the standard-security, RDSTLS and activation paths, delivered through
+/// [`RdpHandler::on_extension_event`] (interleaved in order with [`RdpEvent`]s).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum RdpExtensionEvent {
+    /// Standard RDP security chosen in the MCS Connect Response.
+    StandardSecuritySelected {
+        /// The client's `encryptionMethods` and `extEncryptionMethods`.
+        client_methods: u32,
+        client_ext_methods: u32,
+        encryption_method: u32,
+        encryption_level: u32,
+        server_random: Vec<u8>,
+    },
+    /// The client's Security Exchange PDU and the client random it decrypted to.
+    SecurityExchange {
+        flags: u16,
+        exchange: SecurityExchange,
+        client_random: Vec<u8>,
+    },
+    /// A protected client PDU whose MAC did not verify.
+    MacMismatch { flags: u16, length: usize },
+    /// The RDSTLS Capabilities PDU was sent.
+    RdstlsCapabilities {
+        version: u16,
+        supported_versions: u16,
+    },
+    /// The client's RDSTLS Authentication Request (the password blob itself is in the
+    /// credential event).
+    RdstlsAuthRequest { request: RdstlsRequestSummary },
+    /// The RDSTLS Authentication Response sent.
+    RdstlsAuthResponse { result_code: u32 },
+    /// The Demand Active PDU was sent.
+    DemandActiveSent {
+        share_id: u32,
+        capability_sets: usize,
+    },
+    /// The client's Confirm Active PDU (capability sets: fingerprint material).
+    ConfirmActive { confirm: Box<ConfirmActive> },
+    /// A client Share Data PDU during the finalisation.
+    ActivationPdu { pdu: ClientDataPdu },
+    /// A fast-path PDU during the finalisation (not decoded).
+    FastPathPdu { header: u8, length: usize },
+    /// The finalisation reached the persona's last client PDU.
+    ActivationComplete { client_pdus: u32 },
+}
+
 /// Receives events and supplies the shared building blocks. Implemented by the farm.
 pub trait RdpHandler: Send + Sync + 'static {
     /// Receives every event, in order. Must not block.
     fn on_event(&self, conn: &ConnInfo, event: RdpEvent);
+
+    /// Receives the events of the standard-security, RDSTLS and activation paths. Must not
+    /// block. The default drops them.
+    fn on_extension_event(&self, _conn: &ConnInfo, _event: RdpExtensionEvent) {}
 
     /// In-band TLS upgrade. Required if the persona may select TLS or CredSSP.
     fn tls_upgrader(&self) -> Option<Arc<dyn TlsUpgrader>> {
@@ -227,4 +286,10 @@ pub struct RdpSummary {
     pub anomalies: u32,
     /// Duration measured with [`rsh_base::Env::monotonic`].
     pub duration_ms: u64,
+    /// Standard RDP security method selected (`None` under enhanced security).
+    #[serde(default)]
+    pub encryption_method: Option<u32>,
+    /// The capability exchange and finalisation completed.
+    #[serde(default)]
+    pub activated: bool,
 }

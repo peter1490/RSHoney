@@ -172,6 +172,8 @@ pub enum SearchKey {
     Larger(u64),
     /// Smaller than.
     Smaller(u64),
+    /// Modification sequence at least (CONDSTORE, RFC 7162).
+    Modseq(u64),
     /// Message sequence numbers (session-relative).
     Seq(SeqSet),
     /// UID set as parsed (`*` is session-relative).
@@ -278,6 +280,7 @@ impl fmt::Display for SearchKey {
             Self::SentSince(d) => write!(f, "SENTSINCE {}", day_text(*d)),
             Self::Larger(n) => write!(f, "LARGER {n}"),
             Self::Smaller(n) => write!(f, "SMALLER {n}"),
+            Self::Modseq(n) => write!(f, "MODSEQ {n}"),
             Self::Seq(set) => write!(f, "{set}"),
             Self::UidSet(set) => write!(f, "UID {set}"),
             Self::Uids(r) => write!(f, "UID {}", format_ranges(r)),
@@ -424,6 +427,7 @@ impl Eval<'_> {
             SearchKey::SentSince(d) => self.sent_day().is_some_and(|x| x >= *d),
             SearchKey::Larger(n) => m.size > *n,
             SearchKey::Smaller(n) => m.size < *n,
+            SearchKey::Modseq(n) => m.modseq >= *n,
             SearchKey::Seq(_) => false,
             SearchKey::UidSet(set) => set.contains(m.uid, u32::MAX),
             SearchKey::Uids(r) => r.iter().any(|&(a, b)| (a..=b).contains(&m.uid)),
@@ -481,6 +485,7 @@ mod tests {
 
     fn meta(flags: &[&str], size: u64, unix: i64) -> MessageMeta {
         MessageMeta {
+            modseq: 1,
             uid: 7,
             flags: flags.iter().map(|s| (*s).to_owned()).collect(),
             internal_date: MailDate {

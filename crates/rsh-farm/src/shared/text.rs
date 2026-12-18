@@ -20,6 +20,16 @@ pub fn lossy_capped(b: &[u8]) -> String {
     lossy(b, EVENT_TEXT)
 }
 
+/// The JSON of an engine value for an event, or `{"omitted_bytes": n}` when its encoding
+/// is longer than `max` bytes (engine values carry attacker-sized lists and byte arrays).
+pub fn bounded_json<T: serde::Serialize>(v: &T, max: usize) -> Value {
+    match serde_json::to_string(v) {
+        Ok(text) if text.len() <= max => serde_json::from_str(&text).unwrap_or(Value::Null),
+        Ok(text) => serde_json::json!({ "omitted_bytes": text.len() }),
+        Err(_) => Value::Null,
+    }
+}
+
 /// At most `max` characters of `s`.
 pub fn cap(s: &str, max: usize) -> String {
     s.chars().take(max).collect()

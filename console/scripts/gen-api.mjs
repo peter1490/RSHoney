@@ -254,8 +254,15 @@ export function generate(text) {
             .join('\n')}\n${ind}}`;
 
     const body = op.requestBody;
-    const bodyJson = body?.content?.['application/json'];
-    if (body && !bodyJson) throw new Error(`${id}: request body is not application/json`);
+    // `application/json`, or a structured-syntax `+json` media type (RFC 6839, e.g. TAXII's
+    // `application/taxii+json;version=2.1`), which the transport sends as its Content-Type.
+    const bodyMedia = body
+      ? body.content?.['application/json']
+        ? 'application/json'
+        : Object.keys(body.content ?? {}).find((m) => /^application\/[a-z0-9.-]+\+json\b/i.test(m))
+      : undefined;
+    const bodyJson = bodyMedia ? body.content[bodyMedia] : undefined;
+    if (body && !bodyJson) throw new Error(`${id}: request body is not JSON`);
     const bodyMode = !body ? 'none' : body.required ? 'required' : 'optional';
 
     const success = {};
@@ -311,6 +318,7 @@ export function generate(text) {
       ifMatch,
       ifNoneMatch,
       body: bodyMode,
+      ...(bodyMedia && bodyMedia !== 'application/json' ? { bodyMediaType: bodyMedia } : {}),
       success,
       errors: errors.sort((a, b) => a - b),
       errorCodes: Array.isArray(op['x-rsh-error-codes']) ? op['x-rsh-error-codes'] : [],
@@ -347,6 +355,7 @@ export function generate(text) {
   opsTs += `  readonly pathParams: readonly string[];\n  readonly queryParams: readonly string[];\n  readonly requiredQuery: readonly string[];\n`;
   opsTs += `  /** The operation takes \`If-Match\` (required when \`Operations[id].ifMatch\` is true). */\n  readonly ifMatch: boolean;\n  readonly ifNoneMatch: boolean;\n`;
   opsTs += `  readonly body: 'none' | 'optional' | 'required';\n`;
+  opsTs += `  /** Content-Type of the body when it is not \`application/json\` (a \`+json\` media type). */\n  readonly bodyMediaType?: string;\n`;
   opsTs += `  /** Success status → media: \`json\`, \`blob\` (download), \`stream\` (server-sent events) or \`empty\`. */\n`;
   opsTs += `  readonly success: { readonly [status: string]: 'json' | 'blob' | 'stream' | 'empty' };\n`;
   opsTs += `  /** Declared error statuses (problem documents). */\n  readonly errors: readonly number[];\n  readonly errorCodes: readonly string[];\n`;

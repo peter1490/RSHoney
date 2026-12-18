@@ -6,7 +6,8 @@
 //!
 //! * a clear-text password (or the same bytes) equal to the account's;
 //! * a challenge–response whose scheme has a [`ProofVerifier`]: built in for `cram-md5`,
-//!   `apop`, `ntlmv2`, `ntlmv1`, `ntlmv1-ess` and `lm`; services add the schemes of their
+//!   `apop`, `ntlmv2`, `ntlmv1`, `ntlmv1-ess`, `lm` and HTTP Digest (`http-digest-md5`,
+//!   `-md5-sess`, `-sha-256`, `-sha-256-sess`, RFC 7616); services add the schemes of their
 //!   engines with [`HoneyAuth::with_verifier`]. The verifier gets the password inside
 //!   [`HoneyAuth`] and returns only a yes or no.
 //!
@@ -450,7 +451,201 @@ fn builtin_verifiers() -> BTreeMap<String, Arc<dyn ProofVerifier>> {
     m.insert("ntlmv1".into(), Arc::new(verify_ntlmv1));
     m.insert("ntlmv1-ess".into(), Arc::new(verify_ntlmv1));
     m.insert("lm".into(), Arc::new(verify_lm));
+    for (scheme, algorithm) in [
+        ("http-digest-md5", DigestAlgorithm::Md5),
+        ("http-digest-md5-sess", DigestAlgorithm::Md5Sess),
+        ("http-digest-sha-256", DigestAlgorithm::Sha256),
+        ("http-digest-sha-256-sess", DigestAlgorithm::Sha256Sess),
+    ] {
+        m.insert(
+            scheme.into(),
+            Arc::new(
+                move |p: &str, c: &CapturedCredential, ch: &[u8], r: &[u8]| {
+                    verify_http_digest(algorithm, p, c, ch, r)
+                },
+            ),
+        );
+    }
     m
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP Digest (RFC 7616)
+// ---------------------------------------------------------------------------------------------
+
+/// The hash and session variant of a Digest `algorithm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DigestAlgorithm {
+    Md5,
+    Md5Sess,
+    Sha256,
+    Sha256Sess,
+}
+
+impl DigestAlgorithm {
+    fn sess(self) -> bool {
+        matches!(self, Self::Md5Sess | Self::Sha256Sess)
+    }
+
+    /// Lower-case hex of the hash of the parts, joined by `:`.
+    fn h(self, parts: &[&[u8]]) -> String {
+        let mut joined = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            if i > 0 {
+                joined.push(b':');
+            }
+            joined.extend_from_slice(p);
+        }
+        match self {
+            Self::Md5 | Self::Md5Sess => hex::encode(md5(&[&joined])),
+            Self::Sha256 | Self::Sha256Sess => {
+                use sha2::Digest as _;
+                hex::encode(sha2::Sha256::digest(&joined))
+            }
+        }
+    }
+}
+
+/// Most readings of one Digest challenge text tried (a realm, `uri` or `cnonce` may hold
+/// colons).
+const MAX_DIGEST_READINGS: usize = 16;
+/// Most ways of splitting one Digest challenge text examined.
+const MAX_DIGEST_SPLITS: usize = 256;
+/// Most places the realm may end examined when the credential does not declare it.
+const MAX_DIGEST_REALM_ENDS: usize = 8;
+/// Longest Digest challenge text read.
+const MAX_DIGEST_CHALLENGE: usize = 16 * 1024;
+
+/// The fields of the challenge text the HTTP engine builds:
+/// `realm:nonce:method:uri:qop:nc:cnonce`.
+struct DigestInputs<'a> {
+    realm: &'a [u8],
+    nonce: &'a [u8],
+    method: &'a [u8],
+    uri: &'a [u8],
+    qop: &'a [u8],
+    nc: &'a [u8],
+    cnonce: &'a [u8],
+}
+
+fn split_colon(b: &[u8]) -> Option<(&[u8], &[u8])> {
+    let i = b.iter().position(|c| *c == b':')?;
+    Some((b.get(..i)?, b.get(i.checked_add(1)?..)?))
+}
+
+fn colons(b: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    b.iter()
+        .enumerate()
+        .filter(|(_, c)| **c == b':')
+        .map(|(i, _)| i)
+}
+
+/// Every consistent reading of `challenge`, bounded. The realm is the declared one when the
+/// text starts with it, else it ends at one of the first colons (a realm may hold colons);
+/// the nonce and method hold none; then `uri` ends at a colon followed by a valid `qop`
+/// (`""` or `auth`) and `nc` (`""` with no qop, else 8 hex digits), the rest being the
+/// cnonce.
+fn digest_readings<'a>(realm_hint: Option<&'a str>, challenge: &'a [u8]) -> Vec<DigestInputs<'a>> {
+    let mut out = Vec::new();
+    if challenge.len() > MAX_DIGEST_CHALLENGE {
+        return out;
+    }
+    let declared = realm_hint.map(str::as_bytes).and_then(|r| {
+        challenge.strip_prefix(r)?.strip_prefix(b":")?;
+        Some(r.len())
+    });
+    let realm_ends: Vec<usize> = match declared {
+        Some(n) => vec![n],
+        None => colons(challenge).take(MAX_DIGEST_REALM_ENDS).collect(),
+    };
+    let mut splits = 0usize;
+    for end in realm_ends {
+        let (Some(realm), Some(rest)) =
+            (challenge.get(..end), challenge.get(end.saturating_add(1)..))
+        else {
+            continue;
+        };
+        let Some((nonce, rest)) = split_colon(rest) else {
+            continue;
+        };
+        let Some((method, rest)) = split_colon(rest) else {
+            continue;
+        };
+        for i in colons(rest) {
+            if out.len() >= MAX_DIGEST_READINGS || splits >= MAX_DIGEST_SPLITS {
+                return out;
+            }
+            splits = splits.saturating_add(1);
+            let (Some(uri), Some(after)) = (rest.get(..i), rest.get(i.saturating_add(1)..)) else {
+                continue;
+            };
+            let Some((qop, after)) = split_colon(after) else {
+                continue;
+            };
+            let Some((nc, cnonce)) = split_colon(after) else {
+                continue;
+            };
+            let valid = if qop.is_empty() {
+                nc.is_empty() && cnonce.is_empty()
+            } else {
+                qop.eq_ignore_ascii_case(b"auth")
+                    && nc.len() == 8
+                    && nc.iter().all(u8::is_ascii_hexdigit)
+            };
+            if valid {
+                out.push(DigestInputs {
+                    realm,
+                    nonce,
+                    method,
+                    uri,
+                    qop,
+                    nc,
+                    cnonce,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// RFC 7616 §3.4.1: `response = H(H(A1):nonce:nc:cnonce:qop:H(A2))` with qop `auth`, or
+/// `H(H(A1):nonce:H(A2))` without qop (RFC 2069), `A1 = username:realm:password` (for
+/// `-sess`, `H(username:realm:password):nonce:cnonce`), `A2 = method:uri`. `auth-int` needs
+/// the request body, which the challenge does not carry: it never verifies. The user name is
+/// the one declared (`userhash` is not supported).
+fn verify_http_digest(
+    algorithm: DigestAlgorithm,
+    password: &str,
+    c: &CapturedCredential,
+    challenge: &[u8],
+    response: &[u8],
+) -> bool {
+    let user = c.username.as_deref().unwrap_or_default().as_bytes();
+    let lower: Vec<u8> = response.iter().map(u8::to_ascii_lowercase).collect();
+    digest_readings(c.domain.as_deref(), challenge)
+        .iter()
+        .any(|d| {
+            let base = algorithm.h(&[user, d.realm, password.as_bytes()]);
+            let ha1 = if algorithm.sess() {
+                algorithm.h(&[base.as_bytes(), d.nonce, d.cnonce])
+            } else {
+                base
+            };
+            let ha2 = algorithm.h(&[d.method, d.uri]);
+            let expected = if d.qop.is_empty() {
+                algorithm.h(&[ha1.as_bytes(), d.nonce, ha2.as_bytes()])
+            } else {
+                algorithm.h(&[
+                    ha1.as_bytes(),
+                    d.nonce,
+                    d.nc,
+                    d.cnonce,
+                    d.qop,
+                    ha2.as_bytes(),
+                ])
+            };
+            ct_eq(expected.as_bytes(), &lower)
+        })
 }
 
 /// Constant-time equality of two byte strings (length is not secret).

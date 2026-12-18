@@ -9,6 +9,10 @@
 //!
 //! GREASE is ignored everywhere. `ja4_r` is the raw (unhashed) sorted form; `ja4_o` / `ja4_ro`
 //! keep the original order and include SNI and ALPN in the extension list.
+//!
+//! An SSLv2-compatible hello is fingerprinted from its TLS reading: the version field, the
+//! cipher specs that are TLS suites (SSLv2-only specs have no 4-hex form; they are listed in
+//! the details as `sslv2_only_specs`), no extensions. JA4.md does not cover this case.
 
 use serde::{Deserialize, Serialize};
 
@@ -199,6 +203,20 @@ pub fn ja4_fingerprint(ch: &ClientHello, transport: Ja4Transport) -> Fingerprint
         .with_detail("ja4_ro", j.ja4_ro)
         .with_detail("sni", ch.server_name())
         .with_detail("truncated", ch.truncated)
+        .with_detail("sslv2", ch.sslv2.is_some())
+        .with_detail(
+            "sslv2_only_specs",
+            ch.sslv2
+                .as_ref()
+                .map(|v| {
+                    v.cipher_specs
+                        .iter()
+                        .filter(|s| **s > 0xffff)
+                        .map(|s| format!("{s:06x}"))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        )
 }
 
 #[cfg(test)]

@@ -138,6 +138,10 @@ pub enum AnomalyKind {
     Pipelining,
     /// A command other than DONE during IDLE.
     IdleViolation,
+    /// SETQUOTA: an attempt to change the storage limits.
+    QuotaChangeAttempt,
+    /// A POP3 login refused because another session holds the maildrop.
+    MaildropLocked,
 }
 
 /// Change applied to flags by STORE.

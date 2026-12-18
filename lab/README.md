@@ -113,7 +113,7 @@ These are kept to the minimum needed for a container, and documented where they 
 
 ## Probe corpus
 
-Format v1, specified in `corpus/FORMAT.md` (owned by `crates/rsh-lab`). The YAML is **generated**:
+Format v1 (format 2 for `http-state`), specified in `corpus/FORMAT.md` (owned by `crates/rsh-lab`). The YAML is **generated**:
 probe definitions live in `tools/corpus/sets_*.py`, byte encoders (HTTP framing, BER/LDAP, MySQL,
 PostgreSQL, SSH, RESP) in `tools/corpus/gen_lib.py`. Every set has a generated `README.md` that lists
 its probes.
@@ -123,6 +123,7 @@ its probes.
 | `http-core` | 176 | baseline, methods, conditionals and ranges, keep-alive/versions, Host variants, negotiation, HTTPS |
 | `http-malformed` | 149 | request line, headers, framing (CL/TE), slow and partial requests, wrong protocols, nmap probes |
 | `http-class` | 233 | 404/403 classes: paths, 66 extensions, scanner paths, encodings (inside the document root), queries, headers |
+| `http-state` | 22 | **format 2**: conditionals with the ETag/Last-Modified the server returned (`recv.extract`), following its `Location`, client half-close (`shutdown`) after complete, pipelined and partial requests, first requests after a server start (`fresh_server`) |
 | `wordpress` | 242 | discovery, user enumeration, REST, login/auth, XML-RPC, content, plugins/themes, plain HTTP |
 | `smtp` | 90 | greeting, EHLO/HELO, MAIL/RCPT/DATA/BDAT, VRFY/EXPN, AUTH, STARTTLS, errors, nmap |
 | `ssh` | 61 | identification variants, KEXINIT proposals, malformed packets, nmap |
@@ -131,7 +132,7 @@ its probes.
 | `postgres` | 60 | startup variants and protocol versions, SSL/GSS requests, direct TLS, cancel, SCRAM first message, malformed lengths, nmap |
 | `redis` | 85 | RESP and inline commands, HELLO/AUTH, introspection (INFO, CONFIG, CLIENT, ACL, COMMAND), errors, protocol limits, nmap |
 | `ldap` | 72 | rootDSE and searches, anonymous/simple/SASL binds, extended operations, StartTLS and LDAPS, writes refused, malformed BER, nmap |
-| **total** | **1291** | 800 HTTP probes |
+| **total** | **1313** | 822 HTTP probes |
 
 The `nmap.yaml` files are generated from the nmap 7.98 `nmap-service-probes` of the pinned image
 (TCP probes with rarity ≤ 7) and are tagged `tool:nmap`.
@@ -177,6 +178,19 @@ FIN and read nothing on purpose.
   captures of such servers can depend on probe order.
 - **UDP probes** exist in the format, but no lab reference serves UDP through the gateway.
 
+Corpus **format 2** (`format: 2`, `corpus/FORMAT.md` §2.1) lifts most of these: `recv.extract`
+captures values from a response for later `{{var.<name>}}`, `{{fact.<path>}}` inserts persona
+facts, `{{begin:r}}…{{end:r}}` with `{{len[.hex|.u8|.u16be|…]:r}}` computes lengths (also across
+send steps), `fresh_server: true` restarts the reference before each run (target
+`product.deployment.restart`, argv without a shell) and `shutdown: {}` half-closes, then reads.
+The published profiles are bound to the format-1 sets' SHA-256, so format-2 probes go into new
+sets: the first is `http-state` (generator `tools/corpus/sets_state.py`; `gen_lib.py` writes
+`format: 2`, `fresh_server`, `recv.extract` and `shutdown`). Every HTTP target definition
+(`nginx-1.30.9`, `httpd-2.4.72`, `httpd-2.4.65`, `wordpress-7.2.0`, variants A and B) now has
+`product.deployment.restart: [docker, restart, <project>-<service>-1]` with a 3 s settle pause
+(the socat gateway accepts at once, so readiness alone does not show that the server is up);
+`mysql-8.4.13` (10 s settle) and `openssh-10.0p1` (3 s) have one for variant A.
+
 ## Tools
 
 `tools/README.md` describes the generator, validator, smoke runner and external tool wrappers (pinned
@@ -200,3 +214,33 @@ verification: nginx ×2, httpd ×2, MySQL, PostgreSQL, Redis and wpscan, about 2
 locally built `rshlab/*` images, `alpine/socat` (the gateway of every reference) and nmap. Each
 removed image comes back pinned by digest the next time it is needed. `lab/up.sh <ref>` pulls the
 reference images, and `lab/tools/fetch-tools.sh` pulls wpscan.
+
+## Known gaps
+
+- Only `http-state` uses format 2. It was captured on nginx 1.30.9 and httpd 2.4.72 (10 runs
+  per probe, `fresh_server` restarts included). `rsh-lab build` serves one in-process replica
+  and does not restart it, so `http-state` is compiled (and checked by the compile
+  self-check) but not part of any published gate. The v1 sets keep their limits (no
+  repetition construct, no values from earlier responses).
+- Restart commands exist for the HTTP references, `mysql-8.4.13` and `openssh-10.0p1` only;
+  they are used by `fresh_server` probes alone, so MySQL's host cache and OpenSSH's penalties
+  still make v1 captures order-dependent.
+- `{{client.addr}}` remains the gateway address as seen by the server (socat), not the rig's;
+  the gateway also turns a client RST into FIN and hides how long a server keeps reading after
+  its FIN, so lingering-close durations are not observable.
+- No lab reference serves UDP through the gateway.
+- httpd 2.4.72: variant B was captured on `http-core` (3 runs per probe). B serves another
+  persona's site, so the A+B analysis does not pass as a whole (1410 of 2885 fields
+  unclassified, mostly page content); it confirms the bindings of dates, site title, tagline,
+  telephone, organisation, city and part of the admin e-mail, and shows the `server_names`
+  values are the client's `Host` reflected. The profile is compiled from A.
+- `wordpress` probes are HTTPS except the 13 of `plain-http.yaml`; the build gate replays
+  HTTP over TCP only, so a WordPress profile is gated on those 13.
+- Reference timing is measured under the host's load at capture time. The httpd-2.4.65
+  captures (two pairs, 15:26/15:45 and 18:00/18:19 on 2026-12-17) have connect medians of
+  237–279 µs against 204 µs for httpd-2.4.72 and 159 µs for the replica, and the 2.4.65 gate
+  failed on timing both times with the reference the slower side. Capture timing references
+  on a quiet host (no builds, no indexing). `httpd-2.4.65` `http-malformed` was captured
+  (1490 runs) and not analysed.
+- `http-malformed` at 10 runs per probe takes about 55 min on httpd (the 20 s closes of
+  incomplete heads and bodies and the 52 s close of an idle connection dominate).

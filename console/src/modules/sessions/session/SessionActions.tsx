@@ -126,7 +126,14 @@ function resultText(r: SessionActionResult): string {
  * action for processing (202) and the result says whether it is done or queued. Nothing is
  * retried automatically.
  */
-export function SessionActions({ session }: { session: SessionDetail }) {
+export function SessionActions({
+  session,
+  onResult,
+}: {
+  session: SessionDetail;
+  /** The API's record of an action that was accepted (links to what it created). */
+  onResult?: (result: SessionActionResult) => void;
+}) {
   const { decide } = useAuth();
   const action = useSessionAction(session.id);
   const toast = useToast();
@@ -137,6 +144,7 @@ export function SessionActions({ session }: { session: SessionDetail }) {
   const run = async (a: SessionAction, body: SessionActionBody) => {
     try {
       const { body: res } = await action.run(a, body);
+      onResult?.(res);
       toast.show({
         title: ACTION_LABEL[a],
         description: resultText(res),

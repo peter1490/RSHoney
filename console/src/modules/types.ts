@@ -46,7 +46,7 @@ export interface ModuleDef {
   /** Route path of the module's landing page. */
   path: string;
   icon: LucideIcon;
-  /** One-line purpose, shown on placeholder pages and in the command palette. */
+  /** One-line purpose, shown in the command palette and on the module's pages. */
   summary: string;
   /** Planned features, from docs/05. */
   features: string[];
@@ -63,9 +63,6 @@ export interface ModuleDef {
    */
   permissions?: readonly Permission[];
 }
-
-/** Derived: a module with a `routes.tsx` is live; the others are routed to a placeholder. */
-export type ModuleStatus = 'live' | 'placeholder';
 
 /**
  * Default export of `src/modules/<id>/routes.tsx`. Routes are relative to the module's path

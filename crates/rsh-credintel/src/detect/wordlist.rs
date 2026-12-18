@@ -71,12 +71,12 @@ fn splitmix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-#[derive(Debug)]
-struct Sketch {
-    mins: Vec<u64>,
-    counted: HashSet<u64>,
-    saturated: bool,
-    last_seen: u64,
+#[derive(Debug, Clone)]
+pub(crate) struct Sketch {
+    pub mins: Vec<u64>,
+    pub counted: HashSet<u64>,
+    pub saturated: bool,
+    pub last_seen: u64,
 }
 
 impl Sketch {
@@ -110,6 +110,41 @@ impl WordlistTracker {
 
     pub fn len(&self) -> usize {
         self.sources.len()
+    }
+
+    /// Number of MinHash functions (sketches are comparable only at equal seeds).
+    pub fn num_hashes(&self) -> usize {
+        self.seeds.len()
+    }
+
+    /// Sketches held.
+    pub fn sketches(&self) -> impl Iterator<Item = (&IpAddr, &Sketch)> {
+        self.sources.iter()
+    }
+
+    /// Replaces the sketches, keeping the `max_sources` seen most recently. Sketches of
+    /// another size are dropped; counted sets over the cap are cut and marked saturated.
+    /// Returns how many sketches were dropped.
+    pub fn restore(&mut self, cfg: &WordlistConfig, mut sketches: Vec<(IpAddr, Sketch)>) -> usize {
+        self.sources.clear();
+        let total = sketches.len();
+        let n = self.seeds.len();
+        sketches.retain(|(_, s)| s.mins.len() == n);
+        sketches.sort_by(|a, b| b.1.last_seen.cmp(&a.1.last_seen).then(a.0.cmp(&b.0)));
+        for (ip, mut sk) in sketches.into_iter().take(cfg.max_sources) {
+            if sk.counted.len() > cfg.max_counted_per_source {
+                let keep: HashSet<u64> = sk
+                    .counted
+                    .iter()
+                    .copied()
+                    .take(cfg.max_counted_per_source)
+                    .collect();
+                sk.counted = keep;
+                sk.saturated = true;
+            }
+            self.sources.insert(ip, sk);
+        }
+        total.saturating_sub(self.sources.len())
     }
 
     /// Adds one secret (its keyed-hash prefix) attempted by `source` at time `t`.

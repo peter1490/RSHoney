@@ -181,6 +181,8 @@ pub struct Principal {
     pub kvno: u32,
     /// Planted key material, if any.
     pub bait: Option<Bait>,
+    /// What its PAC says (RIDs, groups, names). Absent: tickets for it carry no PAC.
+    pub pac: Option<crate::pac::PacIdentity>,
 }
 
 impl Principal {
@@ -272,6 +274,9 @@ pub struct PrincipalDescriptor {
     /// Planted bait. Absent: the principal has no key at all.
     #[serde(default)]
     pub bait: Option<BaitDescriptor>,
+    /// PAC identity (RIDs, groups, names), used when the persona builds PACs.
+    #[serde(default)]
+    pub pac: Option<crate::pac::PacIdentity>,
 }
 
 /// Planted bait in a descriptor.
@@ -420,6 +425,7 @@ impl MemoryPrincipalStore {
                 iterations: p.iterations,
                 kvno: p.kvno,
                 bait,
+                pac: p.pac.clone(),
             });
             if p.kind == PrincipalKind::TicketGranting {
                 if s.tgs.is_some() {

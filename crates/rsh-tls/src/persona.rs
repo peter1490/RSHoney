@@ -47,6 +47,11 @@ pub struct TlsPersona {
     /// TLS 1.2 client without `signature_algorithms`.
     #[serde(default)]
     pub tls12_missing_signature_algorithms: MissingSignatureAlgorithms,
+    /// Finite-field DHE for TLS ≤ 1.2 suites (`TLS_DHE_RSA_*`). Absent: DHE suites are
+    /// skipped (the parameters a server sends are part of its fingerprint, so they must come
+    /// from the persona). TLS 1.3 `ffdhe*` groups only need to be listed in `groups`.
+    #[serde(default)]
+    pub dhe: Option<DheRules>,
     /// ServerHello layout.
     pub server_hello: ServerHelloRules,
     /// TLS 1.3 `EncryptedExtensions`, in wire order.
@@ -116,6 +121,71 @@ pub enum MissingSignatureAlgorithms {
     Refuse,
 }
 
+/// Finite-field Diffie–Hellman behaviour (TLS ≤ 1.2 DHE suites, and the private exponent of
+/// TLS 1.3 `ffdhe*` groups).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DheRules {
+    /// Parameters of a TLS ≤ 1.2 `ServerKeyExchange` when no RFC 7919 group is negotiated.
+    pub params: DhParamsRule,
+    /// RFC 7919 §4 in TLS ≤ 1.2: when the client lists finite-field groups in
+    /// `supported_groups`, use the first common one (by `group_preference`, among `groups`).
+    #[serde(default)]
+    pub negotiate_ffdhe: bool,
+    /// With `negotiate_ffdhe`: the client lists finite-field groups but none is common.
+    #[serde(default)]
+    pub on_no_common_ffdhe: NoCommonFfdhe,
+    /// Left-pad `dh_Ys` to the length of `p` (false: minimal big-endian encoding).
+    #[serde(default = "yes")]
+    pub pad_public_value: bool,
+    /// Private exponent length in bits (0: twice the RFC 7919 §5.2 strength estimate of the
+    /// group size). Affects only timing.
+    #[serde(default)]
+    pub exponent_bits: u16,
+}
+
+/// Finite-field parameters. YAML: `{ mode: named, group: ffdhe2048 }` or
+/// `{ mode: explicit, p: "ffff…", g: "02" }`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "mode", deny_unknown_fields)]
+pub enum DhParamsRule {
+    /// An RFC 7919 group.
+    Named {
+        /// `ffdhe2048` … `ffdhe8192`.
+        group: NamedGroup,
+    },
+    /// Explicit prime and generator, as captured from a reference server.
+    Explicit {
+        /// Prime, big-endian hexadecimal (512–8192 bits).
+        #[serde(with = "crate::hexser::bytes")]
+        p: Vec<u8>,
+        /// Generator, big-endian hexadecimal.
+        #[serde(with = "crate::hexser::bytes")]
+        g: Vec<u8>,
+    },
+}
+
+impl DhParamsRule {
+    pub(crate) fn resolve(&self) -> Result<kx::DhParams, String> {
+        match self {
+            DhParamsRule::Named { group } => kx::DhParams::named(group.0)
+                .ok_or_else(|| format!("{group} is not an implemented RFC 7919 group")),
+            DhParamsRule::Explicit { p, g } => kx::DhParams::explicit(p, g).map_err(str::to_owned),
+        }
+    }
+}
+
+/// RFC 7919 negotiation found no common finite-field group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoCommonFfdhe {
+    /// Do not select a DHE suite (RFC 7919 §4).
+    #[default]
+    SkipDhe,
+    /// Use `params` anyway.
+    UseParams,
+}
+
 /// When an extension listed in a rule appears.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,7 +204,9 @@ pub enum When {
 /// * `server_name`: see [`SniRules::ack`]; empty body.
 /// * `ec_point_formats`: only when the negotiated suite uses ECDHE or ECDSA; body is `data`
 ///   (default `0100`, uncompressed only).
-/// * `renegotiation_info`: offered means the extension or the SCSV; body `00`.
+/// * `renegotiation_info`: offered means the extension or the SCSV; body `00` in an initial
+///   handshake, the RFC 5746 binding (`client_verify_data ‖ server_verify_data`) in a
+///   renegotiation.
 /// * `extended_master_secret`: always requires the client's offer; enables RFC 7627.
 /// * `session_ticket`: requires [`SessionRules::tls12_tickets`]; enables `NewSessionTicket`.
 /// * `status_request`: requires an OCSP response in the identity; enables `CertificateStatus`.
@@ -144,6 +216,10 @@ pub enum When {
 /// * `heartbeat`: body is `data` (default `01`).
 /// * `supported_versions`, `key_share`, `cookie`: TLS 1.3 ServerHello and HelloRetryRequest.
 /// * `supported_groups`: body is the persona group list.
+/// * `signed_certificate_timestamp`: body is `data`, otherwise the certificate's SCT list
+///   ([`crate::CertifiedKey::sct_list`]); omitted when there is neither. In
+///   `encrypted_extensions` it means "in the leaf `CertificateEntry`" (RFC 8446 §4.4.2), like
+///   `status_request`.
 /// * any other type: body is `data` (default empty).
 ///
 /// Types whose behaviour the engine does not implement (`encrypt_then_mac`, `early_data`,
@@ -201,6 +277,10 @@ pub struct ServerHelloRules {
     /// TLS ≤ 1.2 ServerHello with no extension to send: omit the block or send `00 00`.
     #[serde(default)]
     pub empty_extensions_block: EmptyExtensions,
+    /// Extensions of a TLS ≤ 1.2 ServerHello that resumes a session, in wire order. `None`:
+    /// the same list as `tls12_extensions`.
+    #[serde(default)]
+    pub tls12_resumption_extensions: Option<Vec<ExtensionRule>>,
 }
 
 /// Encoding of an empty TLS ≤ 1.2 ServerHello extension block.
@@ -223,6 +303,7 @@ impl Default for ServerHelloRules {
             session_id: SessionIdRule::default(),
             session_id_with_ticket: None,
             empty_extensions_block: EmptyExtensions::default(),
+            tls12_resumption_extensions: None,
         }
     }
 }
@@ -397,6 +478,25 @@ pub struct SessionRules {
     /// Length of the opaque ticket (both versions).
     #[serde(default = "default_ticket_len")]
     pub ticket_len: u16,
+    /// TLS ≤ 1.2: resume a session whose `ServerHello.session_id` the client offers again.
+    /// Needs a session cache ([`crate::AcceptOptions::with_session_cache`]) and a `random`
+    /// session-ID rule (an echoed or empty ID is never cached).
+    #[serde(default)]
+    pub tls12_session_id_resumption: bool,
+    /// TLS ≤ 1.2: resume a session from an RFC 5077 ticket this server issued (needs a
+    /// session cache and `tls12_tickets`).
+    #[serde(default)]
+    pub tls12_ticket_resumption: bool,
+    /// Issue a fresh ticket on an abbreviated handshake (RFC 5077 §3.3).
+    #[serde(default)]
+    pub tls12_renew_ticket_on_resumption: bool,
+    /// How long a TLS ≤ 1.2 session stays resumable, seconds (0: until evicted from the cache).
+    #[serde(default)]
+    pub tls12_session_lifetime: u32,
+    /// A client tries to resume, without `extended_master_secret`, a session that used it
+    /// (RFC 7627 §5.3). `continue`: perform a full handshake instead.
+    #[serde(default = "continue_")]
+    pub ems_mismatch: Reaction,
 }
 
 impl Default for SessionRules {
@@ -408,6 +508,11 @@ impl Default for SessionRules {
             tls13_ticket_lifetime: 0,
             tls13_ticket_nonce_len: 0,
             ticket_len: default_ticket_len(),
+            tls12_session_id_resumption: false,
+            tls12_ticket_resumption: false,
+            tls12_renew_ticket_on_resumption: false,
+            tls12_session_lifetime: 0,
+            ems_mismatch: Reaction::Continue,
         }
     }
 }
@@ -528,10 +633,13 @@ impl Default for DowngradeRules {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostHandshakeRules {
-    /// Client-initiated renegotiation (a ClientHello after the handshake, TLS ≤ 1.2).
-    /// `continue` ignores the message. Renegotiation itself is never performed.
+    /// Reaction to a client-initiated renegotiation (a ClientHello after the handshake, TLS ≤
+    /// 1.2) that `client_renegotiation` refuses. `continue` ignores the message.
     #[serde(default = "no_renegotiation")]
     pub renegotiation: Reaction,
+    /// Which client-initiated renegotiations are performed.
+    #[serde(default)]
+    pub client_renegotiation: RenegotiationPolicy,
     /// Heartbeat requests (content type 24).
     #[serde(default)]
     pub heartbeat: HeartbeatRule,
@@ -544,6 +652,7 @@ impl Default for PostHandshakeRules {
     fn default() -> Self {
         Self {
             renegotiation: no_renegotiation(),
+            client_renegotiation: RenegotiationPolicy::default(),
             heartbeat: HeartbeatRule::default(),
             reply_close_notify: true,
         }
@@ -556,6 +665,21 @@ fn no_renegotiation() -> Reaction {
         description: AlertDescription(100),
         linger_ms: 0,
     }
+}
+
+/// Which client-initiated renegotiations (TLS ≤ 1.2) the server performs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenegotiationPolicy {
+    /// Never: apply `post_handshake.renegotiation`.
+    #[default]
+    Refuse,
+    /// Only RFC 5746 secure renegotiation (the first handshake negotiated
+    /// `renegotiation_info` and the new ClientHello carries the right binding).
+    Secure,
+    /// Secure renegotiation, and legacy renegotiation with clients that never sent
+    /// `renegotiation_info` (old stacks).
+    Any,
 }
 
 /// Handling of heartbeat requests.
@@ -673,6 +797,10 @@ pub struct Reactions {
     /// The handshake did not complete within `limits.handshake_timeout_ms`.
     #[serde(default = "r_close")]
     pub timeout: Reaction,
+    /// A renegotiation ClientHello whose RFC 5746 `renegotiation_info` is missing, wrong, or
+    /// present when the first handshake did not negotiate it, or that carries the SCSV.
+    #[serde(default = "r_handshake_failure")]
+    pub renegotiation_info_mismatch: Reaction,
 }
 
 impl Default for Reactions {
@@ -696,6 +824,7 @@ impl Default for Reactions {
             bad_finished: r_decrypt_error(),
             unimplemented: r_internal_error(),
             timeout: r_close(),
+            renegotiation_info_mismatch: r_handshake_failure(),
         }
     }
 }
@@ -768,6 +897,10 @@ pub struct Limits {
     /// Upper bound applied to every `hang` and `linger_ms`.
     #[serde(default = "d_max_hang")]
     pub max_hang_ms: u64,
+    /// Client-initiated renegotiations performed on one connection; later ones are refused
+    /// (`post_handshake.renegotiation`).
+    #[serde(default = "d_max_renegotiations")]
+    pub max_renegotiations: u32,
 }
 
 impl Default for Limits {
@@ -782,6 +915,7 @@ impl Default for Limits {
             max_captured_bytes: d_captured(),
             max_early_data: d_early(),
             max_hang_ms: d_max_hang(),
+            max_renegotiations: d_max_renegotiations(),
         }
     }
 }
@@ -809,6 +943,9 @@ fn d_early() -> u32 {
 }
 fn d_max_hang() -> u64 {
     120_000
+}
+fn d_max_renegotiations() -> u32 {
+    16
 }
 
 /// A persona that cannot be served as written.
@@ -884,8 +1021,21 @@ impl TlsPersona {
         for s in &self.cipher_suites {
             match suites::lookup(s.0) {
                 Some(info) if info.min_version == 0x0304 => has13 = true,
+                // A DHE suite without parameters is skipped at selection, like an
+                // unimplemented one.
+                Some(info) if info.kx == suites::Kx::Dhe && self.dhe.is_none() => {
+                    warnings.push(PersonaWarning::UnimplementedCipherSuite { suite: *s });
+                }
                 Some(_) => has12 = true,
                 None => warnings.push(PersonaWarning::UnimplementedCipherSuite { suite: *s }),
+            }
+        }
+        if let Some(dhe) = &self.dhe {
+            if let Err(e) = dhe.params.resolve() {
+                problems.push(format!("dhe.params: {e}"));
+            }
+            if dhe.exponent_bits != 0 && !(160..=8192).contains(&dhe.exponent_bits) {
+                problems.push("dhe.exponent_bits must be 0 or within 160..=8192".to_owned());
             }
         }
         if tls13 && !has13 {
@@ -904,11 +1054,17 @@ impl TlsPersona {
                 warnings.push(PersonaWarning::UnimplementedSignatureScheme { scheme: *s });
             }
         }
-        let lists: [(&str, &[ExtensionRule]); 4] = [
+        let resumption_list: &[ExtensionRule] = self
+            .server_hello
+            .tls12_resumption_extensions
+            .as_deref()
+            .unwrap_or(&[]);
+        let lists: [(&str, &[ExtensionRule]); 5] = [
             (
                 "server_hello.tls12_extensions",
                 &self.server_hello.tls12_extensions,
             ),
+            ("server_hello.tls12_resumption_extensions", resumption_list),
             (
                 "server_hello.tls13_extensions",
                 &self.server_hello.tls13_extensions,
@@ -1042,6 +1198,7 @@ impl TlsPersona {
             signature_schemes: Vec::new(),
             signature_preference: Preference::Server,
             tls12_missing_signature_algorithms: MissingSignatureAlgorithms::default(),
+            dhe: None,
             server_hello: ServerHelloRules::default(),
             encrypted_extensions: Vec::new(),
             hello_retry: HelloRetryRules::default(),

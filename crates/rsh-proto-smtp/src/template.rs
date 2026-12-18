@@ -20,6 +20,11 @@
 //! | `{chunk_size}` | size of the current BDAT chunk |
 //! | `{mechanism}` | SASL mechanism of the current AUTH command |
 //! | `{challenge}` | base64 server challenge or token in a 334 prompt |
+//! | `{param}` | the MAIL/RCPT parameter a reply is about, as sent (sanitised) |
+//! | `{address}` | the address looked up by VRFY/EXPN, without brackets (sanitised) |
+//! | `{domain}` | the ETRN domain, without its option character (sanitised) |
+//! | `{ret}`, `{envid}` | DSN `RET` and `ENVID` of the transaction (sanitised) |
+//! | `{notify}`, `{orcpt}` | DSN `NOTIFY` and `ORCPT` of the current RCPT (sanitised) |
 //! | `{rand_hex:N}`, `{rand_HEX:N}` | N random hexadecimal digits, lower or upper case |
 //! | `{rand_alnum:N}`, `{rand_digits:N}` | N random alphanumeric characters or digits |
 //! | `{uuid}`, `{UUID}` | a random version-4 UUID, lower or upper case |
@@ -34,8 +39,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::persona::DateFormat;
 
-/// Longest value substituted for a placeholder fed by attacker input.
-const MAX_ECHO_CHARS: usize = 256;
+/// Default longest value substituted for a placeholder fed by attacker input.
+pub(crate) const MAX_ECHO_CHARS: usize = 256;
 /// Longest random run a placeholder may ask for.
 const MAX_RANDOM_LEN: u8 = 64;
 
@@ -71,6 +76,13 @@ enum Var {
     ChunkSize,
     Mechanism,
     Challenge,
+    Param,
+    Address,
+    Domain,
+    Ret,
+    Envid,
+    Notify,
+    Orcpt,
     RandHex(u8),
     RandHexUpper(u8),
     RandAlnum(u8),
@@ -205,6 +217,13 @@ fn parse_var(name: &str) -> Result<Var, String> {
         "chunk_size" => no_arg(Var::ChunkSize),
         "mechanism" => no_arg(Var::Mechanism),
         "challenge" => no_arg(Var::Challenge),
+        "param" => no_arg(Var::Param),
+        "address" => no_arg(Var::Address),
+        "domain" => no_arg(Var::Domain),
+        "ret" => no_arg(Var::Ret),
+        "envid" => no_arg(Var::Envid),
+        "notify" => no_arg(Var::Notify),
+        "orcpt" => no_arg(Var::Orcpt),
         "uuid" => no_arg(Var::Uuid),
         "UUID" => no_arg(Var::UuidUpper),
         "rand_hex" => Ok(Var::RandHex(len(arg)?)),
@@ -263,6 +282,15 @@ pub(crate) struct RenderContext<'a> {
     pub chunk_size: Option<u64>,
     pub mechanism: Option<&'a str>,
     pub challenge: Option<&'a str>,
+    pub param: Option<&'a str>,
+    pub address: Option<&'a str>,
+    pub domain: Option<&'a str>,
+    pub ret: Option<&'a str>,
+    pub envid: Option<&'a str>,
+    pub notify: Option<&'a str>,
+    pub orcpt: Option<&'a str>,
+    /// Longest echoed value, in characters.
+    pub echo_max: usize,
 }
 
 impl<'a> RenderContext<'a> {
@@ -288,6 +316,14 @@ impl<'a> RenderContext<'a> {
             chunk_size: None,
             mechanism: None,
             challenge: None,
+            param: None,
+            address: None,
+            domain: None,
+            ret: None,
+            envid: None,
+            notify: None,
+            orcpt: None,
+            echo_max: MAX_ECHO_CHARS,
         }
     }
 
@@ -307,12 +343,19 @@ impl<'a> RenderContext<'a> {
             Var::LocalPort => {
                 let _ = write!(out, "{}", self.conn.local.port());
             }
-            Var::Helo => push_sanitised(self.helo, out),
-            Var::Sender => push_sanitised(self.sender, out),
-            Var::Recipient => push_sanitised(self.recipient, out),
-            Var::Command => push_sanitised(self.command, out),
+            Var::Helo => push_sanitised(self.helo, self.echo_max, out),
+            Var::Sender => push_sanitised(self.sender, self.echo_max, out),
+            Var::Recipient => push_sanitised(self.recipient, self.echo_max, out),
+            Var::Command => push_sanitised(self.command, self.echo_max, out),
             Var::QueueId => out.push_str(self.queue_id.unwrap_or("")),
-            Var::Mechanism => push_sanitised(self.mechanism, out),
+            Var::Mechanism => push_sanitised(self.mechanism, self.echo_max, out),
+            Var::Param => push_sanitised(self.param, self.echo_max, out),
+            Var::Address => push_sanitised(self.address, self.echo_max, out),
+            Var::Domain => push_sanitised(self.domain, self.echo_max, out),
+            Var::Ret => push_sanitised(self.ret, self.echo_max, out),
+            Var::Envid => push_sanitised(self.envid, self.echo_max, out),
+            Var::Notify => push_sanitised(self.notify, self.echo_max, out),
+            Var::Orcpt => push_sanitised(self.orcpt, self.echo_max, out),
             Var::Challenge => out.push_str(self.challenge.unwrap_or("")),
             Var::Date => {
                 if let Some(df) = self.date_format {
@@ -355,10 +398,10 @@ impl<'a> RenderContext<'a> {
 }
 
 /// Appends a value that may come from the network: control characters are dropped (so a
-/// reply can never be split) and the length is capped.
-fn push_sanitised(v: Option<&str>, out: &mut String) {
+/// reply can never be split) and the length is capped at `max` characters.
+fn push_sanitised(v: Option<&str>, max: usize, out: &mut String) {
     if let Some(v) = v {
-        out.extend(v.chars().filter(|c| !c.is_control()).take(MAX_ECHO_CHARS));
+        out.extend(v.chars().filter(|c| !c.is_control()).take(max));
     }
 }
 

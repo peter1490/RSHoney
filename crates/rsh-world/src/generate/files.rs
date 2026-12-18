@@ -558,3 +558,180 @@ pub(crate) fn files_by_name(w: &World) -> BTreeMap<String, (TreeId, String)> {
     }
     m
 }
+
+/// Adds the documents a department writes between `from` and `to` to its existing share, at
+/// the rate the share was filled at, and returns the number added. Existing entries are kept
+/// as they are; only the modification times of the folders that receive a file move forward.
+pub(crate) fn add_documents(
+    ctx: &mut Ctx<'_>,
+    from: i64,
+    to: i64,
+    label: &str,
+) -> Result<usize, WorldError> {
+    let w = ctx.w()?;
+    let max_files = usize::try_from(ctx.spec.limits.max_files).unwrap_or(usize::MAX);
+    let mut total: usize = w.content.file_trees.iter().map(|t| t.entries.len()).sum();
+    let docs = &ctx.lang.documents;
+    let target = i64::from(ctx.spec.content.files_per_share);
+    let lo = from + MINUTE;
+    let hi = to - HOUR;
+    if hi <= lo || target == 0 {
+        return Ok(0);
+    }
+    let mut updates: Vec<(usize, Vec<FileEntry>)> = Vec::new();
+    let mut added = 0usize;
+    for (t_index, tree) in w.content.file_trees.iter().enumerate() {
+        if tree.kind != TreeKind::Share {
+            continue;
+        }
+        let Some(dept) = tree
+            .department
+            .as_ref()
+            .and_then(|d| w.departments.iter().find(|x| &x.id == d))
+        else {
+            continue;
+        };
+        let mut rng = ctx.stream(&format!("{label}:share:{}", tree.id));
+        let started = tree
+            .entries
+            .iter()
+            .map(|e| secs(e.created))
+            .min()
+            .unwrap_or(from);
+        let lifetime = (from - started).max(30 * DAY);
+        // Expected count over the window, in thousandths, at the share's historical rate.
+        let expected = i128::from(target) * 1000 * i128::from(hi - lo) / i128::from(lifetime);
+        let expected = i64::try_from(expected.clamp(0, 1_000_000_000)).unwrap_or(0);
+        let mut count = expected / 1000;
+        if rng.chance(u32::try_from(expected % 1000).unwrap_or(0)) {
+            count += 1;
+        }
+        if count == 0 {
+            continue;
+        }
+        let topics: Vec<&crate::packs::TopicDocuments> = dept
+            .topics
+            .iter()
+            .filter_map(|t| docs.topics.get(t))
+            .collect();
+        let members: Vec<&Person> = w
+            .people
+            .iter()
+            .filter(|p| p.department == dept.id)
+            .collect();
+        let mut entries = tree.entries.clone();
+        let mut paths: BTreeSet<String> = entries.iter().map(|e| e.path.clone()).collect();
+        for _ in 0..count {
+            if total >= max_files {
+                return Err(WorldError::Limit(format!(
+                    "files exceed max_files {max_files}"
+                )));
+            }
+            let Some(topic) = rng.pick(&topics) else {
+                break;
+            };
+            let Some(tpl) = rng.pick(&topic.files) else {
+                continue;
+            };
+            let Some((created, modified)) = doc_times(w, &mut rng, lo, hi) else {
+                continue;
+            };
+            let active: Vec<&&Person> = members
+                .iter()
+                .filter(|p| active_at(p, created) && secs(p.account_created) <= created)
+                .collect();
+            let owner = rng.pick(&active).map(|p| **p);
+            let city = owner
+                .and_then(|o| w.sites.iter().find(|s| s.id == o.site))
+                .or_else(|| w.sites.first())
+                .map(|s| s.city.clone())
+                .unwrap_or_default();
+            let slots = name_slots(ctx, w, &mut rng, created, &city, dept);
+            let mut folder = match rng.pick(&topic.folders) {
+                Some(f) => clean_folder(&ctx.render("document_folder", f, &slots, &mut rng)?),
+                None => String::new(),
+            };
+            // A folder whose path is taken by a file elsewhere in the share: the share's root.
+            let mut prefix = String::new();
+            for comp in folder.split('/').filter(|c| !c.is_empty()) {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(comp);
+                if entries
+                    .iter()
+                    .any(|e| e.path == prefix && e.kind != EntryKind::Dir)
+                {
+                    folder.clear();
+                    break;
+                }
+            }
+            let name =
+                clean_component(&ctx.render("document_name", &tpl.name, &slots, &mut rng)?);
+            let mut entry = file_entry(ctx, &mut rng, &tpl.ext, created, modified, owner);
+            // A free path: renamed like a desktop does on collision.
+            let mut k = 1;
+            let path = loop {
+                let file = if k == 1 {
+                    format!("{name}.{}", tpl.ext)
+                } else {
+                    format!("{name} ({k}).{}", tpl.ext)
+                };
+                let path = if folder.is_empty() {
+                    file
+                } else {
+                    format!("{folder}/{file}")
+                };
+                if !paths.contains(&path) {
+                    break path;
+                }
+                k += 1;
+            };
+            // Folders on the way: new ones are created now, existing ones are modified now.
+            let mut prefix = String::new();
+            for comp in folder.split('/').filter(|c| !c.is_empty()) {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(comp);
+                match entries.iter_mut().find(|e| e.path == prefix) {
+                    Some(e) if e.kind == EntryKind::Dir => {
+                        if secs(e.modified) < created {
+                            e.modified = ts(created);
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        paths.insert(prefix.clone());
+                        entries.push(FileEntry {
+                            path: prefix.clone(),
+                            kind: EntryKind::Dir,
+                            size: 0,
+                            mime: None,
+                            created: ts(created),
+                            modified: ts(created),
+                            owner: owner.map(|p| p.id.clone()),
+                            text: None,
+                            origin: None,
+                        });
+                        total += 1;
+                    }
+                }
+            }
+            entry.path = path.clone();
+            paths.insert(path);
+            entries.push(entry);
+            total += 1;
+            added += 1;
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        updates.push((t_index, entries));
+    }
+    let wm = ctx.wm()?;
+    for (i, entries) in updates {
+        if let Some(t) = wm.content.file_trees.get_mut(i) {
+            t.entries = entries;
+        }
+    }
+    Ok(added)
+}

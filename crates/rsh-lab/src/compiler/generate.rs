@@ -4,9 +4,10 @@
 //! names the field and the probe. Nothing is approximated.
 
 use rsh_profile::spec::{
-    AlphabetSpec, Base64Spec, CharsSpec, ClockSpec, CounterSpec, GuidSpec, NumberBaseSpec,
-    NumberFormatSpec, RandomSpec, TimeFormatSpec, TimeSourceSpec, TimeUnitSpec, UnixTimeSpec,
-    UptimeSpec, ValueScope, VariableSpec,
+    AlphabetSpec, Base64Spec, BytesEncodingSpec, CharsRangeSpec, CharsSpec, ClockSpec, CounterSpec,
+    GuidSpec, IntegerSpec, NumberBaseSpec, NumberFormatSpec, OneOfSpec, RandomBytesSpec,
+    RandomSpec, TimeFormatSpec, TimeSourceSpec, TimeUnitSpec, UnixTimeSpec, UptimeSpec, ValueScope,
+    VariableSpec,
 };
 use rsh_profile::{TemplateSource, escape_template};
 
@@ -93,6 +94,129 @@ impl Namer {
     }
 }
 
+/// Marker of a compile error that a runtime form rsh-profile does not offer yet would lift:
+/// `<message> [needs runtime form: <form>]`. The compile report aggregates them
+/// ([`runtime_need`]).
+pub const NEEDS_MARKER: &str = " [needs runtime form: ";
+
+/// `message`, marked as needing the runtime form `form`.
+pub fn needs(form: &str, message: impl std::fmt::Display) -> String {
+    format!("{message}{NEEDS_MARKER}{form}]")
+}
+
+/// The runtime form a compile error message names as missing, if any.
+pub fn runtime_need(message: &str) -> Option<&str> {
+    let at = message.rfind(NEEDS_MARKER)?;
+    message
+        .get(at + NEEDS_MARKER.len()..)?
+        .strip_suffix(']')
+        .filter(|f| !f.is_empty())
+}
+
+/// Smallest one-sided p-value of seeing at most `k` successes in `n` Bernoulli(`p`) trials.
+fn binomial_cdf(k: usize, n: usize, p: f64) -> f64 {
+    if !(0.0..=1.0).contains(&p) || k >= n {
+        return 1.0;
+    }
+    let (lp, lq) = (p.ln(), (1.0 - p).ln());
+    let mut ln_choose = 0.0f64;
+    let mut total = 0.0f64;
+    for i in 0..=k {
+        if i > 0 {
+            ln_choose += ((n - i + 1) as f64).ln() - (i as f64).ln();
+        }
+        let term = ln_choose + (i as f64) * lp + ((n - i) as f64) * lq;
+        if term.is_finite() {
+            total += term.exp();
+        } else if p == 0.0 && i == 0 {
+            total += 1.0;
+        }
+    }
+    total.min(1.0)
+}
+
+/// Level below which the integer model of a variable-length number is refused.
+const INTEGER_MODEL_ALPHA: f64 = 1e-3;
+
+/// A uniformly drawn integer written without leading zeros, as a model of observed values of
+/// varying length in `digits`, `hex-lower` or `hex-upper`: the range is `[base^(len_min-1),
+/// hi]`, `hi` the smaller of `base^len_max - 1` and `2^k - 1` (`k` the bit length of the largest
+/// value) that holds every value. Refused when a value has a leading zero, a value does not fit
+/// an `i64`, or the values hold fewer of the longest length than the model draws (binomial, one
+/// sided, at [`INTEGER_MODEL_ALPHA`]).
+pub fn integer_model(alphabet: Alphabet, values: &[&[u8]]) -> Result<IntegerSpec, String> {
+    let (radix, base, upper) = match alphabet {
+        Alphabet::Digits => (10u32, NumberBaseSpec::Decimal, false),
+        Alphabet::HexLower => (16, NumberBaseSpec::Hex, false),
+        Alphabet::HexUpper => (16, NumberBaseSpec::Hex, true),
+        other => {
+            return Err(format!(
+                "values of varying length in alphabet {other:?} are not integers"
+            ));
+        }
+    };
+    let mut nums: Vec<i128> = Vec::new();
+    let (mut lmin, mut lmax) = (usize::MAX, 0usize);
+    for v in values {
+        if v.len() > 1 && v.first() == Some(&b'0') {
+            return Err(
+                "a value has a leading zero: not an integer written without padding".into(),
+            );
+        }
+        let t = std::str::from_utf8(v).map_err(|_| "value is not text".to_owned())?;
+        let n = i64::from_str_radix(t, radix)
+            .map_err(|_| format!("value {t:?} is not a base-{radix} integer within 64 bits"))?;
+        nums.push(i128::from(n));
+        lmin = lmin.min(v.len());
+        lmax = lmax.max(v.len());
+    }
+    let (Some(&max_v), true) = (nums.iter().max(), lmin <= lmax) else {
+        return Err("no value".into());
+    };
+    let r = i128::from(radix);
+    let pow = |e: usize| -> Option<i128> {
+        let mut x: i128 = 1;
+        for _ in 0..e {
+            x = x.checked_mul(r)?;
+        }
+        Some(x)
+    };
+    let lo = if lmin <= 1 {
+        0
+    } else {
+        pow(lmin - 1).ok_or("range overflow")?
+    };
+    let by_len = pow(lmax).ok_or("range overflow")? - 1;
+    let bits = 128 - max_v.max(1).leading_zeros();
+    let by_bits = (1i128 << bits) - 1;
+    let hi = by_len.min(by_bits).min(i128::from(i64::MAX));
+    if hi < max_v || hi < lo {
+        return Err("no integer range holds every value".into());
+    }
+    // Share of longest-length values the model draws, against the share observed.
+    let long_from = pow(lmax - 1).ok_or("range overflow")?.max(lo);
+    let span = (hi - lo + 1) as f64;
+    let p_long = ((hi - long_from + 1) as f64 / span).clamp(0.0, 1.0);
+    let n = values.len();
+    let k = values.iter().filter(|v| v.len() == lmax).count();
+    let p = binomial_cdf(k, n, p_long);
+    if p < INTEGER_MODEL_ALPHA {
+        return Err(format!(
+            "{k} of {n} values have the longest length where a uniform integer in [{lo}, {hi}] draws {:.0} % of them (p = {p:.1e}): the lengths are not those of an integer",
+            p_long * 100.0
+        ));
+    }
+    Ok(IntegerSpec {
+        min: i64::try_from(lo).map_err(|_| "range overflow")?,
+        max: i64::try_from(hi).map_err(|_| "range overflow")?,
+        number: NumberFormatSpec {
+            base,
+            upper,
+            width: 0,
+        },
+    })
+}
+
 /// Template filters equivalent to a lab transform (none for first-label transforms).
 pub fn filters(t: Transform) -> Option<&'static str> {
     match t {
@@ -141,9 +265,31 @@ pub fn alphabet_spec(a: Alphabet, values: &[&[u8]]) -> Result<AlphabetSpec, Stri
         ),
         Alphabet::Printable => custom(0x20u8..=0x7e),
         Alphabet::Bytes => {
-            return Err("random binary bytes: no runtime generator draws arbitrary bytes".into());
+            return Err(needs(
+                "random bytes",
+                "random binary bytes: no runtime generator draws arbitrary bytes",
+            ));
         }
     })
+}
+
+/// The values as a contiguous range of decimal integers written without leading zeros, every
+/// integer of the range observed (at least two).
+pub fn contiguous_integers(values: &[&[u8]]) -> Option<(i64, i64)> {
+    let mut nums = std::collections::BTreeSet::new();
+    for v in values {
+        if v.is_empty() || (v.len() > 1 && v.first() == Some(&b'0')) {
+            return None;
+        }
+        let n: i64 = std::str::from_utf8(v).ok()?.parse().ok()?;
+        if n < 0 || !v.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        nums.insert(n);
+    }
+    let (&min, &max) = (nums.first()?, nums.last()?);
+    let span = max.checked_sub(min)?.checked_add(1)?;
+    (nums.len() >= 2 && usize::try_from(span).ok()? == nums.len()).then_some((min, max))
 }
 
 fn var(spec: VariableSpec) -> VariableSpec {
@@ -165,6 +311,11 @@ fn expr_var(
         note,
     }
 }
+
+/// Longest random value and longest `one_of` value the runtime generates (rsh-profile).
+const MAX_RANDOM_LENGTH: usize = 4096;
+/// Most values of a `one_of` choice (rsh-profile).
+const MAX_ONE_OF: usize = 4096;
 
 fn random_chars(length: usize, alphabet: AlphabetSpec) -> VariableSpec {
     VariableSpec {
@@ -495,9 +646,79 @@ pub async fn generate(input: &GenInput<'_>, namer: &mut Namer) -> Result<Generat
                 ));
             }
             if len_min != len_max {
-                return Err(format!(
-                    "random value of varying length {len_min}..{len_max}: no runtime generator draws variable-length values"
-                ));
+                let mut values = examples.clone();
+                values.push(input.exemplar_value);
+                return match integer_model(*alphabet, &values) {
+                    Ok(spec) => {
+                        let note = format!(
+                            "random integer in [{}, {}] ({:?}), lengths {len_min}..{len_max}",
+                            spec.min, spec.max, spec.number.base
+                        );
+                        Ok(expr_var(
+                            namer,
+                            VariableSpec {
+                                random: Some(RandomSpec::Integer(spec)),
+                                ..VariableSpec::default()
+                            },
+                            "",
+                            note,
+                            Vec::new(),
+                        ))
+                    }
+                    Err(why) => {
+                        // Characters (or bytes) of the observed alphabet, their number in the
+                        // observed length range (uniform: the length distribution is not
+                        // modelled).
+                        if *len_max > MAX_RANDOM_LENGTH {
+                            return Err(format!(
+                                "random value of varying length {len_min}..{len_max} ({why}): runtime lengths are at most {MAX_RANDOM_LENGTH}"
+                            ));
+                        }
+                        if !fixed.is_empty() {
+                            return Err(needs(
+                                "random characters with a length range",
+                                format!(
+                                    "random value of varying length {len_min}..{len_max} with {} fixed characters ({why}): no runtime form places fixed characters in a value of varying length",
+                                    fixed.len()
+                                ),
+                            ));
+                        }
+                        let vals: Vec<&[u8]> = values.iter().map(|v| v.as_ref()).collect();
+                        let (random, note) = if *alphabet == Alphabet::Bytes {
+                            (
+                                RandomSpec::Bytes(RandomBytesSpec {
+                                    min_length: *len_min,
+                                    max_length: *len_max,
+                                    encoding: BytesEncodingSpec::Raw,
+                                }),
+                                format!("random bytes, lengths {len_min}..{len_max} (uniform)"),
+                            )
+                        } else {
+                            let alpha = alphabet_spec(*alphabet, &vals)?;
+                            let note = format!(
+                                "random chars {alpha:?}, lengths {len_min}..{len_max} (uniform)"
+                            );
+                            (
+                                RandomSpec::CharsRange(CharsRangeSpec {
+                                    min_length: *len_min,
+                                    max_length: *len_max,
+                                    alphabet: alpha,
+                                }),
+                                note,
+                            )
+                        };
+                        Ok(expr_var(
+                            namer,
+                            VariableSpec {
+                                random: Some(random),
+                                ..VariableSpec::default()
+                            },
+                            "",
+                            note,
+                            Vec::new(),
+                        ))
+                    }
+                };
             }
             let len = *len_min;
             if len == 0 || len > 4096 {
@@ -535,6 +756,22 @@ pub async fn generate(input: &GenInput<'_>, namer: &mut Namer) -> Result<Generat
                     },
                     "",
                     format!("random base64 of {bytes} bytes"),
+                    Vec::new(),
+                ));
+            }
+            if *alphabet == Alphabet::Bytes && fixed.is_empty() {
+                return Ok(expr_var(
+                    namer,
+                    VariableSpec {
+                        random: Some(RandomSpec::Bytes(RandomBytesSpec {
+                            min_length: len,
+                            max_length: len,
+                            encoding: BytesEncodingSpec::Raw,
+                        })),
+                        ..VariableSpec::default()
+                    },
+                    "",
+                    format!("random {len} bytes"),
                     Vec::new(),
                 ));
             }
@@ -593,10 +830,57 @@ pub async fn generate(input: &GenInput<'_>, namer: &mut Namer) -> Result<Generat
                 note: format!("random {len} chars {alpha:?} with {} fixed", fixed.len()),
             })
         }
-        FieldClass::Enumerated { values } => Err(format!(
-            "one of {} enumerated values: no runtime generator chooses among fixed values",
-            values.len()
-        )),
+        FieldClass::Enumerated { values } => {
+            let vals: Vec<&[u8]> = values.iter().map(|v| v.as_bytes()).collect();
+            match contiguous_integers(&vals) {
+                Some((min, max)) => Ok(expr_var(
+                    namer,
+                    VariableSpec {
+                        random: Some(RandomSpec::Integer(IntegerSpec {
+                            min,
+                            max,
+                            number: NumberFormatSpec::default(),
+                        })),
+                        ..VariableSpec::default()
+                    },
+                    "",
+                    format!("random integer in [{min}, {max}] (every value observed)"),
+                    Vec::new(),
+                )),
+                None => {
+                    if values.is_empty()
+                        || values.len() > MAX_ONE_OF
+                        || values
+                            .iter()
+                            .any(|v| v.as_bytes().len() > MAX_RANDOM_LENGTH)
+                    {
+                        return Err(format!(
+                            "one of {} enumerated values: the runtime chooses among 1..{MAX_ONE_OF} values of at most {MAX_RANDOM_LENGTH} bytes",
+                            values.len()
+                        ));
+                    }
+                    Ok(expr_var(
+                        namer,
+                        VariableSpec {
+                            random: Some(RandomSpec::OneOf(OneOfSpec {
+                                values: values
+                                    .iter()
+                                    .map(|v| rsh_profile::ByteLit(v.as_bytes().to_vec()))
+                                    .collect(),
+                                weights: Vec::new(),
+                            })),
+                            ..VariableSpec::default()
+                        },
+                        "",
+                        format!(
+                            "one of {} observed values (uniform: frequencies not modelled)",
+                            values.len()
+                        ),
+                        Vec::new(),
+                    ))
+                }
+            }
+        }
         FieldClass::Persona {
             fact, transform, ..
         } => {

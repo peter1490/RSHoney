@@ -30,7 +30,8 @@ use crate::contract::{ModuleInfo, ModuleStatus, Op};
 use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::{CaseItemId, EvidenceExportId, NoteId, TokenTripId};
-use crate::list::{ListSpec, NoParams};
+use crate::list::eval::select;
+use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
 use crate::modules::detection::alerts::Alert;
 use crate::modules::sessions::model::SessionStore;
 use crate::modules::shared::repo_source;
@@ -379,6 +380,25 @@ pub fn register(r: &mut Registrar) {
         .body_example(json!({"reason": "Requested by legal for the police complaint."}))
         .ok::<EvidenceExportView>(202, "The export job."),
         export_evidence,
+    );
+    r.add(
+        Op::get(
+            "/api/v1/cases/{id}/evidence-exports",
+            "listCaseEvidenceExports",
+            DOWNLOAD,
+        )
+        .summary("List a case's evidence exports")
+        .describe(
+            "Every export of the case, newest first by default: who asked, why, whether the \
+             documents were scrubbed and the case revision exported. The manifests stay behind \
+             `getCaseEvidenceExport`, an audited read.",
+        )
+        .path_param::<CaseId>("id", id)
+        .list::<EvidenceExport, NoParams>(ListSpec {
+            fields: export_fields,
+            default_sort: "-requested_at",
+        }),
+        list_exports,
     );
     r.add(
         Op::get(
@@ -895,6 +915,46 @@ async fn export_evidence(
         .map_err(port_down)?;
     let view = EvidenceExportView { export, status };
     Ok((StatusCode::ACCEPTED, axum::Json(view)).into_response())
+}
+
+/// Most exports scanned to list a case's.
+const MAX_EXPORT_SCAN: usize = 100_000;
+
+async fn list_exports(
+    ctx: Ctx,
+    ApiPath(id): ApiPath<CaseId>,
+    ListReq(req): ListReq,
+) -> Result<Response, ApiError> {
+    load(&ctx, id).await?;
+    let repo = exports(&ctx)?;
+    let source: Arc<dyn crate::list::export::ListSource<EvidenceExport>> = Arc::new(
+        move |q: ListQuery| -> BoxFuture<'static, Result<PageOut<EvidenceExport>, ApiError>> {
+            let repo = repo.clone();
+            Box::pin(async move {
+                let mut rows: Vec<(String, Value, EvidenceExport)> = Vec::new();
+                for (key, v) in repo.scan(MAX_EXPORT_SCAN).await? {
+                    if v.value.case_id != id {
+                        continue;
+                    }
+                    let j = serde_json::to_value(&v.value).map_err(|_| ApiError::internal())?;
+                    rows.push((key, j, v.value));
+                }
+                let sel = select(rows.iter().map(|(k, j, _)| (k.as_str(), j)), &q);
+                let index: std::collections::HashMap<&str, &EvidenceExport> =
+                    rows.iter().map(|(k, _, e)| (k.as_str(), e)).collect();
+                Ok(PageOut {
+                    items: sel
+                        .ids
+                        .iter()
+                        .filter_map(|k| index.get(k.as_str()).map(|e| (*e).clone()))
+                        .collect(),
+                    next: sel.next,
+                    total: Some(sel.total),
+                })
+            })
+        },
+    );
+    ctx.list(req, source).await
 }
 
 async fn get_export(

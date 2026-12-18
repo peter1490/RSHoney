@@ -1,8 +1,9 @@
 //! # rsh-mcp
 //!
 //! A Model Context Protocol server exposing **read-only** RSHoney decoy intelligence to a SOC's
-//! AI assistants (docs/05 §5). It is a client of the REST API and nothing else: four tools, each
-//! mapped to one `GET` operation of the API's `assist` module.
+//! AI assistants (docs/05 §5). It is a client of the REST API and nothing else: each tool maps
+//! to one `GET` operation. The four `assist` tools are offered by default; the other five are
+//! offered only when the operator enables them (`tools.enabled`).
 //!
 //! | Tool | API operation |
 //! |---|---|
@@ -10,6 +11,11 @@
 //! | `lookup_address` | `GET /api/v1/assist/addresses/{ip}` (`assistLookupAddress`) |
 //! | `exploit_activity` | `GET /api/v1/assist/exploits/{vuln}` (`assistExploitActivity`) |
 //! | `get_actor` | `GET /api/v1/assist/actors/{id}` (`assistGetActor`) |
+//! | `session_custody` (opt-in) | `GET /api/v1/sessions/{id}/custody` (`getSessionCustody`) |
+//! | `session_lab_evidence` (opt-in) | `GET /api/v1/sessions/{id}/lab` (`getSessionLabEvidence`) |
+//! | `hunt_query` (opt-in) | `GET /api/v1/hunt-queries` (`buildHuntQuery`) |
+//! | `share_destinations` (opt-in) | `GET /api/v1/share-destinations` (`listShareDestinations`) |
+//! | `cluster_operation` (opt-in) | `GET /api/v1/cluster-operations/{id}` (`getClusterOperation`) |
 //!
 //! Most strings the API returns were chosen by attackers. Results are therefore structured:
 //! attacker-controlled values are [`sanitize::Untrusted`] objects (escaped, defanged, truncated
@@ -34,22 +40,27 @@
 pub mod client;
 pub mod config;
 pub mod error;
+pub mod evidence;
+pub mod http;
 pub mod ids;
 pub mod limiter;
 pub mod links;
 pub mod output;
 pub mod sanitize;
+pub mod schema;
 pub mod secret;
 pub mod server;
 pub mod time_range;
 pub mod tools;
 pub mod wire;
 
-pub use client::{ApiClient, AssistRequest, SearchParams};
+pub use client::{ApiClient, AssistRequest, HuntParams, HuntSubject, SearchParams};
 pub use config::{
-    Config, ConfigError, DecoyIds, EnvSource, KeySource, ProcessEnv, Settings, ToolName,
+    Config, ConfigError, DecoyIds, EnvSource, HttpSettings, KeySource, ProcessEnv, Settings,
+    ToolName,
 };
 pub use error::{ErrorSource, LocalCode, ToolError, ToolErrorBody};
-pub use secret::{ApiKey, KeyError};
+pub use http::{HttpOptions, serve_http, serve_http_on};
+pub use secret::{ApiKey, HttpToken, KeyError, ProxyCredentials};
 pub use server::{INSTRUCTIONS, McpServer, ServeError, serve_io, serve_stdio};
 pub use tools::Tools;

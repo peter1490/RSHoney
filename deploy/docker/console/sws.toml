@@ -1,6 +1,14 @@
 # static-web-server configuration for the RSHoney admin console image.
 # Rendered at build time: @CSP_CONNECT_SRC@ is replaced by the
 # CSP_CONNECT_SRC build argument (origins the console may call: API, OIDC).
+#
+# Silent token renewal loads the identity provider's authorize endpoint in a
+# hidden frame, which comes back to /oidc-callback.html on this origin. So
+# `frame-src` allows this origin and the same deployment-time origins
+# (@CSP_CONNECT_SRC@, which names the provider), and /oidc-callback.html alone
+# may be framed by this origin (`frame-ancestors 'self'`, X-Frame-Options
+# SAMEORIGIN); every other page stays unframeable. The provider's origin is
+# never written here: it comes from the build argument.
 
 [general]
 host = "::"
@@ -38,7 +46,10 @@ grace-period = 5
 [[advanced.headers]]
 source = "**"
 [advanced.headers.headers]
-Content-Security-Policy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src @CSP_CONNECT_SRC@; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+# One placeholder per line: the build substitutes the first one of each line.
+Content-Security-Policy = """default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src @CSP_CONNECT_SRC@; \
+  frame-src 'self' @CSP_CONNECT_SRC@; \
+  manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"""
 Strict-Transport-Security = "max-age=63072000; includeSubDomains"
 X-Content-Type-Options = "nosniff"
 X-Frame-Options = "DENY"
@@ -55,3 +66,11 @@ Cache-Control = "no-cache"
 source = "/assets/**"
 [advanced.headers.headers]
 Cache-Control = "public, max-age=31536000, immutable"
+
+# The silent-renewal callback is framed by the console itself (later entries
+# override the headers of earlier matching ones).
+[[advanced.headers]]
+source = "/oidc-callback.html"
+[advanced.headers.headers]
+Content-Security-Policy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src @CSP_CONNECT_SRC@; frame-src 'none'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'; object-src 'none'"
+X-Frame-Options = "SAMEORIGIN"

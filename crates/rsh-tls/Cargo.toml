@@ -32,6 +32,9 @@ p256 = { version = "0.14", features = ["ecdh", "ecdsa", "pkcs8"] }
 p384 = { version = "0.14", features = ["ecdh", "ecdsa", "pkcs8"] }
 rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15", "hazmat"] }
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
+# Finite-field DH (DHE suites, RFC 7919 groups) and the ML-KEM half of the hybrid groups.
+crypto-bigint = { version = "0.7", features = ["alloc"] }
+ml-kem = "0.3"
 rand_core = "0.10"
 subtle = "2.6"
 

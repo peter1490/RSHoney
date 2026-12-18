@@ -124,6 +124,15 @@ pub struct NatsConfig {
     /// Keep retrying when the server is unreachable at start-up instead of failing.
     #[serde(default)]
     pub retry_on_initial_connect: bool,
+    /// JetStream domain (leaf-node deployments): the JetStream API is reached at
+    /// `$JS.<domain>.API`. Exclusive with `jetstream_api_prefix`.
+    #[serde(default)]
+    pub jetstream_domain: Option<String>,
+    /// JetStream API prefix, for a JetStream imported from another account (instead of
+    /// `$JS.API`). Key-value writes then go through the prefix too. Exclusive with
+    /// `jetstream_domain`.
+    #[serde(default)]
+    pub jetstream_api_prefix: Option<String>,
 }
 
 fn default_connect_timeout() -> u64 {
@@ -146,7 +155,53 @@ impl NatsConfig {
             connect_timeout_ms: default_connect_timeout(),
             request_timeout_ms: default_request_timeout(),
             retry_on_initial_connect: false,
+            jetstream_domain: None,
+            jetstream_api_prefix: None,
         }
+    }
+
+    /// The JetStream API prefix this configuration selects: `None` for the default
+    /// `$JS.API`, else `$JS.<domain>.API` or the configured prefix.
+    pub fn jetstream_prefix(&self) -> Result<Option<String>, BusError> {
+        match (&self.jetstream_domain, &self.jetstream_api_prefix) {
+            (Some(_), Some(_)) => Err(BusError::InvalidConfig(
+                "jetstream_domain and jetstream_api_prefix are exclusive".into(),
+            )),
+            (Some(d), None) => {
+                let d = d.trim();
+                let valid = !d.is_empty()
+                    && d.len() <= 64
+                    && d.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                if !valid {
+                    return Err(BusError::InvalidConfig(format!(
+                        "jetstream_domain {d:?}: expected [A-Za-z0-9_-]{{1,64}}"
+                    )));
+                }
+                Ok(Some(format!("$JS.{d}.API")))
+            }
+            (None, Some(p)) => {
+                let p = p.trim().trim_end_matches('.');
+                crate::subject::validate_subject(p).map_err(|_| {
+                    BusError::InvalidConfig(format!("jetstream_api_prefix {p:?} is not a subject"))
+                })?;
+                Ok(Some(p.to_owned()))
+            }
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// The JetStream context of `client` for this configuration (API prefix or domain,
+    /// request timeout).
+    pub fn jetstream_context(
+        &self,
+        client: async_nats::Client,
+    ) -> Result<async_nats::jetstream::Context, BusError> {
+        Ok(super::build_context(
+            client,
+            self.request_timeout(),
+            self.jetstream_prefix()?.as_deref(),
+        ))
     }
 
     /// The request timeout as a duration.
@@ -159,6 +214,7 @@ impl NatsConfig {
         if self.servers.is_empty() {
             return Err(BusError::InvalidConfig("no NATS server".into()));
         }
+        self.jetstream_prefix()?;
         let mut opts = async_nats::ConnectOptions::new()
             .connection_timeout(Duration::from_millis(self.connect_timeout_ms.max(1)))
             .request_timeout(Some(self.request_timeout()));

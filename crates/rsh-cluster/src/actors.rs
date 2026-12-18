@@ -83,12 +83,21 @@ pub struct ActorRecord {
     pub notes: Vec<Note>,
     /// Automatic growth stopped at the review limit.
     pub review_required: bool,
+    /// Revision: raised by every change of membership, status, name, notes or review flag
+    /// (for optimistic concurrency, see [`crate::Clusterer::apply_expecting`]).
+    #[serde(default)]
+    pub revision: u64,
 }
 
 impl ActorRecord {
     /// Whether the actor is current.
     pub fn is_live(&self) -> bool {
         matches!(self.status, ActorStatus::Live)
+    }
+
+    /// Raises the revision.
+    pub(crate) fn touch(&mut self) {
+        self.revision = self.revision.saturating_add(1);
     }
 }
 
@@ -124,6 +133,15 @@ pub enum LineageKind {
         /// The actor.
         actor: ActorId,
     },
+    /// An actor lost sources to expiry (retention); retired when none was left.
+    Expired {
+        /// The actor.
+        actor: ActorId,
+        /// Sources forgotten.
+        sources: usize,
+        /// The actor no longer exists.
+        retired: bool,
+    },
 }
 
 /// A lineage record.
@@ -155,6 +173,7 @@ impl LineageRecord {
                 parent, children, ..
             } => parent == actor || children.contains(actor),
             LineageKind::Revived { actor: a } => a == actor,
+            LineageKind::Expired { actor: a, .. } => a == actor,
         }
     }
 }
@@ -251,6 +270,7 @@ impl Actors {
         }
         rec.status = status;
         rec.updated_at = at;
+        rec.touch();
         self.retired_index.insert(digest, id.clone());
         self.retired_order.push_back(id.clone());
         while self.retired_order.len() > max_retired {
@@ -262,6 +282,70 @@ impl Actors {
                 self.retired_index.retain(|_, v| v != &old);
             }
         }
+    }
+
+    /// Forgets `sources` (retention): each leaves its actor, and an actor left with no
+    /// source is retired as expired. Returns, per affected actor, the sources it lost and
+    /// whether it was retired, plus the changes. The actors' remaining members must be
+    /// re-clustered by the caller (a forgotten source may have bridged them).
+    pub fn forget(
+        &mut self,
+        sources: &BTreeSet<SourceId>,
+        at: Timestamp,
+        max_retired: usize,
+        max_lineage: usize,
+        listed: usize,
+    ) -> (Vec<(ActorId, Vec<SourceId>, bool)>, Vec<Change>) {
+        let mut lost: BTreeMap<ActorId, Vec<SourceId>> = BTreeMap::new();
+        for s in sources {
+            if let Some(a) = self.of_source.get(s) {
+                lost.entry(a.clone()).or_default().push(s.clone());
+            }
+        }
+        let mut out = Vec::new();
+        let mut changes = Vec::new();
+        for (actor, gone) in lost {
+            let Some(rec) = self.records.get(&actor) else {
+                continue;
+            };
+            let retired = gone.len() >= rec.members.len();
+            let cause = Cause::Expiry {
+                sources: gone.iter().take(listed).cloned().collect(),
+                total: gone.len(),
+            };
+            if retired {
+                // Retire with the final membership intact, so that its digest is the one a
+                // returning source set would match.
+                self.retire(&actor, ActorStatus::Expired { at }, at, max_retired);
+            } else if let Some(rec) = self.records.get_mut(&actor) {
+                for s in &gone {
+                    rec.members.remove(s);
+                }
+                rec.updated_at = at;
+                rec.touch();
+            }
+            for s in &gone {
+                self.of_source.remove(s);
+            }
+            self.push_lineage(
+                at,
+                &cause,
+                LineageKind::Expired {
+                    actor: actor.clone(),
+                    sources: gone.len(),
+                    retired,
+                },
+                max_lineage,
+            );
+            changes.push(Change::ActorSplit {
+                parent: actor.clone(),
+                children: Vec::new(),
+                parent_retired: retired,
+                cause,
+            });
+            out.push((actor, gone, retired));
+        }
+        (out, changes)
     }
 
     /// Applies a new partition of a region (all current members of every actor touching
@@ -485,6 +569,7 @@ impl Actors {
                         name: None,
                         notes: Vec::new(),
                         review_required: false,
+                        revision: 0,
                     },
                 );
             }
@@ -493,16 +578,25 @@ impl Actors {
                 self.retired_order.retain(|v| v != id);
             }
             if let Some(rec) = self.records.get_mut(id) {
+                let mut changed = created.contains_key(id) || revived.contains(id);
                 if revived.contains(id) {
                     rec.status = ActorStatus::Live;
                     rec.merged_into = None;
                 }
                 if rec.members != members {
                     rec.updated_at = p.at;
+                    changed = true;
                 }
                 rec.members = members;
                 if let Some(abs) = merges.get(id) {
                     rec.absorbed.extend(abs.iter().cloned());
+                    changed = true;
+                }
+                if b.review && !rec.review_required {
+                    changed = true;
+                }
+                if changed {
+                    rec.touch();
                 }
                 if b.review && !rec.review_required {
                     rec.review_required = true;

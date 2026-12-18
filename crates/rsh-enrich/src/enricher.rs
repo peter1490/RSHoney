@@ -27,6 +27,8 @@ use crate::provider::{
     ProviderHealth, ProviderPolicy, SkipReason,
 };
 use crate::rdns::{NameRule, NameRuleSet, RdnsConfig, Resolver, sanitize_dns_name};
+use crate::refresh::{ListFetcher, ListRefresher, RefreshOutcome, RefreshReport, RefreshState};
+use crate::retry::{RetryConfig, RetryQueue, RetryStats};
 use crate::timeutil;
 
 /// Errors raised while building an [`Enricher`].
@@ -149,6 +151,9 @@ pub struct EnrichConfig {
     pub cache: CacheConfig,
     #[serde(default)]
     pub privacy: PrivacyConfig,
+    /// Retry queue for provider requests skipped by a rate limit or a quota.
+    #[serde(default)]
+    pub provider_retry: RetryConfig,
 }
 
 impl Default for EnrichConfig {
@@ -163,6 +168,7 @@ impl Default for EnrichConfig {
             providers: ProvidersConfig::default(),
             cache: CacheConfig::default(),
             privacy: PrivacyConfig::default(),
+            provider_retry: RetryConfig::default(),
         }
     }
 }
@@ -217,6 +223,8 @@ struct Inner {
     store: Option<Arc<dyn CacheStore>>,
     provider_inflight: Arc<Coalescer<ProviderKey, Arc<ProviderRun>>>,
     rdns_inflight: Arc<Coalescer<RdnsKey, Arc<ReverseDns>>>,
+    retry: parking_lot::Mutex<RetryQueue>,
+    refresher: ListRefresher,
 }
 
 /// Builds an [`Enricher`] from configuration plus injected components.
@@ -327,8 +335,16 @@ impl EnricherBuilder {
             .map(|(p, policy)| Arc::new(GuardedProvider::new(p, policy, Arc::clone(&env))))
             .collect();
         let config = self.config;
+        let refresher = ListRefresher::new(
+            &config.lists,
+            config.list_limits.clone(),
+            timeutil::now(env.as_ref()).unix_timestamp(),
+        )
+        .map_err(EnrichError::Config)?;
         Ok(Enricher {
             inner: Arc::new(Inner {
+                retry: parking_lot::Mutex::new(RetryQueue::default()),
+                refresher,
                 rdns_permits: Arc::new(Semaphore::new(config.rdns.max_concurrent.max(1))),
                 provider_cache: TtlCache::new(config.cache.provider_capacity, Arc::clone(&env)),
                 rdns_cache: TtlCache::new(config.cache.rdns_capacity, Arc::clone(&env)),
@@ -435,6 +451,175 @@ impl Enricher {
                 }
             }
         })
+    }
+
+    /// Replays the provider requests of the retry queue that are due (see [`crate::retry`]).
+    /// Returns how many were started. Requires a Tokio runtime.
+    pub async fn retry_provider_requests(&self) -> usize {
+        let cfg = &self.inner.config.provider_retry;
+        let now = self.inner.env.monotonic();
+        let due = self.inner.retry.lock().take_due(cfg, now);
+        let n = due.len();
+        let mut runs = Vec::with_capacity(n);
+        for (idx, ip) in due {
+            let gate = self.provider_permission(ip);
+            let gated = gate.is_err();
+            runs.push(
+                self.provider_lookup(idx, ip, gate)
+                    .map(move |run| (idx, ip, gated, run)),
+            );
+        }
+        for (idx, ip, gated, run) in futures::future::join_all(runs).await {
+            let requeued = matches!(
+                run.as_ref(),
+                ProviderRun::Skipped(SkipReason::RateLimited | SkipReason::QuotaExhausted)
+            ) && !gated;
+            if !requeued {
+                self.inner.retry.lock().done((idx, ip), gated);
+            }
+        }
+        n
+    }
+
+    /// Runs [`Enricher::retry_provider_requests`] every `provider_retry.interval_ms`.
+    /// Requires a Tokio runtime.
+    pub fn spawn_provider_retry(&self) -> tokio::task::JoinHandle<()> {
+        let this = self.clone();
+        let every = Duration::from_millis(self.inner.config.provider_retry.interval_ms.max(10));
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let _ = this.retry_provider_requests().await;
+            }
+        })
+    }
+
+    /// Counters of the provider retry queue.
+    pub fn provider_retry_stats(&self) -> RetryStats {
+        self.inner.retry.lock().stats()
+    }
+
+    /// Provider requests waiting in the retry queue.
+    pub fn pending_provider_retries(&self) -> usize {
+        self.inner.retry.lock().len()
+    }
+
+    /// Refreshes the lists whose refresh is due, through `fetcher` (see [`crate::refresh`]),
+    /// and swaps the list snapshot when any changed. Parsing and persisting run on the
+    /// blocking pool. Requires a Tokio runtime.
+    pub async fn refresh_lists(&self, fetcher: &dyn ListFetcher) -> Vec<RefreshReport> {
+        let now = timeutil::now(self.inner.env.as_ref()).unix_timestamp();
+        let due = self.inner.refresher.due(now);
+        if due.is_empty() {
+            return Vec::new();
+        }
+        let mut results = Vec::with_capacity(due.len());
+        for req in &due {
+            let r = fetcher.fetch(req).await;
+            let r = match r {
+                Ok(crate::refresh::FetchResponse::Content { body, .. })
+                    if u64::try_from(body.len()).unwrap_or(u64::MAX) > req.max_bytes =>
+                {
+                    Err(crate::refresh::FetchError::TooLarge(req.max_bytes))
+                }
+                other => other,
+            };
+            let random = u64::from_le_bytes(rsh_base::random_array::<8>(self.inner.env.as_ref()));
+            results.push((req.list.clone(), r, random));
+        }
+        let inner = Arc::clone(&self.inner);
+        let engine = self.lists();
+        let done = tokio::task::spawn_blocking(move || {
+            let mut lists = engine.to_lists();
+            let mut reports = Vec::new();
+            let mut changed = false;
+            for (name, result, random) in results {
+                let current = lists.iter().find(|l| l.meta.name == name);
+                let (mut report, accepted) =
+                    inner.refresher.complete(&name, result, current, now, random);
+                if let Some(acc) = accepted {
+                    if let (Some(bytes), Some(src)) = (&acc.persist, inner.refresher.source(&name))
+                    {
+                        let ok = crate::refresh::persist(&src.path, bytes).is_ok();
+                        if !ok {
+                            tracing::warn!(list = %name, "refreshed list could not be written to its path");
+                        }
+                        if let RefreshOutcome::Updated { persisted, .. } = &mut report.outcome {
+                            *persisted = ok;
+                        }
+                    }
+                    match lists.iter_mut().find(|l| l.meta.name == name) {
+                        Some(slot) => *slot = acc.list,
+                        None => lists.push(acc.list),
+                    }
+                    changed = true;
+                }
+                reports.push(report);
+            }
+            let engine = if changed {
+                match ListEngine::build(lists) {
+                    Ok(e) => Some(e),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "list snapshot rebuild failed; keeping the previous one");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            (reports, engine)
+        })
+        .await;
+        match done {
+            Ok((reports, engine)) => {
+                if let Some(e) = engine {
+                    self.replace_lists(e);
+                }
+                for r in &reports {
+                    if let RefreshOutcome::Rejected { reason } = &r.outcome {
+                        tracing::warn!(list = %r.list, %reason, "refreshed list refused");
+                    }
+                    if let RefreshOutcome::Failed { error } = &r.outcome {
+                        tracing::warn!(list = %r.list, %error, "list refresh failed");
+                    }
+                }
+                reports
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Runs [`Enricher::refresh_lists`] whenever a refresh is due (checked at least every
+    /// hour). Requires a Tokio runtime.
+    pub fn spawn_list_refresher(
+        &self,
+        fetcher: Arc<dyn ListFetcher>,
+    ) -> tokio::task::JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = this.refresh_lists(fetcher.as_ref()).await;
+                let now = timeutil::now(this.inner.env.as_ref()).unix_timestamp();
+                let wait = this
+                    .inner
+                    .refresher
+                    .next_due()
+                    .map_or(3_600, |t| t.saturating_sub(now).clamp(1, 3_600));
+                tokio::time::sleep(Duration::from_secs(u64::try_from(wait).unwrap_or(1))).await;
+            }
+        })
+    }
+
+    /// The refresh state of each scheduled list (validators, schedule), to save.
+    pub fn list_refresh_states(&self) -> Vec<RefreshState> {
+        self.inner.refresher.states()
+    }
+
+    /// Restores refresh states saved by [`Enricher::list_refresh_states`].
+    pub fn restore_list_refresh_states(&self, states: Vec<RefreshState>) {
+        self.inner.refresher.restore_states(states);
     }
 
     /// What local databases, lists and caches know, without any network I/O. Never blocks.
@@ -911,8 +1096,40 @@ impl Inner {
                     from_cache: false,
                 })
             }
-            CallOutcome::Skipped(reason) => Arc::new(ProviderRun::Skipped(reason)),
+            CallOutcome::Skipped(reason) => {
+                self.queue_retry(idx, ip, &reason);
+                Arc::new(ProviderRun::Skipped(reason))
+            }
             CallOutcome::Failed(e) => Arc::new(ProviderRun::Failed(e)),
         }
+    }
+
+    /// Queues a request skipped by a rate limit or a quota for a later retry.
+    fn queue_retry(&self, idx: usize, ip: IpAddr, reason: &SkipReason) {
+        let Some(p) = self.providers.get(idx) else {
+            return;
+        };
+        let now = self.env.monotonic();
+        let wait = match reason {
+            SkipReason::RateLimited => {
+                let rate = p.policy().rate_per_sec;
+                if rate.is_finite() && rate > 0.0 {
+                    Duration::try_from_secs_f64(1.0 / rate).unwrap_or(Duration::from_secs(3_600))
+                } else {
+                    Duration::from_secs(3_600)
+                }
+            }
+            SkipReason::QuotaExhausted => {
+                let secs = rsh_base::unix_seconds(self.env.as_ref());
+                Duration::from_secs(86_400u64.saturating_sub(secs % 86_400).max(1))
+            }
+            _ => return,
+        };
+        self.retry.lock().skipped(
+            &self.config.provider_retry,
+            (idx, ip),
+            now,
+            now.saturating_add(wait),
+        );
     }
 }

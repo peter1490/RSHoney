@@ -34,6 +34,17 @@ match srv.step(token, &*policy, "smtp") {
     ServerStep::Failed(e) => {}
 }
 
+// Extended Protection: the farm supplies the expected channel bindings per connection
+// (for TLS: ChannelBindings::tls_server_end_point(&cert_hash)); persona `checks` decide.
+let factory = factory.with_channel_bindings(source /* Arc<dyn ChannelBindingSource> */);
+// Connectionless NTLM: the server speaks first (persona `connectionless` section).
+let mut ex = factory.start_connectionless("rpc", &conn); // ex.step(&[]) -> CHALLENGE
+let srv = NtlmServer::new_connectionless(persona, env).with_channel_bindings(Some(cb));
+build_connectionless_challenge(&persona, server_challenge, now)?;
+// Kerberos tokens are recognised, reported (realm, sname, etype) and declined.
+is_kerberos_token(&t); parse_kerberos_token(&t, &limits)?; // KerberosToken
+run_checks(&persona.checks, &msg, scheme, now, expected_cb.as_ref()); // CheckResults
+
 // HTTP helpers.
 parse_authorization(header_value, persona.limits.max_token_len)?; // Option<HttpAuthorization>
 www_authenticate("NTLM", &token);                   // "NTLM TlRMTVNT..."
@@ -56,7 +67,10 @@ client::NtlmClient                                  // test client for engine te
    ESS client challenge is kept. For NTLMv2 it is the full NT response. Anonymous logons get
    `CapturedSecret::None`.
 3. If `AuthPolicy::known_password(service, user, domain)` returns a password, verify the
-   response. NTLMv2 tries the domain as sent, then upper-cased, then empty. Then derive the
+   response. Before that, the persona `checks` run on NTLMv2 messages (timestamp window, channel
+   bindings, `MsvAvSingleHost` machine id); a check with `on_violation: reject` (or
+   `enforcement: required`/`when_supported` for bindings) fails the exchange as `Reject` and
+   reports `failed {reason}`. NTLMv2 tries the domain as sent, then upper-cased, then empty. Then derive the
    session base key, KXKEY and exported session key (with key exchange) and check the MIC
    over NEGOTIATE ‖ CHALLENGE ‖ AUTHENTICATE. A wrong password or MIC is a `Reject`, and the
    policy is not consulted.
@@ -85,9 +99,12 @@ yourself.
 | `flags` | `echo` (bits granted when the client asks), `always`, and ordered `rules {client_has, client_lacks, set, clear}`. Flags are written as name lists (`NEGOTIATE_UNICODE`…), `"A\|B"` strings, `"0x…"` or numbers. |
 | `target_name` | `source` (`nb_domain_name`, `nb_computer_name`, `dns_*`, `literal {value}`, `none`), `when` (`always`, `if_requested`), and `target_type` (`domain`, `server`, `share`), whose bit is ORed in whenever a name is sent. |
 | `target_info` | AV pairs in wire order: identity pairs, `timestamp` (from `Env::now`), `flags {value}`, `target_name {value}`, `raw {id, value}`, `eol`. When `eol` is absent it is appended at the end. An identity pair whose value is `None` is skipped. The list is sent when the selected flags contain `NEGOTIATE_TARGET_INFO`. |
-| `layout` | `version_field` (`always`, `when_negotiated`, `omit` = 48-byte header), `payload_order`, `alignment` (1/2/4/8), `empty_field_offset` (`zero`, `position`), `reserved` (8 bytes), `trailing_padding`. |
+| `layout` | `version_field` (`always`, `when_negotiated`, `omit` = 48-byte header), `payload_order`, `alignment` (1/2/4/8), `empty_field_offset` (`zero`, `position`), `reserved` (8 bytes), `trailing_padding`, `header` (`standard`; legacy `context` = 40 bytes, `minimal` = 32 bytes, no target info, needs `version_field: omit`), `max_len: {target_name, target_info}` each `{filled: {rule: equal_len \| add {extra} \| fixed {value}}, empty}`. |
+| `oem_code_page` | `{kind: ascii_latin1}` (default: decode Latin-1, encode ASCII), `{kind: latin1}`, or `{kind: table, name, high (128 characters for 0x80–0xFF), replacement}`. No code page is built in. |
+| `checks` | `timestamp {max_past_secs, max_future_secs, on_violation: report\|reject}`, `channel_bindings {enforcement: none\|when_supported\|required}`, `single_host {machine_id (32 bytes hex), on_local_machine: report\|reject}`. All default to reporting only. |
+| `connectionless` | Optional `{flags}` of the server-initiated CHALLENGE; must contain `NEGOTIATE_DATAGRAM`. |
 | `spnego` | `hint_mechs` (dotted OIDs, in order), `hint_name`, `hint_address`, `supported_mech_in_first_response`, `non_preferred_state`, `mech_list_mic` (`if_client_sent`, `always`, `never`), `reject_token`, `raw_ntlm_passthrough`. |
-| `limits` | `max_token_len` (65536), `max_av_pairs` (64), `max_legs` (8), `max_mech_types` (32). These are safety bounds, not product values. |
+| `limits` | `max_token_len` (65536), `max_av_pairs` (64), `max_legs` (8), `max_mech_types` (32), `max_name_components` (16, Kerberos principals). These are safety bounds, not product values. |
 
 There is no built-in or default product persona. The fixtures
 `tests/fixtures/illustrative-*.yaml` are written from memory, marked UNVERIFIED, and exist
@@ -103,7 +120,15 @@ only to prove that the challenge follows the persona.
   channel bindings and MsvAvFlags, the client version and the MIC;
 - `spnego_init`: offered mechanisms and the optimistic token;
 - `spnego_resp`;
-- `verification`: `anonymous`, `unknown_account`, `verified {mic}` or `failed {reason}`;
+- `verification`: `anonymous`, `unknown_account`, `verified {mic}` or `failed {reason}`
+  (new reasons: `timestamp_skew`, `channel_binding_mismatch`, `channel_binding_missing`,
+  `single_host_local_machine`);
+- `client_timestamp` (client and server FILETIME, skew, window), `channel_binding` (status
+  `not_checked`/`absent`/`unbound`/`match`/`mismatch`, client and expected hash),
+  `single_host` (decoded `Single_Host_Data`, local-machine flag);
+- `connectionless_challenge`;
+- `kerberos_token`: GSS TOK_ID, message kind, realm, service principal, ticket etype and kvno,
+  cipher length, AP options, and the raw token;
 - `anomaly`: 19 kinds, such as out-of-bounds fields, odd Unicode lengths, unterminated AV
   pairs, ESS/LM mismatch, renegotiation, an ignored optimistic token, a bad mechListMIC and
   limit overruns.
@@ -139,15 +164,12 @@ All of these must be captured in the Golden Lab per product.
 
 - `ntlmclient` 0.2's NTLMv1 path panics inside its own DES helper, so the independent round
   trip covers NTLMv2 only. NTLMv1 is covered by the spec KATs.
-- Not implemented:
-  - NTLMv2 timestamp-skew checks;
-  - channel-binding (EPA) enforcement: `MsvAvChannelBindings` is only reported;
-  - `MsvAvSingleHost` semantics;
-  - connectionless (datagram) NTLM;
-  - 32-byte legacy CHALLENGE headers without target info fields;
-  - NegoEx;
-  - Kerberos AP-REQ parsing: the token is only reported as raw bytes.
-- OEM strings are decoded as Latin-1 and encoded as ASCII, with `?` for anything else. A
-  persona cannot yet pick an OEM code page.
-- `MaxLen` always equals `Len` in generated CHALLENGE fields.
+- Not implemented: NegoEx. Kerberos is parsed and reported but never accepted (the exchange
+  fails as before, with the same wire output).
+- The checks, connectionless mode, legacy headers, OEM tables, MaxLen rules and Kerberos
+  parsing have no dedicated tests yet. Assumed, not verified: that `when_supported` treats an
+  all-zero `MsvAvChannelBindings` as unbound and lets it through; the 40- and 32-byte header
+  layouts; that the connectionless MIC covers CHALLENGE ‖ AUTHENTICATE.
+- Channel bindings can only be enforced when the farm supplies them through
+  `ChannelBindingSource` (rsh-base's `TlsSummary` carries no certificate hash).
 - The `client` module is a test helper, not a hardened client.

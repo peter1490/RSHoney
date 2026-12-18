@@ -291,6 +291,59 @@ impl ListEngine {
             .find(|h| classes.contains(&h.class))
     }
 
+    /// The ASN entries of the lists in `classes`, with their list, sorted by ASN then list.
+    pub fn asn_entries(&self, classes: &[ListClass]) -> Vec<(u32, ListMeta)> {
+        let mut out: Vec<(u32, ListMeta)> = Vec::new();
+        for (asn, ids) in &self.asns {
+            for &id in ids.iter() {
+                if let Some(meta) = self.lists.get(usize::from(id))
+                    && classes.contains(&meta.class)
+                {
+                    out.push((*asn, meta.clone()));
+                }
+            }
+        }
+        out.sort_by(|a, b| (a.0, &a.1.name).cmp(&(b.0, &b.1.name)));
+        out
+    }
+
+    /// The lists of this snapshot with their content (canonical, deduplicated prefixes in
+    /// address order; ASNs sorted), in snapshot order: what [`ListEngine::build`] needs to
+    /// rebuild it with one list replaced.
+    pub fn to_lists(&self) -> Vec<NetList> {
+        let mut out: Vec<NetList> = self
+            .lists
+            .iter()
+            .map(|meta| NetList {
+                meta: meta.clone(),
+                prefixes: Vec::new(),
+                asns: Vec::new(),
+            })
+            .collect();
+        for m in self.table.iter() {
+            let Some(set) = self.sets.get(*m.value as usize) else {
+                continue;
+            };
+            for &id in set.iter() {
+                if let Some(l) = out.get_mut(usize::from(id)) {
+                    l.prefixes.push(m.prefix);
+                }
+            }
+        }
+        for (asn, ids) in &self.asns {
+            for &id in ids.iter() {
+                if let Some(l) = out.get_mut(usize::from(id)) {
+                    l.asns.push(*asn);
+                }
+            }
+        }
+        for l in &mut out {
+            l.asns.sort_unstable();
+            l.asns.dedup();
+        }
+        out
+    }
+
     /// Stored prefixes of lists in `classes` that overlap `net`, with the relation.
     pub(crate) fn overlapping(
         &self,

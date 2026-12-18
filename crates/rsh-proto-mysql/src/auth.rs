@@ -42,6 +42,41 @@ pub fn caching_sha2_response(password: &[u8], scramble: &[u8]) -> Vec<u8> {
     h1.iter().zip(h3.iter()).map(|(a, b)| a ^ b).collect()
 }
 
+/// Length of the `client_ed25519` nonce and signature (MariaDB `plugin/auth_ed25519`:
+/// `NONCE_BYTES`, `CRYPTO_BYTES`).
+pub const ED25519_NONCE_LEN: usize = 32;
+/// Length of a `client_ed25519` answer.
+pub const ED25519_SIGNATURE_LEN: usize = 64;
+
+/// The `ed25519` plugin's public key for a password: the Ed25519 public key of the expanded
+/// secret `SHA-512(password)` (MariaDB `crypto_sign_keypair`, which hashes the password
+/// itself rather than a 32-byte seed).
+pub fn ed25519_public_key(password: &[u8]) -> [u8; 32] {
+    let digest: [u8; 64] = sha2::Sha512::digest(password).into();
+    let esk = ed25519_dalek::hazmat::ExpandedSecretKey::from_bytes(&digest);
+    ed25519_dalek::VerifyingKey::from(&esk).to_bytes()
+}
+
+/// The password hash MariaDB stores for `ed25519` (`ed25519_password()`): the public key in
+/// base64 without the trailing `=`.
+pub fn ed25519_password_hash(password: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD_NO_PAD.encode(ed25519_public_key(password))
+}
+
+/// Whether `signature` is a valid `client_ed25519` answer to `nonce` for `password`.
+pub fn ed25519_verify(password: &[u8], nonce: &[u8], signature: &[u8]) -> bool {
+    use ed25519_dalek::Verifier as _;
+    let Ok(sig) = <[u8; ED25519_SIGNATURE_LEN]>::try_from(signature) else {
+        return false;
+    };
+    let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&ed25519_public_key(password)) else {
+        return false;
+    };
+    vk.verify(nonce, &ed25519_dalek::Signature::from_bytes(&sig))
+        .is_ok()
+}
+
 /// Constant-time equality.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0

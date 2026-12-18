@@ -4,11 +4,16 @@
 //! * **Where**: the relay connects only to `lease.endpoint(service)`, an address the twin
 //!   manager's driver assigned; nothing from the session chooses it.
 //! * **Who**: the session qualifies through the twin manager (node rules, then the decoy's
-//!   grants; at the first byte only the watch list and the exposure class are known), under
-//!   the decoy's concurrency cap and the pool's limits. A refused session goes to the engine
+//!   grants) on what is known at the first byte: the watch list, the exposure class, and what
+//!   earlier sessions of the actor showed on the decoy ([`TwinManager::first_byte_facts`]: a
+//!   honey login, a command, the furthest exploit stage), under the decoy's concurrency cap
+//!   and the pool's limits. A refused session goes to the engine
 //!   (`on_refusal: engine`, the default) or is closed (`close`).
 //! * **Egress**: the twin kind's network must not allow what the decoy's egress policy
-//!   denies: with `egress.mode: deny_all` the kind must have no default route (`gateway`).
+//!   denies ([`TwinManager::egress_check`]): with `egress.mode: deny_all` the kind must have
+//!   no default route (`gateway`); with `fake_internet` a routed kind needs the node's fake
+//!   internet; `fetch_proxy` grants narrow the fake internet's fetch policy to the decoys
+//!   that have them; a `controlled_callback` is never provided (build warning).
 //! * **Recording**: the attacker side is the session's own recorded stream; the twin side is
 //!   wrapped by the session recorder (label `twin`), so both directions are in the recording.
 //!   A recorder that must stop closes the twin gate and refuses the hand-over.
@@ -30,12 +35,10 @@ use std::time::Duration;
 
 use rsh_base::{BoxFuture, BoxedIo};
 use rsh_core::event::{Payload, TwinDetail, TwinState};
-use rsh_core::fleet::{Decoy, EgressMode, Surface};
+use rsh_core::fleet::{Decoy, Surface};
 use rsh_recorder::{Initiator, Layer, StreamSpec};
 use rsh_twin::relay::connect_service;
-use rsh_twin::{
-    NullObserver, NullTap, RelayContext, RelayEnd, RelayLimits, SessionFacts, relay_stream,
-};
+use rsh_twin::{NullObserver, NullTap, RelayContext, RelayEnd, RelayLimits, relay_stream};
 use serde::{Deserialize, Serialize};
 
 use crate::events::{Basis, annotate_response};
@@ -118,25 +121,17 @@ impl StreamHandoverConfig {
     }
 }
 
-/// Whether a twin of `manager`'s kind for `dt` respects `decoy`'s egress policy.
-fn egress_allowed(decoy: &Decoy, manager: &TwinManager, dt: &DecoyTwin) -> Result<(), String> {
-    let Some(net) = manager.kind_network(&dt.kind) else {
-        return Err(format!("twin kind {} is not configured", dt.kind));
-    };
-    match decoy.egress.mode {
-        EgressMode::DenyAll if net.gateway.is_some() => Err(format!(
-            "twin kind {} has a default route but the decoy's egress policy is deny_all",
-            dt.kind
-        )),
-        _ => Ok(()),
-    }
+/// Whether a twin of `dt`'s kind respects the decoy's egress policy
+/// ([`TwinManager::egress_check`], computed when the decoy's twin settings were built).
+fn egress_allowed(dt: &DecoyTwin) -> Result<(), String> {
+    dt.egress.clone()
 }
 
 /// Wraps `inner` (the surface's engine, if any) when the surface is handed over; returns it
 /// unchanged otherwise. `None` in, `None` out unless the protocol is relay-only.
 pub fn wrap(
     inner: Option<Arc<dyn ServiceInstance>>,
-    decoy: &Decoy,
+    _decoy: &Decoy,
     surface: &Surface,
     twin: Option<&Arc<DecoyTwin>>,
     manager: Option<&Arc<TwinManager>>,
@@ -156,7 +151,7 @@ pub fn wrap(
         .max_duration_ms
         .min(u64::try_from(dt.max_session.as_millis()).unwrap_or(u64::MAX));
     Some(Arc::new(HandoverInstance {
-        egress: egress_allowed(decoy, manager, dt),
+        egress: egress_allowed(dt),
         inner,
         manager: manager.clone(),
         decoy: dt.clone(),
@@ -236,15 +231,21 @@ impl HandoverInstance {
             self.refuse(ctx, "session recording failed".into()).await;
             return Err(io);
         }
-        let facts = SessionFacts {
-            session_id: ctx.conn.session_id.clone(),
-            actor_watchlisted: self
-                .manager
-                .watchlisted(ctx.actor.as_deref(), ctx.conn.peer.ip()),
-            exposure_class: Some(self.decoy.exposure.clone()),
-            ..SessionFacts::default()
-        };
-        let slot = match self.manager.acquire(&self.decoy, &facts).await {
+        // What earlier sessions of this actor on the decoy showed (a honey login, a
+        // command, an exploit stage, a statement the persona cannot answer) qualifies it now.
+        let facts = self.manager.first_byte_facts(
+            &ctx.conn.decoy_id,
+            ctx.actor.as_deref(),
+            ctx.conn.peer.ip(),
+            &ctx.conn.session_id,
+            Some(self.decoy.exposure.clone()),
+        );
+        let requester = TwinManager::requester(ctx.actor.as_deref(), ctx.conn.peer.ip());
+        let slot = match self
+            .manager
+            .acquire_for(&self.decoy, &facts, &requester)
+            .await
+        {
             Ok(s) => s,
             Err(r) => {
                 self.refuse(ctx, r.to_string()).await;
@@ -252,7 +253,20 @@ impl HandoverInstance {
             }
         };
         let twin_id = slot.lease.twin_id().to_string();
-        let limits = self.relay.for_lease(&slot.lease);
+        let mut limits = self.relay.for_lease(&slot.lease);
+        // The desired state's pool limits, as they are now.
+        if let Some(size) = self.manager.pool_sizing(&self.decoy.pool) {
+            if let Some(d) = size.max_session {
+                limits.max_duration_ms = limits
+                    .max_duration_ms
+                    .min(u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            }
+            if let Some(d) = size.idle_timeout {
+                limits.idle_timeout_ms = limits
+                    .idle_timeout_ms
+                    .min(u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            }
+        }
         let twin = match connect_service(
             &slot.lease,
             &self.protocol.service,
@@ -352,6 +366,12 @@ impl ServiceInstance for HandoverInstance {
         if let Err(e) = &self.egress {
             w.push(format!("stream hand-over disabled: {e}"));
         }
+        w.extend(
+            self.decoy
+                .egress_notes
+                .iter()
+                .map(|n| format!("twin egress: {n}")),
+        );
         w
     }
 

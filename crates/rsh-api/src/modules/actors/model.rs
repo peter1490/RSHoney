@@ -521,7 +521,7 @@ pub const ACTION_KINDS: &[&str] = &[
 ];
 
 /// How an operation was undone.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct UndoInfo {
     /// The undo operation.
     pub op: ActorOpId,
@@ -534,7 +534,7 @@ pub struct UndoInfo {
 }
 
 /// A recorded analyst operation (mirrors `rsh_cluster::OpRecord`).
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ActorOperation {
     /// Identifier.
     pub id: ActorOpId,

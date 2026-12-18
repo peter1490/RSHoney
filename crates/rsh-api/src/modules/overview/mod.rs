@@ -546,6 +546,14 @@ async fn exposure(ctx: &Ctx, cur: &ActivityFigures, s: &mut Sections) -> Vec<Exp
 
 async fn get_overview(ctx: Ctx, ApiQuery(w): ApiQuery<Window>) -> Result<Json<Overview>, ApiError> {
     let (cur, prev) = periods(w, ctx.now())?;
+    compute(&ctx, cur, prev).await.map(Json)
+}
+
+/// The overview of `cur` compared with `prev` (the reports use it for their period; the span is
+/// not checked here). Fails only when the activity statistics do not answer; other sources that
+/// fail are named in `unavailable`.
+pub async fn compute(ctx: &Ctx, cur: Period, prev: Period) -> Result<Overview, ApiError> {
+    let ctx = ctx.clone();
     let stats = ctx.port::<dyn ActivityStats>()?;
     let a = stats.window(cur.from, cur.to).await?;
     let b = stats.window(prev.from, prev.to).await?;
@@ -557,7 +565,7 @@ async fn get_overview(ctx: Ctx, ApiQuery(w): ApiQuery<Window>) -> Result<Json<Ov
     let (new_exploits, new_exploit_count) = new_exploits(&ctx, cur, &mut s).await;
     let novelty = novelty(&ctx, cur, prev, &mut s).await;
     let exposure = exposure(&ctx, &a, &mut s).await;
-    Ok(Json(Overview {
+    Ok(Overview {
         period: cur,
         previous: prev,
         generated_at: ctx.now(),
@@ -579,7 +587,7 @@ async fn get_overview(ctx: Ctx, ApiQuery(w): ApiQuery<Window>) -> Result<Json<Ov
         fidelity: status.fidelity,
         truncated: a.truncated || b.truncated,
         unavailable: s.unavailable,
-    }))
+    })
 }
 
 async fn global_search(

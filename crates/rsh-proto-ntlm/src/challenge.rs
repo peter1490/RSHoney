@@ -7,10 +7,10 @@ use crate::error::NtlmError;
 use crate::flags::NegotiateFlags;
 use crate::messages::{AvPair, CHALLENGE_TYPE, NTLMSSP_SIGNATURE, av_id};
 use crate::persona::{
-    AvTemplate, EmitWhen, EmptyOffset, IdentityField, NtlmPersona, PayloadItem, TargetNameSource,
-    VersionField,
+    AvTemplate, ChallengeHeader, EmitWhen, EmptyOffset, IdentityField, NtlmPersona, PayloadItem,
+    TargetNameSource, VersionField,
 };
-use crate::wire::{FieldRef, to_oem, to_utf16le};
+use crate::wire::{FieldRef, to_utf16le};
 
 /// A CHALLENGE message ready to send, with what the rest of the exchange needs from it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,10 +117,43 @@ pub fn build_challenge(
     server_challenge: [u8; 8],
     now: SystemTime,
 ) -> Result<BuiltChallenge, NtlmError> {
-    let mut flags = persona.flags.select(client_flags);
+    let flags = persona.flags.select(client_flags);
+    let requested = client_flags.contains(NegotiateFlags::REQUEST_TARGET);
+    build_with_flags(persona, flags, requested, server_challenge, now)
+}
+
+/// Builds the server-initiated CHALLENGE of connectionless (datagram) NTLM: the flags are
+/// the persona's `connectionless.flags`, and an `if_requested` target name is sent when
+/// they contain `REQUEST_TARGET`.
+pub fn build_connectionless_challenge(
+    persona: &NtlmPersona,
+    server_challenge: [u8; 8],
+    now: SystemTime,
+) -> Result<BuiltChallenge, NtlmError> {
+    let Some(c) = persona.connectionless else {
+        return Err(NtlmError::UnsupportedMechanism(
+            "connectionless NTLM is not enabled in the persona".into(),
+        ));
+    };
+    let requested = c.flags.contains(NegotiateFlags::REQUEST_TARGET);
+    build_with_flags(persona, c.flags, requested, server_challenge, now)
+}
+
+fn build_with_flags(
+    persona: &NtlmPersona,
+    selected: NegotiateFlags,
+    target_requested: bool,
+    server_challenge: [u8; 8],
+    now: SystemTime,
+) -> Result<BuiltChallenge, NtlmError> {
+    let layout = &persona.layout;
+    let mut flags = selected;
+    if !layout.header.has_target_info() {
+        flags = flags.without(NegotiateFlags::NEGOTIATE_TARGET_INFO);
+    }
     let send_name = match persona.target_name.when {
         EmitWhen::Always => true,
-        EmitWhen::IfRequested => client_flags.contains(NegotiateFlags::REQUEST_TARGET),
+        EmitWhen::IfRequested => target_requested,
     };
     let name = if send_name {
         target_name_value(persona)
@@ -135,7 +168,7 @@ pub fn build_challenge(
     let unicode = flags.contains(NegotiateFlags::NEGOTIATE_UNICODE);
     let name_bytes = match name {
         Some(n) if unicode => to_utf16le(n),
-        Some(n) => to_oem(n),
+        Some(n) => persona.oem_code_page.encode(n),
         None => Vec::new(),
     };
     let target_info = if flags.contains(NegotiateFlags::NEGOTIATE_TARGET_INFO) {
@@ -144,7 +177,13 @@ pub fn build_challenge(
         Vec::new()
     };
 
-    let version_bytes = match persona.layout.version_field {
+    let version_field = if layout.header.has_target_info() {
+        layout.version_field
+    } else {
+        // The legacy headers end before the VERSION field.
+        VersionField::Omit
+    };
+    let version_bytes = match version_field {
         VersionField::Omit => None,
         VersionField::Always => Some(
             persona
@@ -162,25 +201,35 @@ pub fn build_challenge(
                 .unwrap_or_default(),
         ),
     };
-    let header_len: usize = if version_bytes.is_some() { 56 } else { 48 };
-    let align = usize::try_from(persona.layout.alignment.max(1)).unwrap_or(1);
+    let header_len: usize = match (layout.header, version_bytes.is_some()) {
+        (ChallengeHeader::Minimal, _) => 32,
+        (ChallengeHeader::Context, _) => 40,
+        (ChallengeHeader::Standard, true) => 56,
+        (ChallengeHeader::Standard, false) => 48,
+    };
+    let align = usize::try_from(layout.alignment.max(1)).unwrap_or(1);
 
     let mut payload: Vec<u8> = Vec::new();
     let mut name_ref = FieldRef::default();
     let mut info_ref = FieldRef::default();
-    for item in &persona.layout.payload_order {
-        let data: &[u8] = match item {
-            PayloadItem::TargetName => &name_bytes,
-            PayloadItem::TargetInfo => &target_info,
+    for item in &layout.payload_order {
+        let (data, max_len): (&[u8], _) = match item {
+            PayloadItem::TargetName => (&name_bytes, &layout.max_len.target_name),
+            PayloadItem::TargetInfo => {
+                if !layout.header.has_target_info() {
+                    continue;
+                }
+                (&target_info, &layout.max_len.target_info)
+            }
         };
         let field = if data.is_empty() {
-            let offset = match persona.layout.empty_field_offset {
+            let offset = match layout.empty_field_offset {
                 EmptyOffset::Zero => 0,
                 EmptyOffset::Position => header_len.saturating_add(payload.len()),
             };
             FieldRef {
                 len: 0,
-                max_len: 0,
+                max_len: max_len.for_len(0),
                 offset: u32::try_from(offset).map_err(|_| NtlmError::Encode("offset".into()))?,
             }
         } else {
@@ -196,7 +245,7 @@ pub fn build_challenge(
                 .map_err(|_| NtlmError::Encode("CHALLENGE payload item too long".into()))?;
             FieldRef {
                 len,
-                max_len: len,
+                max_len: max_len.for_len(len),
                 offset: u32::try_from(offset).map_err(|_| NtlmError::Encode("offset".into()))?,
             }
         };
@@ -208,12 +257,12 @@ pub fn build_challenge(
     payload.resize(
         payload
             .len()
-            .saturating_add(usize::from(persona.layout.trailing_padding)),
+            .saturating_add(usize::from(layout.trailing_padding)),
         0,
     );
 
     let mut reserved = [0u8; 8];
-    if let Ok(r) = <[u8; 8]>::try_from(persona.layout.reserved.0.as_slice()) {
+    if let Ok(r) = <[u8; 8]>::try_from(layout.reserved.0.as_slice()) {
         reserved = r;
     }
 
@@ -223,8 +272,12 @@ pub fn build_challenge(
     name_ref.write(&mut out);
     out.extend_from_slice(&flags.bits().to_le_bytes());
     out.extend_from_slice(&server_challenge);
-    out.extend_from_slice(&reserved);
-    info_ref.write(&mut out);
+    if layout.header != ChallengeHeader::Minimal {
+        out.extend_from_slice(&reserved);
+    }
+    if layout.header.has_target_info() {
+        info_ref.write(&mut out);
+    }
     if let Some(v) = version_bytes {
         out.extend_from_slice(&v);
     }

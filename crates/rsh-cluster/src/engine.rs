@@ -65,6 +65,9 @@ pub struct Counters {
     pub sources_refused: u64,
     /// Activity strings truncated or dropped.
     pub strings_truncated: u64,
+    /// Sources forgotten by `expire`.
+    #[serde(default)]
+    pub sources_expired: u64,
 }
 
 /// What one observation did.
@@ -104,6 +107,23 @@ pub struct MaintainReport {
     pub links_pruned: u64,
 }
 
+/// What `expire` did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExpireReport {
+    /// Sources forgotten.
+    pub sources_expired: u64,
+    /// Old sources kept because an analyst operation in force names them.
+    pub kept_constrained: u64,
+    /// Old sources left for the next call (`max_expired_per_call`).
+    pub remaining: usize,
+    /// Actors retired (no source left).
+    pub actors_retired: Vec<ActorId>,
+    /// Actors that lost sources and were re-clustered.
+    pub actors_shrunk: Vec<ActorId>,
+    /// Changes, in order.
+    pub changes: Vec<ChangeEvent>,
+}
+
 /// Result of an analyst operation or undo.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpOutcome {
@@ -111,6 +131,75 @@ pub struct OpOutcome {
     pub op: OpId,
     /// Changes, in order (the first is the operation itself).
     pub changes: Vec<ChangeEvent>,
+}
+
+impl OpOutcome {
+    /// Actors the operation created or revived (the receiver of a split, an absorbed actor
+    /// restored by an undo).
+    pub fn new_actors(&self) -> Vec<ActorId> {
+        let mut out = Vec::new();
+        for e in &self.changes {
+            match &e.change {
+                Change::ActorCreated { actor, .. } | Change::ActorRevived { actor, .. } => {
+                    if !out.contains(actor) {
+                        out.push(actor.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Most actors listed in [`OpRecord::actors`].
+const MAX_OP_ACTORS: usize = 64;
+
+/// Actors named by `changes`, `first` first, without duplicates (bounded).
+fn actors_in(changes: &[Change], first: Option<&ActorId>) -> Vec<ActorId> {
+    let mut out: Vec<ActorId> = first.into_iter().cloned().collect();
+    let mut add = |a: &ActorId| {
+        if out.len() < MAX_OP_ACTORS && !out.contains(a) {
+            out.push(a.clone());
+        }
+    };
+    for c in changes {
+        match c {
+            Change::ActorCreated {
+                actor, split_from, ..
+            } => {
+                add(actor);
+                if let Some(p) = split_from {
+                    add(p);
+                }
+            }
+            Change::ActorRevived { actor, .. } | Change::ActorReviewRequired { actor, .. } => {
+                add(actor)
+            }
+            Change::SourceJoined {
+                actor, previous, ..
+            } => {
+                add(actor);
+                if let Some(p) = previous {
+                    add(p);
+                }
+            }
+            Change::ActorsMerged {
+                survivor, absorbed, ..
+            } => {
+                add(survivor);
+                absorbed.iter().for_each(&mut add);
+            }
+            Change::ActorSplit {
+                parent, children, ..
+            } => {
+                add(parent);
+                children.iter().for_each(&mut add);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Sizes and counters.
@@ -276,6 +365,11 @@ pub enum Command {
     },
     /// Forget old weak evidence as of `at`.
     Maintain {
+        /// Time.
+        at: Timestamp,
+    },
+    /// Forget sources not seen for `limits.source_ttl_secs` as of `at`.
+    Expire {
         /// Time.
         at: Timestamp,
     },
@@ -537,11 +631,20 @@ impl Clusterer {
                 index.df(&key) <= cfg.campaign.max_tool_sources
             };
             let prefix = cfg.output.campaign_prefix.clone();
-            let ch =
+            let (ch, joined) =
                 self.st
                     .campaigns
                     .process(&input, &cfg.campaign, &actor_of, &identifying, &prefix);
             changes.extend(ch);
+            if joined.len() > 1 {
+                // One activity in several campaigns: they may be one operation.
+                changes.extend(self.st.campaigns.merge_pass(
+                    Some(&joined),
+                    &cfg.campaign,
+                    &actor_of,
+                    &identifying,
+                ));
+            }
         }
         report.changes = self.emit(changes);
         Ok(report)
@@ -1378,8 +1481,160 @@ impl Clusterer {
     }
 
     fn tick_at(&mut self, at: Timestamp) -> Vec<ChangeEvent> {
-        let ch = self.st.campaigns.tick(at, &self.cfg.campaign);
+        let actors = &self.st.actors;
+        let index = &self.st.index;
+        let cfg = &self.cfg;
+        let actor_of = |s: &SourceId| actors.of_source.get(s).cloned();
+        let identifying = |tool: &str| -> bool {
+            if cfg
+                .campaign
+                .common_tools
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(tool))
+            {
+                return false;
+            }
+            let key = IndexKey::new(
+                EvidenceKind::ToolIdentity,
+                value_digest(EvidenceKind::ToolIdentity, tool.as_bytes()),
+            );
+            index.df(&key) <= cfg.campaign.max_tool_sources
+        };
+        // Merges first (actor merges since the last tick may reveal one operation), then
+        // quiet campaigns end.
+        let mut ch = self
+            .st
+            .campaigns
+            .merge_pass(None, &cfg.campaign, &actor_of, &identifying);
+        ch.extend(self.st.campaigns.tick(at, &self.cfg.campaign));
         self.emit(ch)
+    }
+
+    /// Forgets sources not seen for `limits.source_ttl_secs` (time from the environment):
+    /// their evidence, links and actor membership go; actors left without sources are
+    /// retired as expired, and the remaining members of the others are re-clustered (a
+    /// forgotten source may have bridged them). Sources named by an analyst operation in
+    /// force are kept. Campaign participation is kept as history.
+    pub fn expire(&mut self) -> ExpireReport {
+        let now = self.now();
+        self.expire_at(now)
+    }
+
+    /// Sources an analyst operation in force names.
+    fn constrained_sources(&self) -> BTreeSet<SourceId> {
+        let mut out = BTreeSet::new();
+        for o in self.st.ops.iter().filter(|o| o.is_active()) {
+            match &o.effect {
+                Effect::MustLink { sources } => out.extend(sources.iter().cloned()),
+                Effect::CannotLink { left, right } => {
+                    out.extend(left.iter().cloned());
+                    out.extend(right.iter().cloned());
+                }
+                Effect::Reject { pair, .. } => {
+                    out.insert(pair.a.clone());
+                    out.insert(pair.b.clone());
+                }
+                Effect::ReviewLimit { sources, .. } => out.extend(sources.iter().cloned()),
+                Effect::Name { .. } | Effect::Annotate { .. } | Effect::None => {}
+            }
+        }
+        out
+    }
+
+    /// Removes one source's evidence, links and state.
+    fn forget_source(&mut self, s: &SourceId) {
+        let Some(state) = self.st.sources.remove(s) else {
+            return;
+        };
+        let mut keys: BTreeSet<IndexKey> = state.evidence.keys().copied().collect();
+        for sk in &state.sketches {
+            keys.extend(sk.derived_keys());
+        }
+        for k in keys {
+            self.st.index.remove_posting(&k, s);
+        }
+        let neighbours: Vec<SourceId> = self
+            .st
+            .adjacency
+            .get(s)
+            .map(|a| a.iter().cloned().collect())
+            .unwrap_or_default();
+        for n in neighbours {
+            if let Some(p) = PairKey::new(s, &n) {
+                self.remove_link(&p);
+            }
+        }
+        self.st.adjacency.remove(s);
+        self.weak.remove(s);
+        self.st.dirty_sources.remove(s);
+    }
+
+    fn expire_at(&mut self, at: Timestamp) -> ExpireReport {
+        let mut report = ExpireReport::default();
+        let ttl = self.cfg.limits.source_ttl_secs;
+        if ttl == 0 {
+            return report;
+        }
+        let cutoff = Timestamp(at.millis().saturating_sub(ttl.saturating_mul(1000)));
+        let constrained = self.constrained_sources();
+        let mut old: Vec<(Timestamp, SourceId)> = Vec::new();
+        for (s, st) in &self.st.sources {
+            if st.last_seen >= cutoff {
+                continue;
+            }
+            if constrained.contains(s) {
+                report.kept_constrained = report.kept_constrained.saturating_add(1);
+                continue;
+            }
+            old.push((st.last_seen, s.clone()));
+        }
+        old.sort();
+        let max = usize_of(self.cfg.limits.max_expired_per_call);
+        report.remaining = old.len().saturating_sub(max);
+        let gone: BTreeSet<SourceId> = old.into_iter().take(max).map(|(_, s)| s).collect();
+        if gone.is_empty() {
+            return report;
+        }
+        for s in &gone {
+            self.forget_source(s);
+        }
+        let (affected, mut changes) = self.st.actors.forget(
+            &gone,
+            at,
+            usize_of(self.cfg.limits.max_retired_actors),
+            usize_of(self.cfg.limits.max_lineage_records),
+            32,
+        );
+        // Re-cluster what is left of each actor that lost sources, keeping its identifier.
+        let cap = usize_of(self.cfg.limits.max_component_sources);
+        for (actor, lost, retired) in &affected {
+            if *retired {
+                report.actors_retired.push(actor.clone());
+                continue;
+            }
+            report.actors_shrunk.push(actor.clone());
+            let Some(members) = self.st.actors.records.get(actor).map(|r| r.members.clone()) else {
+                continue;
+            };
+            let cause = Cause::Expiry {
+                sources: lost.iter().take(32).cloned().collect(),
+                total: lost.len(),
+            };
+            let hint = Hint {
+                prior: BTreeMap::new(),
+                preferred: Some(actor.clone()),
+            };
+            let r = self.recluster(&members, Some(cap), &cause, &hint);
+            changes.extend(r.changes);
+        }
+        report.sources_expired = u64::try_from(gone.len()).unwrap_or(u64::MAX);
+        self.st.counters.sources_expired = self
+            .st
+            .counters
+            .sources_expired
+            .saturating_add(report.sources_expired);
+        report.changes = self.emit(changes);
+        report
     }
 
     /// Forgets weak evidence older than `weak_evidence_ttl_secs` and prunes links that no
@@ -1570,7 +1825,14 @@ impl Clusterer {
                     sources: sources.into_iter().collect(),
                 }
             }
-            AnalystAction::Split { actor, sources } => {
+            AnalystAction::Split {
+                actor,
+                sources,
+                name,
+            } => {
+                if let Some(n) = name {
+                    Self::check_text(n, 128, "name")?;
+                }
                 let rec = self.live_actor(actor)?;
                 let moved: BTreeSet<SourceId> = sources.iter().cloned().collect();
                 if moved.is_empty()
@@ -1687,6 +1949,7 @@ impl Clusterer {
             (AnalystAction::Name { actor, name }, _) => {
                 if let Some(r) = self.st.actors.records.get_mut(actor) {
                     r.name = name.clone();
+                    r.touch();
                 }
             }
             (AnalystAction::Annotate { actor, note }, _) => {
@@ -1697,15 +1960,29 @@ impl Clusterer {
                         at,
                         op: id.clone(),
                     });
+                    r.touch();
                 }
             }
             (_, Effect::ReviewLimit { actor, .. }) => {
                 if let Some(r) = self.st.actors.records.get_mut(actor) {
                     r.review_required = false;
+                    r.touch();
                 }
             }
             _ => {}
         }
+        let context = match &op.action {
+            AnalystAction::Merge { actors } => actors.first().cloned(),
+            AnalystAction::Split { actor, .. }
+            | AnalystAction::Name { actor, .. }
+            | AnalystAction::Annotate { actor, .. }
+            | AnalystAction::RaiseReviewLimit { actor, .. } => Some(actor.clone()),
+            AnalystAction::PinTogether { a, .. }
+            | AnalystAction::PinApart { a, .. }
+            | AnalystAction::ConfirmLink { a, .. }
+            | AnalystAction::RejectLink { a, .. } => self.st.actors.of_source.get(a).cloned(),
+            AnalystAction::Undo { .. } => None,
+        };
         self.st.ops.push(OpRecord {
             id: id.clone(),
             at,
@@ -1715,6 +1992,8 @@ impl Clusterer {
             effect,
             prior: Vec::new(),
             undone: None,
+            actors: Vec::new(),
+            new_actor: None,
         });
         self.cx = ConstraintIndex::build(&self.st.ops);
         let mut changes = vec![Change::AnalystOperation {
@@ -1745,8 +2024,59 @@ impl Clusterer {
             };
             changes.extend(self.recluster_region(&region, &cache, &cause, &hint));
         }
+        // A split: the actor that received the moved sources, named as asked.
+        let mut new_actor = None;
+        if let AnalystAction::Split {
+            actor,
+            sources,
+            name,
+        } = &op.action
+        {
+            new_actor = sources
+                .first()
+                .and_then(|s| self.st.actors.of_source.get(s))
+                .filter(|a| *a != actor)
+                .cloned();
+            if let (Some(n), Some(a)) = (name, &new_actor)
+                && let Some(r) = self.st.actors.records.get_mut(a)
+            {
+                r.name = Some(n.clone());
+                r.touch();
+            }
+        }
+        let touched = actors_in(&changes, context.as_ref());
+        if let Some(rec) = self.st.ops.last_mut() {
+            rec.actors = touched;
+            rec.new_actor = new_actor;
+        }
         let changes = self.emit(changes);
         Ok(OpOutcome { op: id, changes })
+    }
+
+    /// Applies an analyst operation only if `actor` is still at `revision` (the revision the
+    /// caller read, [`ActorRecord::revision`]); otherwise refuses with [`OpError::Stale`] and
+    /// changes nothing.
+    pub fn apply_expecting(
+        &mut self,
+        op: AnalystOp,
+        actor: &ActorId,
+        revision: u64,
+    ) -> Result<OpOutcome, OpError> {
+        let current = self
+            .st
+            .actors
+            .records
+            .get(actor)
+            .map(|r| r.revision)
+            .ok_or_else(|| OpError::UnknownActor(actor.clone()))?;
+        if current != revision {
+            return Err(OpError::Stale {
+                actor: actor.clone(),
+                expected: revision,
+                current,
+            });
+        }
+        self.apply(op)
     }
 
     /// Undoes an operation (time from the environment). The undo is itself logged; when
@@ -1807,6 +2137,8 @@ impl Clusterer {
             effect: Effect::None,
             prior: Vec::new(),
             undone: None,
+            actors: Vec::new(),
+            new_actor: None,
         });
         self.cx = ConstraintIndex::build(&self.st.ops);
         let mut seeds: BTreeSet<SourceId> = BTreeSet::new();
@@ -1814,11 +2146,13 @@ impl Clusterer {
             Effect::Name { actor, previous } => {
                 if let Some(r) = self.st.actors.records.get_mut(actor) {
                     r.name = previous.clone();
+                    r.touch();
                 }
             }
             Effect::Annotate { actor } => {
                 if let Some(r) = self.st.actors.records.get_mut(actor) {
                     r.notes.retain(|n| &n.op != target);
+                    r.touch();
                 }
             }
             Effect::ReviewLimit {
@@ -1829,6 +2163,7 @@ impl Clusterer {
             } => {
                 if let Some(r) = self.st.actors.records.get_mut(actor) {
                     r.review_required = *previous_flag;
+                    r.touch();
                 }
                 seeds.extend(sources.iter().cloned());
             }
@@ -1847,6 +2182,8 @@ impl Clusterer {
             Effect::None => {}
         }
         seeds.extend(rec.prior.iter().map(|(s, _)| s.clone()));
+        // Sources forgotten since (expiry) cannot be re-clustered.
+        seeds.retain(|s| self.st.sources.contains_key(s));
         let mut changes = vec![Change::AnalystUndo {
             op: id.clone(),
             undone: target.clone(),
@@ -1867,6 +2204,15 @@ impl Clusterer {
                 preferred: None,
             };
             changes.extend(self.recluster_region(&region, &cache, &cause, &hint));
+        }
+        let mut touched = actors_in(&changes, rec.actors.first());
+        for a in &rec.actors {
+            if touched.len() < MAX_OP_ACTORS && !touched.contains(a) {
+                touched.push(a.clone());
+            }
+        }
+        if let Some(r) = self.st.ops.last_mut() {
+            r.actors = touched;
         }
         let changes = self.emit(changes);
         Ok(OpOutcome { op: id, changes })
@@ -1914,6 +2260,7 @@ impl Clusterer {
                 self.maintain_at(at);
                 Vec::new()
             }
+            Command::Expire { at } => self.expire_at(at).changes,
         })
     }
 
@@ -2059,6 +2406,20 @@ impl Clusterer {
         &self.st.ops
     }
 
+    /// One logged operation.
+    pub fn op(&self, id: &OpId) -> Option<&OpRecord> {
+        self.st.ops.iter().find(|o| &o.id == id)
+    }
+
+    /// Logged operations that changed `actor` (see [`OpRecord::actors`]), oldest first.
+    pub fn operations_of(&self, actor: &ActorId) -> Vec<&OpRecord> {
+        self.st
+            .ops
+            .iter()
+            .filter(|o| o.actors.contains(actor))
+            .collect()
+    }
+
     /// Stored link between two sources.
     pub fn link_record(&self, a: &SourceId, b: &SourceId) -> Option<&LinkRecord> {
         PairKey::new(a, b).and_then(|p| self.st.links.get(&p))
@@ -2101,10 +2462,21 @@ impl Clusterer {
         v
     }
 
-    /// One campaign.
+    /// One campaign. The identifier of a campaign merged into another resolves to the one
+    /// that absorbed it.
     pub fn campaign(&self, id: &CampaignId) -> Option<CampaignView> {
         let actor_of = |s: &SourceId| self.st.actors.of_source.get(s).cloned();
-        self.st.campaigns.records.get(id).map(|r| r.view(&actor_of))
+        let id = self.st.campaigns.resolve(id)?;
+        self.st
+            .campaigns
+            .records
+            .get(&id)
+            .map(|r| r.view(&actor_of))
+    }
+
+    /// The campaign an identifier names now: itself, or the campaign it was merged into.
+    pub fn resolve_campaign(&self, id: &CampaignId) -> Option<CampaignId> {
+        self.st.campaigns.resolve(id)
     }
 
     /// Sizes and counters.

@@ -40,7 +40,8 @@ impl From<QuotaError> for VfsError {
     }
 }
 
-/// Limits on what one overlay may hold. In shared mode they apply to the shared world.
+/// Limits on what one overlay may hold. In shared mode they apply to the shared world (see
+/// [`VfsConfig::actor_quota`] for limits per actor).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuotaConfig {
@@ -87,6 +88,11 @@ pub struct PersistConfig {
     /// of being embedded in the snapshot. `None` embeds everything.
     #[serde(default)]
     pub externalise_over: Option<u64>,
+    /// On restore, keep the entries of a snapshot that pass validation and report the rest
+    /// ([`crate::VfsEventKind::OverlayPartiallyRestored`]) instead of refusing the whole
+    /// snapshot.
+    #[serde(default)]
+    pub partial_restore: bool,
 }
 
 /// Metadata of entries actors create.
@@ -140,6 +146,29 @@ pub struct Limits {
     pub max_resident_worlds: usize,
     /// Longest symbolic-link target an actor may create.
     pub max_symlink_target_len: usize,
+    /// Largest access-control blob ([`crate::SecurityDescriptor`]) an actor may store.
+    #[serde(default = "default_max_security_len")]
+    pub max_security_len: usize,
+    /// Open handles ([`crate::Vfs::open`]) one world keeps at once; further opens fail
+    /// with [`VfsError::Busy`].
+    #[serde(default = "default_max_open_handles")]
+    pub max_open_handles: usize,
+    /// Named alternate data streams one file may have; creating another fails as the
+    /// file-count quota does.
+    #[serde(default = "default_max_streams_per_file")]
+    pub max_streams_per_file: usize,
+}
+
+fn default_max_security_len() -> usize {
+    64 * 1024
+}
+
+fn default_max_open_handles() -> usize {
+    1024
+}
+
+fn default_max_streams_per_file() -> usize {
+    64
 }
 
 /// Configuration of one filesystem instance.
@@ -164,4 +193,36 @@ pub struct VfsConfig {
     pub new_entries: NewEntryDefaults,
     /// Resource limits that protect the host.
     pub limits: Limits,
+    /// When reads update the access time (the `atime` mount options).
+    #[serde(default)]
+    pub atime: AtimeMode,
+    /// Shared mode: limits on what each actor may add to the shared world, on top of
+    /// [`VfsConfig::quota`]. An actor is charged for the entries it created and for the
+    /// content it last wrote (see the README); `None` charges nobody. Ignored in private
+    /// mode, where the world quota is the actor's.
+    #[serde(default)]
+    pub actor_quota: Option<QuotaConfig>,
+}
+
+/// Access-time updates on read, as the `noatime`, `relatime` and `strictatime` mount
+/// options (and NTFS last-access updates) choose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AtimeMode {
+    /// Reads never change the access time.
+    #[default]
+    Never,
+    /// The access time moves when it is not later than the modification or change time,
+    /// or is more than `relatime_secs` old (Linux `relatime`, 24 hours).
+    Relatime {
+        /// Age after which the access time is refreshed anyway.
+        #[serde(default = "default_relatime_secs")]
+        relatime_secs: u64,
+    },
+    /// Every read sets the access time.
+    Strict,
+}
+
+fn default_relatime_secs() -> u64 {
+    86_400
 }

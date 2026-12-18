@@ -18,6 +18,12 @@
 //! removed or reordered, an enum variant inserted anywhere but the end — is a new
 //! [`ABI_VERSION`]. `crates/rsh-script/ABI.md` is the normative description.
 //!
+//! **Version 2 of the result envelope** ([`RESULT_EFFECTS_VERSION`]) is the only addition so
+//! far: a [`Reply`] whose [`Reply::effects`] are not empty is sent with version 2, its body
+//! the version 1 body followed by the postcard encoding of [`Effects`]. Every other result,
+//! and every call and manifest, keeps version 1, so the bytes of existing modules and hosts
+//! are unchanged; [`decode_result`] accepts both.
+//!
 //! None of these types is recursive, so decoding needs bounded stack whatever the input.
 
 use std::collections::BTreeMap;
@@ -27,6 +33,9 @@ use serde::{Deserialize, Serialize};
 
 /// Version of the ABI this crate speaks. Bumped on any wire-visible change.
 pub const ABI_VERSION: u16 = 1;
+
+/// Version of a result envelope that carries [`Effects`] after its [`HandlerResult`].
+pub const RESULT_EFFECTS_VERSION: u16 = 2;
 
 /// Magic of a [`Call`] envelope.
 pub const CALL_MAGIC: [u8; 4] = *b"RSHI";
@@ -299,6 +308,37 @@ pub struct Reply {
     /// State changes, applied in order.
     pub mutations: Vec<StateMutation>,
     pub annotations: Annotations,
+    /// Requests to the profile runtime beyond state and annotations. Not part of the
+    /// version 1 body: [`encode_result`] sends them in a version 2 envelope when there are
+    /// any, and [`decode_result`] restores them (other serde formats skip the field).
+    #[serde(skip)]
+    pub effects: Effects,
+}
+
+/// What a reply asks of the profile runtime besides state and annotations (result envelope
+/// version 2).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Effects {
+    /// Flow events, applied in order after the route's own events.
+    pub flow_events: Vec<FlowEvent>,
+    /// Name of a latency class of the profile that replaces the route's.
+    pub latency_class: Option<String>,
+}
+
+impl Effects {
+    /// No effect requested.
+    pub fn is_empty(&self) -> bool {
+        self.flow_events.is_empty() && self.latency_class.is_none()
+    }
+}
+
+/// An event for one of the profile's flows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowEvent {
+    /// Flow id.
+    pub flow: String,
+    /// Event name, as in a route's `events`.
+    pub event: String,
 }
 
 /// The exact response to put on the wire.
@@ -479,14 +519,33 @@ impl fmt::Display for EncodeError {
 impl std::error::Error for EncodeError {}
 
 fn encode<T: Serialize>(magic: [u8; 4], value: &T) -> Result<Vec<u8>, EncodeError> {
+    encode_version(magic, ABI_VERSION, value)
+}
+
+fn encode_version<T: Serialize>(
+    magic: [u8; 4],
+    version: u16,
+    value: &T,
+) -> Result<Vec<u8>, EncodeError> {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(&magic);
-    out.extend_from_slice(&ABI_VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     postcard::to_extend(value, out).map_err(|e| EncodeError(e.to_string()))
 }
 
 /// Reads and checks an envelope header, returning the body.
 pub fn split_envelope(magic: [u8; 4], bytes: &[u8]) -> Result<&[u8], DecodeError> {
+    split_envelope_versions(magic, bytes, ABI_VERSION, ABI_VERSION).map(|(_, body)| body)
+}
+
+/// Reads and checks an envelope header whose version may be any of `min..=max`, returning
+/// the version and the body.
+pub fn split_envelope_versions(
+    magic: [u8; 4],
+    bytes: &[u8],
+    min: u16,
+    max: u16,
+) -> Result<(u16, &[u8]), DecodeError> {
     let truncated = DecodeError::Truncated { len: bytes.len() };
     let found: [u8; 4] = bytes
         .get(..4)
@@ -503,13 +562,13 @@ pub fn split_envelope(magic: [u8; 4], bytes: &[u8]) -> Result<&[u8], DecodeError
         });
     }
     let version = u16::from_le_bytes(version);
-    if version != ABI_VERSION {
+    if !(min..=max).contains(&version) {
         return Err(DecodeError::UnsupportedVersion {
             found: version,
-            supported: ABI_VERSION,
+            supported: max,
         });
     }
-    Ok(bytes.get(HEADER_LEN..).unwrap_or_default())
+    Ok((version, bytes.get(HEADER_LEN..).unwrap_or_default()))
 }
 
 fn decode<'a, T: Deserialize<'a>>(magic: [u8; 4], bytes: &'a [u8]) -> Result<T, DecodeError> {
@@ -548,14 +607,42 @@ pub fn decode_call(bytes: &[u8]) -> Result<Call, DecodeError> {
     decode(CALL_MAGIC, bytes)
 }
 
-/// Encodes a result envelope.
+/// Encodes a result envelope: version 1, or [`RESULT_EFFECTS_VERSION`] when the reply has
+/// [`Effects`].
 pub fn encode_result(result: &HandlerResult) -> Result<Vec<u8>, EncodeError> {
-    encode(RESULT_MAGIC, result)
+    match result {
+        HandlerResult::Respond(reply) if !reply.effects.is_empty() => {
+            let out = encode_version(RESULT_MAGIC, RESULT_EFFECTS_VERSION, result)?;
+            postcard::to_extend(&reply.effects, out).map_err(|e| EncodeError(e.to_string()))
+        }
+        _ => encode(RESULT_MAGIC, result),
+    }
 }
 
-/// Decodes a result envelope.
+/// Decodes a result envelope of version 1 or [`RESULT_EFFECTS_VERSION`].
 pub fn decode_result(bytes: &[u8]) -> Result<HandlerResult, DecodeError> {
-    decode(RESULT_MAGIC, bytes)
+    let (version, body) =
+        split_envelope_versions(RESULT_MAGIC, bytes, ABI_VERSION, RESULT_EFFECTS_VERSION)?;
+    let body_error = |e: postcard::Error| DecodeError::Body(e.to_string());
+    let (mut value, rest) = postcard::take_from_bytes::<HandlerResult>(body).map_err(body_error)?;
+    let rest = if version == RESULT_EFFECTS_VERSION {
+        let (effects, rest) = postcard::take_from_bytes::<Effects>(rest).map_err(body_error)?;
+        match &mut value {
+            HandlerResult::Respond(reply) => reply.effects = effects,
+            _ => {
+                return Err(DecodeError::Body(
+                    "effects on a result that is not a reply".to_owned(),
+                ));
+            }
+        }
+        rest
+    } else {
+        rest
+    };
+    if !rest.is_empty() {
+        return Err(DecodeError::TrailingBytes { count: rest.len() });
+    }
+    Ok(value)
 }
 
 /// Encodes a manifest envelope.
@@ -648,6 +735,7 @@ mod tests {
                 }],
                 tags: vec!["t".into()],
             },
+            effects: Effects::default(),
         });
         let bytes = encode_result(&r).unwrap();
         assert_eq!(decode_result(&bytes).unwrap(), r);
@@ -710,6 +798,7 @@ mod tests {
                 op: StateOp::Add(1),
             }],
             annotations: Annotations::default(),
+            effects: Effects::default(),
         });
         let expected: &[u8] = b"RSHR\x01\x00\
             \x01\x01\x01S\x00\x01x\x02\x02\x00\x02\
@@ -762,12 +851,12 @@ mod tests {
             decode_call(&bytes),
             Err(DecodeError::BadMagic { .. })
         ));
-        bytes[4] = 2;
+        bytes[4] = 3;
         assert_eq!(
             decode_result(&bytes),
             Err(DecodeError::UnsupportedVersion {
-                found: 2,
-                supported: 1
+                found: 3,
+                supported: RESULT_EFFECTS_VERSION
             })
         );
         bytes[4] = 1;

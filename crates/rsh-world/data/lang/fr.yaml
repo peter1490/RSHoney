@@ -366,6 +366,9 @@ host_descriptions:
   router: "Routeur – {site.city}"
   switch: "Commutateur cœur – {site.city}"
   workstation: "Poste de travail"
+  wireless_controller: "Contrôleur Wi-Fi"
+  access_point: "Borne Wi-Fi – {site.city}"
+  printer: "Imprimante – {site.city}"
 subnet_descriptions:
   users: "{site.city} – utilisateurs"
   servers: "{site.city} – serveurs"

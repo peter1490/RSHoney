@@ -14,8 +14,10 @@ use crate::output::OutputFormat;
     about = "RSHoney command line: a client of the REST API",
     long_about = "RSHoney command line: a client of the REST API and nothing else.\n\n\
         Environment: RSH_API_URL (base URL), RSH_API_KEY (the key) or RSH_API_KEY_FILE (a file \
-        readable by its owner only), RSH_CA_FILE (extra trusted roots, PEM), RSH_LOG (log \
-        filter, on stderr). The key is never accepted on the command line.\n\n\
+        owned and readable by its user only), RSH_CA_FILE (extra trusted roots, PEM), RSH_PROXY \
+        (HTTP(S) proxy URL), RSH_NO_PROXY (hosts reached directly), RSH_PROXY_CREDENTIALS or \
+        RSH_PROXY_CREDENTIALS_FILE (`user:password` for the proxy), RSH_LOG (log filter, on \
+        stderr). Keys and passwords are never accepted on the command line.\n\n\
         Exit codes: 0 done, 1 local failure, 2 usage, 3 refused by the API, 4 approval \
         pending, 5 precondition failed, 6 network, 8 plan has changes (--detailed-exitcode).",
     disable_help_subcommand = true
@@ -41,6 +43,10 @@ pub struct Global {
     /// PEM file of extra trusted root certificates (default: $RSH_CA_FILE).
     #[arg(long, global = true, value_name = "PATH")]
     pub ca_file: Option<PathBuf>,
+    /// HTTP(S) proxy, `http://host:port` without credentials (default: $RSH_PROXY; never used
+    /// for a loopback API).
+    #[arg(long, global = true, value_name = "URL")]
+    pub proxy: Option<String>,
     /// Output format of stdout.
     #[arg(short, long, global = true, value_enum, default_value_t = OutputFormat::Table)]
     pub output: OutputFormat,
@@ -92,6 +98,51 @@ pub enum Command {
     /// Exploit intelligence and exposure correlation.
     #[command(subcommand)]
     Exploits(ExploitsCmd),
+    /// Cases: open, update, attach alerts, sessions and artifacts (W1, W3).
+    #[command(subcommand)]
+    Cases(CasesCmd),
+    /// Credential intelligence: attempts and matches with the directory (W2).
+    #[command(subcommand)]
+    Credentials(CredentialsCmd),
+    /// Honeytokens and their trips (W3).
+    #[command(subcommand)]
+    Honeytokens(HoneytokensCmd),
+    /// Product profiles and their fidelity scorecards (W4, W5).
+    #[command(subcommand)]
+    Profiles(ProfilesCmd),
+    /// Campaign templates: list and instantiate (W4).
+    #[command(subcommand)]
+    Campaigns(CampaignsCmd),
+    /// Fidelity misses: replay in the lab and close (W5).
+    #[command(subcommand)]
+    Misses(MissesCmd),
+    /// Captured artifacts: read, download, share (W6).
+    #[command(subcommand)]
+    Artifacts(ArtifactsCmd),
+    /// The novelty queue: requests nobody has seen before (W7).
+    #[command(subcommand)]
+    Novelty(NoveltyCmd),
+    /// Disclosure packages for vendors and CERTs (W7).
+    #[command(subcommand)]
+    Disclosures(DisclosuresCmd),
+    /// SIEM hunt queries (KQL, Lucene) for the indicators of a session, artifact or directory
+    /// match.
+    Hunt(HuntArgs),
+    /// Actor clustering: recorded operations, queued requests and their undo.
+    #[command(subcommand)]
+    Actors(ActorsCmd),
+    /// Notification routes of the detection module (SIEM, chat, e-mail, paging).
+    #[command(subcommand)]
+    Routes(RoutesCmd),
+    /// Maintenance windows: alerts held back while they last.
+    #[command(subcommand)]
+    Maintenance(MaintenanceCmd),
+    /// Reports: request, follow, download the rendered output; schedules.
+    #[command(subcommand)]
+    Reports(ReportsCmd),
+    /// Administration: quarantined pipeline events, roll-up rebuilds.
+    #[command(subcommand)]
+    Admin(AdminCmd),
 }
 
 /// `rsh api`.
@@ -188,6 +239,29 @@ pub enum SessionsCmd {
         /// Session id.
         id: String,
     },
+    /// The custody record of a session: sealed manifest, seal check, chain position, recorded
+    /// artifacts and audit trail (every read is audited by the API).
+    Custody {
+        /// Session id.
+        id: String,
+    },
+    /// Reference (lab) responses and lab replays of a session (every read is audited by the
+    /// API). Prints metadata only; the bytes of one reference response are written only to the
+    /// file named with --out.
+    Lab {
+        /// Session id.
+        id: String,
+        /// SHA-256 of the reference response to write (from the listing).
+        #[arg(long, value_name = "SHA256", requires = "out")]
+        reference: Option<String>,
+        /// File for the reference bytes (mode 0600). Captured hostile content: never executed
+        /// or opened by `rsh`.
+        #[arg(long, value_name = "PATH", requires = "reference")]
+        out: Option<PathBuf>,
+        /// Replace an existing --out file.
+        #[arg(long, requires = "out")]
+        force: bool,
+    },
     /// Export every matching session to a file (audited by the API).
     Export {
         /// Filter and range.
@@ -219,6 +293,17 @@ pub enum AlertsCmd {
     Ack {
         /// Alert id.
         id: String,
+        /// Entity tag (default: read the alert first).
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+    /// Attach an alert to a case.
+    Link {
+        /// Alert id.
+        id: String,
+        /// Case id.
+        #[arg(long = "case")]
+        case_id: String,
         /// Entity tag (default: read the alert first).
         #[arg(long)]
         if_match: Option<String>,
@@ -313,15 +398,16 @@ pub enum FleetCmd {
         /// Also delete objects of the declared kinds that the definition does not list.
         #[arg(long)]
         prune: bool,
-        /// Why (required when a change needs a two-person approval request).
+        /// Why (required when a change needs a two-person approval request, and for campaigns
+        /// that declare no reason).
         #[arg(long)]
         reason: Option<String>,
     },
     /// Print the JSON Schema of fleet definitions.
     Schema,
-    /// Print a new identifier for a sensor, persona or decoy.
+    /// Print a new identifier for a sensor, world, persona or decoy.
     NewId {
-        /// `sensor`, `persona` or `decoy`.
+        /// `sensor`, `world`, `persona` or `decoy`.
         kind: String,
     },
 }
@@ -430,5 +516,702 @@ pub enum ExploitsCmd {
     Exposure {
         /// Vulnerability id (CVE).
         vuln: String,
+    },
+}
+
+/// `rsh cases`.
+#[derive(Debug, Subcommand)]
+pub enum CasesCmd {
+    /// List cases.
+    Ls(ListArgs),
+    /// Show one case with its items.
+    Get {
+        /// Case id.
+        id: String,
+    },
+    /// Open a case.
+    Create {
+        /// Title.
+        #[arg(long)]
+        title: String,
+        /// Description.
+        #[arg(long)]
+        description: Option<String>,
+        /// Severity.
+        #[arg(long)]
+        severity: Option<String>,
+        /// Assignee (user or team).
+        #[arg(long)]
+        assignee: Option<String>,
+        /// Tag (repeatable).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+    },
+    /// Change a case (only the options given).
+    Update {
+        /// Case id.
+        id: String,
+        /// Title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Description.
+        #[arg(long)]
+        description: Option<String>,
+        /// Status.
+        #[arg(long)]
+        status: Option<String>,
+        /// Resolution.
+        #[arg(long)]
+        resolution: Option<String>,
+        /// Severity.
+        #[arg(long)]
+        severity: Option<String>,
+        /// Assignee.
+        #[arg(long)]
+        assignee: Option<String>,
+        /// Tags (repeatable; replace the current ones).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Entity tag (default: read the case first).
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+    /// Attach an alert, session, artifact, token trip or note to a case.
+    AddItem {
+        /// Case id.
+        id: String,
+        /// alert, session, artifact, token_trip or note.
+        #[arg(long)]
+        kind: String,
+        /// Identifier of the attached object.
+        #[arg(long = "ref")]
+        ref_id: Option<String>,
+        /// Text (notes).
+        #[arg(long)]
+        text: Option<String>,
+    },
+}
+
+/// `rsh credentials`.
+#[derive(Debug, Subcommand)]
+pub enum CredentialsCmd {
+    /// Credential attempts seen by the decoys.
+    Attempts(ListArgs),
+    /// Attempted user names that match the real directory.
+    Matches(ListArgs),
+    /// Export attempts or directory matches to a file (audited by the API).
+    Export {
+        /// `attempts` or `matches`.
+        #[arg(long, value_enum)]
+        list: CredentialList,
+        /// Filter and range.
+        #[command(flatten)]
+        filter: ListArgs,
+        /// File format.
+        #[arg(long, value_enum)]
+        format: ExportFormat,
+        /// Output file (mode 0600).
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        /// Replace an existing file.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+/// A credential list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CredentialList {
+    /// `listCredentialAttempts`.
+    Attempts,
+    /// `listDirectoryMatches`.
+    Matches,
+}
+
+/// `rsh honeytokens`.
+#[derive(Debug, Subcommand)]
+pub enum HoneytokensCmd {
+    /// List honeytokens (never with their values).
+    Ls(ListArgs),
+    /// Show one honeytoken with its placements.
+    Get {
+        /// Honeytoken id.
+        id: String,
+    },
+    /// Token trips: uses of a honeytoken, on a decoy or a real system.
+    Trips(ListArgs),
+}
+
+/// `rsh profiles`.
+#[derive(Debug, Subcommand)]
+pub enum ProfilesCmd {
+    /// List product profiles.
+    Ls(ListArgs),
+    /// The fidelity scorecard of a profile.
+    Scorecard {
+        /// Profile name.
+        name: String,
+        /// Version (default: the API's choice).
+        #[arg(long)]
+        version: Option<String>,
+    },
+}
+
+/// `rsh campaigns`.
+#[derive(Debug, Subcommand)]
+pub enum CampaignsCmd {
+    /// List campaign templates.
+    Templates(ListArgs),
+    /// Instantiate a template: decoys in draft, one per persona.
+    Apply {
+        /// Template name.
+        template: String,
+        /// Persona, one per decoy in placement order (repeatable).
+        #[arg(long = "persona", required = true)]
+        personas: Vec<String>,
+        /// Why.
+        #[arg(long)]
+        reason: String,
+        /// Decoy name prefix.
+        #[arg(long)]
+        name_prefix: Option<String>,
+        /// Vuln pack instead of the template's (repeatable).
+        #[arg(long = "vuln-pack")]
+        vuln_packs: Vec<String>,
+        /// Deploy at once (templates that are not internet-facing only).
+        #[arg(long)]
+        activate: bool,
+    },
+}
+
+/// `rsh misses`.
+#[derive(Debug, Subcommand)]
+pub enum MissesCmd {
+    /// List fidelity misses.
+    Ls(ListArgs),
+    /// Replay a miss in the lab against the reference.
+    Replay {
+        /// Miss id.
+        id: String,
+        /// Reference system (default: the profile's).
+        #[arg(long)]
+        reference: Option<String>,
+    },
+    /// Close a miss.
+    Close {
+        /// Miss id.
+        id: String,
+        /// fixed, duplicate, accepted, not_reproducible or wont_fix.
+        #[arg(long)]
+        resolution: String,
+        /// Profile version that fixes it (`name@version`).
+        #[arg(long)]
+        fixed_in: Option<String>,
+        /// The miss this one duplicates.
+        #[arg(long)]
+        duplicate_of: Option<String>,
+        /// Note.
+        #[arg(long)]
+        note: Option<String>,
+        /// Entity tag (default: read the miss first).
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+}
+
+/// `rsh artifacts`.
+#[derive(Debug, Subcommand)]
+pub enum ArtifactsCmd {
+    /// List artifacts.
+    Ls(ListArgs),
+    /// Show one artifact: static and sandbox results, extracted indicators.
+    Get {
+        /// SHA-256.
+        sha256: String,
+    },
+    /// Download the stored object to a file (mode 0600; audited by the API).
+    Download {
+        /// SHA-256.
+        sha256: String,
+        /// Output file.
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        /// Replace an existing file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// The established sharing partners (`--destination` of `share`).
+    Destinations,
+    /// Share an artifact with an integration (CTI platform, sandbox).
+    Share {
+        /// SHA-256.
+        sha256: String,
+        /// Destination (an identifier listed by `rsh artifacts destinations`).
+        #[arg(long)]
+        destination: String,
+        /// Traffic Light Protocol marking.
+        #[arg(long)]
+        tlp: String,
+        /// Why.
+        #[arg(long)]
+        reason: String,
+        /// Case it belongs to.
+        #[arg(long = "case")]
+        case_id: Option<String>,
+        /// Include the sample itself.
+        #[arg(long)]
+        include_sample: bool,
+        /// Entity tag (default: read the artifact first).
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+}
+
+/// `rsh novelty`.
+#[derive(Debug, Subcommand)]
+pub enum NoveltyCmd {
+    /// List novelty candidates.
+    Ls {
+        /// Filter, range and paging.
+        #[command(flatten)]
+        list: ListArgs,
+        /// Include closed candidates.
+        #[arg(long)]
+        include_closed: bool,
+    },
+    /// Show one candidate: example preview, verdicts, history.
+    Get {
+        /// Candidate id.
+        id: String,
+    },
+    /// Write the raw bytes of a candidate's best example to a file (mode 0600). Captured
+    /// hostile content: never executed or opened by `rsh`.
+    Example {
+        /// Candidate id.
+        id: String,
+        /// Output file.
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        /// Replace an existing file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Triage a candidate.
+    Triage {
+        /// Candidate id.
+        id: String,
+        /// triaging, known_variant, broken_scanner, confirmed_new or dismissed.
+        #[arg(long)]
+        label: String,
+        /// What it is a variant of.
+        #[arg(long)]
+        of: Option<String>,
+        /// The scanner or tool, for broken_scanner.
+        #[arg(long)]
+        tool: Option<String>,
+        /// Note.
+        #[arg(long)]
+        note: Option<String>,
+        /// Entity tag (default: read the candidate first).
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+}
+
+/// `rsh disclosures`.
+#[derive(Debug, Subcommand)]
+pub enum DisclosuresCmd {
+    /// List disclosure packages.
+    Ls(ListArgs),
+    /// Show one package.
+    Get {
+        /// Disclosure id.
+        id: String,
+    },
+    /// Build a disclosure package (`NewDisclosure` JSON).
+    Create {
+        /// The package: `@FILE` or `-`.
+        #[arg(long, value_name = "@FILE|-")]
+        body: String,
+    },
+}
+
+/// Which text of a hunt to print alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum HuntText {
+    /// Kibana Query Language.
+    Kql,
+    /// Lucene query syntax.
+    Lucene,
+    /// The bare values, `kind,value` lines.
+    Values,
+}
+
+/// `rsh hunt`: exactly one subject.
+#[derive(Debug, Args)]
+#[command(group(
+    clap::ArgGroup::new("subject")
+        .required(true)
+        .args(["session", "artifact", "directory_match"])
+))]
+pub struct HuntArgs {
+    /// Session whose indicators to hunt for.
+    #[arg(long)]
+    pub session: Option<String>,
+    /// Artifact (SHA-256) whose indicators to hunt for.
+    #[arg(long, value_name = "SHA256")]
+    pub artifact: Option<String>,
+    /// Directory match (row identifier of `rsh credentials matches`).
+    #[arg(long, value_name = "ID")]
+    pub directory_match: Option<String>,
+    /// Window start (RFC 3339; default: 30 days before the subject was first seen).
+    #[arg(long)]
+    pub from: Option<String>,
+    /// Window end (RFC 3339, exclusive; default: now).
+    #[arg(long)]
+    pub to: Option<String>,
+    /// Print only this text, unclipped (for pipes): kql, lucene or values.
+    #[arg(long, value_enum)]
+    pub print: Option<HuntText>,
+}
+
+/// `rsh actors`.
+#[derive(Debug, Subcommand)]
+pub enum ActorsCmd {
+    /// Operations recorded on an actor (merge, split, pins, undo), with their ids.
+    Operations {
+        /// Actor id.
+        actor: String,
+        /// Filter, range and paging.
+        #[command(flatten)]
+        list: ListArgs,
+    },
+    /// A request queued for the clustering engine (merge, split, pins, undo) and its outcome,
+    /// with the engine's own `engine_operation`.
+    Operation {
+        /// Request id (`aop_…`, from the queued answer or its `Location`).
+        id: String,
+    },
+    /// Undo an operation. Name the operation or queued request id (`aop_…`), never the engine's
+    /// `engine_operation`: the workers resolve the request to it.
+    Undo {
+        /// Operation or request id (`aop_…`).
+        op: String,
+        /// Why.
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+/// A JSON specification read from a file or stdin, with the entity tag of the revision.
+#[derive(Debug, Clone, Args)]
+pub struct ReplaceArgs {
+    /// Identifier.
+    pub id: String,
+    /// The whole specification as JSON: `@FILE` or `-`.
+    #[arg(long, value_name = "@FILE|-")]
+    pub spec: String,
+    /// Entity tag (default: read the object first).
+    #[arg(long)]
+    pub if_match: Option<String>,
+}
+
+/// One object to delete.
+#[derive(Debug, Clone, Args)]
+pub struct DeleteArgs {
+    /// Identifier.
+    pub id: String,
+    /// Entity tag (default: read the object first).
+    #[arg(long)]
+    pub if_match: Option<String>,
+}
+
+/// `rsh routes`.
+#[derive(Debug, Subcommand)]
+pub enum RoutesCmd {
+    /// List notification routes, with their rate limits and digests.
+    Ls(ListArgs),
+    /// Show one route.
+    Get {
+        /// Route id.
+        id: String,
+    },
+    /// Create a route (`NotificationRoute` JSON, `rate_limit` and `digest` included).
+    Create {
+        /// The route: `@FILE` or `-`.
+        #[arg(long, value_name = "@FILE|-")]
+        spec: String,
+    },
+    /// Replace a route with a whole specification.
+    Replace(ReplaceArgs),
+    /// Delete a route.
+    Delete(DeleteArgs),
+    /// Set or clear the rate limit of a route (the rest of the route is kept).
+    RateLimit(RateLimitArgs),
+    /// Set or clear the digest of a route (the rest of the route is kept).
+    Digest(DigestArgs),
+}
+
+/// `rsh routes rate-limit`.
+#[derive(Debug, Clone, Args)]
+pub struct RateLimitArgs {
+    /// Route id.
+    pub id: String,
+    /// Notifications allowed per window (at least 1).
+    #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
+    pub max: Option<u32>,
+    /// Window length (`10m`, `1h`; at least `1s`).
+    #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
+    pub per: Option<String>,
+    /// Beyond the limit: `digest` (default) or `drop`.
+    #[arg(long, conflicts_with = "clear")]
+    pub overflow: Option<String>,
+    /// Alerts at or above this severity are never rate limited.
+    #[arg(long, conflicts_with = "clear")]
+    pub exempt_min_severity: Option<String>,
+    /// Remove the rate limit.
+    #[arg(long)]
+    pub clear: bool,
+    /// Entity tag (default: read the route first).
+    #[arg(long)]
+    pub if_match: Option<String>,
+}
+
+/// `rsh routes digest`.
+#[derive(Debug, Clone, Args)]
+pub struct DigestArgs {
+    /// Route id.
+    pub id: String,
+    /// Release held notifications this long after the first one was held (at least `1m`).
+    #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
+    pub every: Option<String>,
+    /// Alerts at or above this severity are delivered at once.
+    #[arg(long, conflicts_with = "clear")]
+    pub immediate_min_severity: Option<String>,
+    /// Alerts listed per digest (1 to 1000).
+    #[arg(long, conflicts_with = "clear")]
+    pub max_items: Option<u32>,
+    /// Remove the digest.
+    #[arg(long)]
+    pub clear: bool,
+    /// Entity tag (default: read the route first).
+    #[arg(long)]
+    pub if_match: Option<String>,
+}
+
+/// `rsh maintenance`.
+#[derive(Debug, Subcommand)]
+pub enum MaintenanceCmd {
+    /// List maintenance windows.
+    Ls(ListArgs),
+    /// Show one window.
+    Get {
+        /// Window id.
+        id: String,
+    },
+    /// Create a window, from options or a whole specification (`--spec`).
+    Create(MaintenanceArgs),
+    /// Replace a window with a whole specification.
+    Replace(ReplaceArgs),
+    /// Delete a window.
+    Delete(DeleteArgs),
+}
+
+/// `rsh maintenance create`.
+#[derive(Debug, Clone, Args)]
+pub struct MaintenanceArgs {
+    /// The whole window as JSON (`MaintenanceWindow`): `@FILE` or `-`, instead of the options.
+    #[arg(long, value_name = "@FILE|-", conflicts_with_all = [
+        "reason", "start", "end", "decoys", "sensors", "sensor_groups", "max_severity",
+        "repeat_every", "until", "at",
+    ])]
+    pub spec: Option<String>,
+    /// Why (1–1000 characters).
+    #[arg(long, required_unless_present = "spec")]
+    pub reason: Option<String>,
+    /// Start (RFC 3339). With a calendar: start of the period in which occurrences may start.
+    #[arg(long, required_unless_present = "spec")]
+    pub start: Option<String>,
+    /// End (RFC 3339, at most 7 days after the start; with a calendar, at most 366 days).
+    #[arg(long, required_unless_present = "spec")]
+    pub end: Option<String>,
+    /// Decoy (repeatable).
+    #[arg(long = "decoy")]
+    pub decoys: Vec<String>,
+    /// Sensor (repeatable).
+    #[arg(long = "sensor")]
+    pub sensors: Vec<String>,
+    /// Sensor group (repeatable).
+    #[arg(long = "sensor-group")]
+    pub sensor_groups: Vec<String>,
+    /// Most severe firing held back (default: every severity).
+    #[arg(long)]
+    pub max_severity: Option<String>,
+    /// Repeat interval (`7d`); requires --until.
+    #[arg(long, requires = "until")]
+    pub repeat_every: Option<String>,
+    /// Last repetition starts before this (RFC 3339).
+    #[arg(long)]
+    pub until: Option<String>,
+    /// Calendar recurrence: local start time of each occurrence (`HH:MM` or `HH:MM:SS`).
+    #[arg(long, requires = "duration", conflicts_with_all = ["repeat_every", "until"])]
+    pub at: Option<String>,
+    /// Calendar recurrence: length of each occurrence (`3h`; 1m to 7d).
+    #[arg(long, requires = "at")]
+    pub duration: Option<String>,
+    /// Calendar recurrence: day of the week (repeatable; `sunday`…).
+    #[arg(long = "weekday", requires = "at")]
+    pub weekdays: Vec<String>,
+    /// Calendar recurrence: which occurrence of the weekday in the month (repeatable; 1 to 5,
+    /// or -1 to -5 from the end).
+    #[arg(long = "nth", requires = "at", allow_negative_numbers = true)]
+    pub nth: Vec<i8>,
+    /// Calendar recurrence: day of the month (repeatable; 1 to 31, or -1 to -31 from the end).
+    #[arg(long = "day", requires = "at", allow_negative_numbers = true)]
+    pub days: Vec<i8>,
+    /// Calendar recurrence: month (repeatable; 1 to 12).
+    #[arg(long = "month", requires = "at")]
+    pub months: Vec<u8>,
+    /// Calendar recurrence: fixed offset of local time from UTC (`+02:00`).
+    #[arg(long, requires = "at", allow_hyphen_values = true)]
+    pub utc_offset: Option<String>,
+}
+
+/// Output format of a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ReportFormat {
+    /// A page (`text/html`).
+    Html,
+    /// Markdown.
+    Markdown,
+    /// Structured data.
+    Json,
+    /// A PDF file.
+    Pdf,
+}
+
+impl ReportFormat {
+    /// The contract's value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReportFormat::Html => "html",
+            ReportFormat::Markdown => "markdown",
+            ReportFormat::Json => "json",
+            ReportFormat::Pdf => "pdf",
+        }
+    }
+}
+
+/// `rsh reports`.
+#[derive(Debug, Subcommand)]
+pub enum ReportsCmd {
+    /// List reports and the state of their rendering.
+    Ls(ListArgs),
+    /// Show one report and its rendering job (output digest, media type, size).
+    Get {
+        /// Report id.
+        id: String,
+    },
+    /// Request a report on demand (rendered asynchronously; follow it with `get`).
+    Create {
+        /// weekly_soc_digest, monthly_management, vulnerability or actor.
+        #[arg(long)]
+        kind: String,
+        /// Output format (default: html).
+        #[arg(long, value_enum)]
+        format: Option<ReportFormat>,
+        /// Subject: the vulnerability or actor identifier (those kinds only).
+        #[arg(long)]
+        subject: Option<String>,
+        /// Title (default per kind).
+        #[arg(long)]
+        title: Option<String>,
+        /// Start of the period (RFC 3339; default by kind).
+        #[arg(long)]
+        from: Option<String>,
+        /// End of the period (RFC 3339; default now).
+        #[arg(long)]
+        to: Option<String>,
+        /// Keep decoy addresses, sensor identities and internal host names (needs
+        /// `deception.manage`).
+        #[arg(long)]
+        include_internals: bool,
+    },
+    /// Download the rendered output of a report (by its SHA-256, through `downloadObject`) to
+    /// the file named here, never to a name the server suggests.
+    Download {
+        /// Report id.
+        id: String,
+        /// Output file (mode 0600).
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        /// Replace an existing file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// List report schedules.
+    Schedules(ListArgs),
+    /// Schedule a report for principals of the organisation.
+    Schedule {
+        /// Name (1–200 characters).
+        #[arg(long)]
+        name: String,
+        /// weekly_soc_digest, monthly_management, vulnerability or actor.
+        #[arg(long)]
+        kind: String,
+        /// daily, weekly or monthly.
+        #[arg(long)]
+        cadence: String,
+        /// Hour of the run, UTC (0–23).
+        #[arg(long)]
+        hour: u8,
+        /// Output format (default: html).
+        #[arg(long, value_enum)]
+        format: Option<ReportFormat>,
+        /// Day of a weekly schedule (`monday`…).
+        #[arg(long)]
+        weekday: Option<String>,
+        /// Day (1–28) of a monthly schedule.
+        #[arg(long)]
+        day_of_month: Option<u8>,
+        /// Recipient, `user:<subject>` or `group:<name>` (repeatable).
+        #[arg(long = "recipient")]
+        recipients: Vec<String>,
+        /// Subject of per-vulnerability and per-actor schedules.
+        #[arg(long)]
+        subject: Option<String>,
+        /// Keep internals in every run (needs `deception.manage`).
+        #[arg(long)]
+        include_internals: bool,
+        /// Create it disabled.
+        #[arg(long)]
+        disabled: bool,
+    },
+}
+
+/// `rsh admin`.
+#[derive(Debug, Subcommand)]
+pub enum AdminCmd {
+    /// Events the pipeline quarantined: counts per reason code and the newest events (the
+    /// payloads themselves are never served).
+    Quarantines {
+        /// Only this reason code.
+        #[arg(long)]
+        code: Option<String>,
+        /// Most events (1–500, default 100).
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Rebuild the events store's roll-ups over whole UTC days (at most 31).
+    RebuildRollups {
+        /// First day (RFC 3339; whole UTC days are rebuilt).
+        #[arg(long)]
+        from: String,
+        /// Last day, exclusive (RFC 3339).
+        #[arg(long)]
+        to: String,
+        /// Why (3–1000 characters).
+        #[arg(long)]
+        reason: String,
     },
 }

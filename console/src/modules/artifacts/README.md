@@ -16,9 +16,11 @@ Links (`src/app/paths.ts`): `paths.artifacts`, `paths.artifactsQuery(q)`,
 
 ## Operations used
 
-All four operations of the `artifacts` API module: `listArtifacts`, `getArtifact`,
-`createArtifactArchive`, `shareArtifact`. Also `getListFields` (catalog) and `downloadObject`
-(through `useDownloadHref`, on the `href` of an archive record).
+The operations of the `artifacts` API module: `listArtifacts`, `getArtifact`,
+`createArtifactArchive`, `shareArtifact`, `listShareDestinations`. Also `getListFields`
+(catalog), `downloadObject` (through `useDownloadHref`, on the `href` of an archive record) and
+`buildHuntQuery` (the "Hunt in SIEM" of the indicators tab, KQL and Lucene written by the API,
+text to copy). The list has "Arrived" (channels) and "Media type" (hidden by default) columns.
 
 - **Safe download**: `createArtifactArchive` with a reason (10–1000), an optional case reference
   and an optional own password (sent once, never stored in the console); the 202 record names the
@@ -26,8 +28,12 @@ All four operations of the `artifacts` API module: `listArtifacts`, `getArtifact
   attacker-chosen name. Disabled, with the reason, without `evidence.download` or when the
   platform does not hold the bytes.
 - **Sharing** (outward-facing): a confirmation dialog that says what leaves the organisation,
-  the partner identifier, the TLP marking, the reason, optionally the sample (only with
-  `evidence.download` and held bytes), `If-Match` with the artifact's entity tag. The API's
+  the partner picked from `listShareDestinations` (name, kind, most restrictive marking, samples
+  accepted, approval and agreement reference), the TLP markings that partner accepts, the reason,
+  optionally the sample (only with `evidence.download`, held bytes and a partner that accepts
+  samples), `If-Match` with the artifact's entity tag. A warning when no CTI connector is
+  configured; an empty state when the configuration lists no partner; when the list cannot be
+  read, the identifier is typed as before. The API's
   refusals (not a partner, marking too high, no CTI platform: "nothing was sent") show in the
   dialog. `shareArtifact` declares no `approval_required`, so no `createApproval` flow.
 - Indicators, fetch-and-run URLs, sighting details and names are text only (never links).
@@ -45,8 +51,8 @@ serves it (`src/api/mock/objects.test.ts`).
 
 ## Gaps
 
-- The contract lists no CTI partners: the identifier is typed (a `listShareDestinations`
-  operation would allow a picker).
+- `listShareDestinations` has no mock handler yet (the existing share tests type the partner
+  identifier): in development the dialog shows the typed fallback.
 - `ArtifactWithAnalysis` carries no actor ids and no extracted malware configuration; actors are
   reached through the sources (`address:` filter of the actors list), configuration through the
   indicators, fetch-and-run chains, persistence and embedded-credential kinds.

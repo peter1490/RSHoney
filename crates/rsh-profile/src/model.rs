@@ -7,18 +7,23 @@ use indexmap::IndexMap;
 use rsh_base::Env;
 use serde::{Deserialize, Serialize};
 
-use crate::cond::{BytesMatcher, Cond, PathPattern};
+use crate::coding::Coding;
+use crate::cond::{BytesMatcher, Cond, PathPattern, Range};
 use crate::error::Location;
 use crate::generators::Gen;
+use crate::plan::TimingPlan;
 use crate::plan::{ConnectionDisposition, LineEnding};
 use crate::spec::{
-    FieldSourceSpec, FlowScopeSpec, PackSpec, SplitDomainSpec, StageSpec, ValueScope,
+    CountScopeSpec, DigestAuthAlgorithmSpec, DigestNonceSpec, DigestQopSpec, FieldSourceSpec,
+    FlowScopeSpec, InterimPhaseSpec, NonceCountSpec, PackSpec, SplitDomainSpec, StageSpec,
+    TokenMechanismSpec, ValueScope,
 };
 use crate::state::FlowValue;
 use crate::template::{Encoder, FactPath, Source, Template, VarId};
 
 /// Runtime limits. Every value bounds memory or time spent on one request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Limits {
     /// Body bytes visible to matchers and field parsers.
     pub max_inspect_body: usize,
@@ -34,6 +39,20 @@ pub struct Limits {
     pub max_eval_depth: u32,
     /// Maximum near-miss route identifiers reported.
     pub max_near_misses: usize,
+    /// Times an answer is recomputed when a flow it changes was changed concurrently.
+    pub max_state_retries: u32,
+    /// Multi-leg authentications (NTLM, Negotiate) kept in progress at once; the oldest is
+    /// dropped beyond this.
+    pub max_auth_exchanges: usize,
+    /// Largest decoded authentication token or Digest header considered.
+    pub max_auth_token_bytes: usize,
+    /// Most flow events, honeytokens and state mutations taken from one handler answer
+    /// (each).
+    pub max_handler_effects: usize,
+    /// Most variables a handler keeps per scope (session, actor).
+    pub max_handler_state_keys: usize,
+    /// Largest serialised handler state per scope.
+    pub max_handler_state_bytes: usize,
 }
 
 impl Default for Limits {
@@ -46,6 +65,12 @@ impl Default for Limits {
             max_headers: 256,
             max_eval_depth: 32,
             max_near_misses: 8,
+            max_state_retries: 4,
+            max_auth_exchanges: 4096,
+            max_auth_token_bytes: 16 * 1024,
+            max_handler_effects: 64,
+            max_handler_state_keys: 256,
+            max_handler_state_bytes: 64 * 1024,
         }
     }
 }
@@ -101,6 +126,22 @@ pub(crate) struct CompiledLayer {
     pub answers_when: Option<Cond>,
     pub next_on_no_match: bool,
     pub fallback: Option<usize>,
+    /// Rewrites of the answers of the layers behind this one.
+    pub wraps: Vec<CompiledWrap>,
+}
+
+/// A compiled [`crate::spec::LayerWrapSpec`].
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledWrap {
+    pub when: Option<Cond>,
+    pub status: Option<Range>,
+    /// Lower-case names.
+    pub remove: Vec<Vec<u8>>,
+    pub set: Vec<HeaderTemplate>,
+    pub prepend: Vec<HeaderTemplate>,
+    pub append: Vec<HeaderTemplate>,
+    /// Stateful variables its templates read, dependencies first.
+    pub stateful_vars: Vec<VarId>,
 }
 
 /// Matching key of a route.
@@ -112,10 +153,12 @@ pub(crate) enum RouteKey {
         method: Vec<u8>,
         target: Vec<u8>,
     },
-    /// Exact key whose target is rendered from the decoy's facts at instantiation.
+    /// Exact key whose target is rendered from the decoy's facts at instantiation, or per
+    /// request when it reads the local address (`per_connection`).
     ExactRendered {
         method: Vec<u8>,
         target: Template,
+        per_connection: bool,
     },
     Parametric {
         method: Option<BytesMatcher>,
@@ -152,6 +195,11 @@ pub(crate) enum CompiledBody {
     Seeded {
         pack: usize,
         index: usize,
+    },
+    /// A body rendered, then content-coded.
+    Encoded {
+        inner: Box<CompiledBody>,
+        coding: Coding,
     },
 }
 
@@ -217,6 +265,28 @@ pub(crate) struct CompiledRoute {
     pub stateful_vars: Vec<VarId>,
     /// Answers before the body is read (`before_body`).
     pub before_body: Option<crate::spec::BodyFate>,
+    /// Interim responses preceding its answers (`interim/*.yaml`), in declaration order.
+    pub interim: Vec<CompiledInterim>,
+}
+
+/// An interim (1xx) response of a route.
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledInterim {
+    pub when: Option<Cond>,
+    pub phase: InterimPhaseSpec,
+    pub status: Template,
+    pub headers: Vec<HeaderTemplate>,
+    pub line_ending: LineEnding,
+    pub latency: Option<usize>,
+    /// Stateful variables its templates read, dependencies first (for rendering on the head).
+    pub stateful_vars: Vec<VarId>,
+}
+
+impl CompiledInterim {
+    pub(crate) fn walk(&self, f: &mut dyn FnMut(&Source)) {
+        self.status.walk(f);
+        walk_headers(&self.headers, f);
+    }
 }
 
 /// A flow action.
@@ -286,6 +356,40 @@ pub(crate) struct CompiledCredential {
     pub password: Option<FieldSourceSpec>,
     pub domain: Option<FieldSourceSpec>,
     pub split_domain: SplitDomainSpec,
+    pub scheme: Option<CompiledScheme>,
+    /// Reads only the request head (its sources and `when` ignore the body).
+    pub head_only: bool,
+    /// Mechanism of the external verdicts it takes (`crate::RequestExtras`); `None` for
+    /// Digest extractors.
+    pub verdict_mechanism: Option<String>,
+}
+
+/// A challenge–response scheme.
+#[derive(Clone, Debug)]
+pub(crate) enum CompiledScheme {
+    TokenExchange {
+        mechanism: TokenMechanismSpec,
+        /// Lower-case.
+        scheme: Vec<u8>,
+        /// Lower-case.
+        header: Vec<u8>,
+        service: String,
+    },
+    Digest {
+        realm: Template,
+        /// Lower-case.
+        scheme: Vec<u8>,
+        /// Lower-case.
+        header: Vec<u8>,
+        algorithms: Vec<DigestAuthAlgorithmSpec>,
+        nonce: DigestNonceSpec,
+        service: String,
+        /// Accepted quality-of-protection forms.
+        qop: Vec<DigestQopSpec>,
+        nonce_count: Option<NonceCountSpec>,
+    },
+    /// Takes an external verdict ([`CompiledCredential::verdict_mechanism`]).
+    External,
 }
 
 /// A latency distribution (microseconds).
@@ -297,6 +401,12 @@ pub(crate) enum Distribution {
         from: u64,
         buckets: Vec<(u64, u32)>,
         total: u64,
+    },
+    /// First byte, per-chunk pause and last-byte pause.
+    Split {
+        first: Box<Distribution>,
+        per_chunk: Option<Box<Distribution>>,
+        last: Option<Box<Distribution>>,
     },
 }
 
@@ -310,8 +420,34 @@ fn uniform(env: &dyn Env, lo: u64, hi: u64) -> u64 {
 }
 
 impl Distribution {
+    /// The split timing of an answer with `chunks` body chunks (0 when not chunked), with
+    /// `first_byte` already drawn; `None` unless this is a split distribution.
+    pub(crate) fn sample_timing(
+        &self,
+        env: &dyn Env,
+        first_byte: Duration,
+        chunks: usize,
+    ) -> Option<TimingPlan> {
+        let Distribution::Split {
+            per_chunk, last, ..
+        } = self
+        else {
+            return None;
+        };
+        let chunk_gaps = match per_chunk {
+            Some(d) => (1..chunks).map(|_| d.sample(env)).collect(),
+            None => Vec::new(),
+        };
+        Some(TimingPlan {
+            first_byte,
+            chunk_gaps,
+            last_byte: last.as_ref().map_or(Duration::ZERO, |d| d.sample(env)),
+        })
+    }
+
     pub(crate) fn sample(&self, env: &dyn Env) -> Duration {
         let us = match self {
+            Distribution::Split { first, .. } => return first.sample(env),
             Distribution::Fixed(v) => *v,
             Distribution::Quantiles(q) => match q.len() {
                 0 => 0,
@@ -365,12 +501,16 @@ pub(crate) struct CompiledProfile {
     pub packs: Vec<CompiledPack>,
     pub credentials: Vec<CompiledCredential>,
     pub latency: Vec<Distribution>,
+    /// Class names, in the order of `latency`.
+    pub latency_names: Vec<String>,
     pub default_latency: Option<usize>,
     /// Name → (template, stateful vars).
     pub texts: IndexMap<String, (Template, Vec<VarId>)>,
     pub miss_fallback: Option<usize>,
     pub fact_refs: Vec<FactRef>,
     pub limits: Limits,
+    /// Scopes some `request_count` condition reads.
+    pub count_scopes: Vec<CountScopeSpec>,
 }
 
 /// Calls `f` on every source used by a body.
@@ -387,11 +527,12 @@ pub(crate) fn walk_body(body: &CompiledBody, packs: &[CompiledPack], f: &mut dyn
                 walk_body(&s.body, packs, f);
             }
         }
+        CompiledBody::Encoded { inner, .. } => walk_body(inner, packs, f),
         CompiledBody::Empty | CompiledBody::Static(_) => {}
     }
 }
 
-fn walk_headers(h: &[HeaderTemplate], f: &mut dyn FnMut(&Source)) {
+pub(crate) fn walk_headers(h: &[HeaderTemplate], f: &mut dyn FnMut(&Source)) {
     for h in h {
         match h {
             HeaderTemplate::Pair { value, .. } => value.walk(f),

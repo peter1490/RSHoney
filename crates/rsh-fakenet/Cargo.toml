@@ -24,10 +24,15 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 
 # Crate-specific (not in the workspace table). ring backend, same as rsh-tls; no OpenSSL.
+# HTTP/2 on the sink side (answering, not only recording).
+h2 = "0.4.21"
+http = "1.6.0"
 http-body-util = "0.1.3"
 httparse = "1.10.1"
 hyper = { version = "1.8", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+# Safe wrappers for SO_ORIGINAL_DST and IP_TRANSPARENT (Linux; the rest compiles everywhere).
+socket2 = { version = "0.6.7", features = ["all"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 url = "2.5.9"

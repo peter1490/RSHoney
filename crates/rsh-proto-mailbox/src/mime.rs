@@ -434,6 +434,169 @@ pub(crate) fn parse_params_value(v: &[u8]) -> (Vec<u8>, Vec<(String, String)>) {
     (main, params)
 }
 
+/// One segment of an RFC 2231 parameter.
+struct Segment {
+    index: u32,
+    encoded: bool,
+    value: String,
+}
+
+/// `name*N*`, `name*N`, `name*` → (base name, index, encoded); `None` for a plain name.
+fn rfc2231_key(k: &str) -> Option<(&str, u32, bool)> {
+    let (base, rest) = k.split_once('*')?;
+    if base.is_empty() {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some((base, 0, true));
+    }
+    let (num, encoded) = match rest.strip_suffix('*') {
+        Some(n) => (n, true),
+        None => (rest, false),
+    };
+    if num.is_empty() || num.len() > 3 || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if num.len() > 1 && num.starts_with('0') {
+        return None;
+    }
+    Some((base, num.parse().ok()?, encoded))
+}
+
+/// Percent-encodes what an RFC 2231 extended value cannot carry as is.
+fn pct_encode(v: &str, out: &mut String) {
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+}
+
+fn pct_decode(v: &str) -> Vec<u8> {
+    let b = v.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while let Some(&c) = b.get(i) {
+        if c == b'%'
+            && let (Some(h), Some(l)) = (
+                b.get(i + 1).copied().and_then(hexval),
+                b.get(i + 2).copied().and_then(hexval),
+            )
+        {
+            out.push(h << 4 | l);
+            i += 3;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Joins RFC 2231 continuations (`name*0`, `name*1*`…) into one parameter per name, in the
+/// position of the first segment, and with `decode` turns an extended value
+/// (`charset'language'%XX`) into text. Segments that do not start at 0 or leave a gap are
+/// kept as they were.
+pub(crate) fn rfc2231(params: &[(String, String)], decode: bool) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(params.len());
+    // Groups by lower-case base name: (position in `out`, base as written, segments).
+    let mut groups: Vec<(usize, String, Vec<Segment>)> = Vec::new();
+    for (k, v) in params {
+        match rfc2231_key(k) {
+            None => out.push((k.clone(), v.clone())),
+            Some((base, index, encoded)) => {
+                let lower = base.to_ascii_lowercase();
+                let seg = Segment {
+                    index,
+                    encoded,
+                    value: v.clone(),
+                };
+                match groups.iter_mut().find(|g| g.1.eq_ignore_ascii_case(&lower)) {
+                    Some(g) => g.2.push(seg),
+                    None => {
+                        out.push((String::new(), String::new()));
+                        groups.push((out.len() - 1, base.to_owned(), vec![seg]));
+                    }
+                }
+            }
+        }
+    }
+    let mut extra: Vec<(usize, (String, String))> = Vec::new();
+    for (slot, base, mut segs) in groups {
+        segs.sort_by_key(|s| s.index);
+        let usable = segs.iter().enumerate().all(|(i, s)| s.index as usize == i);
+        let joined = usable.then(|| join_segments(&base, &segs, decode));
+        match joined {
+            Some(pair) => {
+                if let Some(o) = out.get_mut(slot) {
+                    *o = pair;
+                }
+            }
+            None => {
+                // Kept raw: the first segment takes the slot, the others follow it.
+                let mut raw = segs.into_iter().map(|s| {
+                    let star = if s.encoded { "*" } else { "" };
+                    (format!("{base}*{}{star}", s.index), s.value)
+                });
+                if let (Some(o), Some(first)) = (out.get_mut(slot), raw.next()) {
+                    *o = first;
+                }
+                extra.extend(raw.map(|r| (slot, r)));
+            }
+        }
+    }
+    // Insert the kept segments after their first one, last slot first.
+    extra.sort_by_key(|(slot, _)| std::cmp::Reverse(*slot));
+    for (slot, pair) in extra {
+        let at = slot.saturating_add(1).min(out.len());
+        out.insert(at, pair);
+    }
+    out.retain(|(k, _)| !k.is_empty());
+    out
+}
+
+fn join_segments(base: &str, segs: &[Segment], decode: bool) -> (String, String) {
+    let extended = segs.first().is_some_and(|s| s.encoded);
+    if !extended {
+        let v: String = segs.iter().map(|s| s.value.as_str()).collect();
+        return (base.to_owned(), v);
+    }
+    // charset'language'value in the first segment.
+    let first = segs.first().map_or("", |s| s.value.as_str());
+    let mut it = first.splitn(3, '\'');
+    let (charset, lang, v0) = match (it.next(), it.next(), it.next()) {
+        (Some(c), Some(l), Some(v)) => (c, l, v),
+        _ => ("", "", first),
+    };
+    let mut encoded = v0.to_owned();
+    for s in segs.iter().skip(1) {
+        if s.encoded {
+            encoded.push_str(&s.value);
+        } else {
+            pct_encode(&s.value, &mut encoded);
+        }
+    }
+    if decode {
+        let bytes = pct_decode(&encoded);
+        let cs = charset.to_ascii_lowercase();
+        let text = match cs.as_str() {
+            "utf-8" | "utf8" | "us-ascii" | "" => {
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            "iso-8859-1" | "latin1" | "iso_8859-1" => {
+                Some(bytes.iter().map(|&b| char::from(b)).collect())
+            }
+            _ => None,
+        };
+        if let Some(t) = text {
+            return (base.to_owned(), t);
+        }
+    }
+    (format!("{base}*"), format!("{charset}'{lang}'{encoded}"))
+}
+
 fn trim(v: &[u8]) -> &[u8] {
     let s = v
         .iter()

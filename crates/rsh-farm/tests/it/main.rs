@@ -34,6 +34,7 @@ mod svc_directory;
 #[cfg(feature = "svc-directory")]
 mod svc_directory_support;
 mod svc_ftp;
+mod svc_ftp_captured;
 #[cfg(feature = "svc-ftp")]
 mod svc_ftp_support;
 mod svc_mail;

@@ -228,6 +228,7 @@ async fn accept_loop(
                     peer,
                     endpoint: ep,
                     abort: Some(Arc::new(ResetFlag(flag))),
+                    client_syn: None,
                 }));
             }
             Err(e) => {

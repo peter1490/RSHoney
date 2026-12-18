@@ -37,20 +37,30 @@ pub mod frame;
 pub mod hpack;
 pub mod http1;
 pub mod persona;
+mod stream;
 mod types;
+mod view;
 
 pub use conn::serve_connection;
 pub use frame::{ErrorCode, PrioritySpec, SettingEntry, SettingId};
 pub use hpack::{DecodedField, FieldRepresentation, HpackEncoderPolicy};
 pub use persona::{
-    CleartextPolicy, ClientGoawayReaction, DataPolicy, EmptyBodyPolicy, EndStreamPlacement,
-    ErrorPolicy, FlowControlPolicy, GoawayPolicy, H2Persona, H2cUpgradePolicy, Http1Reaction,
-    LastStreamPolicy, Limits, NameCase, PingPolicy, PrefaceFrame, PrefacePolicy, PrefaceTiming,
-    PseudoPlacement, RateLimit, Reaction, ResponseHeaderPolicy, RfcDefault, Scheduling,
-    SettingsAckPolicy, Timeouts, Violation, WindowUpdatePolicy,
+    CleartextPolicy, ClientGoawayReaction, ConnectPolicy, DataPolicy, EmptyBodyPolicy,
+    EndStreamPlacement, ErrorPolicy, FlowControlPolicy, FlushPolicy, GoawayPolicy, H2Persona,
+    H2cUpgradePolicy, Http1Reaction, LastStreamPolicy, Limits, NameCase, PingPolicy, PrefaceFrame,
+    PrefacePolicy, PrefaceTiming, PriorityMode, PseudoPlacement, RateLimit, Reaction,
+    ResponseHeaderPolicy, RfcDefault, Scheduling, SettingsAckPolicy, Timeouts, Violation,
+    WindowUpdatePolicy,
+};
+pub use stream::{
+    BodyChunk, CollectedBody, RequestBodyStream, ResponseWriter, StreamingRequest, WriterClosed,
 };
 pub use types::{
     AppliedReaction, BodyFraming, ClientFingerprint, CloseReason, EntryMode, GoawayInfo, H2Error,
     H2Event, H2Handler, H2Request, H2Summary, PriorityFrameInfo, Response, ResponseField,
     ResponsePlan, StreamEnd, StreamMeta,
+};
+pub use view::{
+    H1RequestView, H1ViewOptions, PseudoFields, h1_request_view, h1_request_view_with,
+    violation_name,
 };

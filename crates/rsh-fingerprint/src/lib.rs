@@ -15,20 +15,24 @@
 //! The uniform result is [`Fingerprint`]; [`Registry`] answers "every fingerprint computable
 //! from this [`Material`]".
 //!
-//! The extended JA4+ family (JA4S, JA4H, JA4X, JA4T, JA4TS) is published under a separate
-//! licence (FoxIO License 1.1) and is compiled only with the `ja4plus` cargo feature, which is
-//! off by default. The base JA4 TLS client fingerprint is BSD-3-Clause and always available.
+//! The extended JA4+ family (JA4S, JA4H, JA4X, JA4T, JA4TS, JA4SSH, JA4L, JA4LS, JA4D, JA4N)
+//! is published under a separate licence (FoxIO License 1.1) and is compiled only with the
+//! `ja4plus` cargo feature, which is off by default. The base JA4 TLS client fingerprint is
+//! BSD-3-Clause and always available.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod fingerprint;
 pub mod http;
 pub mod http2;
+#[cfg(feature = "ja4plus")]
+pub mod ja4plus;
 pub mod jarm;
 pub mod registry;
 pub mod ssh;
 pub mod tcp;
 pub mod tls;
+pub mod trace;
 pub mod x509;
 
 mod hashing;
@@ -49,7 +53,7 @@ pub enum FingerprintError {
     /// The input exceeds a configured bound.
     #[error("limit exceeded: {0}")]
     LimitExceeded(&'static str),
-    /// The input is a variant this crate does not handle (for example an SSLv2 hello).
+    /// The input is a variant this crate does not handle (for example a non-TCP IP payload).
     #[error("unsupported input: {0}")]
     Unsupported(&'static str),
     /// The expected message was not found in the material.

@@ -257,7 +257,7 @@ fn register_content(r: &mut Registrar) {
         Arc::new(crate::modules::sessions::model::MemorySessionStore::default())
             as Arc<dyn crate::modules::sessions::model::SessionStore>
     });
-    r.port(|| Arc::new(rules::StructuralRuleValidator) as Arc<dyn rules::RuleValidator>);
+    r.port(|| Arc::new(rules::EngineRuleValidator) as Arc<dyn rules::RuleValidator>);
     r.port(|| Arc::new(jobs::MemoryRuleTester::new(sessions)) as Arc<dyn jobs::RuleTester>);
     r.port(|| Arc::new(jobs::MemoryRuleRepository::default()) as Arc<dyn jobs::RuleRepository>);
     r.repository::<jobs::DetectionJob>("detection_job", 100_000);

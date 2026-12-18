@@ -55,8 +55,11 @@ pub struct IpSeen {
     pub id: u16,
     /// Total length.
     pub total_length: u16,
-    /// IP options, verbatim.
+    /// IP options (IPv4) or extension headers (IPv6), verbatim.
     pub options: HexBytes,
+    /// Flow label (IPv6; 0 for IPv4).
+    #[serde(default)]
+    pub flow_label: u32,
 }
 
 /// A received SYN, decoded and verbatim.
@@ -225,8 +228,29 @@ pub enum AnomalyKind {
     BadUdpChecksum,
     /// ICMP checksum wrong (dropped).
     BadIcmpChecksum,
-    /// IPv4 fragment (not reassembled; dropped).
+    /// A fragment: reassembled when the persona's `fragments` section says so, else dropped.
     Fragment,
+    /// A fragment overlapped data already held for its datagram.
+    FragmentOverlap,
+    /// Overlapping fragment bytes differed (an evasion signature).
+    FragmentConflict,
+    /// A datagram was not completed in time.
+    FragmentTimeout,
+    /// A fragment was inconsistent (bad length, beyond the maximum datagram size,
+    /// contradicting end, too short) and its datagram was dropped.
+    FragmentInvalid,
+    /// Out-of-order TCP data overlapped held data with different bytes.
+    SegmentConflict,
+    /// A segment carried urgent data.
+    UrgentData,
+    /// A SYN carried data.
+    SynData,
+    /// IPv6 extension headers present.
+    Ipv6Extensions,
+    /// IPv6 routing header with segments left (not for this host; dropped).
+    Ipv6Routing,
+    /// A neighbour solicitation that does not follow RFC 4861 (dropped).
+    BadNeighborSolicitation,
     /// IPv4 options present.
     IpOptions,
     /// Reserved IPv4 flag set.

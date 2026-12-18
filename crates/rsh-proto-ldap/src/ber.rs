@@ -110,10 +110,14 @@ pub enum Deviation {
     /// Elements after the last one the grammar defines, or bytes inside a primitive that
     /// should be empty.
     TrailingData,
+    /// A negative message ID (RFC 4511 allows 0 to 2³¹−1).
+    NegativeMessageId,
+    /// A filter element that is not context-specific, kept as an unknown filter.
+    NonContextFilter,
 }
 
 impl Deviation {
-    const ALL: [Deviation; 7] = [
+    const ALL: [Deviation; 9] = [
         Deviation::NonMinimalLength,
         Deviation::IndefiniteLength,
         Deviation::HighTagForm,
@@ -121,6 +125,8 @@ impl Deviation {
         Deviation::NonCanonicalBoolean,
         Deviation::ConstructedString,
         Deviation::TrailingData,
+        Deviation::NegativeMessageId,
+        Deviation::NonContextFilter,
     ];
 
     fn bit(self) -> u16 {
@@ -139,6 +145,8 @@ pub struct Tolerance {
     pub non_canonical_boolean: bool,
     pub constructed_string: bool,
     pub trailing_data: bool,
+    pub negative_message_id: bool,
+    pub non_context_filter: bool,
 }
 
 impl Tolerance {
@@ -152,6 +160,8 @@ impl Tolerance {
             Deviation::NonCanonicalBoolean => self.non_canonical_boolean,
             Deviation::ConstructedString => self.constructed_string,
             Deviation::TrailingData => self.trailing_data,
+            Deviation::NegativeMessageId => self.negative_message_id,
+            Deviation::NonContextFilter => self.non_context_filter,
         }
     }
 
@@ -165,6 +175,8 @@ impl Tolerance {
             non_canonical_boolean: true,
             constructed_string: true,
             trailing_data: true,
+            negative_message_id: true,
+            non_context_filter: true,
         }
     }
 }
@@ -752,6 +764,42 @@ pub fn tlv(tag: Tag, content: &[u8], form: LengthForm) -> Vec<u8> {
     let mut out = Vec::with_capacity(content.len() + 6);
     push_tlv(&mut out, tag, content, form);
     out
+}
+
+/// Contents of one definite-length element at the start of `el` (tag and length skipped),
+/// `None` when the header does not parse or the contents are truncated.
+pub fn content_of(el: &[u8]) -> Option<&[u8]> {
+    let first = *el.first()?;
+    let mut i = 1usize;
+    if first & 0x1f == 0x1f {
+        loop {
+            let b = *el.get(i)?;
+            i += 1;
+            if b & 0x80 == 0 {
+                break;
+            }
+            if i > 6 {
+                return None;
+            }
+        }
+    }
+    let l = *el.get(i)?;
+    i += 1;
+    let len = if l & 0x80 == 0 {
+        usize::from(l)
+    } else {
+        let n = usize::from(l & 0x7f);
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let mut v = 0usize;
+        for _ in 0..n {
+            v = (v << 8) | usize::from(*el.get(i)?);
+            i += 1;
+        }
+        v
+    };
+    el.get(i..i.checked_add(len)?)
 }
 
 /// Minimal two's-complement contents of an INTEGER.

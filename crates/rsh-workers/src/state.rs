@@ -10,16 +10,30 @@
 //! Backends:
 //!
 //! * [`MemoryStateBackend`]: tests and the replay command.
-//! * [`KvStateBackend`]: a bus key-value bucket (JetStream in production). Values are chunked to
-//!   fit the bucket's value limit; a head record naming the chunks and their SHA-256 is written
-//!   last, so a checkpoint is either complete or invisible.
-//! * [`StoreStateBackend`]: rsh-store's keyed-document table (PostgreSQL), chunked like the
+//! * [`KvStateBackend`]: a bus key-value bucket (JetStream in production). Checkpoints are
+//!   incremental (see `incremental.rs`): content-defined chunks stored once under their
+//!   SHA-256, a manifest per checkpoint, and a head record naming the manifest written last, so
+//!   a checkpoint is either complete or invisible and a commit writes only the chunks that
+//!   changed. Checkpoints written whole by earlier versions are still read.
+//! * [`StoreStateBackend`]: rsh-store's keyed-document table (PostgreSQL), incremental like the
 //!   bucket backend, the head written under compare-and-set.
 //! * [`FileStateBackend`]: one file, replaced atomically (development).
+//!
+//! **Orphan sweep.** A commit deletes what the previous checkpoint used and the new one does
+//! not, and the chunks of commits that failed in this process. Chunks written by a process
+//! that crashed before its head moved, or deletes that failed, are left behind; the chunked
+//! backends therefore list their namespace every [`OrphanSweep::every`] commits (the first
+//! commit after start included), right after the head moved and before the next commit
+//! starts, and delete every chunk key (`k<sha256>`) and head part (`c<id>.<n>`) the new head
+//! does not use. Keys of any other shape are left alone. The listing and the deletes are
+//! bounded ([`OrphanSweep`]); a sweep that fails or times out is logged and never fails the
+//! commit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -27,6 +41,10 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::idempotency::sha256;
+
+mod incremental;
+
+use self::incremental::{ChunkIo, MANIFEST_FORMAT, Manifest};
 
 /// Encoding magic and version.
 const MAGIC: &[u8; 8] = b"RSHCKPT1";
@@ -275,13 +293,344 @@ impl StateBackend for MemoryStateBackend {
     }
 }
 
-/// Head record of [`KvStateBackend`].
+/// Head record of [`KvStateBackend`] and [`StoreStateBackend`]: the chunks `c<id>.<n>` hold
+/// the whole encoded checkpoint (earlier versions) or, with `format: manifest/1`, its
+/// manifest.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct KvHead {
     id: u64,
     chunks: u32,
     len: u64,
     sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format: Option<String>,
+}
+
+impl KvHead {
+    fn is_manifest(&self) -> bool {
+        self.format.as_deref() == Some(MANIFEST_FORMAT)
+    }
+}
+
+/// What an incremental backend remembers between commits.
+#[derive(Default)]
+struct IncrementalState {
+    /// The last manifest committed or loaded.
+    last: Option<Manifest>,
+    /// Chunks written by commits that failed (deleted once a commit no longer needs them).
+    garbage: BTreeSet<String>,
+    /// Commits that moved the head since start.
+    commits: u64,
+}
+
+/// Orphan sweep of the chunked backends (see the module documentation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OrphanSweep {
+    /// Sweep after every `every` commits, the first commit after start included; 0: never.
+    pub every: u32,
+    /// Most keys listed per sweep (orphans beyond are found by a later sweep once the
+    /// earlier ones are gone).
+    pub max_keys: usize,
+    /// Most keys deleted per sweep.
+    pub max_deletes: usize,
+    /// Deadline of the listing, milliseconds.
+    pub list_timeout_ms: u64,
+}
+
+impl Default for OrphanSweep {
+    fn default() -> Self {
+        Self {
+            every: 100,
+            max_keys: 100_000,
+            max_deletes: 10_000,
+            list_timeout_ms: 30_000,
+        }
+    }
+}
+
+/// What the orphan sweeps of a backend did.
+#[derive(Debug, Default)]
+pub struct SweepStats {
+    /// Sweeps run.
+    pub sweeps: AtomicU64,
+    /// Orphan keys deleted.
+    pub deleted: AtomicU64,
+    /// Sweeps whose listing hit `max_keys` or whose deletes hit `max_deletes`.
+    pub truncated: AtomicU64,
+    /// Sweeps that failed (listing refused or timed out).
+    pub failed: AtomicU64,
+}
+
+/// Whether `key` has the shape of a head part key (`c<id>.<n>`).
+fn is_head_part_key(key: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit());
+    key.strip_prefix('c')
+        .and_then(|r| r.split_once('.'))
+        .is_some_and(|(id, n)| digits(id) && digits(n))
+}
+
+/// Counts a commit; whether the sweep is due.
+fn sweep_due(inc: &Mutex<IncrementalState>, sweep: &OrphanSweep) -> bool {
+    let mut g = inc.lock();
+    let due = sweep.every > 0 && g.commits % u64::from(sweep.every) == 0;
+    g.commits = g.commits.saturating_add(1);
+    due
+}
+
+/// Deletes the chunk keys and head parts of the namespace that `head` and `manifest` (the
+/// checkpoint just committed) do not use.
+async fn sweep_orphans(
+    io: &dyn ChunkIo,
+    head: &KvHead,
+    manifest: &Manifest,
+    sweep: &OrphanSweep,
+    stats: &SweepStats,
+    namespace: &str,
+    key: impl Fn(u64, u32) -> String,
+) {
+    stats.sweeps.fetch_add(1, Ordering::Relaxed);
+    let listed = tokio::time::timeout(
+        Duration::from_millis(sweep.list_timeout_ms.max(1)),
+        io.list(sweep.max_keys),
+    )
+    .await;
+    let (keys, mut truncated) = match listed {
+        Ok(Ok(l)) => l,
+        Ok(Err(e)) => {
+            stats.failed.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(namespace, error = %e, "checkpoint orphan sweep: listing failed");
+            return;
+        }
+        Err(_) => {
+            stats.failed.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(namespace, "checkpoint orphan sweep: listing timed out");
+            return;
+        }
+    };
+    let keep_chunks: BTreeSet<String> = manifest
+        .chunk_set()
+        .iter()
+        .map(|d| incremental::chunk_key(d))
+        .collect();
+    let keep_parts: BTreeSet<String> = (0..head.chunks).map(|n| key(head.id, n)).collect();
+    let mut deleted = 0usize;
+    for k in keys {
+        let orphan = (incremental::is_chunk_key(&k) && !keep_chunks.contains(&k))
+            || (is_head_part_key(&k) && !keep_parts.contains(&k));
+        if !orphan {
+            continue;
+        }
+        if deleted >= sweep.max_deletes {
+            truncated = true;
+            break;
+        }
+        io.delete(&k).await;
+        deleted = deleted.saturating_add(1);
+    }
+    stats.deleted.fetch_add(
+        u64::try_from(deleted).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    if truncated {
+        stats.truncated.fetch_add(1, Ordering::Relaxed);
+    }
+    if deleted > 0 {
+        tracing::info!(namespace, deleted, truncated, "checkpoint orphan sweep");
+    }
+}
+
+/// Reads the head's chunks `c<id>.<n>` (whole checkpoint or manifest) and checks the digest.
+async fn read_head_chunks(
+    io: &dyn ChunkIo,
+    head: &KvHead,
+    key: impl Fn(u64, u32) -> String,
+) -> Result<Vec<u8>, StateError> {
+    let len = usize::try_from(head.len).map_err(|_| StateError::Corrupt("length".into()))?;
+    if len > MAX_CHECKPOINT {
+        return Err(StateError::Corrupt("too large".into()));
+    }
+    let mut bytes = Vec::with_capacity(len);
+    for n in 0..head.chunks {
+        let value = io
+            .get(&key(head.id, n))
+            .await?
+            .ok_or_else(|| StateError::Corrupt(format!("chunk {n} missing")))?;
+        if bytes.len().saturating_add(value.len()) > len {
+            return Err(StateError::Corrupt("chunks longer than head".into()));
+        }
+        bytes.extend_from_slice(&value);
+    }
+    if bytes.len() != len || hex::encode(sha256(&bytes)) != head.sha256 {
+        return Err(StateError::Corrupt("head digest mismatch".into()));
+    }
+    Ok(bytes)
+}
+
+/// The manifest the previous head names (from memory when it is the last one committed).
+async fn previous_manifest(
+    io: &dyn ChunkIo,
+    head: Option<&KvHead>,
+    inc: &Mutex<IncrementalState>,
+    key: impl Fn(u64, u32) -> String,
+) -> Option<Manifest> {
+    let head = head.filter(|h| h.is_manifest())?;
+    if let Some(m) = inc.lock().last.clone().filter(|m| m.id() == head.id) {
+        return Some(m);
+    }
+    let bytes = read_head_chunks(io, head, key).await.ok()?;
+    Manifest::decode(&bytes).ok()
+}
+
+/// Writes the new chunks and the manifest of `checkpoint`; returns the head to write and the
+/// manifest. Chunks written are recorded as garbage until the head is written.
+async fn write_incremental(
+    io: &dyn ChunkIo,
+    checkpoint: &Checkpoint,
+    chunk_bytes: usize,
+    previous: Option<&Manifest>,
+    inc: &Mutex<IncrementalState>,
+    key: impl Fn(u64, u32) -> String,
+) -> Result<(KvHead, Manifest), StateError> {
+    let (manifest, chunks) = incremental::split(checkpoint, chunk_bytes);
+    let existing = previous.map(Manifest::chunk_set).unwrap_or_default();
+    let mut written = BTreeSet::new();
+    let res = incremental::write_new(io, &chunks, &existing, &mut written).await;
+    inc.lock().garbage.extend(written);
+    res?;
+    let bytes = manifest.encode()?;
+    let parts: Vec<&[u8]> = bytes.chunks(chunk_bytes).collect();
+    let count = u32::try_from(parts.len())
+        .map_err(|_| StateError::Backend("checkpoint manifest too large".into()))?;
+    for (n, c) in parts.iter().enumerate() {
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        io.put(&key(checkpoint.id, n), Bytes::copy_from_slice(c))
+            .await?;
+    }
+    let head = KvHead {
+        id: checkpoint.id,
+        chunks: count,
+        len: bytes.len() as u64,
+        sha256: hex::encode(sha256(&bytes)),
+        format: Some(MANIFEST_FORMAT.to_owned()),
+    };
+    Ok((head, manifest))
+}
+
+/// After the head moved to `manifest`: deletes the previous head's chunks, the chunks the
+/// previous manifest and failed commits wrote that `manifest` no longer references.
+async fn clean_up(
+    io: &dyn ChunkIo,
+    previous_head: Option<&KvHead>,
+    previous: Option<&Manifest>,
+    manifest: Manifest,
+    inc: &Mutex<IncrementalState>,
+    key: impl Fn(u64, u32) -> String,
+) {
+    if let Some(prev) = previous_head.filter(|p| p.id != manifest.id()) {
+        for n in 0..prev.chunks {
+            io.delete(&key(prev.id, n)).await;
+        }
+    }
+    let keep = manifest.chunk_set();
+    let mut old = previous.map(Manifest::chunk_set).unwrap_or_default();
+    {
+        let mut g = inc.lock();
+        old.extend(std::mem::take(&mut g.garbage));
+        g.last = Some(manifest);
+    }
+    incremental::delete_unreferenced(io, &old, &keep).await;
+}
+
+/// Loads the checkpoint a head names (whole or manifest).
+async fn load_from_head(
+    io: &dyn ChunkIo,
+    head: &KvHead,
+    inc: &Mutex<IncrementalState>,
+    key: impl Fn(u64, u32) -> String,
+) -> Result<Checkpoint, StateError> {
+    let bytes = read_head_chunks(io, head, key).await?;
+    if !head.is_manifest() {
+        return Checkpoint::decode(&bytes);
+    }
+    let manifest = Manifest::decode(&bytes)?;
+    let checkpoint = incremental::assemble(io, manifest.clone()).await?;
+    inc.lock().last = Some(manifest);
+    Ok(checkpoint)
+}
+
+struct KvChunks<'a> {
+    kv: &'a dyn rsh_bus::KvStore,
+    namespace: &'a str,
+}
+
+#[async_trait]
+impl ChunkIo for KvChunks<'_> {
+    async fn put(&self, key: &str, value: Bytes) -> Result<(), StateError> {
+        self.kv
+            .put(&format!("{}.{key}", self.namespace), value, None)
+            .await
+            .map(|_| ())
+            .map_err(|e| StateError::Backend(e.to_string()))
+    }
+    async fn get(&self, key: &str) -> Result<Option<Bytes>, StateError> {
+        self.kv
+            .get(&format!("{}.{key}", self.namespace))
+            .await
+            .map(|e| e.map(|e| e.value))
+            .map_err(|e| StateError::Backend(e.to_string()))
+    }
+    async fn delete(&self, key: &str) {
+        let _ = self.kv.delete(&format!("{}.{key}", self.namespace)).await;
+    }
+    async fn list(&self, limit: usize) -> Result<(Vec<String>, bool), StateError> {
+        let prefix = format!("{}.", self.namespace);
+        let l = self
+            .kv
+            .keys(&prefix, limit)
+            .await
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        let keys = l
+            .keys
+            .iter()
+            .filter_map(|k| k.strip_prefix(&prefix).map(str::to_owned))
+            .collect();
+        Ok((keys, l.truncated))
+    }
+}
+
+struct StoreChunks<'a> {
+    store: &'a dyn rsh_store::actor_state::CasActorStateStore,
+    namespace: &'a str,
+}
+
+#[async_trait]
+impl ChunkIo for StoreChunks<'_> {
+    async fn put(&self, key: &str, value: Bytes) -> Result<(), StateError> {
+        self.store
+            .put(self.namespace, key, value, None)
+            .await
+            .map_err(|e| StateError::Backend(e.to_string()))
+    }
+    async fn get(&self, key: &str) -> Result<Option<Bytes>, StateError> {
+        self.store
+            .get(self.namespace, key)
+            .await
+            .map_err(|e| StateError::Backend(e.to_string()))
+    }
+    async fn delete(&self, key: &str) {
+        let _ = self.store.delete(self.namespace, key).await;
+    }
+    async fn list(&self, limit: usize) -> Result<(Vec<String>, bool), StateError> {
+        let mut keys = self
+            .store
+            .keys(self.namespace, limit.saturating_add(1))
+            .await
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        let truncated = keys.len() > limit;
+        keys.truncate(limit);
+        Ok((keys, truncated))
+    }
 }
 
 /// Checkpoints in a bus key-value bucket.
@@ -292,6 +641,9 @@ pub struct KvStateBackend {
     kv: Arc<dyn rsh_bus::KvStore>,
     namespace: String,
     chunk_bytes: usize,
+    inc: Mutex<IncrementalState>,
+    sweep: OrphanSweep,
+    sweep_stats: Arc<SweepStats>,
 }
 
 impl std::fmt::Debug for KvStateBackend {
@@ -324,15 +676,32 @@ impl KvStateBackend {
             kv,
             namespace: namespace.to_owned(),
             chunk_bytes: chunk_bytes.max(1024),
+            inc: Mutex::new(IncrementalState::default()),
+            sweep: OrphanSweep::default(),
+            sweep_stats: Arc::new(SweepStats::default()),
         })
+    }
+
+    /// Uses `sweep` for the orphan sweep (default: [`OrphanSweep::default`]).
+    pub fn with_orphan_sweep(mut self, sweep: OrphanSweep) -> Self {
+        self.sweep = sweep;
+        self
+    }
+
+    /// What the orphan sweeps did.
+    pub fn sweep_stats(&self) -> Arc<SweepStats> {
+        self.sweep_stats.clone()
     }
 
     fn head_key(&self) -> String {
         format!("{}.head", self.namespace)
     }
 
-    fn chunk_key(&self, id: u64, n: u32) -> String {
-        format!("{}.c{id}.{n}", self.namespace)
+    fn io(&self) -> KvChunks<'_> {
+        KvChunks {
+            kv: self.kv.as_ref(),
+            namespace: &self.namespace,
+        }
     }
 
     async fn head(&self) -> Result<Option<KvHead>, StateError> {
@@ -357,39 +726,48 @@ impl StateBackend for KvStateBackend {
     }
 
     async fn commit(&self, checkpoint: &Checkpoint) -> Result<(), StateError> {
-        let bytes = checkpoint.encode();
+        let io = self.io();
         let previous = self.head().await.ok().flatten();
-        let chunks: Vec<&[u8]> = bytes.chunks(self.chunk_bytes).collect();
-        let count = u32::try_from(chunks.len())
-            .map_err(|_| StateError::Backend("checkpoint too large".into()))?;
-        for (n, c) in chunks.iter().enumerate() {
-            let n = u32::try_from(n).unwrap_or(u32::MAX);
-            self.kv
-                .put(
-                    &self.chunk_key(checkpoint.id, n),
-                    Bytes::copy_from_slice(c),
-                    None,
-                )
-                .await
-                .map_err(|e| StateError::Backend(e.to_string()))?;
-        }
-        let head = KvHead {
-            id: checkpoint.id,
-            chunks: count,
-            len: bytes.len() as u64,
-            sha256: hex::encode(sha256(&bytes)),
-        };
+        let prev_manifest =
+            previous_manifest(&io, previous.as_ref(), &self.inc, head_chunk_key).await;
+        let (head, manifest) = write_incremental(
+            &io,
+            checkpoint,
+            self.chunk_bytes,
+            prev_manifest.as_ref(),
+            &self.inc,
+            head_chunk_key,
+        )
+        .await?;
         let head_bytes =
             serde_json::to_vec(&head).map_err(|e| StateError::Backend(e.to_string()))?;
         self.kv
             .put(&self.head_key(), Bytes::from(head_bytes), None)
             .await
             .map_err(|e| StateError::Backend(e.to_string()))?;
-        // The previous checkpoint is no longer reachable: delete its chunks (best effort).
-        if let Some(prev) = previous.filter(|p| p.id != checkpoint.id) {
-            for n in 0..prev.chunks {
-                let _ = self.kv.delete(&self.chunk_key(prev.id, n)).await;
-            }
+        let sweep = sweep_due(&self.inc, &self.sweep).then(|| manifest.clone());
+        // The previous checkpoint is no longer reachable: delete what only it used (best
+        // effort).
+        clean_up(
+            &io,
+            previous.as_ref(),
+            prev_manifest.as_ref(),
+            manifest,
+            &self.inc,
+            head_chunk_key,
+        )
+        .await;
+        if let Some(m) = sweep {
+            sweep_orphans(
+                &io,
+                &head,
+                &m,
+                &self.sweep,
+                &self.sweep_stats,
+                &self.namespace,
+                head_chunk_key,
+            )
+            .await;
         }
         Ok(())
     }
@@ -398,28 +776,15 @@ impl StateBackend for KvStateBackend {
         let Some(head) = self.head().await? else {
             return Ok(None);
         };
-        let len = usize::try_from(head.len).map_err(|_| StateError::Corrupt("length".into()))?;
-        if len > MAX_CHECKPOINT {
-            return Err(StateError::Corrupt("too large".into()));
-        }
-        let mut bytes = Vec::with_capacity(len);
-        for n in 0..head.chunks {
-            let entry = self
-                .kv
-                .get(&self.chunk_key(head.id, n))
-                .await
-                .map_err(|e| StateError::Backend(e.to_string()))?
-                .ok_or_else(|| StateError::Corrupt(format!("chunk {n} missing")))?;
-            if bytes.len().saturating_add(entry.value.len()) > len {
-                return Err(StateError::Corrupt("chunks longer than head".into()));
-            }
-            bytes.extend_from_slice(&entry.value);
-        }
-        if bytes.len() != len || hex::encode(sha256(&bytes)) != head.sha256 {
-            return Err(StateError::Corrupt("head digest mismatch".into()));
-        }
-        Checkpoint::decode(&bytes).map(Some)
+        load_from_head(&self.io(), &head, &self.inc, head_chunk_key)
+            .await
+            .map(Some)
     }
+}
+
+/// Key of chunk `n` of the head record of checkpoint `id` (relative to the namespace).
+fn head_chunk_key(id: u64, n: u32) -> String {
+    format!("c{id}.{n}")
 }
 
 /// Checkpoints in rsh-store's keyed-document table (PostgreSQL in production; the
@@ -433,6 +798,9 @@ pub struct StoreStateBackend {
     store: Arc<dyn rsh_store::actor_state::CasActorStateStore>,
     namespace: String,
     chunk_bytes: usize,
+    inc: Mutex<IncrementalState>,
+    sweep: OrphanSweep,
+    sweep_stats: Arc<SweepStats>,
 }
 
 impl std::fmt::Debug for StoreStateBackend {
@@ -467,11 +835,28 @@ impl StoreStateBackend {
             store,
             namespace: format!("rsh-workers/checkpoint/{name}"),
             chunk_bytes: chunk_bytes.clamp(1024, max.max(1024)),
+            inc: Mutex::new(IncrementalState::default()),
+            sweep: OrphanSweep::default(),
+            sweep_stats: Arc::new(SweepStats::default()),
         })
     }
 
-    fn chunk_key(id: u64, n: u32) -> String {
-        format!("c{id}.{n}")
+    /// Uses `sweep` for the orphan sweep (default: [`OrphanSweep::default`]).
+    pub fn with_orphan_sweep(mut self, sweep: OrphanSweep) -> Self {
+        self.sweep = sweep;
+        self
+    }
+
+    /// What the orphan sweeps did.
+    pub fn sweep_stats(&self) -> Arc<SweepStats> {
+        self.sweep_stats.clone()
+    }
+
+    fn io(&self) -> StoreChunks<'_> {
+        StoreChunks {
+            store: self.store.as_ref(),
+            namespace: &self.namespace,
+        }
     }
 
     async fn head(&self) -> Result<Option<(KvHead, i64)>, StateError> {
@@ -497,8 +882,6 @@ impl StateBackend for StoreStateBackend {
     }
 
     async fn commit(&self, checkpoint: &Checkpoint) -> Result<(), StateError> {
-        let backend = |e: rsh_core::ports::PortError| StateError::Backend(e.to_string());
-        let bytes = checkpoint.encode();
         let previous = match self.head().await {
             Ok(h) => h,
             // A damaged head is replaced (its revision is needed for the write).
@@ -514,33 +897,25 @@ impl StateBackend for StoreStateBackend {
                             chunks: 0,
                             len: 0,
                             sha256: String::new(),
+                            format: None,
                         },
                         e.revision,
                     )
                 }),
             Err(e) => return Err(e),
         };
-        let chunks: Vec<&[u8]> = bytes.chunks(self.chunk_bytes).collect();
-        let count = u32::try_from(chunks.len())
-            .map_err(|_| StateError::Backend("checkpoint too large".into()))?;
-        for (n, c) in chunks.iter().enumerate() {
-            let n = u32::try_from(n).unwrap_or(u32::MAX);
-            self.store
-                .put(
-                    &self.namespace,
-                    &Self::chunk_key(checkpoint.id, n),
-                    Bytes::copy_from_slice(c),
-                    None,
-                )
-                .await
-                .map_err(backend)?;
-        }
-        let head = KvHead {
-            id: checkpoint.id,
-            chunks: count,
-            len: bytes.len() as u64,
-            sha256: hex::encode(sha256(&bytes)),
-        };
+        let io = self.io();
+        let previous_head = previous.as_ref().map(|(h, _)| h);
+        let prev_manifest = previous_manifest(&io, previous_head, &self.inc, head_chunk_key).await;
+        let (head, manifest) = write_incremental(
+            &io,
+            checkpoint,
+            self.chunk_bytes,
+            prev_manifest.as_ref(),
+            &self.inc,
+            head_chunk_key,
+        )
+        .await?;
         let head_bytes =
             serde_json::to_vec(&head).map_err(|e| StateError::Backend(e.to_string()))?;
         let outcome = self
@@ -555,18 +930,35 @@ impl StateBackend for StoreStateBackend {
             .await
             .map_err(|e| StateError::Backend(e.to_string()))?;
         if !outcome.is_applied() {
+            // Another pipeline moved the head: what this commit wrote is not ours to keep,
+            // and the remembered manifest may be stale.
+            self.inc.lock().last = None;
             return Err(StateError::Backend(format!(
                 "the checkpoint head of {} moved during the commit (another pipeline writes it?)",
                 self.namespace
             )));
         }
-        if let Some((prev, _)) = previous.filter(|(p, _)| p.id != checkpoint.id) {
-            for n in 0..prev.chunks {
-                let _ = self
-                    .store
-                    .delete(&self.namespace, &Self::chunk_key(prev.id, n))
-                    .await;
-            }
+        let sweep = sweep_due(&self.inc, &self.sweep).then(|| manifest.clone());
+        clean_up(
+            &io,
+            previous_head,
+            prev_manifest.as_ref(),
+            manifest,
+            &self.inc,
+            head_chunk_key,
+        )
+        .await;
+        if let Some(m) = sweep {
+            sweep_orphans(
+                &io,
+                &head,
+                &m,
+                &self.sweep,
+                &self.sweep_stats,
+                &self.namespace,
+                head_chunk_key,
+            )
+            .await;
         }
         Ok(())
     }
@@ -575,27 +967,9 @@ impl StateBackend for StoreStateBackend {
         let Some((head, _)) = self.head().await? else {
             return Ok(None);
         };
-        let len = usize::try_from(head.len).map_err(|_| StateError::Corrupt("length".into()))?;
-        if len > MAX_CHECKPOINT {
-            return Err(StateError::Corrupt("too large".into()));
-        }
-        let mut bytes = Vec::with_capacity(len);
-        for n in 0..head.chunks {
-            let value = self
-                .store
-                .get(&self.namespace, &Self::chunk_key(head.id, n))
-                .await
-                .map_err(|e| StateError::Backend(e.to_string()))?
-                .ok_or_else(|| StateError::Corrupt(format!("chunk {n} missing")))?;
-            if bytes.len().saturating_add(value.len()) > len {
-                return Err(StateError::Corrupt("chunks longer than head".into()));
-            }
-            bytes.extend_from_slice(&value);
-        }
-        if bytes.len() != len || hex::encode(sha256(&bytes)) != head.sha256 {
-            return Err(StateError::Corrupt("head digest mismatch".into()));
-        }
-        Checkpoint::decode(&bytes).map(Some)
+        load_from_head(&self.io(), &head, &self.inc, head_chunk_key)
+            .await
+            .map(Some)
     }
 }
 

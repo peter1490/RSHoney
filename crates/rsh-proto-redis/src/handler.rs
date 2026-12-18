@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::events::RedisEvent;
 use crate::keyspace::Store;
+use crate::state::SharedState;
 
 /// Everything the engine calls back into. [`RedisServices`] is a ready-made implementation.
 pub trait RedisHandler: Send + Sync + 'static {
@@ -30,6 +31,17 @@ pub trait RedisHandler: Send + Sync + 'static {
     }
     /// Resolves when the engine should stop. Level-triggered.
     fn shutdown_signal(&self) -> BoxFuture<'_, ()>;
+    /// Server-wide state (`CONFIG SET`, `REPLICAOF`, ACL users and log, persistence and
+    /// replication counters). Default: the store's own [`crate::state::MemoryState`].
+    fn shared_state(&self) -> &dyn SharedState {
+        self.store().shared_state()
+    }
+    /// Whose server-wide state this connection reads and changes. Default: the overlay key
+    /// ([`Self::principal_key`]), so one attacker's changes stay invisible to another; a
+    /// constant gives every connection the same state, as a real server does.
+    fn state_scope(&self, conn: &ConnInfo, principal: Option<&str>) -> String {
+        self.principal_key(conn, principal)
+    }
 }
 
 /// What a would-be file is.
@@ -220,6 +232,7 @@ pub struct RedisServices {
     store: Arc<Store>,
     sink: Arc<dyn PersistenceSink>,
     shutdown: CancellationToken,
+    state: Option<Arc<dyn SharedState>>,
 }
 
 impl RedisServices {
@@ -231,7 +244,14 @@ impl RedisServices {
             store,
             sink: Arc::new(DiscardSink),
             shutdown: CancellationToken::new(),
+            state: None,
         }
+    }
+
+    /// Sets the server-wide state (default: the store's own).
+    pub fn with_shared_state(mut self, s: Arc<dyn SharedState>) -> Self {
+        self.state = Some(s);
+        self
     }
 
     /// Sets the observer.
@@ -284,5 +304,12 @@ impl RedisHandler for RedisServices {
     fn shutdown_signal(&self) -> BoxFuture<'_, ()> {
         let t = self.shutdown.clone();
         Box::pin(async move { t.cancelled().await })
+    }
+
+    fn shared_state(&self) -> &dyn SharedState {
+        match &self.state {
+            Some(s) => s.as_ref(),
+            None => self.store.shared_state(),
+        }
     }
 }

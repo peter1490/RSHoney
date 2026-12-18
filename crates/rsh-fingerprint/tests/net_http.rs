@@ -90,7 +90,8 @@ fn ipv6_syn_with_hop_by_hop_and_flow_label() {
     p.extend_from_slice(&tcp_hdr);
     let fp = tcp::tcp_fingerprint(&p).expect("fp");
     assert_eq!(fp.kind, FingerprintKind::TcpSyn);
-    assert_eq!(fp.value, "6:64:0:1460:64800,7:mss,sok,ts,nop,ws:flow:0");
+    // 64800 = 45 * 1440, the MSS of a 1500-byte IPv6 MTU: p0f writes it as mss*45.
+    assert_eq!(fp.value, "6:64:0:1460:mss*45,7:mss,sok,ts,nop,ws:flow:0");
     assert_eq!(fp.detail("ipv6_ext_headers"), Some(&serde_json::json!([0])));
 }
 

@@ -182,6 +182,14 @@ pub trait FtpFileSystem: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Box<dyn FileWriter>, FsError>> {
         Box::pin(ready(Err(FsError::ReadOnly)))
     }
+    /// Sets the permission bits (`0o7777`) of `path` (`SITE CHMOD`).
+    fn set_mode<'a>(
+        &'a self,
+        _path: &'a FtpPath,
+        _mode: u32,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(ready(Err(FsError::ReadOnly)))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1163,6 +1171,45 @@ impl FtpFileSystem for OverlayFs {
             s.bytes = s.bytes.saturating_add(moved_bytes);
             s.nodes.insert(to.clone(), node);
             s.nodes.insert(from.clone(), OvNode::Deleted);
+            Ok(())
+        })
+    }
+
+    fn set_mode<'a>(&'a self, path: &'a FtpPath, mode: u32) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            let meta = self.stat_inner(path).await?;
+            let with_mode = |mut m: FileMeta| {
+                m.mode = (m.mode & !0o7777) | (mode & 0o7777);
+                m
+            };
+            let node = match self.view(path) {
+                View::Node(OvNode::File { meta, content }) => OvNode::File {
+                    meta: with_mode(meta),
+                    content,
+                },
+                View::Node(OvNode::Moved { meta, from }) => OvNode::Moved {
+                    meta: with_mode(meta),
+                    from,
+                },
+                View::Node(OvNode::Dir { meta, opaque }) => OvNode::Dir {
+                    meta: with_mode(meta),
+                    opaque,
+                },
+                View::Base if meta.is_dir() => OvNode::Dir {
+                    meta: with_mode(meta),
+                    opaque: false,
+                },
+                View::Base => OvNode::Moved {
+                    meta: with_mode(meta),
+                    from: path.clone(),
+                },
+                View::Node(OvNode::Deleted) | View::Hidden => return Err(FsError::NotFound),
+            };
+            let mut s = lock(&self.state);
+            if !s.nodes.contains_key(path) && s.nodes.len() >= self.limits.max_entries {
+                return Err(FsError::NoSpace);
+            }
+            s.nodes.insert(path.clone(), node);
             Ok(())
         })
     }

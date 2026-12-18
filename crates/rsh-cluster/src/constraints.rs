@@ -30,6 +30,9 @@ pub enum AnalystAction {
         actor: ActorId,
         /// Sources to move out (a non-empty proper subset).
         sources: Vec<SourceId>,
+        /// Name of the actor that receives them (set on it once the split is applied).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     /// Keep two sources in the same actor.
     PinTogether {
@@ -213,6 +216,12 @@ pub struct OpRecord {
     pub prior: Vec<(SourceId, ActorId)>,
     /// Set once undone.
     pub undone: Option<UndoInfo>,
+    /// Actors the operation changed, the actor it names first (at most 64).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actors: Vec<ActorId>,
+    /// For a split: the actor that received the moved sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_actor: Option<ActorId>,
 }
 
 impl OpRecord {
@@ -249,6 +258,16 @@ pub enum OpError {
     /// The operation log is full.
     #[error("operation log is full")]
     LogFull,
+    /// The actor changed since the caller read it.
+    #[error("actor {actor} is at revision {current}, not {expected}")]
+    Stale {
+        /// The actor.
+        actor: ActorId,
+        /// Revision the caller read.
+        expected: u64,
+        /// Revision now.
+        current: u64,
+    },
 }
 
 /// Constraints in force, indexed for the clustering function.

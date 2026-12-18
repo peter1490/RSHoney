@@ -249,14 +249,24 @@ fn refresh_only_appends() {
         "{:?}",
         r1.added
     );
-    // Nothing an attacker may have seen has changed: only additions, plus the metadata.
+    // Nothing an attacker may have seen is contradicted: additions, the metadata, and the
+    // fields time moves forward (departures, logons, patches, reboots, shares gaining files).
     let d = diff(&w0, &w1).unwrap_or_default();
     for c in &d.changes {
-        assert!(
-            c.kind == ChangeKind::Added || c.collection == "meta",
-            "{c:?}"
-        );
+        assert!(c.kind != ChangeKind::Removed, "{c:?}");
+        if c.kind == ChangeKind::Changed && c.collection != "meta" {
+            let allowed = rsh_world::REFRESH_MUTABLE_FIELDS
+                .iter()
+                .find(|(col, _)| *col == c.collection)
+                .map(|(_, f)| *f)
+                .unwrap_or_default();
+            assert!(
+                c.fields.iter().all(|f| allowed.contains(&f.as_str())),
+                "{c:?}"
+            );
+        }
     }
+    assert!(rsh_world::verify_refresh(&w0, &w1).is_ok());
     assert_eq!(w1.meta.reference_time, days_later(&w0, 10));
     assert_eq!(w1.meta.refreshes.len(), 1);
     assert_eq!(
@@ -300,12 +310,8 @@ fn refresh_only_appends() {
     assert_eq!(w1, w1b);
     let (w2, _) =
         refresh(&w1f, days_later(&w0, 200), &packs, &catalog).unwrap_or_else(|e| panic!("{e}"));
-    let d = diff(&w1f, &w2).unwrap_or_default();
-    assert!(
-        d.changes
-            .iter()
-            .all(|c| c.kind == ChangeKind::Added || c.collection == "meta")
-    );
+    let d = rsh_world::verify_refresh(&w1f, &w2).unwrap_or_else(|e| panic!("{e}"));
+    assert!(d.changes.iter().all(|c| c.kind != ChangeKind::Removed));
     assert!(
         d.changes
             .iter()

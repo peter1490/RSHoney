@@ -8,6 +8,8 @@ use crate::persona::{Echo, InputRules, NonPrintable, OverLong, Terminator};
 #[derive(Clone, Copy)]
 pub(crate) struct EditorConfig<'a> {
     pub input: &'a InputRules,
+    /// Terminators in force (`line_endings`, or `binary_line_endings` in binary mode).
+    pub endings: &'a [Terminator],
     pub line_max: usize,
     pub over_long: &'a OverLong,
     pub max_gaps: usize,
@@ -15,7 +17,7 @@ pub(crate) struct EditorConfig<'a> {
 
 impl EditorConfig<'_> {
     fn accepts(&self, t: Terminator) -> bool {
-        self.input.line_endings.contains(&t)
+        self.endings.contains(&t)
     }
 }
 
@@ -60,8 +62,8 @@ pub(crate) struct LineEditor {
     last_read: u64,
 }
 
-fn printable(b: u8) -> bool {
-    b >= 0x20 && b != 0x7f || b == b'\t'
+fn printable(b: u8, high_printable: bool) -> bool {
+    (b >= 0x20 && b != 0x7f && (b < 0x80 || high_printable)) || b == b'\t'
 }
 
 impl LineEditor {
@@ -162,9 +164,14 @@ impl LineEditor {
     pub fn kill_line(&mut self, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) {
         let n = self.buf.len();
         self.buf.clear();
-        if echo != Echo::None {
-            for _ in 0..n {
-                out.extend_from_slice(&cfg.input.erase_echo.0);
+        if echo != Echo::None && n > 0 {
+            match &cfg.input.kill_echo {
+                Some(once) => out.extend_from_slice(&once.0),
+                None => {
+                    for _ in 0..n {
+                        out.extend_from_slice(&cfg.input.erase_echo.0);
+                    }
+                }
             }
         }
     }
@@ -176,9 +183,9 @@ impl LineEditor {
         cfg: &EditorConfig<'_>,
         out: &mut Vec<u8>,
     ) -> Option<Stop> {
-        let is_printable = printable(b);
+        let is_printable = printable(b, cfg.input.high_bytes_printable);
         if !is_printable {
-            if b != 0x1b {
+            if b != 0x1b || cfg.input.escape_marks_binary {
                 self.binary = true;
             }
             if cfg.input.non_printable == NonPrintable::Drop {
@@ -210,7 +217,7 @@ impl LineEditor {
         cfg: &EditorConfig<'_>,
         out: &mut Vec<u8>,
     ) -> Stop {
-        if echo != Echo::None {
+        if echo != Echo::None || cfg.input.echo_newline_without_echo {
             out.extend_from_slice(&cfg.input.echo_newline.0);
         }
         Stop::Line(self.finish(end, cfg.over_long))
@@ -290,6 +297,11 @@ mod tests {
             kill: vec![0x15],
             non_printable: NonPrintable::Keep,
             echo_newline: HexBytes(b"\r\n".to_vec()),
+            echo_newline_without_echo: false,
+            kill_echo: None,
+            high_bytes_printable: true,
+            escape_marks_binary: false,
+            binary_line_endings: None,
         }
     }
 
@@ -302,6 +314,7 @@ mod tests {
     ) -> (Vec<Stop>, Vec<u8>) {
         let cfg = EditorConfig {
             input: rules,
+            endings: &rules.line_endings,
             line_max: max,
             over_long: over,
             max_gaps: 4,

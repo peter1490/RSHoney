@@ -3,7 +3,7 @@
 //! the decoded body and its length, and the parser's anomalies as labels.
 
 use bytes::{Bytes, BytesMut};
-use rsh_http::{Request, Unparseable};
+use rsh_http::{Request, RequestHead, Unparseable};
 use rsh_http2::H2Request;
 use rsh_profile::HttpRequestView;
 
@@ -12,7 +12,30 @@ const MAX_ANOMALIES: usize = 64;
 
 /// The view of an HTTP/1 request.
 pub fn from_h1(req: &Request) -> HttpRequestView {
-    let head = &req.head;
+    let mut view = head_view(&req.head);
+    view.body = req.body.data.bytes().clone();
+    view.body_length = u64::try_from(req.body.data.as_slice().len()).unwrap_or(u64::MAX);
+    for a in &req.anomalies {
+        push_anomaly(&mut view, anomaly_label(a));
+    }
+    if !req.body.complete {
+        push_anomaly(&mut view, "incomplete_body".to_owned());
+    }
+    view
+}
+
+/// The view of an HTTP/1 request whose head is complete and whose body has not been read
+/// (for the profile runtime's `respond_before_body`): no body, the head's anomalies so far.
+pub fn from_h1_head(head: &RequestHead, anomalies: &[rsh_http::Anomaly]) -> HttpRequestView {
+    let mut view = head_view(head);
+    for a in anomalies {
+        push_anomaly(&mut view, anomaly_label(a));
+    }
+    view
+}
+
+/// Method, target, version and header lines of a head, losslessly.
+fn head_view(head: &RequestHead) -> HttpRequestView {
     let mut view = HttpRequestView {
         method: head.method.bytes().clone(),
         target: head.target.bytes().clone(),
@@ -22,8 +45,8 @@ pub fn from_h1(req: &Request) -> HttpRequestView {
             .map(|v| v.bytes().clone())
             .unwrap_or_default(),
         headers: Vec::with_capacity(head.headers.len()),
-        body: req.body.data.bytes().clone(),
-        body_length: u64::try_from(req.body.data.as_slice().len()).unwrap_or(u64::MAX),
+        body: Bytes::new(),
+        body_length: 0,
         anomalies: Vec::new(),
     };
     for h in &head.headers {
@@ -38,12 +61,6 @@ pub fn from_h1(req: &Request) -> HttpRequestView {
         if h.folded {
             push_anomaly(&mut view, "folded_header".to_owned());
         }
-    }
-    for a in &req.anomalies {
-        push_anomaly(&mut view, anomaly_label(a));
-    }
-    if !req.body.complete {
-        push_anomaly(&mut view, "incomplete_body".to_owned());
     }
     view
 }
@@ -113,45 +130,42 @@ pub fn anomaly_label(a: &rsh_http::Anomaly) -> String {
     }
 }
 
-/// The view of an HTTP/2 request: pseudo-headers become method and target (`:path`), the
-/// version is `HTTP/2`, regular fields follow in order with `:authority` as `host` first when
-/// there is no `host` field.
-pub fn from_h2(req: &H2Request) -> HttpRequestView {
-    let mut method = Bytes::new();
-    let mut path = Bytes::new();
-    let mut authority = None;
-    let mut headers = Vec::with_capacity(req.fields.len());
-    for f in &req.fields {
-        match f.name.as_ref() {
-            b":method" => method = f.value.clone(),
-            b":path" => path = f.value.clone(),
-            b":authority" => authority = Some(f.value.clone()),
-            n if n.first() == Some(&b':') => {}
-            _ => headers.push((f.name.clone(), f.value.clone())),
-        }
-    }
-    if let Some(a) = authority
-        && !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(b"host"))
-    {
-        headers.insert(0, (Bytes::from_static(b"host"), a));
-    }
-    let mut view = HttpRequestView {
-        method,
-        target: path,
-        version: Bytes::from_static(b"HTTP/2"),
-        headers,
-        body: req.body.clone(),
-        body_length: u64::try_from(req.body.len()).unwrap_or(u64::MAX),
-        anomalies: Vec::new(),
-    };
+/// The view of an HTTP/2 request, with its body and the number of body bytes received.
+///
+/// One mapping for every HTTP/2 request of the node: rsh-profile's
+/// [`HttpRequestView::from_h2`] (the runtime's own: `:method`/`:path` as method and target,
+/// `:authority` as `target` of a `CONNECT` without `:path`, `:authority` as a leading `host`
+/// unless one is present, `cookie` fields joined as RFC 9113 §8.2.3 says, pseudo-headers
+/// dropped from the headers so that header conditions match HTTP/1 requests, and RFC 9113
+/// §8.3 deviations as `h2-*` anomalies). rsh-http2's `h1_request_view` was not chosen: it
+/// keeps pseudo-headers among the headers and leaves cookies split, so the same profile
+/// condition would match differently over HTTP/2 and HTTP/1. The engine's own violations
+/// follow, by their persona names (`rsh_http2::violation_name`, as in `errors.reactions`),
+/// then `h2-body-truncated` when body bytes were dropped.
+pub fn from_h2(req: &H2Request, body: Bytes, body_length: u64) -> HttpRequestView {
+    let fields: Vec<(Bytes, Bytes)> = req
+        .fields
+        .iter()
+        .map(|f| (f.name.clone(), f.value.clone()))
+        .collect();
+    let mut view = HttpRequestView::from_h2(&fields, body, body_length);
+    view.anomalies.truncate(MAX_ANOMALIES);
     for v in &req.anomalies {
-        let label = serde_json::to_value(v)
-            .ok()
-            .and_then(|j| j.get("kind").and_then(|k| k.as_str()).map(str::to_owned))
-            .unwrap_or_else(|| "h2_violation".to_owned());
-        push_anomaly(&mut view, label);
+        push_anomaly(&mut view, rsh_http2::violation_name(*v));
+    }
+    if req.meta.body_truncated || body_length > u64::try_from(view.body.len()).unwrap_or(0) {
+        push_anomaly(&mut view, "h2-body-truncated".to_owned());
     }
     view
+}
+
+/// The view of a complete HTTP/2 request (body as the engine buffered it).
+pub fn from_h2_request(req: &H2Request) -> HttpRequestView {
+    let received = req
+        .meta
+        .body_bytes_received
+        .max(u64::try_from(req.body.len()).unwrap_or(u64::MAX));
+    from_h2(req, req.body.clone(), received)
 }
 
 /// An HTTP/1.1 request for a twin, equivalent to an HTTP/2 request.

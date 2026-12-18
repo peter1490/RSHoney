@@ -503,6 +503,25 @@ impl Inner {
                 }
                 Ok(None)
             }
+            Op::RewriteHistory {
+                table,
+                id,
+                revision,
+                snapshot,
+            } => {
+                let h = self.history.entry(table.name).or_default();
+                if let Some(old) = h.remove(&(id, revision)) {
+                    let mut new = old.clone();
+                    new.snapshot = snapshot;
+                    undo.push(Undo::HistoryRemoved(
+                        table.name,
+                        vec![((id, revision), old)],
+                    ));
+                    h.insert((id, revision), new);
+                    undo.push(Undo::HistoryAdded(table.name, (id, revision)));
+                }
+                Ok(None)
+            }
         }
     }
 }

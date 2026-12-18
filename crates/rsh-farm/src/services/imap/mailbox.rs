@@ -67,6 +67,32 @@ pub struct MailboxDescriptor {
     /// Event bridge bounds.
     #[serde(default)]
     pub bridge: BridgeLimits,
+    /// Let IMAP clients turn on COMPRESS=DEFLATE (RFC 4978) when the engine persona describes
+    /// it. Off by default: the capability is withdrawn from the persona's lists and COMPRESS
+    /// is answered as an unknown command, so the session's bytes stay readable in the
+    /// recording.
+    #[serde(default)]
+    pub allow_compress: bool,
+}
+
+/// Removes COMPRESS (RFC 4978) from an IMAP persona: its responses and every advertised
+/// `COMPRESS=` capability. Returns whether the persona offered it.
+fn withdraw_compress(p: &mut ImapPersona) -> bool {
+    let is_compress = |c: &String| {
+        c.get(..9)
+            .is_some_and(|head| head.eq_ignore_ascii_case("COMPRESS="))
+    };
+    let caps = &mut p.capabilities;
+    let mut offered = p.compress.take().is_some();
+    for list in [&mut caps.plain, &mut caps.tls, &mut caps.authenticated]
+        .into_iter()
+        .chain(caps.tls_authenticated.as_mut())
+    {
+        let before = list.len();
+        list.retain(|c| !is_compress(c));
+        offered |= list.len() != before;
+    }
+    offered
 }
 
 /// The protocol of a mailbox service.
@@ -297,7 +323,12 @@ impl MailboxInstance {
             .unwrap_or(&desc.persona);
         let (engine, in_band, offered, hostname, any_mechanism) = match proto {
             Proto::Imap => {
-                let p: ImapPersona = load_descriptor(ctx, proto.persona_kind(), persona_name)?;
+                let mut p: ImapPersona = load_descriptor(ctx, proto.persona_kind(), persona_name)?;
+                if !desc.allow_compress && withdraw_compress(&mut p) {
+                    warnings.push(format!(
+                        "IMAP persona {persona_name} offers COMPRESS but the descriptor does not                          set allow_compress: COMPRESS=DEFLATE is withdrawn and the command                          answered as unknown"
+                    ));
+                }
                 p.validate()
                     .map_err(|e| format!("IMAP persona {persona_name}: {e}"))?;
                 let c = &p.capabilities;
@@ -343,6 +374,7 @@ impl MailboxInstance {
             desc.ntlm_persona.as_deref(),
             &offered,
             auth.clone(),
+            tls.tls.as_deref(),
             &mut warnings,
         )?;
         if any_mechanism && !any_account_for(ctx, service) {

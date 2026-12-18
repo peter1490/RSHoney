@@ -137,6 +137,13 @@ pairs behind the link stop counting; new evidence still counts), `name`, `annota
 and undo restores the prior state exactly (tested). Contradictions are refused with
 `OpError::Conflict(op)` naming the operation in the way.
 
+For an API layer: every `ActorRecord` has a `revision` raised by any change of membership,
+status, name, notes or review flag; `apply_expecting(op, actor, revision)` refuses with
+`OpError::Stale` when the actor moved on. `split` takes an optional `name` for the actor that
+receives the sources. Each `OpRecord` lists the `actors` it changed (bounded, the named actor
+first) and, for a split, the `new_actor`; `op(id)` and `operations_of(actor)` query the log,
+and `OpOutcome::new_actors()` lists created or revived actors. All of it is in the snapshot.
+
 ## Explanations
 
 `explain_pair(a, b)` returns a `PairVerdict` (`same_actor`, `kept_apart{op}`, `rejected`,
@@ -157,6 +164,26 @@ sources) or the same actor. Otherwise it starts a campaign. A gap longer than
 `campaign_resumed` event; beyond the horizon, a new campaign starts. A `CampaignView` gives
 start, end or ongoing, targets, techniques, tools and actors with roles from the furthest
 stage reached (scanner, exploiter, operator), plus the originator.
+
+An activity also joins other candidate campaigns (up to `max_campaigns_per_activity`, 3) when
+it has at least `extra_join_min_evidence` (2) kinds of same-hands evidence with them; only the
+best match takes its themes. Campaigns that share a theme, are active within `quiet_gap_secs`
+of each other and have `merge_min_evidence` (2) kinds of evidence in common (artifact, actor,
+identifying tool) merge, after a multi-campaign join and at every `tick` (at most
+`max_merge_checks` pairs): the earlier campaign survives, the other emits `campaign_ended`,
+its actors are announced in the survivor (`campaign_actor_joined`), it is listed in
+`merged_from`, and `campaign(id)` / `resolve_campaign(id)` follow the old identifier.
+
+## Source expiry
+
+`expire()` (or `Command::Expire`) forgets sources not seen for `limits.source_ttl_secs`
+(180 days; 0 disables), at most `max_expired_per_call` per call, least recently seen first:
+their index postings, links and state go. An actor left without sources is retired with
+status `expired` (its final membership digest still allows revival); an actor that keeps
+members is re-clustered under its identifier. Each affected actor gets a lineage record and an
+`actor_split` event with no children and cause `expiry`. Sources named by an analyst
+operation in force are kept. Campaign participation is kept as history. Call it after
+`maintain()`.
 
 ## Actor profile
 
@@ -254,10 +281,14 @@ Nothing here is calibrated on real traffic.
 * Order-insensitivity holds only while no cap has evicted anything: evidence, link,
   candidate and index caps are history-dependent by nature, and `maintain` depends on when it
   runs.
-* Sources are never forgotten; only weak evidence expires. Source expiry with actor
-  retirement is a follow-up.
-* Campaigns never merge, and an activity joins at most one campaign. Activity tools count
-  toward "same hands" by their `tool_identity` population; send the tool as evidence too.
+* Source expiry forgets a source's evidence but not the populations it added (counts are
+  historical), and campaign participants keep forgotten sources. An expired source that comes
+  back starts from scratch. Expiry emits no new event kind: consumers see `actor_split` with
+  no children.
+* Campaign merges are not undone if later evidence contradicts them, and analysts cannot
+  merge or split campaigns. Activity tools count toward "same hands" by their
+  `tool_identity` population; send the tool as evidence too.
+* Nothing here calls `expire` on a schedule: the worker stage must (after `maintain`).
 * Evicted weak evidence stops creating new links, but links already stored keep their
   evidence pairs as history.
 * Cold start: before populations are known, common values link sources temporarily, and

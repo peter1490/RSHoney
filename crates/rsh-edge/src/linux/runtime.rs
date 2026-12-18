@@ -348,6 +348,31 @@ struct Sensor {
     observer: Arc<dyn EdgeObserver>,
     frames: Vec<ClaimFrame>,
     events: Vec<EdgeEvent>,
+    /// The capture socket carries a BPF filter that must follow the decoy set.
+    socket_filter: bool,
+    /// A decoy set whose filter the event loop must attach to the capture socket.
+    pending_filter: Option<Vec<ipnet::IpNet>>,
+}
+
+/// Attaches the capture filter for `decoys`. On failure the socket keeps its previous filter
+/// (or none) and the user-space checks still apply.
+fn attach_capture_filter(fd: &impl std::os::fd::AsRawFd, decoys: &[ipnet::IpNet]) -> bool {
+    match crate::bpf::capture_filter(decoys) {
+        Ok(prog) => match sys::attach_filter(fd, &prog) {
+            Ok(()) => {
+                debug!(instructions = prog.len(), "capture socket filter attached");
+                true
+            }
+            Err(e) => {
+                warn!(error = %e, "capture socket filter refused; capturing unfiltered");
+                false
+            }
+        },
+        Err(e) => {
+            warn!(error = %e, "capture socket filter not built; capturing unfiltered");
+            false
+        }
+    }
 }
 
 impl Sensor {
@@ -454,6 +479,9 @@ impl Sensor {
     }
 
     fn set_kernel_decoys(&mut self, decoys: &[ipnet::IpNet]) -> Result<(), String> {
+        if self.socket_filter {
+            self.pending_filter = Some(decoys.to_vec());
+        }
         let Some(nft) = self.nft.as_mut() else {
             return Ok(());
         };
@@ -609,6 +637,10 @@ pub async fn run(cfg: SensorConfig, key: PrivateKey) -> Result<(), RuntimeError>
         sys::set_recv_buffer(&capture_fd, cfg.capture.recv_buffer_bytes)
             .map_err(io_err("capture buffer"))?;
     }
+    if cfg.capture.socket_filter {
+        // Before the bind, so that no unfiltered frame is queued.
+        attach_capture_filter(&capture_fd, &cfg.decoys);
+    }
     sys::bind_packet(&capture_fd, iface.index, ETH_P_ALL).map_err(io_err("capture bind"))?;
     let inject_fd = sys::packet_socket(0).map_err(io_err("injection socket"))?;
     sys::set_qdisc_bypass(&inject_fd).map_err(io_err("PACKET_QDISC_BYPASS"))?;
@@ -668,6 +700,8 @@ pub async fn run(cfg: SensorConfig, key: PrivateKey) -> Result<(), RuntimeError>
         observer,
         frames: Vec::new(),
         events: Vec::new(),
+        socket_filter: cfg.capture.socket_filter,
+        pending_filter: None,
     };
     sensor.links.set_nodes(&sensor.core);
     sensor.set_claims(cfg.claim.clone());
@@ -739,6 +773,9 @@ pub async fn run(cfg: SensorConfig, key: PrivateKey) -> Result<(), RuntimeError>
                     let _ = (p, doc);
                 }
             }
+        }
+        if let Some(decoys) = sensor.pending_filter.take() {
+            attach_capture_filter(capture.get_ref(), &decoys);
         }
     };
     let clean = sensor.stop();

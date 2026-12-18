@@ -89,15 +89,35 @@ bundle.matches(observed, now); bundle.prune_expired(now); bundle.withdrawn_since
 
 // Helpers for the decoy application
 minter.kind_secret(kind, key_id, "jwt-signing", 32)?;   // HS* key the decoy app needs to accept its JWTs
+minter.decoy_key_pair(kind, key_id)?;                   // RS*/ES* JWT kinds: DecoyKeyPair { algorithm, private_pem, public_pem, jwk }
 minter.layout(kind, role) / minter.max_placement(kind) / minter.discriminator_code(key, label, bits)
+
+// Registry storage (RegistryRecord persistence)
+let reg = FileRegistry::open(path)?;                    // or open_with(path, FileRegistryLimits), MemoryRegistry::new()
+reg.put(rec)?; reg.get(&token_id)?; reg.remove(&token_id)?; reg.records()?; reg.active_set(now)?;
+reg.prune_expired(now)?; reg.by_placement(kind, placement)?; reg.compact()?;  // trait RegistryStore (compact: FileRegistry)
+scanner.with_challenge_budget(4096);                    // candidates tried per challenge-response credential
 ```
+
+`FileRegistry` is a JSON-lines journal (`{"op":"put","record":…}` / `{"op":"remove",…}`),
+mode 0600, fsync per append, a torn last line ignored on open, compacted (temporary file then
+rename) when the journal exceeds `compact_ratio` times the live records; bounded by
+`max_file_bytes` (1 GiB), `max_line_bytes` (1 MiB) and `max_records` (1 000 000).
 
 `TokenTrip { kind, class, role, placement, discriminator, key_id, key_standing, tier,
 issued_week, location { offset, length, exact }, transformations, context, method (mac |
 active_set), token_id, field }`. `context` is redacted: `prefix«redacted kind/role»suffix`,
 with non-printable bytes escaped. `transformations` lists the layers peeled off, outermost
 first: `base64`, `base64_url`, `basic_auth`, `hex`, `url_encoded`, `json_escaped`,
-`case_changed`, `pem_armor`, `der`.
+`case_changed`, `pem_armor`, `der`, `ssh_wire`, `challenge_response`.
+
+`check_credential` covers plaintext passwords, user names and hashes, public keys (the SSH
+blob, its base64 and its fingerprint are scanned for key carriers) and challenge–response
+captures: `cram-md5`, `apop`, `ntlmv2`/`netntlmv2`, `mysql_native_password`,
+`caching_sha2_password` and `postgres-md5`. A response is verified against candidate honey
+passwords: those re-sealed from the sibling carriers of a user name that verified by MAC, then
+the active set's passwords (unexpired), within `challenge_budget` candidates, in constant
+time.
 
 Custom kinds implement `TokenKind` (`id`, `class`, `carriers`, `assemble`, and optionally
 `value_case_insensitive` and `extract` for kinds whose carriers aren't free text).
@@ -127,16 +147,25 @@ Kinds (`type` tag):
   (`"{role}"` placeholders, e.g. `"postgresql://svc:{password}@10.0.12.5:5432/erp"` or
   `"{label}.cdn.example"`). `rules` is a `PolicyRules` (`min_length`, `max_length`,
   `require_lower/upper/digit/symbol`) checked against the format at build time.
-* `jwt`: `jti` (format), `jti_tier?`, `algorithm: HS256|HS384|HS512`, `header`, `claims`
-  (`{ name, value }` or `{ name, from: jti|issued_at|not_before|expiry }`, in that order),
-  `lifetime_secs`, `signing_secret?` (its UTF-8 bytes are the HMAC key; otherwise derived from the
-  platform key, see `Minter::kind_secret`).
-* `private_key`: `algorithm: ed25519_pkcs8`, `line_width?`. A 32-byte seed is the carrier,
-  so the PEM parses but the key belongs to nobody.
-* `password_hash`: `hash: { scheme: sha512_crypt{rounds?, salt_len} | md5_crypt |
-  bcrypt{cost, variant: 2a|2b|2y} | pbkdf2_sha256{iterations, salt_len} | ntlm |
-  mysql_native | md5_hex | sha1_hex | sha256_hex }`, `password` (format), `rules?`,
-  `password_tier?`. Salted schemes carry the token in the **salt**, so a stolen hash
+* `jwt`: `jti` (format), `jti_tier?`, `algorithm: HS256|HS384|HS512|RS256|RS384|RS512|
+  ES256|ES384`, `header`, `claims` (`{ name, value }` or `{ name, from: jti|issued_at|
+  not_before|expiry }`, in that order), `lifetime_secs`, `signing_secret?` (HS* only: its
+  UTF-8 bytes are the HMAC key; otherwise derived from the platform key, see
+  `Minter::kind_secret`), `rsa_bits?` (RS* only: 2048, 3072, 4096). RS*/ES* keys are derived
+  per platform key; `Minter::decoy_key_pair` hands the decoy application its key pair.
+* `private_key`: `algorithm: ed25519_pkcs8 | ed25519_openssh | rsa_pkcs1 | rsa_pkcs8 |
+  rsa_openssh | ecdsa_p256_sec1 | ecdsa_p256_pkcs8 | ecdsa_p256_openssh`, `bits?` (RSA: 2048,
+  3072, 4096), `comment?` (OpenSSH), `line_width?` (64; 70 for OpenSSH). The carrier is the
+  Ed25519 seed, the P-256 scalar (d − 1) or, for RSA, the top 258 bits of the modulus
+  (`0b11 ‖ carrier`, primes drawn so that n starts with them), so the **public key alone**
+  identifies the token. Each key also yields an exact `public_key` value (base64 of the SSH
+  public blob) for `authorized_keys`. The PEM parses but the key belongs to nobody.
+* `password_hash`: `hash: { scheme: sha512_crypt{rounds?, salt_len} | sha256_crypt{rounds?,
+  salt_len} | md5_crypt | bcrypt{cost, variant: 2a|2b|2y} | pbkdf2_sha256{iterations,
+  salt_len} | yescrypt{n_log2, r, p, salt_bytes} | argon2{variant: argon2id|argon2i|argon2d,
+  m_cost, t_cost, p_cost, salt_bytes, output_len} | ntlm | mysql_native | md5_hex | sha1_hex |
+  sha256_hex }`, `password` (format), `rules?`, `password_tier?`. Memory-hard parameters are
+  capped at 256 MiB. Salted schemes carry the token in the **salt**, so a stolen hash
   identifies itself without being cracked. The password is a honey password, also
   self-describing, so it is detected when the attacker uses it.
 
@@ -155,7 +184,9 @@ The scanner works per window and per layer. It groups free-text carriers by alph
 runs, and tries candidate windows that start and end on a boundary (a non-alphanumeric byte
 or the window edge). It parses candidates against the format and runs MAC verification on
 those that parse. Kind extractors cover what isn't free text: PEM armor and DER prefixes for
-keys, and anchored `$6$…$`, `$1$…$`, `$2b$NN$…`, `pbkdf2_sha256$N$…$` for hash salts. The
+keys (PKCS#1, PKCS#8, SEC1, SPKI, OpenSSH private and public blobs, certificates' SPKI,
+bare key-sized layers), and anchored `$6$…$`, `$5$…$`, `$1$…$`, `$2b$NN$…`, `$y$…$`,
+`$argon2id$…$`, `pbkdf2_sha256$N$…$` for hash salts. The
 active set adds an Aho-Corasick pass, case-sensitive and ASCII-case-insensitive, with alnum
 boundaries. Each window is then decoded (base64/base64url/Basic, hex, percent, JSON escapes)
 to `max_depth` 3, with a decoded-byte budget, and every decoded layer is scanned again. Trip
@@ -193,6 +224,11 @@ Verified:
 * NTLM, MySQL 4.1 and PBKDF2-HMAC-SHA256 (RFC 7914) match their published vectors.
 * CRC-32 matches its check value, and Luhn its textbook example.
 
+**Not verified this round** (implemented, compiled, not yet run against a reference tool):
+RSA, P-256 and OpenSSH keys (`openssl pkey`, `ssh-keygen -y`), `sha256_crypt` (`openssl
+passwd -5`), yescrypt and argon2 strings (libxcrypt, `argon2` CLI), RS*/ES* JWT signatures,
+and the challenge–response verifiers against captured exchanges.
+
 **Not verified:** every product token shape. The test kinds (`rshk_` API keys, `XKID` access
 keys, session-id lengths, connection strings, canary domains) are synthetic, and
 `tests/fixtures/illustrative-kinds.yaml` is written from memory and marked UNVERIFIED. Before
@@ -211,17 +247,22 @@ From `tests/false_positive.rs`, measured on one run:
 
 ## Known gaps
 
-* Private keys: Ed25519 PKCS#8 only (no RSA, P-256 or OpenSSH-format keys). Hashes: no
-  `sha256_crypt`, yescrypt or argon2. JWTs: HS* only (no RS/ES).
+* The additions of this round (RSA/P-256/OpenSSH keys, `sha256_crypt`, yescrypt, argon2,
+  RS*/ES* JWTs, challenge–response and public-key checks, `FileRegistry`) compile but have no
+  tests yet and have not been run.
+* RSA key components are `num-bigint` values, which have no zeroize support: the private
+  exponent and primes of decoy RSA keys stay in memory until freed (they protect nothing
+  real, but the derivation secret is the platform key's). HMAC states, derived keys and
+  HS* signing keys are zeroised.
+* No ES512, EdDSA JWTs, encrypted OpenSSH keys, or P-384/P-521 private keys.
+* Challenge–response: no SCRAM, NTLMv1/LM, Kerberos pre-auth or HTTP Digest. A response is
+  only matched against known candidate passwords, so a honey password of a placement whose
+  user name was not seen and that is absent from the active set is not found.
+* `FileRegistry` takes no lock: one process per file.
 * `max_slide` defaults to 0, so a token glued to more characters of its own alphabet
   (`abc<token>`) isn't found by MAC unless it is in the active set. Raising `max_slide` costs
   one verification per offset.
 * Placement ids must fit the tier (`max_placement`). `micro` kinds hold 1,024 placements and
   no per-actor variation.
-* HMAC states inside `hmac` aren't zeroised. Derived keys are.
-* `check_credential` checks plaintext and hash secrets and user names. It doesn't check
-  challenge-response or public-key material.
-* No registry storage. `RegistryRecord` is the type to persist; persistence belongs to the
-  integration crate.
 * Case-insensitive detection applies only to formats declared `lower`/`upper`. A case change
   to a case-sensitive token doesn't verify, by design.

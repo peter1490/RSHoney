@@ -46,15 +46,22 @@ pub mod timestamp;
 pub mod validity;
 
 pub use audit::{AuditAction, AuditError, AuditOutcome, AuditRecord, AuditSink, MemoryAuditSink};
+pub use detect::snapshot::{NextKeysSnapshot, SnapshotError};
 pub use detect::{
-    DefaultCredentialDescriptor, DefaultCredentialList, DetectionConfig, DetectorStats,
-    DistributedConfig, ReuseConfig, SimilarityLink, Thresholds, WordlistConfig,
+    AttemptConfig, DETECTOR_SNAPSHOT_VERSION, DedupEntrySnapshot, DefaultCredentialDescriptor,
+    DefaultCredentialList, DetectionConfig, DetectorRestoreReport, DetectorSnapshot, DetectorStats,
+    DistributedConfig, FiredSnapshot, RecentSnapshot, ReuseConfig, ReusePairSnapshot,
+    ScopeSnapshot, SimilarityLink, SourceScopeSnapshot, Thresholds, WindowEventSnapshot,
+    WindowSnapshot, WordlistConfig, WordlistSketchSnapshot,
 };
 pub use directory::{
     AccountFlags, DirectoryAccount, DirectoryError, DirectoryLimits, DirectoryMatch,
-    DirectoryMatcher, DirectorySnapshot, MatchClass, MatchStrength, OrgNaming,
+    DirectoryMatcher, DirectorySnapshot, MatchClass, MatchStrength, NameVariantRules, OrgNaming,
 };
-pub use engine::{CredIntel, CredIntelConfig, Outcome};
+pub use engine::{
+    CREDINTEL_SNAPSHOT_VERSION, CredIntel, CredIntelConfig, CredIntelRestoreReport,
+    CredIntelSnapshot, Outcome,
+};
 pub use finding::{
     Entities, EvidenceRef, Finding, FindingDetail, FindingKind, FindingVariant, Severity,
     SeverityPolicy, Window,
@@ -63,16 +70,17 @@ pub use honey::{
     HoneyCredential, HoneyCredentialSpec, HoneyError, HoneyHit, HoneyMatchKind, HoneyRegistry,
     WatchEntry,
 };
-pub use intake::{IntakeError, IntakeLimits, Protector, RECORD_SCHEMA_VERSION};
+pub use intake::{IntakeError, IntakeLimits, PepperRotation, Protector, RECORD_SCHEMA_VERSION};
 pub use keys::{InMemoryKeyProvider, KeyError, KeyId, KeyProvider, KeyedHash, secret_hash_with};
 pub use names::{NameForm, NormalizedName, normalize};
 pub use observation::{
-    CredentialRecord, Observation, ObservationContext, ProtectedSecret, RawText, RecordId,
-    SecretKind, SourceClass,
+    AltHashes, CredentialRecord, Observation, ObservationContext, ProtectedSecret, RawText,
+    RecordId, SecretKind, SourceClass,
 };
 pub use reveal::{
-    Authorization, CrackableExport, Denial, ExportSkip, Requester, RevealAction, RevealError,
-    RevealPolicy, RevealReason, Revealed, RevealedSecret, Revealer, RoleGrantPolicy,
+    Authorization, CrackableExport, Denial, ExportSkip, ExternalAuthorization, OpenerConfig,
+    Requester, RevealAction, RevealError, RevealPolicy, RevealReason, Revealed, RevealedSecret,
+    Revealer, RoleGrantPolicy, SealOpener, StoredSeal,
 };
 pub use seal::{CryptoError, SealedSecret, reencrypt};
 pub use secret::{KeyMaterial, SecretBytes};
@@ -81,7 +89,8 @@ pub use shape::{
     ShapeFeatures,
 };
 pub use store::{
-    AggregateView, CredStore, Dimension, InMemoryCredStore, StoreError, StoreLimits, StoreStats,
+    AggregateSnapshot, AggregateView, BucketSnapshot, CredStore, Dimension, InMemoryCredStore,
+    STORE_SNAPSHOT_VERSION, StoreError, StoreLimits, StoreRestoreReport, StoreSnapshot, StoreStats,
     TopEntry,
 };
 pub use timestamp::Timestamp;

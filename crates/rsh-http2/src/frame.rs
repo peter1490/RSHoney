@@ -695,6 +695,47 @@ pub fn encode_header_block(
     }
 }
 
+/// Writes a PUSH_PROMISE on `stream_id` reserving `promised` (RFC 9113 §6.6), then
+/// CONTINUATION frames, each fragment at most `max_fragment` bytes (the first one counts the
+/// 4-byte promised stream identifier). Returns the frames written.
+pub fn encode_push_promise(
+    dst: &mut BytesMut,
+    stream_id: u32,
+    promised: u32,
+    block: &[u8],
+    max_fragment: usize,
+) -> usize {
+    let first_room = max_fragment.saturating_sub(4).max(1);
+    let (first, rest) = block.split_at(first_room.min(block.len()));
+    let mut chunks = rest.chunks(max_fragment.max(1)).peekable();
+    let f = if chunks.peek().is_none() {
+        flags::END_HEADERS
+    } else {
+        0
+    };
+    put_header(
+        dst,
+        first.len().saturating_add(4),
+        kind::PUSH_PROMISE,
+        f,
+        stream_id,
+    );
+    dst.put_u32(promised & 0x7fff_ffff);
+    dst.put_slice(first);
+    let mut frames = 1usize;
+    while let Some(chunk) = chunks.next() {
+        let f = if chunks.peek().is_none() {
+            flags::END_HEADERS
+        } else {
+            0
+        };
+        put_header(dst, chunk.len(), kind::CONTINUATION, f, stream_id);
+        dst.put_slice(chunk);
+        frames = frames.saturating_add(1);
+    }
+    frames
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

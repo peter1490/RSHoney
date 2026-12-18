@@ -88,6 +88,92 @@ pub struct AttributeTypeDef {
     /// Written values are captured as credentials.
     #[serde(default)]
     pub password: Option<PasswordEncoding>,
+    /// The type has an equality matching rule (otherwise equality assertions are Undefined
+    /// and compare is refused).
+    #[serde(default = "yes")]
+    pub equality: bool,
+    /// The type has an ordering matching rule (otherwise `>=` and `<=` are Undefined).
+    #[serde(default = "yes")]
+    pub ordering: bool,
+    /// The type has a substrings matching rule (otherwise substring assertions are
+    /// Undefined).
+    #[serde(default = "yes")]
+    pub substrings: bool,
+    /// Clients may not write it (schema checks refuse writes of it).
+    #[serde(default)]
+    pub no_user_modification: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl AttributeTypeDef {
+    /// A definition with the given name and every other field at its default.
+    pub fn named(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            aliases: Vec::new(),
+            oid: None,
+            syntax: None,
+            single_valued: false,
+            operational: false,
+            sensitive: false,
+            password: None,
+            equality: true,
+            ordering: true,
+            substrings: true,
+            no_user_modification: false,
+        }
+    }
+}
+
+/// Kind of an object class (RFC 4512 §2.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectClassKind {
+    #[default]
+    Structural,
+    Auxiliary,
+    Abstract,
+}
+
+/// An object class definition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectClassDef {
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub oid: Option<String>,
+    #[serde(default)]
+    pub kind: ObjectClassKind,
+    /// Superclasses.
+    #[serde(default)]
+    pub sup: Vec<String>,
+    /// Required attribute types.
+    #[serde(default)]
+    pub must: Vec<String>,
+    /// Allowed attribute types.
+    #[serde(default)]
+    pub may: Vec<String>,
+}
+
+/// Attribute requirements of a set of object classes, superclasses included.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClassRequirements {
+    /// Canonical keys of required attributes.
+    pub must: Vec<String>,
+    /// Canonical keys of allowed attributes (required ones included).
+    pub may: Vec<String>,
+    /// Any attribute is allowed (an object class listing none, such as extensibleObject,
+    /// is named in `open_classes`).
+    pub open: bool,
+    /// Number of structural classes named directly (superclasses not counted).
+    pub structural: usize,
+    /// Object class values that the schema does not define.
+    pub unknown: Vec<String>,
 }
 
 /// A matching rule definition.
@@ -110,6 +196,29 @@ pub struct SchemaDescriptor {
     pub attributes: Vec<AttributeTypeDef>,
     #[serde(default)]
     pub matching_rules: Vec<MatchingRuleDef>,
+    /// Object classes, for schema checks on writes.
+    #[serde(default)]
+    pub object_classes: Vec<ObjectClassDef>,
+    /// Object classes that allow any attribute (such as extensibleObject).
+    #[serde(default)]
+    pub open_classes: Vec<String>,
+    /// DNs naming attribute types the schema does not list are invalid.
+    #[serde(default)]
+    pub strict_dn_attribute_types: bool,
+}
+
+impl SchemaDescriptor {
+    /// An empty schema with `default_syntax`.
+    pub fn new(default_syntax: Syntax) -> Self {
+        Self {
+            default_syntax,
+            attributes: Vec::new(),
+            matching_rules: Vec::new(),
+            object_classes: Vec::new(),
+            open_classes: Vec::new(),
+            strict_dn_attribute_types: false,
+        }
+    }
 }
 
 /// A schema problem.
@@ -126,6 +235,11 @@ pub struct Schema {
     by_name: HashMap<String, usize>,
     /// Lower-cased rule OID or name → kind.
     rules: HashMap<String, RuleKind>,
+    classes: Vec<ObjectClassDef>,
+    /// Lower-cased class name, alias or OID → index into `classes`.
+    class_by_name: HashMap<String, usize>,
+    open_classes: Vec<String>,
+    strict_dn: bool,
 }
 
 /// Lower-cased attribute description without options (`member;range=0-9` → `member`).
@@ -165,12 +279,121 @@ impl Schema {
                 rules.insert(n.to_ascii_lowercase(), r.kind);
             }
         }
+        let mut class_by_name = HashMap::new();
+        for (i, c) in d.object_classes.iter().enumerate() {
+            if c.name.is_empty() {
+                return Err(SchemaError("object class with an empty name".into()));
+            }
+            let mut names = vec![c.name.to_ascii_lowercase()];
+            names.extend(c.aliases.iter().map(|n| n.to_ascii_lowercase()));
+            if let Some(oid) = &c.oid {
+                names.push(oid.to_ascii_lowercase());
+            }
+            for n in names {
+                if class_by_name.insert(n.clone(), i).is_some() {
+                    return Err(SchemaError(format!("object class {n} defined twice")));
+                }
+            }
+        }
         Ok(Schema {
             default_syntax: d.default_syntax,
             attrs: d.attributes.clone(),
             by_name,
             rules,
+            classes: d.object_classes.clone(),
+            class_by_name,
+            open_classes: d
+                .open_classes
+                .iter()
+                .map(|c| c.to_ascii_lowercase())
+                .collect(),
+            strict_dn: d.strict_dn_attribute_types,
         })
+    }
+
+    /// Whether the schema defines object classes (schema checks are possible).
+    pub fn has_object_classes(&self) -> bool {
+        !self.classes.is_empty()
+    }
+
+    /// Object class by name, alias or OID.
+    pub fn object_class(&self, name: &str) -> Option<&ObjectClassDef> {
+        self.class_by_name
+            .get(&name.trim().to_ascii_lowercase())
+            .and_then(|&i| self.classes.get(i))
+    }
+
+    /// Requirements of the object classes `values` (an entry's objectClass values),
+    /// following superclasses (bounded).
+    pub fn requirements(&self, values: &[&[u8]]) -> ClassRequirements {
+        let mut req = ClassRequirements::default();
+        let mut seen: Vec<usize> = Vec::new();
+        let mut stack: Vec<(usize, bool)> = Vec::new();
+        for v in values {
+            let name = String::from_utf8_lossy(v);
+            if self
+                .open_classes
+                .contains(&name.trim().to_ascii_lowercase())
+            {
+                req.open = true;
+            }
+            match self.class_by_name.get(&name.trim().to_ascii_lowercase()) {
+                Some(&i) => stack.push((i, true)),
+                None => req.unknown.push(name.into_owned()),
+            }
+        }
+        while let Some((i, direct)) = stack.pop() {
+            if seen.contains(&i) || seen.len() > 256 {
+                continue;
+            }
+            seen.push(i);
+            let Some(c) = self.classes.get(i) else {
+                continue;
+            };
+            if direct && c.kind == ObjectClassKind::Structural {
+                req.structural += 1;
+            }
+            if self.open_classes.contains(&c.name.to_ascii_lowercase()) {
+                req.open = true;
+            }
+            for m in &c.must {
+                let k = self.canonical(m);
+                if !req.must.contains(&k) {
+                    req.must.push(k.clone());
+                }
+                if !req.may.contains(&k) {
+                    req.may.push(k);
+                }
+            }
+            for m in &c.may {
+                let k = self.canonical(m);
+                if !req.may.contains(&k) {
+                    req.may.push(k);
+                }
+            }
+            for s in &c.sup {
+                if let Some(&j) = self.class_by_name.get(&s.to_ascii_lowercase()) {
+                    stack.push((j, false));
+                }
+            }
+        }
+        req
+    }
+
+    /// Whether `desc` has an equality rule (unknown attributes do, under the default
+    /// syntax).
+    pub fn has_equality(&self, desc: &str) -> bool {
+        self.attr(desc).is_none_or(|a| a.equality)
+    }
+
+    /// Whether `desc` has an ordering rule.
+    pub fn has_ordering(&self, desc: &str) -> bool {
+        self.attr(desc).is_none_or(|a| a.ordering)
+    }
+
+    /// Whether `desc` has a substrings rule.
+    pub fn has_substrings(&self, desc: &str) -> bool {
+        self.attr(desc).is_none_or(|a| a.substrings)
     }
 
     /// Definition of attribute `desc` (options ignored, case-insensitive).
@@ -218,6 +441,19 @@ impl Schema {
 
     /// Normalises a DN, mapping attribute types to canonical keys.
     pub fn normalize_dn(&self, s: &[u8]) -> Result<String, dn::DnError> {
+        if self.strict_dn {
+            let parsed = dn::Dn::parse(s)?;
+            for rdn in &parsed.rdns {
+                for ava in rdn {
+                    if !self.is_known(&ava.attr) {
+                        return Err(dn::DnError(format!(
+                            "unknown attribute type {:?}",
+                            ava.attr
+                        )));
+                    }
+                }
+            }
+        }
         dn::normalize_with(s, &|t| self.canonical(t))
     }
 

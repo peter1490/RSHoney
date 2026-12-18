@@ -6,6 +6,11 @@
 //!   `ja3s.py` does **not** remove GREASE from server extensions, and neither do we.
 //!
 //! `SSLVersion` is the hello's `legacy_version` field, as in the reference implementation.
+//!
+//! An SSLv2-compatible hello has no extensions; its cipher list is every 3-byte cipher spec
+//! in decimal (a TLS suite `0x00XXXX` prints as the suite number). The reference `ja3.py`
+//! does not read SSLv2 records; this follows Zeek's JA3 script, which receives the SSLv2
+//! cipher specs from Zeek's SSL analyser (not compared with Zeek output).
 
 use serde::{Deserialize, Serialize};
 
@@ -51,8 +56,24 @@ pub fn ja3_from_parts(
     ))
 }
 
+fn sslv2_ja3(ch: &ClientHello, specs: &[u32]) -> Ja3 {
+    let ciphers: Vec<u32> = specs
+        .iter()
+        .copied()
+        .filter(|s| u16::try_from(*s).map_or(true, |v| !is_grease(v)))
+        .collect();
+    Ja3::from_string(format!(
+        "{},{},,,",
+        ch.legacy_version,
+        dec_list(&ciphers, "-")
+    ))
+}
+
 /// JA3 of a ClientHello.
 pub fn ja3(ch: &ClientHello) -> Ja3 {
+    if let Some(v2) = &ch.sslv2 {
+        return sslv2_ja3(ch, &v2.cipher_specs);
+    }
     ja3_from_parts(
         ch.legacy_version,
         &no_grease(&ch.cipher_suites),
@@ -65,6 +86,9 @@ pub fn ja3(ch: &ClientHello) -> Ja3 {
 /// "JA3N": JA3 with the extension list sorted numerically. Not part of the original
 /// specification; widely used since browsers randomise extension order. Provided in details.
 pub fn ja3n(ch: &ClientHello) -> Ja3 {
+    if let Some(v2) = &ch.sslv2 {
+        return sslv2_ja3(ch, &v2.cipher_specs);
+    }
     let mut exts = no_grease(&ch.extension_types());
     exts.sort_unstable();
     ja3_from_parts(
@@ -86,7 +110,8 @@ pub fn ja3s(sh: &ServerHello) -> Ja3 {
     ))
 }
 
-/// JA3 as a uniform [`Fingerprint`] (details: `ja3n`, `ja3n_string`, `sni`, `truncated`).
+/// JA3 as a uniform [`Fingerprint`] (details: `ja3n`, `ja3n_string`, `sni`, `truncated`,
+/// `sslv2`).
 pub fn ja3_fingerprint(ch: &ClientHello) -> Fingerprint {
     let j = ja3(ch);
     let n = ja3n(ch);
@@ -95,6 +120,7 @@ pub fn ja3_fingerprint(ch: &ClientHello) -> Fingerprint {
         .with_detail("ja3n_string", n.string)
         .with_detail("sni", ch.server_name())
         .with_detail("truncated", ch.truncated)
+        .with_detail("sslv2", ch.sslv2.is_some())
 }
 
 /// JA3S as a uniform [`Fingerprint`] (details: `truncated`, `hello_retry_request`).

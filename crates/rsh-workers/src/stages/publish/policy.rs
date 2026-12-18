@@ -81,10 +81,14 @@ pub(super) fn to_value(indicator_type: &str, value: &str) -> Result<IndicatorVal
             },
             value: v.to_owned(),
         },
-        "ja3" | "ja3s" | "ja4" | "ja4h" | "hassh" => IndicatorValue::ClientFingerprint {
-            method: t.clone(),
-            value: v.to_owned(),
-        },
+        // Client fingerprint methods, by rsh-fingerprint's kind names (JA4+ kinds included;
+        // latencies `ja4l`/`ja4ls` measure distance, not a client, and are not published).
+        "ja3" | "ja3s" | "ja4" | "ja4h" | "hassh" | "ja4ssh" | "ja4d" | "ja4n" => {
+            IndicatorValue::ClientFingerprint {
+                method: t.clone(),
+                value: v.to_owned(),
+            }
+        }
         _ => return Err("kind_not_publishable"),
     })
 }

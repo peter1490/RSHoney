@@ -39,17 +39,33 @@ session.record_raw_packet(iface.unwrap(), &ip_packet);             // userspace 
 session.note("response_source", Some(stream_id), &json)?;          // any Serialize
 session.store_body(BodyMeta::new(BodyRole::Upload), &bytes).await?;  // or store_body_from(reader), body_writer()
 let mut stop = session.stop_signal();                                // fail-closed signal
+session.spill().await?;          // optional: write captures so far now (also automatic, see spill)
 
 let done: FinishedSession = session.finish().await?;  // manifest, manifest_json, manifest_sha256
 ```
 
+Durable chain heads (`checkpoint` module):
+
+```rust
+let store: Arc<dyn CheckpointStore> = Arc::new(FileCheckpointStore::new(path, true));
+let (chain, report) = recover_chain(&*store, &dir_sink).await?;   // repairs, then saves
+let recorder = Recorder::with_checkpoint(config, sink, observer, env, signer, chain, store);
+recorder.save_checkpoint().await?;                                // on demand (also automatic)
+```
+
+`ManifestChain::observe(head) -> bool` moves a head forward only (a manifest found in storage
+that the checkpoint does not know); `ManifestChain::checkpoint() -> ChainCheckpoint`.
+
 Verification: `verify_manifest_json(bytes, &[TrustedKey])`, `verify_manifest`,
 `verify_chain(&[SessionManifest], anchor) -> Result<Option<ChainHead>, ChainError>`,
+`verify_chain_recovering(&[SessionManifest], anchor) -> Result<RecoveredChain, ChainError>`
+(any order; a crash duplicate is reported in `orphans` rather than as a fork),
 `verify_artifacts(&manifest, &dyn ObjectSource)`, `manifest_sha256`, `to_canonical_json`.
 
 Lower-level building blocks, all public: `pcapng::PcapngBuffer` (SHB/IDB/EPB/DSB encoder,
 sans-IO), `synth::TcpSynth` (lazy per-packet TCP synthesis), `synth::udp_datagram`,
-`synth::MergeByTime`, `packet::{tcp_packet, udp_packet, internet_checksum}`,
+`synth::MergeByTime`, `synth::SynthCursor` (`TcpSynth::cursor`, `TcpSynth::resume`: continue a
+conversation over items recorded later), `packet::{tcp_packet, udp_packet, internet_checksum}`,
 `sink::{ObjectWriter, rehash}`, `MemorySink`, `DirSink`.
 
 ## Behaviour
@@ -88,7 +104,31 @@ sans-IO), `synth::TcpSynth` (lazy per-packet TCP synthesis), `synth::udp_datagra
   it. Dropping a `SessionRecorder` without calling `finish()` finishes the session in the
   background with end reason `cancelled`. Objects become visible only when committed:
   `DirSink` writes to `tmp/` and renames into place, and abandoned uploads are deleted. A
-  half-written capture is therefore never listed.
+  half-written capture is therefore never listed. With `fsync`, `DirSink` syncs the file before
+  the rename, then the directory holding it (and the parent of a newly created prefix
+  directory).
+* **Spilling.** With `spill.threshold_bytes` set, once that many new bytes are held the session
+  synthesises what was recorded so far (up to a common time cut across streams) into capture
+  uploads that stay open, then drops the payloads (stream items, counters, gaps and ends stay)
+  and gives the bytes back to both budgets. `finish` appends the rest and commits, so a capture
+  is still listed only once complete. TCP state carries over between spills (`SynthCursor`): no
+  second handshake; at a spill boundary an ACK that the next item could have carried is sent on
+  its own. Key-log lines added later go into further Decryption Secrets Blocks; raw interfaces
+  declared later get their IDB before their first packet. A failed spill write is a storage
+  failure: under `fail_closed` the session must stop. Spilling then stops, the open uploads are
+  abandoned, and at finish the captures are rewritten from what is still in memory and marked
+  `truncated` when spilled content was lost with them.
+* **Bodies at finish.** `finish` refuses new body writers, waits up to `body_finish_wait_ms` for
+  open ones, and lists those still open in `bodies_in_progress` (name, role, stream, label,
+  media type, start, bytes offered so far). Such a body may still complete afterwards: it is
+  then reported by `ArtifactStored` and its writer returns `AlreadyFinished`.
+* **Chain checkpoint.** With `Recorder::with_checkpoint`, sealing a manifest saves the
+  checkpoint with the manifest's future head as `pending`, stores the manifest, then advances
+  the head and saves again. `recover_chain` loads the checkpoint and, for each pending entry
+  that follows its head, re-hashes the object store: a stored manifest advances the head, a
+  missing one is dropped. The repaired checkpoint is saved. `FileCheckpointStore` replaces its
+  file atomically (temporary file, sync, rename, directory sync); files over 16 MiB are refused.
+  A failed checkpoint save is a storage failure of the session; the manifest is still stored.
 
 ## Manifest reference (`rshoney.recorder.session-manifest/1`)
 
@@ -96,7 +136,8 @@ Top-level fields: `format`, `software {name, version}`, `decoy_id`, `session_id`
 `chain {sequence, prev_manifest_sha256}`, `connection` (`ConnInfo`), `started_at`,
 `finished_at` (RFC 3339 with nanoseconds, UTC), `end_reason` (`finished` or `cancelled`),
 `streams[]`, `datagram_flows[]`, `raw_interfaces[]`, `artifacts[]`,
-`limits {configured, hit[]}`, `storage_failures[]`, `key_log_lines_rejected`, and
+`limits {configured, hit[]}`, `storage_failures[]`, `key_log_lines_rejected`,
+`bodies_in_progress[]` (only when non-empty, so earlier manifests are unchanged), and
 `seal {algorithm: "ed25519", key_id, public_key, signature}`.
 
 * `streams[]`: `id`, `layer`, `parent`, `initiator`, `label`, `peer`, `local`, `transport`,
@@ -115,6 +156,10 @@ field or removing the seal makes it fail.
 **Chain.** Each decoy has its own sequence starting at 0. Each manifest records the SHA-256 of
 the previous manifest's canonical form (seal included). Sealing and storing for one decoy are
 serialised. A sequence gap or a broken link shows deletion, replacement or reordering.
+`verify_chain_recovering` tells a crash duplicate (same sequence and predecessor as a chain
+member, nothing follows it; the head is the continued one, or else the one that finished
+last) from a fork (`ChainError::Fork`: both continued, or a link to a manifest outside the
+chain).
 
 ## Configuration reference (`RecorderConfig`, serde, unknown fields rejected)
 
@@ -129,6 +174,10 @@ serialised. A sequence gap or a broken link shows deletion, replacement or reord
 `ack_every_segments` 2, `on_timeout` `fin`, `on_error` `rst`, `on_drop` `fin`.
 
 `upload_chunk_bytes`: 64 KiB.
+
+`spill`: `threshold_bytes` 0 (never: captures are written at finish).
+
+`body_finish_wait_ms`: 0 (do not wait for open body writers).
 
 None of these values is visible to the attacker, because the recorder never changes the
 bytes on the wire. They are still data rather than constants, and the limits in force are
@@ -160,18 +209,35 @@ Assumed, not verified:
 
 ## Known gaps and follow-ups
 
-* Captures are written when the session finishes. Until then, recorded material stays in
-  memory, bounded by the budgets above. Arena slack can make real memory use up to about twice
-  the accounted bytes. Spilling captures incrementally to the sink is a follow-up. For the same
-  reason, fail-closed covers storage failures during the session (bodies) but cannot stop a
-  session because the *final* capture write failed.
-* A body still being written when `finish` runs is stored and reported (`ArtifactStored`), but
-  it is not listed in the manifest (`RecorderError::AlreadyFinished`).
-* Signing-key management (rotation, distribution of `TrustedKey`s) and checkpointing chain heads
-  outside the object store (needed to detect deletion of the *latest* manifests) belong to the
-  integrating crate (`ManifestChain::heads`, `with_heads`).
-* If the runtime shuts down between storing a manifest and advancing the chain head, the next
-  manifest reuses the sequence number. `verify_chain` would report it as a fork.
+* Without spilling (the default), captures are written when the session finishes and recorded
+  material stays in memory, bounded by the budgets above. Arena slack can make real memory use
+  up to about twice the accounted bytes. With spilling, the per-item overhead of spilled stream
+  items (`chunk_overhead_bytes` each) stays accounted. Notes and the key log are spilled too
+  (`notes.jsonl` and `keylog.txt` are uploaded as they grow) and leave memory once written;
+  their caps (`max_notes_bytes`, `max_key_log_bytes`) still bound the totals. Key-log lines
+  are released only once the wire capture (and the raw capture, when the session declared a
+  raw interface) embeds them; a raw capture begun after a release embeds only the lines
+  still held, while `keylog.txt` is always complete.
+* Decoded companions (`StreamHandle::inflate_from`, `inflated.pcapng`): raw DEFLATE and zlib
+  only, for in-band compression the recorder sees in clear (IMAP `COMPRESS=DEFLATE`). SSH
+  `zlib@openssh.com` is out of scope (the recorder sees ciphertext). Decoding stops at a
+  recording gap inside the compressed region, at `inflate.max_output_bytes` per direction, at
+  `inflate.max_ratio` (plus 1 MiB of slack), on corrupt input, and when a mark arrives after a
+  spill already wrote the bytes it designates (`late_mark`); the manifest's `inflated`
+  records say which. The companion's timestamps are those of the compressed chunks. Untested.
+* Without spilling, fail-closed covers storage failures during the session (bodies, spills) but
+  cannot stop a session because the *final* capture write failed.
+* Spill and body waits use tokio timers and the runtime handle of the recording task; outside a
+  tokio runtime spilling does not start.
+* A spill that fails abandons the captures that earlier spills had filled: their content is lost
+  (the manifest lists the failure and marks the capture `truncated`).
+* One `CheckpointStore` per recorder: two recorders sharing a checkpoint file overwrite each
+  other's heads. Signing-key management (rotation, distribution of `TrustedKey`s) belongs to the
+  integrating crate.
+* A manifest stored while the checkpoint store was failing is not found by `recover_chain`; the
+  integrator can list manifests and call `ManifestChain::observe`, and `verify_chain_recovering`
+  still reads such a chain without reporting a fork.
 * No transaction events (FR-20 "decoded transactions"): those come from the protocol engines.
   This crate passes them through as notes.
-* `DirSink` does not fsync the directory after the rename.
+* The spill, checkpoint-recovery, pending-body and directory-sync paths compile against the
+  existing tests but have no dedicated tests yet.

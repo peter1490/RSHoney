@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::alert::{Severity, SuppressedFiring, SuppressionRef};
+use crate::calendar::CalendarSpec;
 use crate::condition::{Condition, EvalCtx};
 use crate::error::LoadIssue;
 use crate::path::FieldPath;
@@ -129,11 +130,19 @@ pub struct MaintenanceSpec {
     /// Most severe firing hidden (default: all).
     #[serde(default)]
     pub max_severity: Option<Severity>,
+    /// Calendar recurrence ("first Sunday of the month, 02:00 for 3h"). With a calendar,
+    /// `start` and `end` delimit the period in which occurrences may start, and
+    /// `repeat_every` / `until` must be absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<CalendarSpec>,
 }
 
 impl MaintenanceSpec {
     /// True when `now` falls inside an occurrence.
     pub fn active_at(&self, now: Timestamp) -> bool {
+        if let Some(c) = &self.calendar {
+            return c.occurrence_at(now, self.start, self.end).is_some();
+        }
         let len = self.end.since(self.start).0;
         if len <= 0 || now < self.start {
             return false;
@@ -155,8 +164,46 @@ impl MaintenanceSpec {
         }
     }
 
+    /// The next occurrence (start, end) that is active at or starts after `now`, if any
+    /// (calendar windows search at most 400 days ahead).
+    pub fn next_occurrence(&self, now: Timestamp) -> Option<(Timestamp, Timestamp)> {
+        if let Some(c) = &self.calendar {
+            if let Some(o) = c.occurrence_at(now, self.start, self.end) {
+                return Some(o);
+            }
+            return c.next_occurrence(now.max(self.start), self.end, 400);
+        }
+        let len = self.end.since(self.start);
+        if len.0 <= 0 {
+            return None;
+        }
+        match self.repeat_every {
+            Some(every) if every.0 > 0 => {
+                let first = if now <= self.start {
+                    self.start
+                } else {
+                    let since = now.since(self.start).0;
+                    let occ = self.start.plus(Millis(since - since.rem_euclid(every.0)));
+                    if now < occ.plus(len) {
+                        occ
+                    } else {
+                        occ.plus(every)
+                    }
+                };
+                if self.until.is_some_and(|u| first >= u) {
+                    return None;
+                }
+                Some((first, first.plus(len)))
+            }
+            _ => (now < self.end).then_some((self.start, self.end)),
+        }
+    }
+
     /// True when no occurrence can be active at or after `now`.
     pub fn finished_at(&self, now: Timestamp) -> bool {
+        if let Some(c) = &self.calendar {
+            return now >= self.end.plus(c.duration);
+        }
         match (self.repeat_every, self.until) {
             (None, _) => now >= self.end,
             (Some(_), Some(u)) => now >= u.plus(self.end.since(self.start)),
@@ -353,6 +400,15 @@ impl Suppressor {
                 loc,
                 "a maintenance window needs decoys, sensors, sensor_groups or when (use a mute for everything)",
             ));
+        }
+        if let Some(c) = &spec.calendar {
+            if spec.repeat_every.is_some() || spec.until.is_some() {
+                return Err(LoadIssue::new(
+                    format!("{loc}.calendar"),
+                    "a calendar window uses start and end as its period; drop repeat_every and until",
+                ));
+            }
+            c.validate(&format!("{loc}.calendar"))?;
         }
         match spec.repeat_every {
             Some(e) if e.0 < 60_000 => {
@@ -590,6 +646,7 @@ mod tests {
             repeat_every: every.map(Millis),
             until: until.map(Timestamp),
             max_severity: None,
+            calendar: None,
         }
     }
 

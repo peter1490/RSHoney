@@ -176,6 +176,16 @@ pub struct LabReplayRequest {
 pub trait LabReplayQueue: Send + Sync + 'static {
     /// Queues a replay.
     fn enqueue(&self, req: LabReplayRequest) -> BoxFuture<'_, Result<(), String>>;
+    /// Replays of `session` still waiting in the queue, oldest first, at most `max` (a queue
+    /// that cannot list them answers none: the lab evidence then shows recorded results only).
+    fn for_session(
+        &self,
+        session: SessionId,
+        max: usize,
+    ) -> BoxFuture<'_, Result<Vec<LabReplayRequest>, String>> {
+        let _ = (session, max);
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// In-memory [`LabReplayQueue`] (bounded).
@@ -194,6 +204,23 @@ impl LabReplayQueue for MemoryLabReplayQueue {
             }
             q.push(req);
             Ok(())
+        })
+    }
+
+    fn for_session(
+        &self,
+        session: SessionId,
+        max: usize,
+    ) -> BoxFuture<'_, Result<Vec<LabReplayRequest>, String>> {
+        Box::pin(async move {
+            Ok(self
+                .queued
+                .lock()
+                .iter()
+                .filter(|r| r.session == session)
+                .take(max)
+                .cloned()
+                .collect())
         })
     }
 }

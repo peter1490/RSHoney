@@ -245,6 +245,25 @@ pub struct DecodeFailure {
     /// Tag of the protocolOp, when it was reached.
     pub op_tag: Option<Tag>,
     pub deviations: Vec<Deviation>,
+    /// The part that failed, when it is one the persona can react to separately.
+    #[serde(default)]
+    pub part: Option<DecodePart>,
+}
+
+/// Where a message stopped decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecodePart {
+    /// The controls of an otherwise decoded message.
+    Controls,
+    /// The attribute selection of a search request.
+    SearchAttributes,
+    /// The body of an abandon request.
+    Abandon,
+    /// The protocolOp element is present but its header does not parse.
+    OperationTag,
+    /// The message holds a message ID and nothing else.
+    MissingOperation,
 }
 
 /// Decodes one framed LDAPMessage (exactly one element).
@@ -257,7 +276,15 @@ pub fn decode_message(
     let mut message_id = None;
     let mut op_tag = None;
     let mut filter_raw = None;
-    let result = decode_inner(&ctx, frame, &mut message_id, &mut op_tag, &mut filter_raw);
+    let mut part = None;
+    let result = decode_inner(
+        &ctx,
+        frame,
+        &mut message_id,
+        &mut op_tag,
+        &mut filter_raw,
+        &mut part,
+    );
     match result {
         Ok(message) => Ok(Decoded {
             message,
@@ -269,6 +296,7 @@ pub fn decode_message(
             message_id,
             op_tag,
             deviations: ctx.deviations(),
+            part,
         }),
     }
 }
@@ -279,6 +307,7 @@ fn decode_inner(
     message_id: &mut Option<i64>,
     op_tag: &mut Option<Tag>,
     filter_raw: &mut Option<Vec<u8>>,
+    part: &mut Option<DecodePart>,
 ) -> Result<LdapMessage, BerError> {
     let mut top = Reader::new(frame, ctx);
     let env = top.read()?;
@@ -294,13 +323,23 @@ fn decode_inner(
         return Err(BerError::malformed("message ID is not an INTEGER"));
     }
     let id = r.integer(&id_tlv)?;
-    if !(0..=i64::from(i32::MAX)).contains(&id) {
+    if !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&id) {
         return Err(BerError::malformed("message ID out of range"));
     }
+    if id < 0 {
+        ctx.deviate(Deviation::NegativeMessageId)?;
+    }
     *message_id = Some(id);
+    *part = Some(if r.is_empty() {
+        DecodePart::MissingOperation
+    } else {
+        DecodePart::OperationTag
+    });
     let op_tlv = r.read()?;
+    *part = None;
     *op_tag = Some(op_tlv.tag);
-    let op = decode_op(&r, &op_tlv, filter_raw)?;
+    let op = decode_op(&r, &op_tlv, filter_raw, part)?;
+    *part = Some(DecodePart::Controls);
     let mut controls = None;
     if let Some(t) = r.read_if(Tag::ctx(0, true))? {
         let mut c = r.child(&t)?;
@@ -330,6 +369,7 @@ fn decode_inner(
         }
         controls = Some(list);
     }
+    *part = None;
     let mut trailing = Vec::new();
     if !r.is_empty() {
         ctx.deviate(Deviation::TrailingData)?;
@@ -440,6 +480,7 @@ fn decode_op(
     outer: &Reader<'_, '_>,
     t: &ber::Tlv<'_>,
     filter_raw: &mut Option<Vec<u8>>,
+    part: &mut Option<DecodePart>,
 ) -> Result<ProtocolOp, BerError> {
     let ctx = outer.ctx();
     if t.tag.class != ber::Class::Application {
@@ -459,7 +500,10 @@ fn decode_op(
         (10, false) => return Ok(ProtocolOp::DelRequest(Octets(t.value.to_vec()))),
         (10, true) => return outer.octets(t).map(|v| ProtocolOp::DelRequest(Octets(v))),
         (16, false) => {
-            return ber::integer_value(t.value, ctx).map(ProtocolOp::AbandonRequest);
+            *part = Some(DecodePart::Abandon);
+            let id = ber::integer_value(t.value, ctx)?;
+            *part = None;
+            return Ok(ProtocolOp::AbandonRequest(id));
         }
         (_, false) => {
             return Ok(ProtocolOp::Unknown {
@@ -533,6 +577,7 @@ fn decode_op(
                     max_depth: ctx.limits.max_filter_depth,
                 },
             )?;
+            *part = Some(DecodePart::SearchAttributes);
             let at = r.expect(Tag::SEQUENCE, "attribute selection")?;
             let mut a = r.child(&at)?;
             let mut attributes = Vec::new();
@@ -542,6 +587,7 @@ fn decode_op(
                 }
                 attributes.push(octets_of(&mut a, "attribute selector")?);
             }
+            *part = None;
             ProtocolOp::SearchRequest(SearchRequest {
                 base,
                 scope,

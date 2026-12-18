@@ -83,6 +83,7 @@ struct Inner {
     principal_limiter: RateLimiter,
     address_limiter: RateLimiter,
     inflight: Arc<Semaphore>,
+    metrics: Arc<crate::metrics::ApiMetrics>,
 }
 
 impl AppState {
@@ -131,6 +132,10 @@ impl AppState {
     /// Now, from the environment.
     pub fn now(&self) -> Timestamp {
         Timestamp::now(self.0.env.as_ref())
+    }
+    /// Process counters (`/metrics`).
+    pub fn metrics(&self) -> &Arc<crate::metrics::ApiMetrics> {
+        &self.0.metrics
     }
 }
 
@@ -399,6 +404,7 @@ impl ApiBuilder {
             10_000,
             Some(Arc::new(proj::ApprovalProjection)),
         );
+        crate::backend::projected::register(&mut r);
         crate::modules::register_all(&mut r);
         for (info, register) in self.extra {
             r.begin(info);
@@ -445,6 +451,7 @@ impl ApiBuilder {
                 config.rate_max_keys,
             ),
             inflight: Arc::new(Semaphore::new(config.max_concurrent_requests.max(1))),
+            metrics: Arc::new(crate::metrics::ApiMetrics::default()),
             config: config.clone(),
             authn,
             authz,
@@ -912,6 +919,17 @@ fn header_problem(e: ApiError) -> Response {
 
 /// The middleware every operation runs through.
 async fn operation(
+    State((state, spec)): State<(AppState, Arc<OperationSpec>)>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let metrics = state.metrics().clone();
+    let res = operation_inner(State((state, spec)), req, next).await;
+    metrics.record(res.status());
+    res
+}
+
+async fn operation_inner(
     State((state, spec)): State<(AppState, Arc<OperationSpec>)>,
     mut req: Request,
     next: Next,

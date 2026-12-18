@@ -15,9 +15,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditAction, AuditOutcome, AuditRecord, AuditSink, audit_id};
-use crate::keys::KeyProvider;
+use crate::keys::{KeyId, KeyProvider};
 use crate::observation::{CredentialRecord, RecordId, SecretKind};
-use crate::seal::{self, CryptoError, SecretMaterial};
+use crate::seal::{self, CryptoError, SealedSecret, SecretMaterial};
 use crate::secret::SecretBytes;
 use crate::timestamp::Timestamp;
 
@@ -306,8 +306,21 @@ impl Revealer {
         action: RevealAction,
         records: &[&CredentialRecord],
     ) -> Result<String, RevealError> {
-        check_reason(reason)?;
         let ids: Vec<RecordId> = records.iter().map(|r| r.record_id.clone()).collect();
+        self.authorize_ids(env, requester, reason, action, records, ids)
+            .await
+    }
+
+    async fn authorize_ids(
+        &self,
+        env: &dyn rsh_base::Env,
+        requester: &Requester,
+        reason: &RevealReason,
+        action: RevealAction,
+        records: &[&CredentialRecord],
+        ids: Vec<RecordId>,
+    ) -> Result<String, RevealError> {
+        check_reason(reason)?;
         let audit_action = match action {
             RevealAction::RevealSecret => AuditAction::RevealSecret,
             RevealAction::ExportCrackable => AuditAction::ExportCrackable,
@@ -386,6 +399,43 @@ impl Revealer {
         })
     }
 
+    /// Reveals the clear secret behind a seal stored outside this crate (for example the
+    /// `rshoney.credential.secret` of an event written by the pipeline), through the same
+    /// gate as [`Self::reveal`]: reason, policy (asked with no full record: the policy sees
+    /// an empty record list), audit record, then decryption. The seal opens only for its own
+    /// record identifier.
+    pub async fn reveal_stored(
+        &self,
+        seal: &StoredSeal,
+        requester: &Requester,
+        reason: &RevealReason,
+        env: &dyn rsh_base::Env,
+    ) -> Result<Revealed, RevealError> {
+        let (record_id, sealed) = seal.decode(DEFAULT_MAX_CIPHERTEXT)?;
+        let audit_id = self
+            .authorize_ids(
+                env,
+                requester,
+                reason,
+                RevealAction::RevealSecret,
+                &[],
+                vec![record_id.clone()],
+            )
+            .await?;
+        let material = seal::open(self.keys.as_ref(), &record_id, &sealed)?;
+        tracing::info!(
+            record = %record_id,
+            principal = %requester.principal,
+            audit = %audit_id,
+            "attempted secret revealed (stored seal)"
+        );
+        Ok(Revealed {
+            record_id,
+            audit_id,
+            secret: material.into(),
+        })
+    }
+
     /// Exports the crackable lines of challenge–response `records`, grouped by scheme.
     /// One audit record covers the whole export and is written before any decryption.
     pub async fn export_crackable(
@@ -459,5 +509,312 @@ impl Revealer {
             included,
             skipped,
         })
+    }
+}
+
+/// Largest ciphertext a [`StoredSeal`] may carry by default (bytes, after hex decoding).
+pub const DEFAULT_MAX_CIPHERTEXT: usize = 1 << 20;
+
+/// A record-bound seal as another system stores it: the record identifier and the
+/// [`SealedSecret`] fields, hex-encoded. This is the form the pipeline writes into an event
+/// (`rshoney.credential.secret` holds `key_id`, `algorithm`, `nonce` and `ciphertext`, and
+/// `extra.credintel.record_id` the record identifier). It holds no clear text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSeal {
+    /// Record identifier the seal is bound to (part of the AEAD associated data).
+    pub record_id: String,
+    /// Encryption key identifier.
+    pub key_id: String,
+    /// AEAD algorithm ([`crate::seal::AEAD_ALG`]).
+    pub algorithm: String,
+    /// Nonce, hexadecimal.
+    pub nonce: String,
+    /// Ciphertext followed by the tag, hexadecimal.
+    pub ciphertext: String,
+}
+
+impl StoredSeal {
+    /// The stored form of a record's seal.
+    pub fn new(record_id: &RecordId, sealed: &SealedSecret) -> Self {
+        Self {
+            record_id: record_id.as_str().to_owned(),
+            key_id: sealed.key_id.as_str().to_owned(),
+            algorithm: sealed.alg.clone(),
+            nonce: hex::encode(&sealed.nonce),
+            ciphertext: hex::encode(&sealed.ciphertext),
+        }
+    }
+
+    /// The stored form of a record's seal, if it has one.
+    pub fn of_record(record: &CredentialRecord) -> Option<Self> {
+        record
+            .secret
+            .sealed
+            .as_ref()
+            .map(|s| Self::new(&record.record_id, s))
+    }
+
+    /// Decodes the hex fields. Refuses an empty record identifier, a ciphertext longer than
+    /// `max_ciphertext` bytes and malformed hex, before any key is fetched.
+    pub fn decode(&self, max_ciphertext: usize) -> Result<(RecordId, SealedSecret), CryptoError> {
+        if self.record_id.is_empty()
+            || self.record_id.len() > 256
+            || self.key_id.is_empty()
+            || self.key_id.len() > 256
+            || self.algorithm.len() > 64
+            || self.nonce.len() > 128
+            || self.ciphertext.len() > max_ciphertext.saturating_mul(2)
+        {
+            return Err(CryptoError::Malformed);
+        }
+        let nonce = hex::decode(&self.nonce).map_err(|_| CryptoError::Malformed)?;
+        let ciphertext = hex::decode(&self.ciphertext).map_err(|_| CryptoError::Malformed)?;
+        Ok((
+            RecordId::from_string(self.record_id.clone()),
+            SealedSecret {
+                alg: self.algorithm.clone(),
+                key_id: KeyId::new(self.key_id.clone()),
+                nonce,
+                ciphertext,
+            },
+        ))
+    }
+}
+
+/// What a caller that authorises and audits reveals itself (for example the administration
+/// API, which checks its own grants and writes its own audit log) hands to [`SealOpener`]:
+/// who asked, under which grant, why, and the identifier of the audit record it wrote
+/// *before* asking. The opener refuses to work without them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalAuthorization {
+    /// Principal the secret is revealed to.
+    pub principal: String,
+    /// Named grant that allowed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
+    /// Identifier of the caller's audit record, written before the reveal.
+    pub audit_id: String,
+    /// Justification recorded with it.
+    pub reason: String,
+}
+
+/// Configuration of [`SealOpener`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenerConfig {
+    /// A named grant must be present in the authorisation.
+    pub require_grant: bool,
+    /// Largest ciphertext accepted, in bytes.
+    pub max_ciphertext_bytes: usize,
+}
+
+impl Default for OpenerConfig {
+    fn default() -> Self {
+        Self {
+            require_grant: true,
+            max_ciphertext_bytes: DEFAULT_MAX_CIPHERTEXT,
+        }
+    }
+}
+
+/// Opens record-bound seals for a caller that holds the encryption keys (a [`KeyProvider`]
+/// over the same key ring as the pipeline's intake) and that has authorised and audited the
+/// reveal itself. Use [`Revealer`] instead when this crate should run the policy and write the
+/// audit record.
+///
+/// A seal opens only for the record identifier it was sealed for and only with the key named
+/// by its key identifier; a ciphertext copied to another record, a wrong key or a tampered
+/// value fails with [`CryptoError::Authentication`].
+pub struct SealOpener {
+    keys: Arc<dyn KeyProvider>,
+    cfg: OpenerConfig,
+}
+
+impl fmt::Debug for SealOpener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealOpener")
+            .field("cfg", &self.cfg)
+            .finish_non_exhaustive()
+    }
+}
+
+fn check_external(auth: &ExternalAuthorization, require_grant: bool) -> Result<(), RevealError> {
+    let reason = auth.reason.trim();
+    if reason.is_empty() || auth.reason.len() > MAX_REASON_BYTES {
+        return Err(RevealError::BadReason);
+    }
+    if auth.principal.trim().is_empty() || auth.principal.len() > 512 {
+        return Err(RevealError::Denied("a principal is required".into()));
+    }
+    if auth.audit_id.trim().is_empty() || auth.audit_id.len() > 256 {
+        return Err(RevealError::Denied(
+            "an audit record must be written before the reveal".into(),
+        ));
+    }
+    if require_grant
+        && auth
+            .grant
+            .as_deref()
+            .is_none_or(|g| g.trim().is_empty() || g.len() > 512)
+    {
+        return Err(RevealError::Denied("named grant required".into()));
+    }
+    Ok(())
+}
+
+impl SealOpener {
+    /// An opener over `keys`.
+    pub fn new(keys: Arc<dyn KeyProvider>, cfg: OpenerConfig) -> Self {
+        Self { keys, cfg }
+    }
+
+    /// Opens a stored seal for an authorised, audited caller.
+    pub fn open(
+        &self,
+        seal: &StoredSeal,
+        auth: &ExternalAuthorization,
+    ) -> Result<Revealed, RevealError> {
+        check_external(auth, self.cfg.require_grant)?;
+        let (record_id, sealed) = seal.decode(self.cfg.max_ciphertext_bytes)?;
+        self.open_checked(&record_id, &sealed, auth)
+    }
+
+    /// Opens the seal of `record_id` for an authorised, audited caller.
+    pub fn open_sealed(
+        &self,
+        record_id: &RecordId,
+        sealed: &SealedSecret,
+        auth: &ExternalAuthorization,
+    ) -> Result<Revealed, RevealError> {
+        check_external(auth, self.cfg.require_grant)?;
+        if sealed.ciphertext.len() > self.cfg.max_ciphertext_bytes {
+            return Err(RevealError::Crypto(CryptoError::Malformed));
+        }
+        self.open_checked(record_id, sealed, auth)
+    }
+
+    fn open_checked(
+        &self,
+        record_id: &RecordId,
+        sealed: &SealedSecret,
+        auth: &ExternalAuthorization,
+    ) -> Result<Revealed, RevealError> {
+        let material = seal::open(self.keys.as_ref(), record_id, sealed)?;
+        tracing::info!(
+            record = %record_id,
+            principal = %auth.principal,
+            audit = %auth.audit_id,
+            "attempted secret revealed to an externally authorised caller"
+        );
+        Ok(Revealed {
+            record_id: record_id.clone(),
+            audit_id: auth.audit_id.clone(),
+            secret: material.into(),
+        })
+    }
+}
+
+/// Appends `s` as a JSON string (quoted, escaped). `out` must have room: callers size it so
+/// it never reallocates (a reallocation would leave an un-zeroised copy behind).
+fn json_str(out: &mut Vec<u8>, s: &[u8]) {
+    out.push(b'"');
+    for &b in s {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x00..=0x1f => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.extend_from_slice(b"\\u00");
+                out.push(HEX[usize::from(b >> 4)]);
+                out.push(HEX[usize::from(b & 0x0f)]);
+            }
+            _ => out.push(b),
+        }
+    }
+    out.push(b'"');
+}
+
+fn json_hex(out: &mut Vec<u8>, s: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(b'"');
+    for &b in s {
+        out.push(HEX[usize::from(b >> 4)]);
+        out.push(HEX[usize::from(b & 0x0f)]);
+    }
+    out.push(b'"');
+}
+
+/// `"key":` then a text value when `v` is UTF-8, `null` otherwise.
+fn json_text_field(out: &mut Vec<u8>, key: &[u8], v: &[u8]) {
+    out.extend_from_slice(key);
+    if std::str::from_utf8(v).is_ok() {
+        json_str(out, v);
+    } else {
+        out.extend_from_slice(b"null");
+    }
+}
+
+impl RevealedSecret {
+    /// The secret as a JSON object, in a buffer that is zeroised on drop:
+    ///
+    /// * `{"type":"password","text":"…"|null,"hex":"…"}` (`text` is null when the password is
+    ///   not UTF-8);
+    /// * `{"type":"challenge_response","scheme":"…","challenge":"<hex>","response":"<hex>",
+    ///   "crackable":"…"|null}`;
+    /// * `{"type":"hash","scheme":"…","text":"…"|null,"hex":"…"}`.
+    pub fn to_json(&self) -> SecretBytes {
+        let est = |n: usize| n.saturating_mul(8).saturating_add(256);
+        let mut out = match self {
+            Self::Password(p) => Vec::with_capacity(est(p.len())),
+            Self::ChallengeResponse {
+                scheme,
+                challenge,
+                response,
+                crackable,
+            } => Vec::with_capacity(est(scheme
+                .len()
+                .saturating_add(challenge.len())
+                .saturating_add(response.len())
+                .saturating_add(crackable.as_ref().map_or(0, SecretBytes::len)))),
+            Self::Hash { scheme, value } => {
+                Vec::with_capacity(est(scheme.len().saturating_add(value.len())))
+            }
+        };
+        match self {
+            Self::Password(p) => {
+                out.extend_from_slice(b"{\"type\":\"password\",");
+                json_text_field(&mut out, b"\"text\":", p.expose());
+                out.extend_from_slice(b",\"hex\":");
+                json_hex(&mut out, p.expose());
+                out.push(b'}');
+            }
+            Self::ChallengeResponse {
+                scheme,
+                challenge,
+                response,
+                crackable,
+            } => {
+                out.extend_from_slice(b"{\"type\":\"challenge_response\",\"scheme\":");
+                json_str(&mut out, scheme.as_bytes());
+                out.extend_from_slice(b",\"challenge\":");
+                json_hex(&mut out, challenge.expose());
+                out.extend_from_slice(b",\"response\":");
+                json_hex(&mut out, response.expose());
+                match crackable {
+                    Some(c) => json_text_field(&mut out, b",\"crackable\":", c.expose()),
+                    None => out.extend_from_slice(b",\"crackable\":null"),
+                }
+                out.push(b'}');
+            }
+            Self::Hash { scheme, value } => {
+                out.extend_from_slice(b"{\"type\":\"hash\",\"scheme\":");
+                json_str(&mut out, scheme.as_bytes());
+                json_text_field(&mut out, b",\"text\":", value.expose());
+                out.extend_from_slice(b",\"hex\":");
+                json_hex(&mut out, value.expose());
+                out.push(b'}');
+            }
+        }
+        SecretBytes::new(out)
     }
 }

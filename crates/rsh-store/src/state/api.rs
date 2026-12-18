@@ -67,6 +67,19 @@ pub enum Op {
         /// Identifier.
         id: Uuid,
     },
+    /// Replaces the snapshot of one history entry (erasure of personal data recorded in past
+    /// revisions; tables with history only). The operation, time and author of the entry are
+    /// kept. A missing entry is not an error, so erasures can be re-run.
+    RewriteHistory {
+        /// Table (with history).
+        table: &'static TableSpec,
+        /// Identifier.
+        id: Uuid,
+        /// Revision whose snapshot is replaced.
+        revision: i64,
+        /// The new snapshot.
+        snapshot: serde_json::Value,
+    },
 }
 
 /// A message for other components, written in the same transaction as the change it
@@ -211,6 +224,15 @@ pub struct Page<E> {
     pub items: Vec<Versioned<E>>,
     /// Id to continue after.
     pub next: Option<Uuid>,
+}
+
+/// A sorted page of records ([`StateStoreExt::query_records`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SortedRecords<E> {
+    /// Records, in order.
+    pub items: Vec<Versioned<E>>,
+    /// Position of the last record, when more may follow.
+    pub next: Option<super::query::RowCursor>,
 }
 
 /// An outbox message handed to a consumer.
@@ -572,6 +594,17 @@ pub(crate) fn validate_changes(changes: &ChangeSet, limits: &StateLimits) -> Sto
                     table.name
                 )));
             }
+            Op::RewriteHistory { table, .. } if !table.history => {
+                return Err(StoreError::invalid(format!(
+                    "{} keeps no history",
+                    table.name
+                )));
+            }
+            Op::RewriteHistory { snapshot, .. }
+                if SqlValue::Json(snapshot.clone()).problem().is_some() =>
+            {
+                return Err(StoreError::invalid("history snapshot contains NUL"));
+            }
             other => other.clone(),
         });
     }
@@ -765,6 +798,25 @@ pub trait StateStoreExt: StateStore {
                 .map(decode::<E>)
                 .collect::<StoreResult<Vec<_>>>()?;
             Ok(Page {
+                items,
+                next: page.next,
+            })
+        })
+    }
+
+    /// Records matching a filter tree, sorted, one keyset page ([`StateStore::query_rows`]).
+    fn query_records<'a, E: Entity>(
+        &'a self,
+        query: &'a super::query::RowQuery,
+    ) -> BoxFuture<'a, StoreResult<SortedRecords<E>>> {
+        Box::pin(async move {
+            let page = self.query_rows(E::TABLE, query).await?;
+            let items = page
+                .rows
+                .into_iter()
+                .map(decode::<E>)
+                .collect::<StoreResult<Vec<_>>>()?;
+            Ok(SortedRecords {
                 items,
                 next: page.next,
             })

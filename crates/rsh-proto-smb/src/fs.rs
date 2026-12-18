@@ -126,6 +126,19 @@ pub struct OpenIntent {
     pub non_directory_required: bool,
 }
 
+/// `FileBasicInformation` set by a client: each `Some` replaces the stored value, `None` keeps
+/// it. The engine has already applied the protocol rules (0 and -1 mean "unchanged"; attribute
+/// bits limited to the settable set, `FILE_ATTRIBUTE_DIRECTORY` kept on directories,
+/// `FILE_ATTRIBUTE_NORMAL` alone on a file with no other attribute).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BasicInfo {
+    pub creation_time: Option<u64>,
+    pub last_access_time: Option<u64>,
+    pub last_write_time: Option<u64>,
+    pub change_time: Option<u64>,
+    pub attributes: Option<u32>,
+}
+
 /// Filesystem failure, mapped to an NT status through the persona.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FsError {
@@ -239,6 +252,39 @@ pub trait SmbFilesystem: Send + Sync + 'static {
         let _ = (from, to, replace);
         Box::pin(async { Err(FsError::ReadOnly) })
     }
+
+    /// [`delete`](Self::delete) at FILETIME `now`, for filesystems that stamp the parent
+    /// directory. The default ignores `now`.
+    fn delete_at<'a>(&'a self, path: &'a SmbPath, now: u64) -> BoxFuture<'a, Result<(), FsError>> {
+        let _ = now;
+        self.delete(path)
+    }
+
+    /// [`rename`](Self::rename) at FILETIME `now`, for filesystems that stamp the parent
+    /// directories. The default ignores `now`.
+    fn rename_at<'a>(
+        &'a self,
+        from: &'a SmbPath,
+        to: &'a SmbPath,
+        replace: bool,
+        now: u64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let _ = now;
+        self.rename(from, to, replace)
+    }
+
+    /// Stores times and attributes set through `FileBasicInformation` (only called on a
+    /// writable share). `now` is the FILETIME of the change. The default accepts the change
+    /// without storing it.
+    fn set_basic<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        info: BasicInfo,
+        now: u64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let _ = (path, info, now);
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Timestamps for [`MemFs`] builders, FILETIME values.
@@ -267,6 +313,8 @@ struct MemNode {
     meta: FileMeta,
     content: Vec<u8>,
     children: BTreeMap<String, MemNode>,
+    /// Creation order, for [`MemFs::with_insertion_order`].
+    seq: u64,
 }
 
 /// In-memory [`SmbFilesystem`]. Writes, when enabled, change the in-memory tree only.
@@ -276,6 +324,8 @@ pub struct MemFs {
     next_id: AtomicU64,
     cluster: u64,
     max_file_size: u64,
+    insertion_order: bool,
+    next_seq: AtomicU64,
 }
 
 impl fmt::Debug for MemFs {
@@ -321,12 +371,26 @@ impl MemFs {
                 meta,
                 content: Vec::new(),
                 children: BTreeMap::new(),
+                seq: 0,
             }),
             writable: false,
             next_id: AtomicU64::new(first_file_id.saturating_add(1)),
             cluster: 4096,
             max_file_size: 64 * 1024 * 1024,
+            insertion_order: false,
+            next_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Lists directories in the order entries were added or created instead of by name (a
+    /// server that returns its disk's directory order; add entries in the order it listed them).
+    pub fn with_insertion_order(mut self) -> Self {
+        self.insertion_order = true;
+        self
+    }
+
+    fn seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Enables writes (into memory), with `max_file_size` bytes per file.
@@ -378,10 +442,12 @@ impl MemFs {
                 return Err(FsError::NotADirectory);
             }
             let meta = self.new_meta(c, true, 0, times);
+            let seq = self.seq();
             node = node.children.entry(key(c)).or_insert_with(|| MemNode {
                 meta,
                 content: Vec::new(),
                 children: BTreeMap::new(),
+                seq,
             });
         }
         Ok(())
@@ -417,21 +483,25 @@ impl MemFs {
         let mut node = &mut *root;
         for c in parents {
             let dmeta = self.new_meta(c, true, 0, times);
+            let seq = self.seq();
             node = node.children.entry(key(c)).or_insert_with(|| MemNode {
                 meta: dmeta,
                 content: Vec::new(),
                 children: BTreeMap::new(),
+                seq,
             });
             if !node.meta.is_directory {
                 return Err(FsError::NotADirectory);
             }
         }
+        let seq = self.seq();
         node.children.insert(
             key(name),
             MemNode {
                 meta,
                 content,
                 children: BTreeMap::new(),
+                seq,
             },
         );
         Ok(())
@@ -482,6 +552,74 @@ impl MemFs {
         meta.change_time = now;
         meta.last_access_time = now;
     }
+
+    /// A directory whose entries changed: write and change times move, access time does not.
+    fn touch_dir(meta: &mut FileMeta, now: u64) {
+        meta.last_write_time = now;
+        meta.change_time = now;
+    }
+
+    fn delete_inner(&self, path: &SmbPath, now: Option<u64>) -> Result<(), FsError> {
+        if !self.writable {
+            return Err(FsError::ReadOnly);
+        }
+        let Some((name, _)) = path.components().split_last() else {
+            return Err(FsError::AccessDenied);
+        };
+        let mut root = self.root.write();
+        let parent = Self::find_mut(&mut root, &path.parent())?;
+        match parent.children.get(&key(name)) {
+            None => Err(FsError::NotFound),
+            Some(n) if n.meta.is_directory && !n.children.is_empty() => Err(FsError::NotEmpty),
+            Some(_) => {
+                parent.children.remove(&key(name));
+                if let Some(now) = now {
+                    Self::touch_dir(&mut parent.meta, now);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn rename_inner(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace: bool,
+        now: Option<u64>,
+    ) -> Result<(), FsError> {
+        if !self.writable {
+            return Err(FsError::ReadOnly);
+        }
+        let (Some((from_name, _)), Some((to_name, _))) =
+            (from.components().split_last(), to.components().split_last())
+        else {
+            return Err(FsError::AccessDenied);
+        };
+        let mut root = self.root.write();
+        if Self::find(&root, &to.parent()).is_err() {
+            return Err(FsError::PathNotFound);
+        }
+        if Self::find(&root, to).is_ok() && !replace {
+            return Err(FsError::AlreadyExists);
+        }
+        let parent = Self::find_mut(&mut root, &from.parent())?;
+        let mut node = parent
+            .children
+            .remove(&key(from_name))
+            .ok_or(FsError::NotFound)?;
+        if let Some(now) = now {
+            Self::touch_dir(&mut parent.meta, now);
+            node.meta.change_time = now;
+        }
+        node.meta.name = to_name.clone();
+        let dest = Self::find_mut(&mut root, &to.parent())?;
+        if let Some(now) = now {
+            Self::touch_dir(&mut dest.meta, now);
+        }
+        dest.children.insert(key(to_name), node);
+        Ok(())
+    }
 }
 
 impl SmbFilesystem for MemFs {
@@ -497,8 +635,12 @@ impl SmbFilesystem for MemFs {
     ) -> BoxFuture<'a, Result<Vec<FileMeta>, FsError>> {
         let r = Self::find(&self.root.read(), path).and_then(|n| {
             if n.meta.is_directory {
-                Ok(n.children
-                    .values()
+                let mut nodes: Vec<&MemNode> = n.children.values().collect();
+                if self.insertion_order {
+                    nodes.sort_by_key(|c| c.seq);
+                }
+                Ok(nodes
+                    .into_iter()
                     .take(limit)
                     .map(|c| c.meta.clone())
                     .collect())
@@ -558,13 +700,15 @@ impl SmbFilesystem for MemFs {
             if parent.children.contains_key(&key(name)) {
                 return Err(FsError::AlreadyExists);
             }
-            Self::touch(&mut parent.meta, now);
+            Self::touch_dir(&mut parent.meta, now);
+            let seq = self.seq();
             parent.children.insert(
                 key(name),
                 MemNode {
                     meta: meta.clone(),
                     content: Vec::new(),
                     children: BTreeMap::new(),
+                    seq,
                 },
             );
             Ok(meta)
@@ -637,24 +781,7 @@ impl SmbFilesystem for MemFs {
     }
 
     fn delete<'a>(&'a self, path: &'a SmbPath) -> BoxFuture<'a, Result<(), FsError>> {
-        let r = (|| {
-            if !self.writable {
-                return Err(FsError::ReadOnly);
-            }
-            let Some((name, _)) = path.components().split_last() else {
-                return Err(FsError::AccessDenied);
-            };
-            let mut root = self.root.write();
-            let parent = Self::find_mut(&mut root, &path.parent())?;
-            match parent.children.get(&key(name)) {
-                None => Err(FsError::NotFound),
-                Some(n) if n.meta.is_directory && !n.children.is_empty() => Err(FsError::NotEmpty),
-                Some(_) => {
-                    parent.children.remove(&key(name));
-                    Ok(())
-                }
-            }
-        })();
+        let r = self.delete_inner(path, None);
         Box::pin(async move { r })
     }
 
@@ -664,30 +791,58 @@ impl SmbFilesystem for MemFs {
         to: &'a SmbPath,
         replace: bool,
     ) -> BoxFuture<'a, Result<(), FsError>> {
+        let r = self.rename_inner(from, to, replace, None);
+        Box::pin(async move { r })
+    }
+
+    fn delete_at<'a>(&'a self, path: &'a SmbPath, now: u64) -> BoxFuture<'a, Result<(), FsError>> {
+        let r = self.delete_inner(path, Some(now));
+        Box::pin(async move { r })
+    }
+
+    fn rename_at<'a>(
+        &'a self,
+        from: &'a SmbPath,
+        to: &'a SmbPath,
+        replace: bool,
+        now: u64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let r = self.rename_inner(from, to, replace, Some(now));
+        Box::pin(async move { r })
+    }
+
+    fn set_basic<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        info: BasicInfo,
+        now: u64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
         let r = (|| {
             if !self.writable {
                 return Err(FsError::ReadOnly);
             }
-            let (Some((from_name, _)), Some((to_name, _))) =
-                (from.components().split_last(), to.components().split_last())
-            else {
-                return Err(FsError::AccessDenied);
-            };
             let mut root = self.root.write();
-            if Self::find(&root, &to.parent()).is_err() {
-                return Err(FsError::PathNotFound);
+            let node = Self::find_mut(&mut root, path)?;
+            let m = &mut node.meta;
+            if let Some(t) = info.creation_time {
+                m.creation_time = t;
             }
-            if Self::find(&root, to).is_ok() && !replace {
-                return Err(FsError::AlreadyExists);
+            if let Some(t) = info.last_access_time {
+                m.last_access_time = t;
             }
-            let parent = Self::find_mut(&mut root, &from.parent())?;
-            let mut node = parent
-                .children
-                .remove(&key(from_name))
-                .ok_or(FsError::NotFound)?;
-            node.meta.name = to_name.clone();
-            let dest = Self::find_mut(&mut root, &to.parent())?;
-            dest.children.insert(key(to_name), node);
+            if let Some(t) = info.last_write_time {
+                m.last_write_time = t;
+            }
+            if let Some(a) = info.attributes {
+                m.attributes = a;
+            }
+            // A change of attributes or times is itself a change (MS-FSA 2.1.5.14.2), unless
+            // the client set the change time explicitly.
+            match info.change_time {
+                Some(t) => m.change_time = t,
+                None if info != BasicInfo::default() => m.change_time = now,
+                None => {}
+            }
             Ok(())
         })();
         Box::pin(async move { r })

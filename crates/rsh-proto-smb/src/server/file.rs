@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use super::path::{NameError, parse_create_name, wildcard_match};
-use super::{Conn, Enumeration, Open, PendingNotify, Reply, Request, Target, nt};
-use crate::events::{AnomalyKind, SmbEvent};
+use super::{Conn, Enumeration, Open, PendingNotify, PendingRead, Reply, Request, Target, nt};
+use crate::events::{AnomalyKind, SessionKind, SmbEvent};
 use crate::fs::{FileMeta, FsError, OpenIntent, SmbFilesystem, SmbPath};
 use crate::persona::ShareKind;
 use crate::rpc::{RpcCaller, RpcNote, RpcPipe};
@@ -15,10 +15,13 @@ use crate::wire::{Put, from_utf16le};
 
 /// Access mask bits.
 pub(crate) mod access {
+    pub(crate) const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     pub(crate) const FILE_READ_DATA: u32 = 0x0000_0001;
     pub(crate) const FILE_WRITE_DATA: u32 = 0x0000_0002;
     pub(crate) const FILE_APPEND_DATA: u32 = 0x0000_0004;
+    pub(crate) const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
     pub(crate) const DELETE: u32 = 0x0001_0000;
+    pub(crate) const READ_CONTROL: u32 = 0x0002_0000;
     pub(crate) const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
     pub(crate) const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
     pub(crate) const GENERIC_ALL: u32 = 0x1000_0000;
@@ -81,6 +84,62 @@ pub(crate) fn map_generic(a: u32) -> u32 {
     m
 }
 
+/// Why a `FileBasicInformation` buffer is refused.
+enum BasicError {
+    /// Shorter than the 40-byte structure.
+    Length,
+    /// Attributes that the object cannot carry.
+    Invalid,
+}
+
+/// `FILE_ATTRIBUTE_VALID_SET_FLAGS` (MS-FSA): the attributes a client may set.
+const ATTR_VALID_SET: u32 = 0x0000_31A7;
+/// `FILE_ATTRIBUTE_TEMPORARY`.
+const ATTR_TEMPORARY: u32 = 0x0000_0100;
+
+/// Decodes `FileBasicInformation` (MS-FSCC 2.4.7) with the MS-FSA 2.1.5.14.2 rules: a time
+/// of 0 or -1 (and -2) leaves the stored time unchanged; attributes 0 leave them unchanged.
+fn parse_basic_info(data: &[u8], is_dir: bool) -> Result<crate::fs::BasicInfo, BasicError> {
+    let field = |off: usize| crate::wire::le_u64(data, off);
+    let (Some(c), Some(a), Some(w), Some(ch)) = (field(0), field(8), field(16), field(24)) else {
+        return Err(BasicError::Length);
+    };
+    let Some(attrs) = crate::wire::le_u32(data, 32).filter(|_| data.len() >= 40) else {
+        return Err(BasicError::Length);
+    };
+    // 0, -1 and -2 leave the time alone; any other negative value is invalid.
+    let time = |t: u64| match i64::from_le_bytes(t.to_le_bytes()) {
+        0 | -1 | -2 => Ok(None),
+        v if v < 0 => Err(BasicError::Invalid),
+        _ => Ok(Some(t)),
+    };
+    let (c, a, w, ch) = (time(c)?, time(a)?, time(w)?, time(ch)?);
+    let attributes = if attrs == 0 {
+        None
+    } else {
+        if attrs & crate::fs::ATTR_DIRECTORY != 0 && !is_dir {
+            return Err(BasicError::Invalid);
+        }
+        if attrs & ATTR_TEMPORARY != 0 && is_dir {
+            return Err(BasicError::Invalid);
+        }
+        let mut v = attrs & ATTR_VALID_SET & !crate::fs::ATTR_NORMAL;
+        if is_dir {
+            v |= crate::fs::ATTR_DIRECTORY;
+        } else if v == 0 {
+            v = crate::fs::ATTR_NORMAL;
+        }
+        Some(v)
+    };
+    Ok(crate::fs::BasicInfo {
+        creation_time: c,
+        last_access_time: a,
+        last_write_time: w,
+        change_time: ch,
+        attributes,
+    })
+}
+
 fn attrs_of(m: &FileMeta) -> msg::OpenAttrs {
     msg::OpenAttrs {
         creation_time: m.creation_time,
@@ -94,18 +153,16 @@ fn attrs_of(m: &FileMeta) -> msg::OpenAttrs {
 }
 
 impl Conn {
-    fn share_writable(&self, share_index: usize, fs: &Arc<dyn SmbFilesystem>) -> bool {
-        self.persona
-            .shares
-            .get(share_index)
-            .is_some_and(|s| s.writable)
-            && fs.writable()
+    pub(super) fn share_writable(&self, share_index: usize, fs: &Arc<dyn SmbFilesystem>) -> bool {
+        self.share_at(share_index).is_some_and(|s| s.writable) && fs.writable()
     }
 
     /// Removes an open without filesystem side effects (logoff, connection teardown).
     pub(crate) fn drop_open(&mut self, volatile: u64) {
         if let Some(o) = self.opens.remove(&volatile) {
             self.notifies.retain(|n| n.volatile != volatile);
+            self.pending_reads.retain(|r| r.volatile != volatile);
+            self.release_lease(&o);
             if let Target::File { path, .. } = &o.target {
                 self.emit(SmbEvent::FileClose {
                     session_id: o.session_id,
@@ -132,9 +189,19 @@ impl Conn {
         for n in pending {
             self.complete_notify(&n, nt::NOTIFY_CLEANUP);
         }
+        let (reads, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_reads)
+            .into_iter()
+            .partition(|r| r.volatile == volatile);
+        self.pending_reads = rest;
+        let st = self.persona.status;
+        for r in reads {
+            self.complete_read(&r, st.pending_read_closed.unwrap_or(st.pipe_empty), &[]);
+        }
+        self.release_lease(&o);
         if let Target::File { path, fs, .. } = &o.target {
             if o.delete_on_close && self.share_writable(o.share_index, fs) {
-                let status = match fs.delete(path).await {
+                let now = self.now_filetime();
+                let status = match fs.delete_at(path, now).await {
                     Ok(()) => nt::SUCCESS,
                     Err(e) => self.fs_status(&e),
                 };
@@ -230,7 +297,7 @@ impl Conn {
         }
     }
 
-    fn create_pipe(
+    pub(super) fn create_pipe(
         &mut self,
         req: &Request<'_>,
         name: &str,
@@ -240,6 +307,16 @@ impl Conn {
     ) -> Reply {
         let p = self.persona.clone();
         let st = p.status;
+        if name.is_empty()
+            && let Some(status) = st.empty_pipe_name
+        {
+            self.emit(SmbEvent::PipeOpen {
+                session_id: req.session_id,
+                name: String::new(),
+                accepted: false,
+            });
+            return Reply::err(status);
+        }
         let found = p.pipe(name).map(|(i, _)| i);
         self.emit(SmbEvent::PipeOpen {
             session_id: req.session_id,
@@ -271,6 +348,9 @@ impl Conn {
                 bytes_read: 0,
                 bytes_written: 0,
                 delete_on_close: false,
+                oplock: 0,
+                oplock_breaking_to: None,
+                lease_key: None,
             },
         );
         let po = p.files.pipe_open;
@@ -278,7 +358,10 @@ impl Conn {
             allocation_size: po.allocation_size,
             end_of_file: po.end_of_file,
             attributes: po.attributes,
-            ..msg::OpenAttrs::default()
+            creation_time: po.time,
+            last_access_time: po.time,
+            last_write_time: po.time,
+            change_time: po.time,
         };
         let mut r = Reply::ok(msg::create_response(0, ACTION_OPENED, &attrs, file_id, &[]));
         r.file_id = Some(file_id);
@@ -286,7 +369,7 @@ impl Conn {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn create_file(
+    pub(super) async fn create_file(
         &mut self,
         req: &Request<'_>,
         name: &str,
@@ -330,6 +413,10 @@ impl Conn {
             }
         };
         let display = path.to_string();
+        if let Err(status) = self.durable_precheck(&c.contexts) {
+            self.emit(event(status, None, display, false));
+            return Reply::err(status);
+        }
         let granted = if c.desired_access & access::MAXIMUM_ALLOWED != 0 {
             maximal | map_generic(c.desired_access & !access::MAXIMUM_ALLOWED)
         } else {
@@ -412,22 +499,48 @@ impl Conn {
                 return Reply::err(status);
             }
         };
+        let file_key = format!("{}{}", share_name.to_uppercase(), display.to_uppercase());
+        let grant = match self.grant_caching(
+            &file_key,
+            meta.is_directory,
+            c.oplock_level,
+            &c.contexts,
+            req.session_id,
+            req.tree_id,
+        ) {
+            Ok(g) => g,
+            Err(status) => {
+                self.emit(event(status, None, display, meta.is_directory));
+                return Reply::err(status);
+            }
+        };
         self.emit(event(nt::SUCCESS, Some(action), display, meta.is_directory));
         self.summary.files_opened = self.summary.files_opened.saturating_add(1);
         let file_id = self.alloc_file_id();
         let mut contexts: Vec<(&[u8], Vec<u8>)> = Vec::new();
-        for (cname, _) in &c.contexts {
-            if cname.as_slice() == b"MxAc" && p.files.answer_maximal_access_context {
+        for (cname, cdata) in &c.contexts {
+            if cname.as_slice() == b"RqLs" {
+                if let Some(ctx) = &grant.lease_context {
+                    contexts.push((b"RqLs", ctx.clone()));
+                }
+            } else if cname.as_slice() == b"DHnQ" || cname.as_slice() == b"DH2Q" {
+                if let Some(d) = self.durable_answer(cname, cdata, &grant) {
+                    let name: &[u8] = if cname.as_slice() == b"DHnQ" {
+                        b"DHnQ"
+                    } else {
+                        b"DH2Q"
+                    };
+                    contexts.push((name, d));
+                }
+            } else if cname.as_slice() == b"MxAc" && p.files.answer_maximal_access_context {
                 let mut d = Vec::new();
                 d.put_u32(0);
                 d.put_u32(maximal);
                 contexts.push((b"MxAc", d));
             } else if cname.as_slice() == b"QFid" && p.files.answer_query_on_disk_id_context {
-                let volume_id = p
-                    .shares
-                    .get(share_index)
-                    .and_then(|s| s.volume.as_ref())
-                    .map(|v| v.volume_id)
+                let volume_id = self
+                    .share_at(share_index)
+                    .and_then(|s| s.volume.as_ref().map(|v| v.volume_id))
                     .unwrap_or(0);
                 let mut d = Vec::new();
                 d.put_u64(meta.file_id);
@@ -437,7 +550,7 @@ impl Conn {
             }
         }
         let body = msg::create_response(
-            p.files.oplock_level,
+            grant.response_level,
             action,
             &attrs_of(&meta),
             file_id,
@@ -461,6 +574,9 @@ impl Conn {
                 bytes_read: 0,
                 bytes_written: 0,
                 delete_on_close: c.options & OPT_DELETE_ON_CLOSE != 0,
+                oplock: grant.oplock,
+                oplock_breaking_to: None,
+                lease_key: grant.lease_key,
             },
         );
         let mut r = Reply::ok(body);
@@ -553,6 +669,18 @@ impl Conn {
 
     /// Writes to a pipe open and reports what happened.
     pub(crate) fn pipe_write(&mut self, volatile: u64, data: &[u8]) {
+        let home = self
+            .opens
+            .get(&volatile)
+            .and_then(|o| self.sessions.get(&o.session_id))
+            .and_then(|sess| self.home_share(&sess.principal));
+        let mut share_uses: Vec<(String, u32)> = Vec::new();
+        for t in self.sessions.values().flat_map(|s| s.trees.values()) {
+            match share_uses.iter_mut().find(|(n, _)| *n == t.share_name) {
+                Some((_, c)) => *c = c.saturating_add(1),
+                None => share_uses.push((t.share_name.clone(), 1)),
+            }
+        }
         let persona = self.persona.clone();
         let mut counter = self.counters.assoc;
         let random = self.random_u64();
@@ -569,12 +697,23 @@ impl Conn {
         let Target::Pipe { name, rpc } = &mut o.target else {
             return;
         };
+        let kind = self
+            .sessions
+            .get(&session_id)
+            .map_or(SessionKind::Anonymous, |s| s.kind);
         let Some(pipe) = persona.pipes.get(rpc.pipe_index) else {
             return;
         };
+        let env = self.env.clone();
+        let mut rnd = move |b: &mut [u8]| env.fill_random(b);
+
         let mut caller = RpcCaller {
             persona: &persona,
             assoc_group: &mut alloc,
+            random: &mut rnd,
+            home,
+            share_uses,
+            kind,
         };
         let notes = rpc.write(pipe, data, &mut caller);
         let name = name.clone();
@@ -593,6 +732,48 @@ impl Conn {
         if let Some((d, _)) = &r {
             o.bytes_read = o.bytes_read.saturating_add(d.len() as u64);
         }
+        r
+    }
+
+    /// A read on an empty pipe: answered `status.pipe_empty` at once, or kept pending for
+    /// `rpc.empty_read_wait_ms` behind an interim `STATUS_PENDING` response.
+    fn pend_pipe_read(&mut self, req: &Request<'_>, volatile: u64, length: u32) -> Reply {
+        let p = self.persona.clone();
+        let wait = p.rpc.empty_read_wait_ms;
+        if wait == 0 {
+            return Reply::err(p.status.pipe_empty);
+        }
+        if self.pending_reads.len() >= p.limits.max_pending_reads as usize {
+            self.anomaly(
+                AnomalyKind::LimitReached,
+                Some(cmd::READ),
+                "too many pending pipe reads",
+                &[],
+            );
+            return Reply::err(p.status.pipe_empty);
+        }
+        let now = tokio::time::Instant::now();
+        let deadline = now
+            .checked_add(std::time::Duration::from_millis(wait))
+            .or_else(|| now.checked_add(std::time::Duration::from_secs(100 * 365 * 86_400)))
+            .unwrap_or(now);
+        self.counters.async_id = self.counters.async_id.wrapping_add(1);
+        let async_id = self.counters.async_id;
+        self.pending_reads.push(PendingRead {
+            message_id: req.hdr.message_id,
+            async_id,
+            credit_charge: req.hdr.credit_charge,
+            session_id: req.session_id,
+            tree_id: req.tree_id,
+            volatile,
+            length,
+            signed: req.signed(),
+            encrypted: self.encrypt_for.is_some(),
+            deadline,
+        });
+        let mut r = Reply::with_status(nt::PENDING, smb2::error_body(&[]));
+        r.async_id = Some(async_id);
+        r.no_sign = true;
         r
     }
 
@@ -629,7 +810,7 @@ impl Conn {
                         },
                         msg::read_response(&data),
                     ),
-                    None => Reply::err(st.pipe_empty),
+                    None => self.pend_pipe_read(req, v, r.length),
                 };
             }
             Target::File { path, fs, meta, .. } => (path.clone(), fs.clone(), meta.is_directory),
@@ -685,6 +866,7 @@ impl Conn {
         let (path, fs, is_dir) = match &o.target {
             Target::Pipe { .. } => {
                 self.pipe_write(v, &w.data);
+                self.feed_pending_reads(v);
                 return Reply::ok(msg::write_response(length));
             }
             Target::File { path, fs, meta, .. } => (path.clone(), fs.clone(), meta.is_directory),
@@ -718,6 +900,7 @@ impl Conn {
         if status != nt::SUCCESS {
             return Reply::err(status);
         }
+        self.break_readers(v);
         if let Some(o) = self.opens.get_mut(&v) {
             o.bytes_written = o.bytes_written.saturating_add(u64::from(length));
         }
@@ -904,7 +1087,8 @@ impl Conn {
                 )
             }
         };
-        let share_p = p.shares.get(share_index);
+        let share_cow = self.share_at(share_index).map(|c| c.into_owned());
+        let share_p = share_cow.as_ref();
         let encoded: Result<(Vec<u8>, usize), u32> = match q.info_type {
             INFO_FILE => {
                 let full = path.to_string();
@@ -924,12 +1108,31 @@ impl Conn {
                 None => Err(st.invalid_device_request),
             },
             INFO_SECURITY => {
-                let sd = meta
+                let full = meta
                     .security_descriptor
                     .clone()
                     .or_else(|| share_p.map(|s| s.security_descriptor.0.clone()))
                     .unwrap_or_default();
-                if sd.is_empty() {
+                let si = q.additional;
+                let needs_read_control = si
+                    & (info::secinfo::OWNER
+                        | info::secinfo::GROUP
+                        | info::secinfo::DACL
+                        | info::secinfo::LABEL)
+                    != 0;
+                // MS-FSA 2.1.5.13: READ_CONTROL for owner, group, DACL and label;
+                // ACCESS_SYSTEM_SECURITY (never granted here) for the SACL.
+                let denied = (si & info::secinfo::SACL != 0
+                    && granted & access::ACCESS_SYSTEM_SECURITY == 0)
+                    || (needs_read_control && granted & access::READ_CONTROL == 0);
+                let sd = if full.is_empty() {
+                    full
+                } else {
+                    info::filter_security_descriptor(&full, si).unwrap_or(full)
+                };
+                if denied {
+                    Err(st.access_denied)
+                } else if sd.is_empty() {
                     Err(st.not_supported)
                 } else if (q.output_length as usize) < sd.len() {
                     let needed = u32::try_from(sd.len()).unwrap_or(u32::MAX);
@@ -998,10 +1201,10 @@ impl Conn {
         };
         let (session_id, share, share_index, granted) =
             (o.session_id, o.share_name.clone(), o.share_index, o.granted);
-        let Target::File { path, fs, .. } = &o.target else {
+        let Target::File { path, fs, meta, .. } = &o.target else {
             return Reply::err(st.not_supported);
         };
-        let (path, fs) = (path.clone(), fs.clone());
+        let (path, fs, is_dir) = (path.clone(), fs.clone(), meta.is_directory);
         let writable = self.share_writable(share_index, &fs);
         let now = self.now_filetime();
         let mut target = None;
@@ -1042,7 +1245,7 @@ impl Conn {
                                 ("rename", st.access_denied)
                             }
                             Ok(_) if !writable => ("rename", st.write_refused),
-                            Ok(to) => match fs.rename(&path, &to, replace).await {
+                            Ok(to) => match fs.rename_at(&path, &to, replace, now).await {
                                 Ok(()) => {
                                     if let Some(Open {
                                         target: Target::File { path, .. },
@@ -1067,19 +1270,29 @@ impl Conn {
                     Some(_) if !writable => st.write_refused,
                     Some(_) if s.info_class == info::file_class::ALLOCATION => nt::SUCCESS,
                     Some(l) => match fs.set_len(&path, l, now).await {
-                        Ok(()) => nt::SUCCESS,
+                        Ok(()) => {
+                            self.break_readers(v);
+                            nt::SUCCESS
+                        }
                         Err(e) => self.fs_status(&e),
                     },
                 };
                 ("set_end_of_file", status)
             }
             (INFO_FILE, info::file_class::BASIC) => {
-                let status = if granted & 0x0000_0100 == 0 {
+                let status = if granted & access::FILE_WRITE_ATTRIBUTES == 0 {
                     st.access_denied
                 } else if !writable {
                     st.write_refused
                 } else {
-                    nt::SUCCESS
+                    match parse_basic_info(&s.data, is_dir) {
+                        Err(BasicError::Length) => st.info_length_mismatch,
+                        Err(BasicError::Invalid) => st.invalid_parameter,
+                        Ok(b) => match fs.set_basic(&path, b, now).await {
+                            Ok(()) => nt::SUCCESS,
+                            Err(e) => self.fs_status(&e),
+                        },
+                    }
                 };
                 ("set_basic_info", status)
             }
@@ -1131,7 +1344,9 @@ impl Conn {
             message_id: req.hdr.message_id,
             async_id,
             session_id: req.session_id,
+            tree_id: req.tree_id,
             volatile: v,
+            encrypted: self.encrypt_for.is_some(),
         });
         let mut r = Reply::with_status(nt::PENDING, smb2::error_body(&[]));
         r.async_id = Some(async_id);
@@ -1158,14 +1373,66 @@ impl Conn {
         let mut m = Vec::new();
         h.encode(&mut m);
         m.extend_from_slice(&smb2::error_body(&[]));
-        if let Some(k) = self.response_key(n.session_id, false) {
-            crate::crypto::sign(&k, &mut m);
-        }
+        let seal = self.seal_for_open(n.session_id, n.tree_id, n.encrypted);
+        let sign = self.response_key(n.session_id, false);
+        let m = self.finish_out_of_band(m, seal, sign);
         self.async_out.push(m);
     }
 
+    /// Queues the final asynchronous response of a pending pipe `READ`: `data` with `status`
+    /// (success or buffer overflow), or an error status with no data.
+    pub(crate) fn complete_read(&mut self, r: &PendingRead, status: u32, data: &[u8]) {
+        let h = Header {
+            credit_charge: r.credit_charge,
+            status,
+            command: cmd::READ,
+            credits: 0,
+            flags: flags::SERVER_TO_REDIR | flags::ASYNC,
+            next_command: 0,
+            message_id: r.message_id,
+            async_id: r.async_id,
+            process_id: 0,
+            tree_id: r.tree_id,
+            session_id: r.session_id,
+            signature: [0; 16],
+        };
+        let mut m = Vec::new();
+        h.encode(&mut m);
+        if status == nt::SUCCESS || status == nt::BUFFER_OVERFLOW {
+            m.extend_from_slice(&msg::read_response(data));
+        } else {
+            m.extend_from_slice(&smb2::error_body(&[]));
+        }
+        let seal = self.seal_for_open(r.session_id, r.tree_id, r.encrypted);
+        let sign = self.response_key(r.session_id, r.signed);
+        let m = self.finish_out_of_band(m, seal, sign);
+        self.async_out.push(m);
+    }
+
+    /// Completes the reads pending on pipe open `volatile` while it has data, oldest first.
+    pub(crate) fn feed_pending_reads(&mut self, volatile: u64) {
+        while let Some(i) = self
+            .pending_reads
+            .iter()
+            .position(|r| r.volatile == volatile)
+        {
+            let len = self.pending_reads.get(i).map_or(0, |r| r.length as usize);
+            let Some((data, more)) = self.pipe_read(volatile, len) else {
+                return;
+            };
+            let r = self.pending_reads.remove(i);
+            let status = if more {
+                nt::BUFFER_OVERFLOW
+            } else {
+                nt::SUCCESS
+            };
+            self.complete_read(&r, status, &data);
+        }
+    }
+
     pub(crate) fn cancel(&mut self, req: &Request<'_>) -> Reply {
-        let pos = if req.hdr.flags & flags::ASYNC != 0 {
+        let by_async = req.hdr.flags & flags::ASYNC != 0;
+        let pos = if by_async {
             self.notifies
                 .iter()
                 .position(|n| n.async_id == req.hdr.async_id)
@@ -1177,6 +1444,18 @@ impl Conn {
         if let Some(i) = pos {
             let n = self.notifies.remove(i);
             self.complete_notify(&n, nt::CANCELLED);
+        } else {
+            let pos = self.pending_reads.iter().position(|r| {
+                if by_async {
+                    r.async_id == req.hdr.async_id
+                } else {
+                    r.message_id == req.hdr.message_id
+                }
+            });
+            if let Some(i) = pos {
+                let r = self.pending_reads.remove(i);
+                self.complete_read(&r, nt::CANCELLED, &[]);
+            }
         }
         let mut r = Reply::ok(Vec::new());
         r.suppress = true;

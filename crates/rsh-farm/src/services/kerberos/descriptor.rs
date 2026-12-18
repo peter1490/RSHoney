@@ -72,6 +72,14 @@ pub struct KdcNodeSettings {
     /// Aggregation of datagram telemetry.
     #[serde(default)]
     pub events: AggregationSettings,
+    /// Issued-ticket records kept in memory to trace presented tickets to their session
+    /// (they are also kept in the node's state store, the most recent 1024 reloaded).
+    #[serde(default = "default_ticket_records")]
+    pub max_ticket_records: usize,
+}
+
+fn default_ticket_records() -> usize {
+    65_536
 }
 
 impl Default for KdcNodeSettings {
@@ -79,6 +87,7 @@ impl Default for KdcNodeSettings {
         Self {
             max_reply_delay_ms: default_delay_cap(),
             events: AggregationSettings::default(),
+            max_ticket_records: default_ticket_records(),
         }
     }
 }

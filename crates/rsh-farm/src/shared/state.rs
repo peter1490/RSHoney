@@ -1,5 +1,12 @@
 //! Per-actor state for the profile runtime: in memory, or in the bus key-value store so that
 //! several nodes share what an actor did.
+//!
+//! Both kinds make [`StateStore::compare_and_swap`] atomic (the trait's default reads,
+//! compares and writes in three steps): [`KvStateStore`] through the bus key-value
+//! compare-and-set on the revision it read; the memory kind is rsh-profile's
+//! `MemoryStateStore`, which compares and writes under its lock. Flow transitions and handler
+//! variables are committed with it, so concurrent sessions of one actor (on one node or
+//! several) cannot both apply a transition from the same state.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -135,6 +142,39 @@ impl StateStore for KvStateStore {
                 }
             }
             Err(StateError::Unavailable("contention".into()))
+        })
+    }
+
+    /// Atomic through the bus's compare-and-set on the revision read: the write happens only
+    /// if the value read equals `expected` *and* nobody wrote the key since (another node
+    /// included); a concurrent writer makes it return `false`, as a changed value does. The
+    /// trait's default (read, compare, write) would let two nodes both win.
+    fn compare_and_swap<'a>(
+        &'a self,
+        key: &'a StateKey,
+        expected: Option<&'a Value>,
+        value: Value,
+        ttl: Option<Duration>,
+    ) -> BoxFuture<'a, Result<bool, StateError>> {
+        Box::pin(async move {
+            let k = kv_key(key);
+            let v = encode(&value)?;
+            let current = self.kv.get(&k).await.map_err(unavailable)?;
+            let revision = match (&current, expected) {
+                (None, None) => None,
+                (Some(entry), Some(exp)) => {
+                    if decode(&entry.value)? != *exp {
+                        return Ok(false);
+                    }
+                    Some(entry.revision)
+                }
+                _ => return Ok(false),
+            };
+            match self.kv.compare_and_set(&k, v, revision, ttl).await {
+                Ok(_) => Ok(true),
+                Err(BusError::KvConflict(_)) => Ok(false),
+                Err(e) => Err(unavailable(e)),
+            }
         })
     }
 }

@@ -69,6 +69,124 @@ impl HttpRequestView {
         self.anomalies.push(anomaly.into());
         self
     }
+
+    /// The view of an HTTP/2 (or HTTP/3) request, from its decoded field list in arrival
+    /// order, pseudo-header fields included. Names are kept as received.
+    ///
+    /// * `:method` becomes `method`; `:path` becomes `target` (for a `CONNECT` without
+    ///   `:path`, `:authority` does);
+    /// * `:authority` becomes a `host` header placed first, unless a `host` field is present;
+    /// * several `cookie` fields are joined with `; ` into the first (RFC 9113 §8.2.3);
+    /// * `version` is `HTTP/2` (change it with [`HttpRequestView::with_version`]);
+    /// * deviations from RFC 9113 §8.3 are anomalies: `h2-missing-method`,
+    ///   `h2-missing-path`, `h2-missing-scheme`, `h2-duplicate-pseudo`,
+    ///   `h2-pseudo-after-regular`, `h2-unknown-pseudo`, `h2-uppercase-name`,
+    ///   `h2-connection-header`, `h2-te-not-trailers`, `h2-host-authority-mismatch`.
+    pub fn from_h2(fields: &[(Bytes, Bytes)], body: Bytes, body_length: u64) -> Self {
+        let mut anomalies: Vec<String> = Vec::new();
+        let mut note = |a: &str| {
+            if !anomalies.iter().any(|x| x == a) {
+                anomalies.push(a.to_owned());
+            }
+        };
+        let mut method: Option<Bytes> = None;
+        let mut path: Option<Bytes> = None;
+        let mut authority: Option<Bytes> = None;
+        let mut scheme = false;
+        let mut regular_seen = false;
+        let mut headers: Vec<(Bytes, Bytes)> = Vec::with_capacity(fields.len());
+        let mut cookie_at: Option<usize> = None;
+        for (name, value) in fields {
+            if let Some(pseudo) = name.strip_prefix(b":") {
+                if regular_seen {
+                    note("h2-pseudo-after-regular");
+                }
+                let slot = match pseudo {
+                    b"method" => Some(&mut method),
+                    b"path" => Some(&mut path),
+                    b"authority" => Some(&mut authority),
+                    b"scheme" => {
+                        if scheme {
+                            note("h2-duplicate-pseudo");
+                        }
+                        scheme = true;
+                        None
+                    }
+                    b"protocol" => None,
+                    _ => {
+                        note("h2-unknown-pseudo");
+                        None
+                    }
+                };
+                if let Some(slot) = slot {
+                    if slot.is_some() {
+                        note("h2-duplicate-pseudo");
+                    } else {
+                        *slot = Some(value.clone());
+                    }
+                }
+                continue;
+            }
+            regular_seen = true;
+            if name.iter().any(u8::is_ascii_uppercase) {
+                note("h2-uppercase-name");
+            }
+            let lower = name.to_ascii_lowercase();
+            match lower.as_slice() {
+                b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding"
+                | b"upgrade" => note("h2-connection-header"),
+                b"te" if !value.eq_ignore_ascii_case(b"trailers") => note("h2-te-not-trailers"),
+                _ => {}
+            }
+            if lower == b"cookie" {
+                if let Some(at) = cookie_at
+                    && let Some((_, v)) = headers.get_mut(at)
+                {
+                    let mut joined = Vec::with_capacity(v.len() + 2 + value.len());
+                    joined.extend_from_slice(v);
+                    joined.extend_from_slice(b"; ");
+                    joined.extend_from_slice(value);
+                    *v = Bytes::from(joined);
+                    continue;
+                }
+                cookie_at = Some(headers.len());
+            }
+            headers.push((name.clone(), value.clone()));
+        }
+        let connect = method.as_deref() == Some(b"CONNECT");
+        if method.is_none() {
+            note("h2-missing-method");
+        }
+        if !connect && path.is_none() {
+            note("h2-missing-path");
+        }
+        if !connect && !scheme {
+            note("h2-missing-scheme");
+        }
+        let host = headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(b"host"))
+            .map(|(_, v)| v.clone());
+        match (&authority, host) {
+            (Some(a), None) => headers.insert(0, (Bytes::from_static(b"host"), a.clone())),
+            (Some(a), Some(h)) if *a != h => note("h2-host-authority-mismatch"),
+            _ => {}
+        }
+        let target = match (path, connect) {
+            (Some(p), _) => p,
+            (None, true) => authority.unwrap_or_default(),
+            (None, false) => Bytes::new(),
+        };
+        Self {
+            method: method.unwrap_or_default(),
+            target,
+            version: Bytes::from_static(b"HTTP/2"),
+            headers,
+            body,
+            body_length,
+            anomalies,
+        }
+    }
 }
 
 /// Splits a request-target into path and query.

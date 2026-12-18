@@ -221,7 +221,11 @@ fn hosts_for<'w>(w: &'w World, p: &Person) -> Vec<&'w Host> {
         v = w
             .hosts
             .iter()
-            .filter(|h| h.role != HostRole::Workstation && !h.role.is_network_device())
+            .filter(|h| {
+                h.role != HostRole::Workstation
+                    && !h.role.is_network_device()
+                    && !h.role.is_embedded()
+            })
             .collect();
     }
     v

@@ -14,6 +14,8 @@
 //!   refused unless asked.
 //! * `--print-signing-key`: print the key id and public key of `[signing] key_file` as JSON
 //!   (what nodes pin in `desired_state.trusted_keys`), then exit;
+//! * `--print-openapi`: print the OpenAPI document of this build (what `schemas/openapi.json`
+//!   holds), then exit;
 //! * `--dev-api-key-file <path>`: development only (`--dev-memory-stores` or `RSH_API_DEV=1`):
 //!   mint an API key at start-up and write its token to `<path>`, owner-only
 //!   ([`rsh_api::dev`]).
@@ -60,6 +62,9 @@ struct Args {
     /// Print the key id and public key of `[signing] key_file` as JSON, then exit.
     #[arg(long, conflicts_with_all = ["check", "migrate"])]
     print_signing_key: bool,
+    /// Print the OpenAPI document of this build (`schemas/openapi.json`), then exit.
+    #[arg(long, conflicts_with_all = ["check", "migrate", "print_signing_key"])]
+    print_openapi: bool,
 }
 
 fn init_logs(format: &str) {
@@ -125,6 +130,15 @@ fn load(args: &Args) -> Result<DeployConfig, String> {
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let args = Args::parse();
+    if args.print_openapi {
+        return match print_openapi() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rsh-api: {e}");
+                std::process::ExitCode::from(2)
+            }
+        };
+    }
     let cfg = match load(&args) {
         Ok(c) => c,
         Err(e) => {
@@ -157,6 +171,19 @@ async fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// The OpenAPI document, exactly as `schemas/openapi.json` holds it.
+fn print_openapi() -> Result<(), String> {
+    use std::io::Write as _;
+    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let app = ApiBuilder::new(env, rsh_api::ApiConfig::default())
+        .build()
+        .map_err(|e| format!("the application does not assemble: {e}"))?;
+    let doc = rsh_api::contract::openapi::render(app.state().contract());
+    std::io::stdout()
+        .write_all(doc.as_bytes())
+        .map_err(|e| format!("stdout: {e}"))
 }
 
 /// `{"key_id": …, "public_key": …}` of the configured signing key (public material only).
@@ -279,7 +306,8 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
             Arc::new(StoreBackend::memory(env.clone()))
         }
     };
-    let mut builder = backend.install(ApiBuilder::new(env.clone(), config.clone()));
+    let mut builder =
+        backend.install_engines(backend.install(ApiBuilder::new(env.clone(), config.clone())));
     match cfg.signing.signer().map_err(|e| e.to_string())? {
         Some(signer) => {
             use rsh_api::modules::fleet::model::Signer as _;
@@ -309,13 +337,50 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
              values the pipeline never recognises"
         ),
     }
+    if let Some(path) = &cfg.credentials.keys_file {
+        let opener = rsh_api::modules::credentials::seals::CredintelOpener::from_key_file(path)?;
+        builder = builder
+            .with_port::<dyn rsh_api::modules::credentials::seals::SealedSecretOpener>(Arc::new(
+                opener,
+            ));
+        tracing::info!("credential reveals open the pipeline's seals");
+    }
+    match &cfg.world.catalog_file {
+        Some(path) => {
+            let catalog = rsh_api::modules::world::engine::WorldEngine::catalog_from_file(path)?;
+            let policy = cfg.world.policy.clone().unwrap_or_default();
+            builder = backend.install_world_engine(builder, catalog, policy)?;
+            tracing::info!("world content generated and checked by rsh-world in this process");
+        }
+        None => {
+            if let Some(policy) = cfg.world.policy.clone() {
+                builder = builder
+                    .with_port::<rsh_api::modules::world::ports::WorldPolicy>(Arc::new(policy));
+            }
+            tracing::warn!(
+                "no [world] catalog_file: content jobs stay queued for an outside builder"
+            );
+        }
+    }
     let mut builder = builder
         .with_port::<rsh_api::modules::artifacts::model::ShareSettings>(Arc::new(
             cfg.sharing.clone(),
         ))
         .with_port::<rsh_api::modules::credentials::validity::ValiditySettings>(Arc::new(
             cfg.validity.settings(),
+        ))
+        .with_port::<rsh_api::modules::sessions::evidence::RecorderTrust>(Arc::new(
+            cfg.evidence.trust().map_err(|e| e.to_string())?,
         ));
+    if let Some(taxii) = cfg
+        .taxii
+        .mount(config.max_body_bytes)
+        .map_err(|e| e.to_string())?
+    {
+        tracing::info!("TAXII 2.1 mounted under /taxii2/ (in-memory store)");
+        builder =
+            builder.with_port::<rsh_api::modules::sharing::taxii::TaxiiMount>(Arc::new(taxii));
+    }
     match oidc_verifier(&cfg, env.clone())? {
         Some(oidc) => {
             if let Err(e) = oidc.refresh().await {

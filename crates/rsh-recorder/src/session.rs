@@ -9,13 +9,21 @@
 //! the `SessionRecorder` without finishing, the session is still written out and sealed (with
 //! end reason `cancelled`). Objects only become visible once complete; a capture is never
 //! listed half-written.
+//!
+//! **Spilling.** With [`crate::config::SpillConfig::threshold_bytes`] set (or on
+//! [`SessionHandle::spill`]), what was recorded so far is synthesised into the session's capture
+//! uploads while it runs, and the payload memory is released; `finish` appends the rest and
+//! commits. A failed spill write is a storage failure (under `fail_closed` the session must
+//! stop); the captures are then rewritten at finish from what is still in memory and marked
+//! truncated.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::ops::Deref;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -23,16 +31,18 @@ use rsh_base::{ConnInfo, Env};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
-use tracing::warn;
+use tracing::{debug, warn};
 
+use crate::checkpoint::CheckpointStore;
 use crate::config::{FailurePolicy, RecorderConfig};
 use crate::events::{FailureAction, RecorderEvent, RecorderObserver};
+use crate::inflate::{Companion, InflateMark, InflateRecord};
 use crate::io::{RecordingIo, StreamTap};
 use crate::manifest::{
     ArtifactEntry, ArtifactKind, BodyRole, CaptureSource, ChainHead, DatagramFlowRecord,
     LimitHitRecord, LimitKind, LimitsReport, MANIFEST_FORMAT, ManifestChain, ManifestError,
-    ManifestSigner, RawInterfaceRecord, SessionEndReason, SessionManifest, Software,
-    StorageFailureRecord, TrustedKey, to_canonical_json,
+    ManifestSigner, PendingBodyRecord, RawInterfaceRecord, SessionEndReason, SessionManifest,
+    Software, StorageFailureRecord, TrustedKey, to_canonical_json,
 };
 use crate::pcapng::{
     InterfaceDesc, LINKTYPE_RAW, PacketDirection, PacketRecord, PcapngBuffer, PcapngError,
@@ -40,7 +50,9 @@ use crate::pcapng::{
 };
 use crate::sink::{ObjectSink, ObjectWriter, Sha256Digest, StorageError, StoredObject};
 use crate::stamp::{Stamp, WallTime};
-use crate::synth::{Datagram, MergeByTime, SynthPacket, TcpSeeds, TcpSynth, udp_datagram};
+use crate::synth::{
+    Datagram, MergeByTime, SynthCursor, SynthPacket, TcpSeeds, TcpSynth, udp_datagram,
+};
 use crate::transcript::{
     DirBytes, Direction, Layer, StreamId, StreamRecord, StreamSpec, Transcript,
 };
@@ -88,6 +100,20 @@ pub(crate) struct RecorderShared {
     signer: ManifestSigner,
     chain: ManifestChain,
     total_used: AtomicU64,
+    checkpoint: Option<Arc<dyn CheckpointStore>>,
+    checkpoint_lock: tokio::sync::Mutex<()>,
+}
+
+impl RecorderShared {
+    /// Saves the chain checkpoint (heads and manifests being stored), if a store is set.
+    async fn save_checkpoint(&self) -> Result<(), StorageError> {
+        let Some(store) = &self.checkpoint else {
+            return Ok(());
+        };
+        let _g = self.checkpoint_lock.lock().await;
+        let cp = self.chain.checkpoint();
+        store.save(&cp).await
+    }
 }
 
 /// Shared recorder of a farm node: configuration, storage, event delivery, manifest key and
@@ -127,6 +153,35 @@ impl Recorder {
         signer: ManifestSigner,
         chain: ManifestChain,
     ) -> Self {
+        Self::build(config, sink, observer, env, signer, chain, None)
+    }
+
+    /// A recorder resuming `chain` (from [`crate::checkpoint::recover_chain`]) that keeps
+    /// `store` up to date: before each manifest is stored its future head is checkpointed as
+    /// pending, and after it the head itself. After a crash between the two,
+    /// `recover_chain` finds the stored manifest and the next one follows it instead of
+    /// reusing its sequence number.
+    pub fn with_checkpoint(
+        config: RecorderConfig,
+        sink: Arc<dyn ObjectSink>,
+        observer: Arc<dyn RecorderObserver>,
+        env: Arc<dyn Env>,
+        signer: ManifestSigner,
+        chain: ManifestChain,
+        store: Arc<dyn CheckpointStore>,
+    ) -> Self {
+        Self::build(config, sink, observer, env, signer, chain, Some(store))
+    }
+
+    fn build(
+        config: RecorderConfig,
+        sink: Arc<dyn ObjectSink>,
+        observer: Arc<dyn RecorderObserver>,
+        env: Arc<dyn Env>,
+        signer: ManifestSigner,
+        chain: ManifestChain,
+        checkpoint: Option<Arc<dyn CheckpointStore>>,
+    ) -> Self {
         Self {
             inner: Arc::new(RecorderShared {
                 config,
@@ -136,8 +191,15 @@ impl Recorder {
                 signer,
                 chain,
                 total_used: AtomicU64::new(0),
+                checkpoint,
+                checkpoint_lock: tokio::sync::Mutex::new(()),
             }),
         }
+    }
+
+    /// Saves the chain checkpoint now (no-op without a checkpoint store).
+    pub async fn save_checkpoint(&self) -> Result<(), StorageError> {
+        self.inner.save_checkpoint().await
     }
 
     /// Starts recording a session. `conn` is the connection that opened it; its `session_id`
@@ -145,7 +207,7 @@ impl Recorder {
     pub fn start_session(&self, conn: ConnInfo) -> SessionRecorder {
         let started = Stamp::now(&*self.inner.env);
         let (fail_tx, _) = watch::channel(false);
-        let shared = Arc::new(SessionShared {
+        let shared = Arc::new_cyclic(|me| SessionShared {
             rec: Arc::clone(&self.inner),
             conn,
             started,
@@ -155,6 +217,12 @@ impl Recorder {
             failed: AtomicBool::new(false),
             fail_tx,
             state: Mutex::new(SessionState::default()),
+            me: me.clone(),
+            spill: tokio::sync::Mutex::new(SpillState::default()),
+            spill_running: AtomicBool::new(false),
+            spill_off: AtomicBool::new(false),
+            spill_floor: AtomicU64::new(0),
+            body_done: tokio::sync::Notify::new(),
         });
         shared.emit(RecorderEvent::CaptureStarted {
             session_id: shared.conn.session_id.clone(),
@@ -198,11 +266,88 @@ impl Recorder {
 // Session state
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct RawPacket {
     iface: u32,
     at: Stamp,
     data: Bytes,
     original_len: u32,
+}
+
+/// A body whose writer is open.
+struct OpenBody {
+    meta: BodyMeta,
+    media: String,
+    first: WallTime,
+    offered: Arc<AtomicU64>,
+}
+
+/// Datagram flows accumulated across spills.
+#[derive(Default)]
+struct FlowAcc {
+    index: HashMap<(SocketAddr, SocketAddr), usize>,
+    flows: Vec<DatagramFlowRecord>,
+}
+
+impl FlowAcc {
+    fn add(&mut self, datagrams: &[(Stamp, Datagram)]) {
+        for (at, d) in datagrams {
+            let flows = &mut self.flows;
+            let i = *self.index.entry((d.peer, d.local)).or_insert_with(|| {
+                flows.push(DatagramFlowRecord {
+                    peer: d.peer,
+                    local: d.local,
+                    inbound_datagrams: 0,
+                    outbound_datagrams: 0,
+                    bytes: DirBytes::default(),
+                    first_at: at.wall,
+                    last_at: at.wall,
+                });
+                flows.len() - 1
+            });
+            if let Some(f) = flows.get_mut(i) {
+                match d.dir {
+                    Direction::Inbound => {
+                        f.inbound_datagrams = f.inbound_datagrams.saturating_add(1)
+                    }
+                    Direction::Outbound => {
+                        f.outbound_datagrams = f.outbound_datagrams.saturating_add(1)
+                    }
+                }
+                f.bytes.add(d.dir, d.payload.len() as u64);
+                f.last_at = at.wall;
+            }
+        }
+    }
+}
+
+/// Captures being written while the session runs.
+#[derive(Default)]
+struct SpillState {
+    /// Successful spills.
+    spills: u64,
+    wire: Option<SynthCapture>,
+    plain: Option<SynthCapture>,
+    raw: Option<RawCapture>,
+    /// Where the synthesis of each spilled stream stopped.
+    cursors: HashMap<StreamId, SynthCursor>,
+    flows: FlowAcc,
+    /// Part of the wire, plaintext or raw capture was lost with a failed spill.
+    lost: [bool; 3],
+    /// Bytes (data and gaps) per direction of each stream written out by spills.
+    stream_pos: HashMap<StreamId, [u64; 2]>,
+    /// Decoded companions of streams marked compressed, and their capture.
+    companions: HashMap<StreamId, Companion>,
+    inflated: Option<SynthCapture>,
+    inflated_lost: bool,
+    /// `notes.jsonl` and `keylog.txt` uploads, filled by spills.
+    notes: Option<ObjectWriter>,
+    notes_written: u64,
+    notes_lost: bool,
+    keylog: Option<ObjectWriter>,
+    /// Bytes of the key log (from its start) written to the `keylog.txt` upload.
+    keylog_written: u64,
+    keylog_lost: bool,
 }
 
 #[derive(Default)]
@@ -213,18 +358,28 @@ struct SessionState {
     datagrams: Vec<(Stamp, Datagram)>,
     raw_ifaces: Vec<RawInterfaceRecord>,
     raw_packets: Vec<RawPacket>,
+    /// Key-log lines not yet released by a spill (from `key_log_base` on).
     key_log: String,
+    /// Bytes of the key log released by spills (written to every capture that embeds it and
+    /// to the `keylog.txt` upload).
+    key_log_base: u64,
     key_log_lines: u64,
     key_log_rejected: u64,
+    /// Notes not yet written by a spill.
     notes: Vec<u8>,
+    /// Bytes of notes accepted in all (`max_notes_bytes` bounds it).
+    notes_total: u64,
     notes_count: u64,
     notes_range: Option<(WallTime, WallTime)>,
     bodies: Vec<ArtifactEntry>,
     bodies_started: u32,
+    open_bodies: HashMap<u32, OpenBody>,
     limits_hit: Vec<LimitHitRecord>,
     limits_seen: HashSet<(LimitKind, Option<StreamId>)>,
     failures: Vec<StorageFailureRecord>,
     failures_dropped: u64,
+    /// Streams marked compressed ([`crate::StreamHandle::inflate_from`]).
+    inflate_streams: u32,
 }
 
 pub(crate) struct SessionShared {
@@ -237,6 +392,14 @@ pub(crate) struct SessionShared {
     failed: AtomicBool,
     fail_tx: watch::Sender<bool>,
     state: Mutex<SessionState>,
+    me: Weak<SessionShared>,
+    spill: tokio::sync::Mutex<SpillState>,
+    spill_running: AtomicBool,
+    /// Spilling stopped after a failed spill.
+    spill_off: AtomicBool,
+    /// Bytes still held after the last spill (what a spill cannot release).
+    spill_floor: AtomicU64,
+    body_done: tokio::sync::Notify,
 }
 
 impl Drop for SessionShared {
@@ -296,6 +459,53 @@ impl SessionShared {
                 }
             }
         }
+    }
+
+    /// Gives `n` bytes back to the session and recorder budgets (spilled material).
+    fn release(&self, n: u64) {
+        if n == 0 || self.released.load(Ordering::Acquire) {
+            return;
+        }
+        let mut took = 0u64;
+        let _ = self
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                took = v.min(n);
+                Some(v.saturating_sub(n))
+            });
+        let _ = self
+            .rec
+            .total_used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_sub(took))
+            });
+    }
+
+    /// Starts a spill in the background when the configured threshold of new material is
+    /// reached. Called after material was added, with no lock held.
+    pub(crate) fn maybe_spill(&self) {
+        let threshold = self.rec.config.spill.threshold_bytes;
+        if threshold == 0 || self.spill_off.load(Ordering::Acquire) {
+            return;
+        }
+        let used = self.used.load(Ordering::Acquire);
+        let floor = self.spill_floor.load(Ordering::Acquire);
+        if used.saturating_sub(floor) < threshold || self.finished.load(Ordering::Acquire) {
+            return;
+        }
+        if self.spill_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (Some(me), Ok(rt)) = (self.me.upgrade(), tokio::runtime::Handle::try_current()) else {
+            self.spill_running.store(false, Ordering::Release);
+            return;
+        };
+        rt.spawn(async move {
+            if let Err(e) = spill_now(&me).await {
+                debug!(error = %e, "spill failed");
+            }
+            me.spill_running.store(false, Ordering::Release);
+        });
     }
 
     fn release_budget(&self) {
@@ -381,6 +591,18 @@ impl SessionShared {
 
     pub(crate) fn fail_closed_tripped(&self) -> bool {
         self.failed.load(Ordering::Acquire)
+    }
+
+    /// Counts one more stream marked compressed; `false` past `inflate.max_streams` or once
+    /// the session is finishing.
+    pub(crate) fn admit_inflate_stream(&self) -> bool {
+        let max = self.rec.config.inflate.max_streams;
+        let mut st = self.state.lock();
+        if st.frozen || self.finished.load(Ordering::Acquire) || st.inflate_streams >= max {
+            return false;
+        }
+        st.inflate_streams = st.inflate_streams.saturating_add(1);
+        true
     }
 }
 
@@ -556,12 +778,13 @@ impl SessionHandle {
                 Err(kind) => Some(kind),
             }
         };
-        if let Some(kind) = hit {
-            self.shared.limit_hit(
+        match hit {
+            Some(kind) => self.shared.limit_hit(
                 kind,
                 None,
                 "byte budget reached; further datagrams are not recorded".to_owned(),
-            );
+            ),
+            None => self.shared.maybe_spill(),
         }
     }
 
@@ -644,8 +867,12 @@ impl SessionHandle {
                 )),
             }
         }
+        let spill = hits.iter().all(|(k, _)| *k == LimitKind::RawPacketCut);
         for (kind, detail) in hits {
             self.shared.limit_hit(kind, None, detail);
+        }
+        if spill {
+            self.shared.maybe_spill();
         }
     }
 
@@ -665,7 +892,10 @@ impl SessionHandle {
                 st.key_log_rejected = st.key_log_rejected.saturating_add(1);
                 return false;
             }
-            let new_len = (st.key_log.len() as u64).saturating_add(line.len() as u64 + 1);
+            let new_len = st
+                .key_log_base
+                .saturating_add(st.key_log.len() as u64)
+                .saturating_add(line.len() as u64 + 1);
             if new_len > limits.max_key_log_bytes {
                 true
             } else {
@@ -685,7 +915,8 @@ impl SessionHandle {
         !over
     }
 
-    /// The key log collected so far (SSLKEYLOGFILE format).
+    /// The key-log lines still held in memory (SSLKEYLOGFILE format): every line, unless a
+    /// spill already wrote and released the earlier ones (they are in `keylog.txt`).
     pub fn tls_key_log(&self) -> String {
         self.shared.state.lock().key_log.clone()
     }
@@ -723,7 +954,8 @@ impl SessionHandle {
             if st.frozen {
                 return Err(RecorderError::AlreadyFinished);
             }
-            if (st.notes.len() as u64).saturating_add(line.len() as u64) <= max {
+            if st.notes_total.saturating_add(line.len() as u64) <= max {
+                st.notes_total = st.notes_total.saturating_add(line.len() as u64);
                 st.notes.extend_from_slice(&line);
                 st.notes_count = st.notes_count.saturating_add(1);
                 st.notes_range = Some(match st.notes_range {
@@ -746,7 +978,7 @@ impl SessionHandle {
         let limits = &self.shared.config().limits;
         let index = {
             let mut st = self.shared.state.lock();
-            if st.frozen {
+            if st.frozen || self.shared.finished.load(Ordering::Acquire) {
                 return Err(RecorderError::AlreadyFinished);
             }
             if st.bodies_started >= limits.max_bodies_per_session {
@@ -773,15 +1005,28 @@ impl SessionHandle {
             .unwrap_or_else(|| "application/octet-stream".to_owned());
         let first = self.shared.now();
         match ObjectWriter::begin(&*self.shared.rec.sink, &media, limits.max_object_bytes).await {
-            Ok(writer) => Ok(BodyWriter {
-                session: Arc::clone(&self.shared),
-                meta,
-                media,
-                index,
-                writer: Some(writer),
-                first,
-                limit_reported: false,
-            }),
+            Ok(writer) => {
+                let offered = Arc::new(AtomicU64::new(0));
+                self.shared.state.lock().open_bodies.insert(
+                    index,
+                    OpenBody {
+                        meta: meta.clone(),
+                        media: media.clone(),
+                        first: first.wall,
+                        offered: Arc::clone(&offered),
+                    },
+                );
+                Ok(BodyWriter {
+                    session: Arc::clone(&self.shared),
+                    meta,
+                    media,
+                    index,
+                    writer: Some(writer),
+                    first,
+                    limit_reported: false,
+                    offered,
+                })
+            }
             Err(e) => {
                 self.shared.storage_failure("store body", &e);
                 Err(e.into())
@@ -852,6 +1097,22 @@ impl SessionHandle {
         self.shared.state.lock().failures.clone()
     }
 
+    /// Spills now, whatever the threshold: synthesises what was recorded since the last spill
+    /// into the session's capture uploads and releases its memory. On a storage failure the
+    /// failure policy applies (under `fail_closed` the session must stop), spilling stops,
+    /// and the captures are rewritten at finish from what is still held.
+    pub async fn spill(&self) -> Result<(), RecorderError> {
+        if self.shared.finished.load(Ordering::Acquire) {
+            return Err(RecorderError::AlreadyFinished);
+        }
+        spill_now(&self.shared).await
+    }
+
+    /// Spills completed so far.
+    pub async fn spills(&self) -> u64 {
+        self.shared.spill.lock().await.spills
+    }
+
     /// A TLS upgrader that records the clear-text stream of every upgrade it performs,
     /// linked to `parent` (the wire stream the TLS runs over).
     pub fn tls_upgrader(
@@ -872,6 +1133,22 @@ pub struct BodyWriter {
     writer: Option<ObjectWriter>,
     first: Stamp,
     limit_reported: bool,
+    offered: Arc<AtomicU64>,
+}
+
+impl Drop for BodyWriter {
+    fn drop(&mut self) {
+        let removed = self
+            .session
+            .state
+            .lock()
+            .open_bodies
+            .remove(&self.index)
+            .is_some();
+        if removed {
+            self.session.body_done.notify_waiters();
+        }
+    }
 }
 
 impl fmt::Debug for BodyWriter {
@@ -898,6 +1175,7 @@ impl BodyWriter {
             }
             return Err(e.into());
         }
+        self.offered.store(w.offered(), Ordering::Release);
         if w.truncated() && !self.limit_reported {
             self.limit_reported = true;
             let max = self.session.config().limits.max_object_bytes;
@@ -956,6 +1234,7 @@ impl BodyWriter {
         };
         let late = {
             let mut st = self.session.state.lock();
+            st.open_bodies.remove(&self.index);
             if st.frozen {
                 true
             } else {
@@ -963,6 +1242,7 @@ impl BodyWriter {
                 false
             }
         };
+        self.session.body_done.notify_waiters();
         self.session.emit(RecorderEvent::ArtifactStored {
             session_id: self.session.conn.session_id.clone(),
             decoy_id: self.session.conn.decoy_id.clone(),
@@ -1077,6 +1357,14 @@ impl CaptureOut {
 
     async fn flush_if_full(&mut self) -> Result<(), RecorderError> {
         if self.buf.len() >= self.chunk {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// Writes everything buffered to the upload.
+    async fn flush(&mut self) -> Result<(), RecorderError> {
+        if !self.buf.is_empty() {
             let bytes = self.buf.take();
             self.w.write(&bytes).await?;
         }
@@ -1098,6 +1386,10 @@ impl CaptureOut {
         self.w.write(&bytes).await?;
         let stored = self.w.finish().await?;
         Ok((stored, self.packets, self.first, self.last))
+    }
+
+    async fn abort(self) {
+        self.w.abort().await;
     }
 }
 
@@ -1123,73 +1415,268 @@ fn pkt_dir(d: Direction) -> PacketDirection {
     }
 }
 
-async fn write_synth_capture(
-    s: &SessionShared,
-    name: &str,
+/// A synthesised capture being written: header, key-log blocks, packets.
+struct SynthCapture {
+    out: CaptureOut,
     layer: Layer,
-    transcripts: &[&Transcript],
-    datagrams: &[(Stamp, Datagram)],
-    key_log: &str,
-) -> Result<ArtifactEntry, RecorderError> {
-    let mut out = CaptureOut::begin(s).await?;
-    let layer_name = match layer {
-        Layer::Wire => "wire",
-        Layer::Plaintext => "plaintext",
-    };
-    out.buf.section_header(
-        &user_appl(),
-        Some(&header_comment(
-            s,
-            &format!("{layer_name} layer; packets synthesised from recorded byte streams"),
-        )),
-    )?;
-    let embed = !key_log.is_empty() && layer == Layer::Wire;
-    if embed {
-        out.buf
-            .decryption_secrets(SECRETS_TYPE_TLS_KEY_LOG, key_log.as_bytes())?;
-    }
-    out.buf.interface(&InterfaceDesc {
-        link_type: LINKTYPE_RAW,
-        snaplen: 0,
-        name: format!("rsh-synth-{layer_name}"),
-        description: Some(format!(
-            "Packets synthesised by rsh-recorder from recorded {layer_name} byte streams; \
-             payloads and timing as recorded, TCP/IP headers not observed"
-        )),
-    })?;
-    let synth_cfg = &s.config().synthesis;
-    let mut sources: Vec<Box<dyn Iterator<Item = SynthPacket> + Send + '_>> = Vec::new();
-    for t in transcripts {
-        let seeds = TcpSeeds::from_bytes(rsh_base::random_array::<12>(s.env()));
-        sources.push(Box::new(TcpSynth::new(t, synth_cfg, seeds)));
-    }
-    if !datagrams.is_empty() {
-        let base = u16::from_be_bytes(rsh_base::random_array::<2>(s.env()));
-        let ttl = synth_cfg.ttl;
-        sources.push(Box::new(datagrams.iter().enumerate().map(
-            move |(i, (_, d))| udp_datagram(d, ttl, base.wrapping_add((i & 0xFFFF) as u16)),
-        )));
-    }
-    for p in MergeByTime::new(sources) {
-        let ts = to_ts(s, p.mono);
-        let len = u32::try_from(p.data.len()).unwrap_or(u32::MAX);
-        out.packet(&PacketRecord {
-            interface: 0,
-            ts_unix_nanos: ts,
-            data: &p.data,
-            original_len: len,
-            direction: pkt_dir(p.dir),
-            comment: p.comment.as_deref(),
+    /// Bytes of the key log (from its start) already written as decryption-secrets blocks.
+    key_log_written: u64,
+    embed: bool,
+    /// IP identifier of the next synthesised datagram (drawn when the first one is written).
+    udp_id: Option<u16>,
+    /// Content of an earlier spill was committed to it.
+    committed: bool,
+}
+
+impl SynthCapture {
+    /// Section header, the key log so far (wire layer), the synthetic interface. `key_log` is
+    /// the part of the key log still held, starting at byte `key_log_base` of the whole log.
+    async fn begin(
+        s: &SessionShared,
+        layer: Layer,
+        layer_name: &str,
+        key_log_base: u64,
+        key_log: &str,
+    ) -> Result<Self, RecorderError> {
+        let mut out = CaptureOut::begin(s).await?;
+        out.buf.section_header(
+            &user_appl(),
+            Some(&header_comment(
+                s,
+                &format!("{layer_name} layer; packets synthesised from recorded byte streams"),
+            )),
+        )?;
+        let embed = !key_log.is_empty() && layer == Layer::Wire;
+        if embed {
+            out.buf
+                .decryption_secrets(SECRETS_TYPE_TLS_KEY_LOG, key_log.as_bytes())?;
+        }
+        out.buf.interface(&InterfaceDesc {
+            link_type: LINKTYPE_RAW,
+            snaplen: 0,
+            name: format!("rsh-synth-{layer_name}"),
+            description: Some(format!(
+                "Packets synthesised by rsh-recorder from recorded {layer_name} byte streams; \
+                 payloads and timing as recorded, TCP/IP headers not observed"
+            )),
+        })?;
+        Ok(Self {
+            out,
+            layer,
+            key_log_written: key_log_base.saturating_add(key_log.len() as u64),
+            embed,
+            udp_id: None,
+            committed: false,
         })
-        .await?;
     }
-    let (stored, packets, first, last) = out.finish().await?;
+
+    /// A decryption-secrets block for the key-log lines added since the last one.
+    fn secrets(&mut self, key_log_base: u64, key_log: &str) -> Result<(), RecorderError> {
+        if self.layer != Layer::Wire {
+            return Ok(());
+        }
+        let new = unwritten(key_log, key_log_base, self.key_log_written);
+        if !new.is_empty() {
+            self.out
+                .buf
+                .decryption_secrets(SECRETS_TYPE_TLS_KEY_LOG, new.as_bytes())?;
+            self.key_log_written = key_log_base.saturating_add(key_log.len() as u64);
+            self.embed = true;
+        }
+        Ok(())
+    }
+
+    /// Synthesises `parts` (transcript, first item, cursor of an earlier spill) and
+    /// `datagrams` in time order. Returns where each stream's synthesis stopped.
+    async fn synth(
+        &mut self,
+        s: &SessionShared,
+        parts: &[SynthPart<'_>],
+        datagrams: &[(Stamp, Datagram)],
+    ) -> Result<Vec<(StreamId, SynthCursor)>, RecorderError> {
+        let synth_cfg = &s.config().synthesis;
+        let mut synths: Vec<TcpSynth<'_>> = Vec::with_capacity(parts.len());
+        for (t, start, cursor) in parts {
+            synths.push(match cursor {
+                Some(c) => TcpSynth::resume(t, synth_cfg, c.clone(), *start),
+                None => TcpSynth::new(
+                    t,
+                    synth_cfg,
+                    TcpSeeds::from_bytes(rsh_base::random_array::<12>(s.env())),
+                ),
+            });
+        }
+        let base = if datagrams.is_empty() {
+            0
+        } else {
+            *self
+                .udp_id
+                .get_or_insert_with(|| u16::from_be_bytes(rsh_base::random_array::<2>(s.env())))
+        };
+        {
+            let ttl = synth_cfg.ttl;
+            let mut sources: Vec<Box<dyn Iterator<Item = SynthPacket> + Send + '_>> =
+                Vec::with_capacity(synths.len().saturating_add(1));
+            for sy in synths.iter_mut() {
+                sources.push(Box::new(sy));
+            }
+            if !datagrams.is_empty() {
+                sources.push(Box::new(datagrams.iter().enumerate().map(
+                    move |(i, (_, d))| udp_datagram(d, ttl, base.wrapping_add((i & 0xFFFF) as u16)),
+                )));
+            }
+            for p in MergeByTime::new(sources) {
+                let ts = to_ts(s, p.mono);
+                let len = u32::try_from(p.data.len()).unwrap_or(u32::MAX);
+                self.out
+                    .packet(&PacketRecord {
+                        interface: 0,
+                        ts_unix_nanos: ts,
+                        data: &p.data,
+                        original_len: len,
+                        direction: pkt_dir(p.dir),
+                        comment: p.comment.as_deref(),
+                    })
+                    .await?;
+            }
+        }
+        if !datagrams.is_empty() {
+            self.udp_id = Some(base.wrapping_add((datagrams.len() & 0xFFFF) as u16));
+        }
+        Ok(parts
+            .iter()
+            .zip(&synths)
+            .map(|((t, _, _), sy)| (t.id, sy.cursor()))
+            .collect())
+    }
+}
+
+/// One stream to synthesise: its transcript, the first item, and where an earlier spill
+/// stopped.
+type SynthPart<'a> = (&'a Transcript, usize, Option<SynthCursor>);
+
+/// The part of `held` (the key log from byte `base` on) after byte `written` of the whole log.
+fn unwritten(held: &str, base: u64, written: u64) -> &str {
+    let from = usize::try_from(written.saturating_sub(base)).unwrap_or(usize::MAX);
+    held.get(from..).unwrap_or("")
+}
+
+/// The raw capture being written.
+struct RawCapture {
+    out: CaptureOut,
+    ifaces: usize,
+    key_log_written: u64,
+    embed: bool,
+    committed: bool,
+}
+
+impl RawCapture {
+    async fn begin(
+        s: &SessionShared,
+        key_log_base: u64,
+        key_log: &str,
+    ) -> Result<Self, RecorderError> {
+        let mut out = CaptureOut::begin(s).await?;
+        out.buf.section_header(
+            &user_appl(),
+            Some(&header_comment(
+                s,
+                "raw packets as supplied by the capture point",
+            )),
+        )?;
+        let embed = !key_log.is_empty();
+        if embed {
+            out.buf
+                .decryption_secrets(SECRETS_TYPE_TLS_KEY_LOG, key_log.as_bytes())?;
+        }
+        Ok(Self {
+            out,
+            ifaces: 0,
+            key_log_written: key_log_base.saturating_add(key_log.len() as u64),
+            embed,
+            committed: false,
+        })
+    }
+
+    /// Interface blocks for interfaces declared since the last call, then a secrets block for
+    /// new key-log lines, then `packets`.
+    async fn write(
+        &mut self,
+        s: &SessionShared,
+        ifaces: &[RawInterfaceRecord],
+        packets: &[RawPacket],
+        key_log_base: u64,
+        key_log: &str,
+    ) -> Result<(), RecorderError> {
+        for i in ifaces.iter().skip(self.ifaces) {
+            self.out.buf.interface(&InterfaceDesc {
+                link_type: i.link_type,
+                snaplen: s.config().limits.max_raw_packet_bytes,
+                name: i.name.clone(),
+                description: None,
+            })?;
+            self.ifaces = self.ifaces.saturating_add(1);
+        }
+        let new = unwritten(key_log, key_log_base, self.key_log_written);
+        if !new.is_empty() {
+            self.out
+                .buf
+                .decryption_secrets(SECRETS_TYPE_TLS_KEY_LOG, new.as_bytes())?;
+            self.key_log_written = key_log_base.saturating_add(key_log.len() as u64);
+            self.embed = true;
+        }
+        for p in packets {
+            self.out
+                .packet(&PacketRecord {
+                    interface: p.iface,
+                    ts_unix_nanos: to_ts(s, p.at.mono),
+                    data: &p.data,
+                    original_len: p.original_len,
+                    direction: PacketDirection::Unknown,
+                    comment: None,
+                })
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// What a synthesised capture at finish is.
+struct CaptureSpec<'a> {
+    name: &'a str,
+    layer: Layer,
+    layer_name: &'a str,
+    source: CaptureSource,
+}
+
+/// Appends the remaining packets to `open` (or a new capture) and commits it.
+#[allow(clippy::too_many_arguments)]
+async fn finish_synth_capture(
+    s: &SessionShared,
+    spec: &CaptureSpec<'_>,
+    open: Option<SynthCapture>,
+    all: &[&Transcript],
+    parts: &[SynthPart<'_>],
+    datagrams: &[(Stamp, Datagram)],
+    key_log: (u64, &str),
+    lost: bool,
+) -> Result<ArtifactEntry, RecorderError> {
+    let (key_log_base, key_log) = key_log;
+    let (name, layer) = (spec.name, spec.layer);
+    let mut cap = match open {
+        Some(c) => c,
+        None => SynthCapture::begin(s, layer, spec.layer_name, key_log_base, key_log).await?,
+    };
+    cap.secrets(key_log_base, key_log)?;
+    cap.synth(s, parts, datagrams).await?;
+    let embed = cap.embed;
+    let (stored, packets, first, last) = cap.out.finish().await?;
     Ok(ArtifactEntry {
         name: name.to_owned(),
         kind: ArtifactKind::PacketCapture {
-            source: CaptureSource::Synthesised,
+            source: spec.source,
             layer: Some(layer),
-            streams: transcripts.iter().map(|t| t.id).collect(),
+            streams: all.iter().map(|t| t.id).collect(),
             packets,
             tls_secrets_embedded: embed,
         },
@@ -1198,50 +1685,26 @@ async fn write_synth_capture(
         size: stored.size,
         first_at: first.map(WallTime::from_unix_nanos),
         last_at: last.map(WallTime::from_unix_nanos),
-        truncated: transcripts.iter().any(|t| t.truncated()),
+        truncated: lost || all.iter().any(|t| t.truncated()),
     })
 }
 
-async fn write_raw_capture(
+async fn finish_raw_capture(
     s: &SessionShared,
+    open: Option<RawCapture>,
     ifaces: &[RawInterfaceRecord],
     packets: &[RawPacket],
-    key_log: &str,
+    key_log: (u64, &str),
     truncated: bool,
 ) -> Result<ArtifactEntry, RecorderError> {
-    let mut out = CaptureOut::begin(s).await?;
-    out.buf.section_header(
-        &user_appl(),
-        Some(&header_comment(
-            s,
-            "raw packets as supplied by the capture point",
-        )),
-    )?;
-    let embed = !key_log.is_empty();
-    if embed {
-        out.buf
-            .decryption_secrets(SECRETS_TYPE_TLS_KEY_LOG, key_log.as_bytes())?;
-    }
-    for i in ifaces {
-        out.buf.interface(&InterfaceDesc {
-            link_type: i.link_type,
-            snaplen: s.config().limits.max_raw_packet_bytes,
-            name: i.name.clone(),
-            description: None,
-        })?;
-    }
-    for p in packets {
-        out.packet(&PacketRecord {
-            interface: p.iface,
-            ts_unix_nanos: to_ts(s, p.at.mono),
-            data: &p.data,
-            original_len: p.original_len,
-            direction: PacketDirection::Unknown,
-            comment: None,
-        })
-        .await?;
-    }
-    let (stored, n, first, last) = out.finish().await?;
+    let (key_log_base, key_log) = key_log;
+    let mut cap = match open {
+        Some(c) => c,
+        None => RawCapture::begin(s, key_log_base, key_log).await?,
+    };
+    cap.write(s, ifaces, packets, key_log_base, key_log).await?;
+    let embed = cap.embed;
+    let (stored, n, first, last) = cap.out.finish().await?;
     Ok(ArtifactEntry {
         name: "raw.pcapng".to_owned(),
         kind: ArtifactKind::PacketCapture {
@@ -1272,43 +1735,375 @@ async fn write_blob(
     Ok(w.finish().await?)
 }
 
-fn datagram_flows(datagrams: &[(Stamp, Datagram)]) -> Vec<DatagramFlowRecord> {
-    let mut index: HashMap<(SocketAddr, SocketAddr), usize> = HashMap::new();
-    let mut flows: Vec<DatagramFlowRecord> = Vec::new();
-    for (at, d) in datagrams {
-        let i = *index.entry((d.peer, d.local)).or_insert_with(|| {
-            flows.push(DatagramFlowRecord {
-                peer: d.peer,
-                local: d.local,
-                inbound_datagrams: 0,
-                outbound_datagrams: 0,
-                bytes: DirBytes::default(),
-                first_at: at.wall,
-                last_at: at.wall,
-            });
-            flows.len() - 1
-        });
-        if let Some(f) = flows.get_mut(i) {
-            match d.dir {
-                Direction::Inbound => f.inbound_datagrams = f.inbound_datagrams.saturating_add(1),
-                Direction::Outbound => {
-                    f.outbound_datagrams = f.outbound_datagrams.saturating_add(1)
-                }
-            }
-            f.bytes.add(d.dir, d.payload.len() as u64);
-            f.last_at = at.wall;
-        }
-    }
-    flows
+// ---------------------------------------------------------------------------------------------
+// Spilling
+// ---------------------------------------------------------------------------------------------
+
+/// What one spill takes: stream parts, datagrams, raw packets, key log and notes recorded so
+/// far.
+struct SpillTake {
+    parts: Vec<(Arc<StreamTap>, Transcript, usize)>,
+    /// Compression marks of the streams in `parts`.
+    marks: HashMap<StreamId, [Option<InflateMark>; 2]>,
+    datagrams: Vec<(Stamp, Datagram)>,
+    raw_packets: Vec<RawPacket>,
+    raw_ifaces: Vec<RawInterfaceRecord>,
+    /// The key log still held, from byte `key_log_base` of the whole log.
+    key_log: String,
+    key_log_base: u64,
+    notes: Vec<u8>,
 }
 
-/// One synthesised capture to write: file name, layer, streams, datagrams.
-type CapturePlan<'a> = (
-    &'static str,
-    Layer,
-    Vec<&'a Transcript>,
-    &'a [(Stamp, Datagram)],
-);
+/// What a successful capture write of a spill produced.
+struct SpillWritten {
+    cursors: Vec<(StreamId, SynthCursor)>,
+    /// Companions advanced over the spilled items (installed only once the spill succeeded).
+    companions: Vec<(StreamId, Companion)>,
+}
+
+/// Writes what was recorded since the last spill into the open capture uploads, then
+/// releases its memory. Serialised with other spills and with finishing.
+async fn spill_now(s: &SessionShared) -> Result<(), RecorderError> {
+    let mut sp = s.spill.lock().await;
+    if s.finished.load(Ordering::Acquire) || s.spill_off.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let cut = s.now().mono;
+    let (taps, mut take) = {
+        let st = s.state.lock();
+        if st.frozen {
+            return Ok(());
+        }
+        (
+            st.taps.clone(),
+            SpillTake {
+                parts: Vec::new(),
+                marks: HashMap::new(),
+                datagrams: st.datagrams.clone(),
+                raw_packets: st.raw_packets.clone(),
+                raw_ifaces: st.raw_ifaces.clone(),
+                key_log: st.key_log.clone(),
+                key_log_base: st.key_log_base,
+                notes: st.notes.clone(),
+            },
+        )
+    };
+    for tap in taps {
+        if let Some((part, end)) = tap.spill_peek(cut) {
+            let marks = tap.inflate_marks();
+            if marks.iter().any(Option::is_some) {
+                take.marks.insert(part.id, marks);
+            }
+            take.parts.push((tap, part, end));
+        }
+    }
+    if take.parts.is_empty()
+        && take.datagrams.is_empty()
+        && take.raw_packets.is_empty()
+        && take.notes.is_empty()
+        && take.key_log.is_empty()
+    {
+        return Ok(());
+    }
+    match spill_write(s, &mut sp, &take).await {
+        Ok(written) => {
+            sp.cursors.extend(written.cursors);
+            sp.companions.extend(written.companions);
+            let overhead = s.config().limits.chunk_overhead_bytes;
+            let mut freed = 0u64;
+            for (tap, part, end) in &take.parts {
+                let pos = crate::inflate::positions(&part.items);
+                let acc = sp.stream_pos.entry(part.id).or_insert([0, 0]);
+                for (a, p) in acc.iter_mut().zip(pos) {
+                    *a = a.saturating_add(p);
+                }
+                freed = freed.saturating_add(tap.spill_commit(*end));
+            }
+            {
+                let mut st = s.state.lock();
+                let n = take.datagrams.len().min(st.datagrams.len());
+                st.datagrams.drain(..n);
+                let n = take.raw_packets.len().min(st.raw_packets.len());
+                st.raw_packets.drain(..n);
+            }
+            for (_, d) in &take.datagrams {
+                freed = freed.saturating_add((d.payload.len() as u64).saturating_add(overhead));
+            }
+            for p in &take.raw_packets {
+                freed = freed.saturating_add((p.data.len() as u64).saturating_add(overhead));
+            }
+            sp.flows.add(&take.datagrams);
+            if let Some(c) = sp.wire.as_mut() {
+                c.committed = true;
+            }
+            if let Some(c) = sp.plain.as_mut() {
+                c.committed = true;
+            }
+            if let Some(r) = sp.raw.as_mut() {
+                r.committed = true;
+            }
+            if let Some(c) = sp.inflated.as_mut() {
+                c.committed = true;
+            }
+            sp.spills = sp.spills.saturating_add(1);
+            s.release(freed);
+            s.spill_floor
+                .store(s.used.load(Ordering::Acquire), Ordering::Release);
+            debug!(
+                session_id = %s.conn.session_id,
+                spills = sp.spills,
+                freed,
+                "recording spilled"
+            );
+            spill_side(s, &mut sp, &take).await
+        }
+        Err(e) => {
+            s.spill_off.store(true, Ordering::Release);
+            s.storage_failure("spill captures", &e);
+            if let Some(c) = sp.wire.take() {
+                sp.lost[0] |= c.committed;
+                c.out.abort().await;
+            }
+            if let Some(c) = sp.plain.take() {
+                sp.lost[1] |= c.committed;
+                c.out.abort().await;
+            }
+            if let Some(c) = sp.raw.take() {
+                sp.lost[2] |= c.committed;
+                c.out.abort().await;
+            }
+            if let Some(c) = sp.inflated.take() {
+                sp.inflated_lost |= c.committed;
+                c.out.abort().await;
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn spill_write(
+    s: &SessionShared,
+    sp: &mut SpillState,
+    take: &SpillTake,
+) -> Result<SpillWritten, RecorderError> {
+    let mut cursors = Vec::new();
+    let (kl_base, kl) = (take.key_log_base, take.key_log.as_str());
+    for layer in [Layer::Wire, Layer::Plaintext] {
+        let parts: Vec<SynthPart<'_>> = take
+            .parts
+            .iter()
+            .filter(|(_, t, _)| t.spec.layer == layer)
+            .map(|(_, t, _)| (t, 0, sp.cursors.get(&t.id).cloned()))
+            .collect();
+        let datagrams: &[(Stamp, Datagram)] = if layer == Layer::Wire {
+            &take.datagrams
+        } else {
+            &[]
+        };
+        if parts.is_empty() && datagrams.is_empty() {
+            continue;
+        }
+        let (slot, name) = if layer == Layer::Wire {
+            (&mut sp.wire, "wire")
+        } else {
+            (&mut sp.plain, "plaintext")
+        };
+        if slot.is_none() {
+            *slot = Some(SynthCapture::begin(s, layer, name, kl_base, kl).await?);
+        }
+        if let Some(cap) = slot.as_mut() {
+            cap.secrets(kl_base, kl)?;
+            cursors.extend(cap.synth(s, &parts, datagrams).await?);
+            cap.out.flush().await?;
+        }
+    }
+    // A wire capture holds the key log even before its first packets, so that the lines can
+    // be released from memory.
+    if !kl.is_empty() {
+        if sp.wire.is_none() {
+            sp.wire = Some(SynthCapture::begin(s, Layer::Wire, "wire", kl_base, kl).await?);
+        }
+        if let Some(cap) = sp.wire.as_mut() {
+            cap.secrets(kl_base, kl)?;
+            cap.out.flush().await?;
+        }
+    }
+    if !take.raw_packets.is_empty() || (!kl.is_empty() && !take.raw_ifaces.is_empty()) {
+        if sp.raw.is_none() {
+            sp.raw = Some(RawCapture::begin(s, kl_base, kl).await?);
+        }
+        if let Some(cap) = sp.raw.as_mut() {
+            cap.write(s, &take.raw_ifaces, &take.raw_packets, kl_base, kl)
+                .await?;
+            cap.out.flush().await?;
+        }
+    }
+    // Decoded companions, advanced on copies until the spill has succeeded.
+    let cfg = &s.config().inflate;
+    let mut companions: Vec<(StreamId, Companion)> = Vec::new();
+    let mut inflated: Vec<Transcript> = Vec::new();
+    for (_, t, _) in &take.parts {
+        let Some(marks) = take.marks.get(&t.id) else {
+            continue;
+        };
+        let mut c = sp.companions.get(&t.id).cloned().unwrap_or_else(|| {
+            Companion::new(
+                t.id,
+                sp.stream_pos.get(&t.id).copied().unwrap_or([0, 0]),
+                cfg,
+            )
+        });
+        c.set_marks(*marks);
+        let ct = c.feed(t, 0);
+        companions.push((t.id, c));
+        inflated.push(ct);
+    }
+    let parts: Vec<SynthPart<'_>> = inflated
+        .iter()
+        .filter(|t| !t.items.is_empty())
+        .map(|t| {
+            let cursor = companions
+                .iter()
+                .find(|(id, _)| *id == t.id)
+                .and_then(|(_, c)| c.cursor.clone());
+            (t, 0, cursor)
+        })
+        .collect();
+    if !parts.is_empty() {
+        if sp.inflated.is_none() {
+            sp.inflated = Some(SynthCapture::begin(s, Layer::Plaintext, "inflated", 0, "").await?);
+        }
+        if let Some(cap) = sp.inflated.as_mut() {
+            for (id, cursor) in cap.synth(s, &parts, &[]).await? {
+                if let Some((_, c)) = companions.iter_mut().find(|(i, _)| *i == id) {
+                    c.cursor = Some(cursor);
+                }
+            }
+            cap.out.flush().await?;
+        }
+    }
+    Ok(SpillWritten {
+        cursors,
+        companions,
+    })
+}
+
+/// Appends the spilled notes and key-log lines to their uploads, then releases what every
+/// consumer has: notes once in `notes.jsonl`, key-log lines once in `keylog.txt` and in every
+/// capture that embeds them (the wire capture, and the raw capture when the session declared
+/// a raw interface). A failed write is a storage failure: spilling stops, the upload is
+/// abandoned and the artifact is written at finish from what is still held, marked truncated.
+async fn spill_side(
+    s: &SessionShared,
+    sp: &mut SpillState,
+    take: &SpillTake,
+) -> Result<(), RecorderError> {
+    let mut first_err: Option<RecorderError> = None;
+    if !take.notes.is_empty() && !sp.notes_lost {
+        let r = async {
+            if sp.notes.is_none() {
+                sp.notes = Some(ObjectWriter::begin(&*s.rec.sink, MEDIA_NOTES, u64::MAX).await?);
+            }
+            if let Some(w) = sp.notes.as_mut() {
+                for part in take.notes.chunks(s.config().upload_chunk()) {
+                    w.write(part).await?;
+                }
+            }
+            Ok::<(), StorageError>(())
+        }
+        .await;
+        match r {
+            Ok(()) => {
+                sp.notes_written = sp.notes_written.saturating_add(take.notes.len() as u64);
+                let mut st = s.state.lock();
+                let n = take.notes.len().min(st.notes.len());
+                st.notes.drain(..n);
+            }
+            Err(e) => {
+                s.storage_failure("spill notes.jsonl", &e);
+                sp.notes_lost = sp.notes_written > 0;
+                if let Some(w) = sp.notes.take() {
+                    w.abort().await;
+                }
+                sp.notes_written = 0;
+                first_err.get_or_insert(e.into());
+            }
+        }
+    }
+    let kl_end = take.key_log_base.saturating_add(take.key_log.len() as u64);
+    if kl_end > sp.keylog_written && !sp.keylog_lost {
+        let new = unwritten(&take.key_log, take.key_log_base, sp.keylog_written);
+        let r = async {
+            if sp.keylog.is_none() {
+                sp.keylog = Some(ObjectWriter::begin(&*s.rec.sink, MEDIA_KEYLOG, u64::MAX).await?);
+            }
+            if let Some(w) = sp.keylog.as_mut() {
+                w.write(new.as_bytes()).await?;
+            }
+            Ok::<(), StorageError>(())
+        }
+        .await;
+        match r {
+            Ok(()) => sp.keylog_written = kl_end,
+            Err(e) => {
+                s.storage_failure("spill keylog.txt", &e);
+                sp.keylog_lost = sp.keylog_written > 0;
+                if let Some(w) = sp.keylog.take() {
+                    w.abort().await;
+                }
+                first_err.get_or_insert(e.into());
+            }
+        }
+    }
+    // Key-log bytes every consumer holds can leave memory.
+    if sp.keylog.is_some() {
+        let mut release = sp.keylog_written;
+        release = release.min(sp.wire.as_ref().map_or(0, |c| c.key_log_written));
+        if !take.raw_ifaces.is_empty() {
+            release = release.min(sp.raw.as_ref().map_or(0, |c| c.key_log_written));
+        }
+        let mut st = s.state.lock();
+        if release > st.key_log_base {
+            let n = usize::try_from(release.saturating_sub(st.key_log_base))
+                .unwrap_or(usize::MAX)
+                .min(st.key_log.len());
+            // Lines end with '\n', and releases happen at line ends only.
+            if st.key_log.is_char_boundary(n) {
+                st.key_log.drain(..n);
+                st.key_log_base = st.key_log_base.saturating_add(n as u64);
+            }
+        }
+    }
+    match first_err {
+        None => Ok(()),
+        Some(e) => {
+            s.spill_off.store(true, Ordering::Release);
+            Err(e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Finishing
+// ---------------------------------------------------------------------------------------------
+
+/// Waits (bounded by the configuration) for open body writers to finish.
+async fn wait_for_bodies(s: &SessionShared) {
+    let wait_ms = s.config().body_finish_wait_ms;
+    if wait_ms == 0 {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(u64::from(wait_ms));
+    loop {
+        let notified = s.body_done.notified();
+        if s.state.lock().open_bodies.is_empty() {
+            return;
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return;
+        }
+    }
+}
 
 async fn finalise(
     s: Arc<SessionShared>,
@@ -1317,6 +2112,9 @@ async fn finalise(
     if s.finished.swap(true, Ordering::AcqRel) {
         return Err(RecorderError::AlreadyFinished);
     }
+    wait_for_bodies(&s).await;
+    // Waits for a running spill, then keeps what the spills wrote.
+    let mut sp = std::mem::take(&mut *s.spill.lock().await);
     let end = s.now();
     let st = {
         let mut st = s.state.lock();
@@ -1325,9 +2123,30 @@ async fn finalise(
         st.frozen = true;
         taken
     };
-    let mut transcripts: Vec<Transcript> = st.taps.iter().map(|t| t.freeze(end)).collect();
-    transcripts.sort_by_key(|t| t.id);
+    let marks: HashMap<StreamId, [Option<InflateMark>; 2]> = st
+        .taps
+        .iter()
+        .map(|t| (t.id(), t.inflate_marks()))
+        .filter(|(_, m)| m.iter().any(Option::is_some))
+        .collect();
+    let mut transcripts: Vec<(Transcript, usize)> =
+        st.taps.iter().map(|t| t.freeze_spilled(end)).collect();
+    transcripts.sort_by_key(|t| t.0.id);
     drop(st.taps);
+    let mut pending: Vec<(u32, OpenBody)> = st.open_bodies.into_iter().collect();
+    pending.sort_by_key(|(i, _)| *i);
+    let bodies_in_progress: Vec<PendingBodyRecord> = pending
+        .into_iter()
+        .map(|(i, b)| PendingBodyRecord {
+            name: format!("body-{i:04}"),
+            role: b.meta.role,
+            stream: b.meta.stream,
+            label: b.meta.label,
+            media_type: b.media,
+            first_at: b.first,
+            offered_bytes: b.offered.load(Ordering::Acquire),
+        })
+        .collect();
 
     let emit_stored = |a: &ArtifactEntry, dedup: bool| {
         s.emit(RecorderEvent::ArtifactStored {
@@ -1341,9 +2160,23 @@ async fn finalise(
 
     let mut artifacts: Vec<ArtifactEntry> = st.bodies;
 
-    // TLS key log, exposed on its own.
-    if !st.key_log.is_empty() {
-        match write_blob(&s, MEDIA_KEYLOG, st.key_log.as_bytes()).await {
+    // TLS key log, exposed on its own: the spilled upload completed, or written whole.
+    let key_log = (st.key_log_base, st.key_log.as_str());
+    let keylog_open = sp.keylog.take();
+    if !st.key_log.is_empty() || keylog_open.is_some() {
+        let rest = unwritten(&st.key_log, st.key_log_base, sp.keylog_written);
+        let stored = match keylog_open {
+            Some(mut w) => {
+                async {
+                    w.write(rest.as_bytes()).await?;
+                    Ok::<StoredObject, RecorderError>(w.finish().await?)
+                }
+                .await
+            }
+            None => write_blob(&s, MEDIA_KEYLOG, st.key_log.as_bytes()).await,
+        };
+        let keylog_lost = sp.keylog_lost || (sp.keylog_written == 0 && st.key_log_base > 0);
+        match stored {
             Ok(o) => {
                 let a = ArtifactEntry {
                     name: "keylog.txt".to_owned(),
@@ -1355,7 +2188,7 @@ async fn finalise(
                     size: o.size,
                     first_at: None,
                     last_at: None,
-                    truncated: st.limits_seen.contains(&(LimitKind::KeyLog, None)),
+                    truncated: keylog_lost || st.limits_seen.contains(&(LimitKind::KeyLog, None)),
                 };
                 emit_stored(&a, o.deduplicated);
                 artifacts.push(a);
@@ -1364,24 +2197,42 @@ async fn finalise(
         }
     }
 
-    // Packet captures.
-    let wire: Vec<&Transcript> = transcripts
-        .iter()
-        .filter(|t| t.spec.layer == Layer::Wire)
-        .collect();
-    let plain: Vec<&Transcript> = transcripts
-        .iter()
-        .filter(|t| t.spec.layer == Layer::Plaintext)
-        .collect();
-    let mut captures: Vec<CapturePlan<'_>> = Vec::new();
-    if !wire.is_empty() || !st.datagrams.is_empty() {
-        captures.push(("wire.pcapng", Layer::Wire, wire, &st.datagrams));
-    }
-    if !plain.is_empty() {
-        captures.push(("plaintext.pcapng", Layer::Plaintext, plain, &[]));
-    }
-    for (name, layer, ts, dgrams) in captures {
-        match write_synth_capture(&s, name, layer, &ts, dgrams, &st.key_log).await {
+    // Packet captures: what spills did not write yet, appended to their uploads.
+    for (name, layer, layer_name, idx) in [
+        ("wire.pcapng", Layer::Wire, "wire", 0usize),
+        ("plaintext.pcapng", Layer::Plaintext, "plaintext", 1),
+    ] {
+        let all: Vec<&Transcript> = transcripts
+            .iter()
+            .map(|(t, _)| t)
+            .filter(|t| t.spec.layer == layer)
+            .collect();
+        let parts: Vec<SynthPart<'_>> = transcripts
+            .iter()
+            .filter(|(t, _)| t.spec.layer == layer)
+            .map(|(t, start)| (t, *start, sp.cursors.get(&t.id).cloned()))
+            .collect();
+        let datagrams: &[(Stamp, Datagram)] = if layer == Layer::Wire {
+            &st.datagrams
+        } else {
+            &[]
+        };
+        let open = if layer == Layer::Wire {
+            sp.wire.take()
+        } else {
+            sp.plain.take()
+        };
+        let lost = sp.lost.get(idx).copied().unwrap_or(false);
+        if all.is_empty() && datagrams.is_empty() && open.is_none() && !lost {
+            continue;
+        }
+        let spec = CaptureSpec {
+            name,
+            layer,
+            layer_name,
+            source: CaptureSource::Synthesised,
+        };
+        match finish_synth_capture(&s, &spec, open, &all, &parts, datagrams, key_log, lost).await {
             Ok(a) => {
                 emit_stored(&a, false);
                 artifacts.push(a);
@@ -1389,12 +2240,24 @@ async fn finalise(
             Err(e) => s.storage_failure(&format!("store {name}"), &e),
         }
     }
-    if !st.raw_packets.is_empty() {
-        let truncated = st
-            .limits_seen
-            .iter()
-            .any(|(k, _)| matches!(k, LimitKind::RawPacketCut));
-        match write_raw_capture(&s, &st.raw_ifaces, &st.raw_packets, &st.key_log, truncated).await {
+    let raw_open = sp.raw.take();
+    let raw_lost = sp.lost.get(2).copied().unwrap_or(false);
+    if !st.raw_packets.is_empty() || raw_open.is_some() || raw_lost {
+        let truncated = raw_lost
+            || st
+                .limits_seen
+                .iter()
+                .any(|(k, _)| matches!(k, LimitKind::RawPacketCut));
+        match finish_raw_capture(
+            &s,
+            raw_open,
+            &st.raw_ifaces,
+            &st.raw_packets,
+            key_log,
+            truncated,
+        )
+        .await
+        {
             Ok(a) => {
                 emit_stored(&a, false);
                 artifacts.push(a);
@@ -1403,9 +2266,76 @@ async fn finalise(
         }
     }
 
-    // Notes.
-    if !st.notes.is_empty() {
-        match write_blob(&s, MEDIA_NOTES, &st.notes).await {
+    // Decoded companions of streams marked compressed.
+    let inflate_cfg = &s.config().inflate;
+    let mut companions: Vec<Companion> = Vec::new();
+    let mut inflated: Vec<(Transcript, Option<SynthCursor>)> = Vec::new();
+    for (t, start) in &transcripts {
+        let Some(m) = marks.get(&t.id) else {
+            continue;
+        };
+        let mut c = sp.companions.remove(&t.id).unwrap_or_else(|| {
+            Companion::new(
+                t.id,
+                sp.stream_pos.get(&t.id).copied().unwrap_or([0, 0]),
+                inflate_cfg,
+            )
+        });
+        c.set_marks(*m);
+        let ct = c.feed(t, *start);
+        inflated.push((ct, c.cursor.clone()));
+        companions.push(c);
+    }
+    let inflated_open = sp.inflated.take();
+    if inflated.iter().any(|(t, _)| !t.items.is_empty())
+        || inflated_open.is_some()
+        || sp.inflated_lost
+    {
+        let all: Vec<&Transcript> = inflated.iter().map(|(t, _)| t).collect();
+        let parts: Vec<SynthPart<'_>> = inflated
+            .iter()
+            .filter(|(t, _)| !t.items.is_empty())
+            .map(|(t, c)| (t, 0, c.clone()))
+            .collect();
+        let lost = sp.inflated_lost || companions.iter().any(Companion::incomplete);
+        let spec = CaptureSpec {
+            name: "inflated.pcapng",
+            layer: Layer::Plaintext,
+            layer_name: "inflated",
+            source: CaptureSource::Inflated,
+        };
+        match finish_synth_capture(&s, &spec, inflated_open, &all, &parts, &[], (0, ""), lost).await
+        {
+            Ok(a) => {
+                emit_stored(&a, false);
+                artifacts.push(a);
+            }
+            Err(e) => s.storage_failure("store inflated.pcapng", &e),
+        }
+    }
+    drop(inflated);
+    let mut inflated_records: Vec<InflateRecord> =
+        companions.iter().flat_map(Companion::records).collect();
+    inflated_records.sort_by_key(|r| (r.stream, r.direction.index()));
+    drop(companions);
+
+    // Notes: the spilled upload completed, or written whole.
+    let notes_open = sp.notes.take();
+    if !st.notes.is_empty() || notes_open.is_some() {
+        let stored = match notes_open {
+            Some(mut w) => {
+                async {
+                    for part in st.notes.chunks(s.config().upload_chunk()) {
+                        w.write(part).await?;
+                    }
+                    Ok::<StoredObject, RecorderError>(w.finish().await?)
+                }
+                .await
+            }
+            None => write_blob(&s, MEDIA_NOTES, &st.notes).await,
+        };
+        let notes_lost = sp.notes_lost;
+        match stored {
             Ok(o) => {
                 let a = ArtifactEntry {
                     name: "notes.jsonl".to_owned(),
@@ -1417,7 +2347,7 @@ async fn finalise(
                     size: o.size,
                     first_at: st.notes_range.map(|r| r.0),
                     last_at: st.notes_range.map(|r| r.1),
-                    truncated: st.limits_seen.contains(&(LimitKind::Notes, None)),
+                    truncated: notes_lost || st.limits_seen.contains(&(LimitKind::Notes, None)),
                 };
                 emit_stored(&a, o.deduplicated);
                 artifacts.push(a);
@@ -1429,9 +2359,10 @@ async fn finalise(
     // The recorded material is written; give the memory back.
     let streams: Vec<StreamRecord> = transcripts
         .iter()
-        .map(StreamRecord::from_transcript)
+        .map(|(t, _)| StreamRecord::from_transcript(t))
         .collect();
-    let flows = datagram_flows(&st.datagrams);
+    sp.flows.add(&st.datagrams);
+    let flows = std::mem::take(&mut sp.flows.flows);
     drop(transcripts);
     s.release_budget();
 
@@ -1475,6 +2406,8 @@ async fn finalise(
         },
         storage_failures: all_failures,
         key_log_lines_rejected: st.key_log_rejected,
+        bodies_in_progress,
+        inflated: inflated_records,
         seal: None,
     };
 
@@ -1484,19 +2417,39 @@ async fn finalise(
     s.rec.signer.seal(&mut manifest)?;
     let json = to_canonical_json(&manifest)?;
     let digest = Sha256Digest::of(&json);
+    let head = ChainHead {
+        decoy_id: s.conn.decoy_id.clone(),
+        sequence: manifest.chain.sequence,
+        manifest_sha256: digest,
+    };
+    // Write-ahead: the checkpoint names the manifest before it exists, so that a crash before
+    // the head is saved is repaired at start-up instead of reusing the sequence number.
+    if s.rec.checkpoint.is_some() {
+        s.rec.chain.set_pending(head.clone());
+        if let Err(e) = s.rec.save_checkpoint().await {
+            s.storage_failure("checkpoint pending manifest", &e);
+        }
+    }
     let stored = match write_blob(&s, MEDIA_MANIFEST, &json).await {
         Ok(o) => o,
         Err(e) => {
             s.storage_failure("store manifest", &e);
+            if s.rec.checkpoint.is_some() {
+                s.rec.chain.clear_pending(&s.conn.decoy_id);
+                if let Err(e) = s.rec.save_checkpoint().await {
+                    s.storage_failure("checkpoint chain head", &e);
+                }
+            }
             return Err(e);
         }
     };
     debug_assert_eq!(stored.sha256, digest);
-    s.rec.chain.advance(ChainHead {
-        decoy_id: s.conn.decoy_id.clone(),
-        sequence: manifest.chain.sequence,
-        manifest_sha256: digest,
-    });
+    s.rec.chain.advance(head);
+    if s.rec.checkpoint.is_some()
+        && let Err(e) = s.rec.save_checkpoint().await
+    {
+        s.storage_failure("checkpoint chain head", &e);
+    }
     s.emit(RecorderEvent::CaptureFinished {
         session_id: s.conn.session_id.clone(),
         decoy_id: s.conn.decoy_id.clone(),

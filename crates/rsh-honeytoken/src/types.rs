@@ -183,6 +183,11 @@ pub enum Transformation {
     PemArmor,
     /// A DER structure (binary key material).
     Der,
+    /// An SSH wire structure (OpenSSH private key, SSH public-key blob).
+    SshWire,
+    /// Proven by a challenge–response computed from the token (the token itself was not
+    /// seen): NTLMv2, CRAM-MD5, APOP, MySQL native…
+    ChallengeResponse,
 }
 
 /// Where a trip was found, in the coordinates of the scanned stream.

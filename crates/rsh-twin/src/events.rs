@@ -34,6 +34,8 @@ pub enum DestroyReason {
     Unfrozen,
     /// The pool shut down.
     Shutdown,
+    /// A warm twin beyond its kind's (resized) warm target or twin cap was drained.
+    Drained,
 }
 
 /// A limit that was reached.
@@ -58,6 +60,8 @@ pub enum LimitKind {
     ExchangeTime,
     /// Pool or per-kind capacity.
     Capacity,
+    /// A per-actor or per-source quota.
+    Quota,
 }
 
 /// Why a session was refused a twin.
@@ -76,6 +80,8 @@ pub enum RefusalReason {
     UnknownKind,
     /// Creating an on-demand twin failed.
     CreateFailed { detail: String },
+    /// A per-actor or per-source quota refused it.
+    Quota { detail: String },
 }
 
 /// What failed a health check.
@@ -153,6 +159,23 @@ pub enum TwinEvent {
     PoolFrozen { reason: String },
     /// The pool was unfrozen by an operator after containment checks passed.
     PoolUnfrozen,
+    /// A kind's warm target and twin cap were changed on the running pool.
+    KindResized {
+        kind: TwinKind,
+        /// New warm target.
+        warm: usize,
+        /// New cap on twins of the kind.
+        max_twins: usize,
+        /// Warm target before.
+        previous_warm: usize,
+        /// Cap before.
+        previous_max_twins: usize,
+    },
+    /// Objects of a twin the pool does not know (left by an earlier run, or by a destroy
+    /// that was interrupted) were destroyed by the orphan sweep.
+    OrphanDestroyed { twin_id: TwinId },
+    /// An orphan twin could not be destroyed; the pool freezes.
+    OrphanDestroyFailed { twin_id: TwinId, detail: String },
 }
 
 /// An event with its wall-clock timestamp (from [`rsh_base::Env`]).

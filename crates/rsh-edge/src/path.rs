@@ -129,7 +129,14 @@ pub struct PathConfig {
     pub search_floor: u16,
     /// Skip the probe entirely and assume this verdict (for paths known out of band).
     pub assume: Option<PathVerdict>,
+    /// Probe the path again this many seconds after each verdict, while the tunnel is up
+    /// (0: never; the first verdict holds). The previous verdict stays in force while the
+    /// new probe runs. Ignored with `assume`.
+    pub reprobe_interval_s: u32,
 }
+
+/// Bounds of `reprobe_interval_s` when it is not 0: one minute to one week.
+pub const REPROBE_INTERVAL_RANGE: std::ops::RangeInclusive<u32> = 60..=604_800;
 
 impl Default for PathConfig {
     fn default() -> Self {
@@ -141,6 +148,7 @@ impl Default for PathConfig {
             probe_attempts: 3,
             search_floor: 576,
             assume: None,
+            reprobe_interval_s: 0,
         }
     }
 }

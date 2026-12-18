@@ -1,0 +1,53 @@
+{
+  "schema": "rsh-lab/sources@1",
+  "config": {
+    "profile": {
+      "id": "apache-httpd-2.4.72",
+      "vendor": "The Apache Software Foundation (official Docker image)",
+      "name": "Apache httpd",
+      "version": "2.4.72",
+      "build": "httpd:2.4.72-alpine@sha256:d56f7c9ec6781bb0b96170115dab2dc88bebfa6e24122594622af19877fc3175",
+      "platform": "linux",
+      "captured": null
+    },
+    "allow_literals": [],
+    "generalise": {
+      "parametric": true,
+      "class_rules": true,
+      "holdout": 0.34,
+      "min_members": 3
+    },
+    "partial": false,
+    "inline_body_max": 256,
+    "gate": {
+      "tool_parity": 1.0,
+      "byte_parity": 1.0,
+      "detector_hits": 0,
+      "consistency_contradictions": 0,
+      "fingerprints_equal": true,
+      "timing_test": true
+    },
+    "leftover_min_len": 4,
+    "idle_close_ms": 1000
+  },
+  "sources": [
+    {
+      "set": "http-core",
+      "version": 1,
+      "sha256": "e9d00f8e0e516b20b534524bf859933f95af908299ccb4a59e207f114c40e624",
+      "analysis": "lab/out/work/h2472/analysis-core.json",
+      "captures": [
+        "lab/out/captures/httpd-2.4.72-A-immediate-20261217T112848Z-16bb"
+      ]
+    },
+    {
+      "set": "http-class",
+      "version": 1,
+      "sha256": "6392f0e0162e8574b67f326f61aeb07629964b92bcd72859df66f106ef47bc4a",
+      "analysis": "lab/out/work/h2472/analysis-class.json",
+      "captures": [
+        "lab/out/captures/httpd-2.4.72-A-immediate-20261217T114801Z-a0f3"
+      ]
+    }
+  ]
+}

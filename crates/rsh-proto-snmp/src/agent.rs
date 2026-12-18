@@ -35,8 +35,8 @@ use crate::oid::Oid;
 use crate::persona::{
     Access, AccessDenied, Cidr, DelayDesc, Echo, EngineIdDesc, InformHandling, KeyDesc,
     NegativeBulk, OverBudget, PersonaError, Refusal, ReportChoice, ReportRequestId, SecurityLevel,
-    SnmpPersona, TooBigVarbinds, UnknownCommunity, V1Counter64, VersionedError, WriteMode,
-    ZeroRequestId, parse_hex,
+    SendKind, SnmpPersona, TooBigVarbinds, UnknownCommunity, V1Counter64, VersionedError,
+    WriteMode, ZeroRequestId, parse_hex,
 };
 use crate::stats::{DropCounters, DropReason, StatCounter, Stats};
 use crate::store::ObjectStore;
@@ -152,8 +152,57 @@ struct SourceState {
 
 #[derive(Debug, Default)]
 struct Overlay {
+    /// New values of instances of the shared tree.
     values: BTreeMap<Oid, Vec<u8>>,
+    /// Cells of rows the source created (encoded values), status cells included.
+    created: BTreeMap<Oid, Vec<u8>>,
+    /// RowStatus of each created row, by status-cell name.
+    rows: BTreeMap<Oid, i64>,
     last: Duration,
+}
+
+/// RowStatus values (RFC 2579 textual convention).
+mod row_status {
+    pub const ACTIVE: i64 = 1;
+    pub const NOT_IN_SERVICE: i64 = 2;
+    pub const NOT_READY: i64 = 3;
+    pub const CREATE_AND_GO: i64 = 4;
+    pub const CREATE_AND_WAIT: i64 = 5;
+    pub const DESTROY: i64 = 6;
+}
+
+/// One varbind of a set, checked.
+enum SetCell {
+    /// A new value for an instance of the shared tree.
+    Store(Oid, Vec<u8>),
+    /// A cell of a created (or to-be-created) row.
+    Row {
+        table: usize,
+        index: Vec<u32>,
+        oid: Oid,
+        enc: Vec<u8>,
+        vb: usize,
+    },
+    /// The RowStatus cell of a row that is not in the shared tree.
+    Status {
+        table: usize,
+        index: Vec<u32>,
+        value: i64,
+        vb: usize,
+    },
+}
+
+/// What a set does to one created row.
+enum RowChange {
+    Write {
+        status_oid: Oid,
+        status: i64,
+        cells: Vec<(Oid, Vec<u8>)>,
+    },
+    Destroy {
+        table: usize,
+        index: Vec<u32>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -183,6 +232,11 @@ struct Ctx {
     req_len: usize,
     delay_floor: Duration,
     out: Vec<Transmit>,
+    /// A message from a stream (TCP): answers are returned with their delay instead of
+    /// being queued, and the reflection cap does not apply (the peer is not spoofable).
+    stream: bool,
+    /// Largest response delay of a stream message.
+    stream_delay: Duration,
 }
 
 /// How a response is framed.
@@ -346,6 +400,43 @@ pub struct SnmpAgent {
     global: TokenBucket,
     pending: BinaryHeap<Reverse<Pending>>,
     seq: u64,
+    /// Monotonic time the agent was built (scheduled notifications count from it).
+    started: Duration,
+    /// Next sending of each scheduled notification (`None`: finished).
+    scheduled: Vec<Option<(Duration, u32)>>,
+    /// Informs awaiting acknowledgement, oldest first.
+    outstanding: std::collections::VecDeque<OutstandingInform>,
+    /// Local address notifications are sent from.
+    notification_source: Option<SocketAddr>,
+    notification_counters: NotificationCounters,
+}
+
+/// An inform waiting for its acknowledgement.
+#[derive(Debug)]
+struct OutstandingInform {
+    to: SocketAddr,
+    request_id: i32,
+    payload: Bytes,
+    next: Duration,
+    timeout: Duration,
+    retries_left: u32,
+}
+
+/// What became of the notifications the agent sent on its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct NotificationCounters {
+    /// Traps sent.
+    pub traps_sent: u64,
+    /// Informs sent (first sending).
+    pub informs_sent: u64,
+    /// Inform resendings.
+    pub informs_resent: u64,
+    /// Informs acknowledged by their receiver.
+    pub informs_acknowledged: u64,
+    /// Informs given up (retries exhausted or too many outstanding).
+    pub informs_given_up: u64,
+    /// Sendings skipped (no local address known yet, or larger than the message size).
+    pub not_sent: u64,
 }
 
 impl SnmpAgent {
@@ -361,6 +452,13 @@ impl SnmpAgent {
             decoy_id,
         } = cfg;
         persona.validate()?;
+        let started = env.monotonic();
+        let scheduled: Vec<Option<(Duration, u32)>> = persona
+            .notifications
+            .send
+            .iter()
+            .map(|n| Some((started.saturating_add(Duration::from_secs(n.after_secs)), 0)))
+            .collect();
         let mut view_index = HashMap::new();
         let mut views = Vec::new();
         for (name, desc) in &persona.views {
@@ -532,7 +630,220 @@ impl SnmpAgent {
             drops: DropCounters::default(),
             pending: BinaryHeap::new(),
             seq: 0,
+            started,
+            scheduled,
+            outstanding: std::collections::VecDeque::new(),
+            notification_source: None,
+            notification_counters: NotificationCounters::default(),
         })
+    }
+
+    /// Sets the local address unsolicited notifications are sent from (by default the
+    /// address the first datagram arrived at).
+    pub fn set_notification_source(&mut self, local: SocketAddr) {
+        self.notification_source = Some(local);
+    }
+
+    /// Counters of the notifications sent on the persona's schedule.
+    pub fn notification_counters(&self) -> &NotificationCounters {
+        &self.notification_counters
+    }
+
+    /// Encodes scheduled notification `i`: the receiver, request-id and message.
+    fn build_notification(
+        &mut self,
+        i: usize,
+        now: Duration,
+    ) -> Option<(SocketAddr, i32, Vec<u8>)> {
+        let p = Arc::clone(&self.persona);
+        let n = p.notifications.send.get(i)?;
+        let enc = p.encoding;
+        let nobody = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        let uptime = match self.store.find(n.uptime_instance.arcs()) {
+            Some(k) => self.value_tlv(k, nobody, now).map(|(v, _)| v),
+            None => None,
+        }
+        .unwrap_or_else(|| {
+            let centis = now.saturating_sub(self.started).as_millis() / 10;
+            Value::TimeTicks(u32::try_from(centis).unwrap_or(u32::MAX)).encode(&enc.values)
+        });
+        let mut varbinds: Vec<Vec<u8>> = Vec::new();
+        for v in &n.varbinds {
+            let value = match &v.raw {
+                Some(r) => parse_hex(r).ok(),
+                None => match self.store.find(v.oid.arcs()) {
+                    Some(k) => self.value_tlv(k, nobody, now).map(|(x, _)| x),
+                    None => None,
+                },
+            };
+            if let Some(value) = value {
+                let name = self.name_tlv(v.oid.arcs());
+                varbinds.push(self.vb(&name, &value));
+            }
+        }
+        let community = n.community.to_bytes().ok()?;
+        let ver = message::int_tlv(n.version.wire(), enc.integers.version, enc.lengths.field);
+        let rid = i32::try_from(self.rand_u64() & 0x7fff_ffff).unwrap_or(1);
+        let pdu = match (n.version, &n.v1) {
+            (Version::V1, Some(t)) => {
+                let mut content = self.name_tlv(t.enterprise.arcs());
+                content.extend(
+                    Value::IpAddress(Bytes::copy_from_slice(&t.agent_addr.octets()))
+                        .encode(&enc.values),
+                );
+                content.extend(message::int_tlv(
+                    i64::from(t.generic),
+                    enc.integers.error_fields,
+                    enc.lengths.field,
+                ));
+                content.extend(message::int_tlv(
+                    i64::from(t.specific),
+                    enc.integers.error_fields,
+                    enc.lengths.field,
+                ));
+                content.extend(uptime);
+                ber::push_tlv(
+                    &mut content,
+                    tag::SEQUENCE,
+                    &varbinds.concat(),
+                    enc.lengths.varbind_list,
+                );
+                ber::tlv(PduType::TrapV1.tag(), &content, enc.lengths.pdu)
+            }
+            _ => {
+                let up_name = self.name_tlv(n.uptime_instance.arcs());
+                let trap_name = self.name_tlv(n.trap_oid_instance.arcs());
+                let trap_value = Value::ObjectId(n.trap_oid.clone()).encode(&enc.values);
+                let mut all = vec![self.vb(&up_name, &uptime), self.vb(&trap_name, &trap_value)];
+                all.extend(varbinds);
+                let tag = match n.kind {
+                    SendKind::Trap => PduType::TrapV2.tag(),
+                    SendKind::Inform { .. } => PduType::Inform.tag(),
+                };
+                let rid_tlv =
+                    message::int_tlv(i64::from(rid), enc.integers.request_id, enc.lengths.field);
+                message::pdu_tlv(
+                    tag,
+                    &rid_tlv,
+                    &self.int_field(0),
+                    &self.int_field(0),
+                    &all,
+                    &enc.lengths,
+                )
+            }
+        };
+        let msg = message::community_message(&ver, &community, &pdu, &enc.lengths);
+        if msg.len() > p.limits.max_message_size {
+            return None;
+        }
+        Some((n.to, rid, msg))
+    }
+
+    /// Sends the scheduled notifications that are due and resends unacknowledged informs.
+    fn notifications_due(&mut self, now: Duration, out: &mut Vec<Transmit>) {
+        let p = Arc::clone(&self.persona);
+        for i in 0..self.scheduled.len() {
+            let Some(Some((due, sent))) = self.scheduled.get(i).copied() else {
+                continue;
+            };
+            if due > now {
+                continue;
+            }
+            let Some(n) = p.notifications.send.get(i) else {
+                continue;
+            };
+            let sent = sent.saturating_add(1);
+            let next = match (n.every_secs, n.count) {
+                (Some(_), Some(c)) if sent >= c => None,
+                (Some(e), _) => Some((now.saturating_add(Duration::from_secs(e)), sent)),
+                (None, _) => None,
+            };
+            if let Some(slot) = self.scheduled.get_mut(i) {
+                *slot = next;
+            }
+            let (Some(from), Some((to, rid, msg))) =
+                (self.notification_source, self.build_notification(i, now))
+            else {
+                self.notification_counters.not_sent += 1;
+                continue;
+            };
+            let payload = Bytes::from(msg);
+            out.push(Transmit {
+                to,
+                from,
+                payload: payload.clone(),
+            });
+            self.stats.inc(StatCounter::SnmpOutPkts);
+            match n.kind {
+                SendKind::Trap => {
+                    self.stats.inc(StatCounter::SnmpOutTraps);
+                    self.notification_counters.traps_sent += 1;
+                }
+                SendKind::Inform {
+                    timeout_ms,
+                    retries,
+                } => {
+                    self.notification_counters.informs_sent += 1;
+                    if self.outstanding.len() >= p.notifications.max_outstanding_informs {
+                        self.outstanding.pop_front();
+                        self.notification_counters.informs_given_up += 1;
+                    }
+                    let timeout = Duration::from_millis(timeout_ms);
+                    self.outstanding.push_back(OutstandingInform {
+                        to,
+                        request_id: rid,
+                        payload,
+                        next: now.saturating_add(timeout),
+                        timeout,
+                        retries_left: retries,
+                    });
+                }
+            }
+        }
+        let mut keep = std::collections::VecDeque::with_capacity(self.outstanding.len());
+        while let Some(mut o) = self.outstanding.pop_front() {
+            if o.next > now {
+                keep.push_back(o);
+                continue;
+            }
+            if o.retries_left == 0 {
+                self.notification_counters.informs_given_up += 1;
+                continue;
+            }
+            o.retries_left -= 1;
+            o.next = now.saturating_add(o.timeout);
+            if let Some(from) = self.notification_source {
+                out.push(Transmit {
+                    to: o.to,
+                    from,
+                    payload: o.payload.clone(),
+                });
+                self.stats.inc(StatCounter::SnmpOutPkts);
+                self.notification_counters.informs_resent += 1;
+            }
+            keep.push_back(o);
+        }
+        self.outstanding = keep;
+    }
+
+    /// Whether a Response from `peer` acknowledges one of the agent's informs (and settles
+    /// it).
+    fn acknowledges_inform(&mut self, peer: SocketAddr, request_id: i32) -> bool {
+        let Some(k) = self
+            .outstanding
+            .iter()
+            .position(|o| o.to == peer && o.request_id == request_id)
+        else {
+            return false;
+        };
+        self.outstanding.remove(k);
+        self.notification_counters.informs_acknowledged += 1;
+        true
+    }
+
+    /// The persona the agent serves.
+    pub fn persona(&self) -> &SnmpPersona {
+        &self.persona
     }
 
     /// The agent's statistics counters.
@@ -609,6 +920,34 @@ impl SnmpAgent {
         local: SocketAddr,
         bytes: &[u8],
     ) -> Vec<Transmit> {
+        self.handle_message(now, peer, local, bytes, false).out
+    }
+
+    /// Handles one message read from a stream (SNMP over TCP, RFC 3430): the answers are
+    /// returned at once with the delay the persona gives them, for the caller to wait before
+    /// writing them. Rate budgets apply as for datagrams; the reflection cap does not.
+    pub fn handle_stream_message(
+        &mut self,
+        now: Duration,
+        peer: SocketAddr,
+        local: SocketAddr,
+        bytes: &[u8],
+    ) -> (Vec<Transmit>, Duration) {
+        let ctx = self.handle_message(now, peer, local, bytes, true);
+        (ctx.out, ctx.stream_delay)
+    }
+
+    fn handle_message(
+        &mut self,
+        now: Duration,
+        peer: SocketAddr,
+        local: SocketAddr,
+        bytes: &[u8],
+        stream: bool,
+    ) -> Ctx {
+        if self.notification_source.is_none() && !stream {
+            self.notification_source = Some(local);
+        }
         let mut ctx = Ctx {
             now,
             peer,
@@ -616,10 +955,12 @@ impl SnmpAgent {
             req_len: bytes.len(),
             delay_floor: Duration::ZERO,
             out: Vec::new(),
+            stream,
+            stream_delay: Duration::ZERO,
         };
         if bytes.len() > self.persona.limits.max_request_size {
             self.drops.inc(DropReason::OversizeRequest);
-            return ctx.out;
+            return ctx;
         }
         let src = peer.ip();
         let over = self.persona.safety.rate.over_budget.clone();
@@ -637,14 +978,14 @@ impl SnmpAgent {
                     if let Some(s) = self.sources.get_mut(&src) {
                         s.rate_dropped += 1;
                     }
-                    return ctx.out;
+                    return ctx;
                 }
                 OverBudget::Silence => {
                     self.drops.inc(DropReason::RateGlobal);
                     if let Some(s) = self.sources.get_mut(&src) {
                         s.rate_dropped += 1;
                     }
-                    return ctx.out;
+                    return ctx;
                 }
             }
         }
@@ -706,7 +1047,7 @@ impl SnmpAgent {
                     if let Some(s) = self.sources.get_mut(&src) {
                         s.rate_dropped += 1;
                     }
-                    return ctx.out;
+                    return ctx;
                 }
             }
         }
@@ -747,7 +1088,7 @@ impl SnmpAgent {
             Ok(Message::Community(m)) => self.handle_community(&mut ctx, m),
             Ok(Message::V3(m)) => self.handle_v3(&mut ctx, *m, &data),
         }
-        ctx.out
+        ctx
     }
 
     /// The next monotonic time at which [`SnmpAgent::handle_timeout`] has work.
@@ -763,12 +1104,23 @@ impl SnmpAgent {
             let d = o.last.saturating_add(ttl);
             t = Some(t.map_or(d, |x| x.min(d)));
         }
+        for d in self
+            .scheduled
+            .iter()
+            .flatten()
+            .map(|(d, _)| *d)
+            .chain(self.outstanding.iter().map(|o| o.next))
+        {
+            t = Some(t.map_or(d, |x| x.min(d)));
+        }
         t
     }
 
-    /// Releases due responses, emits summaries of idle sources and expires overlays.
+    /// Releases due responses, sends due notifications, emits summaries of idle sources and
+    /// expires overlays.
     pub fn handle_timeout(&mut self, now: Duration) -> Vec<Transmit> {
         let mut out = Vec::new();
+        self.notifications_due(now, &mut out);
         while let Some(Reverse(p)) = self.pending.peek() {
             if p.due > now {
                 break;
@@ -1139,7 +1491,14 @@ impl SnmpAgent {
             let arcs = vb.name.arcs();
             let visible = self.views.get(view).is_some_and(|v| v.contains(arcs));
             let found = if visible { self.store.find(arcs) } else { None };
-            let value = found.and_then(|i| self.value_tlv(i, src, ctx.now));
+            let value = match found {
+                Some(i) => self.value_tlv(i, src, ctx.now),
+                None if visible => self.overlays.get(&src).and_then(|o| {
+                    let v = o.created.get(&Oid::from(arcs.to_vec()))?;
+                    Some((v.clone(), v.first().copied().unwrap_or(0)))
+                }),
+                None => None,
+            };
             let skip64 = version == Version::V1
                 && self.persona.errors.v1_counter64 == V1Counter64::Skip
                 && value.as_ref().is_some_and(|(_, t)| *t == tag::COUNTER64);
@@ -1203,12 +1562,7 @@ impl SnmpAgent {
             bulk: None,
         };
         for (k, vb) in p.varbinds.iter().enumerate() {
-            let found = self.next_instance(vb.name.arcs(), view, version);
-            let item = found.and_then(|i| {
-                let oid = self.store.at(i).map(|r| r.oid.to_vec())?;
-                let (v, _) = self.value_tlv(i, src, ctx.now)?;
-                Some((oid, v))
-            });
+            let item = self.next_item(vb.name.arcs(), view, version, src, ctx.now);
             match item {
                 Some((oid, v)) => {
                     let n = self.name_tlv(&oid);
@@ -1269,12 +1623,7 @@ impl SnmpAgent {
             if out.varbinds.len() >= max_vb {
                 break;
             }
-            let found = self.next_instance(vb.name.arcs(), view, version);
-            let item = found.and_then(|i| {
-                let oid = self.store.at(i).map(|r| r.oid.to_vec())?;
-                let (v, _) = self.value_tlv(i, src, ctx.now)?;
-                Some((oid, v))
-            });
+            let item = self.next_item(vb.name.arcs(), view, version, src, ctx.now);
             let enc = match item {
                 Some((oid, v)) => {
                     out.names.push(Oid::from(oid.clone()));
@@ -1315,12 +1664,7 @@ impl SnmpAgent {
                     let e = self.exception(Value::EndOfMibView);
                     self.vb(&nm, &e)
                 } else {
-                    let found = self.next_instance(&c.0, view, version);
-                    let item = found.and_then(|i| {
-                        let oid = self.store.at(i).map(|r| r.oid.to_vec())?;
-                        let (v, _) = self.value_tlv(i, src, ctx.now)?;
-                        Some((oid, v))
-                    });
+                    let item = self.next_item(&c.0, view, version, src, ctx.now);
                     match item {
                         Some((oid, v)) => {
                             all_end = false;
@@ -1352,6 +1696,68 @@ impl SnmpAgent {
         out
     }
 
+    /// The creatable table, column and index of `arcs`, if it names a cell of one.
+    fn row_of<'a>(&self, arcs: &'a [u32]) -> Option<(usize, u32, &'a [u32])> {
+        for (t, r) in self.persona.writes.rows.iter().enumerate() {
+            let e = r.entry.arcs();
+            if !arcs.starts_with(e) {
+                continue;
+            }
+            let (col, index) = arcs.get(e.len()..)?.split_first()?;
+            if index.is_empty() || index.len() > r.max_index_arcs {
+                return None;
+            }
+            return Some((t, *col, index));
+        }
+        None
+    }
+
+    /// Name of cell `column` of row `index` in table `table`.
+    fn cell_oid(&self, table: usize, column: u32, index: &[u32]) -> Option<Oid> {
+        let r = self.persona.writes.rows.get(table)?;
+        let mut v = r.entry.arcs().to_vec();
+        v.push(column);
+        v.extend_from_slice(index);
+        Some(Oid::from(v))
+    }
+
+    /// Next instance after `arcs` the source sees: the shared tree merged with the rows it
+    /// created. Returns the name and the encoded value.
+    fn next_item(
+        &mut self,
+        arcs: &[u32],
+        view: usize,
+        version: Version,
+        src: IpAddr,
+        now: Duration,
+    ) -> Option<(Vec<u32>, Vec<u8>)> {
+        let stored = self
+            .next_instance(arcs, view, version)
+            .and_then(|i| Some((i, self.store.at(i)?.oid.to_vec())));
+        let skip64 =
+            version == Version::V1 && self.persona.errors.v1_counter64 == V1Counter64::Skip;
+        let created = self.overlays.get(&src).and_then(|o| {
+            let v = self.views.get(view)?;
+            o.created
+                .range((
+                    std::ops::Bound::Excluded(Oid::from(arcs.to_vec())),
+                    std::ops::Bound::Unbounded,
+                ))
+                .find(|(k, val)| {
+                    v.contains(k.arcs()) && !(skip64 && val.first() == Some(&tag::COUNTER64))
+                })
+                .map(|(k, val)| (k.arcs().to_vec(), val.clone()))
+        });
+        match (stored, created) {
+            (Some((_, so)), Some((co, cv))) if co < so => Some((co, cv)),
+            (Some((i, so)), _) => {
+                let (v, _) = self.value_tlv(i, src, now)?;
+                Some((so, v))
+            }
+            (None, c) => c,
+        }
+    }
+
     /// set. Returns the result and whether it was accepted into the overlay.
     fn op_set(&mut self, p: &Pdu, version: Version, grant: Grant, ctx: &Ctx) -> (OpResult, bool) {
         let src = ctx.peer.ip();
@@ -1374,38 +1780,236 @@ impl SnmpAgent {
             return (fail(err(w.refused), 1), false);
         }
         let limits = self.persona.safety.overlay.clone();
-        let mut staged: Vec<(Oid, Vec<u8>)> = Vec::new();
+        let venc = self.persona.encoding.values.clone();
+        let mut staged: Vec<SetCell> = Vec::new();
         for (k, vb) in p.varbinds.iter().enumerate() {
             let idx = k + 1;
             let arcs = vb.name.arcs();
             if !self.views.get(write_view).is_some_and(|v| v.contains(arcs)) {
                 return (fail(err(w.denied), idx), false);
             }
-            let Some(i) = self.store.find(arcs) else {
-                return (fail(err(w.no_such), idx), false);
-            };
-            if !w.writable.iter().any(|s| vb.name.starts_with(s)) {
-                return (fail(err(w.refused), idx), false);
-            }
-            let stored_tag = self.store.at(i).map(|r| r.tag).unwrap_or(0);
-            if vb.value.tag() != stored_tag {
-                return (fail(err(w.wrong_type), idx), false);
-            }
-            if vb.value.encode_content(&self.persona.encoding.values).len() > limits.max_value_len {
+            if vb.value.encode_content(&venc).len() > limits.max_value_len {
                 return (fail(err(w.wrong_length), idx), false);
             }
-            let enc = vb.value.encode(&self.persona.encoding.values);
-            staged.push((vb.name.clone(), enc));
+            let row = self
+                .row_of(arcs)
+                .map(|(t, c, i)| (t, c, i.to_vec()))
+                .and_then(|(t, c, i)| Some((w.rows.get(t)?, t, c, i)));
+            if let Some(i) = self.store.find(arcs) {
+                if !w.writable.iter().any(|s| vb.name.starts_with(s)) {
+                    return (fail(err(w.refused), idx), false);
+                }
+                let stored_tag = self.store.at(i).map(|r| r.tag).unwrap_or(0);
+                if vb.value.tag() != stored_tag {
+                    return (fail(err(w.wrong_type), idx), false);
+                }
+                // The RowStatus of a row of the shared tree: only state changes that keep it.
+                if let Some((spec, _, col, _)) = &row
+                    && *col == spec.status_column
+                {
+                    match vb.value {
+                        Value::Integer(row_status::ACTIVE | row_status::NOT_IN_SERVICE) => {}
+                        Value::Integer(row_status::CREATE_AND_GO | row_status::CREATE_AND_WAIT) => {
+                            return (fail(err(spec.inconsistent_value), idx), false);
+                        }
+                        Value::Integer(row_status::DESTROY) => {
+                            return (fail(err(w.refused), idx), false);
+                        }
+                        _ => return (fail(err(spec.wrong_value), idx), false),
+                    }
+                }
+                staged.push(SetCell::Store(vb.name.clone(), vb.value.encode(&venc)));
+                continue;
+            }
+            let Some((spec, table, col, index)) = row else {
+                return (fail(err(w.no_such), idx), false);
+            };
+            if col == spec.status_column {
+                let Value::Integer(v) = vb.value else {
+                    return (fail(err(w.wrong_type), idx), false);
+                };
+                staged.push(SetCell::Status {
+                    table,
+                    index,
+                    value: v,
+                    vb: idx,
+                });
+                continue;
+            }
+            let Some(c) = spec.columns.iter().find(|c| c.column == col) else {
+                return (fail(err(spec.no_creation), idx), false);
+            };
+            if vb.value.tag() != c.value_type.tag() {
+                return (fail(err(w.wrong_type), idx), false);
+            }
+            staged.push(SetCell::Row {
+                table,
+                index,
+                oid: vb.name.clone(),
+                enc: vb.value.encode(&venc),
+                vb: idx,
+            });
         }
-        let existing = self.overlays.get(&src).map(|o| {
-            staged
+        // Rows: the requested status (if any) and cells of each row the set touches.
+        type Plan = (Option<(i64, usize)>, Vec<(Oid, Vec<u8>)>, usize);
+        let mut plans: BTreeMap<(usize, Vec<u32>), Plan> = BTreeMap::new();
+        let mut store_writes: Vec<(Oid, Vec<u8>)> = Vec::new();
+        for c in staged {
+            match c {
+                SetCell::Store(o, v) => store_writes.push((o, v)),
+                SetCell::Row {
+                    table,
+                    index,
+                    oid,
+                    enc,
+                    vb,
+                } => {
+                    let e = plans
+                        .entry((table, index))
+                        .or_insert_with(|| (None, Vec::new(), vb));
+                    e.1.push((oid, enc));
+                }
+                SetCell::Status {
+                    table,
+                    index,
+                    value,
+                    vb,
+                } => {
+                    let e = plans
+                        .entry((table, index))
+                        .or_insert_with(|| (None, Vec::new(), vb));
+                    if e.0.is_some() {
+                        // Two status cells for one row in one PDU.
+                        let spec = w.rows.get(table).map(|r| r.inconsistent_value);
+                        return (fail(spec.map_or(err(w.no_such), err), vb), false);
+                    }
+                    e.0 = Some((value, vb));
+                }
+            }
+        }
+        let mut changes: Vec<RowChange> = Vec::new();
+        for ((table, index), (status, cells, first_vb)) in plans {
+            let Some(spec) = w.rows.get(table) else {
+                return (fail(err(w.no_such), first_vb), false);
+            };
+            let Some(status_oid) = self.cell_oid(table, spec.status_column, &index) else {
+                return (fail(err(w.no_such), first_vb), false);
+            };
+            let ov = self.overlays.get(&src);
+            let current = ov.and_then(|o| o.rows.get(&status_oid)).copied();
+            let mut present: Vec<u32> = Vec::new();
+            for c in &spec.columns {
+                let in_overlay = self
+                    .cell_oid(table, c.column, &index)
+                    .is_some_and(|o| ov.is_some_and(|ov| ov.created.contains_key(&o)));
+                let staged_here = cells
+                    .iter()
+                    .any(|(o, _)| o.arcs().get(spec.entry.arcs().len()).copied() == Some(c.column));
+                if in_overlay || staged_here {
+                    present.push(c.column);
+                }
+            }
+            let complete = spec
+                .columns
                 .iter()
-                .filter(|(n, _)| !o.values.contains_key(n))
-                .count()
-                + o.values.len()
-        });
-        let after = existing.unwrap_or(staged.len());
-        if after > limits.max_entries_per_source {
+                .filter(|c| c.required)
+                .all(|c| present.contains(&c.column));
+            let inconsistent = |i: usize| fail(err(spec.inconsistent_value), i);
+            let next = match (current, status) {
+                (None, None) => return (fail(err(spec.no_creation), first_vb), false),
+                (None, Some((row_status::CREATE_AND_GO, i))) => {
+                    if !complete {
+                        return (inconsistent(i), false);
+                    }
+                    Some(row_status::ACTIVE)
+                }
+                (None, Some((row_status::CREATE_AND_WAIT, _))) => Some(if complete {
+                    row_status::NOT_IN_SERVICE
+                } else {
+                    row_status::NOT_READY
+                }),
+                (_, Some((row_status::DESTROY, _))) => None,
+                (None, Some((row_status::ACTIVE | row_status::NOT_IN_SERVICE, i))) => {
+                    return (inconsistent(i), false);
+                }
+                (Some(_), Some((row_status::CREATE_AND_GO | row_status::CREATE_AND_WAIT, i))) => {
+                    return (inconsistent(i), false);
+                }
+                (Some(_), Some((row_status::ACTIVE, i))) => {
+                    if !complete {
+                        return (inconsistent(i), false);
+                    }
+                    Some(row_status::ACTIVE)
+                }
+                (Some(_), Some((row_status::NOT_IN_SERVICE, i))) => {
+                    if !complete {
+                        return (inconsistent(i), false);
+                    }
+                    Some(row_status::NOT_IN_SERVICE)
+                }
+                (_, Some((_, i))) => return (fail(err(spec.wrong_value), i), false),
+                (Some(cur), None) => Some(if cur == row_status::NOT_READY && complete {
+                    row_status::NOT_IN_SERVICE
+                } else {
+                    cur
+                }),
+            };
+            match next {
+                Some(st) => changes.push(RowChange::Write {
+                    status_oid,
+                    status: st,
+                    cells,
+                }),
+                None if current.is_some() => changes.push(RowChange::Destroy { table, index }),
+                None => {}
+            }
+        }
+        // Capacity after the set.
+        let (mut values, mut created) = self
+            .overlays
+            .get(&src)
+            .map(|o| (o.values.clone(), o.created.clone()))
+            .unwrap_or_default();
+        let mut rows = self
+            .overlays
+            .get(&src)
+            .map(|o| o.rows.clone())
+            .unwrap_or_default();
+        for (n, v) in store_writes {
+            values.insert(n, v);
+        }
+        for ch in changes {
+            match ch {
+                RowChange::Write {
+                    status_oid,
+                    status,
+                    cells,
+                } => {
+                    for (n, v) in cells {
+                        created.insert(n, v);
+                    }
+                    created.insert(status_oid.clone(), Value::Integer(status).encode(&venc));
+                    rows.insert(status_oid, status);
+                }
+                RowChange::Destroy { table, index } => {
+                    let Some(spec) = w.rows.get(table) else {
+                        continue;
+                    };
+                    let cols = spec
+                        .columns
+                        .iter()
+                        .map(|c| c.column)
+                        .chain(std::iter::once(spec.status_column));
+                    for col in cols {
+                        if let Some(o) = self.cell_oid(table, col, &index) {
+                            created.remove(&o);
+                            rows.remove(&o);
+                        }
+                    }
+                }
+            }
+        }
+        if values.len().saturating_add(created.len()) > limits.max_entries_per_source {
             return (fail(err(w.overlay_full), 1), false);
         }
         if self.overlays.get_mut(&src).is_none() {
@@ -1413,9 +2017,9 @@ impl SnmpAgent {
         }
         if let Some(o) = self.overlays.get_mut(&src) {
             o.last = ctx.now;
-            for (n, v) in staged {
-                o.values.insert(n, v);
-            }
+            o.values = values;
+            o.created = created;
+            o.rows = rows;
         }
         (
             OpResult {
@@ -1630,6 +2234,15 @@ impl SnmpAgent {
         }
     }
 
+    /// The reflection cap for the answers to `ctx` (none on a stream).
+    fn cap_for(&self, ctx: &Ctx) -> usize {
+        if ctx.stream {
+            usize::MAX
+        } else {
+            self.amplification_cap(ctx.req_len)
+        }
+    }
+
     fn amplification_cap(&self, req_len: usize) -> usize {
         let a = &self.persona.safety.amplification;
         let scaled = (a.max_factor * req_len as f64).floor();
@@ -1668,7 +2281,7 @@ impl SnmpAgent {
         varbinds: usize,
         class: Class,
     ) -> Result<(usize, Duration), DropReason> {
-        let cap = self.amplification_cap(ctx.req_len);
+        let cap = self.cap_for(ctx);
         if payload.len() > cap {
             if self.persona.safety.amplification.allow_exceed {
                 self.emit(SnmpEvent::Amplification(Box::new(AmplificationEvent {
@@ -1705,7 +2318,10 @@ impl SnmpAgent {
             payload: payload.into(),
         };
         self.stats.inc(StatCounter::SnmpOutPkts);
-        if delay.is_zero() {
+        if ctx.stream {
+            ctx.stream_delay = ctx.stream_delay.max(delay);
+            ctx.out.push(tx);
+        } else if delay.is_zero() {
             ctx.out.push(tx);
         } else {
             if self.pending.len() >= self.persona.safety.max_pending {
@@ -1733,8 +2349,8 @@ impl SnmpAgent {
         natural_limit: usize,
         class: Class,
     ) -> (Outcome, usize) {
-        let cap = self.amplification_cap(ctx.req_len);
-        let allow = self.persona.safety.amplification.allow_exceed;
+        let cap = self.cap_for(ctx);
+        let allow = self.persona.safety.amplification.allow_exceed || ctx.stream;
         let limit = if allow {
             natural_limit
         } else {
@@ -2000,6 +2616,9 @@ impl SnmpAgent {
             PduType::Response | PduType::Report => {
                 if pdu_type == PduType::Response {
                     self.stats.inc(StatCounter::SnmpInGetResponses);
+                    if self.acknowledges_inform(ctx.peer, p.request_id) {
+                        return;
+                    }
                 }
                 let o = self.drop_with(DropReason::UnexpectedPdu);
                 ev(self, ctx, o);
@@ -2184,7 +2803,7 @@ impl SnmpAgent {
                 let hint = if self.persona.safety.amplification.allow_exceed {
                     limit
                 } else {
-                    limit.min(self.amplification_cap(ctx.req_len))
+                    limit.min(self.cap_for(ctx))
                 };
                 Ok(self.op_bulk(p, version, view, ctx, hint))
             }

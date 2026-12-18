@@ -521,35 +521,13 @@ fn compare(
 }
 
 /// Probes the engine does not reproduce, with the reason. Every other probe must match.
-const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
-    (
-        "m-config-set-memory",
-        "CONFIG SET does not check a value against the parameter's type: the persona has no \
-         per-parameter types (only `maxmemory`'s refusal was observed)",
-    ),
-    (
-        "m-acl-setuser",
-        "ACL users are not modelled: ACL SETUSER is recorded as an event and answered with \
-         the persona's `miss` reply",
-    ),
-    ("m-acl-deluser", "ACL users are not modelled (ACL DELUSER)"),
-    (
-        "m-auth-after-setuser",
-        "ACL users are not modelled: a user created with ACL SETUSER cannot log in",
-    ),
-    (
-        "s4-flags-multi",
-        "CLIENT INFO run by EXEC: the reference has already buffered the reply header \
-         (obl=4), adds the transaction's allocations to tot-mem (170 bytes for one queued \
-         command) and has not yet counted the queued command in tot-cmds; the engine shows \
-         flags, multi, argv-mem and multi-mem as the reference does, not those three",
-    ),
-    (
-        "s4-oom",
-        "maxmemory is not enforced: CONFIG SET maxmemory changes only the value CONFIG GET \
-         shows, and the OOM text is used only when the decoy's overlay is full",
-    ),
-];
+const KNOWN_DIFFERENCES: &[(&str, &str)] = &[(
+    "s4-flags-multi",
+    "CLIENT INFO run by EXEC: the reference has already buffered the reply header \
+     (obl=4), adds the transaction's allocations to tot-mem (170 bytes for one queued \
+     command) and has not yet counted the queued command in tot-cmds; the engine shows \
+     flags, multi, argv-mem and multi-mem as the reference does, not those three",
+)];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn engine_matches_reference_replies() {

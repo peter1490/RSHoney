@@ -23,7 +23,7 @@ pub use tun::TunPacketIo;
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -37,9 +37,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::events::{ClientSyn, ConnId, NetEvent};
-use crate::persona::CloseAction;
-use crate::stack::{Actions, AppEvent, ConnError, Datagram, Stack, TcpState};
-use crate::surface::PortState;
+use crate::persona::{CloseAction, NetPersona};
+use crate::stack::{Actions, AppEvent, ConnError, Datagram, Stack, StackError, TcpState};
+use crate::surface::{HostConfig, PortState, Surface};
 
 /// Receives the stack's telemetry. Called on the driver task: keep it quick (queue, count).
 pub trait NetObserver: Send + Sync + 'static {
@@ -107,6 +107,9 @@ pub enum NetError {
     /// A connection-level error.
     #[error(transparent)]
     Conn(#[from] ConnError),
+    /// A stack-level error (live surface or persona change).
+    #[error(transparent)]
+    Stack(#[from] StackError),
 }
 
 enum Command {
@@ -127,6 +130,24 @@ enum Command {
         local: SocketAddr,
         remote: SocketAddr,
         payload: Bytes,
+    },
+    SetSurface {
+        addr: IpAddr,
+        surface: Surface,
+        reply: oneshot::Sender<Result<(), NetError>>,
+    },
+    SetPersona {
+        addr: IpAddr,
+        persona: Arc<NetPersona>,
+        reply: oneshot::Sender<Result<(), NetError>>,
+    },
+    AddHost {
+        host: Box<HostConfig>,
+        reply: oneshot::Sender<Result<(), NetError>>,
+    },
+    RemoveHost {
+        addr: IpAddr,
+        reply: oneshot::Sender<Result<bool, NetError>>,
     },
     Shutdown,
 }
@@ -213,6 +234,48 @@ impl NetStack {
         })
     }
 
+    /// Replaces the port surface of `addr` while the stack runs. Connections in progress are
+    /// kept; new SYNs and datagrams see the new port states. Listeners are not touched: a port
+    /// newly opened needs [`NetStack::listen`] (unless already listened on), and a listener on
+    /// a port now closed simply receives nothing more.
+    pub async fn set_surface(&self, addr: IpAddr, surface: Surface) -> Result<(), NetError> {
+        self.call(|reply| Command::SetSurface {
+            addr,
+            surface,
+            reply,
+        })
+        .await
+    }
+
+    /// Replaces the persona of `addr` while the stack runs (see [`Stack::set_persona`]):
+    /// connections in progress keep the persona they opened with.
+    pub async fn set_persona(
+        &self,
+        addr: IpAddr,
+        persona: Arc<NetPersona>,
+    ) -> Result<(), NetError> {
+        self.call(|reply| Command::SetPersona {
+            addr,
+            persona,
+            reply,
+        })
+        .await
+    }
+
+    /// Starts serving another decoy address.
+    pub async fn add_host(&self, host: HostConfig) -> Result<(), NetError> {
+        self.call(|reply| Command::AddHost {
+            host: Box::new(host),
+            reply,
+        })
+        .await
+    }
+
+    /// Stops serving `addr`; its connections are dropped. Returns false when it was not served.
+    pub async fn remove_host(&self, addr: IpAddr) -> Result<bool, NetError> {
+        self.call(|reply| Command::RemoveHost { addr, reply }).await
+    }
+
     /// Stops the driver. Open streams report broken pipes afterwards.
     pub async fn shutdown(&self) {
         let _ = self.cmd.send(Command::Shutdown).await;
@@ -234,6 +297,14 @@ struct StreamBuf {
     shutdown_sent: bool,
     dropped: bool,
     error: Option<io::ErrorKind>,
+    /// Reset now (abort handle).
+    abort_requested: bool,
+    /// Reset instead of closing when the stream is dropped.
+    reset_on_drop: bool,
+    /// A Nagle setting to hand to the stack.
+    nodelay: Option<bool>,
+    /// The urgent byte received out of band.
+    oob: Option<u8>,
 }
 
 struct StreamShared {
@@ -296,6 +367,27 @@ impl TcpStream {
     /// The client's SYN, for passive fingerprinting (passive opens only).
     pub fn client_syn(&self) -> Option<&Arc<ClientSyn>> {
         self.client_syn.as_ref()
+    }
+
+    /// A handle that resets this connection through the stack (a real RST to the peer), now
+    /// or when the stream is dropped. It can outlive the stream and be used from any task.
+    pub fn abort_handle(&self) -> AbortHandle {
+        AbortHandle {
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// Turns Nagle's algorithm off (`true`) or back to the persona's setting (`false`), like
+    /// `TCP_NODELAY`.
+    pub fn set_nodelay(&self, nodelay: bool) {
+        self.shared.lock().nodelay = Some(nodelay);
+        self.shared.kick();
+    }
+
+    /// Takes the urgent byte the peer sent, when the persona keeps urgent data out of band
+    /// (like `recv(MSG_OOB)`).
+    pub fn take_urgent(&self) -> Option<u8> {
+        self.shared.lock().oob.take()
     }
 
     /// A [`ConnInfo`] for protocol engines.
@@ -388,6 +480,51 @@ impl Drop for TcpStream {
     fn drop(&mut self) {
         self.shared.lock().dropped = true;
         self.shared.kick();
+    }
+}
+
+/// Resets one connection of the stack: a RST goes to the peer and the stream's reads and
+/// writes fail with `ConnectionReset`. Cheap to clone; does not keep the connection open.
+#[derive(Clone)]
+pub struct AbortHandle {
+    shared: Arc<StreamShared>,
+}
+
+impl std::fmt::Debug for AbortHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AbortHandle")
+            .field("conn", &self.shared.id)
+            .finish()
+    }
+}
+
+impl AbortHandle {
+    /// Connection identifier inside the stack.
+    pub fn id(&self) -> ConnId {
+        self.shared.id
+    }
+
+    /// Resets the connection now. Data not yet sent is discarded.
+    pub fn abort(&self) {
+        self.shared.lock().abort_requested = true;
+        self.shared.kick();
+    }
+
+    /// Resets the connection, instead of closing it gracefully, when the stream is dropped.
+    pub fn reset_on_drop(&self) {
+        let dropped = {
+            let mut b = self.shared.lock();
+            b.reset_on_drop = true;
+            b.dropped
+        };
+        if dropped {
+            self.shared.kick();
+        }
+    }
+
+    /// True once [`AbortHandle::abort`] was called.
+    pub fn is_aborted(&self) -> bool {
+        self.shared.lock().abort_requested
     }
 }
 
@@ -738,6 +875,58 @@ impl<D: PacketIo> Driver<D> {
                     tracing::debug!(error = %e, "UDP send refused");
                 }
             }
+            Command::SetSurface {
+                addr,
+                surface,
+                reply,
+            } => {
+                let r = self
+                    .stack
+                    .set_surface(addr, surface)
+                    .map_err(NetError::from);
+                let _ = reply.send(r);
+            }
+            Command::SetPersona {
+                addr,
+                persona,
+                reply,
+            } => {
+                let r = self
+                    .stack
+                    .set_persona(addr, persona)
+                    .map_err(NetError::from);
+                let _ = reply.send(r);
+            }
+            Command::AddHost { host, reply } => {
+                let r = self.stack.add_host(*host).map_err(NetError::from);
+                let _ = reply.send(r);
+            }
+            Command::RemoveHost { addr, reply } => {
+                let gone: Vec<ConnId> = self
+                    .conns
+                    .iter()
+                    .filter(|(id, _)| {
+                        self.stack
+                            .status(**id)
+                            .is_some_and(|st| st.local.ip() == addr)
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                let removed = self.stack.remove_host(addr);
+                for id in gone {
+                    if let Some(s) = self.conns.remove(&id) {
+                        let mut b = s.lock();
+                        b.error.get_or_insert(io::ErrorKind::ConnectionAborted);
+                        if let Some(w) = b.read_waker.take() {
+                            w.wake();
+                        }
+                        if let Some(w) = b.write_waker.take() {
+                            w.wake();
+                        }
+                    }
+                }
+                let _ = reply.send(Ok(removed));
+            }
             Command::Shutdown => {}
         }
     }
@@ -806,6 +995,28 @@ impl<D: PacketIo> Driver<D> {
         let mut b = shared.lock();
         let mut wake_writer = false;
         let mut wake_reader = false;
+        if b.abort_requested || (b.dropped && b.reset_on_drop) {
+            b.tx.clear();
+            b.error.get_or_insert(io::ErrorKind::ConnectionReset);
+            if let Some(w) = b.read_waker.take() {
+                w.wake();
+            }
+            if let Some(w) = b.write_waker.take() {
+                w.wake();
+            }
+            drop(b);
+            self.conns.remove(&id);
+            self.stack.abort(id);
+            return;
+        }
+        if let Some(on) = b.nodelay.take() {
+            let _ = self.stack.set_nodelay(id, on);
+        }
+        if b.oob.is_none()
+            && let Ok(Some(byte)) = self.stack.recv_urgent(id)
+        {
+            b.oob = Some(byte);
+        }
         while !b.tx.is_empty() {
             match self.stack.send(id, &b.tx) {
                 Ok(n) if n > 0 => {
@@ -834,8 +1045,7 @@ impl<D: PacketIo> Driver<D> {
             let reset = unread
                 && self
                     .stack
-                    .status(id)
-                    .and_then(|st| self.stack.persona(st.local.ip()))
+                    .conn_persona(id)
                     .is_some_and(|p| p.tcp.connection.close_with_unread_data == CloseAction::Reset);
             if reset {
                 self.stack.abort(id);

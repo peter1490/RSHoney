@@ -194,6 +194,22 @@ pub struct Window {
     pub to: Option<Timestamp>,
 }
 
+/// Query of `assistExploitActivity`: the time window and, optionally, the product.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExploitWindow {
+    /// From (inclusive, RFC 3339).
+    #[serde(default)]
+    pub from: Option<Timestamp>,
+    /// To (exclusive, RFC 3339).
+    #[serde(default)]
+    pub to: Option<Timestamp>,
+    /// Only sessions on decoys of this product (the profile name, `fortios`…; 1–128
+    /// characters of letters, digits, `-`, `_`, `.`).
+    #[serde(default)]
+    pub product: Option<String>,
+}
+
 /// The schema of a vulnerability identifier in a path (the handler checks the same rule).
 pub struct VulnId;
 
@@ -248,8 +264,9 @@ pub fn register(r: &mut Registrar) {
             .summary("Exploit activity for a vulnerability")
             .describe(RANGE_NOTE)
             .path_param::<VulnId>("vuln", "Vulnerability identifier (`CVE-2024-3400`…), 1–64 characters.")
-            .query::<Window>()
+            .query::<ExploitWindow>()
             .error(ErrorCode::InvalidTimeRange)
+            .error(ErrorCode::InvalidParameter)
             .ok::<ExploitReport>(200, "Aggregated activity and recent sessions.")
             .no_not_found()
             .audit_read(),
@@ -523,7 +540,7 @@ fn vuln_ok(v: &str) -> bool {
 async fn exploit(
     ctx: Ctx,
     ApiPath(vuln): ApiPath<String>,
-    ApiQuery(w): ApiQuery<Window>,
+    ApiQuery(q): ApiQuery<ExploitWindow>,
 ) -> Result<Json<ExploitReport>, ApiError> {
     if !vuln_ok(&vuln) {
         return Err(ApiError::invalid_param(
@@ -532,9 +549,43 @@ async fn exploit(
             "1–64 characters: letters, digits, `-`, `_`, `.`, `:`",
         ));
     }
+    let product = match q.product.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(p)
+            if p.len() <= 128
+                && p
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) =>
+        {
+            Some(p.to_ascii_lowercase())
+        }
+        Some(_) => {
+            return Err(ApiError::invalid_param(
+                Location::Query,
+                "product",
+                "1–128 characters: letters, digits, `-`, `_`, `.`",
+            ));
+        }
+    };
+    let w = Window {
+        from: q.from,
+        to: q.to,
+    };
     let filter = Filter::and_opt(
         term("vuln", Predicate::Equals(vuln.to_lowercase())),
         window_filter(w, ctx.now())?,
+    );
+    let filter = Filter::and_opt(
+        filter,
+        product.and_then(|p| {
+            term(
+                "profile",
+                Predicate::Glob(crate::list::filter::Glob {
+                    pattern: format!("{p}@*"),
+                    anchored: true,
+                }),
+            )
+        }),
     );
     let activity = activity(ctx.port::<dyn SessionStore>()?.as_ref(), filter).await?;
     audit_report(&ctx, "exploit", &vuln, &w).await?;

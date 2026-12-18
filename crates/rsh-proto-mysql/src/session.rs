@@ -12,12 +12,16 @@ use rsh_base::{AuthDecision, BoxedIo, CapturedCredential, CapturedSecret, ConnIn
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
-use crate::auth::{caching_sha2_response, ct_eq, native_crackable, native_response, rsa_password};
+use crate::auth::{
+    ED25519_NONCE_LEN, ED25519_SIGNATURE_LEN, caching_sha2_response, ct_eq, ed25519_verify,
+    native_crackable, native_response, rsa_password,
+};
 use crate::classify::{Classification, truncate_str};
 use crate::codec::{
     BinParam, ChangeUser, ClientHello, CodecError, ColumnDef, Command, HandshakeResponse,
-    MAX_PACKET_PAYLOAD, caps, column_flags, enc, parse_client_hello_with, parse_command,
-    parse_execute, put_lenenc, put_lenenc_bytes, status, text_to_binary,
+    MAX_PACKET_PAYLOAD, bulk_flags, caps, column_flags, enc, ext_caps, parse_bulk_execute,
+    parse_client_hello_with, parse_command, parse_execute, put_lenenc, put_lenenc_bytes, status,
+    text_to_binary,
 };
 use crate::events::{
     AnomalyKind, Attribute, EndReason, FileRequestKind, MyEvent, MyEventKind, PasswordPath,
@@ -26,9 +30,9 @@ use crate::events::{
 use crate::handler::{Admission, MyHandler};
 use crate::io::PrefixedIo;
 use crate::persona::{
-    AccountMatch, AdmissionPoint, ChangeUserAuth, ConnType, EarlyData, FastAuth, Field, Item,
-    LimitAction, MalformedScramble, MyPersona, OutOfOrderSeq, Plugin, PrepareMiss, SetOptionReply,
-    SwitchScramble, TlsResponseCaps,
+    AccountMatch, AdmissionPoint, BulkInsertId, ChangeUserAuth, CommandReply, ConnType, EarlyData,
+    FactorAnswer, FastAuth, Field, Item, LimitAction, MalformedScramble, MyPersona, OutOfOrderSeq,
+    Plugin, PrepareMiss, SetOptionReply, SwitchScramble, TlsResponseCaps, UnitValue,
 };
 use crate::responder::{
     Answer, Cell, Effect, ErrorOut, PreparedInfo, QueryPath, QueryRequest, SessionState, Statement,
@@ -56,6 +60,8 @@ const AUTH_SWITCH: u8 = 0xfe;
 /// Public-key request bytes per plugin (protocol constants).
 const CACHING_SHA2_KEY_REQUEST: u8 = 0x02;
 const SHA256_KEY_REQUEST: u8 = 0x01;
+/// MariaDB `COM_STMT_BULK_EXECUTE` (protocol constant).
+const COM_STMT_BULK_EXECUTE: u8 = 0xfa;
 /// First byte of a TLS handshake record (RFC 8446 content type 22).
 const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 
@@ -81,6 +87,16 @@ struct Prepared {
     params: usize,
     types: Option<Vec<(u8, bool)>>,
     long_data: BTreeMap<u16, LongData>,
+    /// Rows of the open cursor, encoded.
+    cursor: Option<Cursor>,
+    /// Result columns the client last received for this statement (MariaDB metadata
+    /// caching).
+    meta_sent: Option<Vec<ColumnDef>>,
+}
+
+struct Cursor {
+    rows: std::collections::VecDeque<Vec<u8>>,
+    bytes: usize,
 }
 
 /// Which deadline a wait is bounded by.
@@ -112,6 +128,8 @@ pub(crate) struct Session {
     seq: u8,
     cseq: u8,
     compressed: bool,
+    /// The compressed protocol carries zstd frames (else zlib).
+    zstd: bool,
     conn: ConnInfo,
     persona: Arc<MyPersona>,
     handler: Arc<dyn MyHandler>,
@@ -150,6 +168,12 @@ pub(crate) struct Session {
     /// The statement being answered names tables (with autocommit off it opens a
     /// transaction).
     touches_tables: bool,
+    /// MariaDB extended capabilities in effect (client ∧ acted upon).
+    ext_caps: u32,
+    /// Last statement prepared, unless a prepare failed since (MariaDB statement id -1).
+    last_prepared: Option<u32>,
+    /// Prepared statement whose execution is being answered (metadata caching).
+    current_stmt: Option<u32>,
 }
 
 fn lossy(b: &[u8]) -> String {
@@ -174,6 +198,20 @@ fn trim_ascii(b: &[u8]) -> &[u8] {
         .rposition(|c| !c.is_ascii_whitespace())
         .map_or(start, |e| e + 1);
     b.get(start..end.max(start)).unwrap_or_default()
+}
+
+/// Inflates one zstd frame that must give exactly `ulen` bytes. The window the frame may ask
+/// for is bounded by its declared length, so a hostile header cannot make it allocate more.
+fn zstd_inflate(body: &[u8], ulen: usize) -> Option<Vec<u8>> {
+    let mut d = ruzstd::decoding::FrameDecoder::new();
+    let window = u64::try_from(ulen)
+        .ok()?
+        .checked_next_power_of_two()?
+        .max(1 << 20);
+    d.set_max_window_size(window);
+    let mut out = Vec::with_capacity(ulen);
+    d.decode_all_to_vec(body, &mut out).ok()?;
+    (out.len() == ulen).then_some(out)
 }
 
 fn u24(b: &[u8]) -> usize {
@@ -258,6 +296,7 @@ impl Session {
             seq: 0,
             cseq: 0,
             compressed: false,
+            zstd: false,
             conn,
             persona,
             handler,
@@ -290,6 +329,9 @@ impl Session {
             diag: 0,
             pending_end: None,
             touches_tables: true,
+            ext_caps: 0,
+            last_prepared: None,
+            current_stmt: None,
         }
     }
 
@@ -367,7 +409,16 @@ impl Session {
         for chunk in data.chunks(MAX_PACKET_PAYLOAD) {
             let mut body = chunk.to_vec();
             let mut ulen = 0usize;
-            if chunk.len() >= min {
+            if chunk.len() >= min && self.zstd {
+                let c = ruzstd::encoding::compress_to_vec(
+                    chunk,
+                    ruzstd::encoding::CompressionLevel::Fastest,
+                );
+                if c.len() <= MAX_PACKET_PAYLOAD {
+                    body = c;
+                    ulen = chunk.len();
+                }
+            } else if chunk.len() >= min {
                 let mut e = flate2::write::ZlibEncoder::new(Vec::new(), level);
                 if e.write_all(chunk).is_ok()
                     && let Ok(c) = e.finish()
@@ -564,18 +615,23 @@ impl Session {
                 self.plain.extend_from_slice(body);
                 continue;
             }
-            let mut d = flate2::Decompress::new(true);
-            let mut outb = vec![0u8; ulen];
-            let ok = matches!(
-                d.decompress(body, &mut outb, flate2::FlushDecompress::Finish),
-                Ok(flate2::Status::StreamEnd)
-            ) && d.total_out() as usize == ulen;
-            if !ok {
+            let inflated = if self.zstd {
+                zstd_inflate(body, ulen)
+            } else {
+                let mut d = flate2::Decompress::new(true);
+                let mut outb = vec![0u8; ulen];
+                let ok = matches!(
+                    d.decompress(body, &mut outb, flate2::FlushDecompress::Finish),
+                    Ok(flate2::Status::StreamEnd)
+                ) && d.total_out() as usize == ulen;
+                ok.then_some(outb)
+            };
+            let Some(outb) = inflated else {
                 self.anomaly(AnomalyKind::BadCompressedFrame);
                 return Err(self
                     .fatal_key(&["malformed_packet", "handshake_error"])
                     .await);
-            }
+            };
             self.plain.extend_from_slice(&outb);
         }
         Ok(())
@@ -870,6 +926,53 @@ impl Session {
         }
     }
 
+    /// The `metadata_follows` byte when `optional_resultset_metadata` was negotiated: 0 when
+    /// the persona's variable leaves the definitions out, else 1.
+    fn metadata_follows(&self) -> Option<u8> {
+        if self.caps & caps::OPTIONAL_RESULTSET_METADATA == 0 {
+            return None;
+        }
+        let spec = self.persona.session.optional_metadata.as_ref()?;
+        let none = self
+            .state
+            .variable(&spec.variable)
+            .is_some_and(|v| spec.none.iter().any(|n| n.eq_ignore_ascii_case(v.trim())));
+        Some(u8::from(!none))
+    }
+
+    /// MariaDB metadata caching (`cache_metadata` negotiated): the `metadata follows` byte
+    /// for a result with `cols`, and whether the EOF is sent when they are left out. A
+    /// binary result of the statement being executed leaves out columns equal to the ones
+    /// the client last received for it, when the persona says so; columns that are sent
+    /// become the statement's cached ones.
+    fn cache_metadata_byte(&mut self, cols: &[ColumnDef], binary: bool) -> (Option<u8>, bool) {
+        if self.ext_caps & ext_caps::CACHE_METADATA == 0 {
+            return (None, true);
+        }
+        let Some(spec) = self.persona.mariadb.cache_metadata.clone() else {
+            return (None, true);
+        };
+        let stmt = self.current_stmt.filter(|_| binary);
+        let pre = stmt.and_then(|id| self.prepared.get_mut(&id));
+        let Some(pre) = pre else {
+            return (Some(1), spec.eof_without_metadata);
+        };
+        if spec.skip_unchanged && pre.meta_sent.as_deref() == Some(cols) {
+            return (Some(0), spec.eof_without_metadata);
+        }
+        pre.meta_sent = Some(cols.to_vec());
+        (Some(1), spec.eof_without_metadata)
+    }
+
+    /// Whether the EOF after left-out definitions is still sent.
+    fn eof_without_metadata(&self) -> bool {
+        self.persona
+            .session
+            .optional_metadata
+            .as_ref()
+            .is_none_or(|m| m.eof_without_metadata)
+    }
+
     /// Separator after column definitions when EOF is not deprecated.
     fn put_meta_end(&mut self, extra: u16) {
         if self.caps & caps::DEPRECATE_EOF == 0 {
@@ -1148,6 +1251,7 @@ impl Session {
         self.client_caps = h.caps;
         self.hello_seen = true;
         self.caps = h.caps & self.server_caps & !persona.advertised_only();
+        self.ext_caps = h.ext_caps & persona.acted_ext_caps();
         self.set_attrs(&h.attrs);
         self.state.user = cut(&h.user, MAX_IDENTIFIER);
         self.state.database = h
@@ -1197,6 +1301,9 @@ impl Session {
         let Some(principal) = self.authenticate(client_plugin, h.auth, false).await? else {
             return Err(EndReason::AuthFailed);
         };
+        if !self.further_factors().await? {
+            return Err(EndReason::AuthFailed);
+        }
         if let Some(db) = self.state.database.clone()
             && let Some(key) = self.database_refusal(&db)
         {
@@ -1216,6 +1323,10 @@ impl Session {
         self.logged_in = true;
         if self.caps & caps::COMPRESS != 0 {
             self.compressed = true;
+            self.rbuf = self.plain.split();
+        } else if self.caps & caps::ZSTD_COMPRESSION_ALGORITHM != 0 && persona.compression.zstd {
+            self.compressed = true;
+            self.zstd = true;
             self.rbuf = self.plain.split();
         }
         self.emit(MyEventKind::LoginComplete {
@@ -1298,9 +1409,14 @@ impl Session {
                 x.length =
                     u32::try_from(chars.saturating_mul(u64::from(cur.1))).unwrap_or(u32::MAX);
             }
-            return enc::column(&x, None);
+            return enc::column_ext(&x, None, self.extended_metadata());
         }
-        enc::column(c, None)
+        enc::column_ext(c, None, self.extended_metadata())
+    }
+
+    /// Column definitions carry MariaDB extended metadata.
+    fn extended_metadata(&self) -> bool {
+        self.ext_caps & ext_caps::EXTENDED_METADATA != 0
     }
 
     /// Variables, autocommit and transaction back to the persona's initial state.
@@ -1321,6 +1437,7 @@ impl Session {
         self.state.variables = m.clone();
         self.initial_vars = m;
         self.state.user_variables.clear();
+        self.state.user_variable_kinds.clear();
         self.state.autocommit = persona.session.autocommit;
         self.state.in_transaction = false;
         self.track = Track::default();
@@ -1390,13 +1507,17 @@ impl Session {
         data: &[u8],
     ) -> (CapturedCredential, Option<bool>) {
         let known = self.known_password();
-        let (expected, crackable) = match plugin {
+        let (verified, crackable) = match plugin {
             Plugin::Native => (
-                known.map(|pw| native_response(pw.as_bytes(), scramble)),
+                known.map(|pw| ct_eq(&native_response(pw.as_bytes(), scramble), data)),
                 native_crackable(scramble, data),
             ),
+            Plugin::Ed25519 => (
+                known.map(|pw| ed25519_verify(pw.as_bytes(), scramble, data)),
+                None,
+            ),
             _ => (
-                known.map(|pw| caching_sha2_response(pw.as_bytes(), scramble)),
+                known.map(|pw| ct_eq(&caching_sha2_response(pw.as_bytes(), scramble), data)),
                 None,
             ),
         };
@@ -1409,7 +1530,7 @@ impl Session {
                 crackable,
             },
         );
-        (cred, expected.map(|e| ct_eq(&e, data)))
+        (cred, verified)
     }
 
     /// Records what the client sent for a plugin other than the selected one.
@@ -1419,10 +1540,15 @@ impl Session {
             Some("caching_sha2_password") => Plugin::CachingSha2,
             Some("sha256_password") => Plugin::Sha256,
             Some("mysql_clear_password") => Plugin::Clear,
+            Some("client_ed25519") => Plugin::Ed25519,
             _ => Plugin::Native,
         };
         let tls = self.conn.tls.is_some();
         let (cred, verified, path) = match plugin {
+            Plugin::Ed25519 if data.len() == ED25519_SIGNATURE_LEN => {
+                let (c, v) = self.scramble_capture(plugin, &scramble, data);
+                (c, v, None)
+            }
             Plugin::Native if data.len() == 20 => {
                 let (c, v) = self.scramble_capture(plugin, &scramble, data);
                 (c, v, None)
@@ -1498,7 +1624,11 @@ impl Session {
             switch_scramble
         };
         let can_switch = self.client_caps & caps::PLUGIN_AUTH != 0;
-        let mismatch = force_switch || client_plugin.as_deref() != Some(plugin.name());
+        // The ed25519 plugin writes its nonce first, which is always an authentication
+        // switch after the greeting (MariaDB sql_acl.cc, server_mpvio_write_packet).
+        let mismatch = force_switch
+            || plugin == Plugin::Ed25519
+            || client_plugin.as_deref() != Some(plugin.name());
         self.emit(MyEventKind::AuthPlugin {
             plugin,
             rule: idx,
@@ -1522,9 +1652,14 @@ impl Session {
             }
         }
         let (data, scramble) = if mismatch {
-            let scr = match switch_scramble {
-                SwitchScramble::Same => self.scramble.clone(),
-                SwitchScramble::New => {
+            let scr = match (plugin, switch_scramble) {
+                (Plugin::Ed25519, _) => {
+                    let mut n = vec![0u8; ED25519_NONCE_LEN];
+                    self.env.fill_random(&mut n);
+                    n
+                }
+                (_, SwitchScramble::Same) => self.scramble.clone(),
+                (_, SwitchScramble::New) => {
                     let s = self.new_scramble();
                     self.scramble = s.clone();
                     s
@@ -1533,9 +1668,14 @@ impl Session {
             let mut p = vec![AUTH_SWITCH];
             p.extend_from_slice(plugin.name().as_bytes());
             p.push(0);
-            if plugin != Plugin::Clear {
-                p.extend_from_slice(&scr);
-                p.push(0);
+            match plugin {
+                Plugin::Clear => {}
+                // The plugin's data as written: the nonce, without a terminator.
+                Plugin::Ed25519 => p.extend_from_slice(&scr),
+                _ => {
+                    p.extend_from_slice(&scr);
+                    p.push(0);
+                }
             }
             self.put(&p);
             self.flush().await?;
@@ -1543,8 +1683,10 @@ impl Session {
         } else {
             (data, self.scramble.clone())
         };
-        let using_password = !data.is_empty() && data != [0];
+        // The ed25519 plugin always reports a password as used (`PASSWORD_USED_YES`).
+        let using_password = plugin == Plugin::Ed25519 || (!data.is_empty() && data != [0]);
         let outcome = match plugin {
+            Plugin::Ed25519 => self.auth_ed25519(&scramble, data).await,
             Plugin::Native => self.auth_native(&scramble, data).await,
             Plugin::CachingSha2 => self.auth_caching_sha2(&scramble, data).await?,
             Plugin::Sha256 => self.auth_sha256(&scramble, data).await?,
@@ -1555,6 +1697,66 @@ impl Session {
             Some(p) => Ok(Some(p)),
             None => self.auth_fail(&fail_key, using_password).await,
         }
+    }
+
+    /// Multi-factor authentication: each further factor of the persona that applies to the
+    /// user, when the client negotiated it. Returns whether every factor passed.
+    async fn further_factors(&mut self) -> Flow<bool> {
+        if self.caps & caps::MULTI_FACTOR_AUTHENTICATION == 0 {
+            return Ok(true);
+        }
+        let persona = self.persona.clone();
+        let user = self.state.user.clone();
+        for f in persona.auth.factors.iter().filter(|f| {
+            f.users
+                .as_ref()
+                .is_none_or(|u| u.iter().any(|x| x == &user))
+        }) {
+            let mut p = vec![0x02];
+            p.extend_from_slice(f.plugin.as_bytes());
+            p.push(0);
+            p.extend_from_slice(&hex::decode(&f.data_hex).unwrap_or_default());
+            self.put(&p);
+            self.flush().await?;
+            let data = self.read_auth().await?;
+            let mechanism = format!("mysql_factor:{}", f.plugin);
+            let path = if self.conn.tls.is_some() {
+                PasswordPath::Tls
+            } else {
+                PasswordPath::Plain
+            };
+            let decision = match f.answer {
+                FactorAnswer::Password => {
+                    let pw = until_nul(&data);
+                    let cred = self.credential(&mechanism, secret_of(pw));
+                    let d = self.decide(&cred).await;
+                    self.record_credential(cred, d.clone(), None, Some(path));
+                    d
+                }
+                FactorAnswer::Token | FactorAnswer::Refuse => {
+                    let cred = self.credential(
+                        &mechanism,
+                        CapturedSecret::PlaintextBytes {
+                            password: self.truncate(&data),
+                        },
+                    );
+                    let d = if f.answer == FactorAnswer::Token {
+                        AuthDecision::Accept {
+                            principal: user.clone(),
+                        }
+                    } else {
+                        AuthDecision::Reject
+                    };
+                    self.record_credential(cred, d.clone(), None, None);
+                    d
+                }
+            };
+            if matches!(decision, AuthDecision::Reject) {
+                self.auth_fail(&f.error, true).await?;
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn auth_fail(&mut self, key: &str, using_password: bool) -> Flow<Option<String>> {
@@ -1590,6 +1792,35 @@ impl Session {
             });
         }
         let (cred, verified) = self.scramble_capture(Plugin::Native, scramble, &data);
+        let mut decision = self.decide(&cred).await;
+        if verified != Some(true) {
+            decision = AuthDecision::Reject;
+        }
+        self.record_credential(cred, decision.clone(), verified, None);
+        match decision {
+            AuthDecision::Accept { principal } => Some(principal),
+            AuthDecision::Reject => None,
+        }
+    }
+
+    /// `client_ed25519`: the 64-byte signature of the nonce, verified against the honey
+    /// password when one is known. Any other length is refused (the plugin's handshake
+    /// error).
+    async fn auth_ed25519(&mut self, nonce: &[u8], data: Vec<u8>) -> Option<String> {
+        if data.len() != ED25519_SIGNATURE_LEN {
+            self.anomaly(AnomalyKind::MalformedAuthResponse {
+                plugin: Plugin::Ed25519,
+            });
+            let cred = self.credential(
+                Plugin::Ed25519.name(),
+                CapturedSecret::PlaintextBytes {
+                    password: self.truncate(&data),
+                },
+            );
+            self.record_credential(cred, AuthDecision::Reject, None, None);
+            return None;
+        }
+        let (cred, verified) = self.scramble_capture(Plugin::Ed25519, nonce, &data);
         let mut decision = self.decide(&cred).await;
         if verified != Some(true) {
             decision = AuthDecision::Reject;
@@ -1793,6 +2024,10 @@ impl Session {
                 });
                 key.map(|k| (code, k))
             });
+            if let Some(code) = p.first().copied() {
+                self.replication_capture(code, p.get(1..).unwrap_or_default())
+                    .await;
+            }
             if let Some((code, key)) = refused {
                 let name = match parse_command(&p, self.caps, persona.limits.max_params) {
                     Ok(c) => c.name(),
@@ -1854,6 +2089,38 @@ impl Session {
             if let Some(k) = self.pending_end.take() {
                 return Ok(EndReason::FatalError { error: k });
             }
+        }
+    }
+
+    /// Reports a replication command (anomaly, and the registration password as a
+    /// credential), whatever the persona answers.
+    async fn replication_capture(&mut self, code: u8, body: &[u8]) {
+        let Some(c) = crate::codec::parse_replication(code, body) else {
+            return;
+        };
+        let text = |s: &Self, b: &Option<Vec<u8>>| b.as_ref().map(|b| s.truncate_text(&lossy(b)));
+        let kind = AnomalyKind::ReplicationCommand {
+            command: c.command.to_owned(),
+            server_id: c.server_id,
+            flags: c.flags,
+            file: text(self, &c.file),
+            position: c.position,
+            gtid_bytes: c.gtid_bytes,
+            host: text(self, &c.host),
+            user: text(self, &c.user),
+            port: c.port,
+        };
+        self.anomaly(kind);
+        if let Some(pw) = c.password.filter(|p| !p.is_empty()) {
+            let mut cred = self.credential("mysql_register_replica", secret_of(pw));
+            cred.username = text(self, &c.user);
+            let decision = self.decide(&cred).await;
+            let path = if self.conn.tls.is_some() {
+                PasswordPath::Tls
+            } else {
+                PasswordPath::Plain
+            };
+            self.record_credential(cred, decision, None, Some(path));
         }
     }
 
@@ -1934,7 +2201,8 @@ impl Session {
             }
             Command::StmtReset(id) => {
                 self.command_event(&cmd, body);
-                if self.prepared.contains_key(&id) {
+                if let Some(p) = self.prepared.get_mut(&id) {
+                    p.cursor = None;
                     self.finish_long_data(id, false).await;
                     self.put_ok();
                 } else {
@@ -1960,12 +2228,14 @@ impl Session {
                     }
                 }
             }
-            Command::StmtFetch { stmt, .. } => {
+            Command::StmtFetch { stmt, rows } => {
                 self.command_event(&cmd, body);
-                if self.prepared.contains_key(&stmt) {
-                    self.put_error("cursor_unsupported", &[("name", stmt.to_string())]);
-                } else {
-                    self.unknown_statement(stmt, "mysql_stmt_fetch");
+                match self.prepared.get(&stmt).map(|p| p.cursor.is_some()) {
+                    Some(true) => self.fetch(stmt, rows),
+                    Some(false) => {
+                        self.put_error("cursor_unsupported", &[("name", stmt.to_string())]);
+                    }
+                    None => self.unknown_statement(stmt, "mysql_stmt_fetch"),
                 }
             }
             Command::ResetConnection => {
@@ -1973,8 +2243,47 @@ impl Session {
                 self.reset_session().await;
                 self.put_ok();
             }
+            Command::Other {
+                code: COM_STMT_BULK_EXECUTE,
+                body: ref bulk,
+            } if self.ext_caps & ext_caps::STMT_BULK_OPERATIONS != 0 => {
+                self.diag = 0;
+                self.emit(MyEventKind::Command {
+                    command: "stmt_bulk_execute".into(),
+                    raw: self.truncate(body),
+                });
+                self.bulk_execute(bulk).await?;
+            }
             Command::Other { code, .. } => {
                 self.command_event(&cmd, body);
+                let reply = self
+                    .persona
+                    .protocol
+                    .replication
+                    .as_ref()
+                    .map(|r| match code {
+                        0x15 => r.register.clone(),
+                        0x12 | 0x1e => r.dump.clone(),
+                        _ => CommandReply::Unknown,
+                    });
+                match reply {
+                    Some(CommandReply::Ok) => {
+                        self.put_ok();
+                        return Ok(None);
+                    }
+                    Some(CommandReply::Eof) => {
+                        self.put_eof(0, 0);
+                        return Ok(None);
+                    }
+                    Some(CommandReply::Error(key)) => {
+                        if self.put_error(&key, &[("command", cmd.name())]) {
+                            self.flush().await?;
+                            return Ok(Some(EndReason::FatalError { error: key }));
+                        }
+                        return Ok(None);
+                    }
+                    Some(CommandReply::Unknown) | None => {}
+                }
                 self.anomaly(AnomalyKind::UnknownCommand { code });
                 if self.put_error("unknown_command", &[("command", code.to_string())]) {
                     self.flush().await?;
@@ -1994,6 +2303,7 @@ impl Session {
         }
         self.prepared.clear();
         self.state.prepared.clear();
+        self.last_prepared = None;
         self.init_session();
         self.diag = 0;
         self.state.multi_statements = self.caps & caps::MULTI_STATEMENTS != 0;
@@ -2366,7 +2676,43 @@ impl Session {
     }
 
     /// Sends one result. Returns whether it was an error.
-    fn send_result(&mut self, mut r: StatementResult, more: bool, binary: bool) -> bool {
+    fn send_result(&mut self, r: StatementResult, more: bool, binary: bool) -> bool {
+        self.send_result_to(r, more, binary, None)
+    }
+
+    /// Whether a cursor holding `bytes` more fits the persona's limits; raises the anomaly
+    /// when it does not.
+    fn cursor_room(&mut self, bytes: usize) -> bool {
+        let Some(spec) = self.persona.session.cursors.as_ref() else {
+            return false;
+        };
+        let (max_open, max_bytes) = (spec.max_open, spec.max_bytes);
+        let open = self
+            .prepared
+            .values()
+            .filter(|p| p.cursor.is_some())
+            .count();
+        let held: usize = self
+            .prepared
+            .values()
+            .filter_map(|p| p.cursor.as_ref().map(|c| c.bytes))
+            .fold(0usize, usize::saturating_add);
+        if open < max_open && held.saturating_add(bytes) <= max_bytes {
+            return true;
+        }
+        self.anomaly(AnomalyKind::CursorLimit { open, bytes: held });
+        false
+    }
+
+    /// Sends one result; with `cursor`, the rows stay in that statement's cursor when the
+    /// limits allow. Returns whether it was an error.
+    fn send_result_to(
+        &mut self,
+        mut r: StatementResult,
+        more: bool,
+        binary: bool,
+        cursor: Option<u32>,
+    ) -> bool {
         if let Some(e) = &r.error {
             self.put_error_out(e);
             // For an error, `warnings` is the number of conditions it leaves (default one).
@@ -2417,14 +2763,46 @@ impl Session {
                 };
                 let mut cnt = Vec::new();
                 put_lenenc(&mut cnt, cols.len() as u64);
+                let (meta, eof_if_skipped) = match self.metadata_follows() {
+                    Some(m) => (Some(m), self.eof_without_metadata()),
+                    None => self.cache_metadata_byte(cols, binary),
+                };
+                if let Some(m) = meta {
+                    cnt.push(m);
+                }
                 self.put(&cnt);
-                for c in cols {
-                    let p = self.column_bytes(c);
-                    self.put(&p);
+                if meta != Some(0) {
+                    for c in cols {
+                        let p = self.column_bytes(c);
+                        self.put(&p);
+                    }
+                }
+                let bytes = rows
+                    .iter()
+                    .map(Vec::len)
+                    .fold(0usize, usize::saturating_add);
+                if let Some(id) = cursor
+                    && self.prepared.contains_key(&id)
+                    && self.cursor_room(bytes)
+                {
+                    // The column definitions end with the EOF (or its OK form) that says
+                    // a cursor is open; the rows wait for COM_STMT_FETCH.
+                    let track = self.take_track();
+                    self.put_end(r.warnings, extra | status::CURSOR_EXISTS, track);
+                    if let Some(p) = self.prepared.get_mut(&id) {
+                        p.cursor = Some(Cursor {
+                            rows: rows.into(),
+                            bytes,
+                        });
+                    }
+                    self.diag = r.warnings;
+                    return false;
                 }
                 // The metadata EOF already carries MORE_RESULTS_EXISTS (captured-mysql-8.4.13,
                 // classic-eof-erp).
-                self.put_meta_end(extra);
+                if meta != Some(0) || eof_if_skipped {
+                    self.put_meta_end(extra);
+                }
                 for row in rows {
                     self.put(&row);
                 }
@@ -2557,11 +2935,19 @@ impl Session {
                 Effect::SetUserVariable { name, value } => {
                     let key = name.to_ascii_lowercase();
                     let full = self.state.user_variables.len() >= persona.limits.max_params;
+                    // The kind, if the responder knows it, follows as its own effect.
+                    self.state.user_variable_kinds.remove(&key);
                     if !full || self.state.user_variables.contains_key(&key) {
                         let v = self.truncate_text(value);
                         self.state.user_variables.insert(key, v);
                     }
                     changed = true;
+                }
+                Effect::UserVariableKind { name, kind } => {
+                    let key = name.to_ascii_lowercase();
+                    if self.state.user_variables.contains_key(&key) {
+                        self.state.user_variable_kinds.insert(key, *kind);
+                    }
                 }
                 Effect::Begin => self.state.in_transaction = true,
                 Effect::Commit | Effect::Rollback => self.state.in_transaction = false,
@@ -2634,6 +3020,8 @@ impl Session {
     async fn prepare(&mut self, text: &[u8]) -> Flow {
         let persona = self.persona.clone();
         let path = QueryPath::Prepare;
+        // Any outcome but success leaves statement id -1 unknown (MariaDB pipelining).
+        self.last_prepared = None;
         if self.prepared.len() >= persona.limits.max_prepared {
             self.anomaly(AnomalyKind::TooManyPrepared);
             self.put_error(
@@ -2715,29 +3103,42 @@ impl Session {
         let id = self.next_stmt;
         self.next_stmt = self.next_stmt.wrapping_add(1).max(1);
         let ncols = columns.as_ref().map_or(0, Vec::len);
-        let p = enc::prepare_ok(
-            id,
+        let (nc, np) = (
             u16::try_from(ncols).unwrap_or(u16::MAX),
             u16::try_from(params).unwrap_or(u16::MAX),
-            0,
         );
+        let meta = self.metadata_follows();
+        let p = match meta {
+            Some(m) => enc::prepare_ok_metadata(id, nc, np, 0, m),
+            None => enc::prepare_ok(id, nc, np, 0),
+        };
         self.put(&p);
+        let defs = meta != Some(0);
+        let ends = defs || self.eof_without_metadata();
         if params > 0 {
-            let def = persona.session.param_column.to_def();
-            let col = self.column_bytes(&def);
-            for _ in 0..params {
-                self.put(&col);
+            if defs {
+                let def = persona.session.param_column.to_def();
+                let col = self.column_bytes(&def);
+                for _ in 0..params {
+                    self.put(&col);
+                }
             }
-            self.put_meta_end(0);
+            if ends {
+                self.put_meta_end(0);
+            }
         }
         if let Some(cols) = &columns
             && !cols.is_empty()
         {
-            for col in cols {
-                let p = self.column_bytes(col);
-                self.put(&p);
+            if defs {
+                for col in cols {
+                    let p = self.column_bytes(col);
+                    self.put(&p);
+                }
             }
-            self.put_meta_end(0);
+            if ends {
+                self.put_meta_end(0);
+            }
         }
         self.state.prepared.insert(
             id,
@@ -2762,6 +3163,7 @@ impl Session {
                 error: false,
             },
         );
+        let meta_sent = columns.filter(|c| !c.is_empty() && defs);
         self.prepared.insert(
             id,
             Prepared {
@@ -2769,8 +3171,11 @@ impl Session {
                 params,
                 types: None,
                 long_data: BTreeMap::new(),
+                cursor: None,
+                meta_sent,
             },
         );
+        self.last_prepared = Some(id);
         Ok(())
     }
 
@@ -2843,9 +3248,55 @@ impl Session {
         }
     }
 
+    /// `COM_STMT_FETCH` on an open cursor: up to `n` rows, then the end packet. Reading past
+    /// the last row closes the cursor and says so (`LAST_ROW_SENT`); a fetch that ends
+    /// exactly on the last row does not yet.
+    fn fetch(&mut self, stmt: u32, n: u32) {
+        let want = usize::try_from(n).unwrap_or(usize::MAX);
+        let Some(p) = self.prepared.get_mut(&stmt) else {
+            return;
+        };
+        let Some(c) = p.cursor.as_mut() else {
+            return;
+        };
+        let take = want.min(c.rows.len());
+        let rows: Vec<Vec<u8>> = c.rows.drain(..take).collect();
+        let sent = rows
+            .iter()
+            .map(Vec::len)
+            .fold(0usize, usize::saturating_add);
+        c.bytes = c.bytes.saturating_sub(sent);
+        let last = take < want;
+        if last {
+            p.cursor = None;
+        }
+        for row in rows {
+            self.put(&row);
+        }
+        let mut extra = status::CURSOR_EXISTS;
+        if last {
+            extra |= status::LAST_ROW_SENT;
+        }
+        self.put_end(0, extra, None);
+    }
+
+    /// A statement id as the client gave it: `0xFFFFFFFF` names the last statement prepared
+    /// when the persona enables MariaDB pipelining.
+    fn resolve_stmt(&self, stmt: u32) -> u32 {
+        if stmt == u32::MAX && self.persona.mariadb.last_statement_id {
+            return self.last_prepared.unwrap_or(stmt);
+        }
+        stmt
+    }
+
     async fn execute(&mut self, stmt: u32, body: &[u8]) -> Flow {
         let persona = self.persona.clone();
         let path = QueryPath::Execute;
+        let stmt = self.resolve_stmt(stmt);
+        // A new execution closes the statement's cursor.
+        if let Some(p) = self.prepared.get_mut(&stmt) {
+            p.cursor = None;
+        }
         let Some(pre) = self.prepared.get(&stmt) else {
             self.unknown_statement(stmt, "mysql_stmt_execute");
             return Ok(());
@@ -2929,12 +3380,22 @@ impl Session {
             Answer::Results(rs) => {
                 let source = rs.first().map(|r| r.source.clone()).unwrap_or_default();
                 let has_rows = rs.first().is_some_and(|r| r.columns.is_some());
-                let error = if cursor && has_rows {
-                    self.put_error("cursor_unsupported", &[("name", stmt.to_string())]);
-                    true
-                } else {
-                    self.send_results(rs, false, true).await?
+                self.current_stmt = Some(stmt);
+                let error = match &persona.session.cursors {
+                    Some(_) if cursor && has_rows && rs.len() == 1 => {
+                        let mut rs = rs;
+                        match rs.pop() {
+                            Some(r) => self.send_result_to(r, false, true, Some(stmt)),
+                            None => false,
+                        }
+                    }
+                    None if cursor && has_rows => {
+                        self.put_error("cursor_unsupported", &[("name", stmt.to_string())]);
+                        true
+                    }
+                    _ => self.send_results(rs, false, true).await?,
                 };
+                self.current_stmt = None;
                 self.record_statement(
                     path,
                     &st,
@@ -2942,6 +3403,183 @@ impl Session {
                     &params,
                     StatementOutcome::Answered { source, error },
                 );
+            }
+        }
+        Ok(())
+    }
+
+    /// Truncates the values and display texts of parameters for events.
+    fn truncate_params(&self, params: &mut [BinParam]) {
+        for p in params {
+            if let Some(v) = p.value.take() {
+                p.value = Some(self.truncate(&v));
+            }
+            if let Some(d) = p.display.take() {
+                p.display = Some(self.truncate_text(&d));
+            }
+        }
+    }
+
+    /// MariaDB `COM_STMT_BULK_EXECUTE` (negotiated `stmt_bulk_operations`): each row is
+    /// answered as one execution of the prepared statement; the answers are combined into
+    /// one OK (affected rows summed, the persona's insert id), or into the per-row result
+    /// set of `SEND_UNIT_RESULTS`. The first miss, error or result set ends the command.
+    async fn bulk_execute(&mut self, body: &[u8]) -> Flow {
+        let persona = self.persona.clone();
+        let Some(cfg) = persona.mariadb.bulk.as_ref() else {
+            return Ok(());
+        };
+        let path = QueryPath::Execute;
+        let given = crate::codec::Reader::new(body).u32().unwrap_or(0);
+        let stmt = self.resolve_stmt(given);
+        if let Some(p) = self.prepared.get_mut(&stmt) {
+            p.cursor = None;
+        }
+        let Some(pre) = self.prepared.get(&stmt) else {
+            self.unknown_statement(stmt, "mysql_stmt_bulk_execute");
+            return Ok(());
+        };
+        let parsed = parse_bulk_execute(body, pre.params, pre.types.as_deref(), cfg.max_rows);
+        let st = pre.stmt.clone();
+        let nparams = pre.params;
+        // Long data is not part of a bulk row: the uploads end as received.
+        self.finish_long_data(stmt, true).await;
+        let bulk = match parsed {
+            Ok(b) => b,
+            Err(e) => {
+                self.anomaly(AnomalyKind::Malformed {
+                    phase: "bulk_execute".into(),
+                    error: e,
+                });
+                self.put_error(
+                    &cfg.error,
+                    &[
+                        ("count", nparams.to_string()),
+                        ("expected", nparams.to_string()),
+                        ("max", cfg.max_rows.to_string()),
+                        ("command", "mysql_stmt_bulk_execute".into()),
+                    ],
+                );
+                return Ok(());
+            }
+        };
+        if bulk.new_types
+            && let Some(pre) = self.prepared.get_mut(&stmt)
+        {
+            pre.types = Some(bulk.types.clone());
+        }
+        let unit = bulk.flags & bulk_flags::SEND_UNIT_RESULTS != 0
+            && self.ext_caps & ext_caps::BULK_UNIT_RESULTS != 0;
+        let c = self.classify(&st);
+        let mut per_row: Vec<(u64, u64)> = Vec::with_capacity(bulk.rows.len());
+        let (mut affected, mut warnings) = (0u64, 0u16);
+        let mut insert_id = 0u64;
+        let mut info = String::new();
+        for mut params in bulk.rows {
+            self.truncate_params(&mut params);
+            for p in &params {
+                if let Some(v) = &p.value
+                    && v.len() >= self.handler.classifier().min_embedded_binary()
+                    && std::str::from_utf8(v).is_err()
+                {
+                    self.upload_bytes(
+                        UploadOrigin::BoundParameter,
+                        Some("parameter".into()),
+                        Some(&st.raw),
+                        v,
+                    )
+                    .await;
+                }
+            }
+            self.pace().await;
+            let rs = match self.ask(path, &st, false, Some(&params)).await {
+                Answer::Miss => {
+                    self.record_miss(path, &st, &params);
+                    self.record_statement(path, &st, c, &params, StatementOutcome::Miss);
+                    self.miss_error(&st);
+                    return Ok(());
+                }
+                Answer::Results(rs) => rs,
+            };
+            let Some(r) = rs.into_iter().next() else {
+                self.miss_error(&st);
+                return Ok(());
+            };
+            let source = r.source.clone();
+            let refusal = if let Some(e) = &r.error {
+                Some(e.clone())
+            } else if r.columns.is_some() {
+                Some(ErrorOut::Persona {
+                    key: cfg.result_set_error.clone(),
+                    vars: vec![("command".into(), "mysql_stmt_bulk_execute".into())],
+                })
+            } else {
+                self.check_effects(&r)
+            };
+            if let Some(e) = refusal {
+                self.put_error_out(&e);
+                self.record_statement(
+                    path,
+                    &st,
+                    c,
+                    &params,
+                    StatementOutcome::Answered {
+                        source,
+                        error: true,
+                    },
+                );
+                return Ok(());
+            }
+            self.apply_effects(&r.effects);
+            affected = affected.saturating_add(r.ok.affected_rows);
+            warnings = warnings.saturating_add(r.warnings);
+            if r.ok.last_insert_id != 0 && (insert_id == 0 || cfg.insert_id == BulkInsertId::Last) {
+                insert_id = r.ok.last_insert_id;
+            }
+            info = r.ok.info.clone();
+            per_row.push((r.ok.affected_rows, r.ok.last_insert_id));
+            self.record_statement(
+                path,
+                &st,
+                c.clone(),
+                &params,
+                StatementOutcome::Answered {
+                    source,
+                    error: false,
+                },
+            );
+        }
+        match cfg.unit_results.as_ref().filter(|_| unit) {
+            Some(cols) => {
+                let defs: Vec<ColumnDef> = cols.iter().map(|u| u.column.to_def()).collect();
+                let rows = per_row
+                    .iter()
+                    .map(|(a, id)| {
+                        cols.iter()
+                            .map(|u| {
+                                let v = match u.value {
+                                    UnitValue::AffectedRows => *a,
+                                    UnitValue::InsertId => *id,
+                                };
+                                Cell::Value(v.to_string().into_bytes())
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let mut r = StatementResult::with_rows("engine:bulk_unit_results", defs, rows);
+                r.warnings = warnings;
+                self.send_result_to(r, false, true, None);
+            }
+            None => {
+                let track = self.take_track();
+                self.put_ok_full(
+                    0x00,
+                    (affected, insert_id, info.as_bytes()),
+                    0,
+                    warnings,
+                    track,
+                );
+                self.diag = warnings;
             }
         }
         Ok(())

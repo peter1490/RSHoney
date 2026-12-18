@@ -110,8 +110,9 @@ pub struct ExtensionShape {
     pub critical: bool,
     /// The critical field was encoded although FALSE (a DER violation some products emit).
     pub critical_encoded_false: bool,
-    /// Value shape for a few well-known extensions (basicConstraints, keyUsage,
-    /// extKeyUsage, subjectAltName); empty otherwise.
+    /// Value shape for well-known extensions (basicConstraints, keyUsage, extKeyUsage,
+    /// subjectAltName, certificatePolicies, authority and subject information access, CRL
+    /// distribution points); empty otherwise.
     pub value_shape: String,
 }
 
@@ -176,6 +177,19 @@ pub struct CertificateValues {
     pub not_after: String,
     /// subjectAltName entries as `kind:value`.
     pub subject_alt_names: Vec<String>,
+    /// certificatePolicies qualifiers as `policy-oid/cps:value` or
+    /// `policy-oid/unotice:explicit-text`.
+    #[serde(default)]
+    pub policy_qualifiers: Vec<String>,
+    /// authorityInfoAccess entries as `method:kind:value` (`ocsp:uri:http://…`).
+    #[serde(default)]
+    pub authority_info_access: Vec<String>,
+    /// subjectInfoAccess entries, same form.
+    #[serde(default)]
+    pub subject_info_access: Vec<String>,
+    /// CRL distribution point names as `kind:value`.
+    #[serde(default)]
+    pub crl_distribution_points: Vec<String>,
     /// SHA-256 of the whole DER certificate, hex.
     pub sha256: String,
 }
@@ -442,10 +456,206 @@ fn general_name_value(t: &Tlv<'_>) -> String {
     }
 }
 
-/// Value shape of well-known extensions; also collects SAN values.
-fn extension_value_shape(oid: &str, value: &[u8], sans: &mut Vec<String>) -> String {
+/// Values collected from extensions while shaping them.
+#[derive(Default)]
+struct ExtValues {
+    sans: Vec<String>,
+    policy_qualifiers: Vec<String>,
+    aia: Vec<String>,
+    sia: Vec<String>,
+    crl_dps: Vec<String>,
+}
+
+/// Values kept per list (a hostile certificate may carry thousands).
+const MAX_VALUES: usize = 256;
+
+fn keep(list: &mut Vec<String>, v: String) {
+    if list.len() < MAX_VALUES {
+        list.push(v);
+    }
+}
+
+fn general_name_kind(t: &Tlv<'_>) -> &'static str {
+    if t.class == Class::Context {
+        usize::try_from(t.number)
+            .ok()
+            .and_then(|n| GENERAL_NAME_KINDS.get(n))
+            .copied()
+            .unwrap_or("unknown")
+    } else {
+        "unknown"
+    }
+}
+
+/// Short name of a qualifier or access-method OID.
+fn pkix_name(oid: &str) -> String {
+    match oid {
+        "1.3.6.1.5.5.7.2.1" => "cps".into(),
+        "1.3.6.1.5.5.7.2.2" => "unotice".into(),
+        "1.3.6.1.5.5.7.48.1" => "ocsp".into(),
+        "1.3.6.1.5.5.7.48.2" => "ca_issuers".into(),
+        "1.3.6.1.5.5.7.48.3" => "time_stamping".into(),
+        "1.3.6.1.5.5.7.48.5" => "ca_repository".into(),
+        other => other.to_owned(),
+    }
+}
+
+/// certificatePolicies (RFC 5280 §4.2.1.4): `policies=oid{qualifier,…};oid`.
+fn policies_shape(value: &[u8], out: &mut ExtValues) -> Option<String> {
+    let seq = DerReader::new(value)
+        .expect(tag::SEQUENCE, "policies")
+        .ok()?;
+    let mut r = DerReader::new(seq.content);
+    let mut items = Vec::new();
+    while !r.is_empty() {
+        let info = r.expect(tag::SEQUENCE, "PolicyInformation").ok()?;
+        let mut ir = DerReader::new(info.content);
+        let policy = oid_to_string(ir.expect(tag::OID, "policyIdentifier").ok()?.content);
+        let mut quals = Vec::new();
+        if !ir.is_empty() {
+            let qs = ir.expect(tag::SEQUENCE, "policyQualifiers").ok()?;
+            let mut qr = DerReader::new(qs.content);
+            while !qr.is_empty() {
+                let q = qr.expect(tag::SEQUENCE, "PolicyQualifierInfo").ok()?;
+                let mut qq = DerReader::new(q.content);
+                let qid = pkix_name(&oid_to_string(
+                    qq.expect(tag::OID, "qualifierId").ok()?.content,
+                ));
+                let shape = match (qid.as_str(), qq.read().ok()) {
+                    ("cps", Some(v)) => {
+                        keep(
+                            &mut out.policy_qualifiers,
+                            format!("{policy}/cps:{}", string_value(&v)),
+                        );
+                        format!("cps:{}", string_type_name(&v))
+                    }
+                    ("unotice", Some(v)) => {
+                        // UserNotice ::= SEQUENCE { noticeRef NoticeReference OPTIONAL,
+                        // explicitText DisplayText OPTIONAL }
+                        let mut ur = DerReader::new(v.content);
+                        let mut notice_ref = false;
+                        let mut text = "absent".to_owned();
+                        while !ur.is_empty() {
+                            let t = ur.read().ok()?;
+                            if t.is_universal(tag::SEQUENCE) {
+                                notice_ref = true;
+                            } else {
+                                text = string_type_name(&t);
+                                keep(
+                                    &mut out.policy_qualifiers,
+                                    format!("{policy}/unotice:{}", string_value(&t)),
+                                );
+                            }
+                        }
+                        format!("unotice(ref={notice_ref},text={text})")
+                    }
+                    (other, Some(v)) => format!("{other}:{}", string_type_name(&v)),
+                    (other, None) => format!("{other}:absent"),
+                };
+                quals.push(shape);
+            }
+        }
+        if quals.is_empty() {
+            items.push(policy);
+        } else {
+            items.push(format!("{policy}{{{}}}", quals.join(",")));
+        }
+    }
+    Some(format!("policies={}", items.join(";")))
+}
+
+/// authorityInfoAccess / subjectInfoAccess (RFC 5280 §4.2.2): `access=method:kind,…`.
+fn access_shape(value: &[u8], values: &mut Vec<String>) -> Option<String> {
+    let seq = DerReader::new(value).expect(tag::SEQUENCE, "access").ok()?;
+    let mut r = DerReader::new(seq.content);
+    let mut items = Vec::new();
+    while !r.is_empty() {
+        let ad = r.expect(tag::SEQUENCE, "AccessDescription").ok()?;
+        let mut ar = DerReader::new(ad.content);
+        let method = pkix_name(&oid_to_string(
+            ar.expect(tag::OID, "accessMethod").ok()?.content,
+        ));
+        let loc = ar.read().ok()?;
+        let kind = general_name_kind(&loc);
+        keep(
+            values,
+            format!("{method}:{kind}:{}", general_name_value(&loc)),
+        );
+        items.push(format!("{method}:{kind}"));
+    }
+    Some(format!("access={}", items.join(",")))
+}
+
+/// cRLDistributionPoints (RFC 5280 §4.2.1.13): `dps=[name;reasons;issuer],…`.
+fn crl_dp_shape(value: &[u8], out: &mut ExtValues) -> Option<String> {
+    let seq = DerReader::new(value)
+        .expect(tag::SEQUENCE, "crlDistributionPoints")
+        .ok()?;
+    let mut r = DerReader::new(seq.content);
+    let mut items = Vec::new();
+    while !r.is_empty() {
+        let dp = r.expect(tag::SEQUENCE, "DistributionPoint").ok()?;
+        let mut dr = DerReader::new(dp.content);
+        let mut name = "absent".to_owned();
+        let mut reasons = "absent".to_owned();
+        let mut issuer = "absent".to_owned();
+        while !dr.is_empty() {
+            let t = dr.read().ok()?;
+            if t.class != Class::Context {
+                return None;
+            }
+            match t.number {
+                0 => {
+                    // DistributionPointName: fullName [0] GeneralNames | [1] RDN.
+                    let n = DerReader::new(t.content).read().ok()?;
+                    name = match (n.class, n.number) {
+                        (Class::Context, 0) => {
+                            let mut gr = DerReader::new(n.content);
+                            let mut kinds = Vec::new();
+                            while !gr.is_empty() {
+                                let g = gr.read().ok()?;
+                                let kind = general_name_kind(&g);
+                                keep(
+                                    &mut out.crl_dps,
+                                    format!("{kind}:{}", general_name_value(&g)),
+                                );
+                                kinds.push(kind);
+                            }
+                            format!("full:{}", kinds.join("+"))
+                        }
+                        (Class::Context, 1) => "relative".into(),
+                        _ => "unknown".into(),
+                    };
+                }
+                1 => reasons = hex::encode(t.content),
+                2 => {
+                    let mut gr = DerReader::new(t.content);
+                    let mut kinds = Vec::new();
+                    while !gr.is_empty() {
+                        kinds.push(general_name_kind(&gr.read().ok()?));
+                    }
+                    issuer = kinds.join("+");
+                }
+                _ => return None,
+            }
+        }
+        items.push(format!("[{name};reasons={reasons};issuer={issuer}]"));
+    }
+    Some(format!("dps={}", items.join(",")))
+}
+
+/// Value shape of well-known extensions; also collects their per-installation values.
+fn extension_value_shape(oid: &str, value: &[u8], vals: &mut ExtValues) -> String {
     let mut parse = || -> Option<String> {
         match oid {
+            // certificatePolicies
+            "2.5.29.32" => policies_shape(value, vals),
+            // authorityInfoAccess
+            "1.3.6.1.5.5.7.1.1" => access_shape(value, &mut vals.aia),
+            // subjectInfoAccess
+            "1.3.6.1.5.5.7.1.11" => access_shape(value, &mut vals.sia),
+            // cRLDistributionPoints
+            "2.5.29.31" => crl_dp_shape(value, vals),
             // basicConstraints
             "2.5.29.19" => {
                 let seq = DerReader::new(value).expect(tag::SEQUENCE, "bc").ok()?;
@@ -499,7 +709,7 @@ fn extension_value_shape(oid: &str, value: &[u8], sans: &mut Vec<String>) -> Str
                         "unknown"
                     };
                     kinds.push(kind);
-                    sans.push(format!("{kind}:{}", general_name_value(&t)));
+                    keep(&mut vals.sans, format!("{kind}:{}", general_name_value(&t)));
                 }
                 Some(format!("names={}", kinds.join(",")))
             }
@@ -599,7 +809,7 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate, FingerprintErr
     let mut subject_unique_id = false;
     let mut extensions = Vec::new();
     let mut extension_oid_octets = Vec::new();
-    let mut sans = Vec::new();
+    let mut ext_values = ExtValues::default();
     while !tr.is_empty() {
         let t = tr.read()?;
         match (t.class, t.number) {
@@ -624,7 +834,7 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate, FingerprintErr
                         anomalies.push("extension value is not an OCTET STRING".into());
                     }
                     let oid_s = oid_to_string(oid.content);
-                    let value_shape = extension_value_shape(&oid_s, next.content, &mut sans);
+                    let value_shape = extension_value_shape(&oid_s, next.content, &mut ext_values);
                     extensions.push(ExtensionShape {
                         oid: oid_s,
                         critical,
@@ -677,7 +887,11 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate, FingerprintErr
         subject: subject.values,
         not_before: String::from_utf8_lossy(nb.content).into_owned(),
         not_after: String::from_utf8_lossy(na.content).into_owned(),
-        subject_alt_names: sans,
+        subject_alt_names: ext_values.sans,
+        policy_qualifiers: ext_values.policy_qualifiers,
+        authority_info_access: ext_values.aia,
+        subject_info_access: ext_values.sia,
+        crl_distribution_points: ext_values.crl_dps,
         sha256: sha256_hex(der),
     };
     Ok(ParsedCertificate {

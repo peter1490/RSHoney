@@ -74,12 +74,18 @@ pub struct GateState {
 pub struct VulnPackInfo {
     /// Identifier.
     pub id: String,
+    /// Title (`pack.yaml` `title`); the vulnerability pages show it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// CVE identifiers.
     #[serde(default)]
     pub cves: Vec<String>,
-    /// Affected builds.
+    /// Affected builds (an entry ending in `*` matches by prefix).
     #[serde(default)]
     pub affected_builds: Vec<String>,
+    /// Builds that fix the flaw.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed_builds: Vec<String>,
     /// Outcome the attacker obtains (`file_read`, `session`, `command_execution`…).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,

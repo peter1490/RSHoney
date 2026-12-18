@@ -179,6 +179,57 @@ pub struct Metadata {
     pub inode: u64,
     /// 8.3 short name, when the persona uses them and the long name is not already one.
     pub short_name: Option<String>,
+    /// Access-control data the filesystem stores without interpreting it (a Windows
+    /// security descriptor, a POSIX ACL); permission checks use `mode` and `attributes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<SecurityDescriptor>,
+}
+
+impl Metadata {
+    /// The stored access-control data when it is in `format`.
+    pub fn security_in(&self, format: SecurityFormat) -> Option<&[u8]> {
+        self.security
+            .as_ref()
+            .filter(|s| s.format == format)
+            .map(|s| s.data.as_slice())
+    }
+}
+
+/// Encoding of opaque access-control data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecurityFormat {
+    /// A self-relative `SECURITY_DESCRIPTOR` (MS-DTYP 2.4.6), as SMB carries it.
+    WindowsSelfRelative,
+    /// The `system.posix_acl_access` extended-attribute encoding.
+    PosixAclXattr,
+}
+
+/// Opaque access-control data of one entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityDescriptor {
+    /// How `data` is encoded.
+    pub format: SecurityFormat,
+    /// The bytes as the client sent them.
+    pub data: Vec<u8>,
+}
+
+impl SecurityDescriptor {
+    /// Checks the fixed header of the encoding: revision 1 and room for the 20-byte header
+    /// of a self-relative descriptor; version 2 and whole 8-byte entries after the 4-byte
+    /// header of a POSIX ACL.
+    pub fn well_formed(&self) -> bool {
+        match self.format {
+            SecurityFormat::WindowsSelfRelative => {
+                self.data.len() >= 20 && self.data.first() == Some(&1)
+            }
+            SecurityFormat::PosixAclXattr => {
+                self.data.len() >= 4
+                    && self.data.get(..4) == Some(&[2, 0, 0, 0][..])
+                    && (self.data.len() - 4) % 8 == 0
+            }
+        }
+    }
 }
 
 /// Result of `stat` or one entry of a listing.

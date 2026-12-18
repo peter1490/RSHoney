@@ -23,7 +23,7 @@ use rsh_core::event::{
     Url,
 };
 use rsh_core::ids::{ArtifactId, HoneytokenId};
-use rsh_proto_ssh::SshEvent;
+use rsh_proto_ssh::{FileEvent, FileProtocol, SshEvent};
 use rsh_proto_telnet::{Stage, TelnetEvent, TelnetEventKind, TelnetSummary};
 use rsh_recorder::{BodyMeta, BodyRole};
 use serde_json::{Map, Value, json};
@@ -44,6 +44,8 @@ const MAX_FIELD: usize = 4096;
 pub enum Note {
     /// SSH engine event.
     Ssh(Box<SshEvent>),
+    /// SSH file-transfer event (SFTP, SCP served by the engine).
+    SshFile(Box<FileEvent>),
     /// Telnet engine event.
     Telnet(Box<TelnetEvent>),
     /// The Telnet connection's summary (client fingerprint material).
@@ -71,6 +73,8 @@ pub enum Note {
         /// Exit code (exec requests).
         exit_code: Option<i64>,
     },
+    /// A ready event (the TLS event of a `START_TLS` handshake), emitted in order.
+    Event(Box<rsh_core::event::Event>),
     /// A service-level anomaly.
     Anomaly {
         /// Protocol or component.
@@ -159,6 +163,13 @@ impl Telemetry {
     }
 }
 
+impl crate::shared::pump::EventPush for Telemetry {
+    fn push_event(&self, event: rsh_core::event::Event) -> BoxFuture<'_, ()> {
+        self.send(Note::Event(Box::new(event)));
+        Box::pin(async {})
+    }
+}
+
 /// Honeytoken files of the manifest: path → (manifest id, kind).
 pub type HoneytokenPaths = BTreeMap<String, (String, Option<String>)>;
 
@@ -241,6 +252,9 @@ pub struct Pump {
     pending: BTreeMap<u32, PendingCommand>,
     bodies: HashMap<String, StoredBody>,
     sequence: u64,
+    /// File-transfer operations reported, and those past the capture bound.
+    file_ops: u64,
+    file_ops_dropped: u64,
 }
 
 fn cut(s: &str) -> String {
@@ -292,6 +306,25 @@ fn snake<T: serde::Serialize>(v: &T) -> String {
     }
 }
 
+/// Longest serialised engine value copied into an event (certificates, security keys).
+const MAX_JSON: usize = 16 * 1024;
+
+/// The JSON of `v`, or a marker with its size when it is larger than [`MAX_JSON`].
+fn bounded_json<T: serde::Serialize>(v: &T) -> Value {
+    match serde_json::to_string(v) {
+        Ok(text) if text.len() <= MAX_JSON => serde_json::from_str(&text).unwrap_or(Value::Null),
+        Ok(text) => json!({"omitted_bytes": text.len()}),
+        Err(_) => Value::Null,
+    }
+}
+
+fn file_protocol(p: FileProtocol) -> &'static str {
+    match p {
+        FileProtocol::Sftp => "sftp",
+        FileProtocol::Scp => "scp",
+    }
+}
+
 fn ssh_detail() -> SshDetail {
     SshDetail::default()
 }
@@ -306,6 +339,8 @@ impl Pump {
             pending: BTreeMap::new(),
             bodies: HashMap::new(),
             sequence: 0,
+            file_ops: 0,
+            file_ops_dropped: 0,
         }
     }
 
@@ -328,6 +363,17 @@ impl Pump {
             self.flush(c, None).await;
         }
         self.unreferenced_bodies().await;
+        if self.file_ops_dropped > 0 {
+            self.anomaly(
+                "service",
+                "file_operations_not_reported",
+                format!(
+                    "{} file-transfer operations beyond the first {} were not reported",
+                    self.file_ops_dropped, self.cfg.capture.max_file_operations
+                ),
+            )
+            .await;
+        }
         let dropped = telemetry.dropped();
         if dropped > 0 {
             // Node-wide count of dropped service events (the event below is the report).
@@ -416,6 +462,7 @@ impl Pump {
     async fn handle(&mut self, note: Note, telemetry: &Telemetry) {
         match note {
             Note::Ssh(e) => self.ssh(*e).await,
+            Note::SshFile(e) => self.ssh_file(*e).await,
             Note::Telnet(e) => self.telnet(*e).await,
             Note::TelnetSummary(s) => self.telnet_summary(&s).await,
             Note::Shell { channel, record } => self.shell(channel, *record).await,
@@ -428,6 +475,7 @@ impl Pump {
                 self.written(path, data, truncated).await
             }
             Note::Flush { channel, exit_code } => self.flush(channel, exit_code).await,
+            Note::Event(event) => self.ctx.emitter.emit(*event).await,
             Note::Anomaly {
                 protocol,
                 code,
@@ -555,6 +603,12 @@ impl Pump {
                 }
                 if !a.responses.is_empty() {
                     extra.insert("responses".into(), json!(a.responses.len()));
+                }
+                if let Some(c) = &a.certificate {
+                    extra.insert("certificate".into(), bounded_json(c));
+                }
+                if let Some(k) = &a.security_key {
+                    extra.insert("security_key".into(), bounded_json(k));
                 }
                 self.credential(&a.credential, &decision, extra).await;
                 if let Some(new) = &a.new_password {
@@ -789,6 +843,250 @@ impl Pump {
             | SshEvent::SessionEnded { .. }
             | SshEvent::Disconnected { .. } => {}
         }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // SSH file transfer
+    // -----------------------------------------------------------------------------------------
+
+    async fn ssh_file(&mut self, e: FileEvent) {
+        match e {
+            FileEvent::SftpStarted {
+                channel,
+                client_version,
+                server_version,
+                client_extensions,
+            } => {
+                let mut d = ssh_detail();
+                d.channel = Some(SshChannel {
+                    id: Some(channel),
+                    subsystem: Some("sftp".into()),
+                    ..SshChannel::default()
+                });
+                let ext: Vec<Value> = client_extensions
+                    .iter()
+                    .take(64)
+                    .map(|(k, v)| json!([cut(k), cut(v)]))
+                    .collect();
+                d.extra.insert(
+                    "sftp".into(),
+                    json!({"client_version": client_version, "server_version": server_version,
+                           "client_extensions": ext}),
+                );
+                self.ssh_event(d).await;
+            }
+            FileEvent::ScpStarted {
+                channel,
+                mode,
+                recursive,
+                preserve,
+                target_is_dir,
+                paths,
+                command,
+            } => {
+                let mut d = ssh_detail();
+                d.channel = Some(SshChannel {
+                    id: Some(channel),
+                    request: Some("exec".into()),
+                    ..SshChannel::default()
+                });
+                let paths: Vec<String> = paths.iter().take(64).map(|p| cut(p)).collect();
+                d.extra.insert(
+                    "scp".into(),
+                    json!({"mode": snake(&mode), "recursive": recursive, "preserve": preserve,
+                           "target_is_dir": target_is_dir, "paths": paths, "command": cut(&command)}),
+                );
+                self.ssh_event(d).await;
+            }
+            FileEvent::Operation {
+                channel,
+                protocol,
+                operation,
+                path,
+                target,
+                error,
+                status,
+            } => {
+                let mut extra = Map::new();
+                if let Some(e) = error {
+                    extra.insert("error".into(), json!(snake(&e)));
+                }
+                if let Some(s) = status {
+                    extra.insert("status".into(), json!(s));
+                }
+                self.file_operation(
+                    channel,
+                    protocol,
+                    &operation,
+                    &path,
+                    target.as_deref(),
+                    extra,
+                )
+                .await;
+            }
+            FileEvent::Download {
+                channel,
+                protocol,
+                path,
+                bytes,
+            } => {
+                let mut extra = Map::new();
+                extra.insert("bytes_sent".into(), json!(bytes));
+                self.file_operation(channel, protocol, "download", &path, None, extra)
+                    .await;
+                if let Some((token, kind)) = self.cfg.honeytokens.get(&path).cloned() {
+                    self.honeytoken(&path, &token, kind.as_deref(), bytes).await;
+                }
+            }
+            FileEvent::Upload {
+                channel,
+                protocol,
+                path,
+                size,
+                captured,
+                truncated,
+                sha256,
+                complete,
+            } => {
+                let mut extra = Map::new();
+                extra.insert("channel".into(), json!(channel));
+                extra.insert("size".into(), json!(size));
+                extra.insert("captured".into(), json!(captured));
+                extra.insert("complete".into(), json!(complete));
+                if truncated {
+                    extra.insert("capture_truncated".into(), json!(true));
+                }
+                self.upload_event(&path, file_protocol(protocol), &sha256, size, extra)
+                    .await;
+            }
+            FileEvent::ProtocolError {
+                channel,
+                protocol,
+                detail,
+            } => {
+                self.anomaly(
+                    file_protocol(protocol),
+                    "protocol_error",
+                    format!("channel {channel}: {detail}"),
+                )
+                .await;
+            }
+            FileEvent::ClientMessage {
+                channel,
+                fatal,
+                text,
+            } => {
+                let mut d = ssh_detail();
+                d.channel = Some(SshChannel {
+                    id: Some(channel),
+                    ..SshChannel::default()
+                });
+                d.extra.insert(
+                    "scp_client_message".into(),
+                    json!({"fatal": fatal, "text": cut(&text)}),
+                );
+                self.ssh_event(d).await;
+            }
+        }
+    }
+
+    /// One SFTP or SCP request as a command event (`interface` `sftp` or `scp`), within the
+    /// capture's bound on operations per session.
+    async fn file_operation(
+        &mut self,
+        channel: u32,
+        protocol: FileProtocol,
+        operation: &str,
+        path: &str,
+        target: Option<&str>,
+        mut extra: Map<String, Value>,
+    ) {
+        if self.file_ops >= self.cfg.capture.max_file_operations {
+            self.file_ops_dropped = self.file_ops_dropped.saturating_add(1);
+            return;
+        }
+        let seq = self.file_ops;
+        self.file_ops = self.file_ops.saturating_add(1);
+        let interface = file_protocol(protocol);
+        let mut args = vec![cut(path)];
+        if let Some(t) = target {
+            args.push(cut(t));
+        }
+        let line = format!("{operation} {}", args.join(" "));
+        extra.insert("channel".into(), json!(channel));
+        let mut detail = CommandDetail {
+            interface: Some(interface.to_owned()),
+            sequence: Some(seq),
+            ..CommandDetail::default()
+        };
+        detail.extra = extra;
+        let process = Process {
+            command_line: Some(cut(&line)),
+            name: Some(cut(operation)),
+            args: Some(args),
+            ..Process::default()
+        };
+        self.emit_command(
+            Payload::Command(CommandExecution {
+                process,
+                detail: Some(detail),
+            }),
+            None,
+        )
+        .await;
+    }
+
+    /// The file event of an SFTP or SCP upload, referencing the body the upload sink stored
+    /// (the engine's digest when the body was not kept).
+    async fn upload_event(
+        &mut self,
+        path: &str,
+        via: &str,
+        sha256: &str,
+        size: u64,
+        extra: Map<String, Value>,
+    ) {
+        let (dir, name, ext) = split_path(path);
+        let (object, digest, stored, truncated) = match self.bodies.get_mut(path) {
+            Some(b) if b.sha256 == sha256 => {
+                b.referenced = true;
+                (
+                    b.object.clone(),
+                    b.sha256.clone(),
+                    Some(b.size),
+                    b.truncated,
+                )
+            }
+            _ => (None, sha256.to_owned(), None, false),
+        };
+        let mut artifact = ArtifactDetail {
+            id: Some(ArtifactId::generate(self.ctx.env.as_ref()).to_string()),
+            origin: Some(ArtifactOrigin::Upload),
+            names: Some(vec![cut(path)]),
+            via: Some(via.to_owned()),
+            object,
+            ..ArtifactDetail::default()
+        };
+        artifact.extra = extra;
+        if truncated {
+            artifact
+                .extra
+                .insert("content_truncated".into(), json!(true));
+        }
+        let file = rsh_core::event::File {
+            name: Some(cut(&name)),
+            path: Some(cut(path)),
+            directory: Some(cut(&dir)),
+            extension: ext.map(|e| cut(&e)),
+            size: stored.or(Some(size)),
+            hash: Some(Hashes {
+                sha256: Some(digest),
+                ..Hashes::default()
+            }),
+            ..rsh_core::event::File::default()
+        };
+        self.emit_payload(Payload::File(FileArtifact { file, artifact }))
+            .await;
     }
 
     // -----------------------------------------------------------------------------------------

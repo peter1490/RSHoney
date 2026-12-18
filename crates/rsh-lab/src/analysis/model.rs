@@ -113,6 +113,38 @@ pub struct MessageModel {
     #[serde(default)]
     pub head: Vec<SegmentModel>,
     pub body: Vec<SegmentModel>,
+    /// Header name sequences (exact casing) the reference runs showed, when they differ
+    /// between runs: the first run's first. Empty when every run had `header_order`. A
+    /// candidate matches when its sequence is one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub header_orders: Vec<Vec<ByteString>>,
+    /// Body shapes the reference runs showed, when some body rows are optional: per shape,
+    /// the indices in `body` of the rows present, the first run's first. Empty when every row
+    /// is present in every run. A candidate body matches when it matches one shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_variants: Vec<Vec<usize>>,
+}
+
+impl MessageModel {
+    /// Body rows of each observed shape (every row when the body has one shape).
+    pub fn body_shapes(&self) -> Vec<Vec<&SegmentModel>> {
+        if self.body_variants.is_empty() {
+            return vec![self.body.iter().collect()];
+        }
+        self.body_variants
+            .iter()
+            .map(|v| v.iter().filter_map(|&i| self.body.get(i)).collect())
+            .collect()
+    }
+
+    /// Header name sequences a candidate may show.
+    pub fn header_sequences(&self) -> Vec<&[ByteString]> {
+        if self.header_orders.is_empty() {
+            vec![self.header_order.as_slice()]
+        } else {
+            self.header_orders.iter().map(Vec::as_slice).collect()
+        }
+    }
 }
 
 /// An aligned segment and its template.
@@ -225,6 +257,10 @@ pub enum FieldClass {
         confirmed: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         alternatives: Vec<String>,
+        /// Which value of a fact with several values (a list such as `page_slugs`), counted
+        /// from 0 in the reference's target definition. `None`: the fact's only (or first) value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
     },
     /// Reflects a request value (`placeholder:<expr>@<n>`, `target.host`, `target.addr`,
     /// `target.port`, `client.addr`, `client.port`) through `transform`.

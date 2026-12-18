@@ -27,6 +27,7 @@ pub trait TelnetHandler: Send + Sync + 'static {
     fn auth_policy(&self) -> &dyn rsh_base::AuthPolicy;   // service name "telnet"
     fn backend(&self) -> &dyn SessionBackend;
     fn shutdown_signal(&self) -> BoxFuture<'_, ()>;       // level-triggered
+    fn tls_upgrader(&self) -> Option<&dyn rsh_base::TlsUpgrader> { None }  // START_TLS
 }
 
 pub trait SessionBackend: Send + Sync + 'static {
@@ -38,8 +39,8 @@ pub trait SessionBackend: Send + Sync + 'static {
 
 ### Ready-made parts
 
-- `TelnetServices` is a builder with `with_observer`, `with_auth_policy`, `with_backend` and
-  `with_shutdown`.
+- `TelnetServices` is a builder with `with_observer`, `with_auth_policy`, `with_backend`,
+  `with_shutdown` and `with_tls_upgrader`.
 - `EventLog` and `NullObserver` are observers.
 - `RefusingBackend` writes a message and ends.
 - `ScriptedBackend` is a test shell with a line table, an exit line, and records of every input
@@ -74,13 +75,20 @@ are invented. Top-level sections:
 | `negotiation.options` | Per option, by IANA name or number: `local` (our answer to `DO`), `remote` (our answer to `WILL`), each `accept`, `refuse` or `ignore`. Also `on_local_enabled` / `on_remote_enabled` items, for example `sb: {option: ttype, hex: "01"}`. |
 | `negotiation.unlisted` | The policy for every other option. |
 | `negotiation.ttype_requests` | Total `SB TTYPE SEND`s. The engine asks again while the name changes (RFC 1091 cycling). |
-| `input` | `line_endings` ⊂ {`crlf`, `cr_nul`, `lf`, `cr`} (`cr` swallows a following LF or NUL); `erase`, `erase_echo`, `kill`; `non_printable: keep\|drop`; `echo_newline`. |
-| `output` | `bare_lf: as_is\|crlf`, `bare_cr: as_is\|cr_nul` (applied to backend output only; persona texts are sent verbatim). |
+| `negotiation.subneg_iac` | `IAC x` inside a subnegotiation: `end_and_process` (default: ends it, `x` processed), `end_and_drop`, `keep` (both bytes kept, goes on to `IAC SE`). |
+| `negotiation.subneg_when_disabled` | `use` (default: parsed, recorded, flagged and used) or `record_only`. |
+| `negotiation.over_budget` | Beyond `negotiations_per_option`: `ignore` (default) or `refuse` (`WILL` → `DONT`, `DO` → `WONT`). |
+| `negotiation.subneg_replies` | Fixed answers: `{option, prefix (hex), reply: [items], max_times}`. |
+| `negotiation.charset` | `{accept: [names], max_answers}`: `CHARSET REQUEST` answered `ACCEPTED` with the first accepted name the client offers, else `REJECTED`. |
+| `negotiation.linemode` | `{mode_mask, slc: {action: ignore\|ack\|fixed, hex}, max_answers}`: answers to the client's `MODE` (without `MODE_ACK`) and `SLC`. |
+| `negotiation.start_tls` | `{require_server_follows, reset_options, after_handshake: [items], only_before_login, handshake_timeout_secs}`: the client's `SB START_TLS FOLLOWS` (after `WILL START_TLS`) starts the handshake through the handler's `TlsUpgrader`; TLS bytes sent with it are kept. |
+| `input` | `line_endings` ⊂ {`crlf`, `cr_nul`, `lf`, `cr`} (`cr` swallows a following LF or NUL); `erase`, `erase_echo`, `kill`; `non_printable: keep\|drop`; `echo_newline`. Optional: `echo_newline_without_echo`, `kill_echo` (sent once instead of `erase_echo` per character), `high_bytes_printable` (default true), `escape_marks_binary`, `binary_line_endings` (while the client's `BINARY` is on). |
+| `output` | `bare_lf: as_is\|crlf`, `bare_cr: as_is\|cr_nul` (applied to backend output only; persona texts are sent verbatim). Optional: `hold_cr_across_chunks` (default true), `binary_unconverted` (while the server's `BINARY` is on). |
 | `banner` | Sent after the opening. |
-| `login` | `steps` (each has `prompt`, `field: username\|password`, `echo: chars\|asterisks\|none`, optional `mechanism`, and `before_prompt` / `after_line` items such as `will: echo`). Also `success`, `failure`, `failure_delay_ms`, `max_attempts`, `at_limit`, `restart_from`, `username_from_environ`, `empty_username: reprompt\|accept`, `echo_requires_will_echo`, and `open_principal` (used when `steps` is empty). |
-| `session` | `input_mode: line\|raw`, `echo`, `motd`, `exit_text` |
-| `commands` | `ayt` text; `interrupt_at_login: ignore\|restart\|disconnect`; `erase_commands` (EC and EL) |
-| `limits` | `line_max`, `over_long: {action: truncate\|discard\|disconnect, text}`, `subneg_max`, `negotiations_per_option`, `negotiations_total` (every control sequence received), `max_input_bytes`, `session_secs`, `write_timeout_secs`, `backend_queue`, `backend_chunk`, `max_keystroke_gaps`, `max_line_events`, `max_anomaly_events`, `held_input_max` |
+| `login` | `steps` (each has `prompt`, `field: username\|password`, `echo: chars\|asterisks\|none`, optional `mechanism`, and `before_prompt` / `after_line` items such as `will: echo`). Also `success`, `failure`, `failure_delay_ms`, `max_attempts`, `at_limit`, `restart_from`, `username_from_environ`, `empty_username: reprompt\|accept`, `echo_requires_will_echo`, and `open_principal` (used when `steps` is empty). Optional: `environ_user_on_retry`, `environ_user_late` (a `USER` arriving while the first prompt waits fills it), `reprompt_after_discard` (default true). |
+| `session` | `input_mode: line\|raw`, `echo`, `motd`, `exit_text`; optional `echo_requires_will_echo` (absent: the login rule) |
+| `commands` | `ayt` text; `interrupt_at_login: ignore\|restart\|disconnect`; optional `break_at_login` (absent: as `interrupt_at_login`); `erase_commands` (EC and EL) |
+| `limits` | `line_max`, `over_long: {action: truncate\|discard\|disconnect, text}`, `subneg_max`, `negotiations_per_option`, `negotiations_total` (every control sequence received), `max_input_bytes`, `session_secs`, `write_timeout_secs`, `backend_queue`, `backend_chunk`, `max_keystroke_gaps`, `max_line_events`, `max_anomaly_events`, `held_input_max`, `read_buffer` (default 4096) |
 | `timeouts` | `login_secs` + `login_text`, `idle_secs` + `idle_text`, `session_idle_secs` + `session_idle_text` |
 
 Output items take one of these forms: `will|wont|do|dont: <option>`, which goes through the
@@ -117,6 +125,8 @@ Password steps:
   - the keystroke count, the number of arrivals, the gaps between arrivals in ms, and the
     duration;
 - `Credential`, with the decision and the attempt number;
+- `StartTls` (outcome, TLS parameters or error) and `SubnegAnswered` (each subnegotiation the
+  engine sent in answer);
 - `Login`;
 - `BackendExit`, with byte counts only;
 - `Anomaly`. Kinds:
@@ -149,41 +159,41 @@ It also carries counters and the end reason.
 
 ## Assumed, not verified against a reference system
 
-- **Subnegotiations.**
-  - An `IAC x` inside a subnegotiation ends it as malformed, and `x` is then processed (the
-    way BSD-derived servers behave).
-  - Subnegotiations for options that are not enabled are still parsed and recorded, and also
-    flagged.
-- **Negotiation budget.** Negotiation beyond `negotiations_per_option` is ignored silently, with
-  no reply.
-- **Echo.**
-  - Echo follows the per-step mode only once `WILL ECHO` is agreed, when
-    `echo_requires_will_echo` is set; that flag also applies to session echo.
-  - The newline is echoed only when echo is not `none`.
-  - `kill` echoes `erase_echo` once per erased character.
-- **Line editing.**
-  - Bytes ≥ 0x80 count as printable.
-  - ESC is kept but does not mark a line as binary.
-  - A discarded over-long login line re-shows the current prompt.
-- **Login.**
-  - The user name for `username_from_environ` is taken only for step 0 on the first attempt,
-    and only if `NEW-ENVIRON` arrived before the login stage. Personas need an
-    `await_replies` step for that.
-  - In-band `IP` during login applies `interrupt_at_login`; `BRK` is treated the same.
-- **Output.** At the end of a backend chunk, a CR is held until the next byte, to decide
-  between CR LF and CR NUL.
+Each of these is a persona option now; the default keeps the behaviour below, which no
+reference system confirmed.
+
+- **Subnegotiations.** An `IAC x` inside a subnegotiation ends it as malformed and `x` is then
+  processed (`negotiation.subneg_iac`). Subnegotiations for options that are not enabled are
+  parsed, recorded, flagged and used (`subneg_when_disabled`).
+- **Negotiation budget.** Beyond `negotiations_per_option`, negotiation is ignored with no reply
+  (`over_budget`).
+- **Echo.** With `echo_requires_will_echo`, echo needs `WILL ECHO` agreed, in the session too
+  (`session.echo_requires_will_echo`). The newline is echoed only when echo is not `none`
+  (`input.echo_newline_without_echo`). `kill` echoes `erase_echo` once per erased character
+  (`input.kill_echo`).
+- **Line editing.** Bytes ≥ 0x80 are printable (`input.high_bytes_printable`); ESC is kept and
+  does not mark a line as binary (`input.escape_marks_binary`); a discarded over-long login line
+  re-shows the prompt (`login.reprompt_after_discard`).
+- **Login.** `USER` from the environment fills step 0 on the first attempt only
+  (`environ_user_on_retry`), and only if it arrived before the prompt (`environ_user_late`).
+  `BRK` at login acts like `IP` (`commands.break_at_login`).
+- **Output.** A CR at the end of a backend chunk is held until the next byte
+  (`output.hold_cr_across_chunks`).
+- **Implemented from the RFCs, not checked against a server:** `CHARSET` answers, `LINEMODE`
+  `MODE`/`SLC` answers, `START_TLS` (draft-altman-telnet-starttls: the client's `FOLLOWS`
+  starts TLS), `BINARY` line endings and unconverted output.
 
 ## Known gaps
 
 - **Synch.** TCP urgent data is not visible through `Io`. `IAC DM` is recorded, but the data
   before it is not discarded.
-- **LINEMODE.** Only captured (`SubnegInfo::Linemode`). There is no MODE, SLC or FORWARDMASK
-  negotiation.
-- **Not implemented:** `STARTTLS` (option 46), `AUTHENTICATION`/`ENCRYPT`, `CHARSET`, and the
-  `BINARY` transmission semantics. Policies can still accept or refuse these options.
+- **LINEMODE.** `FORWARDMASK` has no dedicated logic (a fixed answer through `subneg_replies`
+  is possible); the engine keeps editing lines itself whatever mode the client acknowledges.
+- **Not implemented:** `AUTHENTICATION` and `ENCRYPT` mechanisms (fixed answers through
+  `subneg_replies` only). Policies can still accept or refuse these options.
 - **No in-session "enable" interception.** A second password after login belongs to the
   backend.
 - **Timers use tokio time.** `rsh_base::Env` has no timer, so pauses, delays and timeouts use
   `tokio::time`, while timestamps and keystroke gaps use `Env::monotonic`.
-- **One read buffer.** The read buffer is 4 KiB. One read can queue a little more than
+- **Back-pressure granularity.** One read (`limits.read_buffer`) can queue a little more than
   `backend_queue` items before back-pressure applies.

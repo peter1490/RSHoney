@@ -158,6 +158,12 @@ make_secrets() {
       printf '# Demo credential-intelligence keys (generated).\nencryption:\n  - { id: demo-enc-1, key_hex: "%s", current: true }\npeppers:\n  - { id: demo-pep-1, key_hex: "%s", current: true }\n' \
         "$(hex32)" "$(hex32)" >"$RUN/workers/credintel-keys.yaml"
     fi
+    # A planted (honey) credential for credential intelligence: a fictional service account
+    # with a random secret. The attack presents it once; nothing else knows it.
+    if [ ! -s "$RUN/workers/honey-credentials.yaml" ]; then
+      printf '# Demo honey credential (generated; read by rsh-workers and the attack).\n- id: honey-demo-backup\n  username: svc-backup\n  secret: "%s"\n  planted_at: "web-01:/srv/backup/.env"\n  planted_on: "2026-12-01T00:00:00Z"\n  campaign: demo-planting\n' \
+        "hc-$(openssl rand -hex 8)" >"$RUN/workers/honey-credentials.yaml"
+    fi
     # TLS for the API front (the farm pulls over https only): a local CA and a leaf for
     # 127.0.0.1, renewed when older than 20 days.
     if [ ! -s "$RUN/tls/api.pem" ] || [ -n "$(find "$RUN/tls/api.pem" -mtime +20 2>/dev/null)" ]; then

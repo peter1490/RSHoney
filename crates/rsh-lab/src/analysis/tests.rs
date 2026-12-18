@@ -171,6 +171,7 @@ pub(crate) fn run(
             rx: BlobRef::default(),
             events,
             expansions,
+            extractions: Vec::new(),
             tls: Vec::new(),
             wire: None,
             outcome: Outcome {
@@ -312,7 +313,8 @@ fn classifies_every_kind() {
             fact: "hostname".into(),
             transform: Transform::Identity,
             confirmed: true,
-            alternatives: Vec::new()
+            alternatives: Vec::new(),
+            index: None
         }
     );
     let counter = field_by_segment(&a, "m0/h/x-request-id/0");

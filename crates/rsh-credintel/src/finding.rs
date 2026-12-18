@@ -238,6 +238,9 @@ pub struct SeverityPolicy {
     pub directory: BTreeMap<MatchClass, Severity>,
     /// Confusable directory matches are lowered to at most this.
     pub confusable_cap: Severity,
+    /// Directory matches on another spelling of a person's name (`jsmith` for
+    /// `john.smith`) are lowered to at most this.
+    pub format_variant_cap: Severity,
     /// Any finding on an internal decoy is raised at least to this.
     pub internal_decoy_floor: Severity,
 }
@@ -276,6 +279,7 @@ impl Default for SeverityPolicy {
             privileged_floor: S::High,
             directory,
             confusable_cap: S::Low,
+            format_variant_cap: S::Medium,
             internal_decoy_floor: S::Critical,
         }
     }

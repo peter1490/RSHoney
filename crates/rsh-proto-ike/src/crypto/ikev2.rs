@@ -54,7 +54,16 @@ pub fn derive(
     spi_i: &[u8; 8],
     spi_r: &[u8; 8],
 ) -> Result<V2Keys, CryptoError> {
-    let key = [ni, nr].concat();
+    // A fixed-key PRF takes half of its key from the start of each nonce (RFC 7296 §2.14).
+    let key = match suite.prf.fixed_key_len() {
+        Some(len) => {
+            let half = len / 2;
+            let a = ni.get(..half.min(ni.len())).unwrap_or(ni);
+            let b = nr.get(..half.min(nr.len())).unwrap_or(nr);
+            [a, b].concat()
+        }
+        None => [ni, nr].concat(),
+    };
     let skeyseed = Zeroizing::new(suite.prf.hmac(&key, &[g_ir]));
     let prf_len = suite.prf.output_len();
     let a_len = suite.integ.map(Integ::key_len).unwrap_or(0);
@@ -110,12 +119,12 @@ pub fn seal(
     out.extend_from_slice(prefix);
     out.extend_from_slice(iv);
     if suite.encr.is_aead() {
-        let tag = cipher::gcm_seal(suite.encr, sk_e, iv, prefix, &mut body)?;
+        let tag = cipher::aead_seal(suite.encr, sk_e, iv, prefix, &mut body)?;
         out.extend_from_slice(&body);
         out.extend_from_slice(&tag);
     } else {
         let integ = suite.integ.ok_or(CryptoError::Unsupported("integrity"))?;
-        cipher::cbc_encrypt(suite.encr, sk_e, iv, &mut body)?;
+        cipher::encrypt(suite.encr, sk_e, iv, &mut body)?;
         out.extend_from_slice(&body);
         let icv = integ.compute(sk_a, &out);
         out.extend_from_slice(&icv);
@@ -156,14 +165,14 @@ pub fn open(
         .ok_or(CryptoError::Invalid("len"))?
         .to_vec();
     if suite.encr.is_aead() {
-        cipher::gcm_open(suite.encr, sk_e, iv, aad, &mut body, icv)?;
+        cipher::aead_open(suite.encr, sk_e, iv, aad, &mut body, icv)?;
     } else {
         let integ = suite.integ.ok_or(CryptoError::Unsupported("integrity"))?;
         let covered = message.get(..ct_end).ok_or(CryptoError::Invalid("len"))?;
         if !integ.verify(sk_a, covered, icv) {
             return Err(CryptoError::Integrity);
         }
-        cipher::cbc_decrypt(suite.encr, sk_e, iv, &mut body)?;
+        cipher::decrypt(suite.encr, sk_e, iv, &mut body)?;
     }
     let pad = usize::from(*body.last().ok_or(CryptoError::Invalid("empty"))?);
     let keep = body
@@ -195,7 +204,7 @@ pub fn psk_auth(prf: HashAlg, psk: &[u8], signed: &[u8]) -> Vec<u8> {
 
 /// Captured IKEv2 shared-key material in this crate's line format (no standard tool format is
 /// known to the authors): `$ikev2-psk$<prf>$<hex signed octets>$<hex AUTH>`, where `<prf>` is
-/// `md5`, `sha1`, `sha256`, `sha384` or `sha512`. A candidate key `k` matches when
+/// `md5`, `sha1`, `sha256`, `sha384`, `sha512`, `aes128-xcbc` or `aes128-cmac`. A candidate key `k` matches when
 /// `psk_auth(prf, k, signed) == AUTH`; see [`check_psk_line`].
 pub fn psk_line(prf: HashAlg, signed: &[u8], auth: &[u8]) -> String {
     format!(
@@ -215,6 +224,8 @@ pub fn check_psk_line(line: &str, candidate: &[u8]) -> Option<bool> {
         "sha256" => HashAlg::Sha256,
         "sha384" => HashAlg::Sha384,
         "sha512" => HashAlg::Sha512,
+        "aes128-xcbc" => HashAlg::AesXcbcPrf128,
+        "aes128-cmac" => HashAlg::AesCmacPrf128,
         _ => return None,
     };
     let signed = hex::decode(parts.next()?).ok()?;
@@ -229,5 +240,7 @@ fn prf_name(prf: HashAlg) -> &'static str {
         HashAlg::Sha256 => "sha256",
         HashAlg::Sha384 => "sha384",
         HashAlg::Sha512 => "sha512",
+        HashAlg::AesXcbcPrf128 => "aes128-xcbc",
+        HashAlg::AesCmacPrf128 => "aes128-cmac",
     }
 }

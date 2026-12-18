@@ -3,8 +3,19 @@
 //! * 2.0.2 and 2.1: HMAC-SHA256 keyed with the session key (MS-SMB2 3.1.4.1).
 //! * 3.0, 3.0.2, 3.1.1: AES-128-CMAC keyed with a key derived by the SP800-108 counter-mode KDF
 //!   (MS-SMB2 3.1.4.2), with the pre-authentication hash as context for 3.1.1.
+//! * 3.1.1 with `SMB2_SIGNING_CAPABILITIES`: HMAC-SHA256, AES-128-CMAC or AES-128-GMAC as
+//!   negotiated (MS-SMB2 3.1.4.1: the GMAC nonce is the `MessageId` followed by a 32-bit word
+//!   whose bit 0 marks a response and bit 1 a `CANCEL` request).
+//! * SMB 3.x encryption (MS-SMB2 2.2.41, 3.1.4.3): the `SMB2_TRANSFORM_HEADER`, AES-128/256 in
+//!   CCM or GCM mode, keys derived with the same KDF (`SMB2AESCCM` / `ServerIn `, `ServerOut`
+//!   for 3.0 and 3.0.2; `SMBC2SCipherKey` / `SMBS2CCipherKey` with the pre-authentication hash
+//!   for 3.1.1, L = 256 for the 256-bit ciphers).
 
-use aes::Aes128;
+use aes::{Aes128, Aes256};
+use aes_gcm::aead::inout::InOutBuf;
+use aes_gcm::aead::{Nonce, Tag};
+use aes_gcm::{AeadInOut, Aes128Gcm, Aes256Gcm};
+use ccm::consts::{U11, U16};
 use cmac::Cmac;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha512};
@@ -21,6 +32,7 @@ pub(crate) const FLAG_SIGNED: u32 = 0x0000_0008;
 pub(crate) enum SigningAlgo {
     HmacSha256,
     AesCmac,
+    AesGmac,
 }
 
 /// A session's signing key.
@@ -42,25 +54,227 @@ pub(crate) fn session_key16(gss_key: &[u8]) -> [u8; 16] {
 /// SP800-108 KDF in counter mode with HMAC-SHA256, one iteration, L = 128.
 pub(crate) fn kdf(key: &[u8; 16], label: &[u8], context: &[u8]) -> [u8; 16] {
     let mut out = [0u8; 16];
-    let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(key) else {
-        return out;
-    };
-    mac.update(&1u32.to_be_bytes());
-    mac.update(label);
-    mac.update(&[0]);
-    mac.update(context);
-    mac.update(&128u32.to_be_bytes());
-    let tag = mac.finalize().into_bytes();
-    for (d, s) in out.iter_mut().zip(tag.iter()) {
+    let full = kdf_bits(key, label, context, 128);
+    for (d, s) in out.iter_mut().zip(full.iter()) {
         *d = *s;
     }
     out
 }
 
+/// SP800-108 KDF in counter mode with HMAC-SHA256, one iteration, `bits` = 128 or 256: the
+/// first `bits / 8` bytes of `HMAC(key, 00000001 || label || 00 || context || L)`.
+fn kdf_bits(key: &[u8], label: &[u8], context: &[u8], bits: u32) -> Vec<u8> {
+    let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(key) else {
+        return vec![0u8; (bits / 8) as usize];
+    };
+    mac.update(&1u32.to_be_bytes());
+    mac.update(label);
+    mac.update(&[0]);
+    mac.update(context);
+    mac.update(&bits.to_be_bytes());
+    let tag = mac.finalize().into_bytes();
+    tag.iter().take((bits / 8) as usize).copied().collect()
+}
+
+/// Length of an `SMB2_TRANSFORM_HEADER`.
+pub(crate) const TRANSFORM_LEN: usize = 52;
+
+/// An SMB 3.x cipher (MS-SMB2 2.2.3.1.2 cipher identifiers 1 to 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CipherAlgo {
+    Aes128Ccm,
+    Aes128Gcm,
+    Aes256Ccm,
+    Aes256Gcm,
+}
+
+impl CipherAlgo {
+    /// The cipher with this identifier.
+    pub(crate) fn from_id(id: u16) -> Option<Self> {
+        match id {
+            1 => Some(Self::Aes128Ccm),
+            2 => Some(Self::Aes128Gcm),
+            3 => Some(Self::Aes256Ccm),
+            4 => Some(Self::Aes256Gcm),
+            _ => None,
+        }
+    }
+
+    /// Bytes of the transform header's 16-byte `Nonce` field the cipher uses.
+    pub(crate) fn nonce_len(self) -> usize {
+        match self {
+            Self::Aes128Ccm | Self::Aes256Ccm => 11,
+            Self::Aes128Gcm | Self::Aes256Gcm => 12,
+        }
+    }
+
+    fn key_bits(self) -> u32 {
+        match self {
+            Self::Aes128Ccm | Self::Aes128Gcm => 128,
+            Self::Aes256Ccm | Self::Aes256Gcm => 256,
+        }
+    }
+}
+
+/// A session's encryption keys, from the server's point of view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CipherKeys {
+    pub(crate) algo: CipherAlgo,
+    /// Decrypts what the client sends (`Session.DecryptionKey`).
+    pub(crate) server_in: Vec<u8>,
+    /// Encrypts what the server sends (`Session.EncryptionKey`).
+    pub(crate) server_out: Vec<u8>,
+}
+
+/// Derives a session's encryption keys for dialect 3.0 and later (MS-SMB2 3.3.5.5.3).
+/// `None` below 3.0 or for an unknown cipher.
+pub(crate) fn derive_cipher_keys(
+    dialect: u16,
+    gss_key: &[u8],
+    preauth: Option<&[u8; 64]>,
+    cipher_id: u16,
+) -> Option<CipherKeys> {
+    if dialect < 0x0300 {
+        return None;
+    }
+    let algo = CipherAlgo::from_id(cipher_id)?;
+    let bits = algo.key_bits();
+    // 128-bit keys derive from Session.SessionKey (16 bytes), 256-bit keys from the full key.
+    let key16 = session_key16(gss_key);
+    let base: &[u8] = if bits == 256 && !gss_key.is_empty() {
+        gss_key
+    } else {
+        &key16
+    };
+    let (server_in, server_out) = if dialect >= 0x0311 {
+        let ctx: &[u8] = match preauth {
+            Some(h) => h,
+            None => &[],
+        };
+        (
+            kdf_bits(base, b"SMBC2SCipherKey\0", ctx, bits),
+            kdf_bits(base, b"SMBS2CCipherKey\0", ctx, bits),
+        )
+    } else {
+        (
+            kdf_bits(base, b"SMB2AESCCM\0", b"ServerIn \0", bits),
+            kdf_bits(base, b"SMB2AESCCM\0", b"ServerOut\0", bits),
+        )
+    };
+    Some(CipherKeys {
+        algo,
+        server_in,
+        server_out,
+    })
+}
+
+type Aes128Ccm = ccm::Ccm<Aes128, U16, U11>;
+type Aes256Ccm = ccm::Ccm<Aes256, U16, U11>;
+
+fn seal_with<A: AeadInOut + KeyInit>(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    buf: &mut [u8],
+) -> Option<[u8; 16]> {
+    let cipher = A::new_from_slice(key).ok()?;
+    let nonce = Nonce::<A>::try_from(nonce).ok()?;
+    let tag = cipher
+        .encrypt_inout_detached(&nonce, aad, InOutBuf::from(buf))
+        .ok()?;
+    let mut out = [0u8; 16];
+    if tag.len() != 16 {
+        return None;
+    }
+    out.copy_from_slice(tag.as_slice());
+    Some(out)
+}
+
+fn open_with<A: AeadInOut + KeyInit>(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    buf: &mut [u8],
+    tag: &[u8],
+) -> bool {
+    let Ok(cipher) = A::new_from_slice(key) else {
+        return false;
+    };
+    let (Ok(nonce), Ok(tag)) = (Nonce::<A>::try_from(nonce), Tag::<A>::try_from(tag)) else {
+        return false;
+    };
+    cipher
+        .decrypt_inout_detached(&nonce, aad, InOutBuf::from(buf), &tag)
+        .is_ok()
+}
+
+/// Decrypts a transform message (`0xFD 'SMB'`). Returns the header's `SessionId` and the
+/// plaintext, or `None` when the header is malformed or authentication fails.
+pub(crate) fn decrypt(keys: &CipherKeys, msg: &[u8]) -> Option<Vec<u8>> {
+    let header = msg.get(..TRANSFORM_LEN)?;
+    let body = msg.get(TRANSFORM_LEN..)?;
+    let size = u32::from_le_bytes(header.get(36..40)?.try_into().ok()?);
+    if usize::try_from(size).ok()? != body.len() {
+        return None;
+    }
+    let tag = header.get(4..20)?;
+    let nonce = header.get(20..20 + keys.algo.nonce_len())?;
+    let aad = header.get(20..TRANSFORM_LEN)?;
+    let mut buf = body.to_vec();
+    let key = &keys.server_in;
+    let ok = match keys.algo {
+        CipherAlgo::Aes128Ccm => open_with::<Aes128Ccm>(key, nonce, aad, &mut buf, tag),
+        CipherAlgo::Aes128Gcm => open_with::<Aes128Gcm>(key, nonce, aad, &mut buf, tag),
+        CipherAlgo::Aes256Ccm => open_with::<Aes256Ccm>(key, nonce, aad, &mut buf, tag),
+        CipherAlgo::Aes256Gcm => open_with::<Aes256Gcm>(key, nonce, aad, &mut buf, tag),
+    };
+    ok.then_some(buf)
+}
+
+/// `SessionId` of a transform message.
+pub(crate) fn transform_session_id(msg: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(msg.get(44..52)?.try_into().ok()?))
+}
+
+/// Builds a transform message around `plain` (MS-SMB2 3.1.4.3): `nonce` fills the first
+/// `nonce_len` bytes of the `Nonce` field, the rest stays zero; `Flags` is 1 (encrypted).
+pub(crate) fn encrypt(
+    keys: &CipherKeys,
+    nonce: &[u8; 16],
+    session_id: u64,
+    plain: &[u8],
+) -> Option<Vec<u8>> {
+    let size = u32::try_from(plain.len()).ok()?;
+    let n = keys.algo.nonce_len();
+    let mut out = Vec::with_capacity(TRANSFORM_LEN + plain.len());
+    out.extend_from_slice(b"\xfdSMB");
+    out.extend_from_slice(&[0u8; 16]);
+    let mut field = [0u8; 16];
+    field[..n].copy_from_slice(nonce.get(..n)?);
+    out.extend_from_slice(&field);
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&session_id.to_le_bytes());
+    let mut buf = plain.to_vec();
+    let aad = out.get(20..TRANSFORM_LEN)?.to_vec();
+    let key = &keys.server_out;
+    let nonce = &field[..n];
+    let tag = match keys.algo {
+        CipherAlgo::Aes128Ccm => seal_with::<Aes128Ccm>(key, nonce, &aad, &mut buf),
+        CipherAlgo::Aes128Gcm => seal_with::<Aes128Gcm>(key, nonce, &aad, &mut buf),
+        CipherAlgo::Aes256Ccm => seal_with::<Aes256Ccm>(key, nonce, &aad, &mut buf),
+        CipherAlgo::Aes256Gcm => seal_with::<Aes256Gcm>(key, nonce, &aad, &mut buf),
+    }?;
+    out.get_mut(4..20)?.copy_from_slice(&tag);
+    out.extend_from_slice(&buf);
+    Some(out)
+}
+
 /// Derives the signing key of a session.
 ///
 /// `signing_algo_id` is the algorithm negotiated through `SMB2_SIGNING_CAPABILITIES`
-/// (0 HMAC-SHA256, 1 AES-CMAC), if any.
+/// (0 HMAC-SHA256, 1 AES-CMAC, 2 AES-GMAC), if any.
 pub(crate) fn derive_signing_key(
     dialect: u16,
     gss_key: &[u8],
@@ -85,6 +299,7 @@ pub(crate) fn derive_signing_key(
     };
     let algo = match signing_algo_id {
         Some(0) => SigningAlgo::HmacSha256,
+        Some(2) => SigningAlgo::AesGmac,
         _ => SigningAlgo::AesCmac,
     };
     SigningKey { algo, key }
@@ -111,8 +326,42 @@ fn mac16(key: &SigningKey, msg: &[u8]) -> [u8; 16] {
                 }
             }
         }
+        SigningAlgo::AesGmac => {
+            if let Some(tag) = gmac(&key.key, msg) {
+                out = tag;
+            }
+        }
     }
     out
+}
+
+/// AES-128-GMAC of a whole SMB2 message (signature field already zeroed): AES-GCM with the
+/// message as associated data and no plaintext.
+fn gmac(key: &[u8; 16], msg: &[u8]) -> Option<[u8; 16]> {
+    let mut nonce = [0u8; 12];
+    nonce[..8].copy_from_slice(msg.get(24..32)?);
+    let flags = u32::from_le_bytes(msg.get(16..20)?.try_into().ok()?);
+    let command = u16::from_le_bytes(msg.get(12..14)?.try_into().ok()?);
+    let mut word = 0u32;
+    if flags & 0x1 != 0 {
+        word |= 0x1;
+    }
+    if command == 0x000C {
+        word |= 0x2;
+    }
+    nonce[8..].copy_from_slice(&word.to_le_bytes());
+    let cipher = <Aes128Gcm as KeyInit>::new_from_slice(key).ok()?;
+    let mut empty: [u8; 0] = [];
+    let tag = cipher
+        .encrypt_inout_detached(
+            &Nonce::<Aes128Gcm>::from(nonce),
+            msg,
+            InOutBuf::from(&mut empty[..]),
+        )
+        .ok()?;
+    let mut out = [0u8; 16];
+    out.copy_from_slice(tag.as_slice());
+    Some(out)
 }
 
 /// Signs one SMB2 message in place: sets `SMB2_FLAGS_SIGNED`, zeroes then fills `Signature`.
@@ -217,6 +466,41 @@ mod tests {
         assert_eq!(k2.algo, SigningAlgo::HmacSha256);
         assert_eq!(&k2.key[..8], &[7u8; 8]);
         assert_eq!(&k2.key[8..], &[0u8; 8]);
+    }
+
+    #[test]
+    fn aes_gmac_is_gcm_with_empty_plaintext() {
+        // NIST GCM test case 2 (key 0, IV 0, one zero block of plaintext) gives tag
+        // ab6e47d42cec13bdf53a67b21257bddf; with no plaintext and no AAD (test case 1) the tag
+        // is 58e2fccefa7e3061367f1d57a4e7455a. A 32-byte "message" of zeroes is used as AAD here,
+        // so check instead that signing and verification agree and depend on direction.
+        let key = SigningKey {
+            algo: SigningAlgo::AesGmac,
+            key: [0u8; 16],
+        };
+        let mut req = vec![0u8; 80];
+        req[..4].copy_from_slice(b"\xfeSMB");
+        let mut resp = req.clone();
+        resp[16] = 0x01;
+        sign(&key, &mut req);
+        sign(&key, &mut resp);
+        assert!(verify(&key, &req));
+        assert!(verify(&key, &resp));
+        assert_ne!(req[48..64], resp[48..64]);
+        let cipher =
+            <Aes128Gcm as KeyInit>::new_from_slice(&[0u8; 16]).unwrap_or_else(|_| panic!());
+        let mut empty: [u8; 0] = [];
+        let tag = cipher
+            .encrypt_inout_detached(
+                &Nonce::<Aes128Gcm>::from([0u8; 12]),
+                &[],
+                InOutBuf::from(&mut empty[..]),
+            )
+            .unwrap_or_else(|_| panic!());
+        assert_eq!(
+            tag.as_slice(),
+            unhex("58e2fccefa7e3061367f1d57a4e7455a").as_slice()
+        );
     }
 
     #[test]

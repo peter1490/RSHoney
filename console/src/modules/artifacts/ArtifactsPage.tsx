@@ -1,5 +1,5 @@
 import { useLocation, useNavigate } from 'react-router';
-import type { Artifact, Confidence, DetonationState, Verdict } from '@/api/schemas';
+import type { ArrivalKind, Artifact, Confidence, DetonationState, Verdict } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { Badge, Page, PageHeader } from '@/components';
 import {
@@ -37,6 +37,16 @@ export const DETONATION_LABEL: Record<DetonationState, string> = {
   running: 'Running',
   completed: 'Completed',
   failed: 'Failed',
+};
+
+/** How an artifact arrived (`ArrivalKind`). */
+export const CHANNEL_LABEL: Record<ArrivalKind, string> = {
+  upload: 'Uploaded',
+  fetch_attempt: 'Fetched by the proxy',
+  command_argument: 'Inline in a command',
+  mail_attachment: 'Mail attachment',
+  derived: 'Derived by analysis',
+  other: 'Other',
 };
 
 export const CONFIDENCE_LABEL: Record<Confidence, string> = {
@@ -80,6 +90,23 @@ export const ARTIFACT_COLUMNS: readonly ColumnDef<Artifact>[] = [
     sortable: false,
   },
   { id: 'file_type', header: 'Type', value: (a) => a.file_type, width: 100 },
+  {
+    id: 'mime',
+    header: 'Media type',
+    value: (a) => a.mime ?? '',
+    cell: (a) => <span className={styles.mono}>{a.mime ?? '—'}</span>,
+    width: 160,
+    sortable: false,
+    defaultHidden: true,
+  },
+  {
+    id: 'channel',
+    header: 'Arrived',
+    value: (a) => (a.channels ?? []).map((c) => CHANNEL_LABEL[c]),
+    cell: (a) => (a.channels ?? []).map((c) => CHANNEL_LABEL[c]).join(', ') || '—',
+    width: 170,
+    sortable: false,
+  },
   {
     id: 'size',
     header: 'Size',

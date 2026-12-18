@@ -71,6 +71,10 @@ pub struct EventContext {
     pub session: Option<SessionTag>,
     /// Whether the traffic was inside TLS terminated by the sink CA.
     pub tls: bool,
+    /// The twin gateway that relayed the connection (the unique-id of its PROXY header),
+    /// when it arrived on a gateway listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
 }
 
 /// What the fake internet did with an attempt.
@@ -221,6 +225,12 @@ pub struct FetchRecord {
     pub answer: Answer,
     pub content_type: Option<String>,
     pub elapsed_ms: u64,
+    /// Answered from the response cache (no hop; nothing left the fake internet).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
+    /// The policy that governed the fetch (a decoy's own, or the strictest fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::fetch::PolicyScope>,
 }
 
 /// Everything the fake internet reports.

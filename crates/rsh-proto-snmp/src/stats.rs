@@ -69,6 +69,8 @@ counters! {
     SnmpOutGenErrs = [1, 3, 6, 1, 2, 1, 11, 24, 0],
     /// snmpOutGetResponses.
     SnmpOutGetResponses = [1, 3, 6, 1, 2, 1, 11, 28, 0],
+    /// snmpOutTraps.
+    SnmpOutTraps = [1, 3, 6, 1, 2, 1, 11, 29, 0],
     /// snmpSilentDrops.
     SnmpSilentDrops = [1, 3, 6, 1, 2, 1, 11, 31, 0],
     /// snmpProxyDrops.

@@ -200,6 +200,10 @@ engine and opens nothing.
 | `delivery.dead_letter_capacity` / `log_capacity` | 1024 / 4096 | |
 | `honeytokens.keyring_file` + `kinds_file` | none | Must be given together. A `Scanner` in `Services` takes precedence. |
 | `secret_env_prefix` | none | Sink secrets are read from `<prefix><NAME>`. The prefix matches `[A-Z0-9_]{4,}`. A `SecretResolver` in `Services` takes precedence. Without either, no secret resolves. |
+| `destinations[].package` | false | `file` sinks only: also write a signed evidence package per export file. Needs `packages`. |
+| `delivery.state_dir` / `sync` / `log_file_bytes` / `log_files` | none / false / 64 MiB / 8 | Directory of the durable delivery log and dead-letter journal. |
+| `public_suffix` | none | rsh-publish `PublicSuffixPolicy` (`file`, `sha256`, `include_private`, `max_bytes`), used by feeds without their own. |
+| `packages.signing_key_file` / `key_id` / `created_by` / `max_file_bytes` | none / (required) / rsh-workers / 64 MiB | Ed25519 seed file (at most 4 KiB) and key identifier of the packages. |
 
 Example: `tests/fixtures/stage-publish/illustrative-publish-stage.yaml` (illustrative and
 unverified; `.zz` and documentation-range placeholders).
@@ -255,3 +259,16 @@ Policy evaluation of arbitrary values is covered by a proptest in `policy.rs`.
   entries first. An evicted value may be published again before its expiry.
 - **Reputation feedback.** Nothing comes back from destinations. There is no false-positive
   report or revocation.
+- **Durable delivery state.** With `delivery.state_dir`, the delivery log (`delivery.jsonl`,
+  rotated) and the dead letters (journal, replayed at start) are rsh-publish's file stores;
+  a test-provided `MemoryDeliveryLog` still takes precedence. Dead letters are kept for
+  operators: the stage's own resubmission works from its outbox, so the journal is not
+  drained by it.
+- **Public suffixes.** `public_suffix` (an operator file) is loaded once and given to every
+  feed whose own policy names none; a feed's own `public_suffix` wins.
+- **Signed packages.** `file` destinations with `package: true` also write
+  `{prefix}-{batch}.package.tar`, signed with the key of `packages.signing_key_file` (seed
+  in hex or base64; the public key is logged at start). The package is built from the
+  export file read back after it is written; a crash between the two leaves an export
+  without its package until that batch is retried. Key rotation and the distribution of
+  public keys are the operator's. None of this is tested yet.

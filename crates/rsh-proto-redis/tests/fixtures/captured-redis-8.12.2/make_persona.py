@@ -100,6 +100,30 @@ def blob(h):
     return b""
 
 
+def corpus_records(probe):
+    """(run record, received bytes) of every repetition of a corpus probe."""
+    out = []
+    with open(f"{CAP}/runs.jsonl") as f:
+        for line in f:
+            r = json.loads(line)
+            if r["probe"] == probe:
+                out.append((r, blob(r["rx"]["sha256"])))
+    return out
+
+
+def cli_block(command):
+    """Output lines of one command of the real-client transcript (clients/ref.txt)."""
+    with open(os.path.join(SRC, "clients", "ref.txt"), encoding="utf-8") as f:
+        lines = f.read().split("\n")
+    i = lines.index(f"### {command}")
+    out = []
+    for ln in lines[i + 1:]:
+        if ln.startswith("### "):
+            break
+        out.append(ln)
+    return out
+
+
 def corpus_runs(probe):
     out = []
     with open(f"{CAP}/runs.jsonl") as f:
@@ -364,7 +388,17 @@ PLACEHOLDER = {
     "keyspace_hits": "{keyspace_hits}",
     "keyspace_misses": "{keyspace_misses}",
     "total_error_replies": "{total_error_replies}",
-    "rdb_last_save_time": "{start_time}",
+    # Server-wide state the engine keeps (moved by SAVE, BGSAVE, BGREWRITEAOF, PSYNC and
+    # writes; the corpus `psync` probe shows each of them move, see the replication section).
+    "rdb_last_save_time": "{rdb_last_save_time}",
+    "rdb_saves": "{rdb_saves}",
+    "rdb_changes_since_last_save": "{rdb_changes_since_last_save}",
+    "rdb_bgsave_in_progress": "{rdb_bgsave_in_progress}",
+    "aof_rewrite_scheduled": "{aof_rewrite_scheduled}",
+    "total_forks": "{total_forks}",
+    "sync_full": "{sync_full}",
+    "master_replid": "{master_replid}",
+    "master_repl_offset": "{master_repl_offset}",
     # Equal to errorstat_WRONGPASS (checked below): baseline plus the decoy's own refusals.
     "acl_access_denied_auth": "{auth_failures}",
 }
@@ -623,6 +657,14 @@ for i in range(0, len(cfg), 2):
     else:
         entry["set_error"] = spec(parse(res)[0])
     config.append(entry)
+# S2 refused `CONFIG SET maxmemory abc` with the memory-value error; S4 accepted 1 and 0.
+# Unit suffixes were not captured: the kind accepts digits only.
+mem_err = err_text(S2, "m-config-set-memory")
+assert probe_args("m-config-set-memory")[3] == "abc"
+assert "'maxmemory'" in mem_err, mem_err
+for c in config:
+    if c["name"] == "maxmemory":
+        c["kind"] = {"memory": {"error": {"error": mem_err.replace("'maxmemory'", "'{param}'")}}}
 cfg_names = {c["name"] for c in config}
 assert err_text(S1, "config-set-dir") == protected_t.replace("{param}", "dir")
 assert err_text(S1, "config-set-immutable") == immutable_t.replace("{param}", "daemonize")
@@ -788,7 +830,8 @@ replies = {
     "debug_default": reply_of(S1, "debug-help"),
     "shutdown": None,
     "monitor": reply_of(S1, "monitor"),
-    "role": reply_of(S1, "role"),
+    "role": spec(parse(step(S1, "role"))[0],
+                 lambda n: {"int": "{master_repl_offset}"} if n == ("int", 0) else None),
     "client_info": client_info,
     "lastsave": "{start_time}",
     "monitor_feed": "{monitor_time} [{db} {client_ip}:{client_port}] {monitor_args}",
@@ -796,6 +839,12 @@ replies = {
         {"bulk": "{master_host}"} if n == ("bulk", probe_args("m-slaveof")[1].encode())
         else {"int": "{master_port}"} if n == ("int", int(probe_args("m-slaveof")[2])) else None)),
 }
+# BGREWRITEAOF while the BGSAVE just started still runs (clients/ref.txt: separate redis-cli
+# processes, SAVE, BGSAVE, BGREWRITEAOF in a row).
+assert cli_block("redis-cli BGSAVE") == ["Background saving started"]
+replies["bgrewriteaof_scheduled"] = {"simple": cli_block("redis-cli BGREWRITEAOF")[0]}
+assert replies["bgrewriteaof_scheduled"]["simple"].endswith(" scheduled")
+assert parse(step(S1, "role"))[0][1][1] == ("int", 0)
 assert step(S2, "m-shutdown") == b"" and S2["m-shutdown"]["closed"]
 assert int(parse(step(S1, "lastsave"))[0][1]) == int(s1_info["Persistence"]["rdb_last_save_time"])
 
@@ -805,6 +854,138 @@ protected = [
     {"name": "module|loadex", "reply": reply_of(S1, "module-loadex")},
     {"name": "module|unload", "reply": reply_of(S1, "module-unload")},
 ]
+
+# ---- replication (corpus probe `psync`: PSYNC ? -1, five repetitions) -------------------------
+
+cfgv = {c["name"]: c["value"] for c in config}
+psync = corpus_records("psync")
+assert len(psync) == 5
+fr_ms, pay_ms, ping_ms, ids = [], [], [], set()
+for k, (r, rx) in enumerate(psync):
+    tx_t = next(e["t_us"] for e in r["events"] if e["dir"] == "tx")
+    rxe = [e for e in r["events"] if e["dir"] == "rx"]
+    m = re.match(rb"\+FULLRESYNC ([0-9a-f]{40}) (\d+)\r\n", rx)
+    assert m and rxe[0]["off"] == 0 and rxe[0]["len"] == m.end(), rx[:80]
+    ids.add(m.group(1).decode())
+    # Each repetition's single ping (14 bytes) moved the offset once.
+    assert int(m.group(2)) == 14 * k, (k, m.group(2))
+    m2 = re.match(rb"\$(\d+)\r\n", rx[m.end():])
+    assert m2, rx[m.end():m.end() + 16]
+    n = int(m2.group(1))
+    body = m.end() + m2.end()
+    rdb = rx[body:body + n]
+    assert rx[body + n:] == b"*1\r\n$4\r\nping\r\n", rx[body + n:]
+    pe = next(e for e in rxe if e["off"] == m.end())
+    fr_ms.append((rxe[0]["t_us"] - tx_t) / 1000)
+    pay_ms.append((pe["t_us"] - rxe[0]["t_us"]) / 1000)
+    ge = next(e for e in rxe if e["off"] <= body + n < e["off"] + e["len"])
+    ping_ms.append((ge["t_us"] - pe["t_us"]) / 1000)
+    if k == 0:
+        rdb0 = rdb
+assert len(ids) == 1
+new_id = ids.pop()
+assert new_id != dict(rep0[6][1])["master_replid"], "a new replication ID with the backlog"
+
+
+def rdb_string(b, i):
+    t, low = b[i] >> 6, b[i] & 0x3F
+    if t == 0:
+        return b[i + 1:i + 1 + low], i + 1 + low
+    if t == 1:
+        n = (low << 8) | b[i + 1]
+        return b[i + 2:i + 2 + n], i + 2 + n
+    assert t == 3 and low in (0, 1, 2), (t, low)
+    w = 1 << low
+    return str(int.from_bytes(b[i + 1:i + 1 + w], "little", signed=True)).encode(), i + 1 + w
+
+
+assert rdb0[:9] == b"REDIS0017"
+i, rdb_aux = 9, []
+while rdb0[i] == 0xFA:
+    key, i = rdb_string(rdb0, i + 1)
+    val, i = rdb_string(rdb0, i)
+    rdb_aux.append((key.decode(), val.decode()))
+assert any(d["name"] == "used_memory" for d in dynamic)
+repl_aux = []
+for key, val in rdb_aux:
+    if key == "redis-ver":
+        assert val == server_version
+        t = "{version}"
+    elif key == "ctime":
+        t = "{unix_time}"
+    elif key == "used-mem":
+        t = "{dyn.used_memory}"
+    elif key == "repl-id":
+        assert val == new_id
+        t = "{replid}"
+    elif key == "repl-offset":
+        assert val == "0"
+        t = "{offset}"
+    else:
+        t = val
+    repl_aux.append([key, t])
+# Encodings of the seed keys in the payload: quicklist of listpacks, string, set listpack and
+# hash listpack, the listpack of the list LZF-compressed (rdbcompression yes).
+want = {"queue:invoices": 0x12, "config:maintenance": 0, "session:3f9c2b1e7d4a": 0,
+        "feature:flags": 0x14, "user:1002": 0x10, "user:1001": 0x10}
+for key, t in want.items():
+    at = rdb0.index(bytes([len(key)]) + key.encode())
+    assert rdb0[at - 1] == t, (key, rdb0[at - 1])
+assert rdb0[rdb0.index(b"\x0equeue:invoices") + 17] == 0xC3, "LZF listpack"
+assert cfgv["rdbcompression"] == "yes" and cfgv["repl-diskless-sync"] == "yes"
+replconf = []
+for opt, args in (("listening-port", ["listening-port", "6380"]), ("capa", ["capa", "eof"]),
+                  ("rdb-only", ["rdb-only", "1"])):
+    rec_r = next(r["reply"] for r in recorded if r["command"] == "REPLCONF" and r["args"] == args)
+    replconf.append({"option": opt, "reply": rec_r})
+rdb_cli = cli_block("rdb")
+assert "sending REPLCONF capa eof" in rdb_cli and any("until EOF marker" in x for x in rdb_cli)
+replication = {
+    "replid": dict(rep0[6][1])["master_replid"],
+    "new_replid": "{rand_hex:40}",
+    "fullresync": {"simple": "FULLRESYNC {replid} {offset}"},
+    "fullresync_delay": {"min_ms": int(min(fr_ms)), "max_ms": int(max(fr_ms)) + 1},
+    "payload_delay": {"min_ms": int(min(pay_ms)), "max_ms": int(max(pay_ms)) + 1},
+    "diskless": {"delay": {"min_ms": 1000 * int(cfgv["repl-diskless-sync-delay"]),
+                           "max_ms": 1000 * int(cfgv["repl-diskless-sync-delay"])},
+                 "mark": "{rand_hex:40}"},
+    "aux": repl_aux,
+    "ping": {"command": ["ping"], "first": {"min_ms": int(min(ping_ms)), "max_ms": int(max(ping_ms)) + 1},
+             "period_ms": 1000 * int(cfgv["repl-ping-replica-period"])},
+    "replconf": replconf,
+}
+
+# ---- ACL (S1/S5 recordings, S2 SETUSER/DELUSER, clients/ref.txt ACL LOG) ---------------------
+
+acl_list = next(r["reply"] for r in recorded if r["command"] == "ACL" and r["args"] == ["LIST"])
+line = acl_list["array"][0]["bulk"]
+assert line.startswith("user default ")
+getuser = next(r["reply"] for r in recorded if r["command"] == "ACL" and r["args"] == ["GETUSER", "default"])
+fields = [x["bulk"] for x in getuser["array"][0::2]]
+assert fields == ["flags", "passwords", "commands", "keys", "channels", "selectors"], fields
+# S2: `ACL DELUSER ops` while logged in as ops answered :1 and the connection closed.
+assert S2["m-auth-after-setuser"]["closed"], "deleting the logged-in user closes"
+log_cli = cli_block("redis-cli ACL LOG")
+log_keys = log_cli[0::2][:10]
+assert log_keys == ["count", "reason", "context", "object", "username", "age-seconds",
+                    "client-info", "entry-id", "timestamp-created", "timestamp-last-updated"], log_keys
+log_vals = dict(zip(log_cli[0::2], log_cli[1::2]))
+LOG_VAR = {"count": {"int": "{count}"}, "reason": {"bulk": "{reason}"},
+           "context": {"bulk": "{context}"}, "object": {"bulk": "{object}"},
+           "username": {"bulk": "{username}"}, "age-seconds": {"bulk": "{age_seconds}"},
+           "client-info": {"bulk": "{client_info}"}, "entry-id": {"int": "{entry_id}"},
+           "timestamp-created": {"int": "{created_ms}"},
+           "timestamp-last-updated": {"int": "{updated_ms}"}}
+acl = {
+    "users": [{"name": "default", "rules": line[len("user default "):].split(" ")}],
+    "list_line": "user {name} {acl_rules}",
+    "getuser_fields": fields,
+    "delete_closes": True,
+    "log": {"fields": [[k, LOG_VAR[k]] for k in log_keys],
+            "auth_reason": log_vals["reason"], "auth_context": log_vals["context"],
+            "auth_object": log_vals["object"]},
+    "max_log": int(cfgv["acllog-max-len"]),
+}
 
 # ---- persona --------------------------------------------------------------------------------
 
@@ -891,6 +1072,7 @@ y.add(f"  base_commands: {int(dict(rep0[5][1])['total_commands_processed'])}")
 y.add(f"  base_connections: {int(dict(rep0[5][1])['total_connections_received'])}")
 y.add(f"  base_keyspace_hits: {int(dict(rep0[5][1])['keyspace_hits'])}")
 y.add(f"  base_keyspace_misses: {int(dict(rep0[5][1])['keyspace_misses'])}")
+y.add(f"  base_changes_since_save: {int(dict(rep0[3][1])['rdb_changes_since_last_save'])}")
 y.add("dynamic_values:")
 for d in dynamic:
     y.add(f"  - {j(d)}")
@@ -937,6 +1119,18 @@ y.add('    - ["redis-bits", "64"]')
 y.add('    - ["ctime", "{unix_time}"]')
 y.add("  checksum: true")
 y.add('  existing_dirs: ["/data"]')
+y.add("  compact: { hash_max_entries: hash-max-listpack-entries, hash_max_value: hash-max-listpack-value, "
+      "set_max_intset_entries: set-max-intset-entries, set_max_listpack_entries: set-max-listpack-entries, "
+      "set_max_listpack_value: set-max-listpack-value, list_max_listpack_size: list-max-listpack-size }")
+y.add("  compression: rdbcompression")
+y.add(f"  bgsave: {j(replication['payload_delay'])}")
+y.add("replication:")
+for k, v in replication.items():
+    y.add(f"  {k}: {j(v)}")
+y.add("acl:")
+for k, v in acl.items():
+    y.add(f"  {k}: {j(v)}")
+y.add('maxmemory: { used: "{dyn.used_memory}" }')
 y.add("limits:")
 y.add("  max_bulk_len: 536870912")
 y.add("  max_multibulk_len: 2147483647")

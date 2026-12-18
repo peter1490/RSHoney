@@ -241,12 +241,22 @@ impl ArtifactSink for MemoryArtifacts {
 /// which VM got which address.
 pub trait SessionDirectory: Send + Sync + 'static {
     fn lookup(&self, client: IpAddr) -> Option<SessionTag>;
+
+    /// Lookup for a connection relayed by a twin gateway, which names itself in the PROXY
+    /// header (`gateway`, the twin identifier). Twin-internal addresses are reused across
+    /// twins, so an implementation that knows gateways should not fall back to `client` for a
+    /// gateway it does not know. The default ignores the gateway.
+    fn lookup_via(&self, client: IpAddr, gateway: Option<&str>) -> Option<SessionTag> {
+        let _ = gateway;
+        self.lookup(client)
+    }
 }
 
 /// A session directory filled by explicit registration.
 #[derive(Debug, Default)]
 pub struct StaticSessions {
     map: RwLock<HashMap<IpAddr, SessionTag>>,
+    gateways: RwLock<HashMap<String, SessionTag>>,
 }
 
 impl StaticSessions {
@@ -264,11 +274,31 @@ impl StaticSessions {
     pub fn unregister(&self, client: IpAddr) -> Option<SessionTag> {
         self.map.write().remove(&client)
     }
+
+    /// Associates the twin gateway named `gateway` (the unique-id its PROXY headers carry)
+    /// with `tag`.
+    pub fn register_gateway(&self, gateway: &str, tag: SessionTag) {
+        self.gateways.write().insert(gateway.to_owned(), tag);
+    }
+
+    /// Removes the association of `gateway`.
+    pub fn unregister_gateway(&self, gateway: &str) -> Option<SessionTag> {
+        self.gateways.write().remove(gateway)
+    }
 }
 
 impl SessionDirectory for StaticSessions {
     fn lookup(&self, client: IpAddr) -> Option<SessionTag> {
         self.map.read().get(&client).cloned()
+    }
+
+    /// A relayed connection is attributed by its gateway only: an unknown gateway gives no
+    /// session (and therefore no fetch), whatever its client address.
+    fn lookup_via(&self, client: IpAddr, gateway: Option<&str>) -> Option<SessionTag> {
+        match gateway {
+            Some(g) => self.gateways.read().get(g).cloned(),
+            None => self.lookup(client),
+        }
     }
 }
 

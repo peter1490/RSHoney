@@ -21,13 +21,16 @@ pub mod value;
 
 pub use api::{
     Applied, ChangeSet, Cond, ListQuery, Op, OutboxInput, OutboxMessage, Page, RowPage,
-    StateLimits, StateStore, StateStoreExt,
+    SortedRecords, StateLimits, StateStore, StateStoreExt,
 };
 pub use audit::{AuditInput, AuditRecord, AuditVerification};
 pub use entity::{Entity, Versioned};
 pub use memory::MemoryStateStore;
 pub use pg::{MigrationReport, PgStateStore, migrate};
-pub use pipeline::{AlertDetails, FindingRow, SessionRow, SourceLinkRow, VisitRow};
+pub use pipeline::{
+    AlertDetails, CredentialRow, EnrichmentRow, FindingRow, QuarantineRow, SessionRow,
+    SourceLinkRow, VisitRow,
+};
 pub use query::{
     AggregateValue, RowAggregate, RowCursor, RowFilter, RowQuery, RowSort, SortOrder, SortedPage,
     TextOp,

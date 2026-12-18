@@ -162,6 +162,8 @@ pub enum IdentitySource {
     /// The responder identity the client asked for.
     V2RequestedResponder,
     Eap,
+    /// The user name of an IKEv1 XAUTH reply.
+    Xauth,
 }
 
 /// An identity.
@@ -186,6 +188,61 @@ pub struct CredentialEvent {
     pub matches_persona_key: Option<bool>,
     /// Certificates sent with the attempt.
     pub certificates: Vec<HexBytes>,
+    /// Verification of a signature attempt, when the persona asks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<SignatureCheck>,
+}
+
+/// Outcome of verifying a signature authentication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureCheck {
+    /// Authentication method of the attempt (IKEv1 attribute value or IKEv2 AUTH method).
+    pub method: u64,
+    /// Signature scheme used, for example `rsa-pkcs1-sha1`, `ecdsa-p256-sha256`,
+    /// `rsa-pss-sha256`; `unknown` when it could not be determined.
+    pub algorithm: String,
+    pub verdict: SignatureVerdict,
+    /// The presented certificates examined, end entity first, as credential material.
+    pub chain: Vec<CertificateInfo>,
+    /// Why the verdict is not `valid`, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Verdict on a signature authentication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureVerdict {
+    /// Verified with the end-entity key, chain anchored and in its validity period.
+    Valid,
+    /// Verified, but the chain does not end at a trust anchor.
+    Untrusted,
+    /// Verified, but a certificate is outside its validity period.
+    Expired,
+    /// The signature does not verify with the end-entity key.
+    BadSignature,
+    /// No certificate was presented.
+    NoCertificate,
+    /// A certificate, key or signature could not be decoded.
+    Malformed,
+    /// The method, key type or algorithm is not served.
+    Unsupported,
+}
+
+/// One presented certificate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertificateInfo {
+    /// RFC 4514 subject.
+    pub subject: String,
+    pub issuer: String,
+    /// Serial number, hex.
+    pub serial: String,
+    pub not_before_unix: u64,
+    pub not_after_unix: u64,
+    /// Public key type: `rsa-<bits>`, `ec-p256`, `ec-p384`, `ec-p521` or `other`.
+    pub public_key: String,
+    /// SHA-256 of the DER certificate, hex.
+    pub sha256: String,
 }
 
 /// A configuration request.
@@ -223,6 +280,8 @@ pub enum ProtocolAnomaly {
     OutOfSequence,
     /// A datagram on the NAT-traversal port that is neither IKE nor a keepalive.
     NotIkeOnNatTPort,
+    /// An encrypted IKEv1 message after phase 1 whose HASH(1) does not verify.
+    HashMismatch,
 }
 
 /// Where an anomaly came from.

@@ -130,6 +130,37 @@ pub struct ShellMaterial {
     pub history_length: [u32; 2],
     /// Processes.
     pub processes: Vec<ProcessTemplate>,
+    /// Files in the accounts' home directories (SSH client keys and configuration).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<ShellFileTemplate>,
+}
+
+/// A small file the product's users keep in their home directory. Fields are templates with
+/// the history slots plus `account`; `{token.ssh_key}` in `text` plants an SSH private key
+/// honeytoken that opens `target` (the host the history's commands talk to).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellFileTemplate {
+    /// Path relative to the home directory, `/`-separated (`.ssh/id_ed25519`).
+    pub path: String,
+    /// Permission bits as the product writes them.
+    pub mode: String,
+    /// Content.
+    pub text: String,
+    /// Share of accounts that have the file, per mille.
+    #[serde(default = "always")]
+    pub permille: u32,
+    /// Only accounts of people (administrators), not the product's local administrator.
+    #[serde(default)]
+    pub people_only: bool,
+    /// Path of an earlier file of this list: this one is written only when that one was (an
+    /// SSH client configuration naming the key it uses).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires: Option<String>,
+}
+
+fn always() -> u32 {
+    1000
 }
 
 /// A structured log event kind.
@@ -372,6 +403,33 @@ impl Catalog {
                 && (s.history_length[0] > s.history_length[1] || s.history_length[1] > 10_000)
             {
                 return Err(WorldError::Catalog(format!("`{}` history_length", p.id)));
+            }
+            if let Some(s) = &p.shell {
+                if s.files.len() > 64 {
+                    return Err(WorldError::Catalog(format!(
+                        "`{}` has over 64 shell files",
+                        p.id
+                    )));
+                }
+                for f in &s.files {
+                    let bad_path = f.path.is_empty()
+                        || f.path.len() > 255
+                        || f.path.starts_with('/')
+                        || f.path.split('/').any(|c| c.is_empty() || c == "..");
+                    if bad_path
+                        || f.permille > 1000
+                        || f.text.len() > 65_536
+                        || f.mode.len() > 8
+                        || !f.mode.bytes().all(|b| (b'0'..=b'7').contains(&b))
+                    {
+                        return Err(WorldError::Catalog(format!(
+                            "`{}` shell file `{}`: relative path without `..`, octal mode, \
+                             permille ≤ 1000 and text ≤ 64 KiB",
+                            p.id,
+                            f.path.chars().take(64).collect::<String>()
+                        )));
+                    }
+                }
             }
             if let Some(s) = &p.serial
                 && (s.alphabet.is_empty() || s.length > 64)

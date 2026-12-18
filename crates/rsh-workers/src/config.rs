@@ -118,6 +118,9 @@ pub enum StateConfig {
         /// Chunk size (must fit the bucket's value limit).
         #[serde(default = "default_chunk")]
         chunk_bytes: usize,
+        /// Orphan-chunk sweep.
+        #[serde(default)]
+        orphan_sweep: crate::state::OrphanSweep,
     },
     /// A local file (single-node development).
     File {
@@ -132,6 +135,9 @@ pub enum StateConfig {
         /// Chunk size (at most the store's value limit).
         #[serde(default = "default_chunk")]
         chunk_bytes: usize,
+        /// Orphan-chunk sweep.
+        #[serde(default)]
+        orphan_sweep: crate::state::OrphanSweep,
     },
 }
 
@@ -204,6 +210,9 @@ pub struct StoreSection {
     pub objects: bool,
     /// Keep the publish stage's delivery ledger in the store.
     pub delivery_ledger: bool,
+    /// The periodic job that merges the novelty lanes' deltas into the shared baseline kept
+    /// in the store (off by default).
+    pub novelty_baseline: crate::stages::novelty::BaselineJobSettings,
 }
 
 impl Default for StoreSection {
@@ -214,6 +223,7 @@ impl Default for StoreSection {
             sinks: crate::sinks::store::StoreSinkSettings::default(),
             objects: true,
             delivery_ledger: true,
+            novelty_baseline: crate::stages::novelty::BaselineJobSettings::default(),
         }
     }
 }
@@ -593,6 +603,9 @@ impl WorkersConfig {
         if self.bus.provision && self.bus.topology.is_none() {
             return Err(WorkerError::config("bus.provision needs bus.topology"));
         }
+        if self.store.novelty_baseline.enabled {
+            self.store.novelty_baseline.validate()?;
+        }
         if self.source.consumers.is_empty() {
             return Err(WorkerError::config("source.consumers is empty"));
         }
@@ -610,7 +623,22 @@ impl WorkersConfig {
         if !matches!(self.log.format.as_str(), "json" | "text") {
             return Err(WorkerError::config("log.format must be json or text"));
         }
-        if let StateConfig::Store { name, chunk_bytes } = &self.state {
+        if let StateConfig::Kv { orphan_sweep, .. } | StateConfig::Store { orphan_sweep, .. } =
+            &self.state
+            && orphan_sweep.every > 0
+            && (orphan_sweep.max_keys == 0
+                || orphan_sweep.max_keys > 10_000_000
+                || orphan_sweep.max_deletes == 0
+                || orphan_sweep.list_timeout_ms == 0)
+        {
+            return Err(WorkerError::config(
+                "state.*.orphan_sweep: max_keys in 1..=10000000, max_deletes and list_timeout_ms > 0",
+            ));
+        }
+        if let StateConfig::Store {
+            name, chunk_bytes, ..
+        } = &self.state
+        {
             let ok = !name.is_empty()
                 && name.len() <= 64
                 && name

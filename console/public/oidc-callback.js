@@ -1,5 +1,7 @@
 // Single sign-on callback: posts the authorization code and state to the console window that
-// opened this pop-up (same origin only), removes them from the address bar, and closes.
+// started the request (same origin only), removes them from the address bar, and closes. The
+// request came either from a pop-up (`window.opener`) or, for a silent renewal, from a hidden
+// frame (`window.parent`).
 (function () {
   var params = new URLSearchParams(window.location.search);
   var message = {
@@ -9,8 +11,11 @@
     error: params.get('error'),
   };
   window.history.replaceState(null, '', window.location.pathname);
-  if (window.opener && window.opener !== window) {
-    window.opener.postMessage(message, window.location.origin);
+  var popup = window.opener && window.opener !== window;
+  var framed = !popup && window.parent && window.parent !== window;
+  var target = popup ? window.opener : framed ? window.parent : null;
+  if (target) {
+    target.postMessage(message, window.location.origin);
   }
-  window.close();
+  if (popup) window.close();
 })();

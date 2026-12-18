@@ -26,7 +26,8 @@ pub enum BusError {
     TooLarge {
         /// Size of the rejected item, in bytes.
         size: usize,
-        /// Configured limit, in bytes.
+        /// The limit, in bytes: the stream's or bucket's configured limit, or the server's
+        /// largest payload as announced on connection (0 only when neither is known).
         limit: usize,
     },
     /// No stream captures the subject (or, on JetStream, nobody answered the publish).
@@ -71,6 +72,9 @@ pub enum BusError {
     /// Any other error reported by the backend.
     #[error("backend: {0}")]
     Backend(String),
+    /// The backend does not offer the operation.
+    #[error("unsupported: {0}")]
+    Unsupported(String),
 }
 
 impl BusError {
@@ -99,7 +103,8 @@ impl BusError {
             | BusError::KvConflict(_)
             | BusError::TtlNotEnabled(_)
             | BusError::Closed
-            | BusError::WatchLagged(_) => false,
+            | BusError::WatchLagged(_)
+            | BusError::Unsupported(_) => false,
         }
     }
 }

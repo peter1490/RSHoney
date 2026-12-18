@@ -4,7 +4,8 @@
 //! into a reflection, so the responder bounds every reply: its size may not exceed
 //! `max_response_bytes` nor `request_size × max_amplification`, and each source address has
 //! a token bucket. Requests other than a base-scope search of the root entry are recorded
-//! and left unanswered.
+//! and left unanswered, unless the persona's `cldap.directory` allows anonymous searches of
+//! the directory itself (bounded by entry count and scope, with the anonymous access rules).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use std::time::{Duration, SystemTime};
 use indexmap::IndexMap;
 
 use crate::ber::{DecodeCtx, frame_len};
+use crate::dn;
 use crate::eval::{EntryView, Evaluator, Tri};
 use crate::events::{AnomalyKind, LdapEvent};
 use crate::filter::Filter;
@@ -22,9 +24,10 @@ use crate::msg::{
 };
 use crate::octets::Octets;
 use crate::persona::{
-    CldapPolicy, LdapPersona, Outcome, PersonaError, TemplatePart, expand_template,
+    CldapDirectory, CldapPolicy, LdapPersona, MatchedDn, Outcome, PersonaError, TemplatePart,
+    expand_template,
 };
-use crate::store::{Attribute, DirectoryStore, Entry, Value};
+use crate::store::{Attribute, DirectoryStore, Entry, EntryId, Value};
 
 /// What the caller must do after a datagram.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +61,8 @@ pub struct CldapResponder {
     policy: CldapPolicy,
     directory: Arc<dyn DirectoryStore>,
     peers: IndexMap<IpAddr, Bucket>,
+    /// The anonymous class's hidden-entry filter.
+    hidden_entries: Option<Filter>,
 }
 
 impl std::fmt::Debug for CldapResponder {
@@ -97,11 +102,19 @@ impl CldapResponder {
             field: "cldap".into(),
             reason: "the persona has no cldap section".into(),
         })?;
+        let hidden_entries = match &persona.access.anonymous.hidden_entries {
+            Some(f) => Some(Filter::parse_str(f).map_err(|e| PersonaError {
+                field: "access.anonymous.hidden_entries".into(),
+                reason: e.to_string(),
+            })?),
+            None => None,
+        };
         Ok(Self {
             persona,
             policy,
             directory,
             peers: IndexMap::new(),
+            hidden_entries,
         })
     }
 
@@ -209,11 +222,28 @@ impl CldapResponder {
         let ProtocolOp::SearchRequest(req) = d.message.op else {
             return vec![Self::event(peer, Some(id), None, "refused", n, 0)];
         };
-        if !req.base.is_empty() || req.scope != 0 {
+        let directory = self
+            .policy
+            .directory
+            .filter(|d| !req.base.is_empty() && req.scope >= 0 && req.scope <= d.max_scope);
+        if directory.is_none() && (!req.base.is_empty() || req.scope != 0) {
+            return vec![Self::event(peer, Some(id), Some(&req), "refused", n, 0)];
+        }
+        if directory.is_some() && !p.access.anonymous.search {
             return vec![Self::event(peer, Some(id), Some(&req), "refused", n, 0)];
         }
         let mut actions = Vec::new();
-        let (entry, payloads, tokens) = self.answer(now, id, &req);
+        let (entry, payloads, tokens) = match directory {
+            Some(d) => self.answer_directory(now, id, &req, d),
+            None => {
+                let (entry, payloads, tokens) = self.answer(now, id, &req);
+                let tokens = tokens
+                    .into_iter()
+                    .map(|(t, a)| (t, String::new(), a))
+                    .collect();
+                (entry, payloads, tokens)
+            }
+        };
         let total: usize = payloads.iter().map(Vec::len).sum();
         let bound = self
             .policy
@@ -231,12 +261,12 @@ impl CldapResponder {
             return actions;
         }
         if entry {
-            for t in tokens {
+            for (token, dn, attribute) in tokens {
                 actions.push(CldapAction::Event(Box::new(LdapEvent::HoneytokenRead {
                     message_id: id,
-                    token: t.0,
-                    dn: String::new(),
-                    attribute: Some(t.1),
+                    token,
+                    dn,
+                    attribute,
                     via: "cldap".into(),
                 })));
             }
@@ -264,7 +294,7 @@ impl CldapResponder {
         now: SystemTime,
         id: i64,
         req: &SearchRequest,
-    ) -> (bool, Vec<Vec<u8>>, Vec<(String, String)>) {
+    ) -> (bool, Vec<Vec<u8>>, Vec<(String, Option<String>)>) {
         let p = &self.persona;
         let store = self.directory.as_ref();
         let schema = store.schema();
@@ -365,7 +395,7 @@ impl CldapResponder {
                 if let Some(t) = &a.token
                     && !req.types_only
                 {
-                    tokens.push((t.clone(), a.name.clone()));
+                    tokens.push((t.clone(), Some(a.name.clone())));
                 }
                 out_attrs.push(PartialAttribute {
                     name: Octets::from(a.name.as_str()),
@@ -415,5 +445,240 @@ impl CldapResponder {
             payloads.push(done_bytes);
         }
         (matched, payloads, tokens)
+    }
+
+    /// The result for `outcome` with `matched` as the closest existing entry.
+    fn result(&self, outcome: Outcome, base: &str, matched: Option<&str>) -> LdapResult {
+        let Some(spec) = self.persona.result(outcome) else {
+            return LdapResult::default();
+        };
+        let matched_dn = match spec.matched_dn {
+            MatchedDn::Empty => String::new(),
+            MatchedDn::Closest => matched.unwrap_or_default().to_owned(),
+            MatchedDn::Request => base.to_owned(),
+        };
+        LdapResult {
+            code: spec.code,
+            matched_dn: Octets::from(matched_dn),
+            message: Octets::from(expand_template(&spec.message, &|n| match n {
+                "dn" => Some(base.to_owned()),
+                _ => None,
+            })),
+            referral: None,
+        }
+    }
+
+    /// The closest existing ancestor of `ndn` (display form).
+    fn closest(&self, ndn: &str) -> Option<String> {
+        let store = self.directory.as_ref();
+        let mut cur = ndn;
+        for _ in 0..256 {
+            if cur.is_empty() {
+                return None;
+            }
+            if let Some(e) = store.lookup(cur).and_then(|id| store.entry(id)) {
+                return Some(e.dn.to_string());
+            }
+            cur = dn::split_first(cur).1;
+        }
+        None
+    }
+
+    /// Answers an anonymous search of the directory: entries under the base that match the
+    /// filter, with the anonymous access rules, at most `dir.max_entries`.
+    #[allow(clippy::type_complexity)]
+    fn answer_directory(
+        &self,
+        now: SystemTime,
+        id: i64,
+        req: &SearchRequest,
+        dir: CldapDirectory,
+    ) -> (bool, Vec<Vec<u8>>, Vec<(String, String, Option<String>)>) {
+        let p = &self.persona;
+        let store = self.directory.as_ref();
+        let schema = store.schema();
+        let base_text = String::from_utf8_lossy(&req.base).into_owned();
+        let style = &p.encoding.lengths;
+        let done = |res: LdapResult| {
+            encode_message(
+                &LdapMessage::new(id, ProtocolOp::SearchResultDone(res)),
+                style,
+            )
+        };
+        let Ok(ndn) = schema.normalize_dn(&req.base) else {
+            let r = self.result(Outcome::InvalidDnSyntax, &base_text, None);
+            return (false, vec![done(r)], Vec::new());
+        };
+        let in_context = store
+            .naming_contexts()
+            .iter()
+            .any(|nc| dn::is_under(&ndn, nc));
+        let Some(base_id) = store.lookup(&ndn) else {
+            let r = if in_context {
+                let m = self.closest(&ndn);
+                self.result(Outcome::NoSuchObject, &base_text, m.as_deref())
+            } else {
+                self.result(Outcome::OutsideNamingContexts, &base_text, None)
+            };
+            return (false, vec![done(r)], Vec::new());
+        };
+        let class = &p.access.anonymous;
+        let hidden: Vec<String> = class
+            .hidden_attributes
+            .iter()
+            .chain(p.access.never_returned.iter())
+            .chain(class.self_only_attributes.iter())
+            .map(|a| schema.canonical(a))
+            .collect();
+        let is_hidden = |k: &str| hidden.iter().any(|h| h == k);
+        let ev = Evaluator::new(
+            store,
+            &p.matching,
+            &is_hidden,
+            now,
+            p.limits.max_filter_steps,
+        );
+        let hidden_entry = |e: &Entry, eid: EntryId| {
+            self.hidden_entries.as_ref().is_some_and(|f| {
+                matches!(
+                    ev.eval(
+                        f,
+                        EntryView {
+                            entry: e,
+                            id: Some(eid)
+                        }
+                    ),
+                    Ok(Tri::True)
+                )
+            })
+        };
+        let mut cands: Vec<EntryId> = Vec::new();
+        match req.scope {
+            0 => cands.push(base_id),
+            1 => cands = store.children(base_id),
+            _ => store.subtree(base_id, &mut cands),
+        }
+        let mut limit = dir.max_entries as usize;
+        if let Ok(n) = usize::try_from(req.size_limit)
+            && n > 0
+        {
+            limit = limit.min(n);
+        }
+        if class.size_limit > 0 {
+            limit = limit.min(class.size_limit as usize);
+        }
+        // Selection.
+        let sel = &p.search.selectors;
+        let requested: Vec<String> = req
+            .attributes
+            .iter()
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        let all_user = requested.is_empty() || requested.contains(&sel.all_user);
+        let all_op = sel
+            .all_operational
+            .as_ref()
+            .is_some_and(|o| requested.contains(o));
+        let named: Vec<String> = requested.iter().map(|r| schema.canonical(r)).collect();
+        let take = |key: &str, name: &str, operational: bool| {
+            !is_hidden(key)
+                && (named.iter().any(|n| n == key)
+                    || if operational || schema.is_operational(name) {
+                        all_op
+                    } else {
+                        all_user
+                    })
+        };
+        let mut payloads: Vec<Vec<u8>> = Vec::new();
+        let mut tokens = Vec::new();
+        let mut outcome = Outcome::Success;
+        let mut sent = 0usize;
+        let examine = p.limits.max_examined_entries as usize;
+        for eid in cands.into_iter().take(examine) {
+            let Some(e) = store.entry(eid) else { continue };
+            if hidden_entry(e, eid) {
+                continue;
+            }
+            match ev.eval(
+                &req.filter,
+                EntryView {
+                    entry: e,
+                    id: Some(eid),
+                },
+            ) {
+                Ok(Tri::True) => {}
+                Ok(_) => continue,
+                Err(_) => {
+                    outcome = p.search.work_exhausted;
+                    break;
+                }
+            }
+            if sent >= limit {
+                outcome = Outcome::SizeLimitExceeded;
+                break;
+            }
+            let mut out = Vec::new();
+            for a in &e.attributes {
+                if !take(&a.key, &a.name, false) || a.values.is_empty() {
+                    continue;
+                }
+                if !req.types_only {
+                    for v in &a.values {
+                        if let Some(t) = &v.token {
+                            tokens.push((
+                                t.to_string(),
+                                e.dn.to_string(),
+                                Some(a.name.to_string()),
+                            ));
+                        }
+                    }
+                }
+                out.push(PartialAttribute {
+                    name: Octets::from(&*a.name),
+                    values: if req.types_only {
+                        Vec::new()
+                    } else {
+                        a.values.iter().map(|v| Octets(v.bytes.to_vec())).collect()
+                    },
+                });
+            }
+            for (i, rule) in store.constructed_rules().iter().enumerate() {
+                let key = schema.canonical(rule.attribute());
+                if !take(&key, rule.attribute(), rule.operational()) {
+                    continue;
+                }
+                let values = store.constructed_values(eid, i, now);
+                if values.is_empty() {
+                    continue;
+                }
+                out.push(PartialAttribute {
+                    name: Octets::from(rule.attribute()),
+                    values: if req.types_only {
+                        Vec::new()
+                    } else {
+                        values.into_iter().map(Octets).collect()
+                    },
+                });
+            }
+            if let Some(t) = &e.token {
+                tokens.push((t.to_string(), e.dn.to_string(), None));
+            }
+            payloads.push(encode_message(
+                &LdapMessage::new(
+                    id,
+                    ProtocolOp::SearchResultEntry(SearchResultEntry {
+                        dn: Octets::from(&*e.dn),
+                        attributes: out,
+                    }),
+                ),
+                style,
+            ));
+            sent += 1;
+        }
+        payloads.push(done(self.result(outcome, &base_text, None)));
+        if self.policy.single_datagram {
+            payloads = vec![payloads.concat()];
+        }
+        (sent > 0, payloads, tokens)
     }
 }

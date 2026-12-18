@@ -12,14 +12,21 @@
 //!    thresholds in [`ClassifierConfig`]); the highest score wins if it reaches `min_score`,
 //!    ties going to the more severe class (targeted > hands-on > sprayer > bot).
 //!
-//! Confidence of a scored decision: `min(score, 1) × (1 − 0.5 × min(runner_up / score, 1))`,
-//! so a close second halves it. No class reaching `min_score` gives `unknown` with confidence
-//! 0. The features that decided are returned with their weights.
+//! Confidence of a scored decision: `min(score, 1) × (1 − p × min(runner_up / score, 1))`
+//! with `p = runner_up_penalty` (default 0.5), so a close second halves it. No class reaching
+//! `min_score` gives `unknown` with confidence 0. The features that decided are returned with
+//! their weights. Every weight and threshold is a field of [`ClassifierConfig`] /
+//! [`ClassifierWeights`]; their defaults are named in [`crate::defaults`].
+//!
+//! The features themselves can be computed by the caller or extracted from the session's
+//! observations by a [`crate::FeatureExtractor`] ([`ClassifierConfig::features`]).
 
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::defaults as d;
+use crate::features::{FeatureConfig, FeatureExtractor};
 use crate::stage::Stage;
 
 /// Source classes.
@@ -125,6 +132,18 @@ pub struct ClassifierConfig {
     pub interactive_min_commands: u64,
     /// Smallest winning score.
     pub min_score: f64,
+    /// How much a close runner-up lowers the confidence (see the module documentation).
+    pub runner_up_penalty: f64,
+    /// Share of branded decoys from which the branded-share feature counts for `targeted`.
+    pub targeted_min_branded_share: f64,
+    /// At most this many distinct exploits count as "one exploit" for `exploit_sprayer`.
+    pub sprayer_max_exploits: u64,
+    /// At most this many distinct behaviours count as "one behaviour" for `commodity_bot`.
+    pub bot_max_behaviours: u64,
+    /// Weight of each feature in each class score.
+    pub weights: ClassifierWeights,
+    /// How features are extracted from observations ([`Classifier::feature_extractor`]).
+    pub features: FeatureConfig,
 }
 
 impl Default for ClassifierConfig {
@@ -132,16 +151,92 @@ impl Default for ClassifierConfig {
         Self {
             own_tooling: SourceList::default(),
             research_scanners: SourceList::default(),
-            own_list_confidence: 1.0,
-            research_list_confidence: 0.95,
-            research_user_agent_score: 0.45,
-            high_volume_requests: 100,
-            many_targets: 10,
-            few_targets: 3,
-            regular_timing_max_cv: 0.3,
-            irregular_timing_min_cv: 1.0,
-            interactive_min_commands: 3,
-            min_score: 0.4,
+            own_list_confidence: d::OWN_LIST_CONFIDENCE,
+            research_list_confidence: d::RESEARCH_LIST_CONFIDENCE,
+            research_user_agent_score: d::RESEARCH_USER_AGENT_SCORE,
+            high_volume_requests: d::HIGH_VOLUME_REQUESTS,
+            many_targets: d::MANY_TARGETS,
+            few_targets: d::FEW_TARGETS,
+            regular_timing_max_cv: d::REGULAR_TIMING_MAX_CV,
+            irregular_timing_min_cv: d::IRREGULAR_TIMING_MIN_CV,
+            interactive_min_commands: d::INTERACTIVE_MIN_COMMANDS,
+            min_score: d::CLASSIFIER_MIN_SCORE,
+            runner_up_penalty: d::RUNNER_UP_PENALTY,
+            targeted_min_branded_share: d::TARGETED_MIN_BRANDED_SHARE,
+            sprayer_max_exploits: d::SPRAYER_MAX_EXPLOITS,
+            bot_max_behaviours: d::BOT_MAX_BEHAVIOURS,
+            weights: ClassifierWeights::default(),
+            features: FeatureConfig::default(),
+        }
+    }
+}
+
+/// Weight each feature adds to its class score (defaults in [`crate::defaults`], `W_*`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClassifierWeights {
+    /// `targeted`: organisation-specific names or credentials used.
+    pub targeted_org_names: f64,
+    /// `targeted`: only branded decoys touched (share ≥ `targeted_min_branded_share`).
+    pub targeted_branded_share: f64,
+    /// `targeted`: few targets, with another targeted feature present.
+    pub targeted_few_targets: f64,
+    /// `hands_on_operator`: at least `interactive_min_commands` interactive commands.
+    pub hands_on_interactive: f64,
+    /// `hands_on_operator`: some interactive commands, fewer than the minimum.
+    pub hands_on_some_interactive: f64,
+    /// `hands_on_operator`: irregular timing.
+    pub hands_on_irregular_timing: f64,
+    /// `hands_on_operator`: requests reused information from earlier responses.
+    pub hands_on_adaptation: f64,
+    /// `hands_on_operator`: the session reached the interactive stage.
+    pub hands_on_interactive_stage: f64,
+    /// `exploit_sprayer`: one or a few exploits.
+    pub sprayer_few_exploits: f64,
+    /// `exploit_sprayer`: many targets.
+    pub sprayer_many_targets: f64,
+    /// `exploit_sprayer`: the trigger stage or further.
+    pub sprayer_trigger_stage: f64,
+    /// `exploit_sprayer`: automatic follow-up after the exploit.
+    pub sprayer_follow_up: f64,
+    /// `exploit_sprayer`: regular timing, with another sprayer feature present.
+    pub sprayer_regular_timing: f64,
+    /// `commodity_bot`: high request volume.
+    pub bot_high_volume: f64,
+    /// `commodity_bot`: many targets.
+    pub bot_many_targets: f64,
+    /// `commodity_bot`: regular timing.
+    pub bot_regular_timing: f64,
+    /// `commodity_bot`: a known tool identified.
+    pub bot_known_tool: f64,
+    /// `commodity_bot`: one or a few behaviours, with another bot feature present.
+    pub bot_few_behaviours: f64,
+    /// `commodity_bot`: the check stage at most, with another bot feature present.
+    pub bot_check_stage: f64,
+}
+
+impl Default for ClassifierWeights {
+    fn default() -> Self {
+        Self {
+            targeted_org_names: d::W_TARGETED_ORG_NAMES,
+            targeted_branded_share: d::W_TARGETED_BRANDED_SHARE,
+            targeted_few_targets: d::W_TARGETED_FEW_TARGETS,
+            hands_on_interactive: d::W_HANDS_ON_INTERACTIVE,
+            hands_on_some_interactive: d::W_HANDS_ON_SOME_INTERACTIVE,
+            hands_on_irregular_timing: d::W_HANDS_ON_IRREGULAR_TIMING,
+            hands_on_adaptation: d::W_HANDS_ON_ADAPTATION,
+            hands_on_interactive_stage: d::W_HANDS_ON_INTERACTIVE_STAGE,
+            sprayer_few_exploits: d::W_SPRAYER_FEW_EXPLOITS,
+            sprayer_many_targets: d::W_SPRAYER_MANY_TARGETS,
+            sprayer_trigger_stage: d::W_SPRAYER_TRIGGER_STAGE,
+            sprayer_follow_up: d::W_SPRAYER_FOLLOW_UP,
+            sprayer_regular_timing: d::W_SPRAYER_REGULAR_TIMING,
+            bot_high_volume: d::W_BOT_HIGH_VOLUME,
+            bot_many_targets: d::W_BOT_MANY_TARGETS,
+            bot_regular_timing: d::W_BOT_REGULAR_TIMING,
+            bot_known_tool: d::W_BOT_KNOWN_TOOL,
+            bot_few_behaviours: d::W_BOT_FEW_BEHAVIOURS,
+            bot_check_stage: d::W_BOT_CHECK_STAGE,
         }
     }
 }
@@ -334,6 +429,7 @@ pub struct Classifier {
     cfg: ClassifierConfig,
     own: CompiledList,
     research: CompiledList,
+    extractor: FeatureExtractor,
 }
 
 const SEVERITY_ORDER: [SourceClass; 5] = [
@@ -349,7 +445,24 @@ impl Classifier {
     pub fn new(cfg: ClassifierConfig) -> Result<Self, String> {
         let own = CompiledList::new(&cfg.own_tooling, "own_tooling")?;
         let research = CompiledList::new(&cfg.research_scanners, "research_scanners")?;
-        Ok(Self { cfg, own, research })
+        let extractor =
+            FeatureExtractor::new(cfg.features.clone()).map_err(|e| format!("features: {e}"))?;
+        Ok(Self {
+            cfg,
+            own,
+            research,
+            extractor,
+        })
+    }
+
+    /// The feature extractor built from [`ClassifierConfig::features`].
+    pub fn feature_extractor(&self) -> &FeatureExtractor {
+        &self.extractor
+    }
+
+    /// Extracts the features tracked in `tracker` and classifies them.
+    pub fn classify_tracked(&self, tracker: &crate::FeatureTracker) -> Classification {
+        self.classify(&self.extractor.features(tracker))
     }
 
     /// Classifies one session (or one source over a period).
@@ -416,25 +529,30 @@ impl Classifier {
         scored.push((SourceClass::ResearchScanner, research));
 
         // Targeted.
+        let w = &c.weights;
         let mut t = Vec::new();
         if f.org_specific_names > 0 {
             t.push(feat(
                 "org_specific_names",
                 f.org_specific_names.to_string(),
-                0.6,
+                w.targeted_org_names,
             ));
         }
         if let Some(share) = f.branded_decoy_share
-            && share >= 1.0
+            && share >= c.targeted_min_branded_share
             && f.distinct_targets >= 1
         {
-            t.push(feat("branded_decoy_share", format!("{share:.2}"), 0.25));
+            t.push(feat(
+                "branded_decoy_share",
+                format!("{share:.2}"),
+                w.targeted_branded_share,
+            ));
         }
         if f.distinct_targets >= 1 && f.distinct_targets <= c.few_targets && !t.is_empty() {
             t.push(feat(
                 "distinct_targets",
                 f.distinct_targets.to_string(),
-                0.1,
+                w.targeted_few_targets,
             ));
         }
         scored.push((SourceClass::Targeted, t));
@@ -445,91 +563,103 @@ impl Classifier {
             h.push(feat(
                 "interactive_commands",
                 f.interactive_commands.to_string(),
-                0.5,
+                w.hands_on_interactive,
             ));
         } else if f.interactive_commands > 0 {
             h.push(feat(
                 "interactive_commands",
                 f.interactive_commands.to_string(),
-                0.3,
+                w.hands_on_some_interactive,
             ));
         }
         if irregular {
-            h.push(feat("timing_cv", cv_text(), 0.2));
+            h.push(feat("timing_cv", cv_text(), w.hands_on_irregular_timing));
         }
         if f.adaptation_events > 0 {
             h.push(feat(
                 "adaptation_events",
                 f.adaptation_events.to_string(),
-                0.25,
+                w.hands_on_adaptation,
             ));
         }
         if stage == Some(Stage::Interactive) {
-            h.push(feat("furthest_stage", "interactive".into(), 0.15));
+            h.push(feat(
+                "furthest_stage",
+                "interactive".into(),
+                w.hands_on_interactive_stage,
+            ));
         }
         scored.push((SourceClass::HandsOnOperator, h));
 
         // Exploit sprayer.
         let mut sp = Vec::new();
-        if (1..=2).contains(&f.distinct_exploits) {
+        if (1..=c.sprayer_max_exploits).contains(&f.distinct_exploits) {
             sp.push(feat(
                 "distinct_exploits",
                 f.distinct_exploits.to_string(),
-                0.25,
+                w.sprayer_few_exploits,
             ));
         }
         if f.distinct_targets >= c.many_targets {
             sp.push(feat(
                 "distinct_targets",
                 f.distinct_targets.to_string(),
-                0.25,
+                w.sprayer_many_targets,
             ));
         }
         if stage.is_some_and(|s| s >= Stage::Trigger) {
             sp.push(feat(
                 "furthest_stage",
                 stage.map(Stage::as_str).unwrap_or_default().into(),
-                0.25,
+                w.sprayer_trigger_stage,
             ));
         }
         if f.automatic_follow_up {
-            sp.push(feat("automatic_follow_up", "true".into(), 0.2));
+            sp.push(feat(
+                "automatic_follow_up",
+                "true".into(),
+                w.sprayer_follow_up,
+            ));
         }
         if regular && !sp.is_empty() {
-            sp.push(feat("timing_cv", cv_text(), 0.1));
+            sp.push(feat("timing_cv", cv_text(), w.sprayer_regular_timing));
         }
         scored.push((SourceClass::ExploitSprayer, sp));
 
         // Commodity bot.
         let mut b = Vec::new();
         if f.request_count >= c.high_volume_requests {
-            b.push(feat("request_count", f.request_count.to_string(), 0.2));
+            b.push(feat(
+                "request_count",
+                f.request_count.to_string(),
+                w.bot_high_volume,
+            ));
         }
         if f.distinct_targets >= c.many_targets {
             b.push(feat(
                 "distinct_targets",
                 f.distinct_targets.to_string(),
-                0.2,
+                w.bot_many_targets,
             ));
         }
         if regular {
-            b.push(feat("timing_cv", cv_text(), 0.2));
+            b.push(feat("timing_cv", cv_text(), w.bot_regular_timing));
         }
         if let Some(tool) = &f.known_tool {
-            b.push(feat("known_tool", tool.clone(), 0.2));
+            b.push(feat("known_tool", tool.clone(), w.bot_known_tool));
         }
-        if (1..=2).contains(&f.distinct_behaviours) && !b.is_empty() {
+        if (1..=c.bot_max_behaviours).contains(&f.distinct_behaviours) && !b.is_empty() {
             b.push(feat(
                 "distinct_behaviours",
                 f.distinct_behaviours.to_string(),
-                0.15,
+                w.bot_few_behaviours,
             ));
         }
         if stage.is_none_or(|s| s <= Stage::Check) && !b.is_empty() {
             b.push(feat(
                 "furthest_stage",
                 stage.map_or("none", Stage::as_str).into(),
-                0.15,
+                w.bot_check_stage,
             ));
         }
         scored.push((SourceClass::CommodityBot, b));
@@ -561,7 +691,12 @@ impl Classifier {
                 } else {
                     1.0
                 };
-                let confidence = top.score.min(1.0) * (1.0 - 0.5 * ratio);
+                let penalty = if c.runner_up_penalty.is_finite() {
+                    c.runner_up_penalty.clamp(0.0, 1.0)
+                } else {
+                    d::RUNNER_UP_PENALTY
+                };
+                let confidence = (top.score.min(1.0) * (1.0 - penalty * ratio)).clamp(0.0, 1.0);
                 let mut deciding = scored
                     .into_iter()
                     .find(|(cl, _)| *cl == top.class)

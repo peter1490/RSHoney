@@ -26,6 +26,8 @@ pub enum UploadOrigin {
     LongData,
     /// File content a client sent unsolicited on the local-infile path (MySQL).
     LocalInfile,
+    /// Client data of a `COPY BOTH` stream (standby status, feedback) (PostgreSQL).
+    CopyBoth,
 }
 
 /// What the engine knows about an upload when it starts.

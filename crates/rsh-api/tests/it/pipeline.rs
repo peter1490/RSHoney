@@ -1569,7 +1569,7 @@ async fn run(r: Run<'_>, seed: u64) {
             );
         }
     }
-    // Analyst operations need the clustering engine: refused, not lost.
+    // Names and notes are kept by the API; merges need the clustering engine: refused, not lost.
     if let Some(a) = actors.first() {
         let id = a["id"].as_str().unwrap();
         let r = h
@@ -1579,6 +1579,22 @@ async fn run(r: Run<'_>, seed: u64) {
                 Some(&h.token("ivy", &["intel"])),
                 Some(json!({"name": "Spray crew", "reason": "naming"})),
                 &[("if-match", a["etag"].as_str().unwrap_or_default())],
+            )
+            .await;
+        seen.keep(&r);
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(r.json["actors"][0]["name"], "Spray crew", "{}", r.text());
+        let tag = r.json["actors"][0]["etag"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let r = h
+            .call_with(
+                Method::POST,
+                &format!("/api/v1/actors/{id}/merge"),
+                Some(&h.token("ivy", &["intel"])),
+                Some(json!({"actors": [id], "reason": "same crew"})),
+                &[("if-match", tag.as_str())],
             )
             .await;
         seen.keep(&r);

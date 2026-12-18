@@ -36,6 +36,12 @@ stages:
   credentials:
     keys_file: ${RUN}/workers/credintel-keys.yaml
     allow_ephemeral_keys: false
+    # Illustrative directory and default-credential list (fictional), and the planted
+    # credential the demo generates: they feed directory matches, default-credential
+    # patterns and honey-credential uses.
+    directory_file: ${DEMO}/credintel/illustrative-directory.yaml
+    defaults_file: ${DEMO}/credintel/illustrative-defaults.yaml
+    honey_file: ${RUN}/workers/honey-credentials.yaml
   enrich:
     honeytokens:
       keyring_file: ${RUN}/honeytokens/keyring.yaml

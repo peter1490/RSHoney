@@ -57,9 +57,9 @@ pub struct TemplateConfig {
 impl Default for TemplateConfig {
     fn default() -> Self {
         Self {
-            base_confidence: 0.5,
-            marker_bonus: 0.15,
-            max_confidence: 0.7,
+            base_confidence: crate::defaults::TEMPLATE_BASE_CONFIDENCE,
+            marker_bonus: crate::defaults::TEMPLATE_MARKER_BONUS,
+            max_confidence: crate::defaults::TEMPLATE_MAX_CONFIDENCE,
             strong_path_literal: 8,
             min_body_marker: 8,
             min_payload_marker: 6,

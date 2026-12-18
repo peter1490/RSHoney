@@ -6,6 +6,7 @@ use serde_json::Value;
 use crate::alert::{Alert, NotifyReason, RoutedAlert, Severity};
 use crate::condition::{Condition, EvalCtx};
 use crate::error::LoadIssue;
+use crate::throttle::{DigestSpec, RateLimitSpec};
 
 /// A named destination with a severity floor and optional filters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,6 +31,12 @@ pub struct DestinationSpec {
     /// Condition over the alert's JSON form (`rule_id`, `tags`, `entities.decoy`…).
     #[serde(default)]
     pub when: Option<Value>,
+    /// At most so many notifications per window; beyond, they are digested or dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitSpec>,
+    /// Hold notifications (below a severity) and release them together on a schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<DigestSpec>,
 }
 
 fn yes() -> bool {
@@ -56,6 +63,8 @@ impl DestinationSpec {
             rules: None,
             exclude_rules: Vec::new(),
             when: None,
+            rate_limit: None,
+            digest: None,
         };
         vec![
             d("siem", Severity::Medium, default_notify_on()),
@@ -96,6 +105,7 @@ impl Router {
                     format!("duplicate destination {:?}", s.name),
                 ));
             }
+            crate::throttle::validate(s, &loc)?;
             let cond = match &s.when {
                 Some(w) => Some(Condition::compile(w, &format!("{loc}.when"))?),
                 None => None,
@@ -103,6 +113,11 @@ impl Router {
             dests.push((s.clone(), cond));
         }
         Ok(Self { dests })
+    }
+
+    /// The destination named `name`.
+    pub fn spec(&self, name: &str) -> Option<&DestinationSpec> {
+        self.dests.iter().map(|(d, _)| d).find(|d| d.name == name)
     }
 
     /// Destinations for `alert` at this lifecycle moment.

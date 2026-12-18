@@ -56,6 +56,26 @@ fn parse_arg(name: &'static str, s: &str) -> Result<OffsetDateTime, ToolError> {
         .map_err(|_| ToolError::argument(name, "an RFC 3339 date-time"))
 }
 
+/// Checks optional `from`/`to` arguments that the API defaults itself: each must be RFC 3339,
+/// `from` before `to` when both are given. Returns them in the contract's form (UTC, `Z`).
+pub fn optional_range(
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<(Option<String>, Option<String>), ToolError> {
+    let from_t = from.map(|s| parse_arg("from", s)).transpose()?;
+    let to_t = to.map(|s| parse_arg("to", s)).transpose()?;
+    if let (Some(f), Some(t)) = (from_t, to_t)
+        && f >= t
+    {
+        return Err(ToolError::argument("from", "must be before `to`"));
+    }
+    let fmt = |name: &'static str, t: Option<OffsetDateTime>| {
+        t.map(|t| format_utc(t).ok_or_else(|| ToolError::argument(name, "out of range")))
+            .transpose()
+    };
+    Ok((fmt("from", from_t)?, fmt("to", to_t)?))
+}
+
 fn truncate_secs(t: OffsetDateTime) -> OffsetDateTime {
     t.replace_nanosecond(0).unwrap_or(t)
 }

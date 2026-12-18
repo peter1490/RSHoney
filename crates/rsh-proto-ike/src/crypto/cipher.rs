@@ -1,4 +1,4 @@
-//! Encryption (CBC modes and AES-GCM) and integrity transforms.
+//! Encryption (CBC modes, AES-CTR, AES-GCM and ChaCha20-Poly1305) and integrity transforms.
 
 use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use aes_gcm::aead::{AeadInOut, KeyInit};
@@ -19,6 +19,10 @@ pub enum EncrAlg {
     AesCbc { key_bits: u16 },
     /// AES-GCM with a 16-byte ICV (IKEv2, RFC 5282), key of `key_bits`.
     AesGcm16 { key_bits: u16 },
+    /// AES-CTR (IKEv2, RFC 5930), key of `key_bits`.
+    AesCtr { key_bits: u16 },
+    /// ChaCha20-Poly1305 (IKEv2, RFC 7634).
+    ChaCha20Poly1305,
 }
 
 impl EncrAlg {
@@ -33,7 +37,10 @@ impl EncrAlg {
         match id {
             3 if key_bits.is_none() => Some(Self::TdesCbc),
             12 => aes_bits(key_bits).map(|key_bits| Self::AesCbc { key_bits }),
+            13 => aes_bits(key_bits).map(|key_bits| Self::AesCtr { key_bits }),
             20 => aes_bits(key_bits).map(|key_bits| Self::AesGcm16 { key_bits }),
+            // RFC 7634 §4: no key-length attribute.
+            28 if key_bits.is_none() => Some(Self::ChaCha20Poly1305),
             _ => None,
         }
     }
@@ -50,35 +57,65 @@ impl EncrAlg {
         }
     }
 
-    /// Key bytes to derive (AES-GCM includes the four-byte salt, RFC 5282 §7.1).
+    /// Key bytes to derive (AES-GCM, AES-CTR and ChaCha20-Poly1305 include the four-byte
+    /// salt or nonce: RFC 5282 §7.1, RFC 5930 §2, RFC 7634 §2).
     pub fn key_len(self) -> usize {
         match self {
             Self::DesCbc => 8,
             Self::TdesCbc => 24,
             Self::AesCbc { key_bits } => usize::from(key_bits / 8),
-            Self::AesGcm16 { key_bits } => usize::from(key_bits / 8).saturating_add(4),
+            Self::AesGcm16 { key_bits } | Self::AesCtr { key_bits } => {
+                usize::from(key_bits / 8).saturating_add(4)
+            }
+            Self::ChaCha20Poly1305 => 36,
         }
     }
 
-    /// Cipher block length (the plaintext alignment for CBC modes).
+    /// Cipher block length (the plaintext alignment for CBC modes; the unit of extra padding
+    /// blocks otherwise).
     pub fn block_len(self) -> usize {
         match self {
             Self::DesCbc | Self::TdesCbc => 8,
-            Self::AesCbc { .. } | Self::AesGcm16 { .. } => 16,
+            Self::AesCbc { .. }
+            | Self::AesGcm16 { .. }
+            | Self::AesCtr { .. }
+            | Self::ChaCha20Poly1305 => 16,
         }
     }
 
     /// Length of the explicit IV in an IKEv2 encrypted payload.
     pub fn iv_len(self) -> usize {
         match self {
-            Self::AesGcm16 { .. } => 8,
+            Self::AesGcm16 { .. } | Self::AesCtr { .. } | Self::ChaCha20Poly1305 => 8,
             other => other.block_len(),
         }
     }
 
     /// Whether this is a combined-mode (AEAD) algorithm.
     pub fn is_aead(self) -> bool {
-        matches!(self, Self::AesGcm16 { .. })
+        matches!(self, Self::AesGcm16 { .. } | Self::ChaCha20Poly1305)
+    }
+
+    /// Whether the plaintext must be a whole number of blocks (CBC modes only; counter modes
+    /// and AEADs take any length).
+    pub fn needs_alignment(self) -> bool {
+        matches!(self, Self::DesCbc | Self::TdesCbc | Self::AesCbc { .. })
+    }
+}
+
+/// Encrypts the body of a non-AEAD IKEv2 encrypted payload in place (CBC or CTR).
+pub fn encrypt(alg: EncrAlg, key: &[u8], iv: &[u8], data: &mut [u8]) -> Result<(), CryptoError> {
+    match alg {
+        EncrAlg::AesCtr { key_bits } => super::aesmac::ctr_apply(key_bits, key, iv, data),
+        other => cbc_encrypt(other, key, iv, data),
+    }
+}
+
+/// Decrypts the body of a non-AEAD IKEv2 encrypted payload in place (CBC or CTR).
+pub fn decrypt(alg: EncrAlg, key: &[u8], iv: &[u8], data: &mut [u8]) -> Result<(), CryptoError> {
+    match alg {
+        EncrAlg::AesCtr { key_bits } => super::aesmac::ctr_apply(key_bits, key, iv, data),
+        other => cbc_decrypt(other, key, iv, data),
     }
 }
 
@@ -230,6 +267,58 @@ pub fn gcm_open(
     }
 }
 
+fn chacha_nonce(key: &[u8], iv: &[u8]) -> Result<[u8; 12], CryptoError> {
+    gcm_nonce(key, 32, iv)
+}
+
+/// AEAD seal in place for AES-GCM-16 or ChaCha20-Poly1305; `key` includes the trailing salt.
+/// Returns the 16-byte tag.
+pub fn aead_seal(
+    alg: EncrAlg,
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    data: &mut [u8],
+) -> Result<[u8; 16], CryptoError> {
+    match alg {
+        EncrAlg::AesGcm16 { .. } => gcm_seal(alg, key, iv, aad, data),
+        EncrAlg::ChaCha20Poly1305 => {
+            let nonce = chacha_nonce(key, iv)?;
+            let k = key.get(..32).ok_or(CryptoError::Invalid("ChaCha20 key"))?;
+            gcm_with!(
+                chacha20poly1305::ChaCha20Poly1305,
+                k,
+                nonce,
+                aad,
+                data,
+                seal
+            )
+        }
+        _ => Err(CryptoError::Unsupported("AEAD algorithm")),
+    }
+}
+
+/// AEAD open in place for AES-GCM-16 or ChaCha20-Poly1305; `key` includes the trailing salt.
+pub fn aead_open(
+    alg: EncrAlg,
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    data: &mut [u8],
+    tag: &[u8],
+) -> Result<(), CryptoError> {
+    match alg {
+        EncrAlg::AesGcm16 { .. } => gcm_open(alg, key, iv, aad, data, tag),
+        EncrAlg::ChaCha20Poly1305 => {
+            let tag: &[u8; 16] = tag.try_into().map_err(|_| CryptoError::Integrity)?;
+            let nonce = chacha_nonce(key, iv)?;
+            let k = key.get(..32).ok_or(CryptoError::Invalid("ChaCha20 key"))?;
+            gcm_with!(chacha20poly1305::ChaCha20Poly1305, k, nonce, aad, data, tag)
+        }
+        _ => Err(CryptoError::Unsupported("AEAD algorithm")),
+    }
+}
+
 /// An IKEv2 integrity transform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Integ {
@@ -238,6 +327,10 @@ pub enum Integ {
     HmacSha2_256_128,
     HmacSha2_384_192,
     HmacSha2_512_256,
+    /// `AUTH_AES_XCBC_96` (RFC 3566).
+    AesXcbc96,
+    /// `AUTH_AES_CMAC_96` (RFC 4494).
+    AesCmac96,
 }
 
 impl Integ {
@@ -246,6 +339,8 @@ impl Integ {
         Some(match id {
             1 => Self::HmacMd5_96,
             2 => Self::HmacSha1_96,
+            5 => Self::AesXcbc96,
+            8 => Self::AesCmac96,
             12 => Self::HmacSha2_256_128,
             13 => Self::HmacSha2_384_192,
             14 => Self::HmacSha2_512_256,
@@ -253,34 +348,41 @@ impl Integ {
         })
     }
 
-    fn hash(self) -> HashAlg {
-        match self {
+    fn hash(self) -> Option<HashAlg> {
+        Some(match self {
             Self::HmacMd5_96 => HashAlg::Md5,
             Self::HmacSha1_96 => HashAlg::Sha1,
             Self::HmacSha2_256_128 => HashAlg::Sha256,
             Self::HmacSha2_384_192 => HashAlg::Sha384,
             Self::HmacSha2_512_256 => HashAlg::Sha512,
-        }
+            Self::AesXcbc96 | Self::AesCmac96 => return None,
+        })
     }
 
     /// Key length in bytes.
     pub fn key_len(self) -> usize {
-        self.hash().output_len()
+        self.hash().map_or(16, HashAlg::output_len)
     }
 
     /// Truncated checksum length in bytes.
     pub fn icv_len(self) -> usize {
         match self {
-            Self::HmacMd5_96 | Self::HmacSha1_96 => 12,
+            Self::HmacMd5_96 | Self::HmacSha1_96 | Self::AesXcbc96 | Self::AesCmac96 => 12,
             Self::HmacSha2_256_128 => 16,
             Self::HmacSha2_384_192 => 24,
             Self::HmacSha2_512_256 => 32,
         }
     }
 
-    /// Truncated HMAC of `data`.
+    /// Truncated MAC of `data` (an all-zero checksum when `key` has the wrong length for an
+    /// AES MAC, which then never verifies against an initiator's).
     pub fn compute(self, key: &[u8], data: &[u8]) -> Vec<u8> {
-        let mut out = self.hash().hmac(key, &[data]);
+        let mut out = match (self.hash(), <[u8; 16]>::try_from(key)) {
+            (Some(h), _) => h.hmac(key, &[data]),
+            (None, Ok(k)) if self == Self::AesXcbc96 => super::aesmac::xcbc_mac(&k, data).to_vec(),
+            (None, Ok(k)) => super::aesmac::cmac(&k, data).to_vec(),
+            (None, Err(_)) => vec![0u8; self.icv_len()],
+        };
         out.truncate(self.icv_len());
         out
     }

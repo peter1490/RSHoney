@@ -54,6 +54,11 @@ limits:
   max_statements: 200                   # COM_QUERY, COM_STMT_PREPARE/EXECUTE, …
   statements_exceeded_error: too_many_statements    # persona error key; the session then ends
 bridge: { event_queue: 1024, cancel_grace_ms: 2000 }
+server:                                 # optional: what one server process keeps
+  first_connection_id: 9                # first connection id after a start; each connection
+                                        # takes the next (absent: the persona's range)
+  auth_cache_capacity: 1024             # caching_sha2_password cache (persona fast_auth:
+                                        # cached); FLUSH PRIVILEGES empties it
 ```
 
 Error answers get the variables `name` (the first literal target the classifier found) and
@@ -76,7 +81,15 @@ Build-time warnings:
 
 - **Handshake.** The greeting comes from the persona, with version, capabilities, charset,
   status, connection id range and scramble length. The `ssl` capability is offered only when a
-  TLS persona is bound.
+  TLS persona is bound. With a `server` section the connection ids are one counter per decoy
+  (shared by its surfaces, kept across rebuilds, reset by a node restart like a server
+  restart) and the `caching_sha2_password` cache is the decoy's, so a second login of a
+  cached account takes the fast path as on a real server.
+- **RSA key.** A persona that carries a key pair says the product has one; that key is a lab
+  key and is never served. Each decoy gets its own pair of the same size (`keys.rs`),
+  generated on first use and kept under the node's state directory (kept kind
+  `mysql-rsa-key`), so it survives rebuilds and restarts. An unreadable kept key fails the
+  build with the item to remove.
 - **TLS.** The SSL request goes through `shared::tls`. The persona upgrader stores the
   ClientHello, emits an `rshoney.tls` event and sets `tls_upgraded` in the summary.
 - **Authentication.** The engine runs the persona's plugin per account rule:
@@ -99,7 +112,10 @@ Build-time warnings:
   3. captured classes (stored, then the matching rule's answer: persona error, OK packet or
      recording);
   4. the dialect's recorded exchanges;
-  5. otherwise the persona's `miss` error.
+  5. otherwise the persona's `miss` error. A miss after a honey login, on a decoy whose
+     policy grants a twin, qualifies the actor for the twin on its next connection
+     (`TwinManager::qualify_actor`); `twins.stream` listing `mysql` then hands that
+     connection over from its first byte.
 - **LOCAL INFILE is never requested.** The service never sends the `0xFB` file request,
   whatever the client announces. `LOAD DATA LOCAL INFILE` gets the persona's
   `local_infile_refused` error and a `LocalInfileRequest` db event with `refused: true`. The
@@ -168,10 +184,10 @@ the scramble plugins the password never reaches the service at all.
   this).
 - The engine also verifies scrambles itself, via `known_password`, so each attempt is
   checked twice. This is cheap: SHA1/SHA-256 only.
-- The RSA full-auth path (`caching_sha2_password` or `sha256_password` without TLS) is not
-  exercised by the farm tests; it is covered in the engine.
-- The error variable `name` is the classifier's first target. For `SELECT '<payload>' INTO
-  OUTFILE '/path'` that is the payload, not the path, so the fixtures leave `{name}` out of
-  file errors. *Engine request:* expose path targets separately.
-- No twin hand-off on a miss. Prepared-statement paths are covered only by the arbitrary-bytes
-  proptest, not by a scripted test.
+- Error answers and captured-file names now use the classifier's path targets first (`INTO
+  OUTFILE '/path'`, `LOAD_FILE('/path')`), then its first literal target.
+- A miss hands the actor to a twin only on its next connection: the engine has no
+  mid-session takeover point. Prepared-statement paths are covered only by the
+  arbitrary-bytes proptest, not by a scripted test.
+- The connection counter and the auth cache are in memory: a node restart resets them (as a
+  server restart does), a rebuild does not.

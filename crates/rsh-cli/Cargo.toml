@@ -44,6 +44,10 @@ rustls-platform-verifier = "0.7.1"
 url = "2.5"
 zeroize = "1.9"
 
+[target.'cfg(unix)'.dependencies]
+# Effective user id (owner check on secret files) without unsafe code.
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+
 [dev-dependencies]
 proptest = { workspace = true }
 tempfile = { workspace = true }

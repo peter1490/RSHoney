@@ -302,6 +302,87 @@ pub(crate) fn fs_info(class: u8, v: &VolumePersona) -> Option<(Vec<u8>, usize)> 
     Some((b, fixed))
 }
 
+/// `*_SECURITY_INFORMATION` bits of `AdditionalInformation` (MS-DTYP 2.4.7).
+pub(crate) mod secinfo {
+    pub(crate) const OWNER: u32 = 0x0000_0001;
+    pub(crate) const GROUP: u32 = 0x0000_0002;
+    pub(crate) const DACL: u32 = 0x0000_0004;
+    pub(crate) const SACL: u32 = 0x0000_0008;
+    pub(crate) const LABEL: u32 = 0x0000_0010;
+}
+
+/// `SECURITY_DESCRIPTOR_CONTROL` bits that describe each component (MS-DTYP 2.4.6).
+const SE_OWNER_DEFAULTED: u16 = 0x0001;
+const SE_GROUP_DEFAULTED: u16 = 0x0002;
+const SE_DACL_BITS: u16 = 0x0004 | 0x0008 | 0x0100 | 0x0400 | 0x1000;
+const SE_SACL_BITS: u16 = 0x0010 | 0x0020 | 0x0200 | 0x0800 | 0x2000;
+const SE_SELF_RELATIVE: u16 = 0x8000;
+
+/// The parts of a self-relative security descriptor that `info` asks for (owner, group, DACL,
+/// SACL), as a new self-relative descriptor. Components keep the order they had in `sd`; the
+/// control bits of components left out are cleared. `None` when `sd` is not a well-formed
+/// self-relative descriptor.
+pub(crate) fn filter_security_descriptor(sd: &[u8], info: u32) -> Option<Vec<u8>> {
+    let mut r = crate::wire::Reader::new(sd);
+    let revision = r.u8()?;
+    let sbz1 = r.u8()?;
+    let control = r.u16()?;
+    if control & SE_SELF_RELATIVE == 0 {
+        return None;
+    }
+    // Header order: owner, group, SACL, DACL.
+    let offsets = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
+    let wanted = [
+        info & secinfo::OWNER != 0,
+        info & secinfo::GROUP != 0,
+        info & secinfo::SACL != 0,
+        info & secinfo::DACL != 0,
+    ];
+    let mut parts: Vec<(usize, usize, usize)> = Vec::with_capacity(4);
+    for (i, (&off, &want)) in offsets.iter().zip(wanted.iter()).enumerate() {
+        let off = off as usize;
+        if off == 0 || !want {
+            continue;
+        }
+        let len = if i < 2 {
+            // SID: 8 bytes, then 4 per sub-authority.
+            8usize.checked_add(4usize.checked_mul(usize::from(*sd.get(off.checked_add(1)?)?))?)?
+        } else {
+            usize::from(crate::wire::le_u16(sd, off.checked_add(2)?)?)
+        };
+        if len < 8 {
+            return None;
+        }
+        crate::wire::sub(sd, off, len)?;
+        parts.push((i, off, len));
+    }
+    parts.sort_by_key(|p| p.1);
+    let mut ctl = control;
+    if !wanted[0] {
+        ctl &= !SE_OWNER_DEFAULTED;
+    }
+    if !wanted[1] {
+        ctl &= !SE_GROUP_DEFAULTED;
+    }
+    if !wanted[2] {
+        ctl &= !SE_SACL_BITS;
+    }
+    if !wanted[3] {
+        ctl &= !SE_DACL_BITS;
+    }
+    let mut out = Vec::with_capacity(sd.len());
+    out.put_u8(revision);
+    out.put_u8(sbz1);
+    out.put_u16(ctl);
+    out.put_slice(&[0u8; 16]);
+    for (i, off, len) in parts {
+        let at = u32::try_from(out.len()).ok()?;
+        crate::wire::patch(&mut out, 4 + 4 * i, &at.to_le_bytes());
+        out.put_slice(crate::wire::sub(sd, off, len)?);
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

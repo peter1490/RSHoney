@@ -11,18 +11,35 @@
 //! One engine per lane (partition by source, the segment of `attribute`): its recent rarity
 //! state, follow-up windows and candidate queue are checkpointed in the lane snapshot; a
 //! long-lived baseline from `Services` (or `baseline_file`) is layered under it, read-only.
+//! With the baseline job ([`BaselineJob`], an `Arc<dyn DeltaSink>` in `Services`), lanes hand
+//! their recent state over as numbered deltas at checkpoints and read the merged, stored
+//! baseline instead (exactly-once protocol in `shared.rs`).
+//!
+//! With a [`NoveltyVerdictStore`] in `Services`, lanes poll the analysts' verdicts the API
+//! writes (namespace `novelty_verdicts`) on their tick and apply them to their engine with
+//! `Engine::apply_verdict`, once per checkpointed engine state (`verdicts.rs`).
 //!
 //! Without `markers_file` the stage passes items through.
 
 mod baseline;
 mod config;
+mod job;
 mod observe;
+mod shared;
+mod verdicts;
 
 /// The long-lived baseline shared by the lanes (insert one in `Services`), and the
 /// configuration section.
 pub use self::baseline::SharedBaseline;
-pub use self::config::NoveltyConfig;
+pub use self::config::{DeltaConfig, NoveltyConfig};
+/// The periodic baseline job and what the lanes share with it.
+pub use self::job::{BaselineJob, BaselineJobSettings, BaselineJobStats, FlushReport};
+pub use self::shared::{BaselineSlot, DeltaSink};
+/// The analysts' verdicts for the engine: the store, the configuration section and the
+/// default namespace.
+pub use self::verdicts::{NoveltyVerdictStore, VERDICTS_NAMESPACE, VerdictFeedConfig};
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,8 +54,10 @@ use rsh_novelty::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use self::baseline::Layered;
+use self::baseline::{BaseRef, Layered};
 use self::config::Prepared;
+use self::shared::{LanePending, PendingLayer, PendingLayers};
+use self::verdicts::{SettledVerdicts, VerdictFeed, VerdictTally};
 use crate::error::WorkerError;
 use crate::item::{WorkItem, caps};
 use crate::partition::Partition;
@@ -82,21 +101,46 @@ struct Shared {
     cfg: NoveltyConfig,
     compiled: Option<CompiledMarkers>,
     baseline: Option<SharedBaseline>,
+    /// The baseline job, when it runs.
+    sink: Option<Arc<dyn DeltaSink>>,
+    /// The store of the analysts' verdicts, when polled.
+    verdict_store: Option<Arc<dyn rsh_core::ports::ActorStateStore>>,
 }
 
 impl Shared {
-    fn state(&self, local: MemoryState) -> Box<dyn NoveltyState> {
-        Box::new(Layered::new(local, self.baseline.clone()))
+    fn base(&self) -> BaseRef {
+        match (&self.sink, &self.baseline) {
+            (Some(sink), _) => BaseRef::Slot(sink.slot()),
+            (None, Some(b)) => BaseRef::Fixed(b.clone()),
+            (None, None) => BaseRef::None,
+        }
     }
 
-    fn engine(&self) -> Result<Option<Engine>, String> {
+    /// The baseline in force (what a lane snapshot records).
+    fn current_base(&self) -> Option<SharedBaseline> {
+        match &self.sink {
+            Some(sink) => sink.slot().get(),
+            None => self.baseline.clone(),
+        }
+    }
+
+    fn state(&self, local: MemoryState, pending: &PendingLayers) -> Box<dyn NoveltyState> {
+        let pending = self.sink.as_ref().map(|_| pending.clone());
+        Box::new(Layered::new(local, self.base(), pending))
+    }
+
+    fn engine(&self, pending: &PendingLayers) -> Result<Option<Engine>, String> {
         let Some(c) = &self.compiled else {
             return Ok(None);
         };
         let local = MemoryState::new(self.cfg.engine.state.clone());
-        Engine::with_compiled(self.cfg.engine.clone(), c.clone(), self.state(local))
-            .map(Some)
-            .map_err(|e| e.to_string())
+        Engine::with_compiled(
+            self.cfg.engine.clone(),
+            c.clone(),
+            self.state(local, pending),
+        )
+        .map(Some)
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -120,14 +164,32 @@ pub fn registration() -> StageRegistration {
             .services
             .get::<SharedBaseline>()
             .or_else(|| file_baseline.map(|b| Arc::new(b) as SharedBaseline));
+        let sink = setup.services.get::<Arc<dyn DeltaSink>>();
+        if let (Some(sink), Some(b)) = (&sink, &baseline) {
+            sink.seed(b);
+        }
+        let verdict_store = if cfg.verdicts.enabled {
+            let store = setup.services.get::<NoveltyVerdictStore>().map(|s| s.0);
+            if store.is_none() {
+                tracing::info!(
+                    stage = NAME,
+                    "no store for the analysts' verdicts: verdicts are not applied"
+                );
+            }
+            store
+        } else {
+            None
+        };
         let shared = Arc::new(Shared {
             cfg,
             compiled,
             baseline,
+            sink,
+            verdict_store,
         });
         // An engine is built once here so that a configuration it refuses fails the check.
         if shared
-            .engine()
+            .engine(&PendingLayers::default())
             .map_err(|e| WorkerError::setup(NAME, format!("engine: {e}")))?
             .is_none()
         {
@@ -139,9 +201,11 @@ pub fn registration() -> StageRegistration {
         if setup.check_only {
             tracing::info!(stage = NAME, "configuration checked");
         }
-        let factory = move |_lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
+        let env = setup.env.clone();
+        let factory = move |lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
+            let pending = PendingLayers::default();
             let engine = shared
-                .engine()
+                .engine(&pending)
                 .map_err(|e| WorkerError::setup(NAME, format!("engine: {e}")))?;
             Ok(Box::new(Novelty {
                 state_counters: engine
@@ -152,6 +216,15 @@ pub fn registration() -> StageRegistration {
                 shared: shared.clone(),
                 touched: false,
                 baseline_changed: false,
+                pending,
+                lane: lane.lane,
+                epoch: u64::from_le_bytes(rsh_base::random_array::<8>(env.as_ref())),
+                submitted: BTreeSet::new(),
+                last_split: 0,
+                verdicts: VerdictFeed::new(
+                    shared.cfg.verdicts.clone(),
+                    shared.verdict_store.clone(),
+                ),
             }))
         };
         Ok(Arc::new(factory) as Arc<dyn LaneFactory>)
@@ -164,6 +237,27 @@ struct LaneSnapshot {
     engine: EngineSnapshot,
     /// Size counters of the baseline in force when taken.
     baseline: Option<StateCounters>,
+    /// Deltas split off and not yet covered by the stored baseline (baseline job).
+    #[serde(default)]
+    pending: Vec<PendingSnapshot>,
+    /// Number of the last delta split off.
+    #[serde(default)]
+    next_seq: u64,
+    /// The lane's contributor epoch.
+    #[serde(default)]
+    epoch: Option<u64>,
+    /// Engine time of the last split, in milliseconds.
+    #[serde(default)]
+    last_split: u64,
+    /// Analyst verdict documents settled by this lane (`verdicts.rs`).
+    #[serde(default)]
+    verdicts: SettledVerdicts,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingSnapshot {
+    seq: u64,
+    delta: rsh_novelty::state::StateSnapshot,
 }
 
 /// The stage instance of one lane.
@@ -176,6 +270,19 @@ struct Novelty {
     touched: bool,
     /// The restored snapshot was taken over another baseline.
     baseline_changed: bool,
+    /// Deltas split off for the baseline job and not yet stored by it.
+    pending: PendingLayers,
+    /// Lane index (part of the contributor name).
+    lane: usize,
+    /// Contributor epoch: a lane started without a snapshot numbers its deltas afresh under
+    /// a new name, so they are never mistaken for already-merged ones.
+    epoch: u64,
+    /// Delta numbers submitted by this process (not persisted: a restored lane submits again).
+    submitted: BTreeSet<u64>,
+    /// Engine time of the last split.
+    last_split: u64,
+    /// The analysts' verdicts: settled keys (persisted) and polling.
+    verdicts: VerdictFeed,
 }
 
 fn subject(item: &WorkItem) -> FindingSubject {
@@ -239,6 +346,11 @@ fn evidence(ev: &[rsh_novelty::Evidence]) -> Vec<serde_json::Value> {
 }
 
 impl Novelty {
+    /// The lane's contributor name for the baseline job.
+    fn contributor(&self) -> String {
+        format!("lane-{}.{:016x}", self.lane, self.epoch)
+    }
+
     fn finding(
         &self,
         item: &WorkItem,
@@ -398,6 +510,38 @@ impl Novelty {
         }
         self.state_counters = now;
     }
+
+    /// Polls the analysts' verdicts when due and applies those this lane's engine holds.
+    async fn poll_verdicts(&mut self, cx: &mut StageContext<'_>) {
+        if self.engine.is_none() || !self.verdicts.active() {
+            return;
+        }
+        let now_ms = cx.now().unix_millis();
+        if !self.verdicts.poll_due(now_ms) {
+            return;
+        }
+        let mut t = VerdictTally::default();
+        let budget = self.verdicts.poll_budget();
+        if tokio::time::timeout(budget, self.verdicts.poll(now_ms, &mut t))
+            .await
+            .is_err()
+        {
+            // What was read before the deadline is kept; the rest at the next poll.
+            t.store_errors = t.store_errors.saturating_add(1);
+            tracing::warn!(stage = NAME, "novelty verdicts: poll over its budget");
+        }
+        let updates = match self.engine.as_mut() {
+            Some(engine) => self.verdicts.apply(engine, now_ms, &mut t),
+            None => Vec::new(),
+        };
+        if t.settled_any() {
+            // The settled keys and the engine state they changed go into the next snapshot.
+            self.touched = true;
+        }
+        t.report(cx);
+        Self::count_updates(cx, &updates);
+        self.count_state(cx);
+    }
 }
 
 #[async_trait]
@@ -474,6 +618,7 @@ impl Stage for Novelty {
         let updates = engine.tick(now);
         Self::count_updates(cx, &updates);
         self.count_state(cx);
+        self.poll_verdicts(cx).await;
         Ok(())
     }
 
@@ -484,10 +629,27 @@ impl Stage for Novelty {
         if !self.touched {
             return Ok(None);
         }
+        let (pending, next_seq) = {
+            let g = self.pending.read();
+            let layers = g
+                .layers
+                .iter()
+                .map(|l| PendingSnapshot {
+                    seq: l.seq,
+                    delta: l.state.snapshot(),
+                })
+                .collect();
+            (layers, g.next_seq)
+        };
         let snap = LaneSnapshot {
             version: SNAPSHOT_VERSION,
             engine: engine.snapshot(),
-            baseline: baseline::fingerprint(self.shared.baseline.as_ref()),
+            baseline: baseline::fingerprint(self.shared.current_base().as_ref()),
+            pending,
+            next_seq,
+            epoch: Some(self.epoch),
+            last_split: self.last_split,
+            verdicts: self.verdicts.snapshot(),
         };
         serde_json::to_vec(&snap)
             .map(Some)
@@ -506,7 +668,9 @@ impl Stage for Novelty {
                 snap.version
             )));
         }
-        if snap.baseline != baseline::fingerprint(self.shared.baseline.as_ref()) {
+        if self.shared.sink.is_none()
+            && snap.baseline != baseline::fingerprint(self.shared.baseline.as_ref())
+        {
             tracing::warn!(
                 stage = NAME,
                 "the shared baseline differs from the one in force at the checkpoint: \
@@ -514,17 +678,89 @@ impl Stage for Novelty {
             );
             self.baseline_changed = true;
         }
+        let mut layers = Vec::with_capacity(snap.pending.len());
+        for p in snap.pending {
+            let state =
+                MemoryState::restore(p.delta).map_err(|e| StageError::State(e.to_string()))?;
+            layers.push(PendingLayer {
+                seq: p.seq,
+                checkpoint: 0,
+                state,
+            });
+        }
+        {
+            let mut g = self.pending.write();
+            *g = LanePending {
+                next_seq: snap.next_seq,
+                layers,
+                barrier: 0,
+            };
+        }
+        if let Some(epoch) = snap.epoch {
+            self.epoch = epoch;
+        }
+        self.last_split = snap.last_split;
+        self.verdicts.restore(snap.verdicts);
+        self.submitted.clear();
         let shared = self.shared.clone();
+        let pending = self.pending.clone();
         let engine = Engine::restore_compiled(
             shared.cfg.engine.clone(),
             compiled.clone(),
             snap.engine,
-            |st| Ok(shared.state(MemoryState::restore(st)?)),
+            |st| Ok(shared.state(MemoryState::restore(st)?, &pending)),
         )
         .map_err(|e| StageError::State(e.to_string()))?;
         self.state_counters = engine.state().counters();
         self.engine = Some(engine);
         self.touched = true;
         Ok(())
+    }
+
+    fn before_snapshot(&mut self, checkpoint: u64) {
+        if self.shared.sink.is_none() || !self.touched {
+            return;
+        }
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        let d = self.shared.cfg.deltas;
+        let now = engine.now().0;
+        {
+            let mut g = self.pending.write();
+            if g.layers.len() >= d.max_pending {
+                return;
+            }
+            g.barrier = checkpoint;
+        }
+        if self.last_split != 0 && now.saturating_sub(self.last_split) < d.interval_ms {
+            return;
+        }
+        if engine.take_state_delta().is_some() {
+            self.last_split = now.max(1);
+            // The split moved counts out of the local state.
+            self.state_counters = engine.state().counters();
+        }
+    }
+
+    async fn on_checkpoint_committed(&mut self, checkpoint: u64) {
+        let Some(sink) = self.shared.sink.clone() else {
+            return;
+        };
+        let contributor = self.contributor();
+        let through = sink.stored_through(&contributor);
+        let mut g = self.pending.write();
+        g.layers.retain(|l| l.seq > through);
+        self.submitted.retain(|s| *s > through);
+        for l in &g.layers {
+            // Only deltas whose split is durable (in a committed snapshot) leave the lane.
+            if self.submitted.contains(&l.seq) || l.checkpoint > checkpoint {
+                continue;
+            }
+            if !sink.submit(&contributor, l.seq, l.state.snapshot()) {
+                break;
+            }
+            self.submitted.insert(l.seq);
+        }
     }
 }

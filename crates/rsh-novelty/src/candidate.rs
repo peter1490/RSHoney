@@ -163,9 +163,18 @@ pub struct Candidate {
     pub auto_closed: bool,
     /// Times re-raised after closing.
     pub reraised: u32,
+    /// Other template ids of the same family (the same shape on the other side of a length
+    /// bucket boundary) whose observations joined this candidate (capped at `max_variants`).
+    #[serde(default)]
+    pub variants: BTreeSet<String>,
 }
 
 impl Candidate {
+    /// The candidate's template and its variants.
+    pub fn templates(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.template).chain(self.variants.iter())
+    }
+
     /// Digest of the current behaviour.
     pub fn digest(&self) -> BehaviourDigest {
         BehaviourDigest {
@@ -209,11 +218,23 @@ pub struct QueueConfig {
     pub max_follow_ups: usize,
     /// Closed candidates not seen for this long are dropped.
     pub closed_ttl_ms: u64,
+    /// Group across length buckets: an observation whose template has no candidate joins a
+    /// candidate of the same template *family* (buckets erased) when their payloads are
+    /// similar enough, and `tick` merges new candidates of one family.
+    pub merge_across_buckets: bool,
+    /// Payload similarity (MinHash Jaccard) needed to group across buckets.
+    pub family_similarity: f64,
+    /// Variant template ids kept per candidate; beyond, observations of further variants
+    /// start their own candidate.
+    pub max_variants: usize,
 }
 
 impl Default for QueueConfig {
     fn default() -> Self {
         Self {
+            merge_across_buckets: true,
+            family_similarity: 0.5,
+            max_variants: 16,
             max_candidates: 10_000,
             max_clusters_per_template: 8,
             cluster_similarity: 0.5,
@@ -249,6 +270,7 @@ pub struct Queue {
     pub cfg: QueueConfig,
     candidates: BTreeMap<String, Candidate>,
     by_template: BTreeMap<String, Vec<String>>,
+    by_family: BTreeMap<String, Vec<String>>,
     /// Counters.
     pub counters: QueueCounters,
 }
@@ -315,6 +337,53 @@ impl Queue {
         best
     }
 
+    /// The candidate of `family` (other than those of `template` itself) whose payload is
+    /// most similar to `sketch`, if at least `family_similarity` and if it may take one more
+    /// variant (it already lists `template`, or holds fewer than `max_variants`).
+    pub fn find_family(&self, family: &str, template: &str, sketch: &BodySketch) -> Option<String> {
+        let ids = self.by_family.get(family)?;
+        let mut best: Option<(String, f64)> = None;
+        for id in ids {
+            let Some(c) = self.candidates.get(id) else {
+                continue;
+            };
+            if c.template == template
+                || (!c.variants.contains(template) && c.variants.len() >= self.cfg.max_variants)
+            {
+                continue;
+            }
+            let sim = c.sketch.similarity(sketch);
+            if sim >= self.cfg.family_similarity && best.as_ref().is_none_or(|(_, b)| sim > *b) {
+                best = Some((id.clone(), sim));
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    /// Ids of the candidates of a template family, in id order.
+    pub fn family_members(&self, family: &str) -> Vec<String> {
+        let mut v = self.by_family.get(family).cloned().unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    /// Families holding candidates of more than one template.
+    pub fn split_families(&self) -> Vec<String> {
+        self.by_family
+            .iter()
+            .filter(|(_, ids)| {
+                let mut t = BTreeSet::new();
+                for id in ids.iter() {
+                    if let Some(c) = self.candidates.get(id) {
+                        t.insert(&c.template);
+                    }
+                }
+                t.len() > 1
+            })
+            .map(|(f, _)| f.clone())
+            .collect()
+    }
+
     /// Clusters currently held for a template.
     pub fn clusters(&self, template: &str) -> usize {
         self.by_template.get(template).map_or(0, Vec::len)
@@ -353,6 +422,10 @@ impl Queue {
             .entry(c.template.clone())
             .or_default()
             .push(c.id.clone());
+        self.by_family
+            .entry(c.family.clone())
+            .or_default()
+            .push(c.id.clone());
         self.counters.created += 1;
         self.candidates.insert(c.id.clone(), c);
         Ok(evicted)
@@ -386,6 +459,12 @@ impl Queue {
             v.retain(|x| x != id);
             if v.is_empty() {
                 self.by_template.remove(&c.template);
+            }
+        }
+        if let Some(v) = self.by_family.get_mut(&c.family) {
+            v.retain(|x| x != id);
+            if v.is_empty() {
+                self.by_family.remove(&c.family);
             }
         }
         Some(c)
@@ -432,6 +511,10 @@ impl Queue {
         for c in cands {
             q.by_template
                 .entry(c.template.clone())
+                .or_default()
+                .push(c.id.clone());
+            q.by_family
+                .entry(c.family.clone())
                 .or_default()
                 .push(c.id.clone());
             q.candidates.insert(c.id.clone(), c);

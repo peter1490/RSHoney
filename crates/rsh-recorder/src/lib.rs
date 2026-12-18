@@ -15,13 +15,20 @@
 //!   time range, sealed with Ed25519 over a canonical serialisation, and chained per decoy.
 //! * [`RecorderEvent`]s report capture start and finish, stored artifacts, limits and storage
 //!   failures; the [`FailurePolicy`] decides whether a storage failure stops the session.
+//! * Long sessions can spill: captures are written to the sink while the session runs
+//!   ([`SpillConfig`], [`SessionHandle::spill`]), so memory stays bounded.
+//! * [`checkpoint`] keeps chain heads outside the object store with a write-ahead entry per
+//!   manifest, so a crash between storing a manifest and saving its head is repaired at
+//!   start-up ([`recover_chain`]) instead of producing a reused sequence number.
 //!
 //! The crate never binds sockets, never reads the attacker's bytes as anything but data, and
 //! takes time and randomness only from [`rsh_base::Env`].
 #![forbid(unsafe_code)]
 
+pub mod checkpoint;
 pub mod config;
 pub mod events;
+pub mod inflate;
 pub mod io;
 pub mod manifest;
 pub mod packet;
@@ -34,14 +41,21 @@ pub mod tls;
 pub mod transcript;
 pub mod verify;
 
-pub use config::{CloseAction, FailurePolicy, RecorderConfig, RecordingLimits, SynthesisConfig};
+pub use checkpoint::{
+    ChainCheckpoint, CheckpointStore, FileCheckpointStore, MemoryCheckpointStore, RecoveryReport,
+    recover_chain,
+};
+pub use config::{
+    CloseAction, FailurePolicy, RecorderConfig, RecordingLimits, SpillConfig, SynthesisConfig,
+};
 pub use events::{FailureAction, MemoryObserver, NullObserver, RecorderEvent, RecorderObserver};
+pub use inflate::{InflateConfig, InflateFormat, InflateOutcome, InflateRecord};
 pub use io::{RecordingIo, StreamHandle};
 pub use manifest::{
     ArtifactEntry, ArtifactKind, BodyRole, CaptureSource, ChainError, ChainHead, ChainLink,
-    LimitKind, ManifestChain, ManifestSigner, SessionEndReason, SessionManifest, TrustedKey,
-    VerifyError, manifest_sha256, to_canonical_json, verify_chain, verify_manifest,
-    verify_manifest_json,
+    LimitKind, ManifestChain, ManifestSigner, PendingBodyRecord, RecoveredChain, SessionEndReason,
+    SessionManifest, TrustedKey, VerifyError, manifest_sha256, to_canonical_json, verify_chain,
+    verify_chain_recovering, verify_manifest, verify_manifest_json,
 };
 pub use session::{
     BodyMeta, BodyWriter, FinishedSession, Recorder, RecorderError, SessionHandle, SessionRecorder,

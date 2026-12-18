@@ -26,7 +26,7 @@ use rsh_core::ports::memory::MemorySecretBox;
 use rsh_core::{SessionId, Timestamp};
 use serde_json::{Value, json};
 
-const SECRET: &str = r#"{"kind":"password","value":"Example-Spray-1"}"#;
+const SECRET: &str = r#"{"kind":"plaintext","password":"Example-Spray-1"}"#;
 
 struct A {
     h: Harness,
@@ -168,7 +168,8 @@ async fn named_grants_unlock_clear_text_secrets() {
     let r = h.post(&path, &ivy, json!({})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     c.check("revealCredentialSecret", &r);
-    assert_eq!(r.json["secret"]["value"], "Example-Spray-1");
+    assert_eq!(r.json["secret"]["type"], "password");
+    assert_eq!(r.json["secret"]["text"], "Example-Spray-1");
     assert_eq!(r.json["grant"], gid.as_str());
     let rec = h
         .audit

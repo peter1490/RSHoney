@@ -47,6 +47,10 @@ pub struct TlsRef {
     pub tls_persona: String,
     /// Certificate id in the decoy persona (or catalogue certificate name).
     pub certificate: String,
+    /// Resumable TLS sessions kept for the listener (default 1024). Not visible to the
+    /// client beyond what the TLS persona's session rules allow.
+    #[serde(default)]
+    pub session_cache: Option<usize>,
 }
 
 /// The statement classification table.

@@ -199,6 +199,7 @@ fn maintenance_window_by_decoy_and_sensor_group() {
             repeat_every: Some(Millis::days(1)),
             until: Some(start.plus(Millis::days(3))),
             max_severity: None,
+            calendar: None,
         }],
         ..EngineConfig::default()
     };
@@ -247,6 +248,7 @@ fn maintenance_validation() {
         repeat_every: None,
         until: None,
         max_severity: None,
+        calendar: None,
     };
     assert!(e.add_maintenance(base.clone()).is_err(), "needs a scope");
     let scoped = MaintenanceSpec {

@@ -6,11 +6,13 @@
 //! audited RustCrypto primitives, in which every observable choice comes from a
 //! [`TlsPersona`]:
 //!
-//! * protocol versions, cipher suites, groups and signature schemes, with server or client
-//!   preference;
+//! * protocol versions, cipher suites (ECDHE, DHE, static RSA, TLS 1.3), groups (elliptic
+//!   curves, RFC 7919 finite-field groups, ML-KEM hybrids) and signature schemes, with server
+//!   or client preference;
 //! * the exact set and order of extensions in ServerHello, HelloRetryRequest and
 //!   EncryptedExtensions;
-//! * ALPN, SNI, session-ID and ticket behaviour, downgrade sentinel and fallback SCSV;
+//! * ALPN, SNI, session-ID and ticket behaviour (including TLS ≤ 1.2 resumption through a
+//!   [`SessionCache`]), RFC 5746 renegotiation, downgrade sentinel and fallback SCSV;
 //! * record fragmentation, coalescing of handshake messages and TCP write pattern;
 //! * the reaction (alert, silent close, hang) to every abnormal condition.
 //!
@@ -45,6 +47,7 @@ mod conn;
 mod crypto;
 pub mod describe;
 pub mod error;
+mod ffdhe;
 pub mod hello;
 mod hexser;
 pub mod identity;
@@ -57,6 +60,7 @@ pub mod persona;
 pub mod probe;
 mod record;
 mod server;
+pub mod session;
 pub mod stream;
 mod suites;
 mod tls12;
@@ -71,7 +75,8 @@ pub use hello::{ClientHelloInfo, HelloAnomaly, HelloError, KeyShareEntry, RawExt
 pub use identity::{CertifiedKey, IdentityEntry, ServerIdentity};
 pub use keys::{KeyError, KeyKind, PrivateKey};
 pub use persona::{ExtensionRule, PersonaError, PersonaWarning, Reaction, TlsPersona};
-pub use server::{HandshakeInfo, accept};
-pub use stream::TlsStream;
+pub use server::{AcceptOptions, HandshakeInfo, accept, accept_shared, accept_with};
+pub use session::SessionCache;
+pub use stream::{RenegotiationEvent, RenegotiationOutcome, TlsStream};
 pub use suites::{implemented_cipher_suites, implemented_groups, implemented_versions};
 pub use upgrader::{PersonaUpgrader, TlsObserver};

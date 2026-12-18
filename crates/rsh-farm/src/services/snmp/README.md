@@ -27,8 +27,14 @@ pub struct IkeAuth;                                   // decide(&cred, matches_p
 ```
 
 Both implement `ServiceInstance::datagram` (one datagram in, replies to the sender out),
-`serve` (answers `unsupported_transport`: these protocols are UDP only) and `warnings()`
-(shown by `--check`).
+`serve` and `warnings()` (shown by `--check`). IKE is UDP only (`serve` answers
+`unsupported_transport`). A TCP `snmp` surface serves SNMP over TCP (RFC 3430) with
+`rsh_proto_snmp::stream::serve_connection`, bounded by the persona's `safety.stream`; it shares
+the agent of the UDP surface of the same decoy port when both are built from the same
+documents, facts, persona accounts and addresses (`SnmpService` keeps the shared cores), and
+publishes the stream's telemetry at the end of the connection and at each tick. Notifications
+the persona schedules (`notifications.send`) leave through the UDP surface's timer hook, from
+the decoy's first address of the receiver's family and the surface port.
 
 ## Descriptors (rule R1)
 

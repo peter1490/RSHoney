@@ -503,6 +503,9 @@ async fn qemu_driver_restores_from_snapshot_and_destroys() {
                 job_poll_ms: 5,
                 restore_timeout_ms: 5_000,
                 health_hold_ms: 100,
+                qemu_img_binary: "/usr/bin/qemu-img".into(),
+                bounded_overlays: false,
+                tc_binary: None,
             },
             Arc::new(FakeQemu {
                 state: state.clone(),
@@ -525,6 +528,8 @@ async fn qemu_driver_restores_from_snapshot_and_destroys() {
                 ready_ms: 5_000,
                 ..DriverTimeouts::default()
             },
+            quotas: Default::default(),
+            replenish_parallelism: 2,
         },
         driver.clone(),
         Arc::new(TestEnv::default()),

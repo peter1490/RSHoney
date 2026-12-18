@@ -6,6 +6,7 @@ use crate::fingerprint::{Fingerprint, FingerprintKind};
 use crate::http2::Http2ClientPreface;
 use crate::jarm::JarmAnswer;
 use crate::tls::{ClientHello, HelloFlavor, Ja4Transport, ServerHello, TlsLimits};
+use crate::trace::TimedPacket;
 use crate::{FingerprintError, http, http2, jarm, ssh, tcp, tls, x509};
 
 /// Raw material captured by an engine or a lab rig.
@@ -77,10 +78,37 @@ pub enum Material {
         /// The parsed frames.
         preface: Http2ClientPreface,
     },
+    /// The raw bytes of the client's side of an HTTP/2 connection (after TLS), from the
+    /// client magic (or the first frame) to at least the end of the first header block.
+    Http2ClientBytes {
+        /// The bytes.
+        bytes: Vec<u8>,
+    },
     /// A raw IPv4/IPv6 packet carrying a TCP SYN or SYN-ACK.
     TcpPacket {
         /// The packet, starting at the IP header.
         bytes: Vec<u8>,
+    },
+    /// The packets of one connection, both directions, in capture order, with capture
+    /// times (JA4SSH, JA4L, JA4LS).
+    PacketTrace {
+        /// The packets.
+        packets: Vec<TimedPacket>,
+        /// The server's port, when the trace does not start with the handshake.
+        #[serde(default)]
+        server_port: Option<u16>,
+    },
+    /// A DHCPv4 message (UDP payload).
+    Dhcp {
+        /// The bytes.
+        bytes: Vec<u8>,
+    },
+    /// An NTP message (UDP payload) and the capture time of the connection's first packet.
+    Ntp {
+        /// The bytes.
+        payload: Vec<u8>,
+        /// Whole seconds since the Unix epoch.
+        first_packet_unix_secs: i64,
     },
 }
 
@@ -240,6 +268,10 @@ fn builtin() -> Vec<FnComputer> {
             kind: FingerprintKind::Http2Akamai,
             f: |m| match m {
                 Material::Http2Client { preface } => Some(Ok(http2::http2_fingerprint(preface))),
+                Material::Http2ClientBytes { bytes } => Some(http2::http2_fingerprint_from_bytes(
+                    bytes,
+                    &http2::Http2Limits::default(),
+                )),
                 _ => None,
             },
         },
@@ -278,6 +310,54 @@ fn builtin() -> Vec<FnComputer> {
             kind: FingerprintKind::Ja4t,
             f: |m| match m {
                 Material::TcpPacket { bytes } => Some(tcp::ja4t_fingerprint(bytes)),
+                _ => None,
+            },
+        },
+        FnComputer {
+            kind: FingerprintKind::Ja4ssh,
+            f: |m| match m {
+                Material::PacketTrace {
+                    packets,
+                    server_port,
+                } => Some(crate::ja4plus::ja4ssh_fingerprint(packets, *server_port)),
+                _ => None,
+            },
+        },
+        FnComputer {
+            kind: FingerprintKind::Ja4l,
+            f: |m| match m {
+                Material::PacketTrace { packets, .. } => {
+                    Some(crate::ja4plus::ja4l_fingerprint(packets, true))
+                }
+                _ => None,
+            },
+        },
+        FnComputer {
+            kind: FingerprintKind::Ja4ls,
+            f: |m| match m {
+                Material::PacketTrace { packets, .. } => {
+                    Some(crate::ja4plus::ja4l_fingerprint(packets, false))
+                }
+                _ => None,
+            },
+        },
+        FnComputer {
+            kind: FingerprintKind::Ja4d,
+            f: |m| match m {
+                Material::Dhcp { bytes } => Some(crate::ja4plus::ja4d_fingerprint(bytes)),
+                _ => None,
+            },
+        },
+        FnComputer {
+            kind: FingerprintKind::Ja4n,
+            f: |m| match m {
+                Material::Ntp {
+                    payload,
+                    first_packet_unix_secs,
+                } => Some(crate::ja4plus::ja4n_fingerprint(
+                    payload,
+                    *first_packet_unix_secs,
+                )),
                 _ => None,
             },
         },

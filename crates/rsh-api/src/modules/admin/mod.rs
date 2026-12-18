@@ -12,10 +12,13 @@
 //!   floor, any single sign-on change and turning off audit forwarding take two people
 //!   ([`changes`]).
 //! * **Backups and the licence register** ([`backups`]).
+//! * **Pipeline maintenance** ([`pipeline`]): roll-up rebuilds (audited) and the quarantined
+//!   events by reason code.
 
 pub mod backups;
 pub mod changes;
 pub mod integrations;
+pub mod pipeline;
 pub mod settings;
 
 use std::collections::BTreeSet;
@@ -73,6 +76,40 @@ pub fn register(r: &mut Registrar) {
     settings_routes(r);
     change_routes(r);
     backup_routes(r);
+    pipeline_routes(r);
+}
+
+fn pipeline_routes(r: &mut Registrar) {
+    use pipeline as p;
+    r.port(|| Arc::new(p::NoPipelineStores) as Arc<dyn p::PipelineMaintenance>);
+    r.add(
+        Op::post("/api/v1/admin/rollups/rebuild", "rebuildRollups", MANAGE)
+            .summary("Rebuild the events store's roll-ups over whole days")
+            .describe(
+                "Recomputes every roll-up (overview, per source, per credential, per user \
+                 name, per vulnerability, per session) over the UTC days covering `from` to \
+                 `to`, at most 31 days. Use it after re-delivered events (the views count them \
+                 twice until a rebuild) or when a roll-up was added after the events. The \
+                 audit record is written before the store is asked.",
+            )
+            .body::<p::RebuildRollups>()
+            .ok::<p::RollupRebuild>(200, "The days rebuilt.")
+            .errors(&[ErrorCode::InvalidTimeRange, ErrorCode::Unavailable]),
+        p::rebuild,
+    );
+    r.add(
+        Op::get("/api/v1/admin/quarantines", "listQuarantines", MANAGE)
+            .summary("Events the pipeline quarantined, by reason code")
+            .describe(
+                "Counts per reason code and the newest quarantined events (of `code` when \
+                 given): stage, bus position, payload digest and length. The payload stays in \
+                 the dead-letter stream and is never served.",
+            )
+            .query::<p::QuarantineParams>()
+            .ok::<p::QuarantineReport>(200, "Codes and events.")
+            .error(ErrorCode::InvalidParameter),
+        p::quarantines,
+    );
 }
 
 fn integration_routes(r: &mut Registrar) {

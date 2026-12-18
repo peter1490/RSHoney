@@ -94,15 +94,37 @@ pub const CALIBRATION_DELAY: Duration = Duration::from_millis(2);
 /// [`Replica::take_delays`].
 pub const MAX_DELAY_LOG: usize = 1 << 20;
 
-/// Notes `delay` for `peer` unless one is noted already (first answer of a connection) or the
+/// The first answer given on a connection: what the replica aimed for and how.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstAnswer {
+    /// Target delay (µs): the plan's sampled latency.
+    pub delay_us: u64,
+    /// Padding floor subtracted from that target for this answer (µs): the base floor plus the
+    /// correction of the answering route.
+    pub floor_us: u64,
+    /// Route that answered (`annotations.route_id`).
+    pub route: String,
+}
+
+fn micros(d: Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Notes `answer` for `peer` unless one is noted already (first answer of a connection) or the
 /// log is full.
-fn note_first(log: &Mutex<HashMap<SocketAddr, u64>>, peer: SocketAddr, delay: Duration) {
+fn note_first(
+    log: &Mutex<HashMap<SocketAddr, FirstAnswer>>,
+    peer: SocketAddr,
+    answer: FirstAnswer,
+) {
     let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
     if log.len() < MAX_DELAY_LOG {
-        log.entry(peer)
-            .or_insert_with(|| u64::try_from(delay.as_micros()).unwrap_or(u64::MAX));
+        log.entry(peer).or_insert(answer);
     }
 }
+
+/// Most routes with a floor correction of their own.
+pub const MAX_ROUTE_FLOORS: usize = 1 << 16;
 
 /// [`HttpHandler`] over a profile [`Runtime`].
 pub struct ReplicaHandler {
@@ -111,9 +133,11 @@ pub struct ReplicaHandler {
     answers: AtomicU64,
     calibrating: AtomicBool,
     floor_us: AtomicU64,
-    /// Target delay (µs, the plan's sampled latency) of the first answer on each connection,
-    /// by client address.
-    delays: Mutex<HashMap<SocketAddr, u64>>,
+    /// Per-route correction of the floor (µs, signed): the route's timing class costs the
+    /// replica more (positive) or less than the base floor.
+    route_floors: Mutex<HashMap<String, i64>>,
+    /// The first answer on each connection, by client address.
+    delays: Mutex<HashMap<SocketAddr, FirstAnswer>>,
 }
 
 impl ReplicaHandler {
@@ -124,18 +148,54 @@ impl ReplicaHandler {
             answers: AtomicU64::new(0),
             calibrating: AtomicBool::new(false),
             floor_us: AtomicU64::new(0),
+            route_floors: Mutex::new(HashMap::new()),
             delays: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Notes the target delay of the first answer on `peer`'s connection.
-    fn note_delay(&self, peer: SocketAddr, delay: Duration) {
-        note_first(&self.delays, peer, delay);
+    /// Notes the first answer on `peer`'s connection.
+    fn note_delay(&self, peer: SocketAddr, delay: Duration, floor: Duration, route: &str) {
+        note_first(
+            &self.delays,
+            peer,
+            FirstAnswer {
+                delay_us: micros(delay),
+                floor_us: micros(floor),
+                route: route.to_owned(),
+            },
+        );
     }
 
     /// The noted target delays, emptied.
     pub fn take_delays(&self) -> HashMap<SocketAddr, u64> {
+        self.take_first_answers()
+            .into_iter()
+            .map(|(a, f)| (a, f.delay_us))
+            .collect()
+    }
+
+    /// The noted first answers, emptied.
+    pub fn take_first_answers(&self) -> HashMap<SocketAddr, FirstAnswer> {
         std::mem::take(&mut *self.delays.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Replaces the per-route floor corrections (µs, signed; at most [`MAX_ROUTE_FLOORS`]).
+    pub fn set_route_floors(&self, corrections: HashMap<String, i64>) {
+        let mut m = self.route_floors.lock().unwrap_or_else(|e| e.into_inner());
+        *m = corrections.into_iter().take(MAX_ROUTE_FLOORS).collect();
+    }
+
+    /// Floor for an answer of `route`: the base floor plus the route's correction, at least 0.
+    pub fn floor_for(&self, route: &str) -> Duration {
+        let base = i64::try_from(self.floor_us.load(Ordering::Relaxed)).unwrap_or(i64::MAX);
+        let corr = self
+            .route_floors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(route)
+            .copied()
+            .unwrap_or(0);
+        Duration::from_micros(u64::try_from(base.saturating_add(corr).max(0)).unwrap_or(0))
     }
 
     /// (answers, misses) so far.
@@ -177,8 +237,9 @@ impl HttpHandler for ReplicaHandler {
         }
         match out.plan() {
             Some(plan) => {
-                self.note_delay(conn.peer, plan.delay);
-                pad(start, plan.delay.saturating_sub(self.floor())).await;
+                let floor = self.floor_for(&plan.annotations.route_id);
+                self.note_delay(conn.peer, plan.delay, floor, &plan.annotations.route_id);
+                pad(start, plan.delay.saturating_sub(floor)).await;
                 to_http_plan(plan)
             }
             None => rsh_http::ResponsePlan::silent(MISS_AFTER),
@@ -203,8 +264,14 @@ impl HttpHandler for ReplicaHandler {
             return BodyAction::read();
         };
         self.answers.fetch_add(1, Ordering::Relaxed);
-        self.note_delay(conn.peer, early.plan.delay);
-        pad(start, early.plan.delay.saturating_sub(self.floor())).await;
+        let floor = self.floor_for(&early.plan.annotations.route_id);
+        self.note_delay(
+            conn.peer,
+            early.plan.delay,
+            floor,
+            &early.plan.annotations.route_id,
+        );
+        pad(start, early.plan.delay.saturating_sub(floor)).await;
         let plan = to_http_plan(&early.plan);
         match early.body {
             BodyFate::Drain => BodyAction::RespondThenDrain { plan },
@@ -275,6 +342,19 @@ impl Replica {
     /// the replica actually added to that answer (measured minus target, plus the floor used).
     pub fn take_delays(&self) -> HashMap<SocketAddr, u64> {
         self.handler.take_delays()
+    }
+
+    /// The first answer on each connection since the last call (target delay, floor used,
+    /// route), by client address.
+    pub fn take_first_answers(&self) -> HashMap<SocketAddr, FirstAnswer> {
+        self.handler.take_first_answers()
+    }
+
+    /// Per-route floor corrections (µs, signed), added to the base floor for that route's
+    /// answers: per-class floors (a class whose answers cost the replica more than the base
+    /// floor gets a larger one).
+    pub fn set_route_floors(&self, corrections: HashMap<String, i64>) {
+        self.handler.set_route_floors(corrections);
     }
 
     /// Calibration mode on or off: while on, every request is answered with a fixed reply
@@ -394,15 +474,20 @@ mod tests {
 
     #[test]
     fn only_the_first_answer_of_a_connection_is_noted() {
-        let log: Mutex<HashMap<SocketAddr, u64>> = Mutex::new(HashMap::new());
+        let log: Mutex<HashMap<SocketAddr, FirstAnswer>> = Mutex::new(HashMap::new());
         let a = SocketAddr::from(([127, 0, 0, 1], 40_000));
         let b = SocketAddr::from(([127, 0, 0, 1], 40_001));
-        note_first(&log, a, Duration::from_micros(700));
-        note_first(&log, a, Duration::from_micros(9_000));
-        note_first(&log, b, Duration::from_micros(650));
+        let ans = |d: u64| FirstAnswer {
+            delay_us: d,
+            floor_us: 0,
+            route: "r".into(),
+        };
+        note_first(&log, a, ans(700));
+        note_first(&log, a, ans(9_000));
+        note_first(&log, b, ans(650));
         let l = log.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(l.get(&a), Some(&700));
-        assert_eq!(l.get(&b), Some(&650));
+        assert_eq!(l.get(&a).map(|f| f.delay_us), Some(700));
+        assert_eq!(l.get(&b).map(|f| f.delay_us), Some(650));
         assert_eq!(l.len(), 2);
     }
 }

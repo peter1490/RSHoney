@@ -136,6 +136,9 @@ pub enum ConstructedRule {
         false_value: String,
         #[serde(default)]
         operational: bool,
+        /// Entries with this objectClass value get no value (subentries, for example).
+        #[serde(default)]
+        except_object_class: Option<String>,
     },
 }
 
@@ -790,8 +793,18 @@ impl DirectoryStore for MemDirectory {
             ConstructedRule::HasSubordinates {
                 true_value,
                 false_value,
+                except_object_class,
                 ..
             } => {
+                if let Some(oc) = except_object_class
+                    && e.get("objectclass").is_some_and(|a| {
+                        a.values
+                            .iter()
+                            .any(|v| v.bytes.eq_ignore_ascii_case(oc.as_bytes()))
+                    })
+                {
+                    return Vec::new();
+                }
                 let has = self
                     .children
                     .get(id as usize)

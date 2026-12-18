@@ -494,6 +494,7 @@ mod tests {
             dot_filter_implies_all: false,
             classify: None,
             unreadable: None,
+            glob: None,
         }
     }
 

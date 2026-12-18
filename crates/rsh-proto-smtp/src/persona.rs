@@ -77,6 +77,416 @@ pub struct SmtpPersona {
     /// over built-in commands, so a persona can also disable one (for example `VRFY`).
     #[serde(default)]
     pub custom_commands: BTreeMap<String, Reply>,
+    /// Built-in verbs the product does not implement (`EXPN`): answered with
+    /// `replies.unknown_command`.
+    #[serde(default)]
+    pub disabled_commands: Vec<String>,
+    /// Order in which the checks of one command are made. Absent: the engine's default order
+    /// (documented on [`CheckOrder`]).
+    #[serde(default)]
+    pub check_order: CheckOrder,
+    /// ETRN (RFC 1985). Absent: ETRN is an unknown command.
+    #[serde(default)]
+    pub etrn: Option<EtrnConfig>,
+    /// XCLIENT (proxy attribute override). Absent: XCLIENT is an unknown command.
+    #[serde(default)]
+    pub xclient: Option<ProxyCommandConfig>,
+    /// XFORWARD (forwarded client attributes). Absent: XFORWARD is an unknown command.
+    #[serde(default)]
+    pub xforward: Option<ProxyCommandConfig>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Order of checks
+// ---------------------------------------------------------------------------------------------
+
+/// A check made while handling MAIL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailCheck {
+    /// HELO/EHLO first (`replies.need_helo`, only when `syntax.require_helo`).
+    NeedHelo,
+    /// A transaction is already open (`mail.nested`).
+    Nested,
+    /// No transaction, but a refused BDAT left the session in a BDAT transfer
+    /// (`mail.after_bdat`, when set).
+    AfterBdat,
+    /// The message limit per connection (`mail.too_many_messages`).
+    TooManyMessages,
+    /// AUTH first (`mail.auth_required`, only when `auth.required_for_mail`).
+    AuthRequired,
+    /// The command, the address and the parameters.
+    Syntax,
+}
+
+/// A check made while handling RCPT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RcptCheck {
+    /// HELO/EHLO first.
+    NeedHelo,
+    /// MAIL first (`rcpt.need_mail`).
+    NeedMail,
+    /// RCPT while a BDAT transfer is in progress (`rcpt.after_bdat`, when set).
+    AfterBdat,
+    /// The command, the address, the parameters and the recipient limit.
+    Syntax,
+}
+
+/// A check made while handling DATA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataCheck {
+    /// Arguments after DATA (`data.syntax`).
+    Syntax,
+    /// HELO/EHLO first.
+    NeedHelo,
+    /// MAIL first (`data.need_mail`, else `rcpt.need_mail`).
+    NeedMail,
+    /// DATA after BDAT, or with `BODY=BINARYMIME` (`replies.bad_sequence`).
+    BadSequence,
+    /// No accepted recipient (`data.need_rcpt`).
+    NeedRcpt,
+}
+
+/// A check made while handling BDAT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BdatCheck {
+    /// Malformed arguments (`data.bdat_syntax`).
+    Syntax,
+    /// Chunk announced above the chunk limit (`data.bdat_too_large`, when set).
+    TooLarge,
+    /// An earlier chunk of the transfer was refused (`data.bdat_discarded`, when set).
+    AfterError,
+    /// HELO/EHLO first.
+    NeedHelo,
+    /// MAIL first.
+    NeedMail,
+    /// No accepted recipient.
+    NeedRcpt,
+}
+
+/// A check made while handling AUTH.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthCheck {
+    /// The current EHLO list has no AUTH line (`auth.not_advertised`). In the default order
+    /// this is part of `mechanism`.
+    NotAdvertised,
+    /// No mechanism (`auth.syntax`).
+    Syntax,
+    /// HELO/EHLO first.
+    NeedHelo,
+    /// Already authenticated (`auth.already_authenticated`).
+    AlreadyAuthenticated,
+    /// Inside a transaction (`auth.in_transaction`).
+    InTransaction,
+    /// The mechanism is offered and served, the initial response allowed.
+    Mechanism,
+}
+
+/// A check made while handling STARTTLS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartTlsCheck {
+    /// Arguments after STARTTLS (`starttls.syntax`).
+    Syntax,
+    /// TLS is already active (`starttls.already_active`).
+    AlreadyActive,
+    /// Not advertised or no upgrader (`starttls.unavailable`).
+    Unavailable,
+}
+
+/// A check made while handling ETRN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EtrnCheck {
+    /// Inside a transaction (`etrn.in_transaction`).
+    InTransaction,
+    /// HELO/EHLO first (`etrn.need_helo`, when set).
+    NeedHelo,
+    /// Missing or malformed domain (`etrn.syntax`, `etrn.invalid`).
+    Syntax,
+}
+
+/// A check made while handling XCLIENT or XFORWARD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyCheck {
+    /// Inside a transaction (`in_transaction`).
+    InTransaction,
+    /// No attribute at all (`syntax`).
+    Syntax,
+    /// The client is not authorised (`unauthorized`, when `allowed` is false).
+    Authorization,
+}
+
+fn default_mail_checks() -> Vec<MailCheck> {
+    use MailCheck::*;
+    vec![
+        NeedHelo,
+        Nested,
+        AfterBdat,
+        TooManyMessages,
+        AuthRequired,
+        Syntax,
+    ]
+}
+fn default_rcpt_checks() -> Vec<RcptCheck> {
+    use RcptCheck::*;
+    vec![NeedHelo, NeedMail, AfterBdat, Syntax]
+}
+fn default_data_checks() -> Vec<DataCheck> {
+    use DataCheck::*;
+    vec![Syntax, NeedHelo, NeedMail, BadSequence, NeedRcpt]
+}
+fn default_bdat_checks() -> Vec<BdatCheck> {
+    use BdatCheck::*;
+    vec![Syntax, TooLarge, AfterError, NeedHelo, NeedMail, NeedRcpt]
+}
+fn default_auth_checks() -> Vec<AuthCheck> {
+    use AuthCheck::*;
+    vec![
+        Syntax,
+        NeedHelo,
+        AlreadyAuthenticated,
+        InTransaction,
+        Mechanism,
+    ]
+}
+fn default_starttls_checks() -> Vec<StartTlsCheck> {
+    use StartTlsCheck::*;
+    vec![Syntax, AlreadyActive, Unavailable]
+}
+fn default_etrn_checks() -> Vec<EtrnCheck> {
+    use EtrnCheck::*;
+    vec![InTransaction, NeedHelo, Syntax]
+}
+fn default_proxy_checks() -> Vec<ProxyCheck> {
+    use ProxyCheck::*;
+    vec![InTransaction, Syntax, Authorization]
+}
+
+/// Order of the checks inside each command. A check left out of a list is not made (a
+/// product without that rule); the first check that fails gives the reply. Each list
+/// defaults to the order shown.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckOrder {
+    /// Default `[need_helo, nested, after_bdat, too_many_messages, auth_required, syntax]`.
+    #[serde(default = "default_mail_checks")]
+    pub mail: Vec<MailCheck>,
+    /// Default `[need_helo, need_mail, after_bdat, syntax]`.
+    #[serde(default = "default_rcpt_checks")]
+    pub rcpt: Vec<RcptCheck>,
+    /// Default `[syntax, need_helo, need_mail, bad_sequence, need_rcpt]`.
+    #[serde(default = "default_data_checks")]
+    pub data: Vec<DataCheck>,
+    /// Default `[syntax, too_large, after_error, need_helo, need_mail, need_rcpt]`. A refused
+    /// chunk is still read off the wire, except after `syntax` and `too_large` (the size is
+    /// unknown or not worth reading; those replies normally close).
+    #[serde(default = "default_bdat_checks")]
+    pub bdat: Vec<BdatCheck>,
+    /// Default `[syntax, need_helo, already_authenticated, in_transaction, mechanism]`.
+    #[serde(default = "default_auth_checks")]
+    pub auth: Vec<AuthCheck>,
+    /// Default `[syntax, already_active, unavailable]`.
+    #[serde(default = "default_starttls_checks")]
+    pub starttls: Vec<StartTlsCheck>,
+    /// Default `[in_transaction, need_helo, syntax]`.
+    #[serde(default = "default_etrn_checks")]
+    pub etrn: Vec<EtrnCheck>,
+    /// XCLIENT and XFORWARD. Default `[in_transaction, syntax, authorization]`.
+    #[serde(default = "default_proxy_checks")]
+    pub proxy: Vec<ProxyCheck>,
+}
+
+impl Default for CheckOrder {
+    fn default() -> Self {
+        Self {
+            mail: default_mail_checks(),
+            rcpt: default_rcpt_checks(),
+            data: default_data_checks(),
+            bdat: default_bdat_checks(),
+            auth: default_auth_checks(),
+            starttls: default_starttls_checks(),
+            etrn: default_etrn_checks(),
+            proxy: default_proxy_checks(),
+        }
+    }
+}
+
+impl CheckOrder {
+    fn check(&self) -> Result<(), PersonaError> {
+        fn unique<T: Ord + Copy>(path: &str, list: &[T]) -> Result<(), PersonaError> {
+            let mut seen = std::collections::BTreeSet::new();
+            if list.iter().all(|x| seen.insert(*x)) {
+                Ok(())
+            } else {
+                Err(perr(path, "a check is listed twice"))
+            }
+        }
+        unique("check_order.mail", &self.mail)?;
+        unique("check_order.rcpt", &self.rcpt)?;
+        unique("check_order.data", &self.data)?;
+        unique("check_order.bdat", &self.bdat)?;
+        unique("check_order.auth", &self.auth)?;
+        unique("check_order.starttls", &self.starttls)?;
+        unique("check_order.etrn", &self.etrn)?;
+        unique("check_order.proxy", &self.proxy)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// ETRN, XCLIENT, XFORWARD
+// ---------------------------------------------------------------------------------------------
+
+/// ETRN (RFC 1985). `{domain}` is the argument without its `@` or `#` option character.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EtrnConfig {
+    /// Queue run started (domain listed in `domains`).
+    pub ok: Reply,
+    /// Any other domain.
+    pub refused: Reply,
+    /// No argument, or more than one.
+    pub syntax: Reply,
+    /// An argument that is not a domain name or address literal. Absent: `syntax`.
+    #[serde(default)]
+    pub invalid: Option<Reply>,
+    /// Inside a transaction.
+    pub in_transaction: Reply,
+    /// Before HELO/EHLO. Absent: ETRN is allowed before HELO.
+    #[serde(default)]
+    pub need_helo: Option<Reply>,
+    /// Domains whose queue the product would run (compared case-insensitively).
+    #[serde(default)]
+    pub domains: Vec<String>,
+}
+
+/// XCLIENT or XFORWARD: attributes a proxy sends about the real client. The engine never
+/// changes the connection's addresses; it records what was claimed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyCommandConfig {
+    /// The decoy behaves as if the client were an authorised proxy.
+    pub allowed: bool,
+    /// Attributes accepted (`allowed` only). For XCLIENT the session restarts: the client
+    /// must send EHLO again; the reply is usually a new 220 greeting.
+    pub ok: Reply,
+    /// The client is not authorised.
+    pub unauthorized: Reply,
+    /// No attribute at all; once authorised, also an attribute that is not `NAME=value`.
+    pub syntax: Reply,
+    /// Inside a transaction.
+    pub in_transaction: Reply,
+    /// Upper-case attribute names accepted when `allowed`; empty: any. Others get
+    /// `bad_attribute` (or `syntax` when absent).
+    #[serde(default)]
+    pub attributes: Vec<String>,
+    /// Unknown attribute name. Absent: `syntax`.
+    #[serde(default)]
+    pub bad_attribute: Option<Reply>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Smaller rule sets
+// ---------------------------------------------------------------------------------------------
+
+/// Which characters a HELO/EHLO name may contain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeloCharset {
+    /// Anything but control characters.
+    #[default]
+    Any,
+    /// Letters, digits, `-`, `.` and `_` (or an address literal).
+    Hostname,
+    /// Letters, digits, `-` and `.` only (or an address literal).
+    StrictHostname,
+}
+
+/// Validation of the HELO/EHLO argument. A name breaking a rule gets `reply` (EHLO:
+/// `ehlo_reply` when set), or is accepted and only reported when `reply` is absent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeloValidation {
+    /// Longest name, in bytes. Absent: no limit beyond the line length.
+    #[serde(default)]
+    pub max_length: Option<usize>,
+    /// More than one word is invalid. If false, the whole argument is the name.
+    #[serde(default)]
+    pub single_word: bool,
+    /// Characters allowed.
+    #[serde(default)]
+    pub charset: HeloCharset,
+    /// A name that is not an address literal must contain a dot.
+    #[serde(default)]
+    pub require_dot: bool,
+    /// An address literal (`[192.0.2.1]`, `[IPv6:…]`) must contain a valid address.
+    #[serde(default)]
+    pub validate_literals: bool,
+    /// Reply to an invalid HELO name. Absent: accepted and reported.
+    #[serde(default)]
+    pub reply: Option<Reply>,
+    /// Reply to an invalid EHLO name. Absent: `reply`.
+    #[serde(default)]
+    pub ehlo_reply: Option<Reply>,
+}
+
+/// Lines refused before they are parsed as commands (HTTP requests, mail headers sent as
+/// commands). Such a line gets `reply`, which normally closes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForbiddenCommands {
+    /// Verbs refused, compared case-insensitively (`GET`, `POST`, `CONNECT`).
+    #[serde(default)]
+    pub verbs: Vec<String>,
+    /// A line whose first word contains `:` (a header line).
+    #[serde(default)]
+    pub header_lines: bool,
+    /// A line whose first byte (after allowed leading blanks) is not an ASCII letter.
+    #[serde(default)]
+    pub non_letter_start: bool,
+    /// The reply sent.
+    pub reply: Reply,
+}
+
+/// How `{size}` counts message bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SizeCount {
+    /// Bytes as received (after dot-unstuffing for DATA).
+    #[default]
+    Raw,
+    /// Bytes after line-end normalisation: every line counts its content plus CRLF (a bare
+    /// LF becomes CRLF), and a last line without line end gets one.
+    NormalisedLines,
+}
+
+/// Which replies the soft-limit delay applies to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoftDelayScope {
+    /// Only replies that count as errors.
+    #[default]
+    Errors,
+    /// Every reply, once the soft limit has been reached.
+    AllReplies,
+}
+
+/// Commands without effect ("junk") that count as errors once a limit is passed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JunkPolicy {
+    /// Junk commands that never count; each later one counts as one error (after its reply).
+    pub limit: u32,
+    /// Upper-case verbs that are junk (`NOOP`, `RSET`, `VRFY`…).
+    pub commands: Vec<String>,
+    /// An accepted message resets the count.
+    #[serde(default)]
+    pub reset_on_message: bool,
 }
 
 /// Host identity.
@@ -161,6 +571,12 @@ pub struct GreetingConfig {
     pub delay_ms: u64,
     /// Behaviour for a client that talks before the banner.
     pub early_talker: ViolationAction,
+    /// Without a delay, input received within this many milliseconds of the connection is
+    /// an early talker; the banner waits for the end of the window (it is sent at once when
+    /// the window is 0). A few milliseconds approximate a product that checks for pending
+    /// input without waiting. With `delay_ms > 0` the whole delay is watched instead.
+    #[serde(default)]
+    pub early_talker_window_ms: u64,
 }
 
 /// HELO.
@@ -171,6 +587,9 @@ pub struct HeloConfig {
     pub reply: Reply,
     /// Reply to HELO without an argument.
     pub syntax: Reply,
+    /// Rules on the HELO and EHLO argument. Absent: any non-empty argument is accepted.
+    #[serde(default)]
+    pub validation: Option<HeloValidation>,
 }
 
 /// EHLO and the capability lists.
@@ -248,6 +667,21 @@ pub struct SyntaxRules {
     pub params_require_ehlo: bool,
     /// Non-ASCII addresses are a syntax error unless MAIL carried `SMTPUTF8`.
     pub require_smtputf8_for_non_ascii: bool,
+    /// A command line ends at its first NUL byte (C-string handling); the rest is ignored.
+    #[serde(default)]
+    pub truncate_at_nul: bool,
+    /// CR bytes at the end of a command line are removed (`NOOP\r\r\n` is `NOOP`).
+    #[serde(default)]
+    pub strip_trailing_cr: bool,
+    /// A tab may separate the verb from its arguments, like a space.
+    #[serde(default)]
+    pub tab_separates: bool,
+    /// A MAIL or RCPT path may be a bare local part (`<jsmith>`), not only `postmaster`.
+    #[serde(default)]
+    pub allow_bare_local_part: bool,
+    /// Angle brackets may be nested around a path (`<<a@b>>` is `<a@b>`).
+    #[serde(default)]
+    pub nested_brackets: bool,
 }
 
 /// Behaviour for a command line longer than the limit.
@@ -299,6 +733,20 @@ pub struct Limits {
     pub write_timeout_secs: u64,
     /// Round trips allowed in one multi-leg AUTH exchange.
     pub max_auth_legs: u32,
+    /// Longest MAIL or RCPT path, brackets excluded.
+    #[serde(default = "default_max_path")]
+    pub max_path_length: usize,
+    /// Longest value echoed in a reply from client input (`{sender}`, `{param}`…), in
+    /// characters.
+    #[serde(default = "default_echo_max")]
+    pub echo_max_chars: usize,
+}
+
+fn default_max_path() -> usize {
+    256
+}
+fn default_echo_max() -> usize {
+    256
 }
 
 /// Idle timeouts, in seconds.
@@ -369,8 +817,20 @@ pub struct ErrorPolicy {
     /// Delay applied past the soft limit.
     #[serde(default)]
     pub soft_delay_ms: u64,
+    /// Which replies the soft delay applies to.
+    #[serde(default)]
+    pub soft_delay_scope: SoftDelayScope,
+    /// The soft delay is applied before every line of a multi-line reply.
+    #[serde(default)]
+    pub soft_delay_per_line: bool,
+    /// An accepted message resets the error count (before its reply is sent).
+    #[serde(default)]
+    pub reset_on_message: bool,
     /// Reply sent when the limit is reached (normally `close: true`).
     pub reply: Reply,
+    /// Commands without effect that count as errors past a limit. Absent: none.
+    #[serde(default)]
+    pub junk: Option<JunkPolicy>,
 }
 
 /// When replies are written to the socket.
@@ -392,6 +852,25 @@ pub struct PipeliningPolicy {
     pub violation: ViolationAction,
     /// When replies are flushed.
     pub flush: FlushPolicy,
+    /// Commands that must end a pipelined group. Absent: the RFC 2920 list (`EHLO`, `HELO`,
+    /// `DATA`, `VRFY`, `EXPN`, `TURN`, `QUIT`, `NOOP`, `AUTH`).
+    #[serde(default)]
+    pub group_end: Option<Vec<String>>,
+    /// Commands never checked for pipelined input (`QUIT`).
+    #[serde(default)]
+    pub exempt: Vec<String>,
+    /// Unknown verbs, empty lines and unparsable lines are checked too. If false, only
+    /// commands the engine handles are.
+    #[serde(default = "yes")]
+    pub check_unknown_commands: bool,
+    /// Held replies are written before a delayed reply waits. If false, the delayed reply
+    /// waits first and is written together with the replies held before it.
+    #[serde(default = "yes")]
+    pub flush_before_delay: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// What happens to bytes the client sent after STARTTLS before the handshake.
@@ -441,6 +920,11 @@ pub enum MechanismKind {
         /// Mechanism handed to the factory.
         mechanism: Mechanism,
     },
+    /// Google's XOAUTH2 (`user=…^Aauth=Bearer …^A^A`): the bearer token is captured.
+    Xoauth2,
+    /// RFC 7628 OAUTHBEARER (GS2 header and `auth=Bearer …`): the bearer token is captured.
+    #[serde(rename = "oauthbearer")]
+    OAuthBearer,
 }
 
 /// What to do with a final token returned by a successful token exchange.
@@ -504,6 +988,11 @@ pub struct AuthConfig {
     /// AUTH when the current EHLO list has no AUTH line. Absent: `unsupported`.
     #[serde(default)]
     pub not_advertised: Option<Reply>,
+    /// XOAUTH2 / OAUTHBEARER failure: error document (JSON, before base64) sent in a
+    /// `challenge_prompt` before `failed`, as RFC 7628 §3.2.2 describes; the client's answer
+    /// is read and ignored. Absent: `failed` is sent at once.
+    #[serde(default)]
+    pub oauth_error: Option<Template>,
 }
 
 /// MAIL FROM.
@@ -527,6 +1016,36 @@ pub struct MailConfig {
     /// Message limit per connection reached. Absent: `nested`.
     #[serde(default)]
     pub too_many_messages: Option<Reply>,
+    /// MAIL without a transaction during a failed BDAT transfer. Absent: MAIL proceeds.
+    #[serde(default)]
+    pub after_bdat: Option<Reply>,
+    /// The command is well formed but the address is not (`MAIL FROM:<a b>`). Absent:
+    /// `syntax`.
+    #[serde(default)]
+    pub address_syntax: Option<Reply>,
+    /// Bad value of one parameter, by upper-case keyword (`SIZE`, `RET`, `NOTIFY`…), for MAIL
+    /// and RCPT. `{param}` is the parameter as sent. Others: `param_syntax`.
+    #[serde(default)]
+    pub param_value_errors: BTreeMap<String, Reply>,
+    /// A known parameter that needs a value was sent without one (`SIZE`). Absent:
+    /// `param_syntax`.
+    #[serde(default)]
+    pub param_missing_value: Option<Reply>,
+    /// `SIZE=` value too large to be represented. Absent: the `SIZE` value error.
+    #[serde(default)]
+    pub size_overflow: Option<Reply>,
+    /// Parameter keywords accepted even when their extension is not advertised (`AUTH`).
+    #[serde(default)]
+    pub params_without_extension: Vec<String>,
+    /// The same parameter twice is accepted (the last value wins). If false, it is
+    /// `param_syntax`.
+    #[serde(default)]
+    pub allow_duplicate_params: bool,
+    /// DSN parameters whose values are checked (RFC 3461: `RET=FULL|HDRS`, `ENVID` and
+    /// `ORCPT` xtext, `NOTIFY=NEVER` or a list of `SUCCESS`, `FAILURE`, `DELAY`); a bad value
+    /// gets its `param_value_errors` entry. Others are accepted as sent.
+    #[serde(default)]
+    pub dsn_checks: Vec<String>,
 }
 
 /// RCPT TO.
@@ -548,6 +1067,12 @@ pub struct RcptConfig {
     /// Unknown local users are rejected at RCPT. If false, they are accepted (the product
     /// would bounce later) and enumeration through RCPT is impossible.
     pub reject_unknown: bool,
+    /// The command is well formed but the address is not. Absent: `syntax`.
+    #[serde(default)]
+    pub address_syntax: Option<Reply>,
+    /// RCPT while a BDAT transfer is in progress. Absent: RCPT is handled as usual.
+    #[serde(default)]
+    pub after_bdat: Option<Reply>,
 }
 
 /// End-of-data sequences recognised after DATA.
@@ -611,6 +1136,29 @@ pub struct DataConfig {
     pub bdat_ok: Reply,
     /// Malformed BDAT arguments.
     pub bdat_syntax: Reply,
+    /// DATA or BDAT without MAIL. Absent: `rcpt.need_mail`.
+    #[serde(default)]
+    pub need_mail: Option<Reply>,
+    /// Message accepted after `BDAT … LAST` (`{queue_id}`, `{size}`). Absent: `accepted`.
+    #[serde(default)]
+    pub bdat_accepted: Option<Reply>,
+    /// BDAT announcing a chunk larger than the message size limit (normally closing).
+    /// Absent: the chunk is read and the message rejected at its end.
+    #[serde(default)]
+    pub bdat_too_large: Option<Reply>,
+    /// Chunks larger than this get `bdat_too_large`. Absent: the message size limit.
+    #[serde(default)]
+    pub bdat_chunk_limit: Option<u64>,
+    /// A refused BDAT chunk that is not `LAST` leaves the session in a failed BDAT transfer,
+    /// even without a transaction: later chunks are read and discarded with this reply
+    /// (`{chunk_size}`), DATA gets `replies.bad_sequence`, `LAST` (or RSET, HELO/EHLO,
+    /// STARTTLS) ends it; a refused `LAST` chunk ends the transaction at once. Absent: a
+    /// refused chunk changes nothing.
+    #[serde(default)]
+    pub bdat_discarded: Option<Reply>,
+    /// How `{size}` counts bytes in the replies that end a DATA or BDAT message.
+    #[serde(default)]
+    pub size_count: SizeCount,
 }
 
 /// Domains and users of the default recipient policy.
@@ -624,6 +1172,21 @@ pub struct RecipientDirectory {
     pub users: Option<Vec<String>>,
     /// Authenticated clients may address any domain (the message still only goes to the sink).
     pub relay_for_authenticated: bool,
+    /// Separator of address extensions (`+` in `user+tag`): the user is looked up without
+    /// the extension. Absent: no extensions.
+    #[serde(default)]
+    pub delimiter: Option<String>,
+    /// A local part without a domain (`RCPT TO:<user>`) is in the first local domain. If
+    /// false, it is an unknown user (except `postmaster`).
+    #[serde(default)]
+    pub bare_local_is_local: bool,
+    /// Local parts carrying routing (`%`, `!`, `@`) are relay attempts, even in a local
+    /// domain.
+    #[serde(default)]
+    pub routing_is_relay: bool,
+    /// A quoted local part (`"user"@domain`) is looked up without its quotes.
+    #[serde(default)]
+    pub unquote_local_part: bool,
 }
 
 /// VRFY or EXPN behaviour.
@@ -637,7 +1200,8 @@ pub enum VerifyBehaviour {
         /// The reply sent.
         reply: Reply,
     },
-    /// Ask the recipient policy (`{recipient}` available).
+    /// Ask the recipient policy (`{recipient}`: the argument as sent; `{address}`: the
+    /// address looked up, without brackets or source route).
     Lookup {
         /// The address exists.
         known: Reply,
@@ -647,6 +1211,9 @@ pub enum VerifyBehaviour {
         not_local: Reply,
         /// No argument or an unparsable one.
         syntax: Reply,
+        /// No argument at all. Absent: `syntax`.
+        #[serde(default)]
+        missing: Option<Reply>,
     },
 }
 
@@ -678,6 +1245,12 @@ pub struct Replies {
     pub timeout: Option<Reply>,
     /// Service shutting down.
     pub shutdown: Reply,
+    /// A command line that is not valid UTF-8. Absent: such lines are parsed as usual.
+    #[serde(default)]
+    pub invalid_utf8: Option<Reply>,
+    /// Lines refused before parsing (HTTP verbs, header lines). Absent: none.
+    #[serde(default)]
+    pub forbidden: Option<ForbiddenCommands>,
 }
 
 impl SmtpPersona {
@@ -737,6 +1310,73 @@ impl SmtpPersona {
             check_range(p, v, 1, 86_400)?;
         }
         check_range("greeting.delay_ms", self.greeting.delay_ms, 0, 600_000)?;
+        check_range(
+            "limits.max_path_length",
+            l.max_path_length as u64,
+            16,
+            1 << 16,
+        )?;
+        check_range("limits.echo_max_chars", l.echo_max_chars as u64, 1, 1 << 16)?;
+        self.check_order.check()?;
+        let upper_verbs = |path: &str, list: &[String]| -> Result<(), PersonaError> {
+            for v in list {
+                if v.is_empty()
+                    || v.len() > 32
+                    || v.bytes()
+                        .any(|b| b.is_ascii_lowercase() || b.is_ascii_whitespace())
+                {
+                    return Err(perr(path, format!("{v:?} is not an upper-case verb")));
+                }
+            }
+            Ok(())
+        };
+        if let Some(j) = &self.errors.junk {
+            upper_verbs("errors.junk.commands", &j.commands)?;
+        }
+        if let Some(g) = &self.pipelining.group_end {
+            upper_verbs("pipelining.group_end", g)?;
+        }
+        upper_verbs("pipelining.exempt", &self.pipelining.exempt)?;
+        upper_verbs("disabled_commands", &self.disabled_commands)?;
+        for k in &self.mail.dsn_checks {
+            if !matches!(k.as_str(), "RET" | "ENVID" | "NOTIFY" | "ORCPT") {
+                return Err(perr(
+                    "mail.dsn_checks",
+                    format!("{k:?} is not RET, ENVID, NOTIFY or ORCPT"),
+                ));
+            }
+        }
+        if !self.check_order.mail.contains(&MailCheck::Syntax)
+            || !self.check_order.rcpt.contains(&RcptCheck::Syntax)
+            || !self.check_order.bdat.contains(&BdatCheck::Syntax)
+        {
+            return Err(perr(
+                "check_order",
+                "mail, rcpt and bdat must include the syntax check",
+            ));
+        }
+        upper_verbs(
+            "mail.params_without_extension",
+            &self.mail.params_without_extension,
+        )?;
+        for k in self.mail.param_value_errors.keys() {
+            upper_verbs("mail.param_value_errors", std::slice::from_ref(k))?;
+        }
+        if let Some(f) = &self.replies.forbidden {
+            for v in &f.verbs {
+                if v.is_empty() || v.chars().any(char::is_whitespace) {
+                    return Err(perr(
+                        "replies.forbidden.verbs",
+                        "verbs must be single words",
+                    ));
+                }
+            }
+        }
+        for (name, cfg) in [("xclient", &self.xclient), ("xforward", &self.xforward)] {
+            if let Some(c) = cfg {
+                upper_verbs(&format!("{name}.attributes"), &c.attributes)?;
+            }
+        }
 
         for verb in self.custom_commands.keys() {
             if verb.is_empty()
@@ -806,7 +1446,38 @@ impl SmtpPersona {
         visit_violation("greeting.early_talker", &self.greeting.early_talker, f);
         f("helo.reply", &self.helo.reply);
         f("helo.syntax", &self.helo.syntax);
+        if let Some(v) = &self.helo.validation {
+            if let Some(r) = &v.reply {
+                f("helo.validation.reply", r);
+            }
+            if let Some(r) = &v.ehlo_reply {
+                f("helo.validation.ehlo_reply", r);
+            }
+        }
         f("ehlo.syntax", &self.ehlo.syntax);
+        if let Some(e) = &self.etrn {
+            f("etrn.ok", &e.ok);
+            f("etrn.refused", &e.refused);
+            f("etrn.syntax", &e.syntax);
+            f("etrn.in_transaction", &e.in_transaction);
+            if let Some(r) = &e.invalid {
+                f("etrn.invalid", r);
+            }
+            if let Some(r) = &e.need_helo {
+                f("etrn.need_helo", r);
+            }
+        }
+        for (name, cfg) in [("xclient", &self.xclient), ("xforward", &self.xforward)] {
+            if let Some(c) = cfg {
+                f(&format!("{name}.ok"), &c.ok);
+                f(&format!("{name}.unauthorized"), &c.unauthorized);
+                f(&format!("{name}.syntax"), &c.syntax);
+                f(&format!("{name}.in_transaction"), &c.in_transaction);
+                if let Some(r) = &c.bad_attribute {
+                    f(&format!("{name}.bad_attribute"), r);
+                }
+            }
+        }
         match &self.limits.over_long_line {
             OverLongLine::Reply { reply } => f("limits.over_long_line.reply", reply),
             OverLongLine::Disconnect { reply: Some(r) } => f("limits.over_long_line.reply", r),
@@ -861,6 +1532,18 @@ impl SmtpPersona {
         if let Some(r) = &m.too_many_messages {
             f("mail.too_many_messages", r);
         }
+        if let Some(r) = &m.address_syntax {
+            f("mail.address_syntax", r);
+        }
+        if let Some(r) = &m.param_missing_value {
+            f("mail.param_missing_value", r);
+        }
+        if let Some(r) = &m.size_overflow {
+            f("mail.size_overflow", r);
+        }
+        for (k, r) in &m.param_value_errors {
+            f(&format!("mail.param_value_errors.{k}"), r);
+        }
         let r = &self.rcpt;
         for (p, x) in [
             ("rcpt.ok", &r.ok),
@@ -871,6 +1554,12 @@ impl SmtpPersona {
             ("rcpt.too_many", &r.too_many),
         ] {
             f(p, x);
+        }
+        if let Some(x) = &r.address_syntax {
+            f("rcpt.address_syntax", x);
+        }
+        if let Some(x) = &r.after_bdat {
+            f("rcpt.after_bdat", x);
         }
         let d = &self.data;
         for (p, x) in [
@@ -887,6 +1576,19 @@ impl SmtpPersona {
         }
         if let BareLfPolicy::Reject { reply } = &d.bare_lf {
             f("data.bare_lf.reply", reply);
+        }
+        if let Some(x) = &m.after_bdat {
+            f("mail.after_bdat", x);
+        }
+        for (p, x) in [
+            ("data.need_mail", &d.need_mail),
+            ("data.bdat_accepted", &d.bdat_accepted),
+            ("data.bdat_too_large", &d.bdat_too_large),
+            ("data.bdat_discarded", &d.bdat_discarded),
+        ] {
+            if let Some(x) = x {
+                f(p, x);
+            }
         }
         visit_verify("vrfy", &self.vrfy, f);
         visit_verify("expn", &self.expn, f);
@@ -910,6 +1612,12 @@ impl SmtpPersona {
         if let Some(x) = &g.timeout {
             f("replies.timeout", x);
         }
+        if let Some(x) = &g.invalid_utf8 {
+            f("replies.invalid_utf8", x);
+        }
+        if let Some(x) = &g.forbidden {
+            f("replies.forbidden.reply", &x.reply);
+        }
         for (verb, x) in &self.custom_commands {
             f(&format!("custom_commands.{verb}"), x);
         }
@@ -930,11 +1638,15 @@ fn visit_verify(path: &str, v: &VerifyBehaviour, f: &mut dyn FnMut(&str, &Reply)
             unknown,
             not_local,
             syntax,
+            missing,
         } => {
             f(&format!("{path}.known"), known);
             f(&format!("{path}.unknown"), unknown);
             f(&format!("{path}.not_local"), not_local);
             f(&format!("{path}.syntax"), syntax);
+            if let Some(m) = missing {
+                f(&format!("{path}.missing"), m);
+            }
         }
     }
 }

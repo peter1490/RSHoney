@@ -57,41 +57,53 @@ pub(crate) fn select_version(persona: &TlsPersona, ch: &ClientHelloInfo) -> Opti
         .max()
 }
 
+/// Picks the identity entry for the client's SNI, applying `sni.on_unknown`. Returns the
+/// entry, whether the name matched, and a warning alert to send before the server's flight.
+pub(crate) fn pick_identity<'i>(
+    persona: &TlsPersona,
+    identity: &'i ServerIdentity,
+    ch: &ClientHelloInfo,
+) -> Result<(&'i IdentityEntry, bool, Option<u8>), Fail> {
+    let (entry, matched) = identity
+        .select(ch.sni.as_deref())
+        .ok_or_else(|| Fail::internal("identity has no default entry", persona))?;
+    let mut warning = None;
+    if let Some(name) = &ch.sni
+        && !matched
+    {
+        let kind = TlsErrorKind::UnknownSni { name: name.clone() };
+        warning = reaction_outcome(&persona.sni.on_unknown, kind)?;
+    }
+    Ok((entry, matched, warning))
+}
+
 /// Picks the identity entry for the client's SNI, applying `sni.on_unknown`.
 pub(crate) fn select_identity<'i, S: rsh_base::Io>(
     conn: &mut Conn<'_, S>,
     identity: &'i ServerIdentity,
     ch: &ClientHelloInfo,
 ) -> Result<(&'i IdentityEntry, bool), Fail> {
-    let (entry, matched) = identity
-        .select(ch.sni.as_deref())
-        .ok_or_else(|| Fail::internal("identity has no default entry", conn.persona))?;
-    if let Some(name) = &ch.sni
-        && !matched
-    {
-        let kind = TlsErrorKind::UnknownSni { name: name.clone() };
-        continue_or_fail(conn, &conn.persona.sni.on_unknown.clone(), kind)?;
+    let (entry, matched, warning) = pick_identity(conn.persona, identity, ch)?;
+    if let Some(d) = warning {
+        conn.queue_warning_alert(d)?;
     }
     Ok((entry, matched))
 }
 
-/// Applies a reaction that may let the handshake continue: `continue`, or a warning alert
-/// (queued before the server's flight). Anything else ends the handshake.
-pub(crate) fn continue_or_fail<S: rsh_base::Io>(
-    conn: &mut Conn<'_, S>,
+/// The outcome of a reaction that may let the handshake continue: `continue` (no alert), a
+/// warning alert (its description, to send before the server's flight), or the end of the
+/// handshake.
+pub(crate) fn reaction_outcome(
     reaction: &Reaction,
     kind: TlsErrorKind,
-) -> Result<(), Fail> {
+) -> Result<Option<u8>, Fail> {
     match reaction {
-        Reaction::Continue => Ok(()),
+        Reaction::Continue => Ok(None),
         Reaction::Alert {
             level: l,
             description,
             ..
-        } if *l == level::WARNING => {
-            conn.queue_warning_alert(description.0)?;
-            Ok(())
-        }
+        } if *l == level::WARNING => Ok(Some(description.0)),
         other => Err(Fail::react(kind, other)),
     }
 }
@@ -101,9 +113,22 @@ pub(crate) fn select_alpn<S: rsh_base::Io>(
     conn: &mut Conn<'_, S>,
     ch: &ClientHelloInfo,
 ) -> Result<Option<Vec<u8>>, Fail> {
-    let rules = &conn.persona.alpn;
+    let (pick, warning) = pick_alpn(conn.persona, ch)?;
+    if let Some(d) = warning {
+        conn.queue_warning_alert(d)?;
+    }
+    Ok(pick)
+}
+
+/// Chooses the ALPN protocol, applying `alpn.on_no_overlap`. Returns the protocol and a
+/// warning alert to send before the server's flight.
+pub(crate) fn pick_alpn(
+    persona: &TlsPersona,
+    ch: &ClientHelloInfo,
+) -> Result<(Option<Vec<u8>>, Option<u8>), Fail> {
+    let rules = &persona.alpn;
     if rules.protocols.is_empty() || !ch.has_extension(ext::ALPN) {
-        return Ok(None);
+        return Ok((None, None));
     }
     let ours: Vec<&[u8]> = rules.protocols.iter().map(|p| p.as_bytes()).collect();
     let pick = match rules.preference {
@@ -117,36 +142,60 @@ pub(crate) fn select_alpn<S: rsh_base::Io>(
             .find(|c| ours.contains(&c.as_slice()))
             .cloned(),
     };
+    let mut warning = None;
     if pick.is_none() {
-        let reaction = rules.on_no_overlap.clone();
-        continue_or_fail(conn, &reaction, TlsErrorKind::NoAlpnOverlap)?;
+        warning = reaction_outcome(&rules.on_no_overlap, TlsErrorKind::NoAlpnOverlap)?;
     }
-    Ok(pick)
+    Ok((pick, warning))
 }
 
-/// Groups both sides support for (EC)DHE, in negotiation order.
-pub(crate) fn common_groups(persona: &TlsPersona, ch: &ClientHelloInfo) -> Vec<u16> {
+/// Groups both sides support among those `usable` accepts, in negotiation order.
+fn common_groups_with(
+    persona: &TlsPersona,
+    ch: &ClientHelloInfo,
+    usable: fn(u16) -> bool,
+) -> Vec<u16> {
     let ours: Vec<u16> = persona
         .groups
         .iter()
         .map(|g| g.0)
-        .filter(|g| kx::is_implemented(*g))
+        .filter(|g| usable(*g))
         .collect();
     let theirs: Vec<u16> = ch.supported_groups.iter().map(|g| g.0).collect();
     ordered_common(&ours, &theirs, persona.group_preference)
 }
 
+/// TLS 1.3 groups both sides support (elliptic curves, RFC 7919 groups and ML-KEM
+/// hybrids), in negotiation order.
+pub(crate) fn common_groups(persona: &TlsPersona, ch: &ClientHelloInfo) -> Vec<u16> {
+    common_groups_with(persona, ch, kx::is_implemented)
+}
+
 /// TLS ≤ 1.2 ECDHE group. Without `supported_groups` the server may use any group
-/// (RFC 4492 §4); the first implemented persona group is used.
+/// (RFC 4492 §4); the first implemented persona curve is used.
 pub(crate) fn select_group_12(persona: &TlsPersona, ch: &ClientHelloInfo) -> Option<u16> {
     if !ch.has_extension(ext::SUPPORTED_GROUPS) {
-        return persona
-            .groups
-            .iter()
-            .map(|g| g.0)
-            .find(|g| kx::is_implemented(*g));
+        return persona.groups.iter().map(|g| g.0).find(|g| kx::is_ec(*g));
     }
-    common_groups(persona, ch).first().copied()
+    common_groups_with(persona, ch, kx::is_ec).first().copied()
+}
+
+/// TLS ≤ 1.2 DHE parameters (RFC 7919 §4 when the persona negotiates finite-field groups).
+/// `None`: no DHE suite may be selected.
+pub(crate) fn select_dh_params(persona: &TlsPersona, ch: &ClientHelloInfo) -> Option<kx::DhParams> {
+    let dhe = persona.dhe.as_ref()?;
+    if dhe.negotiate_ffdhe {
+        let client_ff = ch.supported_groups.iter().any(|g| kx::in_ffdhe_range(g.0));
+        if client_ff {
+            if let Some(g) = common_groups_with(persona, ch, kx::is_ffdhe).first() {
+                return kx::DhParams::named(*g);
+            }
+            if dhe.on_no_common_ffdhe == crate::persona::NoCommonFfdhe::SkipDhe {
+                return None;
+            }
+        }
+    }
+    dhe.params.resolve().ok()
 }
 
 /// How a TLS ≤ 1.2 `ServerKeyExchange` is signed.
@@ -194,6 +243,8 @@ pub(crate) struct Choice12<'i> {
     pub cert: &'i CertifiedKey,
     pub group: Option<u16>,
     pub sig: Option<Sig12>,
+    /// Finite-field parameters of a DHE suite.
+    pub dh: Option<kx::DhParams>,
 }
 
 /// Chooses a TLS ≤ 1.2 cipher suite with a usable certificate, group and signature.
@@ -227,6 +278,22 @@ pub(crate) fn select_suite_12<'i>(
                     cert,
                     group: None,
                     sig: None,
+                    dh: None,
+                });
+            }
+            Kx::Dhe => {
+                let Some(dh) = select_dh_params(persona, ch) else {
+                    continue;
+                };
+                let Some(sig) = select_sig_12(persona, ch, cert, version) else {
+                    continue;
+                };
+                return Some(Choice12 {
+                    suite,
+                    cert,
+                    group: dh.group,
+                    sig: Some(sig),
+                    dh: Some(dh),
                 });
             }
             Kx::Ecdhe => {
@@ -241,6 +308,7 @@ pub(crate) fn select_suite_12<'i>(
                     cert,
                     group: Some(group),
                     sig: Some(sig),
+                    dh: None,
                 });
             }
             Kx::Tls13 => continue,

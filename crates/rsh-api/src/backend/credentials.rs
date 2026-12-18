@@ -135,6 +135,20 @@ pub fn attempt_of(ev: &Event) -> Option<StoredAttempt> {
     })
 }
 
+/// The record identifier `rsh-credintel` bound an event's seal to
+/// (`rshoney.credential.extra.credintel.record_id`), when present and plausible.
+pub fn seal_binding_of(ev: &Event) -> Option<String> {
+    ev.rshoney
+        .credential
+        .as_ref()?
+        .extra
+        .get("credintel")?
+        .get("record_id")?
+        .as_str()
+        .filter(|r| !r.is_empty() && r.len() <= crate::modules::credentials::seals::MAX_RECORD_ID)
+        .map(str::to_owned)
+}
+
 /// [`CredentialStore`] on an [`EventStore`].
 pub struct EventCredentialStore {
     events: Arc<dyn EventStore>,
@@ -198,6 +212,18 @@ impl EventCredentialStore {
         order: Order,
         max: usize,
     ) -> Result<(Vec<StoredAttempt>, bool), StoreError> {
+        let (found, more) = self.read_bound(range, filter, order, max).await?;
+        Ok((found.into_iter().map(|(a, _)| a).collect(), more))
+    }
+
+    /// [`Self::read`], with each attempt's seal binding.
+    async fn read_bound(
+        &self,
+        range: TimeRange,
+        filter: EvFilter,
+        order: Order,
+        max: usize,
+    ) -> Result<(Vec<(StoredAttempt, Option<String>)>, bool), StoreError> {
         let filter = match filter {
             EvFilter::All => dataset_filter(),
             f => EvFilter::And {
@@ -220,8 +246,10 @@ impl EventCredentialStore {
                 if out.len() >= max {
                     return Ok((out, true));
                 }
-                if let Some(a) = row.event().ok().as_ref().and_then(attempt_of) {
-                    out.push(a);
+                if let Ok(ev) = row.event()
+                    && let Some(a) = attempt_of(&ev)
+                {
+                    out.push((a, seal_binding_of(&ev)));
                 }
             }
             match page.next {
@@ -296,6 +324,30 @@ impl CredentialStore for EventCredentialStore {
                 )
                 .await?;
             Ok(found.into_iter().find(|a| a.attempt.id == id))
+        })
+    }
+
+    fn get_bound(
+        &self,
+        id: CredentialAttemptId,
+    ) -> BoxFuture<'_, Result<Option<(StoredAttempt, Option<String>)>, StoreError>> {
+        Box::pin(async move {
+            let ms = i64::try_from(id.timestamp_millis()).unwrap_or(i64::MAX);
+            let (Some(from), Some(to)) = (
+                Timestamp::from_unix_millis(ms),
+                ms.checked_add(1).and_then(Timestamp::from_unix_millis),
+            ) else {
+                return Ok(None);
+            };
+            let (found, _) = self
+                .read_bound(
+                    TimeRange::new(from, to),
+                    EvFilter::All,
+                    Order::OldestFirst,
+                    MAX_CANDIDATES,
+                )
+                .await?;
+            Ok(found.into_iter().find(|(a, _)| a.attempt.id == id))
         })
     }
 }

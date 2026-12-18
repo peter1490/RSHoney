@@ -26,6 +26,10 @@ pool.maintain().await -> MaintenanceReport;           // probes, limits, health,
 pool.run(interval, shutdown: CancellationToken).await; // maintain() in a loop
 pool.qualify_and_acquire(&policy, &facts, &kind).await -> Result<TwinLease, TwinError>;
 pool.acquire(&kind, session_id).await -> Result<TwinLease, TwinError>; // pinned, warm or on demand
+pool.qualify_and_acquire_for(&policy, &facts, &kind, &requester).await; // with quotas
+pool.acquire_for(&kind, session_id, &requester).await;  // Requester { actor, source }
+pool.driver().network_identity(lease.twin_id()).await -> Option<TwinNetworkIdentity>;
+// TwinNetworkIdentity { twin_address, gateway_address, gateway_tag, source_addresses }
 pool.end_session(session_id, DestroyReason::SessionEnded).await -> usize;
 pool.revoke_session(session_id).await -> usize;
 pool.freeze(reason).await;  pool.unfreeze().await -> Result<(), TwinError>;
@@ -129,12 +133,24 @@ Conditions: `min_exploit_stage` (none < detect < trigger < post_exploitation),
 `exposure_class_in` / `exposure_class_not_in`, `kinds`. `QualificationPolicy::recommended()`
 is the docs/02 §2.6 starting point.
 
+Pool additions: `quotas` (`max_twins_per_actor`, `max_twins_per_source`,
+`max_grants_per_actor`, `max_grants_per_source`, `window_ms`, `source_prefix_v4` (32),
+`source_prefix_v6` (64), `require_identity` (true: a request without the identity a
+configured quota needs is refused), `max_tracked` (a full table refuses rather than forgets))
+and `replenish_parallelism` (2, at most 64 twins created at once).
+
 Driver configuration (operator side, not per kind): `DockerDriverConfig` (`instance`,
 `name_prefix: rsh-twin`, `command_timeout_ms`, `isolated_gateway_mode`, `storage_opt_size`,
-`forwarder` image, bind address and base port), `FirecrackerDriverConfig` (binary, runtime
-directory, pre-provisioned `tap_devices`), and `QemuDriverConfig` (binary, runtime directory,
-`network: { mode: tap, devices: [...] }` or `{ mode: user_restricted, bind: 127.0.0.1 }`,
-plus QMP, job-poll and restore timeouts).
+`forwarder` image, bind address and base port, `helper_image` (`gateway/Dockerfile`),
+`gateway: { upstream, dns_upstream, uplink_network, uplink_masquerade, relay_port,
+egress_port, dns_port, max_connections, idle_timeout_secs, memory_mib }`,
+`shape_bandwidth`), `FirecrackerDriverConfig` (binary, runtime directory, pre-provisioned
+`tap_devices`, `jailer: { jailer_binary, chroot_base_dir, uid, gid, cgroup_version,
+cgroup_root, parent_cgroup, netns, memory_overhead_mib, cpu_period_us, max_open_files }`;
+per kind `scratch_drive_id` and `jail_files`), and `QemuDriverConfig` (binary, runtime
+directory, `network: { mode: tap, devices: [...] }` or `{ mode: user_restricted, bind:
+127.0.0.1 }`, QMP, job-poll and restore timeouts, `qemu_img_binary`, `bounded_overlays`
+(true), `tc_binary`).
 
 ## How each driver contains a twin
 
@@ -150,13 +166,39 @@ plus QMP, job-poll and restore timeouts).
   reaches the twin. The forwarder listens only on its access-network address, so the twin
   cannot connect to it.
 
-Every object is named `rsh-twin-<twin id>-{svc,fwd,net,acc}` and labelled
+With `gateway` configured the driver adds a default route into the fake internet (see
+`src/driver/docker_gateway.rs`): an **egress agent** (`-egr`, helper image, sharing only the
+twin's network namespace) sets the default route to the gateway, drops every packet leaving
+for an address outside the twin subnet, and redirects all TCP to a local haproxy (original
+destination from `SO_ORIGINAL_DST`, sent on in a PROXY v2 header) and all DNS to a local
+dnsmasq; a **gateway** (`-gw`) on the twin network and an uplink (`-upl`, or a shared
+operator network) relays those streams to rsh-fakenet's `listen.gateway` listener, adding
+the twin id as the PROXY unique-id TLV, and DNS to rsh-fakenet's resolver. Its filter admits
+only the twin's address and talks only to those two upstreams; it never forwards packets.
+Rules are installed filter first, route last, so a failure leaves the twin without a route.
+With `shape_bandwidth`, `tc` limits every interface of the twin's namespace (in the agent,
+or a one-shot `-shp` helper without a gateway).
+
+Every object is named `rsh-twin-<twin id>-{svc,fwd,net,acc,gw,egr,shp,upl}` and labelled
 `rsh-twin.managed`, `rsh-twin.instance`, `rsh-twin.twin` and `rsh-twin.kind`. Destroy removes
 the objects by name, then by label, and reports an error if anything is left. `sweep()`
-removes everything that belongs to the instance.
+removes everything that belongs to the instance. `owned_twins()` lists the twin labels of the
+instance's objects, so that `TwinPool::sweep_orphans` (run by the first `maintain` rounds until
+it completes) destroys twins of an earlier run or of an interrupted destroy; objects of the
+instance whose twin label is missing or invalid are removed by `sweep_unattributed()`.
 
 **Firecracker** (`cfg(target_os = "linux")`):
-- one `firecracker --api-sock` process per twin, on a pre-provisioned tap device;
+- one `firecracker --api-sock` process per twin, on a pre-provisioned tap device; with
+  `jailer`, the jailer runs it chrooted at `<chroot_base_dir>/firecracker/<id>/root` as an
+  unprivileged uid/gid, in a cgroup with `cpu.max` from `cpu_millis`, `memory.max` and
+  `pids.max`, and with `RLIMIT_FSIZE` / `RLIMIT_NOFILE`; images are hard-linked into the jail
+  (they must be readable by that uid or gid) or copied;
+- an optional scratch drive (`scratch_drive_id`) is a sparse file of exactly `disk_mib`,
+  the guest's only writable disk;
+- `sweep()` also kills `firecracker`/`jailer` processes of an earlier run (found in `/proc`
+  by `--id <twin id>` plus this driver's API socket path or jail root; signalled through a
+  pidfd after re-reading the command line) and removes leftover runtime directories, jails
+  and cgroups;
 - the twin is created from a snapshot (`/snapshot/load` with `network_overrides`, then a
   rate-limit patch) or by a cold boot (machine config, boot source with the kernel `ip=`
   argument built from the descriptor, drive, network interface with rate limiters, then
@@ -170,7 +212,13 @@ removes everything that belongs to the instance.
 - networking is either a tap device or `user,restrict=on` with loopback `hostfwd`;
 - restore uses one of three methods: a cold boot on a throw-away overlay, an `-incoming`
   migration file, or a per-slot qcow2 restored with `snapshot-load` (falling back to HMP
-  `loadvm`) and then `cont`.
+  `loadvm`) and then `cont`;
+- with `bounded_overlays` (default) the overlay is an explicit qcow2 (`qemu-img create -b`)
+  in the runtime directory, bounded by `disk_mib` plus metadata: the health check fails a
+  larger overlay and, on Linux, QEMU's `RLIMIT_FSIZE` is set to the bound before `cont`;
+- with `tc_binary` each tap device is shaped to `bandwidth_kbit` per direction;
+- `sweep()` on Linux also kills QEMU processes of an earlier run (`-name rsh-twin-<id>` and a
+  QMP socket in this runtime directory) and removes their runtime directories.
 
 Driver commands are argument vectors built from validated, typed configuration. There is no
 shell, and identifiers come from `Env` randomness. Image references, paths (absolute, no
@@ -215,22 +263,44 @@ Not verified against a real system:
   disabled on its network. The forwarder is our container, not attacker-controlled, and the
   twin cannot reach its listener. Production should use host firewalling, or a driver where
   the farm joins the twin network directly.
-- **No default route for Docker twins** (`gateway` is ignored). Their outbound traffic dies
-  at the twin rather than reaching the fake internet. Pointing the route at `rsh-fakenet`
-  needs a gateway container on the internal network (follow-up with `rsh-fakenet`).
-- **Bandwidth limits:** Docker twins are rate-limited only in the relay
-  (`bandwidth_bytes_per_sec`), not on traffic inside the twin. Firecracker uses its rate
-  limiters. QEMU has no bandwidth limit.
-- **Firecracker:**
-  - no jailer, cgroup CPU quota or disk quota;
-  - `sweep()` releases only twins tracked by the current process; VMM processes and
-    runtime directories left by an earlier run are not found.
+- **Nothing added this round has run** (no Docker, no VMM, no tests written): the Docker
+  gateway, egress agent and shaper, the helper image, the jailer path, the leftover sweep,
+  bounded QEMU overlays and tap shaping, pool quotas and parallel replenishment compile on
+  macOS and `aarch64-unknown-linux-gnu` only. The haproxy, dnsmasq, iptables and tc command
+  lines follow their documentation, not a run.
+- **Docker gateway:** the uplink network may reach the internet on Docker Desktop (as the
+  forwarder can); the gateway only talks to its two upstreams, but host firewalling is still
+  advised. UDP other than DNS is dropped in the twin namespace; IPv6 egress is dropped when
+  `ip6tables` works and the twin network has no IPv6 anyway. A twin can connect to the
+  gateway relay port directly with its own PROXY header (still lands in rsh-fakenet,
+  attributed by twin id). The rules stay in the namespace if the agent dies, but its death
+  only shows in health checks. `tc` needs `sch_tbf`, `cls_u32` and `act_police`.
+- **Firecracker:** without the jailer there is still no CPU quota or pids limit; a snapshot
+  with a scratch drive needs the jailer (the drive path is recorded in the snapshot); jail
+  images are linked, not chowned, so their permissions must allow the jail uid or gid.
 - **QEMU:**
-  - disk overlays (`snapshot=on`) are not size-bounded;
+  - `RLIMIT_FSIZE` needs Linux; elsewhere only the health check bounds the overlay;
+  - `internal_snapshot` slots are bounded by the image size, not `disk_mib`;
+  - user-mode networking has no bandwidth limit (development only);
   - `-incoming file:` needs QEMU 8.2 or later.
-- **Pool:**
-  - replenishment is sequential (one twin at a time per pass);
-  - there are no per-actor or per-source quotas. The caller should rate-limit qualification.
+- **Pool:** quotas are off until configured; with `require_identity` the old `acquire` and
+  `qualify_and_acquire` (no requester) are refused once a quota is set, so the farm must
+  switch to the `_for` variants.
+- **Resize** (`TwinPool::resize`) changes a kind's warm target and cap on the running pool and
+  drains surplus *unreserved warm* twins only (oldest first); twins being prepared finish and
+  are drained by the next maintenance round, leased and reserved ones are never touched, so a
+  lower cap is reached as sessions end. The sizes are not persisted: a restarted pool starts
+  from `KindConfig`. Untested.
+- **Orphan sweep** assumes one pool per driver instance (another pool's twins would look like
+  orphans). It runs automatically only until one round completes; later leftovers (for
+  example a crashed destroy outside the pool) wait for an explicit `sweep_orphans` call. Only
+  the Docker driver lists its twins; the VM drivers rely on their full `sweep()`. An orphan
+  that cannot be destroyed freezes the pool. Untested against Docker.
+- **Non-DNS UDP from Docker twins is still dropped.** rsh-fakenet's gateway listener carries
+  TCP streams with a PROXY header only (it refuses a header naming UDP), and the helper image
+  has no UDP relay that keeps the original destination (haproxy relays TCP only). A follow-up
+  needs both: a datagram framing on the gateway listener and a relay in the egress agent (or a
+  FOU/IPIP encapsulation the gateway forwards to a dedicated fakenet listener).
 - **Health checks** open TCP connections to the twin's services, which are visible inside
   the twin. `health_hold_ms` controls how long they stay open.
 - Docker storage limits (`storage_opt_size`) are off by default because Docker Desktop's

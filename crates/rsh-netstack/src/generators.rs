@@ -80,7 +80,7 @@ pub(crate) fn keyed_hash(key: (u64, u64), parts: &[&[u8]]) -> u64 {
     h.finish()
 }
 
-fn ip_bytes(a: IpAddr) -> [u8; 16] {
+pub(crate) fn ip_bytes(a: IpAddr) -> [u8; 16] {
     match a {
         IpAddr::V4(v) => v.to_ipv6_mapped().octets(),
         IpAddr::V6(v) => v.octets(),
@@ -199,6 +199,11 @@ impl IsnGen {
         }
     }
 
+    /// The spec this generator follows.
+    pub(crate) fn spec(&self) -> &IsnSpec {
+        &self.spec
+    }
+
     pub(crate) fn next(
         &mut self,
         rng: &mut Rng,
@@ -244,6 +249,7 @@ impl IsnGen {
 }
 
 /// Timestamp-option clock of one host.
+#[derive(Clone)]
 pub(crate) struct TsClock {
     hz: u32,
     mode: TsOffset,
@@ -274,6 +280,11 @@ impl TsClock {
             }
             TsOffset::RandomPerConnection => rng.u32(),
         }
+    }
+
+    /// True when this clock was built from `spec` (state can be kept across a persona change).
+    pub(crate) fn same_spec(&self, spec: &TimestampClock) -> bool {
+        self.hz == spec.hz && self.mode == spec.offset
     }
 
     /// TSval at `now` with `offset`.
@@ -316,6 +327,11 @@ impl RateLimiter {
             ],
             key: rng.key(),
         }
+    }
+
+    /// The spec this limiter follows.
+    pub(crate) fn spec(&self) -> RateLimit {
+        self.spec
     }
 
     /// Takes a token for `dst` if one is available.

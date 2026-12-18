@@ -21,6 +21,7 @@ use crate::http::HttpPersona;
 use crate::ntp::NtpPersona;
 use crate::smtp::SmtpPersona;
 use crate::tls::TlsConfig;
+pub use crate::transparent::OriginalDestination;
 
 /// A configuration problem detected before anything is bound.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -67,6 +68,8 @@ impl FakeNetConfig {
                 self.limits.max_listeners
             )));
         }
+        self.listen.validate()?;
+        self.tcp.validate()?;
         self.dns.validate()?;
         self.http.validate()?;
         self.smtp.validate()?;
@@ -91,6 +94,9 @@ pub struct ListenConfig {
     pub tcp: Vec<ListenSpec>,
     /// Catch-all UDP (datagrams are recorded, never answered).
     pub udp: Vec<ListenSpec>,
+    /// Relayed connections from twin gateways, each starting with a PROXY protocol header
+    /// that carries the twin's address and the original destination.
+    pub gateway: Vec<GatewayListen>,
 }
 
 impl ListenConfig {
@@ -108,6 +114,82 @@ impl ListenConfig {
             .saturating_add(self.ntp.len())
             .saturating_add(ranges(&self.tcp))
             .saturating_add(ranges(&self.udp))
+            .saturating_add(self.gateway.len())
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        for spec in &self.tcp {
+            if !spec.original_destination.supported() {
+                return Err(ConfigError::new(format!(
+                    "listen.tcp {}: original_destination {:?} needs Linux",
+                    spec.address, spec.original_destination
+                )));
+            }
+        }
+        for spec in &self.udp {
+            if spec.original_destination != OriginalDestination::Local {
+                return Err(ConfigError::new(format!(
+                    "listen.udp {}: original_destination applies to TCP listeners only",
+                    spec.address
+                )));
+            }
+        }
+        for g in &self.gateway {
+            g.validate()?;
+        }
+        Ok(())
+    }
+}
+
+fn d_gateway_header_timeout() -> u64 {
+    5_000
+}
+fn d_gateway_header_bytes() -> usize {
+    1_024
+}
+
+/// A listener for twin gateways (see [`crate::proxy`]). Every connection must start with a
+/// PROXY protocol header (version 1 or 2) and come from a trusted peer; the stream after the
+/// header is served like a catch-all connection from the header's source to its destination.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayListen {
+    pub address: SocketAddr,
+    /// Peers allowed to connect (the gateways' addresses as seen here). Required: a header
+    /// from anyone else would let them choose the identity events are attributed to.
+    pub trusted_peers: Vec<Cidr>,
+    /// Time allowed for the header.
+    #[serde(default = "d_gateway_header_timeout")]
+    pub header_timeout_ms: u64,
+    /// Largest header accepted, TLVs included.
+    #[serde(default = "d_gateway_header_bytes")]
+    pub max_header_bytes: usize,
+}
+
+impl GatewayListen {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.trusted_peers.is_empty() {
+            return Err(ConfigError::new(format!(
+                "listen.gateway {}: trusted_peers must name the gateways' addresses",
+                self.address
+            )));
+        }
+        if self.header_timeout_ms == 0 || !(16..=65_551).contains(&self.max_header_bytes) {
+            return Err(ConfigError::new(format!(
+                "listen.gateway {}: header_timeout_ms must be > 0 and max_header_bytes in 16..=65551",
+                self.address
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether `peer` may relay connections here.
+    pub fn trusts(&self, peer: IpAddr) -> bool {
+        let peer = match peer {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(peer),
+            v4 => v4,
+        };
+        self.trusted_peers.iter().any(|c| c.contains(peer))
     }
 }
 
@@ -117,6 +199,9 @@ impl ListenConfig {
 pub struct ListenSpec {
     pub address: IpAddr,
     pub ports: Vec<PortRange>,
+    /// How TCP listeners learn the original destination of redirected connections.
+    #[serde(default)]
+    pub original_destination: OriginalDestination,
 }
 
 /// What a catch-all TCP port does.
@@ -146,6 +231,19 @@ impl Default for TcpConfig {
 }
 
 impl TcpConfig {
+    /// Validates the line-protocol profiles.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(l) = &self.default_behaviour.lines {
+            l.validate("tcp.default_behaviour")?;
+        }
+        for (i, r) in self.rules.iter().enumerate() {
+            if let Some(l) = &r.behaviour.lines {
+                l.validate(&format!("tcp.rules[{i}]"))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Behaviour for destination port `port`.
     pub fn behaviour_for(&self, port: u16) -> &PortBehaviour {
         self.rules
@@ -188,6 +286,15 @@ pub struct PortBehaviour {
     pub banner: Option<Payload>,
     /// Label recorded for generic traffic on this port (for example `irc`).
     pub label: Option<String>,
+    /// Serve DNS over TCP (RFC 7766 framing) on this port, whatever the first bytes look
+    /// like; when the client opens with a TLS ClientHello the sink CA terminates it first,
+    /// which makes the port a DNS-over-TLS (RFC 7858) service. Typical ports: 53 (for TCP
+    /// redirected by a twin gateway) and 853.
+    pub dns: bool,
+    /// Answer a line protocol (IRC and similar) from this profile instead of only recording.
+    /// With `greet_after_first_line` the port sniffs first, so TLS is terminated (when the
+    /// sink CA is enabled) before the profile runs.
+    pub lines: Option<crate::lines::LineProfile>,
 }
 
 /// Resource limits. All are hard caps applied to hostile input.

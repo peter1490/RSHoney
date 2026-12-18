@@ -366,6 +366,9 @@ host_descriptions:
   router: "Router – {site.city}"
   switch: "Core switch – {site.city}"
   workstation: "Workstation"
+  wireless_controller: "Wireless controller"
+  access_point: "Access point – {site.city}"
+  printer: "Printer – {site.city}"
 subnet_descriptions:
   users: "{site.city} – users"
   servers: "{site.city} – servers"

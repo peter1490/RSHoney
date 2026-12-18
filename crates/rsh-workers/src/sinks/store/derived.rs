@@ -39,8 +39,8 @@ use serde_json::{Value, json};
 use super::docs::{DocKind, DocMode, DocOutcome, DocStore};
 use super::ids::{derived_id, micros};
 use super::mapping::{
-    ActorSpec, AlertSpec, CampaignSpec, DocPut, FeedRef, IndicatorSpec, LinkSpec, MAX_TAGS,
-    ObjectSpec, Projection, TripSpec, doc_of, projections,
+    ActorSpec, AlertSpec, CLUSTER_REVISION_TAG, CampaignSpec, DocPut, FeedRef, IndicatorSpec,
+    LinkSpec, MAX_TAGS, ObjectSpec, Projection, TripSpec, doc_of, projections,
 };
 use crate::records::Derived;
 use crate::sinks::{DerivedStore, SinkError, SinkPolicy};
@@ -270,6 +270,9 @@ impl StoreDerivedSink {
                 Projection::Visit(r) => self.visit_row(r).await,
                 Projection::Finding(r) => self.finding_row(r).await,
                 Projection::SourceLink(l) => self.link_row(l).await,
+                Projection::Credential(r) => self.once_row(r.as_ref()).await,
+                Projection::Enrichment(r) => self.once_row(r.as_ref()).await,
+                Projection::Quarantine(r) => self.once_row(r.as_ref()).await,
             };
             match res {
                 Ok(RowOutcome::Written) => {
@@ -652,6 +655,25 @@ impl StoreDerivedSink {
             }
         }
         Err(contention("visits"))
+    }
+
+    /// A row written once (its identifier derives from the record key): a replay finds it
+    /// and changes nothing.
+    async fn once_row<E: Entity>(&self, r: &E) -> Result<RowOutcome, StoreError> {
+        if self.state.get_any::<E>(r.id()).await?.is_some() {
+            return Ok(RowOutcome::Unchanged);
+        }
+        match self.state.create(self.actor_name(), r).await {
+            Ok(_) => Ok(RowOutcome::Written),
+            Err(StoreError::Constraint(m)) => {
+                if self.state.get_any::<E>(r.id()).await?.is_some() {
+                    Ok(RowOutcome::Unchanged)
+                } else {
+                    Err(StoreError::Constraint(m))
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// A `findings` row, written once.
@@ -1047,7 +1069,7 @@ impl StoreDerivedSink {
                     confidence: self.cfg.actor_confidence,
                     first_seen: at,
                     last_seen: at,
-                    tags: merge_tags(&["source:rsh-cluster".to_owned()], &s.tags),
+                    tags: merge_actor_tags(&["source:rsh-cluster".to_owned()], &s.tags),
                 };
                 match self.state.create(self.actor_name(), &row).await {
                     Ok(_) | Err(StoreError::Constraint(_)) => {}
@@ -1078,7 +1100,7 @@ impl StoreDerivedSink {
             let mut n = cur.record.clone();
             n.first_seen = n.first_seen.min(at);
             n.last_seen = n.last_seen.max(at);
-            n.tags = merge_tags(&n.tags, &s.tags);
+            n.tags = merge_actor_tags(&n.tags, &s.tags);
             if n == cur.record {
                 return Ok((Some(id), RowOutcome::Unchanged));
             }
@@ -1379,6 +1401,31 @@ fn merge_tags(a: &[String], b: &[String]) -> Vec<String> {
     out
 }
 
+/// The highest cluster revision among `cluster_revision:<n>` tags.
+fn cluster_revision(tags: &[String]) -> Option<u64> {
+    tags.iter()
+        .filter_map(|t| t.strip_prefix(CLUSTER_REVISION_TAG))
+        .filter_map(|n| n.parse::<u64>().ok())
+        .max()
+}
+
+/// [`merge_tags`] for actor rows: the `cluster_revision:` tags of both are replaced by one,
+/// the highest (records may arrive out of order; revisions only grow), kept first so the
+/// tag cap never drops it.
+fn merge_actor_tags(a: &[String], b: &[String]) -> Vec<String> {
+    let plain = |v: &[String]| -> Vec<String> {
+        v.iter()
+            .filter(|t| !t.starts_with(CLUSTER_REVISION_TAG))
+            .cloned()
+            .collect()
+    };
+    let merged = merge_tags(&plain(a), &plain(b));
+    match cluster_revision(a).max(cluster_revision(b)) {
+        Some(n) => merge_tags(&[format!("{CLUSTER_REVISION_TAG}{n}")], &merged),
+        None => merged,
+    }
+}
+
 fn sink_error(e: StoreError) -> SinkError {
     SinkError(format!("state store: {e}"))
 }
@@ -1463,6 +1510,113 @@ impl DerivedReader {
     /// Every live row of a typed entity (at most `max`).
     pub async fn rows<E: Entity>(&self, max: usize) -> Result<Vec<Versioned<E>>, StoreError> {
         self.state.list_all::<E>(Vec::new(), max).await
+    }
+
+    /// One sorted, filtered page of a typed table: the pipeline tables (`SessionRow`,
+    /// `VisitRow`, `FindingRow`, `SourceLinkRow`, `AlertDetails`), the intake tables
+    /// (`CredentialRow`, `EnrichmentRow`, `QuarantineRow`) or any other entity. Filters, sort
+    /// and keyset paging run in the store (`rsh_store::state::query`).
+    pub async fn query<E: Entity>(
+        &self,
+        query: &rsh_store::state::RowQuery,
+    ) -> Result<rsh_store::state::SortedRecords<E>, StoreError> {
+        self.state.query_records::<E>(query).await
+    }
+
+    /// An aggregate (count, distinct, min, max, top values) over the live rows of a typed
+    /// table that match `filter`.
+    pub async fn aggregate<E: Entity>(
+        &self,
+        filter: &rsh_store::state::RowFilter,
+        aggregate: &rsh_store::state::RowAggregate,
+    ) -> Result<rsh_store::state::AggregateValue, StoreError> {
+        self.state
+            .aggregate_rows(E::TABLE, filter, false, aggregate)
+            .await
+    }
+
+    /// The `sessions` row of a session (typed summary as the console lists it).
+    pub async fn session_row(&self, session_id: &str) -> Result<Option<SessionRow>, StoreError> {
+        let Ok(id) = session_id.trim().parse::<Id<core::Session>>() else {
+            return Ok(None);
+        };
+        Ok(self.state.get::<SessionRow>(id).await?.map(|v| v.record))
+    }
+
+    /// The protected credential records of a session (no clear secret, no sealed material),
+    /// oldest first, at most `max`.
+    pub async fn credentials_of_session(
+        &self,
+        session_id: &str,
+        max: usize,
+    ) -> Result<Vec<rsh_store::state::CredentialRow>, StoreError> {
+        self.by_session::<rsh_store::state::CredentialRow>(session_id, "observed_at", max)
+            .await
+    }
+
+    /// The late enrichment updates of a session, oldest first, at most `max`.
+    pub async fn enrichment_of_session(
+        &self,
+        session_id: &str,
+        max: usize,
+    ) -> Result<Vec<rsh_store::state::EnrichmentRow>, StoreError> {
+        self.by_session::<rsh_store::state::EnrichmentRow>(session_id, "enriched_at", max)
+            .await
+    }
+
+    /// The quarantined events with a reason code, newest first, at most `max`.
+    pub async fn quarantines_by_code(
+        &self,
+        code: &str,
+        max: usize,
+    ) -> Result<Vec<rsh_store::state::QuarantineRow>, StoreError> {
+        use rsh_store::state::{RowFilter, RowQuery, RowSort};
+        let mut q = RowQuery::new(self.page_size());
+        q.filter = RowFilter::Cond(Cond::Eq("code".into(), SqlValue::Text(code.to_owned())));
+        q.sort = vec![RowSort::new("quarantined_at", true)];
+        q.id_descending = true;
+        self.collect(q, max).await
+    }
+
+    fn page_size(&self) -> u32 {
+        self.state.limits().max_list_rows.clamp(1, 500)
+    }
+
+    async fn by_session<E: Entity>(
+        &self,
+        session_id: &str,
+        time_column: &str,
+        max: usize,
+    ) -> Result<Vec<E>, StoreError> {
+        use rsh_store::state::{RowFilter, RowQuery, RowSort};
+        let mut q = RowQuery::new(self.page_size());
+        q.filter = RowFilter::Cond(Cond::Eq(
+            "session_id".into(),
+            SqlValue::Text(session_id.to_owned()),
+        ));
+        q.sort = vec![RowSort::new(time_column, false)];
+        self.collect(q, max).await
+    }
+
+    async fn collect<E: Entity>(
+        &self,
+        mut q: rsh_store::state::RowQuery,
+        max: usize,
+    ) -> Result<Vec<E>, StoreError> {
+        let mut out = Vec::new();
+        loop {
+            let page = self.state.query_records::<E>(&q).await?;
+            for v in page.items {
+                if out.len() >= max {
+                    return Ok(out);
+                }
+                out.push(v.record);
+            }
+            match page.next {
+                Some(n) if out.len() < max => q.after = Some(n),
+                _ => return Ok(out),
+            }
+        }
     }
 
     /// The document store.

@@ -119,12 +119,6 @@
   text-overflow: ellipsis;
 }
 
-.soon {
-  margin-left: auto;
-  font-size: 10px;
-  color: var(--color-sidebar-muted);
-}
-
 .sidebarFoot {
   flex: none;
   padding: var(--space-3);
@@ -159,7 +153,6 @@
 
 .shell[data-collapsed='true'] .groupLabel,
 .shell[data-collapsed='true'] .navLabel,
-.shell[data-collapsed='true'] .soon,
 .shell[data-collapsed='true'] .brandText,
 .shell[data-collapsed='true'] .collapseText {
   position: absolute;

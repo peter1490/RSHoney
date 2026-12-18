@@ -313,41 +313,82 @@ export function queryRetryDelay(failureCount: number, error: unknown): number {
   return Math.min(8_000, 500 * 2 ** failureCount);
 }
 
+/** Delivery in batches: back-pressure between the stream and the page that renders it. */
+export interface StreamBatching {
+  /** Longest wait before queued events are delivered, ms (default 250). */
+  intervalMs?: number;
+  /**
+   * Most events waiting for delivery (default 2 000). When the page cannot keep up, the oldest
+   * waiting events are dropped and counted (`skipped`), so memory stays bounded.
+   */
+  maxQueued?: number;
+}
+
 export interface ApiStreamOptions<I extends StreamOperationId> extends Pick<
   OpenStreamOptions<I>,
   'random' | 'timers' | 'backoff' | 'idleTimeoutMs' | 'limits'
 > {
-  /** Each decoded, validated event, in order. Always the latest callback (no reconnect). */
-  onEvent: (event: StreamEvent<I>) => void;
+  /**
+   * Each decoded, validated event, in order, as it arrives. Always the latest callback (no
+   * reconnect). Give `onBatch` instead when the page renders many events per second.
+   */
+  onEvent?: (event: StreamEvent<I>) => void;
+  /**
+   * Events in arrival order, delivered at most every `batching.intervalMs`, with the number of
+   * events dropped from the bounded queue since the previous batch. One render per batch, not
+   * per event.
+   */
+  onBatch?: (events: StreamEvent<I>[], skipped: number) => void;
+  batching?: StreamBatching;
   /** The API dropped events for this client (`event: lagged`). */
   onLagged?: (dropped: number) => void;
   /** `false` closes the stream (default true). */
   enabled?: boolean;
 }
 
+export const DEFAULT_STREAM_BATCHING: Readonly<Required<StreamBatching>> = {
+  intervalMs: 250,
+  maxQueued: 2_000,
+};
+
+/** What `useApiStream` reports: the stream's state, the console's own drops, and `restart()`. */
+export type ApiStreamState = StreamState & {
+  /** Events the console dropped because the page read them too slowly (batch queue full). */
+  skipped: number;
+  restart: () => void;
+};
+
 /**
  * A server-sent event stream (`x-rsh-stream` operations). Connects when `args` is not null and
  * `enabled` is true, reconnects with capped backoff and jitter, and closes on unmount or when the
- * arguments change. Events go to `onEvent` (never into the query cache); the result is the
- * stream's state (`status`, `error`, `lagged`, `malformed`…) and `restart()`, which opens it again
- * after it stopped (for example after `too_many_streams`).
+ * arguments change. Events go to `onEvent`, or in bounded batches to `onBatch` (never into the
+ * query cache); the result is the stream's state (`status`, `error`, `lagged`, `malformed`,
+ * `skipped`…) and `restart()`, which opens it again after it stopped (for example after
+ * `too_many_streams`).
  */
 export function useApiStream<I extends StreamOperationId>(
   id: I,
   args: StreamArgs<I> | null,
   options: ApiStreamOptions<I>,
-): StreamState & { restart: () => void } {
+): ApiStreamState {
   const transport = useTransport();
   const [state, setState] = useState<{ key: string | null; value: StreamState }>({
     key: null,
     value: IDLE_STREAM,
+  });
+  const [skipped, setSkipped] = useState<{ key: string | null; count: number }>({
+    key: null,
+    count: 0,
   });
   const [generation, setGeneration] = useState(0);
   const key =
     args === null || options.enabled === false
       ? null
       : `${generation}:${JSON.stringify(keyArgs(args))}`;
-  const deliver = useEffectEvent((event: StreamEvent<I>) => options.onEvent(event));
+  const deliver = useEffectEvent((event: StreamEvent<I>) => options.onEvent?.(event));
+  const deliverBatch = useEffectEvent((events: StreamEvent<I>[], dropped: number) =>
+    options.onBatch?.(events, dropped),
+  );
   const lagged = useEffectEvent((dropped: number) => options.onLagged?.(dropped));
   const settings = useEffectEvent(() => ({
     random: options.random,
@@ -355,6 +396,9 @@ export function useApiStream<I extends StreamOperationId>(
     backoff: options.backoff,
     idleTimeoutMs: options.idleTimeoutMs,
     limits: options.limits,
+    batched: options.onBatch !== undefined,
+    intervalMs: Math.max(0, options.batching?.intervalMs ?? DEFAULT_STREAM_BATCHING.intervalMs),
+    maxQueued: Math.max(1, options.batching?.maxQueued ?? DEFAULT_STREAM_BATCHING.maxQueued),
   }));
   useEffect(() => {
     if (key === null) return;
@@ -363,16 +407,54 @@ export function useApiStream<I extends StreamOperationId>(
       ...(parsed.path ? { path: parsed.path } : {}),
       ...(parsed.query ? { query: parsed.query } : {}),
     } as StreamArgs<I>;
+    const { batched, intervalMs, maxQueued, ...open } = settings();
+    const timers = open.timers ?? {
+      set: (fn: () => void, ms: number) => setTimeout(fn, ms),
+      clear: (h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>),
+    };
+    // The batch queue: bounded; the oldest waiting events go first when the page falls behind.
+    let queue: StreamEvent<I>[] = [];
+    let dropped = 0;
+    let flushTimer: unknown = null;
+    const flush = () => {
+      flushTimer = null;
+      if (queue.length === 0 && dropped === 0) return;
+      if (queue.length > maxQueued) {
+        dropped += queue.length - maxQueued;
+        queue = queue.slice(queue.length - maxQueued);
+      }
+      const events = queue;
+      const lost = dropped;
+      queue = [];
+      dropped = 0;
+      if (lost > 0) setSkipped((s) => ({ key, count: (s.key === key ? s.count : 0) + lost }));
+      deliverBatch(events, lost);
+    };
     const handle = openStream(transport, id, {
-      ...settings(),
+      ...open,
       args: streamArgs,
-      onEvent: (event) => deliver(event),
-      onLagged: (dropped) => lagged(dropped),
+      onEvent: (event) => {
+        if (!batched) return deliver(event);
+        queue.push(event);
+        // Trimmed in steps (amortised), never above twice the bound.
+        if (queue.length >= maxQueued * 2) {
+          const over = queue.length - maxQueued;
+          queue = queue.slice(over);
+          dropped += over;
+        }
+        flushTimer ??= timers.set(flush, intervalMs);
+      },
+      onLagged: (n) => lagged(n),
       onState: (value) => setState({ key, value }),
     });
-    return () => handle.close();
+    return () => {
+      handle.close();
+      if (flushTimer !== null) timers.clear(flushTimer);
+      flushTimer = null;
+      queue = [];
+    };
   }, [transport, id, key]);
   const restart = useCallback(() => setGeneration((g) => g + 1), []);
   const value = key !== null && state.key === key ? state.value : IDLE_STREAM;
-  return { ...value, restart };
+  return { ...value, skipped: key !== null && skipped.key === key ? skipped.count : 0, restart };
 }

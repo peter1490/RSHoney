@@ -17,8 +17,8 @@ use time::{OffsetDateTime, UtcOffset};
 use crate::error::RenderError;
 use crate::request::HttpRequestView;
 use crate::spec::{
-    AlphabetSpec, DigestAlgorithmSpec, DigestEncodingSpec, NumberBaseSpec, NumberFormatSpec,
-    TimeUnitSpec,
+    AlphabetSpec, BytesEncodingSpec, DigestAlgorithmSpec, DigestEncodingSpec, NumberBaseSpec,
+    NumberFormatSpec, TimeUnitSpec,
 };
 use crate::template::{Expr, FactPath, Template};
 
@@ -258,23 +258,86 @@ pub(crate) enum RandomGen {
         max: i64,
         number: NumberFormat,
     },
+    /// One of `values`; `cumulative[i]` is the sum of the weights up to value `i` included
+    /// (strictly positive total).
+    OneOf {
+        values: Vec<Vec<u8>>,
+        cumulative: Vec<u64>,
+    },
+    CharsRange {
+        min: usize,
+        max: usize,
+        alphabet: Vec<u8>,
+    },
+    Bytes {
+        min: usize,
+        max: usize,
+        encoding: BytesEncodingSpec,
+    },
 }
 
 fn random_u64(env: &dyn Env) -> u64 {
     u64::from_le_bytes(rsh_base::random_array::<8>(env))
 }
 
+/// A length drawn uniformly in `[min, max]` (`min` when the range is empty).
+fn random_len(env: &dyn Env, min: usize, max: usize) -> usize {
+    if max <= min {
+        return min;
+    }
+    let span = u64::try_from(max - min)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    min.saturating_add(usize::try_from(random_u64(env) % span).unwrap_or(0))
+}
+
+fn random_chars(env: &dyn Env, length: usize, alphabet: &[u8]) -> Vec<u8> {
+    let n = u64::try_from(alphabet.len()).unwrap_or(1).max(1);
+    (0..length)
+        .map(|_| {
+            let idx = usize::try_from(random_u64(env) % n).unwrap_or(0);
+            alphabet.get(idx).copied().unwrap_or(b'0')
+        })
+        .collect()
+}
+
+/// Writes bytes in a [`BytesEncodingSpec`].
+pub(crate) fn encode_bytes(enc: BytesEncodingSpec, raw: Vec<u8>) -> Vec<u8> {
+    use base64::engine::general_purpose as gp;
+    match enc {
+        BytesEncodingSpec::Raw => raw,
+        BytesEncodingSpec::Hex => hex::encode(raw).into_bytes(),
+        BytesEncodingSpec::HexUpper => hex::encode_upper(raw).into_bytes(),
+        BytesEncodingSpec::Base64 => gp::STANDARD.encode(raw).into_bytes(),
+        BytesEncodingSpec::Base64NoPad => gp::STANDARD_NO_PAD.encode(raw).into_bytes(),
+        BytesEncodingSpec::Base64Url => gp::URL_SAFE.encode(raw).into_bytes(),
+        BytesEncodingSpec::Base64UrlNoPad => gp::URL_SAFE_NO_PAD.encode(raw).into_bytes(),
+    }
+}
+
 impl RandomGen {
     pub(crate) fn generate(&self, env: &dyn Env) -> Vec<u8> {
         match self {
-            RandomGen::Chars { length, alphabet } => {
-                let n = u64::try_from(alphabet.len()).unwrap_or(1).max(1);
-                (0..*length)
-                    .map(|_| {
-                        let idx = usize::try_from(random_u64(env) % n).unwrap_or(0);
-                        alphabet.get(idx).copied().unwrap_or(b'0')
-                    })
-                    .collect()
+            RandomGen::Chars { length, alphabet } => random_chars(env, *length, alphabet),
+            RandomGen::CharsRange { min, max, alphabet } => {
+                random_chars(env, random_len(env, *min, *max), alphabet)
+            }
+            RandomGen::Bytes { min, max, encoding } => {
+                let mut buf = vec![0u8; random_len(env, *min, *max)];
+                if !buf.is_empty() {
+                    env.fill_random(&mut buf);
+                }
+                encode_bytes(*encoding, buf)
+            }
+            RandomGen::OneOf { values, cumulative } => {
+                let total = cumulative.last().copied().unwrap_or(0).max(1);
+                let r = random_u64(env) % total;
+                let idx = cumulative.partition_point(|&c| c <= r);
+                values
+                    .get(idx)
+                    .or_else(|| values.last())
+                    .cloned()
+                    .unwrap_or_default()
             }
             RandomGen::Guid {
                 upper,

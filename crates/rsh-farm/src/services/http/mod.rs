@@ -8,13 +8,20 @@
 //!   ClientHello stored as an artifact and its JA3/JA4;
 //! * ALPN `h2` selects rsh-http2 with the profile's HTTP/2 persona, anything else rsh-http;
 //! * every request becomes a lossless [`rsh_profile::HttpRequestView`]
-//!   ([`view`]), goes to [`rsh_profile::Runtime::respond`], and the answer is written back
-//!   with nothing lost ([`plan`]): exact bytes, delay, connection fate;
+//!   ([`view`]); a request with a body is checked on its head
+//!   ([`rsh_profile::Runtime::check_head`], early answers) and answered once complete
+//!   ([`rsh_profile::Runtime::respond_after_head`]), any other with
+//!   [`rsh_profile::Runtime::respond`]; the answer is written back with nothing lost
+//!   ([`plan`]): exact bytes, delay and split timing, connection fate;
+//! * the runtime is given the profile's NTLM factory (`ntlm_by_profile`) for its
+//!   `token_exchange` extractors, and forgets the connection's exchanges when it ends
+//!   ([`rsh_profile::Runtime::end_session`]);
 //! * misses are answered degraded or handed to a twin ([`session`], [`relay`]).
 
 pub mod plan;
 pub mod relay;
 pub mod session;
+pub mod verdict;
 pub mod view;
 
 mod h1;
@@ -80,12 +87,17 @@ pub struct HttpInstance {
     pub(crate) tls: Option<TlsSetup>,
     pub(crate) h2: Option<Arc<H2Persona>>,
     pub(crate) ntlm: Option<Arc<dyn rsh_base::TokenExchangeFactory>>,
+    /// The profile declares `token_exchange` extractors: the runtime steps NTLM/Negotiate
+    /// itself (with `ntlm`), and the session's own stepping is off.
+    pub(crate) runtime_exchange: bool,
     pub(crate) auth: Arc<HoneyAuth>,
     pub(crate) twin: Option<Arc<DecoyTwin>>,
     pub(crate) twins: Option<Arc<TwinManager>>,
     pub(crate) http: HttpSection,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) honeytokens: Arc<crate::shared::honeytokens::NodeHoneytokens>,
+    /// NTLM/Negotiate verdicts the runtime's auth policy reads.
+    pub(crate) verdicts: Arc<verdict::NtlmVerdicts>,
     /// Warnings found while building (reported by `--check`).
     pub warnings: Vec<String>,
 }
@@ -156,9 +168,47 @@ impl HttpInstance {
         let mut warnings = Vec::new();
         let bundle = ctx.catalog.bundle(profile).map_err(|e| e.to_string())?;
         let auth = Arc::new(ctx.auth.clone());
+        let verdicts = Arc::new(verdict::NtlmVerdicts::new(
+            &shared.http.ntlm_verdict_mechanisms,
+        ));
+        let profile_auth = verdict::ProfileAuth::new(auth.clone(), verdicts.clone());
+        let ntlm = {
+            let by = &ctx.catalog.config().ntlm_by_profile;
+            match by
+                .get(&profile.to_string())
+                .or_else(|| by.get(profile.name()))
+            {
+                Some(name) => {
+                    let persona = ctx.catalog.ntlm_persona(name).map_err(|e| e.to_string())?;
+                    let factory = rsh_proto_ntlm::NtlmFactory::new(
+                        persona,
+                        auth.clone() as Arc<dyn rsh_base::AuthPolicy>,
+                        shared.env.clone(),
+                    )
+                    .map_err(|e| format!("NTLM persona {name}: {e}"))?;
+                    Some(Arc::new(factory) as Arc<dyn rsh_base::TokenExchangeFactory>)
+                }
+                None => None,
+            }
+        };
+        let runtime_exchange = bundle.spec().credentials.iter().any(|c| {
+            matches!(
+                c.scheme,
+                Some(rsh_profile::spec::AuthSchemeSpec::TokenExchange(_))
+            )
+        });
+        if runtime_exchange && ntlm.is_none() {
+            warnings.push(format!(
+                "profile {profile} declares token_exchange extractors but has no NTLM persona \
+                 (ntlm_by_profile): they extract nothing"
+            ));
+        }
         let mut deps = RuntimeDeps::new(shared.env.clone(), shared.state.clone())
-            .with_auth(auth.clone() as Arc<dyn rsh_base::AuthPolicy>)
+            .with_auth(Arc::new(profile_auth) as Arc<dyn rsh_base::AuthPolicy>)
             .with_honeytokens(shared.honeytokens.clone());
+        if let Some(f) = &ntlm {
+            deps = deps.with_token_exchange(f.clone());
+        }
         if shared.http.handlers
             && let Some(h) = &shared.handlers
         {
@@ -209,25 +259,6 @@ impl HttpInstance {
                 "TLS persona offers h2 but profile {profile} has no HTTP/2 persona"
             ));
         }
-        let ntlm = {
-            let by = &ctx.catalog.config().ntlm_by_profile;
-            match by
-                .get(&profile.to_string())
-                .or_else(|| by.get(profile.name()))
-            {
-                Some(name) => {
-                    let persona = ctx.catalog.ntlm_persona(name).map_err(|e| e.to_string())?;
-                    let factory = rsh_proto_ntlm::NtlmFactory::new(
-                        persona,
-                        auth.clone() as Arc<dyn rsh_base::AuthPolicy>,
-                        shared.env.clone(),
-                    )
-                    .map_err(|e| format!("NTLM persona {name}: {e}"))?;
-                    Some(Arc::new(factory) as Arc<dyn rsh_base::TokenExchangeFactory>)
-                }
-                None => None,
-            }
-        };
         Ok(Self {
             profile: profile.to_string(),
             bundle_id: bundle.id().to_owned(),
@@ -237,7 +268,9 @@ impl HttpInstance {
             tls,
             h2,
             ntlm,
+            runtime_exchange,
             auth,
+            verdicts,
             twin: ctx.twin.clone(),
             twins: shared.twins.clone(),
             http: shared.http.clone(),
@@ -328,6 +361,8 @@ impl HttpInstance {
             _ => h1::serve(io, conn, self.policy.clone(), session.clone(), &ctx).await,
         };
         session.finish().await;
+        // The connection's token exchanges (NTLM is connection-bound) end with it.
+        self.runtime.end_session(&ctx.conn.session_id);
         end.tls_upgraded = tls_upgraded;
         end
     }

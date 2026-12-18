@@ -38,6 +38,31 @@ pub enum WindowKind {
     Tumbling,
 }
 
+/// When a threshold rule fires while its threshold holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FireMode {
+    /// Every further event fires again while the threshold holds (deduplication folds the
+    /// firings into one alert).
+    #[default]
+    EveryEvent,
+    /// One firing per window: a tumbling bucket fires once when it first reaches the
+    /// threshold; a sliding group, after firing on the window `(x − window, x]`, fires again
+    /// only for a window ending at `x + window` or later (a window disjoint from the one that
+    /// fired).
+    OncePerWindow,
+}
+
+impl FireMode {
+    /// The name used in rule files (`every_event`, `once_per_window`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FireMode::EveryEvent => "every_event",
+            FireMode::OncePerWindow => "once_per_window",
+        }
+    }
+}
+
 /// Threshold rule parameters.
 #[derive(Clone, Debug)]
 pub struct ThresholdSpec {
@@ -51,6 +76,8 @@ pub struct ThresholdSpec {
     pub distinct: Option<FieldPath>,
     /// Fires when the count reaches this value (`gte: n` gives `n`, `gt: n` gives `n + 1`).
     pub min: u64,
+    /// Firing behaviour while the threshold holds (`fire:`; default every event).
+    pub fire: FireMode,
 }
 
 /// One step of a sequence.
@@ -157,8 +184,13 @@ pub struct Rule {
     pub references: Vec<String>,
     /// Tags, copied to alerts.
     pub tags: Vec<String>,
-    /// Exclusive group: for one event, only the most severe firing of the group is kept.
+    /// Exclusive group: for one event, only the most severe firing of the group is kept;
+    /// across events, an open alert of the group for the same activity is superseded by a
+    /// more severe one (see [`Rule::exclusive_by`]).
     pub exclusive: Option<String>,
+    /// Keys identifying "the same activity" across events for the exclusive group
+    /// (`exclusive: {group, by}`). Empty: the rule's deduplication values.
+    pub exclusive_by: Vec<KeyExpr>,
     /// Event filter (for sequences, applied before the steps).
     pub when: Option<Condition>,
     /// Strategy.
@@ -211,6 +243,7 @@ impl Rule {
             }
         }
         keys(&self.dedup_by).into_iter().for_each(&mut push);
+        keys(&self.exclusive_by).into_iter().for_each(&mut push);
         out
     }
 
@@ -652,7 +685,26 @@ fn parse_rule_body(map: &Map<String, Value>, loc: &str, id: String) -> Result<Ru
         Some(v) => string_list(v, &format!("{loc}.tags"), 64)?,
         None => Vec::new(),
     };
-    let exclusive = opt_str(map, "exclusive", loc)?;
+    let (exclusive, exclusive_by) = match map.get("exclusive") {
+        None | Some(Value::Null) => (None, Vec::new()),
+        Some(Value::String(s)) => (Some(s.clone()), Vec::new()),
+        Some(Value::Object(m)) => {
+            let here = format!("{loc}.exclusive");
+            check_keys(m, &["group", "by"], &here)?;
+            let group = str_of(req(m, "group", &here)?, &format!("{here}.group"))?.to_owned();
+            let by = match m.get("by") {
+                Some(b) => keys_of(b, &format!("{here}.by"))?,
+                None => Vec::new(),
+            };
+            (Some(group), by)
+        }
+        Some(_) => {
+            return Err(LoadIssue::new(
+                format!("{loc}.exclusive"),
+                "expected a group name or {group: <name>, by: [keys]}",
+            ));
+        }
+    };
     if let Some(x) = &exclusive
         && !valid_id(x)
     {
@@ -745,6 +797,7 @@ fn parse_rule_body(map: &Map<String, Value>, loc: &str, id: String) -> Result<Ru
         references,
         tags,
         exclusive,
+        exclusive_by,
         when,
         kind,
         dedup_by,
@@ -780,7 +833,11 @@ pub(crate) fn renotify_of(v: &Value, loc: &str) -> Result<Vec<Millis>, LoadIssue
 
 fn parse_threshold(v: &Value, loc: &str) -> Result<ThresholdSpec, LoadIssue> {
     let m = as_map(v, loc, "`threshold`")?;
-    check_keys(m, &["window", "type", "by", "distinct", "gte", "gt"], loc)?;
+    check_keys(
+        m,
+        &["window", "type", "by", "distinct", "gte", "gt", "fire"],
+        loc,
+    )?;
     let window = duration_of(req(m, "window", loc)?, &format!("{loc}.window"))?;
     if window.0 < 1_000 {
         return Err(LoadIssue::new(
@@ -822,12 +879,23 @@ fn parse_threshold(v: &Value, loc: &str) -> Result<ThresholdSpec, LoadIssue> {
             format!("threshold must be between 1 and {MAX_THRESHOLD}"),
         ));
     }
+    let fire = match opt_str(m, "fire", loc)?.as_deref() {
+        None | Some("every_event") => FireMode::EveryEvent,
+        Some("once_per_window") => FireMode::OncePerWindow,
+        Some(o) => {
+            return Err(LoadIssue::new(
+                format!("{loc}.fire"),
+                format!("unknown fire mode {o:?}; expected every_event or once_per_window"),
+            ));
+        }
+    };
     Ok(ThresholdSpec {
         window,
         kind,
         by,
         distinct,
         min,
+        fire,
     })
 }
 

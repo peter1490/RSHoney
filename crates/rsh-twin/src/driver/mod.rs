@@ -11,7 +11,7 @@
 //! | `FirecrackerDriver` | [`firecracker`] | Linux | Linux micro-VM twins restored from snapshots |
 //! | [`QemuDriver`](qemu::QemuDriver) | [`qemu`] | any with QEMU | Windows and vendor images |
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use rsh_base::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,7 @@ use crate::id::TwinId;
 use crate::spec::TwinSpec;
 
 pub mod docker;
+pub mod docker_gateway;
 pub mod firecracker;
 pub mod memory;
 pub(crate) mod process;
@@ -61,6 +62,23 @@ pub struct DriverCapabilities {
     pub dns: bool,
     /// Limits enforced by the driver. The relay always enforces bandwidth on relayed traffic.
     pub enforced: EnforcedLimits,
+}
+
+/// How a twin's outbound traffic reaches the fake internet, so that the fake internet can
+/// attribute it (rsh-fakenet's `SessionDirectory`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwinNetworkIdentity {
+    /// The twin's own address on its isolated network.
+    pub twin_address: Option<IpAddr>,
+    /// Its default gateway, when the driver set one.
+    pub gateway_address: Option<IpAddr>,
+    /// The name the twin's gateway gives itself in PROXY protocol headers (unique-id TLV), for
+    /// `SessionDirectory::lookup_via` / `StaticSessions::register_gateway`.
+    pub gateway_tag: Option<String>,
+    /// Source addresses the fake internet sees for this twin's traffic that is not relayed with
+    /// a PROXY header (DNS forwarded by the gateway): register them with
+    /// `StaticSessions::register`.
+    pub source_addresses: Vec<IpAddr>,
 }
 
 /// Result of a health check.
@@ -117,4 +135,29 @@ pub trait TwinDriver: Send + Sync + 'static {
     /// Destroys every object owned by this driver instance, including leftovers of an earlier
     /// process with the same instance name. Returns the number of objects removed.
     fn sweep(&self) -> BoxFuture<'_, Result<usize, TwinError>>;
+
+    /// Identifiers of every twin this driver instance holds objects for (containers,
+    /// networks, processes), whether this process created them or an earlier one did.
+    /// [`TwinPool::sweep_orphans`](crate::TwinPool::sweep_orphans) destroys those the pool
+    /// does not know. `None` (the default): the driver cannot list them.
+    fn owned_twins(&self) -> BoxFuture<'_, Result<Option<Vec<TwinId>>, TwinError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Removes objects of this driver instance that name no valid twin (a label edited by
+    /// hand, an interrupted creation by another tool). Returns how many were removed; the
+    /// default removes nothing.
+    fn sweep_unattributed(&self) -> BoxFuture<'_, Result<usize, TwinError>> {
+        Box::pin(async { Ok(0) })
+    }
+
+    /// How the twin's outbound traffic is identified in the fake internet, once it is started.
+    /// `None` when the driver does not know (the default) or the twin is unknown.
+    fn network_identity<'a>(
+        &'a self,
+        id: &'a TwinId,
+    ) -> BoxFuture<'a, Option<TwinNetworkIdentity>> {
+        let _ = id;
+        Box::pin(async { None })
+    }
 }

@@ -36,6 +36,7 @@ pub fn config(fs_id: &str, mode: WorldMode) -> VfsConfig {
             write_through: true,
             min_interval_secs: 0,
             externalise_over: None,
+            partial_restore: false,
         },
         new_entries: NewEntryDefaults {
             umask: Mode(0o022),
@@ -58,7 +59,12 @@ pub fn config(fs_id: &str, mode: WorldMode) -> VfsConfig {
             blob_cache_bytes: 1 << 20,
             max_resident_worlds: 64,
             max_symlink_target_len: 4096,
+            max_security_len: 64 * 1024,
+            max_open_handles: 1024,
+            max_streams_per_file: 64,
         },
+        atime: Default::default(),
+        actor_quota: None,
     }
 }
 

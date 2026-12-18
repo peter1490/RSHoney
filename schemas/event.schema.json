@@ -526,6 +526,202 @@
         }
       ]
     },
+    "ClientSynDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.connection.client_syn`: a client SYN, verbatim and decoded. Every value is as\nreceived (attacker-controlled data). The field names and JSON shapes are those of the\nnetwork stack's own `ClientSyn` serialisation, so its serde output deserialises here\nunchanged; keys this version does not name are kept in `extra`.",
+      "properties": {
+        "ack": {
+          "description": "Acknowledgment number (non-zero in a SYN is a quirk).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "data_after_eol": {
+          "description": "Non-zero bytes followed an EOL option.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "ecn_setup": {
+          "description": "ECE and CWR both set (ECN setup).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "flags": {
+          "description": "Flags as letters, `C E U A P R S F` order (`S` for a plain SYN).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headers": {
+          "description": "IP and TCP headers verbatim, lower-case hexadecimal (see [`ClientSynDetail::header_bytes`]).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ip": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SynIpDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "IP-level fields."
+        },
+        "layout": {
+          "description": "Compact option layout: `M` MSS, `W` window scale, `S` SACK-permitted, `K` SACK,\n`T` timestamp, `N` NOP, `E` EOL, `?n` other kind; comma-separated, wire order.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "local": {
+          "description": "Decoy address and port the SYN hit, `ip:port`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mss": {
+          "description": "MSS offered.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "options": {
+          "description": "TCP options in wire order, lossless.",
+          "items": {
+            "$ref": "#/$defs/SynTcpOption"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "options_malformed": {
+          "description": "The options area was malformed.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "payload_len": {
+          "description": "Payload bytes carried by the SYN.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "peer": {
+          "description": "Sender, `ip:port`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "port_state": {
+          "description": "State of the port the SYN hit: `open`, `closed` or `filtered`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sack_permitted": {
+          "description": "SACK-permitted offered.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "seq": {
+          "description": "Sequence number.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "timestamp": {
+          "description": "Timestamp option: TSval and TSecr.",
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          ],
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "urgent": {
+          "description": "Urgent pointer.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "window": {
+          "description": "TCP window field.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "window_scale": {
+          "description": "Window-scale shift offered (not clamped).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "x2": {
+          "description": "Reserved bits (with NS), as received.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "CommandDetail": {
       "additionalProperties": true,
       "description": "`rshoney.command`: a command typed into a shell, CLI or webshell.",
@@ -571,6 +767,17 @@
       "additionalProperties": true,
       "description": "`rshoney.connection`.",
       "properties": {
+        "client_syn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientSynDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The client's SYN as the decoy's network stack received it (open phase): raw\nheaders and parsed options, the raw material of passive TCP fingerprints."
+        },
         "close_reason": {
           "description": "Why the connection closed: `client_fin`, `client_reset`, `idle_timeout`,\n`limit_exceeded`, `engine_error`, `kill_switch`…",
           "type": [
@@ -891,6 +1098,10 @@
         {
           "const": "rshoney.anomaly",
           "description": "Protocol anomaly."
+        },
+        {
+          "const": "rshoney.tunnel",
+          "description": "Sensor tunnel and decoy address lifecycle: sensors authorised, up, down, roamed, revoked, heartbeats, address conflicts, decoy hosts started and stopped."
         }
       ],
       "type": "string"
@@ -3126,6 +3337,17 @@
           ],
           "description": "Transaction inside the session."
         },
+        "tunnel": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TunnelDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dataset `rshoney.tunnel`."
+        },
         "twin": {
           "anyOf": [
             {
@@ -3298,6 +3520,105 @@
           "description": "Sensor identifier (`sns_…`).",
           "type": [
             "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SensorHeartbeat": {
+      "additionalProperties": true,
+      "description": "`rshoney.tunnel.heartbeat`: what a sensor reported in a heartbeat. Sensor-reported\nvalues are data, never instructions.",
+      "properties": {
+        "captured": {
+          "description": "IP packets captured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "clock_unix_ms": {
+          "description": "Sensor wall clock, milliseconds since the Unix epoch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "drops": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Drops by reason (non-zero counters only).",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "forwarded": {
+          "description": "Packets forwarded into tunnels.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "injected": {
+          "description": "Replies injected.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "queue_depth": {
+          "description": "Packets waiting in pending queues.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sequence": {
+          "description": "Sequence number of the heartbeat.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tunnel_state": {
+          "description": "State of the tunnel the heartbeat travelled in, as the sensor names it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uptime_ms": {
+          "description": "Sensor process uptime, milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "Heartbeat format version.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         }
@@ -3936,6 +4257,126 @@
       },
       "type": "object"
     },
+    "SynIpDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.connection.client_syn.ip`: IP-level fields of a client SYN.",
+      "properties": {
+        "df": {
+          "description": "Don't-fragment bit.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "flow_label": {
+          "description": "IPv6 flow label (0 for IPv4).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "IP identification (0 for IPv6).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "options": {
+          "description": "IPv4 options or IPv6 extension headers, verbatim, lower-case hexadecimal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tos": {
+          "description": "TOS (IPv4) or traffic class (IPv6).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "total_length": {
+          "description": "Total length.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ttl": {
+          "description": "TTL (IPv4) or hop limit (IPv6).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "IP version (4 or 6).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SynTcpOption": {
+      "additionalProperties": true,
+      "description": "One TCP option of a client SYN, as found on the wire.",
+      "properties": {
+        "data": {
+          "description": "Option data, without the kind and length bytes.",
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "Option kind.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "len": {
+          "description": "Length byte as received (absent for EOL and NOP, which have none).",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "Timestamp": {
       "description": "RFC 3339 date-time in UTC (`Z`), with 0, 3, 6 or 9 fractional digits.",
       "format": "date-time",
@@ -4229,6 +4670,184 @@
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TunnelAction": {
+      "description": "What happened on a sensor tunnel or a decoy address (dataset `rshoney.tunnel`).",
+      "oneOf": [
+        {
+          "const": "sensor_authorised",
+          "description": "A sensor key was authorised on the hub."
+        },
+        {
+          "const": "sensor_refused",
+          "description": "A sensor could not be authorised (bad key, revoked key, too many sensors)."
+        },
+        {
+          "const": "sensor_up",
+          "description": "A sensor completed a handshake."
+        },
+        {
+          "const": "sensor_down",
+          "description": "A sensor sent nothing within the hub's liveness timeout."
+        },
+        {
+          "const": "sensor_roamed",
+          "description": "A sensor's outer address changed."
+        },
+        {
+          "const": "sensor_revoked",
+          "description": "A sensor was cut (removed or retired in the desired state, or its key changed)."
+        },
+        {
+          "const": "heartbeat",
+          "description": "A sensor's heartbeat."
+        },
+        {
+          "const": "address_conflict",
+          "description": "Two sensors claim one decoy address."
+        },
+        {
+          "const": "address_not_owned",
+          "description": "A sensor delivered packets for an address it does not carry."
+        },
+        {
+          "const": "host_started",
+          "description": "A decoy address's network stack started."
+        },
+        {
+          "const": "host_stopped",
+          "description": "A decoy address's network stack stopped."
+        },
+        {
+          "const": "hub_restarted",
+          "description": "The tunnel hub was restarted in place (its sensor set rebuilt); every sensor has to handshake again. `reason` says why."
+        }
+      ],
+      "type": "string"
+    },
+    "TunnelDetail": {
+      "additionalProperties": true,
+      "description": "`rshoney.tunnel`: a sensor tunnel or decoy address event. The sensor's identifier is in\n`rshoney.sensor.id`; the decoy address concerned, if any, in `address`.",
+      "properties": {
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TunnelAction"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What happened."
+        },
+        "address": {
+          "description": "The decoy address concerned.",
+          "format": "ip",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "addresses": {
+          "description": "Number of decoy addresses the sensor carries.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "endpoint": {
+          "description": "The sensor's outer address, `ip:port`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "farm_node": {
+          "description": "Farm node that observed the event.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "heartbeat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SensorHeartbeat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Heartbeat content (`heartbeat`)."
+        },
+        "origin": {
+          "description": "Where the sensor's authorisation came from: `desired_state` or `config`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "persona": {
+          "description": "Network-stack persona of a started decoy address.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "previous_endpoint": {
+          "description": "The sensor's previous outer address, `ip:port` (`sensor_roamed`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Why (refusal, revocation or stop reason).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sensors": {
+          "description": "Sensors claiming the address (`address_conflict`).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "tcp_ports": {
+          "description": "Open TCP ports of a started decoy address.",
+          "items": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "udp_ports": {
+          "description": "Open UDP ports of a started decoy address.",
+          "items": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": [
+            "array",
             "null"
           ]
         }

@@ -45,19 +45,22 @@ pub use events::{
 };
 pub use handler::{EventLog, NullObserver, SmtpHandler, SmtpObserver, SmtpServices};
 pub use persona::{
-    AuthConfig, BareLfPolicy, DataConfig, DateFormat, EhloConfig, EndOfData, ErrorCount,
-    ErrorEnforce, ErrorPolicy, FinalToken, FlushPolicy, GreetingConfig, HeloConfig, Identity,
-    KeywordSets, Limits, LineEnding, MailConfig, MechanismKind, OverLongLine, OversizeAction,
-    PersonaError, PipeliningPolicy, RcptConfig, RecipientDirectory, Replies, SmtpPersona,
-    StartTlsConfig, StartTlsPipelined, SyntaxRules, Timeouts, VerifyBehaviour, ViolationAction,
+    AuthCheck, AuthConfig, BareLfPolicy, BdatCheck, CheckOrder, DataCheck, DataConfig, DateFormat,
+    EhloConfig, EndOfData, ErrorCount, ErrorEnforce, ErrorPolicy, EtrnCheck, EtrnConfig,
+    FinalToken, FlushPolicy, ForbiddenCommands, GreetingConfig, HeloCharset, HeloConfig,
+    HeloValidation, Identity, JunkPolicy, KeywordSets, Limits, LineEnding, MailCheck, MailConfig,
+    MechanismKind, OverLongLine, OversizeAction, PersonaError, PipeliningPolicy, ProxyCheck,
+    ProxyCommandConfig, RcptCheck, RcptConfig, RecipientDirectory, Replies, SizeCount, SmtpPersona,
+    SoftDelayScope, StartTlsCheck, StartTlsConfig, StartTlsPipelined, SyntaxRules, Timeouts,
+    VerifyBehaviour, ViolationAction,
 };
 pub use policy::{
     PersonaRecipientPolicy, QueryPurpose, RecipientDecision, RecipientPolicy, RecipientQuery,
 };
 pub use reply::{EnhancedPlacement, Reply};
 pub use sink::{
-    Envelope, MailParam, MailSink, MemorySink, MessageOutcome, MessageWriter, SinkError,
-    StoredMessage, Transfer,
+    DsnRequest, Envelope, MailParam, MailSink, MemorySink, MessageOutcome, MessageWriter,
+    RecipientDsn, SinkError, StoredMessage, Transfer,
 };
 pub use template::{Template, TemplateError};
 

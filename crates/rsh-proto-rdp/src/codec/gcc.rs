@@ -366,6 +366,37 @@ pub fn put_server_security(
     put_block(out, SC_SECURITY, &body)
 }
 
+/// `TS_UD_SC_SEC1` of standard RDP security: method, level, the 32-byte server random and the
+/// server certificate ([MS-RDPBCGR] 2.2.1.4.3). With method and level zero, only the first
+/// two fields are written.
+pub fn put_server_security_standard(
+    out: &mut Vec<u8>,
+    encryption_method: u32,
+    encryption_level: u32,
+    server_random: &[u8],
+    server_certificate: &[u8],
+) -> Result<(), EncodeError> {
+    if encryption_method == 0 && encryption_level == 0 {
+        return put_server_security(out, 0, 0);
+    }
+    let random_len =
+        u32::try_from(server_random.len()).map_err(|_| EncodeError("sc_sec1 serverRandom"))?;
+    let cert_len = u32::try_from(server_certificate.len())
+        .map_err(|_| EncodeError("sc_sec1 serverCertificate"))?;
+    let mut body = Vec::with_capacity(
+        16usize
+            .saturating_add(server_random.len())
+            .saturating_add(server_certificate.len()),
+    );
+    body.put_u32_le(encryption_method);
+    body.put_u32_le(encryption_level);
+    body.put_u32_le(random_len);
+    body.put_u32_le(cert_len);
+    body.extend_from_slice(server_random);
+    body.extend_from_slice(server_certificate);
+    put_block(out, SC_SECURITY, &body)
+}
+
 /// `TS_UD_SC_NET`.
 pub fn put_server_network(
     out: &mut Vec<u8>,

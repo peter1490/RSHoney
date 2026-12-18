@@ -1640,11 +1640,15 @@
             "type": "boolean"
           },
           "exclusive": {
-            "description": "Exclusive group.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExclusiveGroup"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Exclusive group."
           },
           "first_seen": {
             "additionalProperties": true,
@@ -5735,6 +5739,13 @@
             "$ref": "#/components/schemas/NoveltyScore",
             "description": "Score with its breakdown."
           },
+          "session_ids": {
+            "description": "Sessions the candidate was seen in, newest first (at most 50).",
+            "items": {
+              "$ref": "#/components/schemas/SessionId"
+            },
+            "type": "array"
+          },
           "source_classes": {
             "description": "Source classes seen.",
             "items": {
@@ -5909,6 +5920,13 @@
             "description": "Score total, 0–100.",
             "format": "double",
             "type": "number"
+          },
+          "session_ids": {
+            "description": "Sessions the candidate was seen in, newest first (at most 50).",
+            "items": {
+              "$ref": "#/components/schemas/SessionId"
+            },
+            "type": "array"
           },
           "source_classes": {
             "description": "Source classes seen.",
@@ -6699,6 +6717,51 @@
         ],
         "type": "object"
       },
+      "ChainPosition": {
+        "description": "Where a manifest sits in its decoy's chain.",
+        "properties": {
+          "decoy_id": {
+            "description": "Decoy whose chain it is.",
+            "type": "string"
+          },
+          "prev_manifest_sha256": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Sha256Digest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Digest of the previous manifest (absent for sequence 0)."
+          },
+          "previous_held": {
+            "description": "Whether the previous manifest is held in the object store.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "previous_links": {
+            "description": "Whether the previous manifest belongs to the same decoy and has the sequence just\nbefore (a gap or another decoy means a deletion or an alteration).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "sequence": {
+            "description": "Position (0 for the decoy's first manifest).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "decoy_id",
+          "sequence"
+        ],
+        "type": "object"
+      },
       "ChangeDecision": {
         "additionalProperties": false,
         "description": "A decision's comment.",
@@ -6751,6 +6814,202 @@
           "class",
           "observations"
         ],
+        "type": "object"
+      },
+      "ClientSynDetail": {
+        "additionalProperties": true,
+        "description": "`rshoney.connection.client_syn`: a client SYN, verbatim and decoded. Every value is as\nreceived (attacker-controlled data). The field names and JSON shapes are those of the\nnetwork stack's own `ClientSyn` serialisation, so its serde output deserialises here\nunchanged; keys this version does not name are kept in `extra`.",
+        "properties": {
+          "ack": {
+            "description": "Acknowledgment number (non-zero in a SYN is a quirk).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "data_after_eol": {
+            "description": "Non-zero bytes followed an EOL option.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "ecn_setup": {
+            "description": "ECE and CWR both set (ECN setup).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "flags": {
+            "description": "Flags as letters, `C E U A P R S F` order (`S` for a plain SYN).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "headers": {
+            "description": "IP and TCP headers verbatim, lower-case hexadecimal (see [`ClientSynDetail::header_bytes`]).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ip": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SynIpDetail"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "IP-level fields."
+          },
+          "layout": {
+            "description": "Compact option layout: `M` MSS, `W` window scale, `S` SACK-permitted, `K` SACK,\n`T` timestamp, `N` NOP, `E` EOL, `?n` other kind; comma-separated, wire order.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "local": {
+            "description": "Decoy address and port the SYN hit, `ip:port`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mss": {
+            "description": "MSS offered.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "options": {
+            "description": "TCP options in wire order, lossless.",
+            "items": {
+              "$ref": "#/components/schemas/SynTcpOption"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "options_malformed": {
+            "description": "The options area was malformed.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "payload_len": {
+            "description": "Payload bytes carried by the SYN.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "peer": {
+            "description": "Sender, `ip:port`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "port_state": {
+            "description": "State of the port the SYN hit: `open`, `closed` or `filtered`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sack_permitted": {
+            "description": "SACK-permitted offered.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "seq": {
+            "description": "Sequence number.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "timestamp": {
+            "description": "Timestamp option: TSval and TSecr.",
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "urgent": {
+            "description": "Urgent pointer.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "window": {
+            "description": "TCP window field.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "window_scale": {
+            "description": "Window-scale shift offered (not clamped).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "x2": {
+            "description": "Reserved bits (with NS), as received.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "Close": {
@@ -6832,6 +7091,116 @@
         ],
         "type": "string"
       },
+      "ClusterOpStatus": {
+        "description": "State of a request queued for the clustering engine.\n\n* `pending`: Written by the API, not yet taken by the engine.\n* `applied`: Applied by the engine.\n* `refused`: Refused by the engine (reason in `detail`).",
+        "enum": [
+          "pending",
+          "applied",
+          "refused"
+        ],
+        "type": "string"
+      },
+      "ClusterOperation": {
+        "description": "A request queued for the clustering engine (merge, split, pins and their undo), with what\nthe engine reported.",
+        "properties": {
+          "action": {
+            "description": "The operation in the clustering engine's form (`rsh_cluster::AnalystAction`)."
+          },
+          "actor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ActorId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The actor the request is about, when its row is known."
+          },
+          "cluster_actor": {
+            "description": "That actor's cluster identifier (`act_000042`).",
+            "type": "string"
+          },
+          "current_revision": {
+            "description": "The actor's current cluster revision, when the request was refused as stale.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "detail": {
+            "description": "What the engine wrote back: the refusal reason of a refused request, the engine's\noperation identifier of an applied one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "engine_operation": {
+            "description": "The clustering engine's own operation identifier, once it applied the request (the\nidentifier its operation log and its undo know). Undo through this API names the\nrequest (`id`); the workers resolve it to this operation.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_revision": {
+            "description": "Cluster revision of the actor the request expects (`null`: any).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "$ref": "#/components/schemas/ActorOperationId",
+            "description": "Identifier (also the queue key)."
+          },
+          "kind": {
+            "description": "Kind (`merge`, `split`, `pin_together`, `pin_apart`, `undo`).",
+            "type": "string"
+          },
+          "new_actor_ids": {
+            "default": [],
+            "description": "The same actors, where their rows are known.",
+            "items": {
+              "$ref": "#/components/schemas/ActorId"
+            },
+            "type": "array"
+          },
+          "new_actors": {
+            "default": [],
+            "description": "Actors the engine created (cluster identifiers).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "requested_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When."
+          },
+          "requested_by": {
+            "description": "Who asked.",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ClusterOpStatus",
+            "description": "State."
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "cluster_actor",
+          "kind",
+          "action",
+          "requested_by",
+          "requested_at"
+        ],
+        "type": "object"
+      },
       "CommandDetail": {
         "additionalProperties": true,
         "description": "`rshoney.command`: a command typed into a shell, CLI or webshell.",
@@ -6886,6 +7255,17 @@
         "additionalProperties": true,
         "description": "`rshoney.connection`.",
         "properties": {
+          "client_syn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClientSynDetail"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The client's SYN as the decoy's network stack received it (open phase): raw\nheaders and parsed options, the raw material of passive TCP fingerprints."
+          },
           "close_reason": {
             "description": "Why the connection closed: `client_fin`, `client_reset`, `idle_timeout`,\n`limit_exceeded`, `engine_error`, `kill_switch`…",
             "type": [
@@ -7847,6 +8227,98 @@
         ],
         "type": "object"
       },
+      "CredentialRecordView": {
+        "description": "A protected credential record of a session, as the credentials stage stored it (rsh-store's\n`credential_records`): capture context, the user name as received and the shape of the\nsecret. No clear secret and no sealed material are ever in it; the reveal path is in the\ncredentials module.",
+        "properties": {
+          "auth_domain": {
+            "description": "Domain, realm or database as received (attacker-supplied text).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "crackable": {
+            "description": "Whether sealed material includes an offline-cracking line.",
+            "type": "boolean"
+          },
+          "mechanism": {
+            "description": "Mechanism (`password`, `ntlm`, `basic`…).",
+            "type": "string"
+          },
+          "observed_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Capture time."
+          },
+          "public_key_fingerprint": {
+            "description": "SHA-256 fingerprint of an offered public key.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "record_id": {
+            "description": "rsh-credintel record identifier (`cred_…`).",
+            "type": "string"
+          },
+          "sealed": {
+            "description": "Whether a sealed copy of the secret exists (revealed only through the credentials module).",
+            "type": "boolean"
+          },
+          "secret_hash": {
+            "description": "Keyed hash of the full secret, `<key id>:<hex>` (grouping and equality only).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret_kind": {
+            "description": "Kind of secret (`none`, `plaintext`, `challenge_response`, `hash`, `public_key`).",
+            "type": "string"
+          },
+          "secret_len": {
+            "description": "Length of the secret as received, bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "secret_scheme": {
+            "description": "Scheme of a challenge–response or hash, algorithm of a public key.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service": {
+            "description": "Engine protocol (`ssh`, `http`…).",
+            "type": "string"
+          },
+          "username": {
+            "description": "User name as received (attacker-supplied text).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workstation": {
+            "description": "Client-declared workstation (attacker-supplied text).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "record_id",
+          "observed_at",
+          "service",
+          "mechanism",
+          "secret_kind",
+          "secret_len",
+          "crackable",
+          "sealed"
+        ],
+        "type": "object"
+      },
       "CredentialState": {
         "description": "State of a key or a grant now.\n\n* `active`: Usable.\n* `expired`: Past its expiry.\n* `revoked`: Revoked.",
         "enum": [
@@ -7855,6 +8327,106 @@
           "revoked"
         ],
         "type": "string"
+      },
+      "CustodyArtifact": {
+        "description": "One artifact the recorder listed.",
+        "properties": {
+          "held": {
+            "description": "Whether the object store holds it.",
+            "type": "boolean"
+          },
+          "kind": {
+            "description": "Kind (`packet_capture`, `tls_key_log`, `notes`, `body`).",
+            "type": "string"
+          },
+          "media_type": {
+            "description": "Media type the recorder declared.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Name in the manifest (`wire.pcapng`, `body-0001`…).",
+            "type": "string"
+          },
+          "sha256": {
+            "$ref": "#/components/schemas/Sha256Digest",
+            "description": "Digest."
+          },
+          "size": {
+            "description": "Size, bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "A recording limit cut it.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "kind",
+          "media_type",
+          "sha256",
+          "size",
+          "truncated",
+          "held"
+        ],
+        "type": "object"
+      },
+      "CustodyEvent": {
+        "description": "One audited action on the session or its recording.",
+        "properties": {
+          "action": {
+            "description": "Action (operation id).",
+            "type": "string"
+          },
+          "actor": {
+            "description": "Who.",
+            "type": "string"
+          },
+          "actor_kind": {
+            "$ref": "#/components/schemas/PrincipalKind",
+            "description": "Principal kind."
+          },
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Time."
+          },
+          "object_kind": {
+            "description": "Object kind (`session`, `object`).",
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/AuditOutcome",
+            "description": "Outcome."
+          },
+          "prev_hash": {
+            "$ref": "#/components/schemas/Sha256Digest",
+            "description": "Hash of the record before it in the audit chain."
+          },
+          "record_hash": {
+            "$ref": "#/components/schemas/Sha256Digest",
+            "description": "Hash of the audit record."
+          },
+          "seq": {
+            "description": "Position in the audit log.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "at",
+          "actor",
+          "actor_kind",
+          "action",
+          "object_kind",
+          "outcome",
+          "record_hash",
+          "prev_hash"
+        ],
+        "type": "object"
       },
       "DatabaseDetail": {
         "additionalProperties": true,
@@ -8017,6 +8589,10 @@
           {
             "const": "rshoney.anomaly",
             "description": "Protocol anomaly."
+          },
+          {
+            "const": "rshoney.tunnel",
+            "description": "Sensor tunnel and decoy address lifecycle: sensors authorised, up, down, roamed, revoked, heartbeats, address conflicts, decoy hosts started and stopped."
           }
         ],
         "type": "string"
@@ -9899,6 +10475,83 @@
         ],
         "type": "object"
       },
+      "EnrichmentUpdateView": {
+        "description": "An enrichment result for the session's source that completed after its events were\nprocessed (rsh-store's `enrichment_updates`).",
+        "properties": {
+          "allow_listed": {
+            "description": "Whether the address is on an allow-list.",
+            "type": "boolean"
+          },
+          "as_org": {
+            "description": "Its organisation.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "asn": {
+            "description": "Autonomous system.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "changed": {
+            "default": [],
+            "description": "Fields that differ from the context the events were processed with.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "classes": {
+            "default": [],
+            "description": "Network classes (`hosting`, `tor`, `research_scanner`…).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "country": {
+            "description": "Country (ISO 3166 alpha-2).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enriched_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the enrichment completed."
+          },
+          "reverse_dns": {
+            "description": "Reverse DNS name (data from the network, not checked by the API).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reverse_dns_confirmed": {
+            "description": "Whether the name resolves back to the address.",
+            "type": "boolean"
+          },
+          "source_ip": {
+            "description": "Source address.",
+            "format": "ip",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "enriched_at",
+          "reverse_dns_confirmed",
+          "allow_listed"
+        ],
+        "type": "object"
+      },
       "EntryWarning": {
         "description": "A non-fatal adjustment.",
         "properties": {
@@ -10374,10 +11027,93 @@
         ],
         "type": "string"
       },
+      "EvidenceExport": {
+        "additionalProperties": false,
+        "description": "An evidence export.",
+        "properties": {
+          "case_id": {
+            "$ref": "#/components/schemas/CaseId",
+            "description": "Case."
+          },
+          "case_revision": {
+            "description": "Case revision exported.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "$ref": "#/components/schemas/EvidenceExportId",
+            "description": "Identifier."
+          },
+          "job": {
+            "description": "Packaging job reference.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why.",
+            "type": "string"
+          },
+          "redact_internals": {
+            "description": "Whether documents were scrubbed.",
+            "type": "boolean"
+          },
+          "requested_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Request time."
+          },
+          "requested_by": {
+            "description": "Requester.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "case_id",
+          "reason",
+          "redact_internals",
+          "case_revision",
+          "job",
+          "requested_by",
+          "requested_at"
+        ],
+        "type": "object"
+      },
       "EvidenceExportId": {
         "description": "EvidenceExport identifier: `evx_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^evx_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
+      },
+      "EvidenceExportPage": {
+        "description": "A page of a list endpoint (schema `<Item>Page`).",
+        "properties": {
+          "items": {
+            "description": "Rows.",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceExport"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to get the next page; absent on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Number of matching rows, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
       },
       "EvidenceExportView": {
         "description": "An evidence export with the state of its packaging job.",
@@ -10586,6 +11322,34 @@
           "preview"
         ],
         "type": "object"
+      },
+      "ExclusiveGroup": {
+        "anyOf": [
+          {
+            "description": "Group name.",
+            "type": "string"
+          },
+          {
+            "description": "Group name and keys.",
+            "properties": {
+              "by": {
+                "default": [],
+                "description": "Keys (field paths).",
+                "items": true,
+                "type": "array"
+              },
+              "group": {
+                "description": "Group name.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "group"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Exclusive group of a rule: its name, or `{group, by}` with the keys identifying the same\nactivity across the group's rules (rsh-alert `RULES.md`)."
       },
       "ExploitDetail": {
         "description": "The vulnerability page (docs/05 §2.5).",
@@ -11961,6 +12725,11 @@
             "description": "Name.",
             "type": "string"
           },
+          "origin": {
+            "$ref": "#/components/schemas/FeedOrigin",
+            "default": "api",
+            "description": "Who writes the feed (`pipeline` feeds are read-only here)."
+          },
           "publication": {
             "$ref": "#/components/schemas/PublicationState",
             "description": "Publication state (stored; see `effective_publication` in views)."
@@ -12034,6 +12803,14 @@
       "FeedId": {
         "description": "Feed identifier: `fed_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^fed_[0-7][0-9a-hjkmnp-tv-z]{25}$",
+        "type": "string"
+      },
+      "FeedOrigin": {
+        "description": "Who writes a feed.\n\n* `api`: Created through the API; entries are added through the API.\n* `pipeline`: Written by the pipeline (the workers' publish stage): read-only through the API, its",
+        "enum": [
+          "api",
+          "pipeline"
+        ],
         "type": "string"
       },
       "FeedPurpose": {
@@ -12136,6 +12913,11 @@
           "name": {
             "description": "Name.",
             "type": "string"
+          },
+          "origin": {
+            "$ref": "#/components/schemas/FeedOrigin",
+            "default": "api",
+            "description": "Who writes the feed (`pipeline` feeds are read-only here)."
           },
           "publication": {
             "$ref": "#/components/schemas/PublicationState",
@@ -14631,6 +15413,151 @@
         },
         "type": "object"
       },
+      "HuntIndicators": {
+        "description": "The indicators a hunt looks for, as put in the queries (cleaned, bounded, deduplicated).",
+        "properties": {
+          "accounts": {
+            "description": "Account names tried or used (`user.name`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "destination_addresses": {
+            "description": "Addresses contacted (`destination.ip`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "destination_domains": {
+            "description": "Domains contacted (`destination.domain`, `url.domain`, `dns.question.name`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "hashes": {
+            "description": "File digests (`file.hash.*`, `process.hash.sha256`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sources": {
+            "description": "Addresses that connected to the decoys (`source.ip`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "urls": {
+            "description": "URLs fetched (`url.original`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sources",
+          "accounts",
+          "destination_addresses",
+          "destination_domains",
+          "urls",
+          "hashes"
+        ],
+        "type": "object"
+      },
+      "HuntQuery": {
+        "description": "A hunt, as query text.",
+        "properties": {
+          "count": {
+            "description": "Values in the queries.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "from": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Window start (inclusive)."
+          },
+          "indicators": {
+            "$ref": "#/components/schemas/HuntIndicators",
+            "description": "The indicators in the queries."
+          },
+          "kql": {
+            "description": "Kibana Query Language.",
+            "type": "string"
+          },
+          "lucene": {
+            "description": "Lucene query syntax.",
+            "type": "string"
+          },
+          "omitted": {
+            "description": "Values left out (over the number or length bound).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "subject": {
+            "$ref": "#/components/schemas/HuntSubject",
+            "description": "The subject."
+          },
+          "title": {
+            "description": "What it is about.",
+            "type": "string"
+          },
+          "to": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Window end (exclusive)."
+          },
+          "values": {
+            "description": "`kind,value` lines, one value per line (header first).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "subject",
+          "from",
+          "to",
+          "indicators",
+          "kql",
+          "lucene",
+          "values",
+          "count",
+          "omitted"
+        ],
+        "type": "object"
+      },
+      "HuntSubject": {
+        "description": "The subject of a hunt.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/HuntSubjectKind",
+            "description": "Kind."
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "HuntSubjectKind": {
+        "description": "What a hunt is built from.\n\n* `session`: A session.\n* `artifact`: An artifact.\n* `directory_match`: A directory match.",
+        "enum": [
+          "session",
+          "artifact",
+          "directory_match"
+        ],
+        "type": "string"
+      },
       "Hypervisor": {
         "description": "Virtual-machine monitor of a twin pool.",
         "oneOf": [
@@ -15512,6 +16439,17 @@
         ],
         "type": "object"
       },
+      "LabComparison": {
+        "description": "How a reference system's answer compares with the decoy's.\n\n* `identical`: Byte for byte the decoy's answer (after the profile's declared variables).\n* `different`: The answers differ (`differences` lists where).\n* `no_answer`: The reference gave no answer (closed, timed out).\n* `misbehaved`: The reference behaved abnormally (crash, hang, error page, reset).\n* `error`: The replay of this transaction failed in the lab.",
+        "enum": [
+          "identical",
+          "different",
+          "no_answer",
+          "misbehaved",
+          "error"
+        ],
+        "type": "string"
+      },
       "LabJob": {
         "additionalProperties": false,
         "description": "A queued lab job.",
@@ -15576,6 +16514,104 @@
       "LabReplayId": {
         "description": "LabReplay identifier: `lrp_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^lrp_[0-7][0-9a-hjkmnp-tv-z]{25}$",
+        "type": "string"
+      },
+      "LabReplayResult": {
+        "description": "A lab replay of the session and its result.",
+        "properties": {
+          "completed_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When it finished."
+          },
+          "detail": {
+            "description": "What the lab reported (bounded text; why it failed).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "$ref": "#/components/schemas/LabReplayId",
+            "description": "Replay (the `lab_replay` of the `replay_in_lab` action)."
+          },
+          "reference_misbehaved": {
+            "description": "A reference misbehaved: a candidate unknown flaw (workflow W7).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "references": {
+            "default": [],
+            "description": "Reference systems replayed against.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "requested_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When."
+          },
+          "requested_by": {
+            "description": "Who asked.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the lab started."
+          },
+          "status": {
+            "$ref": "#/components/schemas/LabReplayStatus",
+            "description": "State."
+          },
+          "transactions": {
+            "default": [],
+            "description": "Per transaction and reference (at most 1000).",
+            "items": {
+              "$ref": "#/components/schemas/ReplayedTransaction"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ],
+        "type": "object"
+      },
+      "LabReplayStatus": {
+        "description": "State of a lab replay.\n\n* `queued`: Waiting in the replay queue.\n* `running`: Being replayed in the lab.\n* `completed`: Done; per-transaction comparisons are listed.\n* `failed`: The lab could not replay it (`detail` says why).",
+        "enum": [
+          "queued",
+          "running",
+          "completed",
+          "failed"
+        ],
         "type": "string"
       },
       "LabVerdict": {
@@ -16127,10 +17163,84 @@
         ],
         "type": "string"
       },
+      "MaintenanceCalendar": {
+        "additionalProperties": false,
+        "description": "Calendar recurrence of a maintenance window (`rsh-alert`'s `CalendarSpec`). Empty\nselectors match every value; an occurrence starts at `at` local time on each matching day.",
+        "properties": {
+          "at": {
+            "description": "Local start time, `HH:MM` or `HH:MM:SS`.",
+            "type": "string"
+          },
+          "days": {
+            "description": "Days of the month, 1 to 31, or -1 to -31 from the end (-1: the last day).",
+            "items": {
+              "format": "int8",
+              "maximum": 127,
+              "minimum": -128,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "duration": {
+            "description": "Length of each occurrence (`3h`; 1m to 7d).",
+            "type": "string"
+          },
+          "months": {
+            "description": "Months, 1 to 12.",
+            "items": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "nth": {
+            "description": "Which occurrence of the weekday in the month, 1 to 5 or -1 to -5 (needs `weekdays`).",
+            "items": {
+              "format": "int8",
+              "maximum": 127,
+              "minimum": -128,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "utc_offset": {
+            "description": "Fixed offset of local time from UTC, `+HH:MM` or `-HH:MM` (default `+00:00`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "weekdays": {
+            "description": "Days of the week.",
+            "items": {
+              "$ref": "#/components/schemas/Weekday"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "at",
+          "duration"
+        ],
+        "type": "object"
+      },
       "MaintenanceWindow": {
         "additionalProperties": false,
         "description": "A maintenance window (`maintenance` of `rsh-alert`): alerts from these decoys, sensors or\nsensor groups are held back while it lasts, and counted.",
         "properties": {
+          "calendar": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MaintenanceCalendar"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Calendar recurrence (`rsh-alert`'s `calendar`: \"first Sunday of the month, 02:00 for\n3h\"). With a calendar, `start` and `end` delimit the period in which occurrences may\nstart (at most 366 days) and `repeat_every` / `until` must be absent."
+          },
           "decoys": {
             "default": [],
             "description": "Decoys.",
@@ -16154,6 +17264,17 @@
             ],
             "default": null,
             "description": "Identifier (assigned when absent)."
+          },
+          "max_severity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Severity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Most severe firing held back (default: every severity)."
           },
           "reason": {
             "description": "Why (1–1000 characters).",
@@ -16314,12 +17435,13 @@
         "type": "string"
       },
       "MatchStrength": {
-        "description": "Strength of a match (`rsh_credintel::MatchStrength`).\n\n* `exact`: Same account after normalisation (case, whitespace, form).\n* `local_part_only`: Same local part, but under a domain that is not the organisation's.\n* `confusable`: Only the confusable skeletons match.\n* `pattern`: Matches a naming pattern only.",
+        "description": "Strength of a match (`rsh_credintel::MatchStrength`).\n\n* `exact`: Same account after normalisation (case, whitespace, form).\n* `local_part_only`: Same local part, but under a domain that is not the organisation's.\n* `confusable`: Only the confusable skeletons match.\n* `pattern`: Matches a naming pattern only.\n* `format_variant`: The same person under another spelling of the account name (`jsmith` for",
         "enum": [
           "exact",
           "local_part_only",
           "confusable",
-          "pattern"
+          "pattern",
+          "format_variant"
         ],
         "type": "string"
       },
@@ -17964,6 +19086,17 @@
             "$ref": "#/components/schemas/RouteChannel",
             "description": "Kind of destination."
           },
+          "digest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteDigest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Hold notifications below a severity and release them together (`digest` of an\n`rsh-alert` destination)."
+          },
           "enabled": {
             "default": true,
             "description": "Enabled (default true).",
@@ -18018,6 +19151,17 @@
               "$ref": "#/components/schemas/NotifyReason"
             },
             "type": "array"
+          },
+          "rate_limit": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteRateLimit"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "At most so many notifications per window (`rate_limit` of an `rsh-alert` destination);\nbeyond, they are digested or dropped."
           },
           "rules": {
             "default": [],
@@ -20419,6 +21563,120 @@
         ],
         "type": "object"
       },
+      "QuarantineCode": {
+        "description": "Quarantined events per reason code.",
+        "properties": {
+          "code": {
+            "description": "Reason code.",
+            "type": "string"
+          },
+          "count": {
+            "description": "Events quarantined with it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "code",
+          "count"
+        ],
+        "type": "object"
+      },
+      "QuarantineReport": {
+        "description": "What the quarantine view answers.",
+        "properties": {
+          "codes": {
+            "description": "Most frequent reason codes first.",
+            "items": {
+              "$ref": "#/components/schemas/QuarantineCode"
+            },
+            "type": "array"
+          },
+          "items": {
+            "description": "The newest quarantined events (of `code` when given).",
+            "items": {
+              "$ref": "#/components/schemas/QuarantineView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "codes",
+          "items"
+        ],
+        "type": "object"
+      },
+      "QuarantineView": {
+        "description": "A quarantined event, as listed.",
+        "properties": {
+          "code": {
+            "description": "Reason code (`oversize`, `malformed_json`, `schema_mismatch`…).",
+            "type": "string"
+          },
+          "detail": {
+            "description": "Detail, as the pipeline sanitised it.",
+            "type": "string"
+          },
+          "payload_len": {
+            "description": "Payload size, bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "payload_sha256": {
+            "description": "SHA-256 of the payload, hexadecimal.",
+            "type": "string"
+          },
+          "producer": {
+            "description": "Producer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quarantined_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the pipeline quarantined it."
+          },
+          "stage": {
+            "description": "Stage that quarantined it.",
+            "type": "string"
+          },
+          "stream": {
+            "description": "Stream.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stream_sequence": {
+            "description": "Sequence in the stream.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "subject": {
+            "description": "Bus subject.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "quarantined_at",
+          "stage",
+          "code",
+          "detail",
+          "payload_sha256",
+          "payload_len"
+        ],
+        "type": "object"
+      },
       "Queued": {
         "description": "Result of a test delivery.",
         "properties": {
@@ -20431,6 +21689,14 @@
           "delivery"
         ],
         "type": "object"
+      },
+      "RateOverflow": {
+        "description": "What happens to notifications beyond a rate limit (`overflow` of `rsh-alert`).\n\n* `digest`: Folded into a digest released when the window ends.\n* `drop`: Dropped and counted.",
+        "enum": [
+          "digest",
+          "drop"
+        ],
+        "type": "string"
       },
       "RdpDetail": {
         "additionalProperties": true,
@@ -20557,6 +21823,30 @@
         ],
         "type": "object"
       },
+      "RebuildRollups": {
+        "additionalProperties": false,
+        "description": "A roll-up rebuild.",
+        "properties": {
+          "from": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "First day (any time of the day; whole UTC days are rebuilt)."
+          },
+          "reason": {
+            "description": "Why (3–1000 characters).",
+            "type": "string"
+          },
+          "to": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Last day, exclusive (a time inside a day includes that day)."
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "reason"
+        ],
+        "type": "object"
+      },
       "RecipientKind": {
         "description": "Who receives a disclosure.\n\n* `vendor`: The product's vendor.\n* `cert`: A CERT or CSIRT.\n* `other`: Another recipient.",
         "enum": [
@@ -20565,6 +21855,238 @@
           "other"
         ],
         "type": "string"
+      },
+      "RecordingCustody": {
+        "description": "The recording of a session and its integrity.",
+        "properties": {
+          "artifacts": {
+            "description": "Artifacts (at most 500).",
+            "items": {
+              "$ref": "#/components/schemas/CustodyArtifact"
+            },
+            "type": "array"
+          },
+          "artifacts_truncated": {
+            "description": "More artifacts are listed in the manifest.",
+            "type": "boolean"
+          },
+          "chain": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChainPosition"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The chain position."
+          },
+          "digest_verified": {
+            "description": "Whether the stored bytes hash to that digest.",
+            "type": "boolean"
+          },
+          "end_reason": {
+            "description": "Why it ended (`finished`, `cancelled`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "description": "Recording end.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "format": {
+            "description": "Manifest format.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "held": {
+            "description": "Whether the object store holds the manifest.",
+            "type": "boolean"
+          },
+          "limits_hit": {
+            "description": "Recording limits hit.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "manifest_session_id": {
+            "description": "Session identifier the manifest names (it must be this session).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "manifest_sha256": {
+            "$ref": "#/components/schemas/Sha256Digest",
+            "description": "Digest of the sealed manifest (the session's `capture_sha256`)."
+          },
+          "problem": {
+            "description": "Why the manifest could not be read, when it could not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recording_truncated": {
+            "description": "A recording limit truncated the session.",
+            "type": "boolean"
+          },
+          "seal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SealCheck"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The seal."
+          },
+          "size": {
+            "description": "Size of the manifest, bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "software": {
+            "description": "Software that recorded it (`rsh-recorder 0.1.0`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "description": "Recording start (RFC 3339, nanoseconds).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "storage_failures": {
+            "description": "Storage failures the recorder reported.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "manifest_sha256",
+          "held",
+          "digest_verified",
+          "artifacts",
+          "artifacts_truncated",
+          "recording_truncated",
+          "limits_hit",
+          "storage_failures"
+        ],
+        "type": "object"
+      },
+      "ReferenceResponse": {
+        "description": "A reference response, served as data.",
+        "properties": {
+          "captured_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the lab captured it."
+          },
+          "comparison": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabComparison"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Comparison with the decoy's response."
+          },
+          "data_b64": {
+            "description": "The bytes, base64 (decode as data; never render).",
+            "type": "string"
+          },
+          "decoy_response_sha256": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Sha256Digest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Digest of the decoy's response to the same request."
+          },
+          "differences": {
+            "description": "Where they differ (at most 50).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "lab_replay": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LabReplayId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The replay that produced it."
+          },
+          "length": {
+            "description": "Length of the whole response, bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "media_type": {
+            "description": "Media type of the decoded bytes (always `application/octet-stream`).",
+            "type": "string"
+          },
+          "patched": {
+            "description": "Patched against the targeted flaw, when known.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "reference": {
+            "description": "Reference system.",
+            "type": "string"
+          },
+          "sha256": {
+            "$ref": "#/components/schemas/Sha256Digest",
+            "description": "Digest of the whole response."
+          },
+          "transaction": {
+            "$ref": "#/components/schemas/TransactionId",
+            "description": "Transaction whose request was replayed."
+          },
+          "truncated": {
+            "description": "Only the first 64 KiB (or less, within the answer's budget) are in `data_b64`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "transaction",
+          "reference",
+          "captured_at",
+          "media_type",
+          "length",
+          "sha256",
+          "truncated",
+          "data_b64"
+        ],
+        "type": "object"
       },
       "RejectedEntry": {
         "description": "One refused candidate.",
@@ -20847,6 +22369,47 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "ReplayedTransaction": {
+        "description": "One transaction of a lab replay.",
+        "properties": {
+          "comparison": {
+            "$ref": "#/components/schemas/LabComparison",
+            "description": "Outcome."
+          },
+          "detail": {
+            "description": "What the lab noted (bounded text).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reference": {
+            "description": "Reference system it was replayed against.",
+            "type": "string"
+          },
+          "reference_response_sha256": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Sha256Digest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Digest of the reference's response (see the reference responses)."
+          },
+          "transaction": {
+            "$ref": "#/components/schemas/TransactionId",
+            "description": "Transaction replayed."
+          }
+        },
+        "required": [
+          "transaction",
+          "reference",
+          "comparison"
+        ],
         "type": "object"
       },
       "ReportFormat": {
@@ -21379,7 +22942,7 @@
             "description": "Attempt."
           },
           "secret": {
-            "description": "The secret as captured (`{\"kind\": \"plaintext\", \"password\": …}` and the other forms)."
+            "description": "The secret in rsh-credintel's form (`RevealedSecret::to_json`), whichever key sealed\nit: `{\"type\":\"password\",\"text\":…|null,\"hex\":…}`,\n`{\"type\":\"challenge_response\",\"scheme\":…,\"challenge\":<hex>,\"response\":<hex>,\n\"crackable\":…|null}`, `{\"type\":\"hash\",\"scheme\":…,\"text\":…|null,\"hex\":…}`; an offered\npublic key (not a secret) as `{\"type\":\"public_key\",\"algorithm\":…,\n\"fingerprint_sha256\":…,\"blob\":<hex>}`."
           }
         },
         "required": [
@@ -21460,6 +23023,41 @@
         "required": [
           "role",
           "mode"
+        ],
+        "type": "object"
+      },
+      "RollupRebuild": {
+        "description": "The rebuilt days.",
+        "properties": {
+          "completed_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When it finished."
+          },
+          "days": {
+            "description": "Days rebuilt.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "from": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Start of the first day rebuilt."
+          },
+          "requested_by": {
+            "description": "Who asked.",
+            "type": "string"
+          },
+          "to": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "End of the last day rebuilt (exclusive)."
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "days",
+          "requested_by",
+          "completed_at"
         ],
         "type": "object"
       },
@@ -21549,6 +23147,83 @@
           "webhook"
         ],
         "type": "string"
+      },
+      "RouteDigest": {
+        "additionalProperties": false,
+        "description": "A digest schedule for one destination (`rsh-alert`'s `DigestSpec`).",
+        "properties": {
+          "every": {
+            "description": "Release held notifications this long after the first one was held (at least `1m`).",
+            "type": "string"
+          },
+          "immediate_min_severity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Severity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Alerts at or above this severity are delivered at once (default: everything is\ndigested)."
+          },
+          "max_items": {
+            "description": "Alerts listed per digest (1 to 1000, default 100).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "every"
+        ],
+        "type": "object"
+      },
+      "RouteRateLimit": {
+        "additionalProperties": false,
+        "description": "At most `max` notifications per `per` for one destination (`rsh-alert`'s `RateLimitSpec`).",
+        "properties": {
+          "exempt_min_severity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Severity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Alerts at or above this severity are never rate limited."
+          },
+          "max": {
+            "description": "Notifications allowed per window (at least 1).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "overflow": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RateOverflow"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Beyond the limit (default `digest`)."
+          },
+          "per": {
+            "description": "Window length (`10m`, `1h`; at least `1s`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "max",
+          "per"
+        ],
+        "type": "object"
       },
       "Rshoney": {
         "additionalProperties": true,
@@ -21847,6 +23522,17 @@
               }
             ],
             "description": "Transaction inside the session."
+          },
+          "tunnel": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TunnelDetail"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Dataset `rshoney.tunnel`."
           },
           "twin": {
             "anyOf": [
@@ -22483,6 +24169,58 @@
         ],
         "type": "object"
       },
+      "SealCheck": {
+        "description": "The seal of a manifest.",
+        "properties": {
+          "algorithm": {
+            "description": "Algorithm (`ed25519`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key_id": {
+            "description": "Key identifier the manifest names.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "problem": {
+            "description": "Why the check failed, when it did.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "public_key": {
+            "description": "Public key the manifest names (hex).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/SealStatus",
+            "description": "What the check found."
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "type": "object"
+      },
+      "SealStatus": {
+        "description": "What the seal check of a manifest found.\n\n* `trusted`: The signature verifies and the key is one of the configured trust anchors.\n* `valid_unpinned`: The signature verifies under the key the manifest names; no trust anchor is\n* `untrusted_key`: The signature verifies, but the key is not among the configured trust anchors.\n* `invalid`: The signature does not match the manifest (altered after sealing) or is malformed.\n* `unsealed`: The manifest carries no seal.",
+        "enum": [
+          "trusted",
+          "valid_unpinned",
+          "untrusted_key",
+          "invalid",
+          "unsealed"
+        ],
+        "type": "string"
+      },
       "SealedSecret": {
         "description": "A secret encrypted by a [`SecretBox`].",
         "properties": {
@@ -22779,6 +24517,105 @@
             "description": "Sensor identifier (`sns_…`).",
             "type": [
               "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SensorHeartbeat": {
+        "additionalProperties": true,
+        "description": "`rshoney.tunnel.heartbeat`: what a sensor reported in a heartbeat. Sensor-reported\nvalues are data, never instructions.",
+        "properties": {
+          "captured": {
+            "description": "IP packets captured.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "clock_unix_ms": {
+            "description": "Sensor wall clock, milliseconds since the Unix epoch.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "drops": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Drops by reason (non-zero counters only).",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "forwarded": {
+            "description": "Packets forwarded into tunnels.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "injected": {
+            "description": "Replies injected.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "queue_depth": {
+            "description": "Packets waiting in pending queues.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sequence": {
+            "description": "Sequence number of the heartbeat.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tunnel_state": {
+            "description": "State of the tunnel the heartbeat travelled in, as the sensor names it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "uptime_ms": {
+            "description": "Sensor process uptime, milliseconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "version": {
+            "description": "Heartbeat format version.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           }
@@ -23085,6 +24922,55 @@
         ],
         "type": "object"
       },
+      "SessionCustody": {
+        "description": "The custody record of a session.",
+        "properties": {
+          "audit": {
+            "description": "Audited actions on the session and its recording, oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/CustodyEvent"
+            },
+            "type": "array"
+          },
+          "audit_truncated": {
+            "description": "More audit records exist than listed (or the scan bound was reached).",
+            "type": "boolean"
+          },
+          "decoy_id": {
+            "description": "Decoy.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "generated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When this record was assembled."
+          },
+          "recording": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RecordingCustody"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The recording (absent when the pipeline reported no manifest)."
+          },
+          "session": {
+            "$ref": "#/components/schemas/SessionId",
+            "description": "Session."
+          }
+        },
+        "required": [
+          "session",
+          "generated_at",
+          "audit",
+          "audit_truncated"
+        ],
+        "type": "object"
+      },
       "SessionDetail": {
         "description": "A session with its transactions.",
         "properties": {
@@ -23116,6 +25002,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "credential_records": {
+            "description": "Protected credential records of the session (no clear secret), when the store keeps\nthem.",
+            "items": {
+              "$ref": "#/components/schemas/CredentialRecordView"
+            },
+            "type": "array"
+          },
           "decoy_id": {
             "description": "Decoy.",
             "type": [
@@ -23143,6 +25036,13 @@
               }
             ],
             "description": "Last event."
+          },
+          "enrichment_updates": {
+            "description": "Enrichment of the source that completed after the session's events were processed.",
+            "items": {
+              "$ref": "#/components/schemas/EnrichmentUpdateView"
+            },
+            "type": "array"
           },
           "id": {
             "$ref": "#/components/schemas/SessionId",
@@ -23270,6 +25170,45 @@
         "description": "Session identifier: `ses_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^ses_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
+      },
+      "SessionLabEvidence": {
+        "description": "Reference responses and replay results of a session.",
+        "properties": {
+          "encoding": {
+            "description": "Encoding of `data_b64` (`base64`).",
+            "type": "string"
+          },
+          "references": {
+            "description": "Reference responses (at most 200).",
+            "items": {
+              "$ref": "#/components/schemas/ReferenceResponse"
+            },
+            "type": "array"
+          },
+          "references_truncated": {
+            "description": "More reference responses exist, or the byte budget cut the list.",
+            "type": "boolean"
+          },
+          "replays": {
+            "description": "Lab replays, newest first: results the lab recorded, then requests still queued.",
+            "items": {
+              "$ref": "#/components/schemas/LabReplayResult"
+            },
+            "type": "array"
+          },
+          "session": {
+            "$ref": "#/components/schemas/SessionId",
+            "description": "Session."
+          }
+        },
+        "required": [
+          "session",
+          "replays",
+          "references",
+          "references_truncated",
+          "encoding"
+        ],
+        "type": "object"
       },
       "SessionReplay": {
         "description": "A page of replay frames.",
@@ -23596,6 +25535,76 @@
         "description": "SHA-256 digest, 64 lower-case hexadecimal characters.",
         "pattern": "^[0-9a-f]{64}$",
         "type": "string"
+      },
+      "ShareDestination": {
+        "additionalProperties": false,
+        "description": "An established sharing partner (docs/07 §6: sharing only with established security\npartners). The list is configuration, approved outside the API; it is empty by default.",
+        "properties": {
+          "allows_samples": {
+            "default": false,
+            "description": "Samples (as encrypted archives) may be sent, not only metadata.",
+            "type": "boolean"
+          },
+          "approved_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When."
+          },
+          "approved_by": {
+            "description": "Who approved the partnership.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Identifier used in `shareArtifact`.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Kind (`misp`, `opencti`, `taxii`…), for the sink.",
+            "type": "string"
+          },
+          "max_tlp": {
+            "$ref": "#/components/schemas/Tlp",
+            "description": "Most restrictive marking the partner may receive."
+          },
+          "name": {
+            "description": "Display name.",
+            "type": "string"
+          },
+          "reference": {
+            "description": "Agreement or ticket reference.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "approved_by",
+          "approved_at",
+          "reference",
+          "max_tlp"
+        ],
+        "type": "object"
+      },
+      "ShareDestinations": {
+        "description": "The established partners.",
+        "properties": {
+          "connector_configured": {
+            "description": "Whether a CTI connector is configured (without one, `shareArtifact` sends nothing).",
+            "type": "boolean"
+          },
+          "destinations": {
+            "description": "Partners, in configuration order.",
+            "items": {
+              "$ref": "#/components/schemas/ShareDestination"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "destinations",
+          "connector_configured"
+        ],
+        "type": "object"
       },
       "ShareRecord": {
         "description": "A share of an artifact with a partner.",
@@ -24965,6 +26974,126 @@
         ],
         "type": "object"
       },
+      "SynIpDetail": {
+        "additionalProperties": true,
+        "description": "`rshoney.connection.client_syn.ip`: IP-level fields of a client SYN.",
+        "properties": {
+          "df": {
+            "description": "Don't-fragment bit.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "flow_label": {
+            "description": "IPv6 flow label (0 for IPv4).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "IP identification (0 for IPv6).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "options": {
+            "description": "IPv4 options or IPv6 extension headers, verbatim, lower-case hexadecimal.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tos": {
+            "description": "TOS (IPv4) or traffic class (IPv6).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "total_length": {
+            "description": "Total length.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ttl": {
+            "description": "TTL (IPv4) or hop limit (IPv6).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "version": {
+            "description": "IP version (4 or 6).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SynTcpOption": {
+        "additionalProperties": true,
+        "description": "One TCP option of a client SYN, as found on the wire.",
+        "properties": {
+          "data": {
+            "description": "Option data, without the kind and length bytes.",
+            "items": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "Option kind.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "len": {
+            "description": "Length byte as received (absent for EOL and NOP, which have none).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "SyncResult": {
         "description": "The answer to `syncCase`.",
         "properties": {
@@ -24988,6 +27117,20 @@
           "case",
           "remote",
           "applied"
+        ],
+        "type": "object"
+      },
+      "TaxiiEnvelopeIn": {
+        "description": "An envelope of objects to add (TAXII 2.1 §3.6, `POST …/objects/`).",
+        "properties": {
+          "objects": {
+            "description": "STIX 2.1 objects (each with `type`, `id` = `type--uuid`, optional `spec_version` 2.1,\nRFC 3339 `created` and `modified`).",
+            "items": true,
+            "type": "array"
+          }
+        },
+        "required": [
+          "objects"
         ],
         "type": "object"
       },
@@ -25906,6 +28049,184 @@
         ],
         "type": "string"
       },
+      "TunnelAction": {
+        "description": "What happened on a sensor tunnel or a decoy address (dataset `rshoney.tunnel`).",
+        "oneOf": [
+          {
+            "const": "sensor_authorised",
+            "description": "A sensor key was authorised on the hub."
+          },
+          {
+            "const": "sensor_refused",
+            "description": "A sensor could not be authorised (bad key, revoked key, too many sensors)."
+          },
+          {
+            "const": "sensor_up",
+            "description": "A sensor completed a handshake."
+          },
+          {
+            "const": "sensor_down",
+            "description": "A sensor sent nothing within the hub's liveness timeout."
+          },
+          {
+            "const": "sensor_roamed",
+            "description": "A sensor's outer address changed."
+          },
+          {
+            "const": "sensor_revoked",
+            "description": "A sensor was cut (removed or retired in the desired state, or its key changed)."
+          },
+          {
+            "const": "heartbeat",
+            "description": "A sensor's heartbeat."
+          },
+          {
+            "const": "address_conflict",
+            "description": "Two sensors claim one decoy address."
+          },
+          {
+            "const": "address_not_owned",
+            "description": "A sensor delivered packets for an address it does not carry."
+          },
+          {
+            "const": "host_started",
+            "description": "A decoy address's network stack started."
+          },
+          {
+            "const": "host_stopped",
+            "description": "A decoy address's network stack stopped."
+          },
+          {
+            "const": "hub_restarted",
+            "description": "The tunnel hub was restarted in place (its sensor set rebuilt); every sensor has to handshake again. `reason` says why."
+          }
+        ],
+        "type": "string"
+      },
+      "TunnelDetail": {
+        "additionalProperties": true,
+        "description": "`rshoney.tunnel`: a sensor tunnel or decoy address event. The sensor's identifier is in\n`rshoney.sensor.id`; the decoy address concerned, if any, in `address`.",
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TunnelAction"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What happened."
+          },
+          "address": {
+            "description": "The decoy address concerned.",
+            "format": "ip",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "addresses": {
+            "description": "Number of decoy addresses the sensor carries.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "endpoint": {
+            "description": "The sensor's outer address, `ip:port`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "farm_node": {
+            "description": "Farm node that observed the event.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "heartbeat": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SensorHeartbeat"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Heartbeat content (`heartbeat`)."
+          },
+          "origin": {
+            "description": "Where the sensor's authorisation came from: `desired_state` or `config`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "persona": {
+            "description": "Network-stack persona of a started decoy address.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "previous_endpoint": {
+            "description": "The sensor's previous outer address, `ip:port` (`sensor_roamed`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why (refusal, revocation or stop reason).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sensors": {
+            "description": "Sensors claiming the address (`address_conflict`).",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "tcp_ports": {
+            "description": "Open TCP ports of a started decoy address.",
+            "items": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "udp_ports": {
+            "description": "Open UDP ports of a started decoy address.",
+            "items": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "TwinDetail": {
         "additionalProperties": true,
         "description": "`rshoney.twin`: twin lifecycle.",
@@ -26243,6 +28564,17 @@
         "additionalProperties": false,
         "description": "A two-person request carried by a feed or a disclosure (the requester cannot decide it).",
         "properties": {
+          "approval_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The platform approval the request is decided through (listed in `/api/v1/approvals`)."
+          },
           "comment": {
             "description": "Decision comment.",
             "type": [
@@ -26686,6 +29018,17 @@
       "ValidityCheckView": {
         "description": "A request as served.",
         "properties": {
+          "approval_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The platform approval (`credentials.validity_check`) the request is decided through."
+          },
           "attempt_id": {
             "$ref": "#/components/schemas/CredentialAttemptId",
             "description": "Attempt checked."
@@ -27464,7 +29807,7 @@
         "type": "object"
       },
       "Weekday": {
-        "description": "Day of the week.\n\n* `monday`: Monday.\n* `tuesday`: Tuesday.\n* `wednesday`: Wednesday.\n* `thursday`: Thursday.\n* `friday`: Friday.\n* `saturday`: Saturday.\n* `sunday`: Sunday.",
+        "description": "A day of the week.\n\n* `monday`: Monday.\n* `tuesday`: Tuesday.\n* `wednesday`: Wednesday.\n* `thursday`: Thursday.\n* `friday`: Friday.\n* `saturday`: Saturday.\n* `sunday`: Sunday.",
         "enum": [
           "monday",
           "tuesday",
@@ -28072,6 +30415,24 @@
               }
             },
             "description": "The undo operation and the actors restored."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClusterOperation"
+                }
+              }
+            },
+            "description": "The undo of a request the clustering engine applied, queued for it.",
+            "headers": {
+              "Location": {
+                "description": "The queued request (`getClusterOperation`).",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -29031,6 +31392,24 @@
               }
             }
           },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClusterOperation"
+                }
+              }
+            },
+            "description": "Queued for the clustering engine in the workers; follow `getClusterOperation`.",
+            "headers": {
+              "Location": {
+                "description": "The queued request (`getClusterOperation`).",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "400": {
             "content": {
               "application/problem+json": {
@@ -29581,6 +31960,24 @@
               }
             }
           },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClusterOperation"
+                }
+              }
+            },
+            "description": "Queued for the clustering engine in the workers; follow `getClusterOperation`.",
+            "headers": {
+              "Location": {
+                "description": "The queued request (`getClusterOperation`).",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "400": {
             "content": {
               "application/problem+json": {
@@ -29838,6 +32235,24 @@
             "headers": {
               "ETag": {
                 "description": "Entity tag of the returned revision; send it in If-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClusterOperation"
+                }
+              }
+            },
+            "description": "Queued for the clustering engine in the workers; follow `getClusterOperation`.",
+            "headers": {
+              "Location": {
+                "description": "The queued request (`getClusterOperation`).",
                 "schema": {
                   "type": "string"
                 }
@@ -36552,6 +38967,182 @@
         "x-rsh-implemented": true
       }
     },
+    "/api/v1/admin/quarantines": {
+      "get": {
+        "description": "Counts per reason code and the newest quarantined events (of `code` when given): stage, bus position, payload digest and length. The payload stays in the dead-letter stream and is never served.\n\nRequires `admin.manage` (admin).",
+        "operationId": "listQuarantines",
+        "parameters": [
+          {
+            "description": "Only this reason code.",
+            "in": "query",
+            "name": "code",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Most events (1–500, default 100).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuarantineReport"
+                }
+              }
+            },
+            "description": "Codes and events."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Events the pipeline quarantined, by reason code",
+        "tags": [
+          "admin"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
     "/api/v1/admin/retention": {
       "get": {
         "description": "Requires `admin.manage` (admin).",
@@ -36924,6 +39515,197 @@
           "approval_required",
           "precondition_failed",
           "precondition_required",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/admin/rollups/rebuild": {
+      "post": {
+        "description": "Recomputes every roll-up (overview, per source, per credential, per user name, per vulnerability, per session) over the UTC days covering `from` to `to`, at most 31 days. Use it after re-delivered events (the views count them twice until a rebuild) or when a roll-up was added after the events. The audit record is written before the store is asked.\n\nRequires `admin.manage` (admin).",
+        "operationId": "rebuildRollups",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RebuildRollups"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RollupRebuild"
+                }
+              }
+            },
+            "description": "The days rebuilt."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`, `invalid_time_range`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Rebuild the events store's roll-ups over whole days",
+        "tags": [
+          "admin"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "invalid_time_range",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
           "rate_limited",
           "internal",
           "audit_missing",
@@ -41882,6 +44664,19 @@
             }
           },
           {
+            "description": "Only sessions on decoys of this product (the profile name, `fortios`…; 1–128\ncharacters of letters, digits, `-`, `_`, `.`).",
+            "in": "query",
+            "name": "product",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
             "description": "To (exclusive, RFC 3339).",
             "in": "query",
             "name": "to",
@@ -43991,6 +46786,291 @@
       }
     },
     "/api/v1/cases/{id}/evidence-exports": {
+      "get": {
+        "description": "Every export of the case, newest first by default: who asked, why, whether the documents were scrubbed and the case revision exported. The manifests stay behind `getCaseEvidenceExport`, an audited read.\n\nRequires `evidence.download` (analyst, intel, detection, deception, admin).",
+        "operationId": "listCaseEvidenceExports",
+        "parameters": [
+          {
+            "description": "Case identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/CaseId"
+            }
+          },
+          {
+            "description": "Opaque cursor from `next_cursor`, at most 2048 bytes.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "maxLength": 2048,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "`json` (default), `csv` or `jsonl`. CSV and JSON lines stream every matching row.",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ExportFormat"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "description": "Start of the time range (RFC 3339), on the catalog's time field.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "description": "Page size, 1–500 (default 50). Ignored by exports.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint32",
+              "maximum": 500,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Filter expression (see the filter grammar in the API description). At most 4096 bytes.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Sort: comma-separated field names, `-` for descending (`-started_at,source.ip`).",
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "End of the time range (RFC 3339, exclusive).",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvidenceExportPage"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvidenceExport"
+                }
+              },
+              "text/csv": {}
+            },
+            "description": "A page of results (`format=json`), or every matching row streamed as CSV (`format=csv`) or JSON lines (`format=jsonl`).",
+            "headers": {
+              "x-export-row-limit": {
+                "description": "On exports: the most rows the export returns.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`, `invalid_filter`, `invalid_sort`, `invalid_cursor`, `invalid_time_range`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "List a case's evidence exports",
+        "tags": [
+          "cases"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "evidence.download"
+          ]
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "invalid_filter",
+          "invalid_sort",
+          "invalid_cursor",
+          "invalid_time_range",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-fields": "/api/v1/fields/listCaseEvidenceExports",
+        "x-rsh-implemented": true
+      },
       "post": {
         "description": "Packages the case and the objects it references (session summaries with their capture digests, alerts) with a SHA-256 manifest and a custody record, through the evidence packager. An audited sensitive read. `redact_internals` scrubs decoy addresses, sensor identities and internal host names from the documents.\n\nRequires `evidence.download` (analyst, intel, detection, deception, admin).",
         "operationId": "exportCaseEvidence",
@@ -44793,6 +47873,174 @@
           "rate_limited",
           "internal",
           "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/cluster-operations/{id}": {
+      "get": {
+        "description": "Merge, split and pins (and their undo) are applied by the clustering engine in the workers: the API queues them (`202`) and the engine marks each `applied` (with the actors it created and its own operation identifier, `engine_operation`) or `refused` (with the reason; a stale revision gives the actor's current cluster revision in `current_revision`). An undo names this request's `id`; the workers resolve it to the engine's operation.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
+        "operationId": "getClusterOperation",
+        "parameters": [
+          {
+            "description": "Request identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ActorOperationId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClusterOperation"
+                }
+              }
+            },
+            "description": "The request."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "A request queued for the clustering engine, and its outcome",
+        "tags": [
+          "actors"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "data.read"
+          ]
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "rate_limited",
+          "internal",
           "unavailable",
           "audit_unavailable",
           "overloaded",
@@ -63152,6 +66400,235 @@
         "x-rsh-implemented": true
       }
     },
+    "/api/v1/hunt-queries": {
+      "get": {
+        "description": "Name exactly one subject: `session`, `artifact` (SHA-256) or `directory_match` (row identifier of `listDirectoryMatches`). The answer is query text for the organisation's SIEM over Elastic Common Schema fields, in KQL and Lucene, and the bare values as `kind,value` lines: sources and accounts ANDed, destinations, domains, URLs and digests ORed, within the window (default: 30 days before the subject was first seen until now; at most 366 days). Values are attacker text: quoted and escaped for each syntax, control characters removed, at most 200 of a kind and 512 characters each (`omitted` counts what was left out). The API runs nothing against a SIEM.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
+        "operationId": "buildHuntQuery",
+        "parameters": [
+          {
+            "description": "Artifact (SHA-256) whose indicators to hunt for.",
+            "in": "query",
+            "name": "artifact",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Sha256Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          {
+            "description": "Directory match (row identifier of `listDirectoryMatches`).",
+            "in": "query",
+            "name": "directory_match",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Window start (inclusive, RFC 3339).",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          {
+            "description": "Session whose indicators to hunt for.",
+            "in": "query",
+            "name": "session",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SessionId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          {
+            "description": "Window end (exclusive, RFC 3339; default now).",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HuntQuery"
+                }
+              }
+            },
+            "description": "The hunt."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "SIEM hunt query for the indicators of a session, artifact or directory match",
+        "tags": [
+          "sessions"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "data.read"
+          ]
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
     "/api/v1/kill-switches": {
       "get": {
         "description": "Requires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
@@ -76014,6 +79491,366 @@
         "x-rsh-implemented": true
       }
     },
+    "/api/v1/sessions/{id}/custody": {
+      "get": {
+        "description": "The recorder's manifest of the session (read from the object store and re-hashed), its Ed25519 seal (checked against the key it names and, when the deployment configures trust anchors, against those), its position in the decoy's manifest chain (sequence, predecessor digest, whether the predecessor is held and links back), the recorded artifacts with whether each is held, and the session's audit trail (actions on the session, downloads of its recording: who, what, when, outcome, record hashes). Readable with `data.read`; source addresses and details of the audit records need `audit.read` (`listAuditRecords`). Every read is audited.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
+        "operationId": "getSessionCustody",
+        "parameters": [
+          {
+            "description": "Session identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/SessionId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionCustody"
+                }
+              }
+            },
+            "description": "The custody record.",
+            "headers": {
+              "Cache-Control": {
+                "description": "`no-store`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Custody record of a session: sealed manifest, chain position, audit trail",
+        "tags": [
+          "sessions"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "data.read"
+          ]
+        },
+        "x-rsh-audit": "sensitive_read",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/sessions/{id}/lab": {
+      "get": {
+        "description": "What the reference systems answered in the lab to this session's requests, and each lab replay (`replay_in_lab`): queued, running, completed (per transaction: identical, different, no answer, error) or failed, and whether a reference misbehaved (a candidate unknown flaw, workflow W7). Reference bytes are served base64-encoded only (`data_b64`, media type `application/octet-stream`), cut at 64 KiB each and 4 MiB per answer; the console must decode them as data and never render them. Every read is audited.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
+        "operationId": "getSessionLabEvidence",
+        "parameters": [
+          {
+            "description": "Session identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/SessionId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionLabEvidence"
+                }
+              }
+            },
+            "description": "Reference responses and replay results.",
+            "headers": {
+              "Cache-Control": {
+                "description": "`no-store`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Disposition": {
+                "description": "`attachment`: never displayed inline.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Reference (lab) responses and lab replay results of a session",
+        "tags": [
+          "sessions"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "data.read"
+          ]
+        },
+        "x-rsh-audit": "sensitive_read",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
     "/api/v1/sessions/{id}/replay": {
       "get": {
         "description": "Frames in order, paged with `from` and `limit`. Attacker bytes are only ever served base64-encoded (`data_b64`, media type `application/octet-stream`), cut at 64 KiB per frame and 4 MiB per page; the console must decode them as data and never render them as HTML. Every read is audited.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
@@ -76236,6 +80073,141 @@
           "rate_limited",
           "internal",
           "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/share-destinations": {
+      "get": {
+        "description": "The partners of the sharing configuration (`[[sharing.destinations]]`, docs/07 §6): identifier (the `destination` of `shareArtifact`), name, kind, the most restrictive marking each accepts, whether it accepts samples, and who approved the partnership. Configuration only: no endpoint or credential of the CTI connector. Empty when sharing is not configured.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
+        "operationId": "listShareDestinations",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShareDestinations"
+                }
+              }
+            },
+            "description": "The partners."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Established CTI partners the API may share with",
+        "tags": [
+          "artifacts"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "data.read"
+          ]
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
           "unavailable",
           "audit_unavailable",
           "overloaded",
@@ -81345,6 +85317,137 @@
         "x-rsh-implemented": true
       }
     },
+    "/metrics": {
+      "get": {
+        "description": "Operations answered by status class, refusals before a handler (401, 403, 429, 503), and the bus publisher's health when one is attached. Fixed label sets; nothing request-derived. Counters are operational information: the route needs `admin.manage`, like the other operational reads (`listQuarantines`); scrape it with an API key (`Authorization: Bearer rshk_…`). `/healthz` and `/readyz` stay public.\n\nRequires `admin.manage` (admin).",
+        "operationId": "getMetrics",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain; version=0.0.4": {}
+            },
+            "description": "Prometheus exposition format 0.0.4."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Process counters (Prometheus text format)",
+        "tags": [
+          "system"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "admin.manage"
+          ]
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
     "/readyz": {
       "get": {
         "description": "Ready when the identity provider's keys and the audit log are reachable; otherwise 503 `unavailable` naming the failing checks.\n\nPublic: no credentials.",
@@ -81448,6 +85551,1525 @@
         ],
         "x-rsh-implemented": true
       }
+    },
+    "/taxii2/": {
+      "get": {
+        "description": "The server and its API roots (under `/taxii2/`).\n\nAny authenticated person or API key.",
+        "operationId": "getTaxiiDiscovery",
+        "responses": {
+          "200": {
+            "content": {
+              "application/taxii+json;version=2.1": {}
+            },
+            "description": "The TAXII resource."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "TAXII discovery",
+        "tags": [
+          "sharing"
+        ],
+        "x-rsh-access": {
+          "kind": "authenticated",
+          "permissions": []
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/taxii2/{root}/": {
+      "get": {
+        "description": "Title, versions and `max_content_length` of an API root.\n\nAny authenticated person or API key.",
+        "operationId": "getTaxiiApiRoot",
+        "parameters": [
+          {
+            "description": "API root name.",
+            "in": "path",
+            "name": "root",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/taxii+json;version=2.1": {}
+            },
+            "description": "The TAXII resource."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "TAXII API root",
+        "tags": [
+          "sharing"
+        ],
+        "x-rsh-access": {
+          "kind": "authenticated",
+          "permissions": []
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/taxii2/{root}/collections/": {
+      "get": {
+        "description": "Every collection of the API root, with what the caller may do (`can_read`, `can_write`).\n\nAny authenticated person or API key.",
+        "operationId": "listTaxiiCollections",
+        "parameters": [
+          {
+            "description": "API root name.",
+            "in": "path",
+            "name": "root",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/taxii+json;version=2.1": {}
+            },
+            "description": "The TAXII resource."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "TAXII collections",
+        "tags": [
+          "sharing"
+        ],
+        "x-rsh-access": {
+          "kind": "authenticated",
+          "permissions": []
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/taxii2/{root}/collections/{collection}/": {
+      "get": {
+        "description": "One collection, with what the caller may do.\n\nAny authenticated person or API key.",
+        "operationId": "getTaxiiCollection",
+        "parameters": [
+          {
+            "description": "API root name.",
+            "in": "path",
+            "name": "root",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Collection identifier (UUID).",
+            "in": "path",
+            "name": "collection",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/taxii+json;version=2.1": {}
+            },
+            "description": "The TAXII resource."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "TAXII collection",
+        "tags": [
+          "sharing"
+        ],
+        "x-rsh-access": {
+          "kind": "authenticated",
+          "permissions": []
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/taxii2/{root}/collections/{collection}/manifest/": {
+      "get": {
+        "description": "Identifiers, versions and dates of the collection's objects; needs its read permission.\n\nAny authenticated person or API key.",
+        "operationId": "getTaxiiManifest",
+        "parameters": [
+          {
+            "description": "API root name.",
+            "in": "path",
+            "name": "root",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Collection identifier (UUID).",
+            "in": "path",
+            "name": "collection",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/taxii+json;version=2.1": {}
+            },
+            "description": "The TAXII resource."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "TAXII manifest of a collection",
+        "tags": [
+          "sharing"
+        ],
+        "x-rsh-access": {
+          "kind": "authenticated",
+          "permissions": []
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/taxii2/{root}/collections/{collection}/objects/": {
+      "get": {
+        "description": "An envelope of STIX objects (`added_after`, `limit`, `next`, `match[id]`, `match[type]`, `match[version]`); needs the collection's read permission.\n\nAny authenticated person or API key.",
+        "operationId": "getTaxiiObjects",
+        "parameters": [
+          {
+            "description": "API root name.",
+            "in": "path",
+            "name": "root",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Collection identifier (UUID).",
+            "in": "path",
+            "name": "collection",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/taxii+json;version=2.1": {}
+            },
+            "description": "The TAXII resource."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "TAXII objects of a collection",
+        "tags": [
+          "sharing"
+        ],
+        "x-rsh-access": {
+          "kind": "authenticated",
+          "permissions": []
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      },
+      "post": {
+        "description": "TAXII 2.1 write (`Content-Type: application/taxii+json;version=2.1`): needs the write permission the configuration names for the collection (none by default). Each object is validated (`type`, `id`, `spec_version`, `created`, `modified`, size) and stored or reported as a failure; the `202` carries the status resource. Audited before anything is stored.\n\nAny authenticated person or API key.",
+        "operationId": "addTaxiiObjects",
+        "parameters": [
+          {
+            "description": "API root name.",
+            "in": "path",
+            "name": "root",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Collection identifier (UUID).",
+            "in": "path",
+            "name": "collection",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/taxii+json;version=2.1": {
+              "schema": {
+                "$ref": "#/components/schemas/TaxiiEnvelopeIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/taxii+json;version=2.1": {}
+            },
+            "description": "The status of the write."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Add STIX objects to a TAXII collection",
+        "tags": [
+          "sharing"
+        ],
+        "x-rsh-access": {
+          "kind": "authenticated",
+          "permissions": []
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "rate_limited",
+          "internal",
+          "audit_missing",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/taxii2/{root}/collections/{collection}/objects/{object}/": {
+      "get": {
+        "description": "The versions of one STIX object; needs the collection's read permission.\n\nAny authenticated person or API key.",
+        "operationId": "getTaxiiObject",
+        "parameters": [
+          {
+            "description": "API root name.",
+            "in": "path",
+            "name": "root",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Collection identifier (UUID).",
+            "in": "path",
+            "name": "collection",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "STIX object identifier.",
+            "in": "path",
+            "name": "object",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/taxii+json;version=2.1": {}
+            },
+            "description": "The TAXII resource."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "TAXII object versions",
+        "tags": [
+          "sharing"
+        ],
+        "x-rsh-access": {
+          "kind": "authenticated",
+          "permissions": []
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/taxii2/{root}/status/{status}/": {
+      "get": {
+        "description": "The status resource of one of the caller's own writes.\n\nAny authenticated person or API key.",
+        "operationId": "getTaxiiStatus",
+        "parameters": [
+          {
+            "description": "API root name.",
+            "in": "path",
+            "name": "root",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Status identifier (UUID).",
+            "in": "path",
+            "name": "status",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/taxii+json;version=2.1": {}
+            },
+            "description": "The TAXII resource."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "TAXII status of an earlier write",
+        "tags": [
+          "sharing"
+        ],
+        "x-rsh-access": {
+          "kind": "authenticated",
+          "permissions": []
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "invalid_parameter",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
     }
   },
   "servers": [
@@ -81478,7 +87100,7 @@
       "x-rsh-status": "complete"
     },
     {
-      "description": "**Sessions** — Search sessions over every field of the event schema, saved searches, export, session detail with transactions, and evidence download by hash.",
+      "description": "**Sessions** — Search sessions over every field of the event schema, saved searches, export, session detail with transactions, evidence download by hash, the custody record and the lab's reference responses and replay results.",
       "name": "sessions",
       "x-rsh-status": "complete"
     },

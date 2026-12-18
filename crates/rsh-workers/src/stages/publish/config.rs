@@ -17,7 +17,10 @@ use rsh_publish::sink::intake::{IntakeConfig, IntakeSink};
 use rsh_publish::sink::paging::{PagingConfig, PagingSink};
 use rsh_publish::sink::syslog::{SyslogConfig, SyslogSink};
 use rsh_publish::sink::webhook::{WebhookConfig, WebhookSink};
-use rsh_publish::{AllowEntry, FeedCompiler, FeedPolicy, SecretResolver, Sink};
+use rsh_publish::{
+    AllowEntry, FeedCompiler, FeedPolicy, PublicSuffixList, PublicSuffixPolicy, SecretResolver,
+    Sink,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::WorkerError;
@@ -156,6 +159,10 @@ pub struct DestinationConfig {
     /// Publication rate cap.
     #[serde(default)]
     pub rate: RateCap,
+    /// Also write a signed evidence package of every export file (`file` sinks only; needs
+    /// `stages.publish.packages`).
+    #[serde(default)]
+    pub package: bool,
 }
 
 /// TLP of an item by the exposure class of its decoys (the most restrictive wins).
@@ -363,6 +370,16 @@ pub struct DeliveryConfig {
     pub dead_letter_capacity: usize,
     /// Delivery-log records kept in memory.
     pub log_capacity: usize,
+    /// Directory where the delivery log (`delivery.jsonl`, rotated) and the dead letters
+    /// (`dead-letters` journal) are kept across restarts (rsh-publish `FileDeliveryLog` and
+    /// `FileDeadLetters`). None: both in memory.
+    pub state_dir: Option<PathBuf>,
+    /// Sync each delivery-log record and dead-letter operation to disk (with `state_dir`).
+    pub sync: bool,
+    /// Size at which the delivery log is rotated, bytes (with `state_dir`).
+    pub log_file_bytes: u64,
+    /// Rotated delivery-log files kept (with `state_dir`).
+    pub log_files: usize,
 }
 
 impl Default for DeliveryConfig {
@@ -373,6 +390,10 @@ impl Default for DeliveryConfig {
             max_resubmits: 3,
             dead_letter_capacity: 1024,
             log_capacity: 4096,
+            state_dir: None,
+            sync: false,
+            log_file_bytes: 64 * 1024 * 1024,
+            log_files: 8,
         }
     }
 }
@@ -406,6 +427,11 @@ pub struct PublishStageConfig {
     /// Secrets named by sinks are read from environment variables with this prefix (when no
     /// `SecretResolver` is provided as a service). Absent: no secret resolves.
     pub secret_env_prefix: Option<String>,
+    /// Public-suffix list (operator-supplied file), loaded once and used by every feed whose
+    /// own policy names none: a domain that is itself a public suffix is never published.
+    pub public_suffix: Option<PublicSuffixPolicy>,
+    /// Signing key of the evidence packages of `file` destinations with `package: true`.
+    pub packages: Option<super::package::PackageConfig>,
 }
 
 fn err(msg: impl Into<String>) -> WorkerError {
@@ -483,6 +509,22 @@ impl PublishStageConfig {
         if self.delivery.dead_letter_capacity == 0 || self.delivery.log_capacity == 0 {
             return Err(err("delivery capacities must be > 0"));
         }
+        if self.delivery.state_dir.is_some()
+            && (self.delivery.log_file_bytes < 4096 || self.delivery.log_files == 0)
+        {
+            return Err(err(
+                "delivery.log_file_bytes must be at least 4096 and delivery.log_files > 0",
+            ));
+        }
+        if let Some(pk) = &self.packages {
+            pk.validate().map_err(err)?;
+        }
+        let public_suffixes = match &self.public_suffix {
+            Some(p) => Some(Arc::new(
+                PublicSuffixList::load(p).map_err(|e| err(format!("public_suffix: {e}")))?,
+            )),
+            None => None,
+        };
         if let Some(prefix) = &self.secret_env_prefix
             && (prefix.len() < 4
                 || !prefix
@@ -512,6 +554,16 @@ impl PublishStageConfig {
             if d.rate.max_items == 0 || d.rate.window_secs == 0 {
                 return Err(err(format!("{name}: rate values must be > 0")));
             }
+            if d.package {
+                if !matches!(d.sink, SinkConfig::File(_)) {
+                    return Err(err(format!("{name}: package needs a file sink")));
+                }
+                if self.packages.is_none() {
+                    return Err(err(format!(
+                        "{name}: package needs stages.publish.packages (the signing key)"
+                    )));
+                }
+            }
             let compiler = if d.items.contains(&ItemClass::Indicators) {
                 let Some(feed) = &d.feed else {
                     return Err(err(format!("{name}: indicators need a feed policy")));
@@ -521,7 +573,12 @@ impl PublishStageConfig {
                     .extend(self.own.networks.iter().map(|n| Cidr::new(*n)));
                 feed.own_domains.extend(self.own.domains.iter().cloned());
                 feed.allow_list.extend(p.allow.iter().cloned());
-                let c = FeedCompiler::new(feed).map_err(|e| err(format!("{name}: feed: {e}")))?;
+                let own_list = feed.public_suffix.is_some();
+                let mut c =
+                    FeedCompiler::new(feed).map_err(|e| err(format!("{name}: feed: {e}")))?;
+                if let (false, Some(list)) = (own_list, &public_suffixes) {
+                    c = c.with_public_suffix_list(list.clone());
+                }
                 Some(Arc::new(c))
             } else {
                 None

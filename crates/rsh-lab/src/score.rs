@@ -98,10 +98,28 @@ fn state(passed: bool) -> ComponentState {
     }
 }
 
+/// Optional measurements beyond bytes, tools and timing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Measured<'a> {
+    pub fingerprints: Option<&'a crate::fingerprints::FingerprintReport>,
+    pub consistency: Option<&'a crate::fingerprints::ConsistencyReport>,
+}
+
 /// Computes the gate verdict and score.
 pub fn score(
     diff: &DiffReport,
     tools: Option<&ToolParityReport>,
+    gate: &GateConfig,
+) -> ScoreReport {
+    score_with(diff, tools, Measured::default(), gate)
+}
+
+/// [`score`] with fingerprint and consistency reports: each measured one is a component that
+/// passes when every item does (an empty report is not a measurement).
+pub fn score_with(
+    diff: &DiffReport,
+    tools: Option<&ToolParityReport>,
+    extra: Measured<'_>,
     gate: &GateConfig,
 ) -> ScoreReport {
     let mut components = Vec::new();
@@ -165,25 +183,52 @@ pub fn score(
             detail: "not enough samples in any route class".into(),
         },
     });
-    for (name, what) in [
-        (
-            "fingerprints",
-            "TLS/SSH/TCP/HTTP2 fingerprints are compared by rsh-fingerprint",
-        ),
-        ("detectors", "honeypot detectors are not run by rsh-lab"),
-        (
-            "consistency",
-            "cross-protocol persona consistency is not checked by rsh-lab",
-        ),
-    ] {
-        components.push(Component {
-            name: name.into(),
+    let ratio = |p: usize, t: usize| p as f64 / t.max(1) as f64;
+    components.push(match extra.fingerprints {
+        Some(f) if f.checked > 0 => Component {
+            name: "fingerprints".into(),
+            state: state(f.passed == f.checked),
+            value: Some(ratio(f.passed, f.checked)),
+            threshold: Some(1.0),
+            detail: format!(
+                "{}/{} probe fingerprints equal ({})",
+                f.passed,
+                f.checked,
+                f.kinds.join(", ")
+            ),
+        },
+        _ => Component {
+            name: "fingerprints".into(),
             state: ComponentState::NotMeasured,
             value: None,
             threshold: None,
-            detail: what.into(),
-        });
-    }
+            detail: "no fingerprint report (rsh-lab fingerprints)".into(),
+        },
+    });
+    components.push(Component {
+        name: "detectors".into(),
+        state: ComponentState::NotMeasured,
+        value: None,
+        threshold: None,
+        detail: "honeypot detectors are not run by rsh-lab".into(),
+    });
+    components.push(match extra.consistency {
+        Some(c) if c.checked > 0 => Component {
+            name: "consistency".into(),
+            state: state(c.passed == c.checked),
+            value: Some(ratio(c.passed, c.checked)),
+            threshold: Some(1.0),
+            detail: format!("{}/{} cross-service relations kept", c.passed, c.checked),
+        },
+        _ => Component {
+            name: "consistency".into(),
+            state: ComponentState::NotMeasured,
+            value: None,
+            threshold: None,
+            detail: "no consistency report, or no relation between services (rsh-lab fingerprints)"
+                .into(),
+        },
+    });
     for c in &mut components {
         if c.state == ComponentState::NotMeasured && gate.waive.contains(&c.name) {
             c.state = ComponentState::Waived;

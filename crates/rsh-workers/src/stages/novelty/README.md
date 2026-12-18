@@ -78,6 +78,19 @@ stages:
       follow_up: true
       severity: { high_at: 0.85, medium_at: 0.7,
                   high_severity: high, medium_severity: medium, low_severity: low }
+    verdicts:                # analysts' verdicts written by rsh-api (below)
+      enabled: true
+      namespace: novelty_verdicts
+      poll_interval_ms: 10000
+      max_keys_per_poll: 100000
+      max_reads_per_poll: 256
+      max_applies_per_poll: 64
+      max_doc_bytes: 65536
+      max_held: 4096
+      unknown_retry_secs: 3600
+      max_tracked: 100000
+      store_timeout_ms: 500
+      poll_budget_ms: 1000   # at most 1500 (the tick runs under 4 × the 500 ms budget)
 ```
 
 Without `markers_file` the stage logs one warning at registration and passes events through.
@@ -85,6 +98,38 @@ Without `markers_file` the stage logs one warning at registration and passes eve
 `Services` hook: `Arc<dyn rsh_novelty::NoveltyState + Sync>`, a long-lived shared baseline
 (for example loaded from the store by the embedder). It takes precedence over `baseline_file`.
 It is read on every request (answer from memory) and must not change during a run.
+
+`Services` hook: `NoveltyVerdictStore(Arc<dyn ActorStateStore>)`, the keyed documents holding
+the analysts' verdicts. `app::store_services` inserts rsh-store's documents when the store is
+in use. Without it, or with `verdicts.enabled: false`, nothing is polled.
+
+## Analyst verdicts
+
+rsh-api writes every verdict an analyst records on a candidate as one document: namespace
+`novelty_verdicts`, key the verdict id, value the `rsh_novelty::Verdict` JSON (`id`,
+`candidate`, `analyst`, `at` in milliseconds, `label` with `of` or `tool`, `note`,
+`suppress`). Each lane polls the namespace on its tick (`verdicts.rs`). It reads the keys it
+has not settled, in key order. A document that is larger than `max_doc_bytes`, is not a
+`Verdict`, has an `id` other than its key, or has a field out of bounds is skipped: one `warn`
+naming the sanitised key, and the counters `verdicts_malformed` and `verdicts_skipped`.
+
+A verdict whose candidate the lane's engine holds (`Engine::resolve_candidate`, which follows
+family merges) is passed to `Engine::apply_verdict`. The candidate takes the label's state.
+The label's prior steps (`engine.priors`) go to the template and to the candidate's features:
+`known_variant`, `broken_scanner` and `dismissed` lower later scores of the template, and
+`confirmed_new` raises them. A suppression request discounts matching observations and closes
+matching `new` candidates. Every candidate is rescored.
+
+If the engine refuses the verdict (a state change not allowed, an invalid suppression), it is
+skipped (`verdicts_skipped`, one `warn`). A verdict id already in the engine's log is counted
+in `verdicts_duplicate`. A verdict on a candidate the lane does not hold is kept for
+`unknown_retry_secs`, then counted in `verdicts_not_held`. That is the usual outcome on every
+lane but the candidate's own.
+
+The settled keys are saved in the lane snapshot with the engine. A restart therefore applies
+again only the verdicts the restored state does not contain. `verdicts_store_errors` counts
+failed or late store calls. `verdicts_listings_truncated` counts polls whose listing reached
+`max_keys_per_poll`.
 
 ## State, caps and checkpoints
 
@@ -96,7 +141,9 @@ first and last seen the earliest and latest, length baselines merge their moment
 to the lane only. Counters (`rsh_workers_stage_counter_total{stage="novelty",name=…}`):
 `scored`, `not_scored`, `duplicates`, `raw_truncated`, `findings`, `templates_evicted`,
 `sources_evicted`, `routes_evicted`, `candidates_evicted`, `candidates_expired`,
-`baseline_changed`.
+`baseline_changed`, and for verdicts `verdicts_applied`, `verdicts_skipped`,
+`verdicts_malformed`, `verdicts_duplicate`, `verdicts_not_held`, `verdicts_store_errors`,
+`verdicts_listings_truncated`.
 
 `snapshot` writes the engine snapshot and the baseline's size counters; `restore` rebuilds the
 engine over the same layering, so a restored lane rescores exactly as the original would. If
@@ -127,6 +174,12 @@ Assumed: every marker, weight, threshold and severity band; the route mapping ab
 rebuilt request head is close enough to the bytes received (header folding, duplicate
 whitespace and body are lost).
 
-Gaps: request bodies are not scored (not in the event); no analyst verdicts or suppressions
-reach the engine yet (rsh-novelty supports them; a control path is needed); rarity is per lane
-plus baseline; no job yet writes the shared baseline from lane states.
+Gaps:
+- Request bodies are not scored (they are not in the event).
+- Rarity is per lane plus the baseline.
+- No tests cover the verdict feed yet: only `cargo check --all-targets` was run.
+- The verdict listing has no cursor (the whole namespace at each poll, per lane).
+- A verdict goes to every lane holding a candidate of that id.
+- A late-delivered verdict is applied after newer ones.
+- Verdicts are never reverted (the API has no revert) or written back.
+- The crate README's Known gaps give the details.

@@ -81,6 +81,10 @@ pub struct Accepted {
     pub endpoint: Endpoint,
     /// Reset capability, when the frontend has one.
     pub abort: Option<Arc<dyn ConnAbort>>,
+    /// The client's SYN, decoded and verbatim, when the frontend saw it (userspace stacks):
+    /// the raw material of a passive TCP fingerprint, attached to the connection-open event
+    /// (`rshoney.connection.client_syn`).
+    pub client_syn: Option<Box<rsh_netstack::ClientSyn>>,
 }
 
 impl fmt::Debug for Accepted {

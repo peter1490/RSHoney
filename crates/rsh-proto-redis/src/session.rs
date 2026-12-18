@@ -23,6 +23,10 @@ use crate::resp::{self, ProtoError, Value};
 use crate::template::Template;
 use crate::{RedisSummary, SERVICE};
 
+mod acl;
+mod repl;
+mod server;
+
 /// A reply: a value encoded for the session's protocol, or exact bytes.
 #[derive(Clone, Debug)]
 enum Reply {
@@ -372,11 +376,17 @@ pub(crate) struct Session {
     patterns: BTreeSet<Bytes>,
     shard: BTreeSet<Bytes>,
     monitor: bool,
-    config: Vec<(String, String)>,
     scripts: Vec<(String, Bytes)>,
-    lastsave: Option<i64>,
-    /// Master named by this connection's `REPLICAOF` (never contacted).
-    replica_of: Option<(String, String)>,
+    /// The replica announced `REPLCONF capa eof` (diskless payloads).
+    capa_eof: bool,
+    /// The replica announced `REPLCONF rdb-only 1` (no stream after the payload).
+    rdb_only: bool,
+    /// A full resynchronisation answered, its payload not sent yet.
+    sync: Option<repl::Pending>,
+    /// The connection is an attached replica.
+    link: Option<repl::Link>,
+    /// Added to the next reply's pacing.
+    extra_delay: Duration,
     st: Stats,
     /// Reads that delivered data.
     reads: u64,
@@ -442,10 +452,12 @@ impl Session {
             patterns: BTreeSet::new(),
             shard: BTreeSet::new(),
             monitor: false,
-            config: Vec::new(),
             scripts: Vec::new(),
-            lastsave: None,
-            replica_of: None,
+            capa_eof: false,
+            rdb_only: false,
+            sync: None,
+            link: None,
+            extra_delay: Duration::ZERO,
             st: Stats::default(),
             reads: 0,
             pipe_cnt: 0,
@@ -467,6 +479,11 @@ impl Session {
             peer: self.conn.peer.to_string(),
             local: self.conn.local.to_string(),
         });
+        // A password set in this scope (`CONFIG SET requirepass`, `ACL SETUSER default`)
+        // guards new connections.
+        if self.authed && self.default_guarded() {
+            self.authed = false;
+        }
         let end = self.main().await;
         self.h
             .store()
@@ -1057,7 +1074,7 @@ impl Session {
                 base.saturating_add(self.h.store().stats().errors().1)
                     .to_string()
             }
-            _ => return None,
+            _ => return self.state_value(name),
         })
     }
 
@@ -1229,6 +1246,13 @@ impl Session {
             if let Err(e) = self.flush().await {
                 return e;
             }
+            if let Some(req) = self.sync.take() {
+                if let Err(e) = self.replicate(req).await {
+                    let _ = self.flush().await;
+                    return e;
+                }
+                continue;
+            }
             if self.buf.len() > self.p.limits.max_query_buffer {
                 if let Some(spec) = self.p.errors.protocol.query_buffer_exceeded.clone() {
                     let r = self.build(&spec, &[]);
@@ -1254,6 +1278,7 @@ impl Session {
         let left = self.deadline - now;
         let idle = self.p.timeouts.idle_secs;
         let exempt = self.monitor
+            || self.link.is_some()
             || !self.channels.is_empty()
             || !self.patterns.is_empty()
             || !self.shard.is_empty();
@@ -1262,15 +1287,19 @@ impl Session {
         } else {
             (left, EndReason::SessionTimeout)
         };
-        let h = Arc::clone(&self.h);
-        let n = tokio::select! {
-            r = tokio::time::timeout(limit, self.io.read(&mut self.rbuf)) => match r {
-                Err(_) => return Err(reason),
-                Ok(Ok(0)) => return Err(EndReason::ClientClosed),
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => return Err(io_reason(&e)),
-            },
-            () = h.shutdown_signal() => return Err(EndReason::ServerShutdown),
+        let n = if self.link.is_some() {
+            self.link_read(now + limit, reason).await?
+        } else {
+            let h = Arc::clone(&self.h);
+            tokio::select! {
+                r = tokio::time::timeout(limit, self.io.read(&mut self.rbuf)) => match r {
+                    Err(_) => return Err(reason),
+                    Ok(Ok(0)) => return Err(EndReason::ClientClosed),
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => return Err(io_reason(&e)),
+                },
+                () = h.shutdown_signal() => return Err(EndReason::ServerShutdown),
+            }
         };
         self.st.bytes_in = self
             .st
@@ -1354,6 +1383,10 @@ impl Session {
                     }
                     if let Some(end) = self.dispatch(req.args, req.inline, pipelined).await {
                         return Some(end);
+                    }
+                    if self.sync.is_some() {
+                        // The payload goes first; what follows waits for it.
+                        return None;
                     }
                     if self.out.len() >= self.p.limits.max_output_buffer
                         && let Err(e) = self.flush().await
@@ -1523,7 +1556,11 @@ impl Session {
         if let Outcome::Error { .. } = done.outcome {
             self.st.errors = self.st.errors.saturating_add(1);
         }
-        let mut delay = p.pacing.command.draw(self.env.as_ref());
+        let mut delay = p
+            .pacing
+            .command
+            .draw(self.env.as_ref())
+            .saturating_add(std::mem::take(&mut self.extra_delay));
         if done.miss {
             delay = delay.saturating_add(p.pacing.miss.draw(self.env.as_ref()));
         }
@@ -1635,6 +1672,11 @@ impl Session {
             let r = self.err(&p.errors.pubsub_context, &canon, args);
             return Done::reply(r);
         }
+        if self.over_maxmemory(flags) {
+            self.stat_reject(&full);
+            let r = self.err(&p.errors.oom, &canon, args);
+            return self.reject(r);
+        }
         if self.multi.is_some() && !MULTI_IMMEDIATE.contains(&canon.as_str()) {
             let full = self
                 .multi
@@ -1658,7 +1700,9 @@ impl Session {
             && !has_flag(flags, "admin")
             && !matches!(canon.as_str(), "monitor" | "quit" | "reset");
         let mut done = self.exec(&canon, args).await;
-        self.stat_call(&full, matches!(done.outcome, Outcome::Error { .. }));
+        let failed = matches!(done.outcome, Outcome::Error { .. });
+        self.stat_call(&full, failed);
+        self.wrote(flags, args, failed);
         if feed
             && self.monitor
             && let Some(t) = &p.replies.monitor_feed
@@ -1741,6 +1785,9 @@ impl Session {
     fn exec_sync(&mut self, canon: &str, args: &[Bytes]) -> Done {
         let p = Arc::clone(&self.p);
         let up = canon.to_ascii_uppercase();
+        if let Some(d) = self.exec_stateful(canon, args) {
+            return d;
+        }
         if let Some(spec) = Self::find_recorded(&p, &up, args, true) {
             return Done::recorded(self.build(spec, &[]));
         }
@@ -1801,29 +1848,16 @@ impl Session {
                     Value::Bulk(Bytes::from((us % 1_000_000).to_string())),
                 ])))
             }
-            "lastsave" => Done::reply(int(self
-                .lastsave
-                .unwrap_or_else(|| self.int_spec(&p.replies.lastsave)))),
-            "role" => match (&self.replica_of, &p.replies.role_replica) {
+            "lastsave" => Done::reply(self.lastsave()),
+            "role" => match (self.replica_of(), &p.replies.role_replica) {
                 (Some((h, port)), Some(spec)) => {
-                    let v: Vars = vec![("master_host", h.clone()), ("master_port", port.clone())];
+                    let v: Vars = vec![("master_host", h), ("master_port", port)];
                     Done::reply(self.build(spec, &v))
                 }
                 _ => Done::reply(self.build(&p.replies.role, &[])),
             },
-            "save" | "bgsave" => {
-                self.persist(&up);
-                let spec = if canon == "save" {
-                    &p.replies.save
-                } else {
-                    &p.replies.bgsave
-                };
-                Done::reply(self.build(spec, &[]))
-            }
-            "bgrewriteaof" => {
-                self.admin(&up, args);
-                Done::reply(self.build(&p.replies.bgrewriteaof, &[]))
-            }
+            "save" | "bgsave" => self.save_cmd(canon, &up),
+            "bgrewriteaof" => self.bgrewriteaof(&up, args),
             "replicaof" | "slaveof" => self.replicaof(&up, args),
             "module" => self.module(canon, args),
             "eval" | "eval_ro" | "evalsha" | "evalsha_ro" | "fcall" | "fcall_ro" => {
@@ -1890,6 +1924,7 @@ impl Session {
                     .any(|a| a.eq_ignore_ascii_case(b"NOSAVE"))
                 {
                     self.persist(&up);
+                    self.count_save(false);
                 }
                 match &p.replies.shutdown {
                     // An error reply means the shutdown "failed": the connection stays open.
@@ -1909,6 +1944,17 @@ impl Session {
                 self.miss(canon, args)
             }
             _ => self.miss(canon, args),
+        }
+    }
+
+    /// Commands answered from the scope's state when the persona models them; `None`: as
+    /// without (recordings, then the miss).
+    fn exec_stateful(&mut self, canon: &str, args: &[Bytes]) -> Option<Done> {
+        match canon {
+            "replconf" => self.replconf(args),
+            "psync" | "sync" => self.sync_cmd(canon, args),
+            "acl" => self.acl_cmd(canon, args),
+            _ => None,
         }
     }
 
@@ -1962,7 +2008,7 @@ impl Session {
         self.db = 0;
         self.proto = 2;
         self.client_name = None;
-        if self.p.auth.required {
+        if self.p.auth.required || self.default_guarded() {
             self.authed = false;
         }
         self.user = None;
@@ -2000,14 +2046,23 @@ impl Session {
                 .nopass_users
                 .iter()
                 .any(|u| u.as_bytes() == user.unwrap_or_default());
-        let decision = if nopass {
-            AuthDecision::Accept {
+        // Users and passwords the scope set decide by themselves.
+        let verdict = self.state_verdict(user, pass);
+        // `AUTH <password>` without a password configured is not a refused login.
+        let unconfigured = user.is_none() && !self.p.auth.required && verdict.is_none();
+        let decision = match verdict {
+            Some(true) => AuthDecision::Accept {
+                principal: self.principal.clone().unwrap_or_else(|| username.clone()),
+            },
+            Some(false) => AuthDecision::Reject,
+            None if nopass => AuthDecision::Accept {
                 principal: username.clone(),
+            },
+            None => {
+                let h = Arc::clone(&self.h);
+                let conn = self.conn.clone();
+                h.auth_policy().check(&conn, SERVICE, &cred).await
             }
-        } else {
-            let h = Arc::clone(&self.h);
-            let conn = self.conn.clone();
-            h.auth_policy().check(&conn, SERVICE, &cred).await
         };
         self.st.credentials = self.st.credentials.saturating_add(1);
         self.emit(RedisEventKind::Credential {
@@ -2020,10 +2075,16 @@ impl Session {
             AuthDecision::Accept { principal } => {
                 self.authed = true;
                 self.user = Some(username);
-                self.principal = Some(principal);
+                // A login the scope decided keeps the scope (and the keyspace) it was made in.
+                if verdict.is_none() {
+                    self.principal = Some(principal);
+                }
                 true
             }
             AuthDecision::Reject => {
+                if !unconfigured {
+                    self.acl_log_auth(&username);
+                }
                 pause(self.p.auth.failure_delay.draw(self.env.as_ref())).await;
                 false
             }
@@ -2038,7 +2099,7 @@ impl Session {
             _ => return Done::reply(self.err(&p.errors.syntax, "auth", args)),
         };
         let accepted = self.credential(user, pass, "auth").await;
-        if !p.auth.required && user.is_none() {
+        if !p.auth.required && user.is_none() && !self.default_guarded() {
             return Done::reply(self.err(&p.auth.not_configured, "auth", args));
         }
         if accepted {
@@ -2913,40 +2974,45 @@ impl Session {
 
     // Lists -----------------------------------------------------------------------------------
 
-    fn list_of(e: Option<Entry>) -> Typed<std::collections::VecDeque<Bytes>> {
-        match e {
-            None => Ok(None),
-            Some(Entry {
-                data: Data::List(l),
-                expire_at_ms,
-            }) => Ok(Some((l, expire_at_ms))),
-            Some(_) => Err(KErr::WrongType),
-        }
+    /// Bytes `items` add to a list, as the store counts them.
+    fn list_bytes(items: &[Bytes]) -> usize {
+        items
+            .iter()
+            .fold(0usize, |n, x| n.saturating_add(x.len()).saturating_add(8))
     }
 
     fn push_list(&mut self, canon: &str, args: &[Bytes]) -> Done {
-        let key = arg(args, 1).to_vec();
-        let items: Vec<Bytes> = args.iter().skip(2).cloned().collect();
+        let key = arg(args, 1);
+        let items = args.get(2..).unwrap_or(&[]);
         let left = canon == "lpush";
-        let r = self.modify(canon, args, &key, |e, _| {
-            let (mut l, ttl) = Self::list_of(e)?.unwrap_or_default();
-            for x in items {
-                if left {
-                    l.push_front(x);
-                } else {
-                    l.push_back(x);
+        let grow = Self::list_bytes(items);
+        let db = self.db;
+        // In place: the list is not copied for each push.
+        let r = self.view(|v| {
+            v.update(db, key, grow, |slot| {
+                if slot.is_none() {
+                    *slot = Some(Entry {
+                        data: Data::List(std::collections::VecDeque::new()),
+                        expire_at_ms: None,
+                    });
                 }
-            }
-            let n = l.len();
-            Ok((
-                Change::Set(Entry {
-                    data: Data::List(l),
-                    expire_at_ms: ttl,
-                }),
-                n,
-            ))
+                match slot.as_mut().map(|e| &mut e.data) {
+                    Some(Data::List(l)) => {
+                        for x in items {
+                            if left {
+                                l.push_front(x.clone());
+                            } else {
+                                l.push_back(x.clone());
+                            }
+                        }
+                        (Ok(l.len()), grow, 0)
+                    }
+                    _ => (Err(KErr::WrongType), 0, 0),
+                }
+            })
         });
-        Done::reply(r.map_or_else(|e| e, count))
+        let r = r.unwrap_or(Err(KErr::Full));
+        Done::reply(r.map_or_else(|e| self.kerr(e, canon, args), count))
     }
 
     fn pop_list(&mut self, canon: &str, args: &[Bytes]) -> Done {
@@ -2958,32 +3024,38 @@ impl Session {
                 _ => return Done::reply(self.err(&p.errors.not_integer, canon, args)),
             },
         };
-        let key = arg(args, 1).to_vec();
+        let key = arg(args, 1);
         let left = canon == "lpop";
-        let r = self.modify(canon, args, &key, |e, _| {
-            let Some((mut l, ttl)) = Self::list_of(e)? else {
-                return Ok((Change::Keep, None));
-            };
-            let mut out = Vec::new();
-            for _ in 0..n.unwrap_or(1) {
-                let x = if left { l.pop_front() } else { l.pop_back() };
-                match x {
-                    Some(x) => out.push(x),
-                    None => break,
+        let db = self.db;
+        let r = self.view(|v| {
+            v.update(db, key, 0, |slot| {
+                let (res, removed, empty) = match slot.as_mut().map(|e| &mut e.data) {
+                    None => (Ok(None), 0, false),
+                    Some(Data::List(l)) => {
+                        let mut out = Vec::new();
+                        let mut removed = 0usize;
+                        for _ in 0..n.unwrap_or(1) {
+                            let x = if left { l.pop_front() } else { l.pop_back() };
+                            match x {
+                                Some(x) => {
+                                    removed = removed.saturating_add(x.len()).saturating_add(8);
+                                    out.push(x);
+                                }
+                                None => break,
+                            }
+                        }
+                        (Ok(Some(out)), removed, l.is_empty())
+                    }
+                    Some(_) => (Err(KErr::WrongType), 0, false),
+                };
+                if empty {
+                    *slot = None;
                 }
-            }
-            let ch = if l.is_empty() {
-                Change::Delete
-            } else {
-                Change::Set(Entry {
-                    data: Data::List(l),
-                    expire_at_ms: ttl,
-                })
-            };
-            Ok((ch, Some(out)))
+                (res, 0, removed)
+            })
         });
-        match (r, n) {
-            (Err(reply), _) => Done::reply(reply),
+        match (r.unwrap_or(Err(KErr::Full)), n) {
+            (Err(e), _) => Done::reply(self.kerr(e, canon, args)),
             (Ok(None), None) => Done::reply(null()),
             (Ok(None), Some(_)) => Done::reply(Reply::V(Value::NullArray)),
             (Ok(Some(v)), None) => Done::reply(Reply::V(opt_bulk(v.into_iter().next()))),
@@ -2994,43 +3066,64 @@ impl Session {
     }
 
     fn lread(&mut self, canon: &str, args: &[Bytes]) -> Done {
-        let p = Arc::clone(&self.p);
-        let e = self.read(arg(args, 1));
-        let l = match Self::list_of(e) {
-            Err(e) => return Done::reply(self.kerr(e, canon, args)),
-            Ok(l) => l.map(|(l, _)| l).unwrap_or_default(),
-        };
-        match canon {
-            "llen" => Done::reply(count(l.len())),
-            "lindex" => {
-                let Some(i) = parse_int(arg(args, 2)) else {
-                    return Done::reply(self.err(&p.errors.not_integer, canon, args));
-                };
-                let n = i64::try_from(l.len()).unwrap_or(i64::MAX);
-                let idx = if i < 0 { n.checked_add(i) } else { Some(i) };
-                let v = idx
-                    .filter(|&x| x >= 0 && x < n)
-                    .and_then(|x| usize::try_from(x).ok())
-                    .and_then(|x| l.get(x).cloned());
-                Done::reply(Reply::V(opt_bulk(v)))
-            }
-            _ => {
-                let (Some(s), Some(e)) = (parse_int(arg(args, 2)), parse_int(arg(args, 3))) else {
-                    return Done::reply(self.err(&p.errors.not_integer, canon, args));
-                };
-                let items = norm_range(s, e, l.len())
-                    .map(|(s, e)| {
-                        l.iter()
-                            .skip(s)
-                            .take(e.saturating_sub(s).saturating_add(1))
-                            .cloned()
-                            .map(Value::Bulk)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Done::reply(Reply::V(Value::Array(items)))
-            }
+        enum Q {
+            Len,
+            Index(i64),
+            Range(i64, i64),
+            Bad,
         }
+        let q = match canon {
+            "llen" => Q::Len,
+            "lindex" => parse_int(arg(args, 2)).map_or(Q::Bad, Q::Index),
+            _ => match (parse_int(arg(args, 2)), parse_int(arg(args, 3))) {
+                (Some(s), Some(e)) => Q::Range(s, e),
+                _ => Q::Bad,
+            },
+        };
+        let db = self.db;
+        let key = arg(args, 1);
+        // Only the elements answered are copied.
+        let (r, found) = self.view(|v| {
+            v.peek(db, key, |e| {
+                let found = e.is_some();
+                let l = match e {
+                    None => None,
+                    Some(Entry {
+                        data: Data::List(l),
+                        ..
+                    }) => Some(l),
+                    Some(_) => return (Err(KErr::WrongType), found),
+                };
+                let len = l.map_or(0, std::collections::VecDeque::len);
+                let r = match q {
+                    Q::Bad => Err(KErr::NotInteger),
+                    Q::Len => Ok(count(len)),
+                    Q::Index(i) => {
+                        let n = i64::try_from(len).unwrap_or(i64::MAX);
+                        let idx = if i < 0 { n.checked_add(i) } else { Some(i) };
+                        let v = idx
+                            .filter(|&x| x >= 0 && x < n)
+                            .and_then(|x| usize::try_from(x).ok())
+                            .and_then(|x| l.and_then(|l| l.get(x).cloned()));
+                        Ok(Reply::V(opt_bulk(v)))
+                    }
+                    Q::Range(s, e) => {
+                        let items = match (norm_range(s, e, len), l) {
+                            (Some((s, e)), Some(l)) => {
+                                let end = e.saturating_add(1).min(len);
+                                l.range(s.min(end)..end).cloned().map(Value::Bulk).collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                        Ok(Reply::V(Value::Array(items)))
+                    }
+                };
+                (r, found)
+            })
+        });
+        let c = &self.h.store().counters;
+        if found { &c.hits } else { &c.misses }.fetch_add(1, Ordering::Relaxed);
+        Done::reply(r.unwrap_or_else(|e| self.kerr(e, canon, args)))
     }
 
     // Sets ------------------------------------------------------------------------------------
@@ -3376,21 +3469,6 @@ impl Session {
         }
     }
 
-    fn config_value(&self, name: &str) -> Option<String> {
-        self.config
-            .iter()
-            .rev()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.clone())
-            .or_else(|| {
-                self.p
-                    .config
-                    .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(name))
-                    .map(|c| c.value.clone())
-            })
-    }
-
     fn config(&mut self, canon: &str, args: &[Bytes]) -> Done {
         let p = Arc::clone(&self.p);
         match upper(arg(args, 1)).as_str() {
@@ -3447,6 +3525,9 @@ impl Session {
                         None => Some(&p.errors.config_unknown),
                         Some(c) if c.set_error.is_some() => c.set_error.as_ref(),
                         Some(c) if !c.settable => Some(&p.errors.config_immutable),
+                        Some(c) if Self::kind_refuses(c.kind.as_ref(), &v) => {
+                            c.kind.as_ref().map(crate::persona::ConfigKind::error)
+                        }
                         Some(_) if name == "dir" => p
                             .persistence
                             .existing_dirs
@@ -3484,10 +3565,7 @@ impl Session {
                 if let Some(r) = refusal {
                     return Done::reply(r);
                 }
-                for (k, v) in accepted {
-                    self.config.retain(|(n, _)| *n != k);
-                    self.config.push((k, v));
-                }
+                self.store_config(accepted);
                 Done::reply(self.ok())
             }
             "RESETSTAT" | "REWRITE" => {
@@ -3631,7 +3709,7 @@ impl Session {
             port: self.rec(port),
             reset,
         });
-        self.replica_of = (!reset).then(|| (raw_text(host), raw_text(port)));
+        self.set_replica_of((!reset).then(|| (raw_text(host), raw_text(port))));
         let spec = if reset {
             &p.replies.replicaof_no_one
         } else {
@@ -3930,9 +4008,11 @@ impl Session {
                 "auth" => self.auth(&q).await,
                 _ => self.exec_sync(&c, &q),
             };
+            let failed = matches!(d.outcome, Outcome::Error { .. });
             if let Some(full) = Self::full_name(&p, &q) {
-                self.stat_call(&full, matches!(d.outcome, Outcome::Error { .. }));
+                self.stat_call(&full, failed);
             }
+            self.wrote(&spec.flags, &q, failed);
             results.extend(d.replies);
             if d.end.is_some() {
                 end = d.end;
@@ -3969,7 +4049,12 @@ impl Session {
                 .collect(),
             checksum: p.persistence.checksum,
         };
-        let dump = self.view(|v| v.dump(p.server.databases));
+        let enc = self.rdb_encoding();
+        let dump = if p.keyspace_layout.is_some() {
+            self.ordered_dump()
+        } else {
+            self.view(|v| v.dump(p.server.databases))
+        };
         let meta = PersistMeta {
             trigger: trigger.to_owned(),
             dir: dir.clone(),
@@ -3981,7 +4066,7 @@ impl Session {
         let cap = p.limits.max_persist_bytes;
         let (mut sent, mut size, mut truncated) = (0usize, 0u64, false);
         let mut sha = Sha256::new();
-        let keys = rdb::write(&header, &dump, &mut |chunk| {
+        let keys = rdb::write_encoded(&header, &enc, &dump, &mut |chunk| {
             sha.update(chunk);
             size = size.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
             let room = cap.saturating_sub(sent);
@@ -4000,7 +4085,6 @@ impl Session {
             truncated,
         };
         writer.finish(&outcome);
-        self.lastsave = i64::try_from(self.now_ms() / 1000).ok();
         self.emit(RedisEventKind::Persistence {
             trigger: trigger.to_owned(),
             dir,

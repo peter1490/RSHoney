@@ -36,7 +36,9 @@ pub use query::{
     HistogramBucket, Order, SearchPage, SearchQuery, StoredEvent, TailCursor, TailPage, TailQuery,
     TermBucket, TimeRange, Value,
 };
-pub use rollup::{DimFilter, MetricValue, Rollup, RollupQuery, RollupRow};
+pub use rollup::{
+    DimFilter, MetricValue, Rollup, RollupQuery, RollupRow, SessionOrder, SessionSummary,
+};
 
 /// Longest deduplication key, bytes.
 pub const MAX_KEY_BYTES: usize = 512;
@@ -266,8 +268,71 @@ pub trait EventStore: Send + Sync + 'static {
         filter: Option<&'a DimFilter>,
     ) -> BoxFuture<'a, StoreResult<()>>;
 
+    /// Deletes the roll-up rows whose address dimension `dim` lies inside `network` (privacy
+    /// erasure of addresses whose events already expired). The default enumerates the
+    /// addresses of networks of at most [`MAX_ENUMERATED_ADDRESSES`] and refuses larger ones;
+    /// the backends of this crate delete by range, whatever the size.
+    fn delete_rollup_network<'a>(
+        &'a self,
+        rollup: Rollup,
+        dim: &'a str,
+        network: ipnet::IpNet,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            let addresses =
+                enumerate_network(network, MAX_ENUMERATED_ADDRESSES).ok_or_else(|| {
+                    crate::error::StoreError::invalid(format!(
+                        "{network} has more than {MAX_ENUMERATED_ADDRESSES} addresses"
+                    ))
+                })?;
+            for chunk in addresses.chunks(500) {
+                self.delete_rollup_rows(
+                    rollup,
+                    None,
+                    Some(&DimFilter {
+                        dim: dim.to_owned(),
+                        values: chunk.to_vec(),
+                    }),
+                )
+                .await?;
+            }
+            Ok(())
+        })
+    }
+
     /// Reachability and schema version.
     fn health(&self) -> BoxFuture<'_, HealthReport>;
+}
+
+/// Largest network whose addresses [`EventStore::delete_rollup_network`]'s default body
+/// enumerates.
+pub const MAX_ENUMERATED_ADDRESSES: u64 = 4_096;
+
+/// Every address of `network` as text, when it has at most `max` addresses.
+pub fn enumerate_network(network: ipnet::IpNet, max: u64) -> Option<Vec<String>> {
+    let net = network.trunc();
+    let host_bits = u32::from(net.max_prefix_len().saturating_sub(net.prefix_len()));
+    if host_bits >= 64 || (1u64 << host_bits) > max {
+        return None;
+    }
+    let count = 1u64 << host_bits;
+    let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    match net {
+        ipnet::IpNet::V4(v4) => {
+            let base = u32::from(v4.network());
+            for i in 0..count {
+                let Ok(i) = u32::try_from(i) else { break };
+                out.push(std::net::Ipv4Addr::from(base.saturating_add(i)).to_string());
+            }
+        }
+        ipnet::IpNet::V6(v6) => {
+            let base = u128::from(v6.network());
+            for i in 0..count {
+                out.push(std::net::Ipv6Addr::from(base.saturating_add(u128::from(i))).to_string());
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Checks that a range covers whole UTC days.

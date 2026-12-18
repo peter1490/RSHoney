@@ -20,6 +20,8 @@ pub mod model;
 pub mod net;
 pub mod opsec;
 pub mod ports;
+pub mod publish;
+pub mod taxii;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -36,6 +38,7 @@ use serde_json::json;
 
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, Registrar, tagged};
 use crate::audit::AuditEvent;
+use crate::authz::approvals::{ApprovalExecutor, ApprovalKind, ApprovalRequest, Prepared};
 use crate::authz::{Access, Permission};
 use crate::contract::{ModuleInfo, ModuleStatus, Op};
 use crate::error::{ApiError, ErrorCode};
@@ -49,7 +52,8 @@ use model::*;
 use opsec::{FleetOpsecInventory, OpsecInventory, authorise_internals, filter_for};
 use ports::{
     DeliveryStatus, DisclosureChannel, DisclosureContent, DisclosurePackager,
-    HoldingDisclosureChannel, MemoryDisclosurePackager, MemoryPublicationEngine, PublicationEngine,
+    HoldingDisclosureChannel, MemoryDisclosurePackager, MemoryPublicationEngine, PipelineFeeds,
+    PublicationEngine,
 };
 
 /// Module description.
@@ -126,7 +130,169 @@ pub(crate) fn request_two_person(ctx: &Ctx, reason: &str) -> Result<TwoPerson, A
         decided_by: None,
         decided_at: None,
         comment: None,
+        approval_id: None,
     })
+}
+
+/// Files the platform approval of `two` (kind `kind`, object `object_id`): the request is then
+/// decided and executed through the approvals ([`SharingExecutor`]).
+pub(crate) async fn file_approval(
+    ctx: &Ctx,
+    kind: ApprovalKind,
+    object_id: &str,
+    change: serde_json::Value,
+    two: &mut TwoPerson,
+) -> Result<(), ApiError> {
+    let ttl = two
+        .expires_at
+        .duration_since(two.requested_at)
+        .unwrap_or(ctx.config().approval_ttl);
+    let a = ctx
+        .state
+        .approvals()
+        .request(ctx, kind, object_id, &change, &two.reason, Some(ttl))
+        .await?;
+    two.approval_id = Some(a.value.id);
+    two.expires_at = a.value.expires_at;
+    Ok(())
+}
+
+/// The second person's decision of an approval, as the module records it.
+fn decided_of(two: &TwoPerson, request: &ApprovalRequest, verdict: TwoPersonVerdict) -> TwoPerson {
+    let mut next = two.clone();
+    next.verdict = Some(verdict);
+    next.decided_by = request.decided_by.clone();
+    next.decided_at = request.decided_at;
+    next.comment = request.decision_comment.clone();
+    next
+}
+
+/// Decides a module request through its platform approval: the decision (and, approved, the
+/// execution, which applies the change through [`SharingExecutor`]). Returns the decided
+/// approval of a rejection, `None` once an approval was executed.
+async fn decide_platform(
+    ctx: &Ctx,
+    aid: crate::ids::ApprovalId,
+    decision: &TwoPersonDecision,
+) -> Result<Option<ApprovalRequest>, ApiError> {
+    if let Some(c) = &decision.comment {
+        check_text("comment", c, 0, 1000)?;
+    }
+    let approvals = ctx.state.approvals().clone();
+    let approve = decision.verdict == TwoPersonVerdict::Approve;
+    let decided = approvals
+        .decide(ctx, aid, approve, decision.comment.clone())
+        .await?;
+    if !approve {
+        return Ok(Some(decided.value));
+    }
+    approvals.execute(ctx, aid).await?;
+    Ok(None)
+}
+
+/// Executes approved external feed publications and disclosures (kinds
+/// `feed.external_publication` and `intel.disclosure`): the feed becomes active and is
+/// published, the disclosure is approved and handed to the disclosure channel.
+pub struct SharingExecutor(pub ApprovalKind);
+
+impl ApprovalExecutor for SharingExecutor {
+    fn prepare<'a>(
+        &'a self,
+        _ctx: &'a Ctx,
+        object_id: &'a str,
+        change: &'a serde_json::Value,
+    ) -> rsh_base::BoxFuture<'a, Result<Prepared, ApiError>> {
+        Box::pin(async move {
+            let text = |k: &str| {
+                change
+                    .get(k)
+                    .and_then(serde_json::Value::as_str)
+                    .map(|v| crate::error::clip(v, 200))
+                    .unwrap_or_default()
+            };
+            let (what, recipient) = (text("name"), text("recipient"));
+            let summary = match self.0 {
+                ApprovalKind::ExternalFeedPublication => {
+                    object_id
+                        .parse::<FeedId>()
+                        .map_err(|_| ApiError::invalid_field("object_id", "a feed"))?;
+                    format!("publish the feed {what} to {recipient}")
+                }
+                ApprovalKind::Disclosure => {
+                    object_id
+                        .parse::<DisclosureId>()
+                        .map_err(|_| ApiError::invalid_field("object_id", "a disclosure"))?;
+                    format!("disclose {what} to {recipient}")
+                }
+                _ => return Err(ApiError::internal()),
+            };
+            // The object is created with its request: bound by identifier and state, not by
+            // revision (execution checks it is still pending under this approval).
+            Ok(Prepared {
+                object_revision: 0,
+                change: json!({"name": what, "recipient": recipient}),
+                summary,
+            })
+        })
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        request: &'a ApprovalRequest,
+    ) -> rsh_base::BoxFuture<'a, Result<serde_json::Value, ApiError>> {
+        Box::pin(async move {
+            let stale = || {
+                ApiError::new(ErrorCode::ApprovalStale)
+                    .detail("the object is no longer pending under this approval")
+            };
+            match self.0 {
+                ApprovalKind::ExternalFeedPublication => {
+                    let id: FeedId = request.object_id.parse().map_err(|_| stale())?;
+                    let cur = load_feed(ctx, id).await?;
+                    let Some(two) = cur.value.approval.clone() else {
+                        return Err(stale());
+                    };
+                    if cur.value.publication != PublicationState::PendingApproval
+                        || two.approval_id != Some(request.id)
+                    {
+                        return Err(stale());
+                    }
+                    let decided = decided_of(&two, request, TwoPersonVerdict::Approve);
+                    let v = apply_feed_decision(
+                        ctx,
+                        cur,
+                        decided,
+                        TwoPersonVerdict::Approve,
+                        Some(request.id),
+                    )
+                    .await?;
+                    Ok(serde_json::to_value(&v.value).unwrap_or_default())
+                }
+                ApprovalKind::Disclosure => {
+                    let id: DisclosureId = request.object_id.parse().map_err(|_| stale())?;
+                    let cur = load_disclosure(ctx, id).await?;
+                    if cur.value.state != DisclosureState::PendingApproval
+                        || cur.value.approval.approval_id != Some(request.id)
+                    {
+                        return Err(stale());
+                    }
+                    let decided =
+                        decided_of(&cur.value.approval, request, TwoPersonVerdict::Approve);
+                    let v = apply_disclosure_decision(
+                        ctx,
+                        cur,
+                        decided,
+                        TwoPersonVerdict::Approve,
+                        Some(request.id),
+                    )
+                    .await?;
+                    Ok(serde_json::to_value(&v.value).unwrap_or_default())
+                }
+                _ => Err(ApiError::internal()),
+            }
+        })
+    }
 }
 
 /// Applies a second person's decision to a pending request.
@@ -162,7 +328,7 @@ pub(crate) fn decide_two_person(
 }
 
 /// A feed as listed.
-#[derive(Serialize, JsonSchema)]
+#[derive(Clone, Serialize, JsonSchema)]
 pub struct FeedView {
     /// The feed.
     #[serde(flatten)]
@@ -263,12 +429,13 @@ pub fn publication(r: &mut Registrar) -> (Arc<dyn Repository<Feed>>, Arc<dyn Pub
     let inventory = r.port(|| {
         Arc::new(FleetOpsecInventory::new(decoys, sensors, personas)) as Arc<dyn OpsecInventory>
     });
+    let entries = r.repository::<PublishedEntry>("feed_entry", 1_000_000);
     let engine = r.port(|| {
-        Arc::new(MemoryPublicationEngine::new(
+        Arc::new(MemoryPublicationEngine::with_entries(
             allow,
             inventory,
             GuardPolicy::default(),
-            1_000_000,
+            entries,
         )) as Arc<dyn PublicationEngine>
     });
     (feeds, engine)
@@ -277,6 +444,10 @@ pub fn publication(r: &mut Registrar) -> (Arc<dyn Repository<Feed>>, Arc<dyn Pub
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
     publication(r);
+    taxii::register(r);
+    for kind in [ApprovalKind::ExternalFeedPublication, ApprovalKind::Disclosure] {
+        r.approval_executor(kind, Arc::new(SharingExecutor(kind)));
+    }
     r.repository::<Disclosure>("disclosure", 10_000);
     r.port(|| Arc::new(MemoryDisclosurePackager::default()) as Arc<dyn DisclosurePackager>);
     r.port(|| Arc::new(HoldingDisclosureChannel::default()) as Arc<dyn DisclosureChannel>);
@@ -476,17 +647,65 @@ fn port_down(e: String) -> ApiError {
     ApiError::unavailable()
 }
 
+/// The pipeline's feeds, when the back end has them (the store back end).
+fn pipeline(ctx: &Ctx) -> Option<Arc<dyn PipelineFeeds>> {
+    ctx.state.port::<dyn PipelineFeeds>()
+}
+
+/// Revision reported for a pipeline feed (it is not changed through the API).
+const PIPELINE_REVISION: u64 = 1;
+
+async fn pipeline_feeds(ctx: &Ctx) -> Result<Vec<Feed>, ApiError> {
+    match pipeline(ctx) {
+        Some(p) => p.feeds().await.map_err(port_down),
+        None => Ok(Vec::new()),
+    }
+}
+
 async fn load_feed(ctx: &Ctx, id: FeedId) -> Result<Versioned<Feed>, ApiError> {
-    feeds(ctx)?
-        .get(&id.to_string())
+    if let Some(v) = feeds(ctx)?.get(&id.to_string()).await? {
+        return Ok(v);
+    }
+    pipeline_feeds(ctx)
         .await?
+        .into_iter()
+        .find(|f| f.id == id)
+        .map(|value| Versioned {
+            revision: PIPELINE_REVISION,
+            value,
+        })
         .ok_or_else(|| ApiError::not_found("feed"))
 }
 
+/// Refuses a change to a feed the pipeline writes.
+fn not_pipeline(feed: &Feed) -> Result<(), ApiError> {
+    if feed.origin == FeedOrigin::Pipeline {
+        return Err(ApiError::new(ErrorCode::Conflict)
+            .detail("this feed is written by the pipeline and is read-only through the API"));
+    }
+    Ok(())
+}
+
 async fn detail(ctx: &Ctx, v: Versioned<Feed>, status: StatusCode) -> Result<Response, ApiError> {
-    let eng = engine(ctx)?;
-    let entry_count = eng.count(v.value.id).await.map_err(port_down)?;
-    let delivery = eng.delivery(v.value.id).await.map_err(port_down)?;
+    let (entry_count, delivery) = match (v.value.origin, pipeline(ctx)) {
+        (FeedOrigin::Pipeline, Some(p)) => (
+            p.count(v.value.id).await.map_err(port_down)?,
+            DeliveryStatus {
+                enabled: false,
+                sent: 0,
+                detail: "written by the pipeline; delivered by the workers to the destinations \
+                         their configuration names, not by the API"
+                    .to_owned(),
+            },
+        ),
+        _ => {
+            let eng = engine(ctx)?;
+            (
+                eng.count(v.value.id).await.map_err(port_down)?,
+                eng.delivery(v.value.id).await.map_err(port_down)?,
+            )
+        }
+    };
     let now = ctx.now();
     let d = FeedDetail {
         effective_publication: v.value.effective_publication(now),
@@ -501,11 +720,44 @@ async fn detail(ctx: &Ctx, v: Versioned<Feed>, status: StatusCode) -> Result<Res
 
 async fn list_feeds(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {
     let env = ctx.state.env().clone();
-    let source = repo_source(feeds(&ctx)?, move |_, v| {
-        FeedView::of(v, Timestamp::now(env.as_ref()))
-    });
+    let Some(pipe) = pipeline(&ctx) else {
+        let source = repo_source(feeds(&ctx)?, move |_, v| {
+            FeedView::of(v, Timestamp::now(env.as_ref()))
+        });
+        return ctx.list(req, source).await;
+    };
+    // The API's feeds and the pipeline's, evaluated together.
+    let repo = feeds(&ctx)?;
+    let source: Arc<dyn crate::list::export::ListSource<FeedView>> = Arc::new(
+        move |q: crate::list::ListQuery| -> rsh_base::BoxFuture<
+            'static,
+            Result<crate::list::PageOut<FeedView>, ApiError>,
+        > {
+            let (repo, pipe, env) = (repo.clone(), pipe.clone(), env.clone());
+            Box::pin(async move {
+                let now = Timestamp::now(env.as_ref());
+                let mut rows: Vec<(String, FeedView)> = repo
+                    .scan(MAX_FEEDS)
+                    .await?
+                    .into_iter()
+                    .map(|(k, v)| (k, FeedView::of(v, now)))
+                    .collect();
+                for f in pipe.feeds().await.map_err(port_down)? {
+                    let v = Versioned {
+                        revision: PIPELINE_REVISION,
+                        value: f,
+                    };
+                    rows.push((v.value.id.to_string(), FeedView::of(v, now)));
+                }
+                Ok(crate::modules::credentials::rows::select_rows(rows, &q))
+            })
+        },
+    );
     ctx.list(req, source).await
 }
+
+/// Most API feeds listed together with the pipeline's.
+const MAX_FEEDS: usize = 10_000;
 
 async fn create_feed(ctx: Ctx, ApiJson(body): ApiJson<NewFeed>) -> Result<Response, ApiError> {
     check_text("name", &body.name, 1, 200)?;
@@ -554,8 +806,20 @@ async fn create_feed(ctx: Ctx, ApiJson(body): ApiJson<NewFeed>) -> Result<Respon
             )
         }
     };
+    let feed_id = FeedId::generate(ctx.env());
+    let mut approval = approval;
+    if let Some(two) = approval.as_mut() {
+        file_approval(
+            &ctx,
+            ApprovalKind::ExternalFeedPublication,
+            &feed_id.to_string(),
+            json!({"name": body.name.trim(), "recipient": recipient}),
+            two,
+        )
+        .await?;
+    }
     let feed = Feed {
-        id: FeedId::generate(ctx.env()),
+        id: feed_id,
         name: body.name.trim().to_owned(),
         description: body.description.map(|d| d.trim().to_owned()),
         purpose: body.purpose,
@@ -571,6 +835,7 @@ async fn create_feed(ctx: Ctx, ApiJson(body): ApiJson<NewFeed>) -> Result<Respon
         created_by: ctx.principal().id.clone(),
         created_at: ctx.now(),
         tlp: body.tlp,
+        origin: FeedOrigin::Api,
     };
     let key = feed.id.to_string();
     let mut ev = AuditEvent::object("feed", &key).after(&feed);
@@ -603,31 +868,52 @@ async fn decide_feed(
     if cur.value.publication != PublicationState::PendingApproval {
         return Err(ApiError::new(ErrorCode::ApprovalNotPending));
     }
-    let decided = decide_two_person(&ctx, request, &body)?;
+    let decided = match request.approval_id {
+        Some(aid) => match decide_platform(&ctx, aid, &body).await? {
+            // Approved and executed through the approvals.
+            None => return detail(&ctx, load_feed(&ctx, id).await?, StatusCode::OK).await,
+            Some(rejected) => decided_of(request, &rejected, TwoPersonVerdict::Reject),
+        },
+        None => decide_two_person(&ctx, request, &body)?,
+    };
+    let v = apply_feed_decision(&ctx, cur, decided, body.verdict, None).await?;
+    detail(&ctx, v, StatusCode::OK).await
+}
+
+/// Records a decided external-feed request and, approved, publishes the feed.
+async fn apply_feed_decision(
+    ctx: &Ctx,
+    cur: Versioned<Feed>,
+    decided: TwoPerson,
+    verdict: TwoPersonVerdict,
+    approval: Option<crate::ids::ApprovalId>,
+) -> Result<Versioned<Feed>, ApiError> {
+    let key = cur.value.id.to_string();
     let mut next = cur.value.clone();
-    next.publication = match body.verdict {
+    next.publication = match verdict {
         TwoPersonVerdict::Approve => PublicationState::Active,
         TwoPersonVerdict::Reject => PublicationState::Rejected,
     };
     next.approval = Some(decided);
-    ctx.audit_write(
-        AuditEvent::object("feed", &key)
-            .before(&cur.value)
-            .after(&next)
-            .action(match body.verdict {
-                TwoPersonVerdict::Approve => "sharing.feed.approve_external",
-                TwoPersonVerdict::Reject => "sharing.feed.reject_external",
-            }),
-    )
-    .await?;
-    let v = feeds(&ctx)?.update(&key, cur.revision, next).await?;
-    if body.verdict == TwoPersonVerdict::Approve {
-        engine(&ctx)?
+    let mut ev = AuditEvent::object("feed", &key)
+        .before(&cur.value)
+        .after(&next)
+        .action(match verdict {
+            TwoPersonVerdict::Approve => "sharing.feed.approve_external",
+            TwoPersonVerdict::Reject => "sharing.feed.reject_external",
+        });
+    if let Some(a) = approval {
+        ev = ev.approval(a);
+    }
+    ctx.audit_write(ev).await?;
+    let v = feeds(ctx)?.update(&key, cur.revision, next).await?;
+    if verdict == TwoPersonVerdict::Approve {
+        engine(ctx)?
             .enable_external(&v.value)
             .await
             .map_err(port_down)?;
     }
-    detail(&ctx, v, StatusCode::OK).await
+    Ok(v)
 }
 
 async fn list_entries(
@@ -635,7 +921,21 @@ async fn list_entries(
     ApiPath(id): ApiPath<FeedId>,
     ListReq(req): ListReq,
 ) -> Result<Response, ApiError> {
-    load_feed(&ctx, id).await?;
+    let feed = load_feed(&ctx, id).await?.value;
+    if feed.origin == FeedOrigin::Pipeline
+        && let Some(pipe) = pipeline(&ctx)
+    {
+        let source: Arc<dyn crate::list::export::ListSource<PublishedEntry>> = Arc::new(
+            move |q: crate::list::ListQuery| -> rsh_base::BoxFuture<
+                'static,
+                Result<crate::list::PageOut<PublishedEntry>, ApiError>,
+            > {
+                let pipe = pipe.clone();
+                Box::pin(async move { pipe.entries(id, &q).await.map_err(port_down) })
+            },
+        );
+        return ctx.list(req, source).await;
+    }
     let eng = engine(&ctx)?;
     let source: Arc<dyn crate::list::export::ListSource<PublishedEntry>> = Arc::new(
         move |q: crate::list::ListQuery| -> rsh_base::BoxFuture<
@@ -661,6 +961,7 @@ async fn add_entries(
         ));
     }
     let feed = load_feed(&ctx, id).await?.value;
+    not_pipeline(&feed)?;
     match feed.effective_publication(ctx.now()) {
         PublicationState::Active | PublicationState::PendingApproval => {}
         PublicationState::Rejected | PublicationState::Expired => {
@@ -800,7 +1101,7 @@ async fn create_disclosure(
     ApiJson(body): ApiJson<NewDisclosure>,
 ) -> Result<Response, ApiError> {
     let request = validate_disclosure(&body)?;
-    let approval = request_two_person(&ctx, &body.reason)?;
+    let mut approval = request_two_person(&ctx, &body.reason)?;
     authorise_internals(&ctx, body.include_internals).await?;
     let filter = if body.include_internals {
         None
@@ -829,6 +1130,14 @@ async fn create_disclosure(
         .build(&content, filter.as_ref(), &ctx.principal().id, now)
         .await
         .map_err(port_down)?;
+    file_approval(
+        &ctx,
+        ApprovalKind::Disclosure,
+        &id.to_string(),
+        json!({"name": built.title, "recipient": body.recipient.trim()}),
+        &mut approval,
+    )
+    .await?;
     let d = Disclosure {
         id,
         recipient: body.recipient.trim().to_owned(),
@@ -891,26 +1200,52 @@ async fn decide_disclosure(
     if cur.value.state != DisclosureState::PendingApproval {
         return Err(ApiError::new(ErrorCode::ApprovalNotPending));
     }
-    let decided = decide_two_person(&ctx, &cur.value.approval, &body)?;
+    let decided = match cur.value.approval.approval_id {
+        Some(aid) => match decide_platform(&ctx, aid, &body).await? {
+            None => {
+                let view = DisclosureView::of(load_disclosure(&ctx, id).await?, ctx.now());
+                return Ok(tagged(StatusCode::OK, &view.etag.clone(), &view));
+            }
+            Some(rejected) => {
+                decided_of(&cur.value.approval, &rejected, TwoPersonVerdict::Reject)
+            }
+        },
+        None => decide_two_person(&ctx, &cur.value.approval, &body)?,
+    };
+    let v = apply_disclosure_decision(&ctx, cur, decided, body.verdict, None).await?;
+    let view = DisclosureView::of(v, ctx.now());
+    Ok(tagged(StatusCode::OK, &view.etag.clone(), &view))
+}
+
+/// Records a decided disclosure request and, approved, hands the package to the channel.
+async fn apply_disclosure_decision(
+    ctx: &Ctx,
+    cur: Versioned<Disclosure>,
+    decided: TwoPerson,
+    verdict: TwoPersonVerdict,
+    approval: Option<crate::ids::ApprovalId>,
+) -> Result<Versioned<Disclosure>, ApiError> {
+    let key = cur.value.id.to_string();
     let mut next = cur.value.clone();
     next.approval = decided;
-    next.state = match body.verdict {
+    next.state = match verdict {
         TwoPersonVerdict::Approve => DisclosureState::Approved,
         TwoPersonVerdict::Reject => DisclosureState::Rejected,
     };
-    ctx.audit(
-        AuditEvent::object("disclosure", &key)
-            .before(&cur.value)
-            .after(&next)
-            .action(match body.verdict {
-                TwoPersonVerdict::Approve => "sharing.disclosure.approve",
-                TwoPersonVerdict::Reject => "sharing.disclosure.reject",
-            }),
-    )
-    .await?;
-    let repo = disclosures(&ctx)?;
+    let mut ev = AuditEvent::object("disclosure", &key)
+        .before(&cur.value)
+        .after(&next)
+        .action(match verdict {
+            TwoPersonVerdict::Approve => "sharing.disclosure.approve",
+            TwoPersonVerdict::Reject => "sharing.disclosure.reject",
+        });
+    if let Some(a) = approval {
+        ev = ev.approval(a);
+    }
+    ctx.audit(ev).await?;
+    let repo = disclosures(ctx)?;
     let mut v = repo.update(&key, cur.revision, next).await?;
-    if body.verdict == TwoPersonVerdict::Approve {
+    if verdict == TwoPersonVerdict::Approve {
         let outcome = ctx.port::<dyn DisclosureChannel>()?.deliver(&v.value).await;
         let mut delivered = v.value.clone();
         match outcome {
@@ -934,6 +1269,5 @@ async fn decide_disclosure(
         .await?;
         v = repo.update(&key, v.revision, delivered).await?;
     }
-    let view = DisclosureView::of(v, ctx.now());
-    Ok(tagged(StatusCode::OK, &view.etag.clone(), &view))
+    Ok(v)
 }

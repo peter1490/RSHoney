@@ -143,7 +143,7 @@ async fn rendering_is_a_queued_job() {
     let doc: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(doc["subject"], "CVE-2026-1234");
 
-    // The in-memory renderer does not produce PDF: the job fails and says why.
+    // A PDF is rendered too.
     let r = h
         .post(
             "/api/v1/reports",
@@ -160,8 +160,10 @@ async fn rendering_is_a_queued_job() {
         )
         .await;
     c.check("getReport", &r);
-    assert_eq!(r.json["status"]["state"], "failed");
-    assert!(r.json["status"]["detail"].as_str().unwrap().contains("PDF"));
+    assert_eq!(r.json["status"]["state"], "ready");
+    assert_eq!(r.json["status"]["output"]["media_type"], "application/pdf");
+    let pdf = w.renderer.output(r.json["job"].as_str().unwrap()).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
 }
 
 #[tokio::test]

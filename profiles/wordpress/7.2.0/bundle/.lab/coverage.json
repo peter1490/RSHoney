@@ -1,0 +1,135 @@
+{
+  "probes": 242,
+  "requests": 243,
+  "methods": {
+    "GET": 204,
+    "HEAD": 4,
+    "OPTIONS": 1,
+    "POST": 34
+  },
+  "distinct_paths": 193,
+  "status_classes": {
+    "2xx": 134,
+    "3xx": 32,
+    "4xx": 76,
+    "5xx": 1
+  },
+  "request_anomalies": {},
+  "response_framing": {
+    "chunked": 100,
+    "contentlength": 139,
+    "nobody": 4
+  },
+  "connection_outcomes": {
+    "fin by server": 242
+  },
+  "stateful_flows": 14,
+  "families": [
+    {
+      "family": "absolute-uri",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "bad-framing",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "duplicate-header",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "invalid-method",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "invalid-version",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "missing-host",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "oversized-header",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "pipelining",
+      "probes": [
+        "wordpress/http-keepalive-two"
+      ],
+      "compiled": 1
+    },
+    {
+      "family": "slow-or-partial",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "unknown-header-family",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "unknown-method-family",
+      "probes": [],
+      "compiled": 0
+    },
+    {
+      "family": "unknown-path-family",
+      "probes": [
+        "wordpress/category-rand",
+        "wordpress/http-404",
+        "wordpress/plugin-absent-all-in-one-wp-migration",
+        "wordpress/plugin-absent-duplicator",
+        "wordpress/plugin-absent-elementor",
+        "wordpress/plugin-absent-jetpack",
+        "wordpress/plugin-absent-litespeed-cache",
+        "wordpress/plugin-absent-really-simple-ssl",
+        "wordpress/plugin-absent-revslider",
+        "wordpress/plugin-absent-updraftplus",
+        "wordpress/plugin-absent-woocommerce",
+        "wordpress/plugin-absent-wp-file-manager",
+        "wordpress/plugin-absent-wp-super-cache",
+        "wordpress/plugin-absent-wpforms-lite",
+        "wordpress/plugin-rand-dir",
+        "wordpress/plugin-rand-php",
+        "wordpress/plugin-rand-readme",
+        "wordpress/rest-rand-endpoint",
+        "wordpress/rest-rand-route",
+        "wordpress/wp-404-dir",
+        "wordpress/wp-404-head",
+        "wordpress/wp-404-php",
+        "wordpress/wp-404-png",
+        "wordpress/wp-theme-rand"
+      ],
+      "compiled": 1
+    }
+  ],
+  "tiers": {
+    "exact": 12,
+    "parametric": 1,
+    "skipped": 229
+  },
+  "exact_share": 0.9230769230769231,
+  "generalised_share": 0.07692307692307693,
+  "missing": [
+    "absolute-uri",
+    "bad-framing",
+    "duplicate-header",
+    "invalid-method",
+    "invalid-version",
+    "missing-host",
+    "oversized-header",
+    "slow-or-partial",
+    "unknown-header-family",
+    "unknown-method-family"
+  ]
+}

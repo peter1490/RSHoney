@@ -2,7 +2,9 @@
 //!
 //! - HTTPS through rustls (ring provider) with the platform verifier, plus optional extra roots.
 //!   `http://` is refused before anything is sent, except to a loopback address.
-//! - No redirects (a 3xx is an error), no proxy, explicit timeouts, capped response sizes.
+//! - No redirects (a 3xx is an error), explicit timeouts, capped response sizes.
+//! - No proxy unless one is configured ([`ProxyConfig`]); the usual `HTTPS_PROXY` variables are
+//!   ignored, and a loopback API is never reached through a proxy.
 //! - The bearer key is sent as a sensitive header value and appears in no error.
 //! - Problem documents become [`ClientError::Api`] with the API's code.
 //! - Reads (`GET`) are retried at most `read_retries` times on 429, 502, 503, 504 and connection
@@ -19,7 +21,7 @@ use reqwest::Url;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::contract::{Operation, ParamIn};
-use crate::credentials::ApiKey;
+use crate::credentials::{ApiKey, ProxyCredentials};
 use crate::output::sanitize::{sanitize, sanitize_clip};
 use crate::problem::Problem;
 
@@ -45,6 +47,78 @@ pub struct ClientConfig {
     pub max_retry_wait: Duration,
     /// PEM file of extra trusted roots.
     pub ca_file: Option<std::path::PathBuf>,
+    /// HTTP(S) proxy (`None`: direct connections).
+    pub proxy: Option<ProxyConfig>,
+}
+
+/// An HTTP(S) proxy for the API requests.
+#[derive(Clone, Debug)]
+pub struct ProxyConfig {
+    /// `http://host:port` or `https://host:port` (checked by [`check_proxy_url`]).
+    pub url: Url,
+    /// Hosts reached directly (`NO_PROXY` syntax: names, `.domain`, addresses, CIDR blocks).
+    pub no_proxy: Vec<String>,
+    /// Credentials sent to the proxy.
+    pub credentials: Option<ProxyCredentials>,
+}
+
+/// Checks a proxy URL: `http` or `https`, a host, no credentials (they come from
+/// `RSH_PROXY_CREDENTIALS[_FILE]`), no path, query or fragment.
+pub fn check_proxy_url(raw: &str) -> Result<Url, String> {
+    let shown = sanitize_clip(raw, 200);
+    let u = Url::parse(raw.trim()).map_err(|e| format!("invalid proxy URL `{shown}`: {e}"))?;
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(
+            "the proxy URL must not carry credentials; set RSH_PROXY_CREDENTIALS_FILE".to_owned(),
+        );
+    }
+    if !matches!(u.scheme(), "http" | "https") {
+        return Err(format!(
+            "unsupported proxy scheme `{}`; use http:// or https://",
+            sanitize_clip(u.scheme(), 20)
+        ));
+    }
+    if u.host_str().is_none_or(str::is_empty) {
+        return Err(format!("the proxy URL `{shown}` has no host"));
+    }
+    if u.query().is_some() || u.fragment().is_some() || !matches!(u.path(), "" | "/") {
+        return Err("a proxy URL is a scheme, a host and a port only".to_owned());
+    }
+    Ok(u)
+}
+
+/// Checks a `NO_PROXY` list (comma-separated): at most 256 entries of host-name characters.
+pub fn parse_no_proxy(raw: &str) -> Result<Vec<String>, String> {
+    let list: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let ok = |h: &String| {
+        h.len() <= 255
+            && h.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'.' | b'-' | b'_' | b':' | b'/' | b'*' | b'[' | b']')
+            })
+    };
+    if list.len() > 256 || !list.iter().all(ok) {
+        return Err(
+            "RSH_NO_PROXY: at most 256 comma-separated host names, domains, addresses or CIDR              blocks"
+                .to_owned(),
+        );
+    }
+    Ok(list)
+}
+
+/// Whether a base URL designates this host (`localhost` or a loopback address).
+fn is_loopback(u: &Url) -> bool {
+    match u.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
 }
 
 impl Default for ClientConfig {
@@ -58,6 +132,7 @@ impl Default for ClientConfig {
             read_retries: 2,
             max_retry_wait: Duration::from_secs(60),
             ca_file: None,
+            proxy: None,
         }
     }
 }
@@ -347,7 +422,6 @@ impl Client {
             let mut b = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
-                .no_proxy()
                 .referer(false)
                 .connect_timeout(cfg.connect_timeout)
                 .read_timeout(cfg.timeout)
@@ -359,6 +433,27 @@ impl Client {
             if base.scheme() == "https" {
                 b = b.https_only(true);
             }
+            b = match cfg.proxy.as_ref().filter(|_| !is_loopback(&base)) {
+                Some(p) => {
+                    let mut proxy = reqwest::Proxy::all(p.url.as_str()).map_err(|e| {
+                        ClientError::Usage(format!(
+                            "invalid proxy: {}",
+                            sanitize_clip(&e.without_url().to_string(), 200)
+                        ))
+                    })?;
+                    if !p.no_proxy.is_empty() {
+                        proxy =
+                            proxy.no_proxy(reqwest::NoProxy::from_string(&p.no_proxy.join(",")));
+                    }
+                    if let Some(c) = &p.credentials {
+                        let (user, password) = c.parts();
+                        proxy = proxy.basic_auth(user, password);
+                    }
+                    // An explicit proxy also turns the environment's proxy variables off.
+                    b.proxy(proxy)
+                }
+                None => b.no_proxy(),
+            };
             if base
                 .host_str()
                 .is_some_and(|h| h.eq_ignore_ascii_case("localhost"))

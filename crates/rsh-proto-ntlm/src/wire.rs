@@ -82,10 +82,15 @@ pub struct NtlmString {
 impl NtlmString {
     /// Decodes `raw` as UTF-16LE when `unicode`, otherwise as OEM (Latin-1 mapping).
     pub fn decode(raw: &[u8], unicode: bool) -> Self {
+        Self::decode_with(raw, unicode, &OemCodePage::default())
+    }
+
+    /// Decodes `raw` as UTF-16LE when `unicode`, otherwise with the OEM code page `cp`.
+    pub fn decode_with(raw: &[u8], unicode: bool, cp: &OemCodePage) -> Self {
         let text = if unicode {
             utf16le_lossy(raw)
         } else {
-            oem_lossy(raw)
+            cp.decode(raw)
         };
         Self {
             raw: raw.to_vec(),
@@ -131,6 +136,107 @@ pub fn to_oem(s: &str) -> Vec<u8> {
     s.chars()
         .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
         .collect()
+}
+
+/// The OEM character set of the strings an NTLM peer sends or receives without
+/// `NEGOTIATE_UNICODE`. Bytes below 0x80 are ASCII in every variant; the variants differ in
+/// bytes 0x80–0xFF.
+///
+/// No code page table is built in: a product's table is persona data, given as the 128
+/// characters that bytes 0x80–0xFF stand for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OemCodePage {
+    /// Decode bytes 0x80–0xFF as U+0080–U+00FF, encode anything outside ASCII as `?`. The
+    /// historical behaviour of this crate.
+    #[default]
+    AsciiLatin1,
+    /// ISO 8859-1 in both directions; characters above U+00FF are encoded as `?`.
+    Latin1,
+    /// A single-byte code page.
+    Table {
+        /// Free-form name for reports (`cp850`...).
+        name: String,
+        /// Exactly 128 characters: the character of byte 0x80, then 0x81, ... 0xFF. U+FFFD
+        /// marks a byte with no character.
+        high: String,
+        /// The byte written for a character the table cannot encode (ASCII; default `?`).
+        #[serde(default = "question_mark")]
+        replacement: u8,
+    },
+}
+
+fn question_mark() -> u8 {
+    b'?'
+}
+
+impl OemCodePage {
+    /// Checks a table code page for the right size and an ASCII replacement byte.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Self::Table {
+            high, replacement, ..
+        } = self
+        {
+            let n = high.chars().count();
+            if n != 128 {
+                return Err(format!(
+                    "oem_code_page.high must hold 128 characters, has {n}"
+                ));
+            }
+            if !replacement.is_ascii() {
+                return Err("oem_code_page.replacement must be an ASCII byte".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes OEM bytes. Bytes the code page leaves undefined become U+FFFD.
+    pub fn decode(&self, raw: &[u8]) -> String {
+        match self {
+            Self::AsciiLatin1 | Self::Latin1 => oem_lossy(raw),
+            Self::Table { high, .. } => raw
+                .iter()
+                .map(|&b| {
+                    if b < 0x80 {
+                        char::from(b)
+                    } else {
+                        high.chars()
+                            .nth(usize::from(b - 0x80))
+                            .unwrap_or(char::REPLACEMENT_CHARACTER)
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// Encodes text as OEM bytes; characters outside the code page become the replacement.
+    pub fn encode(&self, s: &str) -> Vec<u8> {
+        match self {
+            Self::AsciiLatin1 => to_oem(s),
+            Self::Latin1 => s
+                .chars()
+                .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
+                .collect(),
+            Self::Table {
+                high, replacement, ..
+            } => s
+                .chars()
+                .map(|c| {
+                    if c.is_ascii() {
+                        return c as u8;
+                    }
+                    if c == char::REPLACEMENT_CHARACTER {
+                        return *replacement;
+                    }
+                    high.chars()
+                        .position(|h| h == c)
+                        .and_then(|i| u8::try_from(i).ok())
+                        .and_then(|i| i.checked_add(0x80))
+                        .unwrap_or(*replacement)
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Lower-case hexadecimal.

@@ -19,7 +19,8 @@ elsewhere can be handed in with `FakeNetHandle::serve_tcp`.
 | Piece | Behaviour |
 |---|---|
 | DNS sinkhole (UDP and TCP) | Own bounded parser; never recurses. A/AAAA → sink addresses (one fixed address, or a per-name address from a pool so that raw TCP to that address reveals the name). Plausible MX/NS/SOA/TXT/PTR from templates. NXDOMAIN lists, per-name overrides. FORMERR/NOTIMP/BADVERS/REFUSED (non-IN class, AXFR/IXFR); NODATA carries the SOA; UDP size limit honoured (512 or EDNS) with TC. Every query recorded. |
-| Catch-all TCP | Sniffs the first bytes (bounded size and time), then dispatches: **HTTP** (persona rules, full request recording, bodies stored, CONNECT tunnels re-dispatched), **TLS** (on-the-fly leaf per SNI or IP from a generated or supplied sink CA, ClientHello captured raw, then sniff again inside), **SMTP** sink (accepts, stores, never relays; AUTH PLAIN/LOGIN/CRAM-MD5 captured; STARTTLS), **generic recorder** for IRC, SSH and anything else, with an optional banner. Server-first ports (SMTP, FTP banner…) are set per port. |
+| Catch-all TCP | Sniffs the first bytes (bounded size and time), then dispatches: **HTTP** (HTTP/1.x byte for byte and **HTTP/2** with prior knowledge or `h2` in TLS ALPN; persona rules, full request recording, bodies stored, CONNECT tunnels re-dispatched; **DNS over HTTPS** on `http.doh.paths`), **TLS** (on-the-fly leaf per SNI or IP from a generated or supplied sink CA, ClientHello captured raw, then sniff again inside), **SMTP** sink (accepts, stores, never relays; AUTH PLAIN/LOGIN/CRAM-MD5 captured; STARTTLS), **line profiles** (IRC and similar answered from configuration: greeting, rules on the first token, templates, captured variables and credentials), **DNS over TCP / DNS over TLS** on ports marked `dns`, **generic recorder** for SSH and anything else, with an optional banner. Server-first ports (SMTP, FTP banner…) are set per port. |
+| Twin gateways | `listen.gateway`: PROXY protocol v1/v2 listeners for streams relayed by rsh-twin's Docker gateway (twin address, original destination, twin id in the unique-id TLV, peers restricted to `trusted_peers`). Catch-all listeners can also recover the original destination themselves: `original_destination: netfilter` (`SO_ORIGINAL_DST`) or `tproxy` (Linux). |
 | UDP catch-all | Records every datagram; never answers. |
 | NTP | Answers mode-3 client requests (v1–v4) from a persona; mode 6/7 (monlist-style) is flagged as a reflection probe and never answered; replies are never larger than requests. |
 | Fetch proxy | Downloads a URL a twin asked for (via the HTTP sink, or called directly), stores the body by SHA-256 and serves it back as if from the origin. |
@@ -44,13 +45,20 @@ impl FakeNetHandle {
     fn set_fetch_policy(&self, p: FetchPolicy) -> Result<(), ConfigError>; // live
     fn name_for_address(&self, ip: IpAddr) -> Option<String>;              // per-name sink
     async fn serve_tcp(&self, io: BoxedIo, client: SocketAddr, destination: SocketAddr);
+    async fn serve_tcp_via(&self, io: BoxedIo, client: SocketAddr, destination: SocketAddr,
+                           gateway: &str);                // attributed through the gateway tag
     async fn shutdown(self) -> ShutdownReport;            // graceful; Drop stops listeners
 }
 
 // Plug-in points (all object-safe, Send + Sync)
 trait FakeNetObserver { fn on_event(&self, e: FakeNetEvent); }      // Memory/Channel/Null
 trait ArtifactSink   { fn store(&self, a: Artifact) -> BoxFuture<'_, Result<(), ArtifactError>>; }
-trait SessionDirectory { fn lookup(&self, client: IpAddr) -> Option<SessionTag>; } // StaticSessions
+trait SessionDirectory { fn lookup(&self, client: IpAddr) -> Option<SessionTag>;
+    fn lookup_via(&self, client: IpAddr, gateway: Option<&str>) -> Option<SessionTag>; } // default: lookup
+StaticSessions::register_gateway(&self, gateway: &str, tag: SessionTag);   // twin id → session
+StaticSessions::unregister_gateway(&self, gateway: &str) -> Option<SessionTag>;
+proxy::{parse(&[u8], max) -> ProxyParse, encode_v2(src, dst, tlvs) -> Option<Vec<u8>>,
+        read_header(io, max, timeout).await -> Result<(ProxyHeader, Vec<u8>), ProxyReadError>};
 trait Resolver { fn resolve<'a>(&'a self, host: &'a str) -> BoxFuture<'a, io::Result<Vec<IpAddr>>>; }
 trait Dialer   { fn dial<'a>(&'a self, target: SocketAddr, bind: Option<IpAddr>, t: Duration)
                      -> BoxFuture<'a, io::Result<BoxedIo>>; }   // must dial exactly `target`
@@ -81,14 +89,16 @@ See `tests/fixtures/illustrative-fakenet.yaml` for a complete example (illustrat
 captured). Every attacker-visible text, code, ordering and timing below is configuration.
 The defaults are bland RFC-generic placeholders, not a product profile.
 
-- `listen`: `dns_udp`, `dns_tcp`, `ntp` (socket addresses); `tcp`, `udp` (address and port ranges like `"1-1024"`).
+- `listen`: `dns_udp`, `dns_tcp`, `ntp` (socket addresses); `tcp`, `udp` (address and port ranges like `"1-1024"`, plus `original_destination`: `local` (default), `netfilter` or `tproxy`, TCP and Linux only); `gateway` (`address`, `trusted_peers` (CIDRs, required), `header_timeout_ms`, `max_header_bytes`). A gateway connection from an untrusted peer, with a PROXY `LOCAL` command, a non-TCP transport or no addresses is closed.
+- `tcp.rules[].lines` / `tcp.default_behaviour.lines` (`LineProfile`): `label`, `greeting`, `greet_after_first_line`, `rules` (`command` or `*`, `contains`, `reply`, `capture: [{var, arg}]`, `credential: {mechanism, user_arg | user_var, secret_arg}`, `close`), `default_reply`, `line_ending`, `vars`, `max_line_bytes`, `max_lines`, `max_reply_bytes`. Templates: `{1}`…`{9}`, `{cmd}`, `{rest}`, `{trailing}`, `{var}`; client values lose CR, LF and NUL.
+- `tcp.rules[].dns: true`: DNS over TCP on that port, DNS over TLS when the client opens with TLS and the sink CA is enabled (typical: 53 for redirected TCP DNS, 853).
 - `dns`: `ttl`, `negative_ttl`, `sink` (`{mode: fixed, v4, v6}` or `{mode: per_name, v4_pool, v6_pool, max_names}`), `nxdomain` (name patterns, `*.x` = x and subdomains), `overrides` (per-name v4/v6/txt/nxdomain), `templates` (mx, ns, soa, ptr), `txt`, `authoritative`, `recursion_available`, `edns_udp_payload`, `any_returns_addresses`, `refuse_rcode`.
 - `tcp`: `sniff_timeout_ms`, `sniff_max_bytes`, `rules` (per-port `idle` service, `server_first`, `banner`, `label`), `default_behaviour`.
-- `http`: `server_header`, `send_date`, `common_headers`, `rules` (methods, hosts, path prefixes and suffixes → response, `fetch`), `default_response`, `default_fetch`, error statuses, CONNECT reply, header, body and request limits.
+- `http`: `server_header`, `send_date`, `common_headers`, `rules` (methods, hosts, path prefixes and suffixes → response, `fetch`), `default_response`, `default_fetch`, error statuses, CONNECT reply, header, body and request limits; `h2` (`enabled`, `max_concurrent_streams`, `initial_window_size`, `max_frame_size`, `max_header_list_size`, `handshake_timeout_ms`); `doh` (`paths` (`["/dns-query"]`), response `headers`, `max_message_bytes`). Add `h2` to `tls.alpn` for HTTP/2 over TLS.
 - `smtp`: `hostname`, `ehlo_lines`, `replies` (every reply text, with `{hostname}`/`{id}`), `accept_auth`, `starttls`, line, message, recipient and command limits.
 - `tls`: `enabled`, `ca` (`{mode: generate, ...}` or `{mode: pem, cert_pem, key_pem}`), `key_algorithm`, leaf validity and backdating, `default_name`, `alpn`, `tls12`, `tls13`, cache sizes, `handshake_timeout_ms`.
 - `ntp`: leap, stratum, reference id, precision, poll, root delay and dispersion, reference age.
-- `fetch` (`FetchPolicy`): `enabled` (false), `decoys` and `sessions` (`none` by default, `all` or `{only: [...]}`), `schemes` (http and https only), `ports` ([80, 443]), `deny_hosts`, `deny_cidrs`, `allow_query` (false), `verify_tls` (true), `max_bytes`, `max_header_bytes`, `max_redirects`, `timeout_ms`, `connect_timeout_ms`, `rate_per_minute` and `burst` (global token bucket), `max_fetches_per_session`, `max_bytes_per_session`, `max_tracked_sessions`, `egress` (bind addresses, User-Agent, Accept, Accept-Language).
+- `fetch` (`FetchPolicy`): `enabled` (false), `decoys` and `sessions` (`none` by default, `all` or `{only: [...]}`), `schemes` (http and https only), `ports` ([80, 443]), `deny_hosts`, `deny_cidrs`, `allow_query` (false), `verify_tls` (true), `max_bytes`, `max_header_bytes`, `max_redirects`, `timeout_ms`, `connect_timeout_ms`, `rate_per_minute` and `burst` (global token bucket), `max_fetches_per_session`, `max_bytes_per_session`, `max_tracked_sessions`, `egress` (bind addresses, User-Agent, Accept, Accept-Language), `cache` (`max_entries` (256; 0 disables), `max_bytes`, `max_object_bytes`, `max_age_ms`; 2xx only; a hit takes no rate token but counts against the session quota; replacing the policy empties it; `fetch` events carry `cached: true`).
 - `limits`: connections, idle and total time, record bytes, preview bytes, listeners, shutdown grace, ClientHello bytes, DNS-over-TCP queries, UDP datagram size, dispatch depth, `max_udp_events_per_sec`.
 
 ### Fetch hard rules (not configurable)
@@ -127,15 +137,30 @@ etag, cache-control).
 
 ## Known gaps
 
-- No transparent-proxy original-destination lookup (SO_ORIGINAL_DST/TPROXY): the caller
-  passes the destination to `serve_tcp`, or per-name sink addressing recovers it.
-- No HTTP/2 or QUIC on the sink side. `tls.alpn` is empty by default, so clients fall back to
-  HTTP/1.1; configuring `h2` would only get the stream recorded. No dedicated DNS-over-TLS
-  or DNS-over-HTTPS service (DoH over HTTP/1.1 reaches the HTTP sink and is recorded).
-- IRC and other line protocols are recorded, not answered.
-- No fetch response cache (two twins fetching the same URL make two requests).
+- Nothing added this round has run: PROXY protocol, gateway listeners, `netfilter`/`tproxy`
+  modes, DoT/DoH, HTTP/2, line profiles and the fetch cache are compiled only (macOS); the
+  Linux-only code (`transparent.rs`, socket2) was not even compiled for Linux, because
+  `ring`'s C build needs an aarch64-linux sysroot this machine lacks. No tests were written.
+- No QUIC / HTTP/3. HTTP/2 streams are answered one at a time per connection (others wait in
+  the stream limit); `h2c` upgrade (`Upgrade: h2c`) is not supported, only prior knowledge
+  and ALPN. HTTP/2 request heads are reconstructed from decoded headers (HPACK order and
+  pseudo-header order are only in the raw stream the caller records).
+- The gateway listener trusts PROXY addresses from `trusted_peers`; a twin that reaches the
+  gateway relay port directly can claim any destination (it still lands in the sink) and is
+  attributed by the gateway's unique-id, not by the claimed source.
+- Line profiles are a template engine, not an IRC server: no channel state, no numeric
+  replies beyond what the profile lists. No captured IRC profile ships (rule R1).
 - The fetch proxy counts refused attempts that got past the URL checks against the
   session's rate and quota (deliberate: probing is not free).
+- Per-decoy fetch policies (`set_decoy_policy`, `set_decoy_policies`) are selected by the
+  fetch's session tag; a fetch whose session names no decoy with a policy runs under the
+  strictest policy, the meet of the node policy and every decoy policy (with two or more
+  different decoy policies their selectors meet in nothing, so it is refused). The node
+  policy's rate and burst stay a node-wide ceiling shared by every policy, while each decoy
+  policy also has its own bucket; quotas stay per session. The response cache is keyed by
+  policy scope, so a change to any policy clears it. Untested.
+- The gateway listener carries relayed TCP streams only: a PROXY header naming UDP is refused,
+  so twins' non-DNS UDP cannot reach the UDP sinks through it (see rsh-twin).
 - Key generation and TLS handshake randomness come from `ring`, not `Env`; socket timeouts
   use tokio time.
 - `rustls::crypto::ring::default_provider` is deprecated in rustls 0.23.48+. Ring was kept to

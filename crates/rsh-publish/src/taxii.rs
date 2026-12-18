@@ -1,7 +1,9 @@
 //! TAXII 2.1, server side, as pure request → response functions.
 //!
-//! An HTTP crate mounts [`handle`] behind its own listener, TLS and authentication; this module
-//! never binds a socket. Supported endpoints (read-only):
+//! An HTTP crate mounts [`handle`] (read-only, anonymous: the HTTP layer authenticates) or
+//! [`handle_request`] (reads and writes, with authentication and per-collection permissions
+//! through a [`TaxiiAuth`] hook) behind its own listener and TLS; this module never binds a
+//! socket. Supported endpoints:
 //!
 //! | Path | Resource |
 //! |---|---|
@@ -12,14 +14,24 @@
 //! | `/{root}/collections/{id}/objects/` | Objects envelope (`added_after`, `limit`, `next`, `match[id]`, `match[type]`, `match[version]`) |
 //! | `/{root}/collections/{id}/objects/{object-id}/` | One object's versions |
 //! | `/{root}/collections/{id}/manifest/` | Manifest |
+//! | `POST /{root}/collections/{id}/objects/` | Add objects (envelope), [`handle_request`] only; answers `202` with a status resource |
+//! | `/{root}/status/{status-id}/` | Status of an earlier POST, for the principal that made it |
 //!
 //! Pagination is keyset-based: `next` names the position after the last object returned, so
 //! pages stay consistent while objects are added.
+//!
+//! Writes are processed synchronously: the status is `complete` when the `202` is sent. Every
+//! posted object is validated (`type`, `id` = `type--uuid`, `spec_version` 2.1 when present,
+//! RFC 3339 `created` / `modified`, size); invalid ones are reported as failures with a
+//! reason, valid ones are stored (an id and version already stored is a success, not a
+//! duplicate). Request, object, collection and status sizes are bounded by
+//! [`TaxiiWriteConfig`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::timestamp::Timestamp;
@@ -170,12 +182,45 @@ pub trait TaxiiStore: Send + Sync {
     /// Objects of a collection, sorted by (`date_added`, `id`, `version`). `None` if the
     /// collection has no store.
     fn objects(&self, root: &str, collection: &Uuid) -> Option<&[StoredObject]>;
+
+    /// A status resource of an API root (stores without writes have none).
+    fn status(&self, root: &str, id: &Uuid) -> Option<TaxiiStatus> {
+        let _ = (root, id);
+        None
+    }
+}
+
+/// Write access to collection contents, for [`handle_request`].
+pub trait TaxiiWriteStore: TaxiiStore {
+    /// Stores validated objects of one request in a collection, all with the same
+    /// `date_added`, keeping the collection sorted. For each object, in order: `Ok(true)` when
+    /// added, `Ok(false)` when that id and version were already stored, `Err(reason)` when it
+    /// was refused (for example the collection is full: at most `max_objects` objects).
+    fn add_objects(
+        &mut self,
+        root: &str,
+        collection: &Uuid,
+        objects: Vec<StoredObject>,
+        max_objects: usize,
+    ) -> Vec<Result<bool, String>>;
+
+    /// Records a status resource, keeping at most `max_statuses` per API root (oldest first
+    /// out).
+    fn put_status(&mut self, root: &str, status: TaxiiStatus, max_statuses: usize);
+
+    /// A number never returned before by this store (status identifiers derive from it).
+    fn next_sequence(&mut self) -> u64;
 }
 
 /// An in-memory store.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryStore {
     collections: BTreeMap<(String, Uuid), Vec<StoredObject>>,
+    /// (`id`, `version`) of every stored object, per collection.
+    index: BTreeMap<(String, Uuid), BTreeSet<(String, String)>>,
+    statuses: BTreeMap<(String, Uuid), TaxiiStatus>,
+    status_order: BTreeMap<String, VecDeque<Uuid>>,
+    sequence: u64,
 }
 
 impl MemoryStore {
@@ -199,49 +244,92 @@ impl MemoryStore {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let list = self
-            .collections
-            .entry((root.to_owned(), collection))
-            .or_default();
-        let mut added = 0usize;
-        for o in objects {
-            let Some(id) = o.get("id").and_then(Value::as_str).map(str::to_owned) else {
-                continue;
-            };
-            let stix_type = o
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let declared = o
-                .get("modified")
-                .or_else(|| o.get("created"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            // An object without `modified` or `created` (a cyber-observable) is immutable: the
-            // same id is the same object, whenever it is added again.
-            let duplicate = match &declared {
-                Some(v) => list.iter().any(|s| s.id == id && &s.version == v),
-                None => list.iter().any(|s| s.id == id),
-            };
-            if duplicate {
-                continue;
-            }
-            let version = declared.unwrap_or_else(|| date_added.to_rfc3339());
-            list.push(StoredObject {
-                date_added,
-                id,
-                stix_type,
-                version,
-                object: o,
-            });
-            added = added.saturating_add(1);
-        }
-        list.sort_by(|a, b| {
-            (a.date_added, &a.id, &a.version).cmp(&(b.date_added, &b.id, &b.version))
-        });
+        let stored: Vec<StoredObject> = objects
+            .into_iter()
+            .filter_map(|o| {
+                let id = o.get("id").and_then(Value::as_str)?.to_owned();
+                let stix_type = o
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let declared = declared_version(&o);
+                Some(StoredObject {
+                    date_added,
+                    id,
+                    stix_type,
+                    // Marked immutable (no declared version) by an empty version until stored.
+                    version: declared.unwrap_or_default(),
+                    object: o,
+                })
+            })
+            .collect();
+        let added = self
+            .insert(root, collection, stored, usize::MAX)
+            .into_iter()
+            .filter(|r| matches!(r, Ok(true)))
+            .count();
         Ok(added)
     }
+
+    fn insert(
+        &mut self,
+        root: &str,
+        collection: Uuid,
+        objects: Vec<StoredObject>,
+        max_objects: usize,
+    ) -> Vec<Result<bool, String>> {
+        let key = (root.to_owned(), collection);
+        let list = self.collections.entry(key.clone()).or_default();
+        let index = self.index.entry(key).or_default();
+        let mut out = Vec::with_capacity(objects.len());
+        let mut unsorted = false;
+        for mut o in objects {
+            // An object without `modified` or `created` (a cyber-observable) is immutable: the
+            // same id is the same object, whenever it is added again.
+            let duplicate = if o.version.is_empty() {
+                index
+                    .range((o.id.clone(), String::new())..)
+                    .next()
+                    .is_some_and(|(id, _)| *id == o.id)
+            } else {
+                index.contains(&(o.id.clone(), o.version.clone()))
+            };
+            if duplicate {
+                out.push(Ok(false));
+                continue;
+            }
+            if list.len() >= max_objects {
+                out.push(Err("the collection is full".to_owned()));
+                continue;
+            }
+            if o.version.is_empty() {
+                o.version = o.date_added.to_rfc3339();
+            }
+            if let Some(last) = list.last()
+                && (last.date_added, &last.id, &last.version) > (o.date_added, &o.id, &o.version)
+            {
+                unsorted = true;
+            }
+            index.insert((o.id.clone(), o.version.clone()));
+            list.push(o);
+            out.push(Ok(true));
+        }
+        if unsorted {
+            list.sort_by(|a, b| {
+                (a.date_added, &a.id, &a.version).cmp(&(b.date_added, &b.id, &b.version))
+            });
+        }
+        out
+    }
+}
+
+/// `modified`, else `created`, as declared by the object.
+fn declared_version(o: &Value) -> Option<String> {
+    o.get("modified")
+        .or_else(|| o.get("created"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 impl TaxiiStore for MemoryStore {
@@ -249,6 +337,43 @@ impl TaxiiStore for MemoryStore {
         self.collections
             .get(&(root.to_owned(), *collection))
             .map(Vec::as_slice)
+    }
+
+    fn status(&self, root: &str, id: &Uuid) -> Option<TaxiiStatus> {
+        self.statuses.get(&(root.to_owned(), *id)).cloned()
+    }
+}
+
+impl TaxiiWriteStore for MemoryStore {
+    fn add_objects(
+        &mut self,
+        root: &str,
+        collection: &Uuid,
+        objects: Vec<StoredObject>,
+        max_objects: usize,
+    ) -> Vec<Result<bool, String>> {
+        self.insert(root, *collection, objects, max_objects)
+    }
+
+    fn put_status(&mut self, root: &str, status: TaxiiStatus, max_statuses: usize) {
+        let order = self.status_order.entry(root.to_owned()).or_default();
+        let id = status.id;
+        if self
+            .statuses
+            .insert((root.to_owned(), id), status)
+            .is_none()
+        {
+            order.push_back(id);
+        }
+        while order.len() > max_statuses.max(1) {
+            let Some(old) = order.pop_front() else { break };
+            self.statuses.remove(&(root.to_owned(), old));
+        }
+    }
+
+    fn next_sequence(&mut self) -> u64 {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.sequence
     }
 }
 
@@ -440,12 +565,12 @@ fn date_headers(resp: &mut TaxiiResponse, items: &[&StoredObject]) {
     }
 }
 
-fn collection_json(c: &CollectionConfig) -> Value {
+fn collection_json(c: &CollectionConfig, (can_read, can_write): (bool, bool)) -> Value {
     let mut v = json!({
         "id": c.id.hyphenated().to_string(),
         "title": c.title,
-        "can_read": c.can_read,
-        "can_write": false,
+        "can_read": can_read,
+        "can_write": can_write,
         "media_types": [STIX_MEDIA_TYPE],
     });
     if let (Some(d), Some(m)) = (&c.description, v.as_object_mut()) {
@@ -471,14 +596,24 @@ pub fn handle(cfg: &TaxiiConfig, store: &dyn TaxiiStore, req: &TaxiiRequest<'_>)
     if req.path.len() > 2048 {
         return error(404, "Not found", "");
     }
-    let mut resp = route(cfg, store, req);
+    let access = |_: &str, c: &CollectionConfig| (c.can_read, false);
+    let mut resp = route(cfg, store, req, &access, None);
     if req.method == "HEAD" {
         resp.body.clear();
     }
     resp
 }
 
-fn route(cfg: &TaxiiConfig, store: &dyn TaxiiStore, req: &TaxiiRequest<'_>) -> TaxiiResponse {
+/// Effective (`can_read`, `can_write`) of a collection of an API root.
+type Access<'a> = dyn Fn(&str, &CollectionConfig) -> (bool, bool) + 'a;
+
+fn route(
+    cfg: &TaxiiConfig,
+    store: &dyn TaxiiStore,
+    req: &TaxiiRequest<'_>,
+    access: &Access<'_>,
+    principal: Option<&TaxiiPrincipal>,
+) -> TaxiiResponse {
     if req.path == cfg.discovery_path {
         let base = cfg
             .public_base_url
@@ -532,42 +667,69 @@ fn route(cfg: &TaxiiConfig, store: &dyn TaxiiStore, req: &TaxiiRequest<'_>) -> T
             respond(200, TAXII_MEDIA_TYPE, &v)
         }
         [_, "collections"] => {
-            let list: Vec<Value> = root.collections.iter().map(collection_json).collect();
+            let list: Vec<Value> = root
+                .collections
+                .iter()
+                .map(|c| collection_json(c, access(&root.name, c)))
+                .collect();
             respond(200, TAXII_MEDIA_TYPE, &json!({ "collections": list }))
         }
         [_, "collections", id] => match find_coll(id) {
-            Some(c) => respond(200, TAXII_MEDIA_TYPE, &collection_json(c)),
+            Some(c) => respond(
+                200,
+                TAXII_MEDIA_TYPE,
+                &collection_json(c, access(&root.name, c)),
+            ),
             None => error(404, "Not found", "unknown collection"),
         },
         [_, "collections", id, what @ ("objects" | "manifest")] => {
-            objects_or_manifest(cfg, store, req, &root.name, find_coll(id), what, None)
+            let coll = find_coll(id);
+            let readable = coll.is_some_and(|c| access(&root.name, c).0);
+            objects_or_manifest(cfg, store, req, &root.name, coll, readable, what, None)
         }
-        [_, "collections", id, "objects", object_id] => objects_or_manifest(
-            cfg,
-            store,
-            req,
-            &root.name,
-            find_coll(id),
-            "objects",
-            Some(object_id),
-        ),
+        [_, "collections", id, "objects", object_id] => {
+            let coll = find_coll(id);
+            let readable = coll.is_some_and(|c| access(&root.name, c).0);
+            objects_or_manifest(
+                cfg,
+                store,
+                req,
+                &root.name,
+                coll,
+                readable,
+                "objects",
+                Some(object_id),
+            )
+        }
+        [_, "status", sid] => {
+            let found = Uuid::parse_str(sid)
+                .ok()
+                .and_then(|u| store.status(&root.name, &u))
+                .filter(|st| principal.is_some_and(|p| p.name == st.owner));
+            match found {
+                Some(st) => respond(200, TAXII_MEDIA_TYPE, &st.to_json()),
+                None => error(404, "Not found", "unknown status"),
+            }
+        }
         _ => error(404, "Not found", "unknown resource"),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn objects_or_manifest(
     cfg: &TaxiiConfig,
     store: &dyn TaxiiStore,
     req: &TaxiiRequest<'_>,
     root: &str,
     coll: Option<&CollectionConfig>,
+    readable: bool,
     what: &str,
     object_id: Option<&str>,
 ) -> TaxiiResponse {
     let Some(coll) = coll else {
         return error(404, "Not found", "unknown collection");
     };
-    if !coll.can_read {
+    if !readable {
         return error(403, "Forbidden", "collection is not readable");
     }
     let q = match parse_query(req.query, cfg) {
@@ -605,4 +767,689 @@ fn objects_or_manifest(
     let mut resp = respond(200, TAXII_MEDIA_TYPE, &Value::Object(body));
     date_headers(&mut resp, &items);
     resp
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writes, statuses and authentication
+
+/// Namespace of status identifiers (UUID v5).
+pub const TAXII_STATUS_NAMESPACE: Uuid = Uuid::from_u128(0x6f1c_2b7e_93d4_4c8a_b5e2_0d7f_31a9_c4e6);
+
+/// Limits of the write side.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TaxiiWriteConfig {
+    /// Most objects in one POST (more: `413`).
+    pub max_objects_per_request: usize,
+    /// Largest object, bytes of its JSON (larger: a failure for that object).
+    pub max_object_bytes: usize,
+    /// Most objects stored per collection (beyond: failures).
+    pub max_objects_per_collection: usize,
+    /// Status resources kept per API root.
+    pub max_statuses: usize,
+    /// Success and failure details kept in one status (counts stay exact).
+    pub max_status_details: usize,
+}
+
+impl Default for TaxiiWriteConfig {
+    fn default() -> Self {
+        Self {
+            max_objects_per_request: 1_000,
+            max_object_bytes: 1024 * 1024,
+            max_objects_per_collection: 1_000_000,
+            max_statuses: 10_000,
+            max_status_details: 1_000,
+        }
+    }
+}
+
+/// An authenticated client.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TaxiiPrincipal {
+    /// Name (recorded as the owner of the statuses it creates).
+    pub name: String,
+}
+
+/// Authentication and authorisation hook of [`handle_request`].
+pub trait TaxiiAuth: Send + Sync {
+    /// The principal for a request's `Authorization` header, or `None` (answered `401`).
+    fn authenticate(&self, authorization: Option<&str>) -> Option<TaxiiPrincipal>;
+
+    /// Whether `who` may read `collection` of `root` (also requires the collection's own
+    /// `can_read`).
+    fn can_read(&self, who: &TaxiiPrincipal, root: &str, collection: &CollectionConfig) -> bool {
+        let _ = (who, root, collection);
+        true
+    }
+
+    /// Whether `who` may add objects to `collection` of `root`. Default: no one.
+    fn can_write(&self, who: &TaxiiPrincipal, root: &str, collection: &CollectionConfig) -> bool {
+        let _ = (who, root, collection);
+        false
+    }
+
+    /// `WWW-Authenticate` value of a `401`.
+    fn challenge(&self) -> String {
+        "Bearer realm=\"taxii\"".to_owned()
+    }
+}
+
+/// Anonymous read of the readable collections, no writes: what [`handle`] serves.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpenReadAccess;
+
+impl TaxiiAuth for OpenReadAccess {
+    fn authenticate(&self, _: Option<&str>) -> Option<TaxiiPrincipal> {
+        Some(TaxiiPrincipal {
+            name: "anonymous".to_owned(),
+        })
+    }
+}
+
+fn default_realm() -> String {
+    "taxii".to_owned()
+}
+
+/// One client of a [`TokenAuth`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenPrincipalConfig {
+    /// Name (also the user name for HTTP Basic).
+    pub name: String,
+    /// Hex SHA-256 of the client's token (Bearer) or password (Basic). The clear token is
+    /// never configured.
+    pub token_sha256: String,
+    /// Collections it may read: `*`, `{root}/*` or `{root}/{collection id}`.
+    #[serde(default)]
+    pub read: Vec<String>,
+    /// Collections it may write, same forms.
+    #[serde(default)]
+    pub write: Vec<String>,
+}
+
+/// Configuration of a [`TokenAuth`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenAuthConfig {
+    /// Realm of the `WWW-Authenticate` challenge.
+    #[serde(default = "default_realm")]
+    pub realm: String,
+    /// Clients.
+    pub principals: Vec<TokenPrincipalConfig>,
+}
+
+#[derive(Clone, Debug)]
+enum Grant {
+    All,
+    Root(String),
+    Collection(String, Uuid),
+}
+
+impl Grant {
+    fn parse(s: &str) -> Result<Self, String> {
+        if s == "*" {
+            return Ok(Grant::All);
+        }
+        let (root, coll) = s
+            .split_once('/')
+            .ok_or_else(|| format!("grant {s:?}: use *, root/* or root/collection-id"))?;
+        if root.is_empty() {
+            return Err(format!("grant {s:?}: empty API root"));
+        }
+        if coll == "*" {
+            return Ok(Grant::Root(root.to_owned()));
+        }
+        let id =
+            Uuid::parse_str(coll).map_err(|_| format!("grant {s:?}: invalid collection id"))?;
+        Ok(Grant::Collection(root.to_owned(), id))
+    }
+
+    fn allows(&self, root: &str, coll: &Uuid) -> bool {
+        match self {
+            Grant::All => true,
+            Grant::Root(r) => r == root,
+            Grant::Collection(r, c) => r == root && c == coll,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TokenPrincipal {
+    name: String,
+    digest: [u8; 32],
+    read: Vec<Grant>,
+    write: Vec<Grant>,
+}
+
+/// Bearer-token (and HTTP Basic) authentication with per-collection grants. Tokens are
+/// compared as SHA-256 digests in constant time.
+#[derive(Clone)]
+pub struct TokenAuth {
+    realm: String,
+    principals: Vec<TokenPrincipal>,
+}
+
+impl std::fmt::Debug for TokenAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenAuth")
+            .field("realm", &self.realm)
+            .field(
+                "principals",
+                &self.principals.iter().map(|p| &p.name).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut d = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        d |= x ^ y;
+    }
+    d == 0
+}
+
+impl TokenAuth {
+    /// Validates a configuration.
+    pub fn new(cfg: &TokenAuthConfig) -> Result<Self, String> {
+        if cfg.realm.is_empty()
+            || cfg.realm.len() > 64
+            || !cfg
+                .realm
+                .chars()
+                .all(|c| c.is_ascii_graphic() && c != '"' && c != '\\')
+        {
+            return Err("realm must be 1 to 64 printable characters without quotes".into());
+        }
+        let mut principals = Vec::with_capacity(cfg.principals.len());
+        let mut names = BTreeSet::new();
+        for p in &cfg.principals {
+            if p.name.is_empty() || p.name.len() > 128 || p.name.contains(':') {
+                return Err(format!("principal name {:?} is invalid", p.name));
+            }
+            if !names.insert(p.name.clone()) {
+                return Err(format!("principal {:?} is declared twice", p.name));
+            }
+            let raw = hex::decode(p.token_sha256.trim())
+                .map_err(|_| format!("principal {:?}: token_sha256 is not hex", p.name))?;
+            let digest: [u8; 32] = raw
+                .try_into()
+                .map_err(|_| format!("principal {:?}: token_sha256 is not 32 bytes", p.name))?;
+            let grants = |v: &[String]| {
+                v.iter()
+                    .map(|g| Grant::parse(g))
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            principals.push(TokenPrincipal {
+                name: p.name.clone(),
+                digest,
+                read: grants(&p.read)?,
+                write: grants(&p.write)?,
+            });
+        }
+        Ok(Self {
+            realm: cfg.realm.clone(),
+            principals,
+        })
+    }
+
+    /// Hex SHA-256 of a token, for the configuration.
+    pub fn token_digest(token: &str) -> String {
+        hex::encode(Sha256::digest(token.as_bytes()))
+    }
+
+    fn find(&self, name: Option<&str>, secret: &[u8]) -> Option<&TokenPrincipal> {
+        let digest: [u8; 32] = Sha256::digest(secret).into();
+        // Every entry is compared, whatever matches, so timing does not reveal which.
+        let mut found = None;
+        for p in &self.principals {
+            let ok = ct_eq(&p.digest, &digest) && name.is_none_or(|n| n == p.name);
+            if ok && found.is_none() {
+                found = Some(p);
+            }
+        }
+        found
+    }
+
+    fn principal(&self, who: &TaxiiPrincipal) -> Option<&TokenPrincipal> {
+        self.principals.iter().find(|p| p.name == who.name)
+    }
+}
+
+impl TaxiiAuth for TokenAuth {
+    fn authenticate(&self, authorization: Option<&str>) -> Option<TaxiiPrincipal> {
+        let h = authorization?.trim();
+        if h.len() > 4096 {
+            return None;
+        }
+        let (scheme, value) = h.split_once(' ')?;
+        let value = value.trim();
+        let p = if scheme.eq_ignore_ascii_case("bearer") {
+            self.find(None, value.as_bytes())?
+        } else if scheme.eq_ignore_ascii_case("basic") {
+            use base64::Engine as _;
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(value)
+                .ok()?;
+            let text = String::from_utf8(raw).ok()?;
+            let (user, pass) = text.split_once(':')?;
+            self.find(Some(user), pass.as_bytes())?
+        } else {
+            return None;
+        };
+        Some(TaxiiPrincipal {
+            name: p.name.clone(),
+        })
+    }
+
+    fn can_read(&self, who: &TaxiiPrincipal, root: &str, c: &CollectionConfig) -> bool {
+        self.principal(who)
+            .is_some_and(|p| p.read.iter().any(|g| g.allows(root, &c.id)))
+    }
+
+    fn can_write(&self, who: &TaxiiPrincipal, root: &str, c: &CollectionConfig) -> bool {
+        self.principal(who)
+            .is_some_and(|p| p.write.iter().any(|g| g.allows(root, &c.id)))
+    }
+
+    fn challenge(&self) -> String {
+        format!(
+            "Bearer realm=\"{}\", Basic realm=\"{}\"",
+            self.realm, self.realm
+        )
+    }
+}
+
+/// One object in a status resource.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusDetail {
+    /// Object id (as posted, cut to 300 characters).
+    pub id: String,
+    /// Object version.
+    pub version: String,
+    /// Why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// A status resource: the outcome of one POST.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaxiiStatus {
+    /// Identifier.
+    pub id: Uuid,
+    /// Principal that made the request (only it can read the status).
+    pub owner: String,
+    /// Collection written.
+    pub collection: Uuid,
+    /// When the request was processed.
+    pub request_timestamp: Timestamp,
+    /// Objects in the request.
+    pub total_count: u64,
+    /// Objects stored (or already stored).
+    pub success_count: u64,
+    /// Objects refused.
+    pub failure_count: u64,
+    /// Successes (at most `max_status_details`).
+    pub successes: Vec<StatusDetail>,
+    /// Failures (at most `max_status_details`).
+    pub failures: Vec<StatusDetail>,
+}
+
+impl TaxiiStatus {
+    /// The TAXII 2.1 status resource.
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({
+            "id": self.id.hyphenated().to_string(),
+            "status": "complete",
+            "request_timestamp": self.request_timestamp.to_rfc3339(),
+            "total_count": self.total_count,
+            "success_count": self.success_count,
+            "failure_count": self.failure_count,
+            "pending_count": 0,
+        });
+        if let Some(m) = v.as_object_mut() {
+            if !self.successes.is_empty() {
+                m.insert(
+                    "successes".into(),
+                    serde_json::to_value(&self.successes).unwrap_or(Value::Null),
+                );
+            }
+            if !self.failures.is_empty() {
+                m.insert(
+                    "failures".into(),
+                    serde_json::to_value(&self.failures).unwrap_or(Value::Null),
+                );
+            }
+        }
+        v
+    }
+}
+
+/// An incoming request with what the write side and authentication need.
+#[derive(Clone, Copy, Debug)]
+pub struct TaxiiHttpRequest<'a> {
+    /// HTTP method.
+    pub method: &'a str,
+    /// Path, without query.
+    pub path: &'a str,
+    /// Raw query string, without `?`.
+    pub query: &'a str,
+    /// `Accept` header, if any.
+    pub accept: Option<&'a str>,
+    /// `Content-Type` header, if any.
+    pub content_type: Option<&'a str>,
+    /// `Authorization` header, if any.
+    pub authorization: Option<&'a str>,
+    /// Request body (POST).
+    pub body: &'a [u8],
+}
+
+fn content_type_ok(ct: Option<&str>) -> bool {
+    let Some(ct) = ct else { return false };
+    let p: String = ct
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    p == "application/taxii+json;version=2.1" || p == "application/taxii+json"
+}
+
+fn valid_type(t: &str) -> bool {
+    (3..=250).contains(&t.len())
+        && t.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !t.starts_with('-')
+        && !t.ends_with('-')
+        && !t.contains("--")
+}
+
+fn cut(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// Validates one posted object; `Ok` is the object to store.
+fn validate_object(
+    o: Value,
+    date_added: Timestamp,
+    wcfg: &TaxiiWriteConfig,
+) -> Result<StoredObject, (String, String, String)> {
+    let id = o.get("id").and_then(Value::as_str).map(|s| cut(s, 300));
+    let version = declared_version(&o).map(|s| cut(&s, 64));
+    let fail = |msg: &str| {
+        (
+            id.clone().unwrap_or_default(),
+            version.clone().unwrap_or_default(),
+            msg.to_owned(),
+        )
+    };
+    if !o.is_object() {
+        return Err(fail("not a JSON object"));
+    }
+    let Some(stix_type) = o.get("type").and_then(Value::as_str) else {
+        return Err(fail("missing type"));
+    };
+    if !valid_type(stix_type) {
+        return Err(fail("invalid type"));
+    }
+    let Some(id_str) = o.get("id").and_then(Value::as_str) else {
+        return Err(fail("missing id"));
+    };
+    let valid_id = id_str
+        .strip_prefix(stix_type)
+        .and_then(|r| r.strip_prefix("--"))
+        .is_some_and(|u| u.len() == 36 && Uuid::parse_str(u).is_ok());
+    if !valid_id {
+        return Err(fail("id is not type--uuid"));
+    }
+    match o.get("spec_version") {
+        None => {}
+        Some(Value::String(v)) if v == "2.1" => {}
+        Some(_) => return Err(fail("only spec_version 2.1 is accepted")),
+    }
+    for field in ["created", "modified"] {
+        if let Some(v) = o.get(field)
+            && v.as_str()
+                .is_none_or(|s| s.len() > 64 || Timestamp::parse_rfc3339(s).is_err())
+        {
+            return Err(fail(&format!("{field} is not an RFC 3339 timestamp")));
+        }
+    }
+    let size = serde_json::to_vec(&o)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if size > wcfg.max_object_bytes {
+        return Err(fail("object too large"));
+    }
+    Ok(StoredObject {
+        date_added,
+        id: id_str.to_owned(),
+        stix_type: stix_type.to_owned(),
+        version: declared_version(&o).unwrap_or_default(),
+        object: o,
+    })
+}
+
+/// Handles one request with authentication, per-collection permissions and the write side.
+///
+/// GET and HEAD behave as [`handle`] for the collections `auth` lets the principal read; POST
+/// to a collection's `objects/` adds objects when `auth` lets it write; `status/{id}/` serves
+/// the principal's own statuses. Unauthenticated requests get `401` with the hook's challenge.
+pub fn handle_request(
+    cfg: &TaxiiConfig,
+    wcfg: &TaxiiWriteConfig,
+    store: &mut dyn TaxiiWriteStore,
+    auth: &dyn TaxiiAuth,
+    req: &TaxiiHttpRequest<'_>,
+    now: Timestamp,
+) -> TaxiiResponse {
+    let Some(principal) = auth.authenticate(req.authorization) else {
+        let mut r = error(401, "Unauthorized", "authentication required");
+        r.headers
+            .push(("WWW-Authenticate".to_owned(), auth.challenge()));
+        return r;
+    };
+    if !accept_ok(req.accept) {
+        return error(
+            406,
+            "Not acceptable",
+            "use Accept: application/taxii+json;version=2.1",
+        );
+    }
+    if req.path.len() > 2048 {
+        return error(404, "Not found", "");
+    }
+    let access = |root: &str, c: &CollectionConfig| {
+        (
+            c.can_read && auth.can_read(&principal, root, c),
+            auth.can_write(&principal, root, c),
+        )
+    };
+    match req.method {
+        "GET" | "HEAD" => {
+            let read = TaxiiRequest {
+                method: req.method,
+                path: req.path,
+                query: req.query,
+                accept: req.accept,
+            };
+            let mut resp = route(cfg, &*store, &read, &access, Some(&principal));
+            if req.method == "HEAD" {
+                resp.body.clear();
+            }
+            resp
+        }
+        "POST" => post_objects(cfg, wcfg, store, &access, &principal, req, now),
+        _ => {
+            let mut r = error(405, "Method not allowed", "use GET, HEAD or POST");
+            r.headers
+                .push(("Allow".to_owned(), "GET, HEAD, POST".to_owned()));
+            r
+        }
+    }
+}
+
+fn post_objects(
+    cfg: &TaxiiConfig,
+    wcfg: &TaxiiWriteConfig,
+    store: &mut dyn TaxiiWriteStore,
+    access: &Access<'_>,
+    principal: &TaxiiPrincipal,
+    req: &TaxiiHttpRequest<'_>,
+    now: Timestamp,
+) -> TaxiiResponse {
+    let segs: Vec<&str> = req
+        .path
+        .strip_prefix('/')
+        .and_then(|p| p.strip_suffix('/'))
+        .map(|p| p.split('/').collect())
+        .unwrap_or_default();
+    let (root, coll) = match segs.as_slice() {
+        [root, "collections", id, "objects"] => {
+            let Some(r) = cfg.api_roots.iter().find(|r| r.name == *root) else {
+                return error(404, "Not found", "unknown API root");
+            };
+            let Some(c) = Uuid::parse_str(id)
+                .ok()
+                .and_then(|u| r.collections.iter().find(|c| c.id == u))
+            else {
+                return error(404, "Not found", "unknown collection");
+            };
+            (r, c)
+        }
+        _ => {
+            let mut r = error(
+                405,
+                "Method not allowed",
+                "POST only to a collection's objects/",
+            );
+            r.headers.push(("Allow".to_owned(), "GET, HEAD".to_owned()));
+            return r;
+        }
+    };
+    if !access(&root.name, coll).1 {
+        return error(403, "Forbidden", "collection is not writable");
+    }
+    if !content_type_ok(req.content_type) {
+        return error(
+            415,
+            "Unsupported media type",
+            "use Content-Type: application/taxii+json;version=2.1",
+        );
+    }
+    if u64::try_from(req.body.len()).unwrap_or(u64::MAX) > cfg.max_content_length {
+        return error(413, "Request too large", "body exceeds max_content_length");
+    }
+    let doc: Value = match serde_json::from_slice(req.body) {
+        Ok(v) => v,
+        Err(_) => return error(400, "Bad request", "body is not JSON"),
+    };
+    let Some(objects) = doc.get("objects").and_then(Value::as_array) else {
+        return error(400, "Bad request", "body is not an envelope with objects");
+    };
+    if objects.len() > wcfg.max_objects_per_request {
+        return error(413, "Request too large", "too many objects in one request");
+    }
+    let total = objects.len();
+    let mut details: Vec<Option<(String, String, String)>> = Vec::with_capacity(total);
+    let mut valid = Vec::new();
+    for o in objects.iter().cloned() {
+        match validate_object(o, now, wcfg) {
+            Ok(so) => {
+                details.push(None);
+                valid.push(so);
+            }
+            Err(f) => details.push(Some(f)),
+        }
+    }
+    let ids: Vec<(String, String)> = valid
+        .iter()
+        .map(|o| {
+            (
+                cut(&o.id, 300),
+                if o.version.is_empty() {
+                    now.to_rfc3339()
+                } else {
+                    cut(&o.version, 64)
+                },
+            )
+        })
+        .collect();
+    let results = store.add_objects(&root.name, &coll.id, valid, wcfg.max_objects_per_collection);
+    let mut successes = Vec::new();
+    let mut failures = Vec::new();
+    let mut success_count = 0u64;
+    let mut failure_count = 0u64;
+    let keep = wcfg.max_status_details;
+    for f in details.iter().flatten() {
+        failure_count = failure_count.saturating_add(1);
+        if failures.len() < keep {
+            failures.push(StatusDetail {
+                id: f.0.clone(),
+                version: f.1.clone(),
+                message: Some(f.2.clone()),
+            });
+        }
+    }
+    for (k, (id, version)) in ids.into_iter().enumerate() {
+        match results.get(k) {
+            Some(Ok(_)) => {
+                success_count = success_count.saturating_add(1);
+                if successes.len() < keep {
+                    successes.push(StatusDetail {
+                        id,
+                        version,
+                        message: None,
+                    });
+                }
+            }
+            Some(Err(e)) => {
+                failure_count = failure_count.saturating_add(1);
+                if failures.len() < keep {
+                    failures.push(StatusDetail {
+                        id,
+                        version,
+                        message: Some(cut(e, 200)),
+                    });
+                }
+            }
+            None => {
+                failure_count = failure_count.saturating_add(1);
+                if failures.len() < keep {
+                    failures.push(StatusDetail {
+                        id,
+                        version,
+                        message: Some("not stored".to_owned()),
+                    });
+                }
+            }
+        }
+    }
+    let seq = store.next_sequence();
+    let body_digest = hex::encode(Sha256::digest(req.body));
+    let status_id = Uuid::new_v5(
+        &TAXII_STATUS_NAMESPACE,
+        format!(
+            "{}|{}|{}|{}|{}|{body_digest}",
+            root.name,
+            coll.id,
+            principal.name,
+            now.unix_millis(),
+            seq
+        )
+        .as_bytes(),
+    );
+    let status = TaxiiStatus {
+        id: status_id,
+        owner: principal.name.clone(),
+        collection: coll.id,
+        request_timestamp: now,
+        total_count: u64::try_from(total).unwrap_or(u64::MAX),
+        success_count,
+        failure_count,
+        successes,
+        failures,
+    };
+    let body = status.to_json();
+    store.put_status(&root.name, status, wcfg.max_statuses);
+    respond(202, TAXII_MEDIA_TYPE, &body)
 }

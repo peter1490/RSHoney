@@ -44,6 +44,14 @@ pub(crate) fn literal(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(s);
 }
 
+/// Writes `s` as a literal8 (`~{n}`, RFC 3516) when it holds a NUL, else as a literal.
+pub(crate) fn literal8(out: &mut Vec<u8>, s: &[u8]) {
+    if s.contains(&0) {
+        out.push(b'~');
+    }
+    literal(out, s);
+}
+
 /// Writes `NIL` or a string.
 pub(crate) fn nstring(out: &mut Vec<u8>, s: Option<&[u8]>, st: StringStyle) {
     match s {

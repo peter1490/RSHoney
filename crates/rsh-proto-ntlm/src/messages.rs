@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::NtlmError;
 use crate::flags::NegotiateFlags;
 use crate::persona::Limits;
-use crate::wire::{FieldRef, NtlmString, array_at, hex_serde, u16_at, u32_at, u64_at};
+use crate::wire::{FieldRef, NtlmString, OemCodePage, array_at, hex_serde, u16_at, u32_at, u64_at};
 
 /// `NTLMSSP\0`.
 pub const NTLMSSP_SIGNATURE: [u8; 8] = *b"NTLMSSP\0";
@@ -83,6 +83,17 @@ pub enum AnomalyKind {
     TokenTooLarge,
     /// The exchange exceeded the configured number of legs.
     TooManyLegs,
+    /// The NTLMv2 client timestamp lies outside the persona's accepted window.
+    TimestampSkew,
+    /// `MsvAvChannelBindings` does not match the channel, or is missing where required.
+    ChannelBindingMismatch,
+    /// `MsvAvSingleHost` that is not a well-formed `Single_Host_Data` structure.
+    MalformedSingleHost,
+    /// `MsvAvSingleHost` carries the decoy's own machine identifier (a reflected or
+    /// loopback authentication).
+    SingleHostLocalMachine,
+    /// A Kerberos token was offered where only NTLM can be accepted.
+    KerberosOffered,
 }
 
 /// One irregularity observed while decoding or processing a token.
@@ -331,22 +342,27 @@ fn take_field(
     }
 }
 
+struct StringCtx<'a> {
+    unicode: bool,
+    header_end: usize,
+    cp: &'a OemCodePage,
+}
+
 fn take_string(
     token: &[u8],
     f: &FieldRef,
     name: &str,
-    unicode: bool,
-    header_end: usize,
+    ctx: &StringCtx<'_>,
     anomalies: &mut Vec<Anomaly>,
 ) -> NtlmString {
-    let raw = take_field(token, f, name, header_end, anomalies);
-    if unicode && raw.len() % 2 == 1 {
+    let raw = take_field(token, f, name, ctx.header_end, anomalies);
+    if ctx.unicode && raw.len() % 2 == 1 {
         anomalies.push(Anomaly::new(
             AnomalyKind::OddUnicodeLength,
             format!("{name}: odd Unicode length {}", raw.len()),
         ));
     }
-    NtlmString::decode(&raw, unicode)
+    NtlmString::decode_with(&raw, ctx.unicode, ctx.cp)
 }
 
 /// A decoded NEGOTIATE message (type 1).
@@ -366,6 +382,11 @@ pub struct NegotiateMessage {
 
 /// Decodes a NEGOTIATE message. Old 16-byte and 32-byte forms are accepted.
 pub fn parse_negotiate(token: &[u8]) -> Result<NegotiateMessage, NtlmError> {
+    parse_negotiate_with(token, &OemCodePage::default())
+}
+
+/// [`parse_negotiate`] with the OEM code page `cp` for the domain and workstation.
+pub fn parse_negotiate_with(token: &[u8], cp: &OemCodePage) -> Result<NegotiateMessage, NtlmError> {
     check_header(token, NEGOTIATE_TYPE, 16)?;
     let flags = NegotiateFlags(u32_at(token, 12).ok_or(NtlmError::Truncated("flags"))?);
     let mut anomalies = Vec::new();
@@ -382,9 +403,14 @@ pub fn parse_negotiate(token: &[u8]) -> Result<NegotiateMessage, NtlmError> {
     } else {
         32
     };
+    let ctx = StringCtx {
+        unicode: false,
+        header_end: header_len,
+        cp,
+    };
     let mut string = |f: Option<FieldRef>, name: &str| {
         f.filter(|f| f.len != 0)
-            .map(|f| take_string(token, &f, name, false, header_len, &mut anomalies))
+            .map(|f| take_string(token, &f, name, &ctx, &mut anomalies))
     };
     let domain = string(dom_f, "domain");
     let workstation = string(ws_f, "workstation");
@@ -425,6 +451,15 @@ pub struct ChallengeMessage {
 
 /// Decodes a CHALLENGE message.
 pub fn parse_challenge(token: &[u8], limits: &Limits) -> Result<ChallengeMessage, NtlmError> {
+    parse_challenge_with(token, limits, &OemCodePage::default())
+}
+
+/// [`parse_challenge`] with the OEM code page `cp` for a non-Unicode target name.
+pub fn parse_challenge_with(
+    token: &[u8],
+    limits: &Limits,
+    cp: &OemCodePage,
+) -> Result<ChallengeMessage, NtlmError> {
     check_header(token, CHALLENGE_TYPE, 32)?;
     let mut anomalies = Vec::new();
     let tn_f = FieldRef::read(token, 12).ok_or(NtlmError::Truncated("target name"))?;
@@ -443,14 +478,12 @@ pub fn parse_challenge(token: &[u8], limits: &Limits) -> Result<ChallengeMessage
         start.min(40)
     };
     let unicode = flags.contains(NegotiateFlags::NEGOTIATE_UNICODE);
-    let target_name = take_string(
-        token,
-        &tn_f,
-        "target name",
+    let ctx = StringCtx {
         unicode,
-        header_len,
-        &mut anomalies,
-    );
+        header_end: header_len,
+        cp,
+    };
+    let target_name = take_string(token, &tn_f, "target name", &ctx, &mut anomalies);
     let target_info_raw = match &ti_f {
         Some(f) => take_field(token, f, "target info", header_len, &mut anomalies),
         None => Vec::new(),
@@ -478,6 +511,50 @@ pub fn parse_challenge(token: &[u8], limits: &Limits) -> Result<ChallengeMessage
         header_len,
         anomalies,
     })
+}
+
+/// `Single_Host_Data` (MS-NLMP 2.2.2.2), the value of `MsvAvSingleHost`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SingleHostData {
+    /// `Size`, as sent (48 for the structure of the specification).
+    pub size: u32,
+    /// `Z4`, as sent (zero in the specification).
+    pub z4: u32,
+    /// `CustomData` (8 bytes): platform-specific, as sent.
+    #[serde(with = "hex_serde")]
+    pub custom_data: Vec<u8>,
+    /// `MachineID` (32 bytes): a random value the client machine creates at startup. Stable
+    /// for one boot of the client, so it links sessions of the same machine.
+    #[serde(with = "hex_serde")]
+    pub machine_id: Vec<u8>,
+    /// Bytes after the 48-byte structure, as sent.
+    #[serde(with = "hex_serde")]
+    pub extra: Vec<u8>,
+}
+
+impl SingleHostData {
+    /// Length of the structure in the specification.
+    pub const LEN: usize = 48;
+
+    /// Decodes the value of an `MsvAvSingleHost` pair; `None` when it is shorter than the
+    /// structure.
+    pub fn parse(value: &[u8]) -> Option<Self> {
+        if value.len() < Self::LEN {
+            return None;
+        }
+        Some(Self {
+            size: u32_at(value, 0)?,
+            z4: u32_at(value, 4)?,
+            custom_data: value.get(8..16)?.to_vec(),
+            machine_id: value.get(16..48)?.to_vec(),
+            extra: value.get(48..).unwrap_or_default().to_vec(),
+        })
+    }
+
+    /// True when `Size` and `Z4` hold the values of the specification and nothing follows.
+    pub fn is_regular(&self) -> bool {
+        usize::try_from(self.size).is_ok_and(|s| s == Self::LEN) && self.z4 == 0
+    }
 }
 
 /// The structure of an NTLMv2 response (MS-NLMP 2.2.2.8 and 2.2.2.7).
@@ -528,6 +605,26 @@ impl NtlmV2Response {
         self.av_pairs
             .flags()
             .is_some_and(|f| f & AV_FLAG_MIC_PRESENT != 0)
+    }
+
+    /// The raw `MsvAvSingleHost` value, when the client sent one.
+    pub fn single_host_raw(&self) -> Option<&[u8]> {
+        self.av_pairs.get(av_id::SINGLE_HOST)
+    }
+
+    /// The decoded `MsvAvSingleHost` value, when the client sent a well-formed one.
+    pub fn single_host(&self) -> Option<SingleHostData> {
+        self.single_host_raw().and_then(SingleHostData::parse)
+    }
+
+    /// The `MsvAvChannelBindings` value (an MD5 hash), when the client sent one.
+    pub fn channel_bindings(&self) -> Option<&[u8]> {
+        self.av_pairs.get(av_id::CHANNEL_BINDINGS)
+    }
+
+    /// The `MsvAvTargetName` value (the SPN the client meant), decoded.
+    pub fn target_name(&self) -> Option<String> {
+        self.av_pairs.get_string(av_id::TARGET_NAME)
     }
 }
 
@@ -583,6 +680,16 @@ pub fn parse_authenticate(
     negotiated: NegotiateFlags,
     limits: &Limits,
 ) -> Result<AuthenticateMessage, NtlmError> {
+    parse_authenticate_with(token, negotiated, limits, &OemCodePage::default())
+}
+
+/// [`parse_authenticate`] with the OEM code page `cp` for non-Unicode names.
+pub fn parse_authenticate_with(
+    token: &[u8],
+    negotiated: NegotiateFlags,
+    limits: &Limits,
+    cp: &OemCodePage,
+) -> Result<AuthenticateMessage, NtlmError> {
     check_header(token, AUTHENTICATE_TYPE, 52)?;
     let mut anomalies = Vec::new();
     let read = |off: usize, what: &'static str| {
@@ -618,16 +725,14 @@ pub fn parse_authenticate(
     let unicode = effective_flags.contains(NegotiateFlags::NEGOTIATE_UNICODE);
     let lm_response = take_field(token, &lm_f, "LM response", header_len, &mut anomalies);
     let nt_response = take_field(token, &nt_f, "NT response", header_len, &mut anomalies);
-    let domain = take_string(token, &dom_f, "domain", unicode, header_len, &mut anomalies);
-    let user = take_string(token, &user_f, "user", unicode, header_len, &mut anomalies);
-    let workstation = take_string(
-        token,
-        &ws_f,
-        "workstation",
+    let ctx = StringCtx {
         unicode,
-        header_len,
-        &mut anomalies,
-    );
+        header_end: header_len,
+        cp,
+    };
+    let domain = take_string(token, &dom_f, "domain", &ctx, &mut anomalies);
+    let user = take_string(token, &user_f, "user", &ctx, &mut anomalies);
+    let workstation = take_string(token, &ws_f, "workstation", &ctx, &mut anomalies);
     let encrypted_random_session_key = match &key_f {
         Some(f) => take_field(
             token,

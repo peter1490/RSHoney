@@ -44,6 +44,11 @@ terminal:
 prompt: "{{ user }}@{{ hostname }}:{{ cwd_tilde }}{{ '#' if uid == 0 else '$' }} "
 banner: "\n\nBusyBox v1.00-illustrative built-in shell (ash)\n\n"
 shell_name: sh
+grammar:
+  posix: true
+  ansi_c_quotes: true
+  bash_parameter_ops: true
+  background_jobs: true
 bin_dirs: [/bin, /sbin, /usr/bin, /usr/sbin]
 env:
   PATH: /usr/sbin:/usr/bin:/sbin:/bin
@@ -99,6 +104,22 @@ commands:
   .: {kind: builtin, impl: source}
   busybox: {kind: builtin}
   nohup: {kind: builtin}
+  test: {kind: builtin}
+  "[": {kind: builtin, impl: test}
+  ":": {kind: builtin, impl: "true"}
+  read: {kind: builtin}
+  local: {kind: builtin}
+  return: {kind: builtin}
+  shift: {kind: builtin}
+  set: {kind: builtin}
+  break: {kind: builtin}
+  continue: {kind: builtin}
+  eval: {kind: builtin}
+  let: {kind: builtin}
+  jobs: {kind: builtin}
+  wait: {kind: builtin}
+  seq: {kind: builtin}
+  expr: {kind: builtin}
   ll: {kind: alias, to: [ls, -l]}
   whoami:
     kind: template
@@ -259,9 +280,50 @@ texts:
   busybox.applet_not_found: "{{ applet }}: applet not found\n"
   nohup.notice: "nohup: appending output to nohup.out\n"
   not_captured: ""
+  syntax_error_eof: "-sh: syntax error: unexpected end of file (expecting \"{{ expecting }}\")\n"
+  arith_syntax_error: "-sh: arithmetic syntax error\n"
+  arith_division_by_zero: "-sh: divide by zero\n"
+  arith_recursion_limit: "-sh: expression recursion loop detected\n"
+  parameter_null: "-sh: {{ name }}: {{ message or ('parameter not set' if unset else 'parameter null') }}\n"
+  parameter_unset: "-sh: {{ name }}: parameter not set\n"
+  parameter_assign: "-sh: {{ name }}: bad variable name\n"
+  bad_substitution: "-sh: syntax error: bad substitution\n"
+  substring_negative: "-sh: syntax error: bad substitution\n"
+  nesting_limit: "-sh: nesting too deep\n"
+  xtrace_prefix: "+ "
+  job_started: "[{{ n }}] {{ pid }}\n"
+  job_done: "[{{ n }}]{{ mark }}  Done{{ '' if status == 0 else '(' ~ status ~ ')' }}                    {{ command }}\n"
+  jobs.line: "[{{ n }}]{{ mark }}  {{ 'Running' if running else 'Done' }}                 {{ command }}\n"
+  wait.no_such_job: "-sh: wait: pid {{ job }} is not a child of this shell\n"
+  test.missing_bracket: "-sh: [: missing ]\n"
+  test.integer_expected: "-sh: {{ cmd }}: {{ arg }}: bad number\n"
+  test.unary_expected: "-sh: {{ cmd }}: {{ op }}: unexpected operator\n"
+  test.binary_expected: "-sh: {{ cmd }}: {{ op }}: unexpected operator\n"
+  test.too_many_arguments: "-sh: {{ cmd }}: syntax error\n"
+  return.not_in_function: ""
+  return.numeric_required: "-sh: return: Illegal number: {{ arg }}\n"
+  break.not_in_loop: ""
+  continue.not_in_loop: ""
+  break.loop_count: "-sh: break: Illegal number: {{ arg }}\n"
+  continue.loop_count: "-sh: continue: Illegal number: {{ arg }}\n"
+  local.not_in_function: "-sh: local: not in a function\n"
+  invalid_identifier: "-sh: {{ cmd }}: {{ name }}: bad variable name\n"
+  shift.out_of_range: "-sh: shift: can't shift that many\n"
+  shift.numeric_required: "-sh: shift: Illegal number: {{ arg }}\n"
+  set.line: "{{ name }}='{{ value }}'\n"
+  set.option_line: "{{ option|ljust(16) }}{{ 'on' if on else 'off' }}\n"
+  set.invalid_option_name: "-sh: set: Illegal option -o {{ option }}\n"
+  set.invalid_option: "-sh: set: Illegal option {{ option }}\n"
+  let.usage: "-sh: let: expression expected\n"
+  seq.invalid_number: "seq: invalid number '{{ arg }}'\n"
+  seq.zero_increment: "seq: invalid increment\n"
+  expr.division_by_zero: "expr: division by zero\n"
+  expr.non_integer: "expr: non-numeric argument\n"
 statuses:
   command_not_found: 127
   syntax_error: 2
+  syntax_error_eof: 2
+  interrupted: 130
   unterminated: 2
   exec_not_found: 127
   exec_script_other: 127
@@ -278,7 +340,7 @@ statuses:
   curl.timed_out: 28
   busybox.applet_not_found: 127
 options:
-  type.builtins: [cd, echo, export, unset, exit, history, type, command, true, false, pwd, printf, ., source]
+  type.builtins: [cd, echo, export, unset, exit, history, type, command, true, false, pwd, printf, ., source, test, "[", ":", read, local, return, shift, set, break, continue, eval, let, jobs, wait]
   base64.wrap: 76
   nohup.file: nohup.out
   uniq.count_format: "%7d "

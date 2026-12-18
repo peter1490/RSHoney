@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 use crate::codec::packet::{FramingError, HEADER_LEN, PacketHeader};
+use crate::codec::smp::{self, SmpHeader};
 
 /// Why a read or write did not complete.
 #[derive(Debug)]
@@ -26,6 +27,8 @@ pub(crate) enum WireError {
     InputLimit,
     /// Shutdown requested.
     Shutdown,
+    /// Bad SMP header.
+    Smp(String),
 }
 
 const CHUNK: u64 = 16 * 1024;
@@ -134,6 +137,38 @@ impl Wire {
                 if self.buf.len() >= len {
                     let pkt = self.buf.split_to(len);
                     return Ok((h, pkt.get(HEADER_LEN..).unwrap_or(&[]).to_vec()));
+                }
+            }
+            self.fill(deadline, shutdown()).await?;
+        }
+    }
+
+    /// Reads one SMP packet of at most `max_len` bytes (header included).
+    pub(crate) async fn read_smp(
+        &mut self,
+        deadline: Instant,
+        max_len: usize,
+        shutdown: impl Fn() -> BoxFuture<'static, ()>,
+    ) -> Result<(SmpHeader, Vec<u8>), WireError> {
+        loop {
+            if self.buf.len() >= smp::HEADER_LEN {
+                let Some(h) = SmpHeader::parse(&self.buf) else {
+                    let first = self.buf.first().copied().unwrap_or(0);
+                    return Err(WireError::Smp(format!(
+                        "byte {first:#04x} where an SMP header was expected"
+                    )));
+                };
+                let len = usize::try_from(h.length).unwrap_or(usize::MAX);
+                if len < smp::HEADER_LEN || len > max_len {
+                    return Err(WireError::Smp(format!(
+                        "SMP length {} outside {}..={max_len}",
+                        h.length,
+                        smp::HEADER_LEN
+                    )));
+                }
+                if self.buf.len() >= len {
+                    let pkt = self.buf.split_to(len);
+                    return Ok((h, pkt.get(smp::HEADER_LEN..).unwrap_or(&[]).to_vec()));
                 }
             }
             self.fill(deadline, shutdown()).await?;

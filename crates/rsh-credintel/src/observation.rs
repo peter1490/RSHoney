@@ -401,6 +401,27 @@ pub struct CredentialRecord {
     pub user_hash: Option<KeyedHash>,
     /// The protected secret.
     pub secret: ProtectedSecret,
+    /// Hashes of the same attempt under other peppers, during the dual-hash period of a
+    /// pepper rotation (see [`crate::intake::PepperRotation`]). Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alt_hashes: Vec<AltHashes>,
+}
+
+/// Keyed hashes of one attempt under a pepper other than the current one (dual-hash period).
+/// Computed in the same intake pass as the record's own hashes; never the clear secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AltHashes {
+    /// Pepper used.
+    pub pepper_id: crate::keys::KeyId,
+    /// Keyed hash of the canonical user name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_hash: Option<KeyedHash>,
+    /// Keyed hash of the full secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_hash: Option<KeyedHash>,
+    /// Keyed hash of the (canonical user name, secret) pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_hash: Option<KeyedHash>,
 }
 
 impl CredentialRecord {

@@ -273,8 +273,17 @@ struct RunState<'a> {
 fn resolve(rs: &RunState<'_>, f: &Field) -> Result<Option<Vec<u8>>, String> {
     match &f.class {
         FieldClass::Persona {
-            fact, transform, ..
-        } => match rs.meta.target.facts.get(fact).and_then(|v| v.first()) {
+            fact,
+            transform,
+            index,
+            ..
+        } => match rs
+            .meta
+            .target
+            .facts
+            .get(fact)
+            .and_then(|v| v.get(index.unwrap_or(0)).or_else(|| v.first()))
+        {
             Some(v) => Ok(Some(transform.apply(v).into_bytes())),
             None => Err(format!(
                 "candidate target definition has no persona fact {fact:?}"
@@ -689,11 +698,25 @@ fn compare_header_names(
     i: usize,
     findings: &mut Vec<Finding>,
 ) {
-    let expected: Vec<Vec<u8>> = mm.header_order.iter().map(|b| b.0.clone()).collect();
     let actual: Vec<Vec<u8>> = cm.headers.iter().map(|(n, _)| n.clone()).collect();
-    if expected == actual {
+    // Any header sequence the reference showed is a match.
+    if mm
+        .header_sequences()
+        .iter()
+        .any(|seq| seq.len() == actual.len() && seq.iter().zip(&actual).all(|(e, a)| e.0 == *a))
+    {
         return;
     }
+    // Otherwise compare with the observed sequence sharing the most names in place.
+    let expected: Vec<Vec<u8>> = mm
+        .header_sequences()
+        .into_iter()
+        .max_by_key(|seq| {
+            let same = seq.iter().zip(&actual).filter(|(e, a)| e.0 == **a).count();
+            (same, std::cmp::Reverse(seq.len().abs_diff(actual.len())))
+        })
+        .map(|seq| seq.iter().map(|b| b.0.clone()).collect())
+        .unwrap_or_default();
     let optional: BTreeSet<String> = mm
         .head
         .iter()
@@ -882,14 +905,31 @@ fn compare_message(
         compare_header_names(rs, mm, cm, i, findings);
     }
     let (body, body_start) = body_bytes(data, cm);
-    let parts: Vec<TPart> = mm
-        .body
-        .iter()
-        .flat_map(|s| s.template.iter().cloned())
-        .collect();
-    let parts = merge_literals(parts);
     let key = format!("m{i}/body");
-    if let Some(m) = match_segment(ctx, rs, &parts, body, Check::Body, &key, findings, true) {
+    // Each body shape the reference showed is tried; the first that matches without a
+    // finding is the candidate's. When none does, the findings are those of the first shape.
+    let shapes = mm.body_shapes();
+    let mut chosen: Option<(Option<Matched>, Vec<Finding>)> = None;
+    let mut first_try: Option<(Option<Matched>, Vec<Finding>)> = None;
+    for shape in &shapes {
+        let parts: Vec<TPart> = shape
+            .iter()
+            .flat_map(|s| s.template.iter().cloned())
+            .collect();
+        let parts = merge_literals(parts);
+        let mut f = Vec::new();
+        let m = match_segment(ctx, rs, &parts, body, Check::Body, &key, &mut f, true);
+        if f.is_empty() && m.is_some() {
+            chosen = Some((m, f));
+            break;
+        }
+        if first_try.is_none() {
+            first_try = Some((m, f));
+        }
+    }
+    let (matched, body_findings) = chosen.or(first_try).unwrap_or((None, Vec::new()));
+    findings.extend(body_findings);
+    if let Some(m) = matched {
         for (id, span) in m.fields {
             let meta = body_unit_meta(cm, body_start + span.start);
             let v = body.get(span).unwrap_or(&[]).to_vec();
@@ -955,13 +995,13 @@ fn compare_response(
             }
             return;
         }
-        Protocol::Http if seg.protocol != Protocol::Http => {
+        p if p.structured() && seg.protocol != p => {
             findings.push(finding(
                 Check::Structure,
                 rs,
                 None,
                 None,
-                "expected an HTTP response".into(),
+                format!("expected a {} response", p.label()),
                 None,
                 Some(if data.is_empty() {
                     "(no bytes)".into()

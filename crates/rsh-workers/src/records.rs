@@ -636,6 +636,9 @@ pub enum AlertAction {
     Closed,
     /// A notice about the alerting itself (rate cap reached).
     Notice,
+    /// Notifications withheld from one destination (its digest schedule or rate limit),
+    /// released together; `reasons` list the alerts.
+    Digest,
 }
 
 impl AlertAction {
@@ -647,6 +650,7 @@ impl AlertAction {
             AlertAction::Updated => "updated",
             AlertAction::Closed => "closed",
             AlertAction::Notice => "notice",
+            AlertAction::Digest => "digest",
         }
     }
 
@@ -658,6 +662,7 @@ impl AlertAction {
             "updated" => AlertAction::Updated,
             "closed" => AlertAction::Closed,
             "notice" => AlertAction::Notice,
+            "digest" => AlertAction::Digest,
             _ => return None,
         })
     }

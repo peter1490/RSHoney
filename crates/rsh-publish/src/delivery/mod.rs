@@ -37,6 +37,9 @@ use crate::opsec::{OpsecFilter, OpsecPolicy};
 use crate::sink::{Batch, DeliveryError, DeliveryItem, ItemKind, Receipt, ResponseClass, Sink};
 use crate::timestamp::Timestamp;
 
+pub mod durable;
+pub use durable::{FileDeadLetterConfig, FileDeadLetters, FileDeliveryLog, FileLogConfig};
+
 /// Retry settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

@@ -25,7 +25,7 @@ pub fn dispatch(handlers: &[Registration], input: &[u8]) -> Vec<u8> {
             handler,
             invocation,
         }) => match handlers.iter().find(|r| r.name == handler) {
-            Some(reg) => (reg.handler)(&invocation),
+            Some(reg) => crate::persona_cache::scoped(|| (reg.handler)(&invocation)),
             None => HandlerResult::fail(format!("unknown handler {handler:?}")),
         },
         Err(e) => HandlerResult::fail(format!("bad call envelope: {e}")),

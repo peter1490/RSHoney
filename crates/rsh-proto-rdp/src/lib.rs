@@ -10,11 +10,15 @@
 //!    binding (legacy and nonce-hash) and decryption of `TSCredentials`;
 //! 4. Early User Authorization Result for `HYBRID_EX`;
 //! 5. MCS Connect Initial / Response (GCC client and server data blocks), Erect Domain, Attach
-//!    User and Channel Join, then the Client Info PDU, licensing and a persona-defined ending.
+//!    User and Channel Join, then the Client Info PDU, licensing and a persona-defined ending;
+//! 6. standard RDP security ([`stdsec`]: RSA key exchange with the persona's certificate and
+//!    key, RC4 and MAC), so Client Info credentials of non-NLA clients are captured;
+//! 7. RDSTLS (redirection credentials and auto-reconnect cookies inside TLS);
+//! 8. capability exchange and connection finalisation from persona data (no graphics).
 //!
 //! A graphical session is out of scope: the caller relays the whole TCP connection to a
-//! sandboxed VM before this engine is involved when policy wants one. Standard RDP security
-//! (RC4 with RSA key exchange) is not implemented and must be refused by the persona.
+//! sandboxed VM before this engine is involved when policy wants one. FIPS encryption is not
+//! implemented.
 //!
 //! Entry point: [`serve_connection`]. Configuration: [`RdpPersona`]. Telemetry and services:
 //! [`RdpHandler`] and [`RdpEvent`].
@@ -35,11 +39,12 @@ pub mod events;
 mod nla;
 pub mod persona;
 pub mod sealing;
+pub mod stdsec;
 
 pub use engine::{RdpError, serve_connection};
 pub use events::{
-    BindingScheme, CredentialSource, DisconnectReason, NegotiationResult, RdpEvent, RdpHandler,
-    RdpSummary, Stage,
+    BindingScheme, CredentialSource, DisconnectReason, NegotiationResult, RdpEvent,
+    RdpExtensionEvent, RdpHandler, RdpSummary, Stage,
 };
 pub use nla::{binding_hash, classify_token, client_binding, server_binding};
 pub use persona::{PersonaError, RdpPersona, SecurityProtocol};

@@ -56,6 +56,49 @@ pub struct MarkerDescriptor {
     pub protocol: ProtocolMarkers,
     /// Follow-up token tables.
     pub follow_up: FollowUpMarkers,
+    /// HTTP body decoding (chunked re-assembly, gzip and deflate) before scanning.
+    #[serde(default)]
+    pub body: BodyMarkers,
+}
+
+/// How HTTP request bodies are decoded before the extractors scan them
+/// ([`crate::body::decode_body`]). Transfer codings are undone first (`chunked`, named by
+/// [`HeaderMarkers::chunked`] on the [`HeaderMarkers::transfer_encoding`] header), then
+/// content codings in reverse order of application. Every stage is bounded by `max_output`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BodyMarkers {
+    /// Decode bodies at all.
+    pub enabled: bool,
+    /// Name of the content-coding header (lower case).
+    pub content_encoding: String,
+    /// Coding tokens meaning gzip (lower case).
+    pub gzip: Vec<String>,
+    /// Coding tokens meaning deflate (lower case; zlib framing, raw DEFLATE accepted too).
+    pub deflate: Vec<String>,
+    /// Inflate a body that starts with the gzip magic even without a coding header.
+    pub sniff_gzip: bool,
+    /// Bytes produced by each decoding stage (the rest is dropped and noted as truncated).
+    pub max_output: usize,
+    /// Chunks re-assembled; further chunks are ignored and noted.
+    pub max_chunks: usize,
+    /// Content codings undone (a chain such as `gzip, gzip` beyond this is left encoded).
+    pub max_codings: usize,
+}
+
+impl Default for BodyMarkers {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            content_encoding: "content-encoding".into(),
+            gzip: vec!["gzip".into(), "x-gzip".into()],
+            deflate: vec!["deflate".into()],
+            sniff_gzip: true,
+            max_output: 256 * 1024,
+            max_chunks: 4096,
+            max_codings: 2,
+        }
+    }
 }
 
 /// Work caps for one observation. They bound time and memory on hostile input.
@@ -442,6 +485,13 @@ impl MarkerDescriptor {
         if l.max_decode_layers > 16 || l.max_wrap_depth > 8 || l.max_field_scan == 0 {
             return Err(NoveltyError::Descriptor(
                 "limits out of range (max_decode_layers <= 16, max_wrap_depth <= 8, max_field_scan > 0)".into(),
+            ));
+        }
+        let b = &self.body;
+        if b.max_output > 64 * 1024 * 1024 || b.max_codings > 8 || b.max_chunks > 1 << 20 {
+            return Err(NoveltyError::Descriptor(
+                "body limits out of range (max_output <= 64 MiB, max_codings <= 8, max_chunks <= 2^20)"
+                    .into(),
             ));
         }
         self.compile().map(|_| ())

@@ -2,6 +2,11 @@
 //! output.
 
 use crate::option::{IAC, SB, SE, Verb};
+use crate::persona::SubnegIac;
+
+/// `START_TLS` option number and its `FOLLOWS` sub-command.
+const START_TLS: u8 = 46;
+const FOLLOWS: u8 = 1;
 
 /// One decoded unit of client input.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +46,10 @@ pub(crate) struct Decoder {
     sb_buf: Vec<u8>,
     sb_dropped: usize,
     sb_max: usize,
+    sb_malformed: bool,
+    iac_mode: SubnegIac,
+    /// Stop decoding right after `IAC SB START_TLS FOLLOWS IAC SE` (TLS follows).
+    pub stop_on_tls_follows: bool,
 }
 
 impl Decoder {
@@ -51,7 +60,16 @@ impl Decoder {
             sb_buf: Vec::new(),
             sb_dropped: 0,
             sb_max,
+            sb_malformed: false,
+            iac_mode: SubnegIac::EndAndProcess,
+            stop_on_tls_follows: false,
         }
+    }
+
+    /// Sets the treatment of `IAC x` inside a subnegotiation.
+    pub fn with_iac_mode(mut self, mode: SubnegIac) -> Self {
+        self.iac_mode = mode;
+        self
     }
 
     /// Whether the decoder is inside a subnegotiation (for end-of-stream reporting).
@@ -76,6 +94,7 @@ impl Decoder {
     }
 
     fn sb_end(&mut self, malformed: bool, out: &mut Vec<Token>) {
+        let malformed = malformed || std::mem::take(&mut self.sb_malformed);
         out.push(Token::Subneg {
             option: self.sb_option,
             data: std::mem::take(&mut self.sb_buf),
@@ -84,15 +103,17 @@ impl Decoder {
         });
     }
 
-    /// Decodes `input`, appending tokens to `out`. Consecutive data bytes are merged.
-    pub fn feed(&mut self, input: &[u8], out: &mut Vec<Token>) {
+    /// Decodes `input`, appending tokens to `out`. Consecutive data bytes are merged. Returns
+    /// the bytes consumed: all of them, unless `stop_on_tls_follows` stopped the decoding
+    /// after the client's `START_TLS FOLLOWS` (the rest is TLS).
+    pub fn feed(&mut self, input: &[u8], out: &mut Vec<Token>) -> usize {
         let mut data: Vec<u8> = Vec::new();
         let flush = |data: &mut Vec<u8>, out: &mut Vec<Token>| {
             if !data.is_empty() {
                 out.push(Token::Data(std::mem::take(data)));
             }
         };
-        for &b in input {
+        for (i, &b) in input.iter().enumerate() {
             match self.state {
                 State::Data => {
                     if b == IAC {
@@ -135,21 +156,43 @@ impl Decoder {
                 }
                 State::SbIac => {
                     if b == SE {
+                        let follows = self.stop_on_tls_follows
+                            && self.sb_option == START_TLS
+                            && self.sb_buf == [FOLLOWS]
+                            && self.sb_dropped == 0;
                         self.sb_end(false, out);
                         self.state = State::Data;
+                        if follows {
+                            flush(&mut data, out);
+                            return i.saturating_add(1);
+                        }
                     } else if b == IAC {
                         self.sb_push(IAC);
                         self.state = State::SbData;
                     } else {
-                        // `IAC x` inside a subnegotiation ends it; `x` is then processed as
-                        // a command (as BSD-derived servers do).
-                        self.sb_end(true, out);
-                        match Verb::from_byte(b) {
-                            Some(v) => self.state = State::Neg(v),
-                            None if b == SB => self.state = State::SbOption,
-                            None => {
+                        match self.iac_mode {
+                            SubnegIac::Keep => {
+                                self.sb_push(IAC);
+                                self.sb_push(b);
+                                self.sb_malformed = true;
+                                self.state = State::SbData;
+                            }
+                            SubnegIac::EndAndDrop => {
+                                self.sb_end(true, out);
                                 self.state = State::Data;
-                                out.push(Token::Command(b));
+                            }
+                            SubnegIac::EndAndProcess => {
+                                // `IAC x` ends the subnegotiation; `x` is then processed as a
+                                // command.
+                                self.sb_end(true, out);
+                                match Verb::from_byte(b) {
+                                    Some(v) => self.state = State::Neg(v),
+                                    None if b == SB => self.state = State::SbOption,
+                                    None => {
+                                        self.state = State::Data;
+                                        out.push(Token::Command(b));
+                                    }
+                                }
                             }
                         }
                     }
@@ -157,6 +200,7 @@ impl Decoder {
             }
         }
         flush(&mut data, out);
+        input.len()
     }
 }
 
@@ -186,7 +230,7 @@ mod tests {
         let mut d = Decoder::new(max);
         let mut out = Vec::new();
         for c in chunks {
-            d.feed(c, &mut out);
+            let _ = d.feed(c, &mut out);
         }
         out
     }

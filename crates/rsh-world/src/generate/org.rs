@@ -401,6 +401,7 @@ fn address_plan(
             network,
             gateway,
             description,
+            network6: None,
         });
         next_id += 1;
         Ok(())
@@ -483,6 +484,8 @@ fn address_plan(
         public_ranges,
         private_supernet: supernet,
         subnets,
+        prefix6: None,
+        public_prefix6: None,
     })
 }
 

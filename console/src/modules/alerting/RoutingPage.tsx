@@ -98,6 +98,22 @@ import {
   WEBHOOK_EVENTS,
   WEBHOOK_EVENT_LABEL,
 } from './vocab';
+import {
+  CalendarFields,
+  DigestFields,
+  MAX_SEVERITY_CHOICES,
+  RateLimitFields,
+  calendarBody,
+  calendarDraft,
+  describeCalendar,
+  describeDigest,
+  describeMaxSeverity,
+  describeRate,
+  digestBody,
+  digestDraft,
+  rateBody,
+  rateDraft,
+} from './schedule';
 import { paths, type RoutingTab } from '@/app/paths';
 import { GatedButton } from '@/components/access';
 
@@ -442,8 +458,13 @@ function RouteDialog({
   const [exclude, setExclude] = useState((spec?.exclude_rules ?? []).join(', '));
   const [integration, setIntegration] = useState(spec?.integration ?? '');
   const [enabled, setEnabled] = useState(spec?.enabled !== false);
+  const [rate, setRate] = useState(() => rateDraft(spec?.rate_limit));
+  const [digest, setDigest] = useState(() => digestDraft(spec?.digest));
   const err = current ? m.replace.error : m.create.error;
+  const rateLimit = rateBody(rate);
+  const digestSpec = digestBody(digest);
   const save = () => {
+    if (rateLimit === undefined || digestSpec === undefined) return;
     const body: NotificationRoute = {
       name: name.trim(),
       channel,
@@ -453,6 +474,8 @@ function RouteDialog({
       exclude_rules: splitList(exclude),
       integration: integration.trim() || null,
       enabled,
+      rate_limit: rateLimit,
+      digest: digestSpec,
     };
     void attempt(
       () => m.save(body, current ? { id: current.id, etag: current.etag } : null),
@@ -470,8 +493,8 @@ function RouteDialog({
       editing={!!current}
       saving={m.create.isPending || m.replace.isPending}
       error={err}
-      shown={['name', 'integration']}
-      canSave={name.trim() !== ''}
+      shown={['name', 'integration', 'rate_limit', 'digest']}
+      canSave={name.trim() !== '' && rateLimit !== undefined && digestSpec !== undefined}
       onSave={save}
       deleteOperation="deleteNotificationRoute"
       deleting={m.remove.isPending}
@@ -532,6 +555,8 @@ function RouteDialog({
       >
         <TextInput mono value={integration} onChange={(e) => setIntegration(e.target.value)} />
       </Field>
+      <RateLimitFields value={rate} onChange={setRate} error={(f) => fieldError(err, f)} />
+      <DigestFields value={digest} onChange={setDigest} error={(f) => fieldError(err, f)} />
       <Checkbox label="Enabled" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
     </SpecDialog>
   );
@@ -573,6 +598,20 @@ function RoutesTab() {
         id: 'rules',
         header: 'Rules',
         value: (r) => (r.spec.rules?.length ? r.spec.rules : ['every rule']),
+        width: 200,
+        sortable: false,
+      },
+      {
+        id: 'rate_limit',
+        header: 'Rate limit',
+        value: (r) => describeRate(r.spec.rate_limit),
+        width: 220,
+        sortable: false,
+      },
+      {
+        id: 'digest',
+        header: 'Digest',
+        value: (r) => describeDigest(r.spec.digest),
         width: 200,
         sortable: false,
       },
@@ -1377,19 +1416,25 @@ function WindowDialog({
   const [repeat, setRepeat] = useState(spec?.repeat_every ?? '');
   const [until, setUntil] = useState(toLocalInput(spec?.until));
   const [reason, setReason] = useState(spec?.reason ?? '');
+  const [maxSeverity, setMaxSeverity] = useState<Severity | ''>(spec?.max_severity ?? '');
+  const [calendar, setCalendar] = useState(() => calendarDraft(spec?.calendar));
   const err = current ? m.replace.error : m.create.error;
   const s = fromLocalInput(start);
   const e = fromLocalInput(end);
+  const cal = calendarBody(calendar);
   const save = () => {
-    if (!s || !e) return;
+    if (!s || !e || cal === undefined) return;
     const body: MaintenanceWindow = {
       start: s,
       end: e,
       decoys: splitList(decoys),
       sensors: splitList(sensors),
       sensor_groups: splitList(groups),
-      repeat_every: repeat.trim() || null,
-      until: fromLocalInput(until),
+      // With a calendar, the contract wants no repeat_every / until.
+      repeat_every: cal ? null : repeat.trim() || null,
+      until: cal ? null : fromLocalInput(until),
+      max_severity: maxSeverity === '' ? null : maxSeverity,
+      calendar: cal,
       reason,
     };
     void attempt(
@@ -1408,8 +1453,17 @@ function WindowDialog({
       editing={!!current}
       saving={m.create.isPending || m.replace.isPending}
       error={err}
-      shown={['start', 'end', 'decoys', 'repeat_every', 'until', 'reason']}
-      canSave={!!s && !!e && reason.trim() !== ''}
+      shown={[
+        'start',
+        'end',
+        'decoys',
+        'repeat_every',
+        'until',
+        'reason',
+        'max_severity',
+        'calendar',
+      ]}
+      canSave={!!s && !!e && reason.trim() !== '' && cal !== undefined}
       onSave={save}
       deleteOperation="deleteMaintenanceWindow"
       deleting={m.remove.isPending}
@@ -1439,7 +1493,11 @@ function WindowDialog({
         </Field>
         <Field
           label="End (UTC)"
-          hint="At most 7 days after the start"
+          hint={
+            calendar.on
+              ? 'Occurrences start before it (at most 366 days after the start)'
+              : 'At most 7 days after the start'
+          }
           error={fieldError(err, 'end')}
         >
           <TextInput type="datetime-local" value={end} onChange={(ev) => setEnd(ev.target.value)} />
@@ -1456,26 +1514,40 @@ function WindowDialog({
           <TextInput mono value={groups} onChange={(ev) => setGroups(ev.target.value)} />
         </Field>
       </div>
-      <div className={styles.grid}>
-        <Field
-          label="Repeat every (optional)"
-          hint="e.g. 7d"
-          error={fieldError(err, 'repeat_every')}
-        >
-          <TextInput mono value={repeat} onChange={(ev) => setRepeat(ev.target.value)} />
-        </Field>
-        <Field
-          label="Until (UTC)"
-          hint="Required with a repeat; at most 366 days"
-          error={fieldError(err, 'until')}
-        >
-          <TextInput
-            type="datetime-local"
-            value={until}
-            onChange={(ev) => setUntil(ev.target.value)}
-          />
-        </Field>
-      </div>
+      <Field
+        label="Hold back up to"
+        hint="The most severe alert held during the window; more severe ones still go"
+        error={fieldError(err, 'max_severity')}
+      >
+        <Select<Severity | ''>
+          value={maxSeverity}
+          onChange={setMaxSeverity}
+          options={MAX_SEVERITY_CHOICES}
+        />
+      </Field>
+      <CalendarFields value={calendar} onChange={setCalendar} error={(f) => fieldError(err, f)} />
+      {!calendar.on && (
+        <div className={styles.grid}>
+          <Field
+            label="Repeat every (optional)"
+            hint="e.g. 7d"
+            error={fieldError(err, 'repeat_every')}
+          >
+            <TextInput mono value={repeat} onChange={(ev) => setRepeat(ev.target.value)} />
+          </Field>
+          <Field
+            label="Until (UTC)"
+            hint="Required with a repeat; at most 366 days"
+            error={fieldError(err, 'until')}
+          >
+            <TextInput
+              type="datetime-local"
+              value={until}
+              onChange={(ev) => setUntil(ev.target.value)}
+            />
+          </Field>
+        </div>
+      )}
       <Field label="Reason" error={fieldError(err, 'reason')}>
         <Textarea value={reason} onChange={(ev) => setReason(ev.target.value)} rows={2} />
       </Field>
@@ -1519,8 +1591,20 @@ function WindowsTab() {
       {
         id: 'repeat',
         header: 'Repeats',
-        value: (w) => (w.spec.repeat_every ? `every ${w.spec.repeat_every}` : 'once'),
-        width: 120,
+        value: (w) =>
+          w.spec.calendar
+            ? describeCalendar(w.spec.calendar)
+            : w.spec.repeat_every
+              ? `every ${w.spec.repeat_every}`
+              : 'once',
+        width: 220,
+        sortable: false,
+      },
+      {
+        id: 'max_severity',
+        header: 'Held back',
+        value: (w) => describeMaxSeverity(w.spec.max_severity),
+        width: 140,
         sortable: false,
       },
       { id: 'reason', header: 'Reason', value: (w) => w.spec.reason, width: 260, sortable: false },

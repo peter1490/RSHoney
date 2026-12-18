@@ -241,11 +241,16 @@ impl Session {
 /// alternatives, not nested); everything else, `[` included, is literal. Gives up (no match)
 /// past a fixed work budget.
 pub(crate) fn glob_match(pat: &[u8], name: &[u8]) -> bool {
-    let mut budget = GLOB_BUDGET;
-    glob(pat, name, &mut budget)
+    glob_match_with(pat, name, true)
 }
 
-fn glob(pat: &[u8], name: &[u8], budget: &mut u32) -> bool {
+/// [`glob_match`], with `{a,b}` recognised only when `braces`.
+pub(crate) fn glob_match_with(pat: &[u8], name: &[u8], braces: bool) -> bool {
+    let mut budget = GLOB_BUDGET;
+    glob(pat, name, &mut budget, braces)
+}
+
+fn glob(pat: &[u8], name: &[u8], budget: &mut u32, braces: bool) -> bool {
     if *budget == 0 {
         return false;
     }
@@ -260,27 +265,31 @@ fn glob(pat: &[u8], name: &[u8], budget: &mut u32) -> bool {
                 let n = rest.iter().take_while(|&&b| b == b'*').count();
                 rest.get(n..).unwrap_or_default()
             };
-            (0..=name.len()).any(|i| glob(rest, name.get(i..).unwrap_or_default(), budget))
+            (0..=name.len()).any(|i| glob(rest, name.get(i..).unwrap_or_default(), budget, braces))
         }
         b'?' => match name.split_first() {
-            Some((_, tail)) => glob(rest, tail, budget),
+            Some((_, tail)) => glob(rest, tail, budget, braces),
             None => false,
         },
-        b'{' => match rest.iter().position(|&b| b == b'}') {
+        b'{' if braces => match rest.iter().position(|&b| b == b'}') {
             Some(end) => {
                 let inner = rest.get(..end).unwrap_or_default();
                 let after = rest.get(end.saturating_add(1)..).unwrap_or_default();
                 inner.split(|&b| b == b',').any(|alt| {
                     let mut p = alt.to_vec();
                     p.extend_from_slice(after);
-                    glob(&p, name, budget)
+                    glob(&p, name, budget, braces)
                 })
             }
             None => {
-                name.first() == Some(&c) && glob(rest, name.get(1..).unwrap_or_default(), budget)
+                name.first() == Some(&c)
+                    && glob(rest, name.get(1..).unwrap_or_default(), budget, braces)
             }
         },
-        _ => name.first() == Some(&c) && glob(rest, name.get(1..).unwrap_or_default(), budget),
+        _ => {
+            name.first() == Some(&c)
+                && glob(rest, name.get(1..).unwrap_or_default(), budget, braces)
+        }
     }
 }
 

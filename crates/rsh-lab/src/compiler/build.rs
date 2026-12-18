@@ -56,6 +56,12 @@ pub struct BuildOptions {
     pub diff: DiffOptions,
     /// Gate; [`NOT_MEASURED`] components are added to `waive`.
     pub gate: GateConfig,
+    /// Per-class floors: a timing class whose answers showed at least
+    /// `class_floor_min_samples` floor samples pads to its own floor (the median of its samples)
+    /// instead of the base floor. Off: one floor for every answer.
+    pub class_floors: bool,
+    /// Fewest floor samples a class needs for a floor of its own.
+    pub class_floor_min_samples: usize,
 }
 
 impl BuildOptions {
@@ -68,9 +74,15 @@ impl BuildOptions {
             captures_out,
             diff: DiffOptions::default(),
             gate: GateConfig::default(),
+            class_floors: true,
+            class_floor_min_samples: DEFAULT_CLASS_FLOOR_MIN_SAMPLES,
         }
     }
 }
+
+/// Default of [`BuildOptions::class_floor_min_samples`]: a warm-up and one repetition of a
+/// five-probe class, or four repetitions of a two-probe class.
+pub const DEFAULT_CLASS_FLOOR_MIN_SAMPLES: usize = 8;
 
 /// Per-probe outcome.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +140,13 @@ pub struct BuildReport {
     /// whose answers cost the replica more or less than the floor.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub residuals_by_class_us: BTreeMap<String, (usize, i64)>,
+    /// `per-class` (classes with enough samples pad to their own floor) or `global`.
+    #[serde(default)]
+    pub floor_mode: String,
+    /// Per timing class with a floor of its own, in the last repetition: floor samples it was
+    /// computed from and its floor minus the base floor (µs).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub class_floors_us: BTreeMap<String, (usize, i64)>,
     pub sets: Vec<SetOutcome>,
     pub probes: Vec<ProbeOutcome>,
     /// Probes not replayed (non-TCP transports): not measured.
@@ -253,6 +272,7 @@ pub async fn build(
     let mut corrections: Vec<i64> = Vec::new();
     let mut residuals: Vec<i64> = Vec::new();
     let mut by_class: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    let mut class_floors_out: BTreeMap<String, (usize, i64)> = BTreeMap::new();
     let mut probes_out = Vec::new();
     let mut skipped = Vec::new();
     let mut diffs = Vec::new();
@@ -310,6 +330,15 @@ pub async fn build(
         // measured before every repetition and reported.
         let mut dirs = Vec::new();
         let mut insitu: Vec<i64> = Vec::new();
+        // Per timing class: floor samples; per route: how many answers of each class it gave.
+        let mut insitu_by_class: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        let mut route_classes: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+        let class_of = |probe: &str| -> Option<String> {
+            an.probes
+                .iter()
+                .find(|p| p.probe == probe)
+                .map(|p| p.route_class.clone())
+        };
         let warmup_root = opts.captures_out.join(".warmup");
         for k in 0..=opts.reps.max(1) {
             let warmup = k == 0;
@@ -321,24 +350,48 @@ pub async fn build(
             rep.set_floor(std::time::Duration::from_micros(
                 u64::try_from(used_us).unwrap_or(0),
             ));
-            let _ = rep.take_delays();
+            let floors_now = if opts.class_floors {
+                class_floor_corrections(
+                    &insitu_by_class,
+                    used_us,
+                    opts.class_floor_min_samples.max(1),
+                )
+            } else {
+                BTreeMap::new()
+            };
+            rep.set_route_floors(route_corrections(&route_classes, &floors_now));
+            let _ = rep.take_first_answers();
             let root = if warmup {
                 warmup_root.as_path()
             } else {
                 opts.captures_out.as_path()
             };
             let dir = capture(&set, &target, &copts, env.clone(), root).await?;
-            let paired = answer_residuals(&dir, &rep.take_delays())?;
-            let res: Vec<i64> = paired.iter().map(|(_, r)| *r).collect();
-            // Floor each answer actually had: its residual plus the floor in use.
-            insitu.extend(res.iter().map(|r| r.saturating_add(used_us)));
+            let paired = answer_residuals(&dir, &rep.take_first_answers())?;
+            let res: Vec<i64> = paired.iter().map(|a| a.residual_us).collect();
+            // Floor each answer actually had: its residual plus the floor it was padded with.
+            for a in &paired {
+                let had = a
+                    .residual_us
+                    .saturating_add(i64::try_from(a.floor_us).unwrap_or(i64::MAX));
+                insitu.push(had);
+                if let Some(c) = class_of(&a.probe) {
+                    insitu_by_class.entry(c.clone()).or_default().push(had);
+                    *route_classes
+                        .entry(a.route.clone())
+                        .or_default()
+                        .entry(c)
+                        .or_default() += 1;
+                }
+            }
             if warmup {
                 let _ = std::fs::remove_dir_all(&warmup_root);
                 continue;
             }
-            for (probe, r) in &paired {
-                if let Some(p) = an.probes.iter().find(|p| &p.probe == probe) {
-                    by_class.entry(p.route_class.clone()).or_default().push(*r);
+            class_floors_out = floors_now;
+            for a in &paired {
+                if let Some(c) = class_of(&a.probe) {
+                    by_class.entry(c).or_default().push(a.residual_us);
                 }
             }
             floors.push(u64::try_from(f_us).unwrap_or(0));
@@ -362,12 +415,15 @@ pub async fn build(
                 continue;
             }
             let compiled_tier = tier_of(&an.corpus.set, &p.probe);
-            let tier =
-                if p.passed && matches!(compiled_tier.as_str(), "exact" | "parametric" | "class") {
-                    compiled_tier.clone()
-                } else {
-                    "failed".to_owned()
-                };
+            let tier = if p.passed
+                && matches!(
+                    compiled_tier.as_str(),
+                    "exact" | "parametric" | "class" | "policy"
+                ) {
+                compiled_tier.clone()
+            } else {
+                "failed".to_owned()
+            };
             probes_out.push(ProbeOutcome {
                 set: an.corpus.set.clone(),
                 probe: p.probe.clone(),
@@ -441,6 +497,12 @@ pub async fn build(
                 .iter()
                 .map(|(c, v)| (c.clone(), (v.len(), median_i64(v).unwrap_or(0))))
                 .collect(),
+            floor_mode: if opts.class_floors {
+                "per-class".into()
+            } else {
+                "global".into()
+            },
+            class_floors_us: class_floors_out,
             sets,
             probes: probes_out,
             skipped,
@@ -464,13 +526,62 @@ fn median_i64(v: &[i64]) -> Option<i64> {
 /// Most answers paired per repetition.
 const MAX_RESIDUALS: usize = 1 << 20;
 
-/// For every run of the capture in `dir` whose client address has a noted target delay: the
-/// probe, and the first byte time the rig measured for its first answered `recv` step minus
-/// that target (µs).
+/// One answer paired with the rig's measurement of it.
+struct Paired {
+    probe: String,
+    /// First byte measured by the rig minus the target delay (µs).
+    residual_us: i64,
+    /// Floor the replica padded this answer with (µs).
+    floor_us: u64,
+    route: String,
+}
+
+/// Per timing class with at least `min` floor samples: its floor (median sample) minus the
+/// base floor `base_us`, with the number of samples.
+fn class_floor_corrections(
+    samples: &BTreeMap<String, Vec<i64>>,
+    base_us: i64,
+    min: usize,
+) -> BTreeMap<String, (usize, i64)> {
+    samples
+        .iter()
+        .filter(|(_, v)| v.len() >= min)
+        .filter_map(|(c, v)| {
+            median_i64(v).map(|m| (c.clone(), (v.len(), m.max(0).saturating_sub(base_us))))
+        })
+        .collect()
+}
+
+/// Floor correction per route: that of the timing class it answered most often (ties: the
+/// first class by name); routes of a class without a floor of its own get none.
+fn route_corrections(
+    route_classes: &BTreeMap<String, BTreeMap<String, usize>>,
+    class_floors: &BTreeMap<String, (usize, i64)>,
+) -> std::collections::HashMap<String, i64> {
+    let mut out = std::collections::HashMap::new();
+    for (route, classes) in route_classes {
+        let mut best: Option<(&String, usize)> = None;
+        for (c, n) in classes {
+            if best.is_none_or(|(_, bn)| *n > bn) {
+                best = Some((c, *n));
+            }
+        }
+        if let Some((c, _)) = best
+            && let Some((_, corr)) = class_floors.get(c)
+        {
+            out.insert(route.clone(), *corr);
+        }
+    }
+    out
+}
+
+/// For every run of the capture in `dir` whose client address has a noted first answer: the
+/// probe, the first byte time the rig measured for its first answered `recv` step minus that
+/// answer's target (µs), the floor it was padded with and the route.
 fn answer_residuals(
     dir: &Path,
-    delays: &std::collections::HashMap<std::net::SocketAddr, u64>,
-) -> Result<Vec<(String, i64)>, CompileError> {
+    delays: &std::collections::HashMap<std::net::SocketAddr, replica::FirstAnswer>,
+) -> Result<Vec<Paired>, CompileError> {
     let caps = Captures::load(&[dir.to_path_buf()])?;
     let mut out = Vec::new();
     for r in &caps.runs {
@@ -496,8 +607,13 @@ fn answer_residuals(
             continue;
         };
         let m = i64::try_from(measured).unwrap_or(i64::MAX);
-        let t = i64::try_from(*target).unwrap_or(i64::MAX);
-        out.push((r.run.probe.clone(), m.saturating_sub(t)));
+        let t = i64::try_from(target.delay_us).unwrap_or(i64::MAX);
+        out.push(Paired {
+            probe: r.run.probe.clone(),
+            residual_us: m.saturating_sub(t),
+            floor_us: target.floor_us,
+            route: target.route.clone(),
+        });
     }
     Ok(out)
 }
@@ -533,10 +649,12 @@ async fn calibrate_with_rig(
             }),
         ],
         file: PathBuf::new(),
+        fresh_server: false,
     };
     let cal = ProbeSet {
         set: format!("{}-calibration", set.set),
         version: 1,
+        format: 1,
         description: None,
         probes: vec![probe],
         files: Vec::new(),
@@ -612,6 +730,25 @@ pub fn markdown(r: &BuildReport) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+    }
+    if r.floor_mode == "per-class" {
+        let mut v: Vec<(&String, &(usize, i64))> = r.class_floors_us.iter().collect();
+        v.sort_by_key(|(c, (_, m))| (std::cmp::Reverse(m.unsigned_abs()), (*c).clone()));
+        s.push_str(&format!(
+            "Floors: per class. {} classes padded to a floor of their own in the last repetition; largest corrections to the base floor (floor samples, µs): {}.\n\n",
+            r.class_floors_us.len(),
+            if v.is_empty() {
+                "none".to_owned()
+            } else {
+                v.iter()
+                    .take(10)
+                    .map(|(c, (n, m))| format!("{c} ({n}, {m:+})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        ));
+    } else if !r.floor_mode.is_empty() {
+        s.push_str("Floors: one base floor for every answer.\n\n");
     }
     for set in &r.sets {
         s.push_str(&format!(

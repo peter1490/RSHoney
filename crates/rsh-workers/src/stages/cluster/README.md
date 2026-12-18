@@ -180,3 +180,22 @@ rsh-cluster behaviour, worth calibrating on traffic.
   no ordered command list; a sessionise-side sequence digest would enable it.
 * The actor identifiers rsh-cluster assigns (`act_000001`) are not written back to events or
   sessions (`rshoney.actor.id` comes from the attribute stage).
+* Analyst operations (`ops`, rsh-store namespace `cluster_ops`): documents `{"id", "actor",
+  "expected_revision", "action", "requested_by", "requested_at", "status", "detail",
+  "new_actors"}` written by the API with status `pending` are polled every
+  `poll_interval_ms`, applied once by the lane that owns the actor, and written back
+  `applied` (engine operation id in `detail`) or `refused` (reason in `detail`) after the
+  checkpoint holding the outcome commits. A stale revision is refused with the current
+  revision, as a decimal string, in `detail`. An undo may name an engine operation id or
+  the `id` of an earlier request (resolved through its outcome or its document, keyed by
+  `id`; it waits while that request is pending; requests applied before operation ids were
+  recorded, or whose document expired, cannot be undone by request id).
+* Actor rows carry `cluster_revision:<n>` (one tag, the highest seen), from the
+  `actor_revisions` the stage adds to its finding details. Only change types the descriptor
+  gives a finding severity write rows, so the tag can lag behind the engine; a request built
+  on a lagging revision is refused as stale, with the current revision in `detail`. The listing has no
+  cursor (first `max_keys_per_poll` keys); settled documents expire after
+  `settled_ttl_secs`. The store must support revisions (both rsh-store stores do). No test
+  covers the queue yet.
+* `maintain()` is followed by `expire()` (sources, links, actors); expiry continues on later
+  ticks while work remains.

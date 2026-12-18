@@ -388,6 +388,9 @@ pub enum CloseReason {
     Evicted,
     /// The rule was removed from the pack.
     RuleRemoved,
+    /// A more severe alert of the same exclusive group opened for the same activity
+    /// ([`Alert::superseded_by`] names it).
+    Superseded,
 }
 
 /// An alert: one open problem, fed by every firing that shares its deduplication key.
@@ -447,6 +450,16 @@ pub struct Alert {
     /// The previous alert with the same key, when this one re-opened a closed problem.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_alert: Option<String>,
+    /// Exclusive group of the rule at opening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive_group: Option<String>,
+    /// Activity key within the exclusive group (hash of the `exclusive.by` values, or of the
+    /// deduplication values).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+    /// The more severe alert that superseded this one (close reason `superseded`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
 }
 
 /// Why a destination is being told about an alert.
@@ -539,6 +552,12 @@ pub enum AlertAction {
         /// What was hidden.
         firing: SuppressedFiring,
     },
+    /// Notifications withheld from one destination (digest schedule or rate limit),
+    /// released together.
+    Digest {
+        /// The digest.
+        digest: crate::throttle::Digest,
+    },
 }
 
 impl AlertAction {
@@ -548,7 +567,15 @@ impl AlertAction {
             AlertAction::Opened { alert, .. }
             | AlertAction::Updated { alert, .. }
             | AlertAction::Closed { alert, .. } => Some(alert),
-            AlertAction::Suppressed { .. } => None,
+            AlertAction::Suppressed { .. } | AlertAction::Digest { .. } => None,
+        }
+    }
+
+    /// The digest, for the `Digest` variant.
+    pub fn digest(&self) -> Option<&crate::throttle::Digest> {
+        match self {
+            AlertAction::Digest { digest } => Some(digest),
+            _ => None,
         }
     }
 
@@ -558,7 +585,7 @@ impl AlertAction {
             AlertAction::Opened { routes, .. }
             | AlertAction::Updated { routes, .. }
             | AlertAction::Closed { routes, .. } => routes,
-            AlertAction::Suppressed { .. } => &[],
+            AlertAction::Suppressed { .. } | AlertAction::Digest { .. } => &[],
         }
     }
 
@@ -569,6 +596,7 @@ impl AlertAction {
             AlertAction::Updated { .. } => "updated",
             AlertAction::Closed { .. } => "closed",
             AlertAction::Suppressed { .. } => "suppressed",
+            AlertAction::Digest { .. } => "digest",
         }
     }
 }

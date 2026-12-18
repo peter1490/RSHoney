@@ -251,14 +251,29 @@ impl HoneyRegistry {
             return Vec::new();
         }
         let comparable = record.secret.kind == SecretKind::Plaintext;
-        let secret_hash = record.secret.secret_hash.as_ref().filter(|_| comparable);
         let name_ids: &[String] = name
             .filter(|n| n.is_matchable())
             .and_then(|n| g.by_local.get(&n.local))
             .map_or(&[], Vec::as_slice);
-        let secret_ids: &[String] = secret_hash
-            .and_then(|h| g.by_secret.get(h))
-            .map_or(&[], Vec::as_slice);
+        // The record's own hash, then its hashes under the other peppers of a rotation in
+        // progress (a credential registered before the switch has no hash under the new one).
+        let mut secret_ids: Vec<String> = Vec::new();
+        if comparable {
+            let hashes = record.secret.secret_hash.iter().chain(
+                record
+                    .alt_hashes
+                    .iter()
+                    .filter_map(|a| a.secret_hash.as_ref()),
+            );
+            for h in hashes {
+                for id in g.by_secret.get(h).map_or(&[][..], Vec::as_slice) {
+                    if !secret_ids.contains(id) {
+                        secret_ids.push(id.clone());
+                    }
+                }
+            }
+        }
+        let secret_ids = secret_ids.as_slice();
         let hit = |id: &String, kind: HoneyMatchKind| {
             g.by_id.get(id).map(|(c, _)| HoneyHit {
                 kind,

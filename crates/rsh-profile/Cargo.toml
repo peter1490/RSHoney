@@ -12,8 +12,11 @@ rsh-base = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 hex = { workspace = true }
+hmac = { workspace = true }
 indexmap = { workspace = true }
 md-5 = { workspace = true }
+miniz_oxide = "0.9.1"
+crc32fast = "1.5.6"
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

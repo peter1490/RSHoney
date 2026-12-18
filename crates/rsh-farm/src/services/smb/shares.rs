@@ -6,6 +6,14 @@
 //! inside its virtual root (reserved device names, trailing dots and spaces, 8.3 names, long
 //! names). Writes change the actor's overlay only; the service stores written files in the
 //! session's recording when the client closes them. Nothing touches the host filesystem.
+//!
+//! Open files are rsh-vfs handles ([`OpenFiles`]): a file the engine opens at `CREATE` is
+//! opened in the overlay (for reading; for writing at its first write or truncation, so that
+//! browsing never copies base files up), read, written and truncated through that handle,
+//! and closed when the engine reports the open closed, or at the end of the connection. A
+//! file renamed or deleted while open stays readable and writable through its handle, as on
+//! NTFS. When no handle can be had (the world's handle limit, a stale handle), the path is
+//! used, as before handles existed.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,10 +21,10 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use rsh_base::{BoxFuture, Env};
-use rsh_proto_smb::{FileMeta, FsError, OpenIntent, SmbFilesystem, SmbPath};
+use rsh_proto_smb::{BasicInfo, FileMeta, FsError, OpenIntent, SmbFilesystem, SmbPath};
 use rsh_vfs::{
-    Actor, BaseTree, CreateOptions, FileType, Manifest, RenameOptions, Stat, TemplateProvider,
-    VPath, Vfs, VfsEvent, VfsEventKind, VfsObserver, attr,
+    Actor, BaseTree, CreateOptions, FileHandle, FileType, Manifest, OpenOptions, RenameOptions,
+    Stat, TemplateProvider, VPath, Vfs, VfsError, VfsEvent, VfsEventKind, VfsObserver, attr,
 };
 use sha2::{Digest, Sha256};
 
@@ -74,12 +82,16 @@ impl ShareWorld {
         observer: Arc<dyn VfsObserver>,
         store: Option<Arc<dyn rsh_vfs::OverlayStore>>,
     ) -> Result<Self, String> {
-        let manifest =
+        let mut manifest =
             Manifest::from_yaml(manifest).map_err(|e| format!("share {name}: manifest: {e}"))?;
         if manifest.rules.flavor != rsh_vfs::Flavor::Windows {
             return Err(format!(
                 "share {name}: the manifest must use the windows flavour"
             ));
+        }
+        if spec.alternate_streams {
+            // `name:stream[:$DATA]` names a named data stream (NTFS) instead of being refused.
+            manifest.rules.alternate_streams = true;
         }
         if !manifest.rules.drives.is_empty() {
             return Err(format!(
@@ -138,10 +150,40 @@ impl ShareWorld {
         self.errors.map(e)
     }
 
+    /// The comparison key of a share path (`\a\b`) under the share's rules (case folded as
+    /// the manifest says): what [`OpenFiles`] files its handles under.
+    pub fn path_key(&self, path: &str) -> String {
+        fold_path(self.vfs.rules(), path)
+    }
+
     /// Reads a file of `actor` back for storage: at most `keep` bytes, the full size, the
     /// SHA-256 of the whole content, and whether `keep` cut it.
     pub async fn read_back(&self, actor: &Actor, path: &str, keep: u64) -> Option<ReadBack> {
         let st = self.vfs.stat(actor, &vfs_root(), path, true).await.ok()?;
+        self.read_back_from(actor, Source::Path(path), st, keep)
+            .await
+    }
+
+    /// [`ShareWorld::read_back`] through an open handle: the file it opened, even when it was
+    /// renamed or deleted since (delete on close).
+    pub async fn read_back_handle(
+        &self,
+        actor: &Actor,
+        handle: &FileHandle,
+        keep: u64,
+    ) -> Option<ReadBack> {
+        let st = self.vfs.stat_handle(actor, handle).await.ok()?;
+        self.read_back_from(actor, Source::Handle(handle), st, keep)
+            .await
+    }
+
+    async fn read_back_from(
+        &self,
+        actor: &Actor,
+        src: Source<'_>,
+        st: Stat,
+        keep: u64,
+    ) -> Option<ReadBack> {
         if st.file_type != FileType::File {
             return None;
         }
@@ -152,11 +194,11 @@ impl ShareWorld {
             .unwrap_or(u64::MAX)
             .max(1);
         loop {
-            let b = self
-                .vfs
-                .read(actor, &vfs_root(), path, offset, chunk)
-                .await
-                .ok()?;
+            let b = match src {
+                Source::Path(path) => self.vfs.read(actor, &vfs_root(), path, offset, chunk).await,
+                Source::Handle(h) => self.vfs.read_at(actor, h, offset, chunk).await,
+            }
+            .ok()?;
             if b.is_empty() {
                 break;
             }
@@ -174,6 +216,13 @@ impl ShareWorld {
             canonical: st.path,
         })
     }
+}
+
+/// Where a read-back reads: a path of the actor's overlay, or an open handle.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Path(&'a str),
+    Handle(&'a FileHandle),
 }
 
 /// A written file read back from the overlay.
@@ -260,17 +309,204 @@ impl TokenHits {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Open handles of one session
+// ---------------------------------------------------------------------------------------------
+
+/// One rsh-vfs handle held for an engine open.
+#[derive(Clone, Debug)]
+struct OpenEntry {
+    /// Share name, upper case.
+    share: String,
+    /// Comparison key of the path the engine names the open with ([`ShareWorld::path_key`]).
+    key: String,
+    /// That path, as rsh-vfs reads it.
+    path: String,
+    handle: FileHandle,
+    /// Opened for writing.
+    write: bool,
+}
+
+#[derive(Debug, Default)]
+struct OpenInner {
+    /// Opened by the `CREATE` in progress, until the engine reports its outcome.
+    pending: Vec<OpenEntry>,
+    /// Held by the engine's opens, oldest first.
+    active: Vec<OpenEntry>,
+    /// Released by the engine (`CLOSE`, refused `CREATE`) and not closed yet: share and
+    /// handle.
+    closing: Vec<(String, FileHandle)>,
+}
+
+/// The rsh-vfs handles of one SMB session's opens, by share and path.
+///
+/// The engine names opens by path, so handles are found by the path an open was made with
+/// (renames move them along). A handle opened while the engine handles a `CREATE` is kept if
+/// the engine reports the open made ([`OpenFiles::opened`]) and released otherwise; the
+/// engine's report of a closed open releases one handle of its path
+/// ([`OpenFiles::released`]). Released handles are closed by the session's telemetry task;
+/// [`OpenFiles::drain`] gives every handle still held, to close at the end of the
+/// connection. The number of entries is bounded by the worlds' `limits.max_open_handles`.
+#[derive(Debug, Default)]
+pub struct OpenFiles {
+    inner: Mutex<OpenInner>,
+}
+
+impl OpenFiles {
+    fn park(&self, entry: OpenEntry) {
+        self.inner.lock().pending.push(entry);
+    }
+
+    /// The engine's outcome of a `CREATE` of `key` on `share` (upper case): the handles
+    /// opened meanwhile are kept when it succeeded; the others are released and returned
+    /// (share, handle), to be closed.
+    pub fn opened(&self, share: &str, key: &str, ok: bool) -> Vec<(String, FileHandle)> {
+        let mut g = self.inner.lock();
+        let mut released = Vec::new();
+        for e in std::mem::take(&mut g.pending) {
+            if ok && e.share == share && e.key == key {
+                g.active.push(e);
+            } else {
+                released.push((e.share, e.handle));
+            }
+        }
+        g.closing.extend(released.iter().cloned());
+        released
+    }
+
+    /// The engine closed an open of `key` on `share`: one handle of that path is released
+    /// (one opened for writing when the open wrote) and returned, to be closed.
+    pub fn released(&self, share: &str, key: &str, wrote: bool) -> Option<FileHandle> {
+        let mut g = self.inner.lock();
+        let mine = |e: &OpenEntry| e.share == share && e.key == key;
+        let at = g
+            .active
+            .iter()
+            .position(|e| mine(e) && e.write == wrote)
+            .or_else(|| g.active.iter().position(mine))?;
+        let e = g.active.remove(at);
+        g.closing.push((e.share, e.handle.clone()));
+        Some(e.handle)
+    }
+
+    /// A released handle was closed.
+    pub fn closed(&self, share: &str, handle: &FileHandle) {
+        let mut g = self.inner.lock();
+        if let Some(at) = g
+            .closing
+            .iter()
+            .position(|(s, h)| s == share && h == handle)
+        {
+            g.closing.remove(at);
+        }
+    }
+
+    /// Every handle still held (share, handle), the table left empty.
+    pub fn drain(&self) -> Vec<(String, FileHandle)> {
+        let mut g = self.inner.lock();
+        let mut out: Vec<(String, FileHandle)> = std::mem::take(&mut g.closing);
+        out.extend(
+            std::mem::take(&mut g.pending)
+                .into_iter()
+                .chain(std::mem::take(&mut g.active))
+                .map(|e| (e.share, e.handle)),
+        );
+        out
+    }
+
+    /// The newest handle held for `key` on `share`, whether it writes and the path it was
+    /// opened with; with `write`, one that writes when there is one.
+    fn lookup(&self, share: &str, key: &str, write: bool) -> Option<(FileHandle, bool, String)> {
+        let g = self.inner.lock();
+        let all = || {
+            g.pending
+                .iter()
+                .rev()
+                .chain(g.active.iter().rev())
+                .filter(|e| e.share == share && e.key == key)
+        };
+        let found = if write {
+            all().find(|e| e.write).or_else(|| all().next())
+        } else {
+            all().next()
+        };
+        found.map(|e| (e.handle.clone(), e.write, e.path.clone()))
+    }
+
+    /// Replaces the read-only handle `old` by `new`, which writes. Returns the handle to
+    /// close: `old`, or `new` when `old` is no longer held.
+    fn upgrade(&self, old: &FileHandle, new: FileHandle) -> FileHandle {
+        let mut g = self.inner.lock();
+        let OpenInner {
+            pending, active, ..
+        } = &mut *g;
+        match pending
+            .iter_mut()
+            .chain(active.iter_mut())
+            .find(|e| e.handle == *old)
+        {
+            Some(e) => {
+                e.write = true;
+                std::mem::replace(&mut e.handle, new)
+            }
+            None => new,
+        }
+    }
+
+    /// Drops a handle rsh-vfs no longer knows (its world was reloaded).
+    fn forget(&self, handle: &FileHandle) {
+        let mut g = self.inner.lock();
+        g.pending.retain(|e| e.handle != *handle);
+        g.active.retain(|e| e.handle != *handle);
+    }
+
+    /// `from_key` was renamed to `to_key` (`to_path`) on `share`. The engine names the
+    /// renaming open by its new path from now on, so the handles of `from_key` follow. Opens
+    /// of entries below a renamed directory keep the path the engine knows them by, and
+    /// their handles keep reaching the file wherever it now is.
+    fn renamed(&self, share: &str, from_key: &str, to_key: &str, to_path: &str) {
+        let mut g = self.inner.lock();
+        let OpenInner {
+            pending, active, ..
+        } = &mut *g;
+        for e in pending.iter_mut().chain(active.iter_mut()) {
+            if e.share == share && e.key == from_key {
+                e.key = to_key.to_owned();
+                e.path = to_path.to_owned();
+            }
+        }
+    }
+}
+
 /// One session's view of a share: the actor's world.
 pub struct ShareFs {
     world: Arc<ShareWorld>,
     actor: Actor,
     hits: Arc<TokenHits>,
+    /// The session's open handles; `None`: every operation names the path.
+    open: Option<Arc<OpenFiles>>,
+    /// Upper-cased share name, as [`OpenFiles`] files it.
+    share: String,
 }
 
 impl ShareFs {
-    /// The view of `actor` on `world`; honey files it opens are noted in `hits`.
+    /// The view of `actor` on `world`; honey files it opens are noted in `hits`. Files are
+    /// addressed by path until [`ShareFs::with_open_files`].
     pub fn new(world: Arc<ShareWorld>, actor: Actor, hits: Arc<TokenHits>) -> Self {
-        Self { world, actor, hits }
+        let share = world.name.to_uppercase();
+        Self {
+            world,
+            actor,
+            hits,
+            open: None,
+            share,
+        }
+    }
+
+    /// Opens files as rsh-vfs handles kept in `open` (the session's table).
+    pub fn with_open_files(mut self, open: Arc<OpenFiles>) -> Self {
+        self.open = Some(open);
+        self
     }
 
     async fn stat_meta(&self, path: &SmbPath) -> Result<(FileMeta, String), FsError> {
@@ -282,6 +518,96 @@ impl ShareFs {
             .await
             .map_err(|e| self.world.err(e))?;
         Ok((file_meta(&st), st.path))
+    }
+
+    /// Opens a handle on the file `path` names and files it as pending for the `CREATE` in
+    /// progress. `canonical`: the world's own name of the file (as `stat` gave it), which
+    /// rsh-vfs resolves without reporting the client's path anomalies a second time. Nothing
+    /// is opened without a table; a failure leaves the path in use.
+    async fn open_handle(&self, path: &SmbPath, canonical: &str, write: bool) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let opts = OpenOptions {
+            read: true,
+            write,
+            ..OpenOptions::default()
+        };
+        if let Ok((handle, _)) = self
+            .world
+            .vfs
+            .open(&self.actor, &vfs_root(), canonical, opts)
+            .await
+        {
+            open.park(OpenEntry {
+                share: self.share.clone(),
+                key: self.world.path_key(&share_path(path)),
+                path: canonical.to_owned(),
+                handle,
+                write,
+            });
+        }
+    }
+
+    /// A handle for reading `path`.
+    fn read_handle(&self, path: &SmbPath) -> Option<FileHandle> {
+        let open = self.open.as_ref()?;
+        let key = self.world.path_key(&share_path(path));
+        open.lookup(&self.share, &key, false).map(|(h, _, _)| h)
+    }
+
+    /// A handle for writing `path`: the open's handle, reopened for writing on first use
+    /// (the file is copied up into the actor's overlay then, not at open).
+    async fn write_handle(&self, path: &SmbPath) -> Option<FileHandle> {
+        let open = self.open.as_ref()?;
+        let key = self.world.path_key(&share_path(path));
+        let (h, write, opened_as) = open.lookup(&self.share, &key, true)?;
+        if write {
+            return Some(h);
+        }
+        let opts = OpenOptions {
+            read: true,
+            write: true,
+            ..OpenOptions::default()
+        };
+        let (new, _) = self
+            .world
+            .vfs
+            .open(&self.actor, &vfs_root(), &opened_as, opts)
+            .await
+            .ok()?;
+        let stale = open.upgrade(&h, new.clone());
+        let _ = self.world.vfs.close(&self.actor, &stale).await;
+        Some(new)
+    }
+
+    /// A handle rsh-vfs refused as unknown is dropped from the table (the path is used).
+    fn stale(&self, h: &FileHandle) {
+        if let Some(open) = &self.open {
+            open.forget(h);
+        }
+    }
+
+    async fn read_through(
+        &self,
+        h: &FileHandle,
+        offset: u64,
+        want: u64,
+    ) -> Result<Bytes, VfsError> {
+        let mut out = BytesMut::new();
+        while (out.len() as u64) < want {
+            let at = offset.saturating_add(out.len() as u64);
+            let b = self
+                .world
+                .vfs
+                .read_at(&self.actor, h, at, want.saturating_sub(out.len() as u64))
+                .await?;
+            if b.is_empty() {
+                break;
+            }
+            out.extend_from_slice(&b);
+        }
+        Ok(out.freeze())
     }
 }
 
@@ -299,6 +625,9 @@ impl SmbFilesystem for ShareFs {
             let (meta, canonical) = self.stat_meta(path).await?;
             if let Some(t) = self.world.token_at(&canonical) {
                 self.hits.remember(&self.world.name, &share_path(path), t);
+            }
+            if !meta.is_directory {
+                self.open_handle(path, &canonical, false).await;
             }
             Ok(meta)
         })
@@ -352,6 +681,13 @@ impl SmbFilesystem for ShareFs {
         Box::pin(async move {
             let p = share_path(path);
             let want = u64::from(len);
+            if let Some(h) = self.read_handle(path) {
+                match self.read_through(&h, offset, want).await {
+                    Ok(b) => return Ok(b),
+                    Err(VfsError::InvalidArgument) => self.stale(&h),
+                    Err(e) => return Err(self.world.err(e)),
+                }
+            }
             let mut out = BytesMut::new();
             // rsh-vfs caps one read at its `max_read_len`: read until `len` or the end.
             while (out.len() as u64) < want {
@@ -408,7 +744,13 @@ impl SmbFilesystem for ShareFs {
                 .await
                 .map_err(|e| self.world.err(e))?;
             }
-            self.stat_meta(path).await.map(|(m, _)| m)
+            let (meta, canonical) = self.stat_meta(path).await?;
+            if !directory {
+                // A file the session made is an overlay file: writing through its handle
+                // copies nothing up.
+                self.open_handle(path, &canonical, true).await;
+            }
+            Ok(meta)
         })
     }
 
@@ -421,6 +763,18 @@ impl SmbFilesystem for ShareFs {
     ) -> BoxFuture<'a, Result<u32, FsError>> {
         Box::pin(async move {
             let n = u32::try_from(data.len()).map_err(|_| FsError::NoSpace)?;
+            if let Some(h) = self.write_handle(path).await {
+                match self
+                    .world
+                    .vfs
+                    .write_at(&self.actor, &h, Some(offset), data)
+                    .await
+                {
+                    Ok(_) => return Ok(n),
+                    Err(VfsError::InvalidArgument) => self.stale(&h),
+                    Err(e) => return Err(self.world.err(e)),
+                }
+            }
             self.world
                 .vfs
                 .write(
@@ -444,6 +798,13 @@ impl SmbFilesystem for ShareFs {
         _now: u64,
     ) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            if let Some(h) = self.write_handle(path).await {
+                match self.world.vfs.set_len(&self.actor, &h, len).await {
+                    Ok(_) => return Ok(()),
+                    Err(VfsError::InvalidArgument) => self.stale(&h),
+                    Err(e) => return Err(self.world.err(e)),
+                }
+            }
             self.world
                 .vfs
                 .truncate(&self.actor, &vfs_root(), &share_path(path), len)
@@ -470,6 +831,39 @@ impl SmbFilesystem for ShareFs {
         })
     }
 
+    /// `FileBasicInformation`: the times and attributes go to the actor's overlay (rsh-vfs
+    /// keeps the change time itself and checks that the actor owns the entry).
+    fn set_basic<'a>(
+        &'a self,
+        path: &'a SmbPath,
+        info: BasicInfo,
+        _now: u64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            let p = share_path(path);
+            let vfs = &self.world.vfs;
+            let times = rsh_vfs::SetTimes {
+                atime: info.last_access_time.map(rsh_vfs::Timestamp::from_filetime),
+                mtime: info.last_write_time.map(rsh_vfs::Timestamp::from_filetime),
+                btime: info.creation_time.map(rsh_vfs::Timestamp::from_filetime),
+            };
+            if times.atime.is_some() || times.mtime.is_some() || times.btime.is_some() {
+                vfs.set_times(&self.actor, &vfs_root(), &p, times, true)
+                    .await
+                    .map_err(|e| self.world.err(e))?;
+            }
+            if let Some(a) = info.attributes {
+                // FILE_ATTRIBUTE_NORMAL alone means "no other attribute" (MS-FSCC 2.6), which
+                // is how an entry without attributes is reported back.
+                let a = if a == attr::NORMAL { 0 } else { a };
+                vfs.set_attributes(&self.actor, &vfs_root(), &p, a)
+                    .await
+                    .map_err(|e| self.world.err(e))?;
+            }
+            Ok(())
+        })
+    }
+
     fn rename<'a>(
         &'a self,
         from: &'a SmbPath,
@@ -477,17 +871,27 @@ impl SmbFilesystem for ShareFs {
         replace: bool,
     ) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            let (from_p, to_p) = (share_path(from), share_path(to));
             self.world
                 .vfs
                 .rename(
                     &self.actor,
                     &vfs_root(),
-                    &share_path(from),
-                    &share_path(to),
+                    &from_p,
+                    &to_p,
                     RenameOptions { replace },
                 )
                 .await
-                .map_err(|e| self.world.err(e))
+                .map_err(|e| self.world.err(e))?;
+            if let Some(open) = &self.open {
+                open.renamed(
+                    &self.share,
+                    &self.world.path_key(&from_p),
+                    &self.world.path_key(&to_p),
+                    &to_p,
+                );
+            }
+            Ok(())
         })
     }
 }

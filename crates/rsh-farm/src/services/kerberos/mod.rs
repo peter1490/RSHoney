@@ -7,7 +7,8 @@
 //! derive from the decoy persona's honey-account passwords (asked by the engine through
 //! [`auth::KerberosAuth`]); the ticket-granting keys derive from a seed the node generates once
 //! per decoy and keeps (`catalog.persistent`), so tickets stay valid across restarts and no
-//! real key can be configured. Realm referrals and cross-realm names are answered as the
+//! real key can be configured. The tickets it issues are recorded in the node's state store
+//! ([`tickets::NodeTicketStore`]), so a ticket presented later is traced to its session. Realm referrals and cross-realm names are answered as the
 //! persona says; nothing is ever forwarded or followed.
 //!
 //! Datagrams are answered sans-IO, within the persona's reply limits and the node's
@@ -16,6 +17,7 @@
 pub mod auth;
 pub mod descriptor;
 pub mod telemetry;
+pub mod tickets;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -93,6 +95,7 @@ struct KdcShared {
     auth: Arc<KerberosAuth>,
     store: Arc<MemoryPrincipalStore>,
     state: Arc<DecoyState>,
+    tickets: Arc<tickets::NodeTicketStore>,
     telemetry: KdcTelemetry,
 }
 
@@ -285,10 +288,20 @@ fn build(ctx: &DecoyContext<'_>) -> Result<KerberosInstance, String> {
         })
         .map_err(|e| format!("kerberos key seed: {e}"))?;
     let seeded = SeededEnv::new(ctx.shared.env.clone(), &seed, "kerberos-tgs");
-    let state = Arc::new(DecoyState::new(
+    // Issued tickets are recorded in the node's state store, so that a ticket presented
+    // later (after a restart too) is traced to the session that received it.
+    let decoy_id = ctx.decoy.id.to_string();
+    let tickets = Arc::new(tickets::NodeTicketStore::new(
+        ctx.shared.state.clone(),
+        &decoy_id,
+        d.node.max_ticket_records,
+    ));
+    let state = Arc::new(DecoyState::with_store(
         &seeded,
         &persona,
         HeuristicTable::shipped(),
+        tickets.clone(),
+        decoy_id,
     ));
 
     let telemetry = KdcTelemetry {
@@ -304,6 +317,7 @@ fn build(ctx: &DecoyContext<'_>) -> Result<KerberosInstance, String> {
         auth,
         store,
         state,
+        tickets,
         telemetry,
     });
     let persona = Arc::new(persona);
@@ -341,6 +355,7 @@ fn build(ctx: &DecoyContext<'_>) -> Result<KerberosInstance, String> {
 
 impl KerberosInstance {
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
+        self.shared.tickets.preload().await;
         let (pump, task) = EventPump::start(&ctx, self.bridge.event_queue, EVENT_QUEUE);
         let handler = Arc::new(StreamHandler {
             shared: self.shared.clone(),
@@ -383,6 +398,7 @@ impl KerberosInstance {
         let Some(kdc) = &self.datagram else {
             return Vec::new();
         };
+        self.shared.tickets.preload().await;
         let peer = ctx.conn.peer;
         let mono = ctx.env.monotonic();
         let sink = Arc::new(Mutex::new(Vec::new()));

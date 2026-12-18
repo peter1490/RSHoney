@@ -1,14 +1,16 @@
+import { Share2 } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { Link, useLocation, useParams } from 'react-router';
 import type {
   ArtifactIndicator,
   ArtifactSighting,
   ArtifactWithAnalysis,
-  ArrivalKind,
   SandboxContact,
 } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
+import { usePermission } from '@/auth';
 import {
+  ActionLink,
   Badge,
   Card,
   CopyButton,
@@ -22,13 +24,26 @@ import {
   Tabs,
   type TabItem,
 } from '@/components';
-import { DataTable, EntityLink, type ColumnDef } from '@/investigation';
+import { ApiHuntButton, DataTable, EntityLink, type ColumnDef } from '@/investigation';
 import { formatBytes } from '@/lib/bytes';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
+import {
+  destinationIndicatorOf,
+  indicatorFromAnalysis,
+  uniqueIndicators,
+  urlIndicatorOf,
+  type Indicator,
+} from '@/lib/indicators';
 import { quoteValue } from '@/lib/query';
 import { ArchivePanel } from './ArchivePanel';
-import { CONFIDENCE_LABEL, DETONATION_LABEL, VERDICT_LABEL, VerdictBadge } from './ArtifactsPage';
+import {
+  CHANNEL_LABEL,
+  CONFIDENCE_LABEL,
+  DETONATION_LABEL,
+  VERDICT_LABEL,
+  VerdictBadge,
+} from './ArtifactsPage';
 import { SharePanel } from './SharePanel';
 import { useArtifact } from './data';
 import styles from './artifacts.module.css';
@@ -36,14 +51,7 @@ import { paths } from '@/app/paths';
 
 export type ArtifactTab = 'overview' | 'analysis' | 'indicators' | 'sandbox' | 'sightings';
 
-export const CHANNEL_LABEL: Record<ArrivalKind, string> = {
-  upload: 'Uploaded',
-  fetch_attempt: 'Fetched by the proxy',
-  command_argument: 'Inline in a command',
-  mail_attachment: 'Mail attachment',
-  derived: 'Derived by analysis',
-  other: 'Other',
-};
+export { CHANNEL_LABEL };
 
 const METHOD_LABEL = {
   signature: 'Signature rule',
@@ -398,15 +406,53 @@ const CONTACT_COLUMNS: readonly ColumnDef<SandboxContact>[] = [
   },
 ];
 
+/**
+ * Indicators of an artifact for the feeds and the SIEM (W6): its own hash, what the static
+ * analysis extracted, and what the sandbox contacted. Kinds the feeds do not take are left out.
+ */
+export function artifactIndicators(a: ArtifactWithAnalysis): Indicator[] {
+  const list: (Indicator | null)[] = [{ kind: 'file_hash', value: a.sha256.toLowerCase() }];
+  for (const i of a.analysis?.indicators ?? []) list.push(indicatorFromAnalysis(i.kind, i.value));
+  for (const c of a.sandbox?.network ?? []) {
+    list.push(destinationIndicatorOf(c.destination));
+    if (c.url) list.push(urlIndicatorOf(c.url));
+  }
+  return uniqueIndicators(list);
+}
+
 function IndicatorsTab({ a }: { a: ArtifactWithAnalysis }) {
+  const location = useLocation();
+  const publish = usePermission('feeds.publish');
   const indicators = a.analysis?.indicators ?? [];
   const contacts = a.sandbox?.network ?? [];
+  const pushed = artifactIndicators(a);
+  const sessions = [
+    ...new Set(a.recent_sightings.flatMap((s) => (s.session_id ? [s.session_id] : []))),
+  ];
   return (
     <div className={styles.form}>
       <p className={styles.muted} role="note">
         Command-and-control and delivery indicators, extracted statically and observed in the
         sandbox. They are text: nothing here is fetched or opened.
       </p>
+      <div className={styles.chips}>
+        <ActionLink
+          to={withGlobalParams(paths.publishIndicators(pushed, sessions), location.search)}
+          icon={<Share2 size={14} aria-hidden="true" />}
+          disabled={!publish.allowed}
+          title={
+            publish.allowed
+              ? `The hash and ${pushed.length - 1} indicators the feeds accept; choose the feed on the next page`
+              : publish.reason
+          }
+        >
+          Push to a feed
+        </ActionLink>
+        <ApiHuntButton
+          subject={{ kind: 'artifact', id: a.sha256 }}
+          description="Was the sample, or what it talks to, seen on our own systems? The API writes the queries for the SIEM, from 30 days before the first sighting until now."
+        />
+      </div>
       <DataTable
         label="Indicators"
         rows={indicators}

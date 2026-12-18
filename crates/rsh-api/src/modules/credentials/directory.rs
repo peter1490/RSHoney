@@ -56,6 +56,9 @@ api_enum! {
         Confusable => "confusable",
         /// Matches a naming pattern only.
         Pattern => "pattern",
+        /// The same person under another spelling of the account name (`jsmith` for
+        /// `john.smith`), by the organisation's name-variant rules.
+        FormatVariant => "format_variant",
     }
 }
 

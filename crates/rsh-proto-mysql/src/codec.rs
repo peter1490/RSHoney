@@ -116,6 +116,35 @@ pub mod caps {
     }
 }
 
+/// MariaDB extended capabilities: the third capability word (bits 32 and up of the 64-bit
+/// set), present in the greeting and the handshake response when the server clears
+/// `long_password` (`CLIENT_MYSQL`). Protocol constants from the MariaDB client/server
+/// protocol documentation ("Connecting", capability table).
+pub mod ext_caps {
+    /// `MARIADB_CLIENT_PROGRESS` (1 << 32).
+    pub const PROGRESS: u32 = 1;
+    /// `MARIADB_CLIENT_COM_MULTI` (1 << 33, deprecated).
+    pub const COM_MULTI: u32 = 1 << 1;
+    /// `MARIADB_CLIENT_STMT_BULK_OPERATIONS` (1 << 34): `COM_STMT_BULK_EXECUTE`.
+    pub const STMT_BULK_OPERATIONS: u32 = 1 << 2;
+    /// `MARIADB_CLIENT_EXTENDED_METADATA` (1 << 35): extended column metadata.
+    pub const EXTENDED_METADATA: u32 = 1 << 3;
+    /// `MARIADB_CLIENT_CACHE_METADATA` (1 << 36): metadata may be skipped.
+    pub const CACHE_METADATA: u32 = 1 << 4;
+    /// `MARIADB_CLIENT_BULK_UNIT_RESULTS` (1 << 37): per-row bulk results.
+    pub const BULK_UNIT_RESULTS: u32 = 1 << 5;
+
+    /// Flag names, for personas.
+    pub const NAMES: &[(&str, u32)] = &[
+        ("progress", PROGRESS),
+        ("com_multi", COM_MULTI),
+        ("stmt_bulk_operations", STMT_BULK_OPERATIONS),
+        ("extended_metadata", EXTENDED_METADATA),
+        ("cache_metadata", CACHE_METADATA),
+        ("bulk_unit_results", BULK_UNIT_RESULTS),
+    ];
+}
+
 /// Server status flags (protocol constants).
 pub mod status {
     /// A transaction is open.
@@ -124,6 +153,10 @@ pub mod status {
     pub const AUTOCOMMIT: u16 = 1 << 1;
     /// More result sets follow.
     pub const MORE_RESULTS_EXISTS: u16 = 1 << 3;
+    /// A server-side cursor is open for the statement.
+    pub const CURSOR_EXISTS: u16 = 1 << 6;
+    /// The fetch reached the end of the cursor.
+    pub const LAST_ROW_SENT: u16 = 1 << 7;
     /// Session state changed (session tracking data follows in OK).
     pub const SESSION_STATE_CHANGED: u16 = 1 << 14;
 }
@@ -343,6 +376,9 @@ pub struct HandshakeResponse {
     pub zstd_level: Option<u8>,
     /// Bytes after the last known field.
     pub trailing: usize,
+    /// The last four filler bytes of a 4.1 response, read as MariaDB extended capabilities
+    /// (meaningful only when the greeting cleared `long_password`; see [`ext_caps`]).
+    pub ext_caps: u32,
 }
 
 /// Parses the client's answer to the greeting.
@@ -399,6 +435,10 @@ pub fn parse_client_hello_with(
     let charset = r.u8()?;
     let filler = r.bytes(23)?;
     let filler_nonzero = filler.iter().any(|&b| b != 0);
+    let ext_caps = match filler.get(19..23) {
+        Some([a, b, c, d]) => u32::from_le_bytes([*a, *b, *c, *d]),
+        _ => 0,
+    };
     if r.remaining() == 0 {
         if own & caps::SSL != 0 {
             return Ok(ClientHello::Ssl {
@@ -425,6 +465,7 @@ pub fn parse_client_hello_with(
         filler_nonzero,
         user,
         auth,
+        ext_caps,
         ..HandshakeResponse::default()
     };
     if caps & caps::CONNECT_WITH_DB != 0 && r.remaining() > 0 {
@@ -687,6 +728,74 @@ pub fn parse_command(p: &[u8], caps: u32, max_params: usize) -> Result<Command, 
     })
 }
 
+/// A command a would-be replica sends (`COM_BINLOG_DUMP`, `COM_BINLOG_DUMP_GTID`,
+/// `COM_REGISTER_SLAVE`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplicationCommand {
+    /// `binlog_dump`, `binlog_dump_gtid` or `register_replica`.
+    pub command: &'static str,
+    /// Server id the replica gives.
+    pub server_id: u32,
+    /// Flags (dumps).
+    pub flags: u16,
+    /// Binary log file asked for (dumps).
+    pub file: Option<Vec<u8>>,
+    /// Position asked for (dumps).
+    pub position: Option<u64>,
+    /// Bytes of the GTID set (`binlog_dump_gtid`).
+    pub gtid_bytes: Option<u32>,
+    /// Host the replica reports (registration).
+    pub host: Option<Vec<u8>>,
+    /// User the replica reports (registration).
+    pub user: Option<Vec<u8>>,
+    /// Password the replica reports (registration).
+    pub password: Option<Vec<u8>>,
+    /// Port the replica reports (registration).
+    pub port: Option<u16>,
+}
+
+/// Parses a replication command body (after the command byte); `None` for other commands
+/// or a body that does not parse.
+pub fn parse_replication(code: u8, body: &[u8]) -> Option<ReplicationCommand> {
+    let mut r = Reader::new(body);
+    let mut c = ReplicationCommand::default();
+    match code {
+        0x12 => {
+            c.command = "binlog_dump";
+            c.position = Some(u64::from(r.u32().ok()?));
+            c.flags = r.u16().ok()?;
+            c.server_id = r.u32().ok()?;
+            c.file = Some(r.rest().to_vec());
+        }
+        0x1e => {
+            c.command = "binlog_dump_gtid";
+            c.flags = r.u16().ok()?;
+            c.server_id = r.u32().ok()?;
+            let n = usize::try_from(r.u32().ok()?).ok()?;
+            c.file = Some(r.bytes(n).ok()?.to_vec());
+            c.position = Some(r.uint(8).ok()?);
+            // BINLOG_THROUGH_GTID: the GTID set follows, with its size.
+            if c.flags & 0x04 != 0 {
+                c.gtid_bytes = Some(r.u32().ok()?);
+            }
+        }
+        0x15 => {
+            c.command = "register_replica";
+            c.server_id = r.u32().ok()?;
+            let field = |r: &mut Reader<'_>| -> Option<Vec<u8>> {
+                let n = usize::from(r.u8().ok()?);
+                Some(r.bytes(n).ok()?.to_vec())
+            };
+            c.host = Some(field(&mut r)?);
+            c.user = Some(field(&mut r)?);
+            c.password = Some(field(&mut r)?);
+            c.port = Some(r.u16().ok()?);
+        }
+        _ => return None,
+    }
+    Some(c)
+}
+
 /// A parsed `COM_STMT_EXECUTE`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Execute {
@@ -741,6 +850,106 @@ pub fn parse_execute(
         ex.new_types = bound;
     }
     Ok(ex)
+}
+
+/// `COM_STMT_BULK_EXECUTE` (MariaDB, command byte 0xFA) bulk flags.
+pub mod bulk_flags {
+    /// `SEND_UNIT_RESULTS`: per-row affected rows and insert ids as a result set.
+    pub const SEND_UNIT_RESULTS: u16 = 64;
+    /// `SEND_TYPES_TO_SERVER`: parameter types precede the rows.
+    pub const SEND_TYPES_TO_SERVER: u16 = 128;
+}
+
+/// A parsed `COM_STMT_BULK_EXECUTE` (MariaDB protocol documentation,
+/// "COM_STMT_BULK_EXECUTE").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BulkExecute {
+    /// Statement id.
+    pub stmt: u32,
+    /// Bulk flags (see [`bulk_flags`]).
+    pub flags: u16,
+    /// Parameter types (type code, unsigned), sent or re-used.
+    pub types: Vec<(u8, bool)>,
+    /// Types were sent with this command.
+    pub new_types: bool,
+    /// One parameter list per row. `DEFAULT` and `IGNORE` indicators give a value-less
+    /// parameter whose display text names the indicator.
+    pub rows: Vec<Vec<BinParam>>,
+}
+
+/// Parameter indicators of a bulk row.
+const BULK_NONE: u8 = 0;
+const BULK_NULL: u8 = 1;
+const BULK_DEFAULT: u8 = 2;
+const BULK_IGNORE: u8 = 3;
+
+/// Parses a `COM_STMT_BULK_EXECUTE` body (after the command byte) for a statement with
+/// `param_count` placeholders. `previous` are the types bound earlier (needed when the
+/// command sends none). More than `max_rows` rows is `TooManyFields`; a statement without
+/// placeholders, unknown indicators and missing types are `InvalidFormat`.
+pub fn parse_bulk_execute(
+    body: &[u8],
+    param_count: usize,
+    previous: Option<&[(u8, bool)]>,
+    max_rows: usize,
+) -> Result<BulkExecute, CodecError> {
+    let mut r = Reader::new(body);
+    let stmt = r.u32()?;
+    let flags = r.u16()?;
+    if param_count == 0 {
+        return Err(CodecError::InvalidFormat);
+    }
+    let new_types = flags & bulk_flags::SEND_TYPES_TO_SERVER != 0;
+    let types: Vec<(u8, bool)> = if new_types {
+        let mut t = Vec::with_capacity(param_count.min(r.remaining() / 2));
+        for _ in 0..param_count {
+            let code = r.u8()?;
+            let f = r.u8()?;
+            t.push((code, f & 0x80 != 0));
+        }
+        t
+    } else {
+        let prev = previous.ok_or(CodecError::InvalidFormat)?;
+        if prev.len() != param_count {
+            return Err(CodecError::InvalidFormat);
+        }
+        prev.to_vec()
+    };
+    let mut rows = Vec::new();
+    while r.remaining() > 0 {
+        if rows.len() >= max_rows {
+            return Err(CodecError::TooManyFields);
+        }
+        let mut row = Vec::with_capacity(types.len());
+        for (t, unsigned) in &types {
+            let indicator = r.u8()?;
+            let (value, display) = match indicator {
+                BULK_NONE if *t != types::NULL => {
+                    let raw = read_binary_value(&mut r, *t)?;
+                    (Some(raw.to_vec()), binary_display(*t, *unsigned, raw))
+                }
+                BULK_NONE | BULK_NULL => (None, None),
+                BULK_DEFAULT => (None, Some("DEFAULT".to_owned())),
+                BULK_IGNORE => (None, Some("IGNORE".to_owned())),
+                _ => return Err(CodecError::InvalidFormat),
+            };
+            row.push(BinParam {
+                name: None,
+                type_code: *t,
+                unsigned: *unsigned,
+                value,
+                display,
+            });
+        }
+        rows.push(row);
+    }
+    Ok(BulkExecute {
+        stmt,
+        flags,
+        types,
+        new_types,
+        rows,
+    })
 }
 
 /// Null bitmap, bound flag, types (with names when `named`), values. Returns the parameters
@@ -990,8 +1199,32 @@ pub fn binary_display(t: u8, unsigned: bool, v: &[u8]) -> Option<String> {
 
 /// Binary-protocol encoding of a value given as text, for a column of type `t`.
 /// `None`: the text does not fit the type.
+///
+/// Numbers, dates and times get their binary forms; every other type (DECIMAL and NEWDECIMAL,
+/// JSON, GEOMETRY, BIT, ENUM, SET, strings and blobs) is a length-encoded string in both
+/// protocols, so its bytes pass unchanged, including bytes that are not UTF-8 (the WKB of a
+/// geometry, a binary blob).
 pub fn text_to_binary(t: u8, unsigned: bool, text: &[u8]) -> Option<Vec<u8>> {
     use types::*;
+    if !matches!(
+        t,
+        TINY | SHORT
+            | YEAR
+            | LONG
+            | INT24
+            | LONGLONG
+            | FLOAT
+            | DOUBLE
+            | DATE
+            | DATETIME
+            | TIMESTAMP
+            | NEWDATE
+            | TIME
+    ) {
+        let mut out = Vec::with_capacity(text.len().saturating_add(9));
+        put_lenenc_bytes(&mut out, text);
+        return Some(out);
+    }
     let s = std::str::from_utf8(text).ok()?.trim();
     let int = |n: usize| -> Option<Vec<u8>> {
         let v: i128 = s.parse().ok()?;
@@ -1117,6 +1350,14 @@ pub struct ColumnDef {
     pub flags: u16,
     /// Decimals.
     pub decimals: u8,
+    /// MariaDB extended metadata: the type name (`json`, `point`), sent only when
+    /// `extended_metadata` is negotiated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended_type: Option<String>,
+    /// MariaDB extended metadata: the format, sent only when `extended_metadata` is
+    /// negotiated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended_format: Option<String>,
 }
 
 /// Payload builders.
@@ -1125,6 +1366,13 @@ pub mod enc {
 
     /// `ColumnDefinition41`; `default` is appended for `COM_FIELD_LIST`.
     pub fn column(c: &ColumnDef, default: Option<&[u8]>) -> Vec<u8> {
+        column_ext(c, default, false)
+    }
+
+    /// `ColumnDefinition41`; with `extended` (MariaDB `extended_metadata` negotiated) the
+    /// extended-metadata string follows the column name: entries of a type byte (0: type,
+    /// 1: format) and a length-encoded value, the whole as one length-encoded string.
+    pub fn column_ext(c: &ColumnDef, default: Option<&[u8]>, extended: bool) -> Vec<u8> {
         let mut p = Vec::new();
         for s in [
             &c.catalog,
@@ -1135,6 +1383,16 @@ pub mod enc {
             &c.org_name,
         ] {
             put_lenenc_bytes(&mut p, s.as_bytes());
+        }
+        if extended {
+            let mut x = Vec::new();
+            for (kind, v) in [(0u8, &c.extended_type), (1u8, &c.extended_format)] {
+                if let Some(v) = v {
+                    x.push(kind);
+                    put_lenenc_bytes(&mut x, v.as_bytes());
+                }
+            }
+            put_lenenc_bytes(&mut p, &x);
         }
         put_lenenc(&mut p, 0x0c);
         p.extend_from_slice(&c.charset.to_le_bytes());
@@ -1248,6 +1506,19 @@ pub mod enc {
         p.extend_from_slice(&params.to_le_bytes());
         p.push(0);
         p.extend_from_slice(&warnings.to_le_bytes());
+        p
+    }
+
+    /// `COM_STMT_PREPARE_OK` with the `metadata_follows` byte (`optional_resultset_metadata`).
+    pub fn prepare_ok_metadata(
+        stmt: u32,
+        columns: u16,
+        params: u16,
+        warnings: u16,
+        metadata_follows: u8,
+    ) -> Vec<u8> {
+        let mut p = prepare_ok(stmt, columns, params, warnings);
+        p.push(metadata_follows);
         p
     }
 

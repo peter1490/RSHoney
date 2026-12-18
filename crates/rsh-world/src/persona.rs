@@ -76,6 +76,14 @@ pub fn derive_persona(world: &World, host: &HostId) -> Result<Persona, WorldErro
             prefix_len: prefix,
             mac: Some(a.mac.to_string()),
         });
+        if let Some(ip6) = a.ip6 {
+            addresses.push(AddressSpec {
+                ip: ip6.into(),
+                interface: Some(a.interface.clone()),
+                prefix_len: Some(64),
+                mac: Some(a.mac.to_string()),
+            });
+        }
     }
     if h.role.is_network_device()
         && let Some(pip) = h.public_ip
@@ -332,6 +340,9 @@ pub fn derive_persona(world: &World, host: &HostId) -> Result<Persona, WorldErro
     }
     if let Some(p) = h.public_ip {
         facts.insert("public_ip".into(), json!(p.to_string()));
+    }
+    if let Some(p) = h.public_ip6 {
+        facts.insert("public_ip6".into(), json!(p.to_string()));
     }
     if !h.public_names.is_empty() {
         facts.insert("public_names".into(), json!(h.public_names));

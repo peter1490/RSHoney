@@ -28,8 +28,8 @@ let env: Arc<dyn rsh_base::Env> = Arc::new(rsh_base::SystemEnv::new());
 let mut engine = Engine::new(pack, Box::new(MemoryStateStore::default()), env.clone());
 let mut engine = Engine::with_config(pack, store, env, EngineConfig::from_yaml(&cfg)?)?; // ConfigError on bad mutes/lists
 
-let actions: Vec<AlertAction> = engine.process(&event);  // Opened / Updated / Closed / Suppressed
-let actions = engine.tick(env.now());                    // absence, re-notify, auto-close, expiry
+let actions: Vec<AlertAction> = engine.process(&event);  // Opened / Updated / Closed / Suppressed (/ Digest on tick)
+let actions = engine.tick(env.now());                    // absence, re-notify, auto-close, expiry, digests
 for a in &actions {
     for r in a.routes() { /* r.destination, r.reason, r.alert */ }
 }
@@ -43,6 +43,22 @@ let actions = engine.replace_rules(new_pack); // keeps state of unchanged (id, v
 let closed: Option<AlertAction> = engine.close_alert("alr_…");
 engine.open_alerts(); engine.alert(id); engine.stats(); engine.state_store_stats();
 engine.suppression_reports(); engine.suppression_report("mute", "mute-id");
+
+// Destinations with rate limits and digests.
+engine.destination_stats();           // BTreeMap<String, DestinationStats>
+engine.held_notifications();          // notifications waiting for a digest, per destination
+let digests = engine.flush_digests(); // Vec<AlertAction::Digest> (shutdown, operator)
+
+// First-seen memory: export/import for any store that can enumerate (StateStore::scan).
+let export: StateExport = engine.export_state(1_000_000)?;
+let report: ImportReport = engine.import_state(&export, ImportMode::Merge)?; // or Overwrite, Replace
+// Database-backed memory: a bounded cache in front of the database.
+let store = CachedStateStore::with_backend(CacheConfig::default(), Box::new(my_backend)); // StateBackend
+let store = CachedStateStore::new(CacheConfig::default()); // caller persists asynchronously:
+let writes: Vec<StateWrite> = engine.take_state_writes(1_000); // persist; on failure:
+engine.requeue_state_writes(writes);
+engine.warm_state("first_seen/high.new-malware-family", rows)?; // cold start from the database
+engine.flush_state()?;               // synchronous backend flush
 
 // Restart without losing windows, sequences, absence clocks, open alerts, mutes, accounting.
 let json = engine.snapshot().to_json()?;
@@ -58,8 +74,11 @@ Main types: `Rule`, `RuleKind` (`Match`, `Threshold`, `Sequence`, `Absence`, `Fi
 entities, evidence `EventRef`s, first/last seen, count, event count, dedup key, status,
 notifications, `previous_alert`), `Entities` (decoy, session, actor, source, vulnerability,
 token, user, artifact, sensor), `AlertAction`, `RoutedAlert`, `NotifyReason`,
-`SuppressedFiring`, `SuppressionReport`, `StateStore` (trait) and `MemoryStateStore`,
-`EngineStats`, `RuleStats`, `Limits`, `EngineConfig`.
+`SuppressedFiring`, `SuppressionReport`, `StateStore` (trait), `MemoryStateStore`,
+`CachedStateStore` + `StateBackend` + `StateWrite` (database-backed memory), `StateExport`
+(`export_store` / `import_store`), `FireMode` (threshold `fire:`), `CalendarSpec`
+(maintenance `calendar:`), `RateLimitSpec`, `DigestSpec`, `Digest` (`AlertAction::Digest`),
+`DestinationStats`, `EngineStats`, `RuleStats`, `Limits`, `EngineConfig`.
 
 `process` and `tick` take `&mut self`; one engine per worker. `StateStore` is synchronous and
 `Send` so a persistent implementation can sit behind it.
@@ -78,6 +97,8 @@ renotify: [15m, 1h, 4h, 1d]   # escalating intervals, the last repeats; per-rule
 max_mute: 30d                 # longest mute accepted
 ignore_datasets: [rshoney.alert]   # never alert on our own alerts
 emit_silent_updates: true     # emit Updated actions that route nowhere (console refresh)
+exclusive_across_events: true # an open lower alert of an exclusive group closes as `superseded`
+                              # when a more severe rule of the group fires for the same activity
 entity_fields:                # where entities are read from (lists of paths per kind)
   decoy: [rshoney.decoy.id]
   session: [rshoney.session.id]
@@ -139,6 +160,37 @@ limits:
   max_closed_index: 50000         # dedup keys remembered to link reopened alerts
 ```
 
+Calendar maintenance windows, per-destination rate limits and digests:
+
+```yaml
+maintenance:
+  - id: monthly-patch         # calendar recurrence: start/end delimit when occurrences may start
+    reason: "Patch night, first Sunday of the month"
+    sensor_groups: [dmz-paris]
+    start: 2027-01-01T00:00:00Z
+    end: 2027-12-31T00:00:00Z
+    calendar:
+      weekdays: [sunday]      # monday … sunday (or mon … sun)
+      nth: [1]                # first (1..5) or from the end (-1 = last); needs weekdays
+      months: []              # 1..12, empty = every month
+      days: []                # 1..31 or -1..-31 (from the end); all given selectors must match
+      at: "02:00"             # local start time, HH:MM[:SS]
+      duration: 3h            # 1m to 7d
+      utc_offset: "+01:00"    # fixed offset, default +00:00 (no time-zone database)
+destinations:
+  - name: email
+    min_severity: low
+    rate_limit:               # at most `max` notifications per `per` (fixed windows)
+      max: 20
+      per: 1h
+      overflow: digest        # or drop (counted); default digest
+      exempt_min_severity: critical   # optional: never rate limited at or above
+    digest:                   # hold notifications and release them together
+      every: 1h               # ≥ 1m, counted from the first held notification
+      immediate_min_severity: high    # optional: delivered at once (still rate limited)
+      max_items: 100          # alerts listed per digest (1..1000); the rest counted
+```
+
 **Processing order** for each firing: suppression lists → maintenance windows → mutes (a
 firing is recorded under every suppression that matches) → exclusive groups (within one
 event, only the most severe rule of a group survives; the rest are counted as superseded) →
@@ -150,6 +202,23 @@ deduplication into an open alert → routing. Suppressed firings are returned as
 or above its floor, the reason (`opened`, `renotified`, `updated`, `closed`) is in
 `notify_on`, the rule passes `rules`/`exclude_rules`, and its optional `when` matches the
 alert serialised as JSON.
+
+**Exclusive groups across events** (`exclusive_across_events`, default on): each alert of a
+rule with `exclusive` records its group and an activity key (the hash of the rule's
+`exclusive.by` values, or of its deduplication values). When a firing of the group arrives
+while a more severe alert of the group is open for the same activity, the firing is
+superseded (counted, dropped). When it opens or updates an alert, the less severe open
+alerts of the group for that activity close with reason `superseded` and
+`superseded_by: <alert id>`. The default `exploit` group shares its deduplication key
+(the vulnerability), so a medium "product we run" alert closes when the high "exposed
+assets" alert opens for the same vulnerability.
+
+**Rate limits and digests**: routes that pass the filters above then meet the destination's
+`digest` (held unless at or above `immediate_min_severity`) and `rate_limit` (beyond `max`
+per `per`: held for a digest or dropped). Held notifications are folded one item per alert
+(latest state, count per reason) and released on `tick` as `AlertAction::Digest` when the
+digest period (or, without a digest schedule, the rate-limit window) ends. Counters per
+destination: `destination_stats()`. `Engine::route` stays pure routing (no throttle).
 
 ## Default pack
 
@@ -217,8 +286,9 @@ Field names are configuration, not code: a different producer naming is a rule-p
 * **Deterministic**: time and alert ids come only from `rsh_base::Env`; under `TestEnv` the
   same input gives the same output. Iteration orders are `BTreeMap`/LRU-ordered.
 * **Snapshot/restore**: windows, sequences, absence clocks, open alerts, closed-key index,
-  mutes, maintenance windows, suppression accounting, counters, and (for
-  `MemoryStateStore`) first-seen memory. State of a rule is restored only when id, version
+  mutes, maintenance windows, suppression accounting, rate-limit windows and held digests,
+  counters, and (for `MemoryStateStore`, and `CachedStateStore` without a backend)
+  first-seen memory. State of a rule is restored only when id, version
   and kind still match; the report lists restored and dropped rules.
 * **Back-test**: replays a recorded stream on a simulated clock (ticks every minute of event
   time by default), with rules force-enabled, and reports per rule: matches, firings, alerts
@@ -251,17 +321,19 @@ lists), `rule_kinds`, `lifecycle` (dedup, re-notify, auto-close timelines under 
 
 ## Known gaps
 
-* `StateStore` is synchronous; a database-backed store must cache or be fast. Only
-  `MemoryStateStore` exports its content into snapshots.
-* Exclusive groups apply per event, not across events: a medium alert opened earlier for the
-  same activity is not closed when a high one opens.
-* Threshold rules fire again on every event while the threshold holds (folded into one alert
-  by dedup); there is no "fire once per window" option.
-* Maintenance windows repeat at a fixed interval only (no calendar rules such as "first
-  Sunday").
 * First-seen memory is bounded; after eviction a value can be reported as new again.
-* No per-destination rate limiting or digesting; the caller's connectors must throttle.
 * Unknown `product_run` is treated as "not run" (low), so missing exposure correlation
   under-rates exploit attempts.
 * Each `Updated` action carries a full alert clone; floods of updates cost allocations
   (`emit_silent_updates: false` drops updates that route nowhere).
+* `StateStore` stays synchronous. A database is reached through `CachedStateStore`, either
+  with a synchronous `StateBackend` (read-through on a miss) or by the caller draining
+  `take_state_writes` with its own asynchronous client; without a backend, a cold start
+  must `warm_state` from the database or first-seen values can be reported again.
+  Enumeration for `export_state` needs `StateStore::scan` (implemented by the memory and
+  cached stores, and by a backend that implements `StateBackend::scan`).
+* Calendar maintenance windows use a fixed UTC offset: there is no time-zone database, so a
+  daylight-saving change needs a second window or an updated offset.
+* Rate limits use fixed windows opened by the first notification (not a sliding rate).
+* The rsh-api rule validator mirrors the rule language and does not know the new keys yet
+  (`threshold.fire`, `exclusive: {group, by}`).

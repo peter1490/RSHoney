@@ -357,6 +357,21 @@ pub struct CampaignRule {
     pub max_campaigns: u32,
     /// Themes, targets, techniques and tools kept per campaign (each).
     pub max_entries: u32,
+    /// Most campaigns one activity joins. Beyond its best match, an activity joins another
+    /// candidate campaign only with at least `extra_join_min_evidence` kinds of same-hands
+    /// evidence. 1 keeps an activity in one campaign.
+    pub max_campaigns_per_activity: u32,
+    /// Kinds of same-hands evidence (the source already takes part, a shared artifact, an
+    /// identifying tool, the source's actor already takes part) needed to join a campaign
+    /// besides the best match.
+    pub extra_join_min_evidence: u32,
+    /// Two campaigns merge when they share a theme, their activity periods are within
+    /// `quiet_gap_secs` of each other, and they have at least this many kinds of evidence in
+    /// common (a shared artifact, a shared actor, a shared identifying tool). 0 disables
+    /// merging.
+    pub merge_min_evidence: u32,
+    /// Campaign pairs compared per `tick`.
+    pub max_merge_checks: u32,
 }
 
 impl Default for CampaignRule {
@@ -369,6 +384,10 @@ impl Default for CampaignRule {
             max_participants: 1000,
             max_campaigns: 10_000,
             max_entries: 256,
+            max_campaigns_per_activity: 3,
+            extra_join_min_evidence: 2,
+            merge_min_evidence: 2,
+            max_merge_checks: 10_000,
         }
     }
 }
@@ -418,6 +437,12 @@ pub struct Limits {
     pub max_lineage_records: u32,
     /// Notes per actor.
     pub max_notes_per_actor: u32,
+    /// Sources not seen for this long are forgotten by `expire`, and actors left without
+    /// sources are retired. Sources named by an analyst operation in force are kept. 0
+    /// disables expiry.
+    pub source_ttl_secs: u64,
+    /// Sources forgotten per `expire` call (the least recently seen first).
+    pub max_expired_per_call: u32,
 }
 
 impl Default for Limits {
@@ -443,6 +468,8 @@ impl Default for Limits {
             max_retired_actors: 100_000,
             max_lineage_records: 100_000,
             max_notes_per_actor: 64,
+            source_ttl_secs: 180 * 86_400,
+            max_expired_per_call: 10_000,
         }
     }
 }
@@ -723,6 +750,16 @@ impl ClusterConfig {
         if cr.max_participants == 0 || cr.max_campaigns == 0 || cr.max_entries == 0 {
             return Err(ConfigError::Invalid("campaign: limits must be > 0".into()));
         }
+        if cr.max_campaigns_per_activity == 0
+            || cr.max_campaigns_per_activity > 16
+            || cr.extra_join_min_evidence == 0
+            || cr.extra_join_min_evidence > 4
+            || cr.merge_min_evidence > 3
+        {
+            return Err(ConfigError::Invalid(
+                "campaign: need 1 <= max_campaigns_per_activity <= 16, 1 <= extra_join_min_evidence <= 4, merge_min_evidence <= 3".into(),
+            ));
+        }
         let l = &self.limits;
         let positive = [
             (l.max_items_per_observation, "max_items_per_observation"),
@@ -745,6 +782,7 @@ impl ClusterConfig {
             (l.max_ops, "max_ops"),
             (l.max_retired_actors, "max_retired_actors"),
             (l.max_lineage_records, "max_lineage_records"),
+            (l.max_expired_per_call, "max_expired_per_call"),
         ];
         for (v, name) in positive {
             if v == 0 {

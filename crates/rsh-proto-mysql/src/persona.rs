@@ -65,6 +65,99 @@ pub struct MyPersona {
     /// anything (the original behaviour).
     #[serde(default)]
     pub charsets: Charsets,
+    /// MariaDB protocol extensions the engine acts upon. Empty (the default): the extended
+    /// capabilities are a greeting field only, as before.
+    #[serde(default)]
+    pub mariadb: MariaDb,
+}
+
+/// MariaDB protocol extensions. An extended capability (`greeting.extended_capabilities`)
+/// is negotiated only when the greeting advertises it, the client asks for it, the greeting
+/// clears `long_password` (the extended word is present) and the matching section below is
+/// configured; otherwise it stays advertised only.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MariaDb {
+    /// `COM_STMT_BULK_EXECUTE` (`stmt_bulk_operations`).
+    #[serde(default)]
+    pub bulk: Option<BulkConfig>,
+    /// Column definitions carry the extended-metadata string (`extended_metadata`), filled
+    /// from the responder's `extended_type` / `extended_format`.
+    #[serde(default)]
+    pub extended_metadata: bool,
+    /// Result-set metadata caching (`cache_metadata`).
+    #[serde(default)]
+    pub cache_metadata: Option<CacheMetadata>,
+    /// Statement id `0xFFFFFFFF` in `COM_STMT_EXECUTE` and `COM_STMT_BULK_EXECUTE` names the
+    /// last statement prepared, unless a prepare failed since (pipelining).
+    #[serde(default)]
+    pub last_statement_id: bool,
+}
+
+/// `COM_STMT_BULK_EXECUTE`: each row is answered by the responder as one execution of the
+/// prepared statement; the rows' answers are combined into one reply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkConfig {
+    /// Rows read per command; more is answered with `error`.
+    pub max_rows: usize,
+    /// Error key for a body that does not parse, too many rows, or no bound types.
+    pub error: String,
+    /// Error key when a row's answer is a result set (bulk commands return none).
+    pub result_set_error: String,
+    /// Which row's insert id the combined OK carries (affected rows are summed).
+    #[serde(default)]
+    pub insert_id: BulkInsertId,
+    /// The result set sent for `SEND_UNIT_RESULTS` (needs `bulk_unit_results` negotiated):
+    /// its columns, in order, each carrying one per-row value. `None`: the flag is ignored
+    /// and the combined OK is sent.
+    #[serde(default)]
+    pub unit_results: Option<Vec<UnitColumn>>,
+}
+
+/// Which insert id a combined bulk OK carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkInsertId {
+    /// The first non-zero one.
+    #[default]
+    First,
+    /// The last non-zero one.
+    Last,
+}
+
+/// One column of the per-row bulk result set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnitColumn {
+    /// Its definition.
+    pub column: ColumnTemplate,
+    /// What it carries.
+    pub value: UnitValue,
+}
+
+/// A per-row bulk value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnitValue {
+    /// The row's affected rows.
+    AffectedRows,
+    /// The row's insert id.
+    InsertId,
+}
+
+/// Result-set metadata caching: the column-count packet carries a `metadata follows` byte.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheMetadata {
+    /// A binary result whose columns equal those the client last received for the
+    /// statement (prepare or execution) leaves them out (byte 0); else byte 1.
+    #[serde(default)]
+    pub skip_unchanged: bool,
+    /// After left-out definitions the EOF that would end them is still sent (without
+    /// `deprecate_eof`).
+    #[serde(default)]
+    pub eof_without_metadata: bool,
 }
 
 /// Character sets and collations the server knows, and what they change in a session.
@@ -191,6 +284,36 @@ pub struct Protocol {
     /// Which capability flags govern the handshake response read after the TLS upgrade.
     #[serde(default)]
     pub tls_response_caps: TlsResponseCaps,
+    /// Replies to replication commands not in `command_errors` (absent: unknown command).
+    #[serde(default)]
+    pub replication: Option<ReplicationReplies>,
+}
+
+/// Replies to replication commands (they are captured whatever the reply).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicationReplies {
+    /// `COM_REGISTER_SLAVE`.
+    #[serde(default)]
+    pub register: CommandReply,
+    /// `COM_BINLOG_DUMP` and `COM_BINLOG_DUMP_GTID`.
+    #[serde(default)]
+    pub dump: CommandReply,
+}
+
+/// Reply to a command.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandReply {
+    /// As an unknown command.
+    #[default]
+    Unknown,
+    /// An OK packet.
+    Ok,
+    /// An EOF packet (for a dump: the end of the stream).
+    Eof,
+    /// The error with this key.
+    Error(String),
 }
 
 /// Capability flags used to read the handshake response that follows an SSL request.
@@ -244,8 +367,7 @@ pub struct Greeting {
     #[serde(default)]
     pub early_error_sql_state: bool,
     /// Capability names advertised in the greeting but never negotiated: the session behaves
-    /// as if the client had not asked for them (zstd compression, optional result-set
-    /// metadata, multi-factor authentication are not implemented).
+    /// as if the client had not asked for them.
     #[serde(default)]
     pub advertised_only: Vec<String>,
 }
@@ -415,6 +537,12 @@ pub enum Plugin {
     /// Refuse.
     #[serde(rename = "reject")]
     Reject,
+    /// MariaDB `ed25519` (client plugin `client_ed25519`): the server always switches to it
+    /// with a fresh 32-byte nonce and the client answers with the 64-byte Ed25519 signature
+    /// of the nonce, made with a key derived from SHA-512 of the password (MariaDB
+    /// `plugin/auth_ed25519`).
+    #[serde(rename = "client_ed25519", alias = "ed25519")]
+    Ed25519,
 }
 
 impl Plugin {
@@ -426,6 +554,7 @@ impl Plugin {
             Plugin::Sha256 => "sha256_password",
             Plugin::Clear => "mysql_clear_password",
             Plugin::Reject => "reject",
+            Plugin::Ed25519 => "client_ed25519",
         }
     }
 }
@@ -556,15 +685,62 @@ pub struct AuthConfig {
     /// Authentication of `COM_CHANGE_USER`.
     #[serde(default)]
     pub change_user: ChangeUserAuth,
+    /// Further authentication factors asked for after the first one succeeds, in order
+    /// (multi-factor authentication; needs `multi_factor_authentication` negotiated). The
+    /// factors whose `users` match a login apply to it; at most two.
+    #[serde(default)]
+    pub factors: Vec<AuthFactor>,
 }
 
-/// Compressed protocol (zlib).
+/// One further authentication factor (`AuthNextFactor` packet: 0x02, plugin, data).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthFactor {
+    /// Users it applies to (absent: every user).
+    #[serde(default)]
+    pub users: Option<Vec<String>>,
+    /// Plugin name sent to the client.
+    pub plugin: String,
+    /// Plugin data sent with it, hex.
+    #[serde(default)]
+    pub data_hex: String,
+    /// What the client's answer is.
+    #[serde(default)]
+    pub answer: FactorAnswer,
+    /// Error key when the factor is refused (by the authentication policy for a password).
+    #[serde(default = "access_denied")]
+    pub error: String,
+}
+
+fn access_denied() -> String {
+    "access_denied".into()
+}
+
+/// The client's answer to a further factor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactorAnswer {
+    /// A clear-text password (NUL-terminated): checked by the authentication policy.
+    #[default]
+    Password,
+    /// Opaque bytes (a token, an assertion): captured and accepted.
+    Token,
+    /// Opaque bytes: captured and refused.
+    Refuse,
+}
+
+/// Compressed protocol (zlib, zstd).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Compression {
     /// zlib supported (the `compress` capability must then be advertised).
     #[serde(default)]
     pub zlib: bool,
+    /// zstd supported: a client that negotiates `zstd_compression_algorithm` (and not
+    /// `compress`, which wins) gets the compressed protocol with zstd frames. Needed for the
+    /// capability to be negotiated rather than listed in `greeting.advertised_only`.
+    #[serde(default)]
+    pub zstd: bool,
     /// Payloads shorter than this are sent uncompressed.
     #[serde(default = "fifty")]
     pub min_length: usize,
@@ -577,6 +753,7 @@ impl Default for Compression {
     fn default() -> Self {
         Self {
             zlib: false,
+            zstd: false,
             min_length: 50,
             level: 6,
         }
@@ -692,6 +869,61 @@ pub struct SessionConfig {
     /// do on MySQL (`SELECT DATABASE()` does not). Empty: every statement does.
     #[serde(default)]
     pub implicit_transaction_words: Vec<String>,
+    /// Server-side cursors (`COM_STMT_EXECUTE` with a cursor flag, then `COM_STMT_FETCH`).
+    /// Absent: a cursor request on a statement with rows gets `cursor_unsupported`.
+    #[serde(default)]
+    pub cursors: Option<Cursors>,
+    /// Optional result-set metadata: needed for `optional_resultset_metadata` to be
+    /// negotiated rather than listed in `greeting.advertised_only`.
+    #[serde(default)]
+    pub optional_metadata: Option<OptionalMetadata>,
+}
+
+/// Optional result-set metadata (`optional_resultset_metadata`): the column count carries a
+/// `metadata_follows` byte, and a session variable can leave the column definitions out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptionalMetadata {
+    /// Session variable that selects it.
+    pub variable: String,
+    /// Values of the variable (case-insensitive) that leave the definitions out; any other
+    /// value sends them.
+    pub none: Vec<String>,
+    /// Without `deprecate_eof`, the EOF that ends the column (or parameter) definitions is
+    /// still sent when they are left out.
+    #[serde(default = "yes")]
+    pub eof_without_metadata: bool,
+}
+
+/// Server-side cursors: the rows of a statement executed with a cursor flag stay on the
+/// server and `COM_STMT_FETCH` sends them in batches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cursors {
+    /// Cursors open at once in a session; a request beyond it gets every row at once.
+    #[serde(default = "default_max_cursors")]
+    pub max_open: usize,
+    /// Bytes of encoded rows all open cursors of a session may hold; beyond it, every row
+    /// at once.
+    #[serde(default = "default_cursor_bytes")]
+    pub max_bytes: usize,
+}
+
+fn default_max_cursors() -> usize {
+    16
+}
+
+fn default_cursor_bytes() -> usize {
+    16 << 20
+}
+
+impl Default for Cursors {
+    fn default() -> Self {
+        Self {
+            max_open: default_max_cursors(),
+            max_bytes: default_cursor_bytes(),
+        }
+    }
 }
 
 /// Databases some users may use.
@@ -767,6 +999,8 @@ impl ColumnTemplate {
             type_code: crate::codec::types::by_name(&self.type_name).unwrap_or(0),
             flags: self.flags,
             decimals: self.decimals,
+            extended_type: None,
+            extended_format: None,
         }
     }
 }
@@ -967,6 +1201,18 @@ impl MyPersona {
                 return Err(perr(format!("errors.{k}"), "required error is missing"));
             }
         }
+        if let Some(r) = &self.protocol.replication {
+            for (n, reply) in [("register", &r.register), ("dump", &r.dump)] {
+                if let CommandReply::Error(k) = reply
+                    && !self.errors.contains_key(k)
+                {
+                    return Err(perr(
+                        format!("protocol.replication.{n}"),
+                        format!("unknown error `{k}`"),
+                    ));
+                }
+            }
+        }
         for (k, e) in &self.errors {
             let path = format!("errors.{k}");
             match &e.raw_hex {
@@ -1021,23 +1267,47 @@ impl MyPersona {
             ));
         }
         let advertised = advertised & !only;
-        for (flag, why) in [
-            (
-                caps::OPTIONAL_RESULTSET_METADATA,
-                "optional result-set metadata is not implemented",
-            ),
-            (
-                caps::ZSTD_COMPRESSION_ALGORITHM,
-                "zstd compression is not implemented",
-            ),
-            (
-                caps::MULTI_FACTOR_AUTHENTICATION,
-                "multi-factor authentication is not implemented",
-            ),
-        ] {
-            if advertised & flag != 0 {
-                return Err(perr("greeting.capabilities", why));
+        if advertised & caps::OPTIONAL_RESULTSET_METADATA != 0 {
+            let Some(m) = &self.session.optional_metadata else {
+                return Err(perr(
+                    "greeting.capabilities",
+                    "`optional_resultset_metadata` needs session.optional_metadata (or \
+                     greeting.advertised_only)",
+                ));
+            };
+            if self.variable(&m.variable).is_none() {
+                return Err(perr(
+                    "session.optional_metadata.variable",
+                    format!("`{}` is not a session variable", m.variable),
+                ));
             }
+        }
+        if advertised & caps::MULTI_FACTOR_AUTHENTICATION != 0 && self.auth.factors.is_empty() {
+            return Err(perr(
+                "greeting.capabilities",
+                "`multi_factor_authentication` needs auth.factors (or greeting.advertised_only)",
+            ));
+        }
+        if self.auth.factors.len() > 2 {
+            return Err(perr("auth.factors", "at most two further factors"));
+        }
+        for (i, f) in self.auth.factors.iter().enumerate() {
+            let p = format!("auth.factors[{i}]");
+            if f.plugin.is_empty() || f.plugin.bytes().any(|b| b == 0) {
+                return Err(perr(&p, "plugin must be non-empty, without NUL"));
+            }
+            if hex::decode(&f.data_hex).is_err() {
+                return Err(perr(&p, "data_hex is not hex"));
+            }
+            if !self.errors.contains_key(&f.error) {
+                return Err(perr(&p, format!("unknown error `{}`", f.error)));
+            }
+        }
+        if advertised & caps::ZSTD_COMPRESSION_ALGORITHM != 0 && !self.compression.zstd {
+            return Err(perr(
+                "greeting.capabilities",
+                "`zstd_compression_algorithm` needs compression.zstd (or greeting.advertised_only)",
+            ));
         }
         if advertised & caps::COMPRESS != 0 && !self.compression.zlib {
             return Err(perr(
@@ -1086,6 +1356,31 @@ impl MyPersona {
         }
         if self.auth.default_plugin == Plugin::Reject {
             return Err(perr("auth.default_plugin", "must be a real plugin"));
+        }
+        if self.auth.default_plugin == Plugin::Ed25519 {
+            return Err(perr(
+                "auth.default_plugin",
+                "client_ed25519 is always reached through an authentication switch",
+            ));
+        }
+        // MariaDB extensions.
+        if let Some(b) = &self.mariadb.bulk {
+            if b.max_rows == 0 {
+                return Err(perr("mariadb.bulk.max_rows", "must be positive"));
+            }
+            need("mariadb.bulk.error", &b.error)?;
+            need("mariadb.bulk.result_set_error", &b.result_set_error)?;
+            for (i, c) in b.unit_results.iter().flatten().enumerate() {
+                if crate::codec::types::by_name(&c.column.type_name).is_none() {
+                    return Err(perr(
+                        format!("mariadb.bulk.unit_results[{i}].column.type"),
+                        "unknown type name",
+                    ));
+                }
+            }
+            if b.unit_results.as_ref().is_some_and(Vec::is_empty) {
+                return Err(perr("mariadb.bulk.unit_results", "at least one column"));
+            }
         }
         for (i, r) in self.auth.rules.iter().enumerate() {
             if let Some(k) = &r.error {
@@ -1192,6 +1487,31 @@ impl MyPersona {
             return Err(perr("pacing.query_ms", "min > max"));
         }
         Ok(())
+    }
+
+    /// MariaDB extended capability bits the engine acts upon: those advertised in
+    /// `greeting.extended_capabilities` whose `mariadb` section is configured, and none when
+    /// the greeting keeps `long_password` (no extended word is exchanged then).
+    pub fn acted_ext_caps(&self) -> u32 {
+        use crate::codec::ext_caps as x;
+        if self.capabilities() & caps::LONG_PASSWORD != 0 {
+            return 0;
+        }
+        let m = &self.mariadb;
+        let mut acted = 0;
+        if let Some(b) = &m.bulk {
+            acted |= x::STMT_BULK_OPERATIONS;
+            if b.unit_results.is_some() {
+                acted |= x::BULK_UNIT_RESULTS;
+            }
+        }
+        if m.extended_metadata {
+            acted |= x::EXTENDED_METADATA;
+        }
+        if m.cache_metadata.is_some() {
+            acted |= x::CACHE_METADATA;
+        }
+        acted & self.greeting.extended_capabilities
     }
 
     /// Capability bits advertised but never negotiated.

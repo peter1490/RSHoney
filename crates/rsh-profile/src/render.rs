@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use rsh_base::{ConnInfo, Env};
 
+use crate::cond::RequestCounts;
 use crate::error::RenderError;
 use crate::generators::{Gen, GenContext, digest, now_nanos};
 use crate::hooks::{HoneytokenRequest, HoneytokenSource};
@@ -75,6 +76,7 @@ pub(crate) struct AuthSummary {
     pub username: Option<Vec<u8>>,
     pub domain: Option<Vec<u8>>,
     pub principal: Option<Vec<u8>>,
+    pub challenge: Option<Vec<u8>>,
 }
 
 /// Immutable rendering environment.
@@ -89,6 +91,15 @@ pub(crate) struct RenderEnv<'a> {
     pub limits: &'a Limits,
 }
 
+/// Rendering state carried from one attempt of an answer to the next (and from a request's
+/// head to its answer).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RenderCarry {
+    memo: HashMap<VarId, Vec<u8>>,
+    honeytoken_memo: HashMap<usize, Vec<u8>>,
+    emitted: Vec<usize>,
+}
+
 /// Mutable per-render state.
 pub(crate) struct RenderCtx<'a> {
     pub re: RenderEnv<'a>,
@@ -100,6 +111,8 @@ pub(crate) struct RenderCtx<'a> {
     pub auth: Option<&'a AuthSummary>,
     pub inputs: &'a [(&'a str, &'a [u8])],
     pub body_len: Option<usize>,
+    /// Request counts of this request (`request_count(…)`).
+    pub counts: RequestCounts,
     memo: HashMap<VarId, Vec<u8>>,
     honeytoken_memo: HashMap<usize, Vec<u8>>,
     emitted: Vec<usize>,
@@ -118,10 +131,39 @@ impl<'a> RenderCtx<'a> {
             auth: None,
             inputs: &[],
             body_len: None,
+            counts: RequestCounts::default(),
             memo: HashMap::new(),
             honeytoken_memo: HashMap::new(),
             emitted: Vec::new(),
             depth: 0,
+        }
+    }
+
+    /// Keeps what must not change when an answer is rendered again after a state conflict:
+    /// prefetched stateful values (their counters were already advanced) and resolved
+    /// honeytokens. Values computed from request-scope generators are dropped, so they see
+    /// the reloaded flows.
+    pub(crate) fn take_carry(&mut self) -> RenderCarry {
+        let vars = self.re.vars;
+        let memo = std::mem::take(&mut self.memo)
+            .into_iter()
+            .filter(|(id, _)| vars.get(*id).is_some_and(CompiledVar::stateful))
+            .collect();
+        RenderCarry {
+            memo,
+            honeytoken_memo: std::mem::take(&mut self.honeytoken_memo),
+            emitted: std::mem::take(&mut self.emitted),
+        }
+    }
+
+    /// Restores [`RenderCtx::take_carry`].
+    pub(crate) fn restore(&mut self, carry: RenderCarry) {
+        self.memo.extend(carry.memo);
+        self.honeytoken_memo.extend(carry.honeytoken_memo);
+        for i in carry.emitted {
+            if !self.emitted.contains(&i) {
+                self.emitted.push(i);
+            }
         }
     }
 
@@ -134,6 +176,7 @@ impl<'a> RenderCtx<'a> {
                 token: d.id.clone(),
                 kind: d.kind.clone(),
                 pack: d.pack.clone(),
+                value: None,
             })
             .collect()
     }
@@ -187,6 +230,7 @@ impl<'a> RenderCtx<'a> {
         | ReqPart::PeerPort
         | ReqPart::LocalIp
         | ReqPart::LocalPort
+        | ReqPart::LocalHost
         | ReqPart::Sni = p
         {
             let Some(conn) = self.conn else {
@@ -197,6 +241,10 @@ impl<'a> RenderCtx<'a> {
                 ReqPart::PeerPort => Some(conn.peer.port().to_string().into_bytes()),
                 ReqPart::LocalIp => Some(conn.local.ip().to_string().into_bytes()),
                 ReqPart::LocalPort => Some(conn.local.port().to_string().into_bytes()),
+                ReqPart::LocalHost => Some(match conn.local.ip() {
+                    std::net::IpAddr::V4(a) => a.to_string().into_bytes(),
+                    std::net::IpAddr::V6(a) => format!("[{a}]").into_bytes(),
+                }),
                 _ => conn
                     .tls
                     .as_ref()
@@ -252,6 +300,7 @@ impl<'a> RenderCtx<'a> {
                     AuthField::Username => a.username.clone(),
                     AuthField::Domain => a.domain.clone(),
                     AuthField::Principal => a.principal.clone(),
+                    AuthField::Challenge => a.challenge.clone(),
                 }))
             }
             Source::Input(n) => Ok(self
@@ -259,6 +308,12 @@ impl<'a> RenderCtx<'a> {
                 .iter()
                 .find(|(k, _)| k == n)
                 .map(|(_, v)| v.to_vec())),
+            Source::RequestCount(f) => {
+                let n = self.counts.get(f.scope).ok_or_else(|| {
+                    RenderError::State(format!("request count of scope {:?} unavailable", f.scope))
+                })?;
+                Ok(Some(f.value(n).to_string().into_bytes()))
+            }
         }
     }
 

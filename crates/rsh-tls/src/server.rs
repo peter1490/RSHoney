@@ -1,7 +1,9 @@
 //! Entry point: sniff the first bytes, parse the ClientHello, negotiate the version and run
 //! the version-specific handshake.
 
-use rsh_base::{Env, TlsSummary};
+use std::sync::Arc;
+
+use rsh_base::{ConnInfo, Env, TlsSummary};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 
@@ -13,9 +15,11 @@ use crate::hello::ClientHelloInfo;
 use crate::hexser;
 use crate::identity::ServerIdentity;
 use crate::negotiate as neg;
-use crate::persona::TlsPersona;
-use crate::stream::TlsStream;
+use crate::persona::{RenegotiationPolicy, TlsPersona};
+use crate::session::SessionCache;
+use crate::stream::{DerivedEnv, RenegCtx, StreamCtx, TlsStream};
 use crate::suites::Bulk;
+use crate::upgrader::TlsObserver;
 use crate::{tls12, tls13};
 
 /// TLS 1.3 application traffic secrets, kept for `KeyUpdate`.
@@ -41,6 +45,14 @@ pub(crate) struct Established {
     pub keylog: Vec<String>,
     pub tls13: Option<Tls13Keys>,
     pub max_fragment: usize,
+    /// TLS ≤ 1.2 abbreviated handshake.
+    pub resumed: bool,
+    /// RFC 5746 secure renegotiation holds after this handshake.
+    pub secure_renegotiation: bool,
+    /// `verify_data` of the client's Finished (TLS ≤ 1.2).
+    pub client_verify: Vec<u8>,
+    /// `verify_data` of the server's Finished (TLS ≤ 1.2).
+    pub server_verify: Vec<u8>,
 }
 
 /// Everything known about a completed handshake.
@@ -77,10 +89,58 @@ pub struct HandshakeInfo {
     pub sni_matched: bool,
     /// Whether the extended master secret (RFC 7627) was used (TLS ≤ 1.2).
     pub extended_master_secret: bool,
+    /// Whether a cached TLS ≤ 1.2 session was resumed (abbreviated handshake, by session ID
+    /// or ticket).
+    pub resumed: bool,
+    /// Whether RFC 5746 secure renegotiation was negotiated (TLS ≤ 1.2).
+    pub secure_renegotiation: bool,
     /// The negotiated parameters in the shared `rsh-base` form.
     pub summary: TlsSummary,
     /// NSS key-log lines (`SSLKEYLOGFILE` format) to decrypt a capture of this connection.
     pub keylog: Vec<String>,
+}
+
+/// Optional services for a handshake beyond the persona and identity.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct AcceptOptions {
+    /// Shared store of TLS ≤ 1.2 sessions. Without it every handshake is a full one, whatever
+    /// the persona's resumption rules.
+    pub session_cache: Option<Arc<SessionCache>>,
+    /// Receives post-handshake events of the connection (renegotiation attempts).
+    pub observer: Option<Arc<dyn TlsObserver>>,
+    /// The connection the events are reported for.
+    pub conn: Option<ConnInfo>,
+}
+
+impl std::fmt::Debug for AcceptOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcceptOptions")
+            .field("session_cache", &self.session_cache)
+            .field("observer", &self.observer.is_some())
+            .field("conn", &self.conn)
+            .finish()
+    }
+}
+
+impl AcceptOptions {
+    /// No session cache, no observer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resumes TLS ≤ 1.2 sessions from (and stores them in) `cache`.
+    pub fn with_session_cache(mut self, cache: Arc<SessionCache>) -> Self {
+        self.session_cache = Some(cache);
+        self
+    }
+
+    /// Reports post-handshake events of connection `conn` to `observer`.
+    pub fn with_observer(mut self, observer: Arc<dyn TlsObserver>, conn: ConnInfo) -> Self {
+        self.observer = Some(observer);
+        self.conn = Some(conn);
+        self
+    }
 }
 
 /// Performs the server side of a TLS handshake on `io`, entirely as `persona` dictates.
@@ -88,11 +148,53 @@ pub struct HandshakeInfo {
 /// On success the returned stream carries application data. On failure the persona's
 /// reaction has already been executed (alert, silence, hang) and the connection closed; the
 /// error carries the bytes the client sent.
+///
+/// Sessions are never resumed (see [`accept_with`]). If the persona accepts client
+/// renegotiation, the stream keeps copies of the persona and identity, and draws later
+/// randomness and time from a generator seeded from `env` (see [`accept_shared`] to share
+/// them instead).
 pub async fn accept<S: rsh_base::Io>(
     io: S,
     persona: &TlsPersona,
     identity: &ServerIdentity,
     env: &dyn Env,
+) -> Result<(TlsStream<S>, HandshakeInfo), TlsError> {
+    accept_inner(io, persona, identity, env, &AcceptOptions::default(), None).await
+}
+
+/// [`accept`] with a session cache and an observer.
+pub async fn accept_with<S: rsh_base::Io>(
+    io: S,
+    persona: &TlsPersona,
+    identity: &ServerIdentity,
+    env: &dyn Env,
+    options: &AcceptOptions,
+) -> Result<(TlsStream<S>, HandshakeInfo), TlsError> {
+    accept_inner(io, persona, identity, env, options, None).await
+}
+
+/// [`accept_with`] on shared values: a renegotiation later in the connection uses the same
+/// persona, identity and environment instead of copies.
+pub async fn accept_shared<S: rsh_base::Io>(
+    io: S,
+    persona: Arc<TlsPersona>,
+    identity: Arc<ServerIdentity>,
+    env: Arc<dyn Env>,
+    options: &AcceptOptions,
+) -> Result<(TlsStream<S>, HandshakeInfo), TlsError> {
+    let owned = (persona.clone(), identity.clone(), env.clone());
+    accept_inner(io, &persona, &identity, env.as_ref(), options, Some(owned)).await
+}
+
+type Owned = (Arc<TlsPersona>, Arc<ServerIdentity>, Arc<dyn Env>);
+
+async fn accept_inner<S: rsh_base::Io>(
+    io: S,
+    persona: &TlsPersona,
+    identity: &ServerIdentity,
+    env: &dyn Env,
+    options: &AcceptOptions,
+    owned: Option<Owned>,
 ) -> Result<(TlsStream<S>, HandshakeInfo), TlsError> {
     if let Err(e) = persona.validate() {
         tracing::warn!(persona = %persona.name, problems = ?e.problems, "invalid TLS persona");
@@ -109,7 +211,7 @@ pub async fn accept<S: rsh_base::Io>(
         });
     }
     let mut conn = Conn::new(io, persona, env);
-    match run(&mut conn, identity).await {
+    match run(&mut conn, identity, options.session_cache.as_deref()).await {
         Ok(est) => {
             let ch = conn.client_hello.take().map(|b| *b);
             let Some(ch) = ch else {
@@ -148,6 +250,8 @@ pub async fn accept<S: rsh_base::Io>(
                 alpn,
                 sni_matched: est.sni_matched,
                 extended_master_secret: est.ems,
+                resumed: est.resumed,
+                secure_renegotiation: est.secure_renegotiation,
                 summary: summary.clone(),
                 keylog: est.keylog.clone(),
             };
@@ -160,7 +264,30 @@ pub async fn accept<S: rsh_base::Io>(
                 hello_retry = info.hello_retry,
                 "TLS handshake completed"
             );
-            Ok((TlsStream::new(conn, est, summary), info))
+            let reneg = (est.version < 0x0304
+                && persona.post_handshake.client_renegotiation != RenegotiationPolicy::Refuse)
+                .then(|| {
+                    let (p, i, e) = owned.unwrap_or_else(|| {
+                        let derived: Arc<dyn Env> = Arc::new(DerivedEnv::from_env(env));
+                        (
+                            Arc::new(persona.clone()),
+                            Arc::new(identity.clone()),
+                            derived,
+                        )
+                    });
+                    RenegCtx {
+                        persona: p,
+                        identity: i,
+                        env: e,
+                        cache: options.session_cache.clone(),
+                    }
+                });
+            let observer = match (&options.observer, &options.conn) {
+                (Some(o), Some(c)) => Some((o.clone(), c.clone())),
+                _ => None,
+            };
+            let ctx = StreamCtx { reneg, observer };
+            Ok((TlsStream::new(conn, est, summary, ctx), info))
         }
         Err(fail) => {
             tracing::debug!(
@@ -191,6 +318,7 @@ pub async fn accept<S: rsh_base::Io>(
 async fn run<S: rsh_base::Io>(
     conn: &mut Conn<'_, S>,
     identity: &ServerIdentity,
+    cache: Option<&SessionCache>,
 ) -> Result<Established, Fail> {
     let persona = conn.persona;
     // Classify the first bytes before treating them as TLS records.
@@ -254,6 +382,6 @@ async fn run<S: rsh_base::Io>(
     if version >= 0x0304 {
         tls13::handshake(conn, identity, ch).await
     } else {
-        tls12::handshake(conn, identity, &ch, version).await
+        tls12::handshake(conn, identity, &ch, version, cache).await
     }
 }

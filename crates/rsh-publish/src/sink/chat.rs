@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::http::{HeaderSpec, HttpConfig, HttpTarget};
 use super::{Batch, DeliveryError, Progress, Receipt, Sink, SinkConfigError, template_context};
 use crate::destination::{ConfigUrl, UrlPolicy};
-use crate::secret::SecretResolver;
+use crate::secret::{SecretRef, SecretResolver};
 use crate::template::{Escaper, JsonTemplate, RenderContext, Template};
 
 /// Markup of the chat product.
@@ -57,9 +57,13 @@ fn default_max() -> usize {
 pub struct ChatConfig {
     /// Destination name.
     pub name: String,
-    /// Webhook URL (usually carries a token: keep it in configuration storage that is treated
-    /// as secret, or pass the token as a header).
+    /// Webhook URL. Chat webhook URLs usually carry their credential in the path: put that
+    /// part in `url_secret` and write `{secret}` in its place here.
     pub url: ConfigUrl,
+    /// Secret holding the URL's credential part: replaces `{secret}` in `url`, or, when `url`
+    /// has no placeholder, is the whole URL (same scheme, host and port as `url`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_secret: Option<SecretRef>,
     /// URL rules.
     #[serde(default)]
     pub url_policy: UrlPolicy,
@@ -106,9 +110,10 @@ impl ChatSink {
         }
         let template = Template::parse(&cfg.template)?;
         let extra = cfg.extra.as_ref().map(JsonTemplate::compile).transpose()?;
-        let target = HttpTarget::new(
+        let target = HttpTarget::new_with_url_secret(
             &cfg.name,
             cfg.url.as_str(),
+            cfg.url_secret.as_ref(),
             &cfg.url_policy,
             &cfg.http,
             &cfg.headers,

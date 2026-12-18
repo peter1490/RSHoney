@@ -248,6 +248,7 @@ fn signed_config(key: &SigningKey, required: bool) -> HostConfig {
         signatures: SignaturePolicy {
             required,
             trusted_keys: vec![hex::encode(key.verifying_key().as_bytes())],
+            ..SignaturePolicy::default()
         },
         ..fast_config()
     }

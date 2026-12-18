@@ -91,6 +91,9 @@ pub struct Response {
     pub logout: bool,
     /// Exit status (shell) or 0.
     pub exit_status: i32,
+    /// Leading chunks already written to the terminal through [`Interaction::flush`] while
+    /// the line ran; the session writes only the rest.
+    pub flushed: usize,
     total: usize,
     truncated: bool,
 }
@@ -103,6 +106,7 @@ impl Default for Response {
             paged: false,
             logout: false,
             exit_status: 0,
+            flushed: 0,
             total: 0,
             truncated: false,
         }
@@ -162,6 +166,21 @@ impl Response {
         }
     }
 
+    /// Chunks not yet written by [`Interaction::flush`].
+    pub fn unflushed(&self) -> &[OutputChunk] {
+        self.chunks
+            .get(self.flushed.min(self.chunks.len())..)
+            .unwrap_or_default()
+    }
+
+    /// Sum of the delays of all chunks.
+    pub fn total_delay_ms(&self) -> u64 {
+        self.chunks
+            .iter()
+            .map(|c| c.delay_ms)
+            .fold(0, u64::saturating_add)
+    }
+
     /// All stdout bytes.
     pub fn stdout(&self) -> Vec<u8> {
         self.stream_bytes(Stream::Stdout)
@@ -192,6 +211,42 @@ pub trait Interaction: Send {
         prompt: Vec<u8>,
         echo: bool,
     ) -> BoxFuture<'a, Option<Vec<u8>>>;
+
+    /// Writes `chunks` now, honouring their delays, while watching the input for the
+    /// interrupt key. The default keeps them in the response, to be written after the line.
+    fn flush<'a>(&'a mut self, chunks: &'a [OutputChunk]) -> BoxFuture<'a, FlushResult> {
+        let _ = chunks;
+        Box::pin(async { FlushResult::Kept })
+    }
+
+    /// Reads one line of standard input for a running command (`cat`, `read`): writes
+    /// `prompt`, then reads with or without echo. The default has no input.
+    fn read_input<'a>(&'a mut self, prompt: Vec<u8>, echo: bool) -> BoxFuture<'a, InputLine> {
+        let _ = (prompt, echo);
+        Box::pin(async { InputLine::Eof })
+    }
+}
+
+/// What [`Interaction::flush`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushResult {
+    /// Nothing written: the chunks stay in the response.
+    Kept,
+    /// Written.
+    Written,
+    /// Written up to the moment the interrupt key was pressed; the rest is discarded.
+    Interrupted,
+}
+
+/// What [`Interaction::read_input`] read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputLine {
+    /// A line, without its terminator.
+    Line(Vec<u8>),
+    /// End of input (`^D` on an empty line, closed stream, no terminal).
+    Eof,
+    /// The interrupt key.
+    Interrupt,
 }
 
 /// An [`Interaction`] that never has input (exec requests).

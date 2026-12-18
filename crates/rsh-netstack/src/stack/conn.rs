@@ -11,10 +11,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::reasm::Reassembler;
-use crate::events::{ClientSyn, CloseReason, ConnId};
+use crate::events::{AnomalyKind, ClientSyn, CloseReason, ConnId};
+use crate::generators::TsClock;
 use crate::persona::{
-    CloseAction, Exhausted, MssSource, NetPersona, OptionValues, ProbeClass, ReplyClass, SynView,
-    TsEcrRule, UrgentRule, WindowRule, layout_render_slots,
+    CloseAction, Exhausted, MssSource, NetPersona, OptionLayout, OptionValues, ProbeClass,
+    RenderedOptions, ReplyClass, SackBlocks, SynDataPolicy, SynView, TsEcrRule, UrgentPointer,
+    UrgentRule, WindowRule, layout_render_slots,
 };
 use crate::wire::tcp::{ParsedOptions, TcpFlags};
 
@@ -108,15 +110,35 @@ pub(crate) struct Ctx<'a> {
     pub ts_base: u32,
     pub persona: &'a NetPersona,
     pub max_reasm_segs: usize,
+    /// SACK ranges remembered per connection.
+    pub max_sack_ranges: usize,
     /// Bytes this connection may still add to its buffers (global budget).
     pub headroom: usize,
     pub out: Vec<SegOut>,
+    /// Anomalies observed, reported by the stack with the connection's addresses.
+    pub anomalies: Vec<AnomalyKind>,
 }
 
 impl Ctx<'_> {
     fn ms(ms: u32) -> Duration {
         Duration::from_millis(u64::from(ms))
     }
+}
+
+/// What every new connection is built from.
+pub(crate) struct ConnInit {
+    pub id: ConnId,
+    pub local: SocketAddr,
+    pub remote: SocketAddr,
+    pub iss: u32,
+    pub ts_offset: u32,
+    /// The persona the connection keeps for its whole life (a later persona change applies
+    /// to new connections only).
+    pub persona: Arc<NetPersona>,
+    /// The host's timestamp clock when the connection opened.
+    pub ts_clock: TsClock,
+    /// MSS this side advertises (the address family's).
+    pub own_mss: u16,
 }
 
 /// Error of an application operation on a connection.
@@ -166,6 +188,9 @@ pub(crate) struct Conn {
     pub state: TcpState,
     pub passive: bool,
     pub client_syn: Option<Arc<ClientSyn>>,
+    pub persona: Arc<NetPersona>,
+    pub ts_clock: TsClock,
+    own_mss: u16,
 
     // Handshake.
     syn_view: SynView,
@@ -209,6 +234,24 @@ pub(crate) struct Conn {
     reasm: Reassembler,
     rcv_fin_seq: Option<u32>,
     fin_rcvd: bool,
+    /// Offsets of the most recent out-of-order arrivals (SACK block order, RFC 2018).
+    sack_recent: VecDeque<u64>,
+    /// Data held from the SYN until the handshake completes (`syn_data: queue`).
+    syn_data: Vec<u8>,
+    /// Stream offset of the received urgent byte not yet delivered.
+    rcv_urg_off: Option<u64>,
+    /// The urgent byte taken out of the stream (`urgent.out_of_band`).
+    oob: Option<u8>,
+    urg_reported: bool,
+    /// Sequence one past the last urgent byte queued for sending.
+    snd_up: Option<u32>,
+    /// Ranges the peer reported in SACK blocks, beyond `snd_una` (sequence space, disjoint).
+    sacked: Vec<(u32, u32)>,
+    in_recovery: bool,
+    recover: u32,
+    high_rxt: u32,
+    /// The application disabled Nagle's algorithm.
+    nodelay: bool,
 
     // Timers.
     rto: Duration,
@@ -248,17 +291,17 @@ pub(crate) struct Conn {
 }
 
 impl Conn {
-    #[allow(clippy::too_many_arguments)]
-    fn blank(
-        id: ConnId,
-        local: SocketAddr,
-        remote: SocketAddr,
-        state: TcpState,
-        passive: bool,
-        iss: u32,
-        ts_offset: u32,
-        persona: &NetPersona,
-    ) -> Conn {
+    fn blank(init: ConnInit, state: TcpState, passive: bool) -> Conn {
+        let ConnInit {
+            id,
+            local,
+            remote,
+            iss,
+            ts_offset,
+            persona,
+            ts_clock,
+            own_mss,
+        } = init;
         let c = &persona.tcp.connection;
         Conn {
             id,
@@ -267,6 +310,8 @@ impl Conn {
             state,
             passive,
             client_syn: None,
+            own_mss,
+            ts_clock,
             syn_view: SynView::default(),
             syn_urgent: 0,
             syn_tsval: 0,
@@ -299,9 +344,20 @@ impl Conn {
             rcv_adv: 0,
             rcv_buf: VecDeque::new(),
             rcv_cap: usize::try_from(c.rcv_buffer).unwrap_or(usize::MAX),
-            reasm: Reassembler::default(),
+            reasm: Reassembler::with_policy(c.reassembly),
             rcv_fin_seq: None,
             fin_rcvd: false,
+            sack_recent: VecDeque::new(),
+            syn_data: Vec::new(),
+            rcv_urg_off: None,
+            oob: None,
+            urg_reported: false,
+            snd_up: None,
+            sacked: Vec::new(),
+            in_recovery: false,
+            recover: iss,
+            high_rxt: iss,
+            nodelay: false,
             rto: Ctx::ms(c.rto.initial_ms),
             srtt: None,
             rttvar: Duration::ZERO,
@@ -332,35 +388,43 @@ impl Conn {
             pending: false,
             closed_reported: false,
             tw_counted: false,
+            persona,
         }
     }
 
+    /// Negotiated parameters of a passive open from what the SYN offered (`view`) and what
+    /// this side's SYN-ACK carried (`rendered`).
+    fn negotiate_passive(&mut self, view: SynView, rendered: &RenderedOptions, ctx: &Ctx<'_>) {
+        let p = ctx.persona;
+        let v = &p.tcp.syn_validation;
+        let sa = &p.tcp.syn_ack;
+        let peer_mss = view.mss.unwrap_or(v.default_peer_mss).max(v.min_peer_mss);
+        self.syn_view = view;
+        self.sack_ok = rendered.sack_permitted && view.sack_permitted;
+        self.ts_ok = rendered.timestamp && view.timestamp;
+        if rendered.window_scale
+            && let Some(ws) = view.window_scale
+        {
+            self.snd_wscale = ws.min(v.max_window_scale);
+            self.rcv_wscale = sa.window_scale;
+        }
+        self.snd_mss = peer_mss.min(self.own_mss).max(1);
+        self.ecn_ok = view.ecn_setup && sa.ecn.setup_reply.any(TcpFlags::ECE);
+        self.syn_ack_window = eval_window(&sa.window, &view, self.own_mss, peer_mss);
+        self.rcv_adv = self.rcv_nxt.wrapping_add(u32::from(self.syn_ack_window));
+        self.init_cwnd(p);
+        self.measure_seg_options(ctx);
+    }
+
     /// A connection opened by a SYN to a listening port. Returns it with its SYN-ACK queued.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn passive(
-        id: ConnId,
-        local: SocketAddr,
-        remote: SocketAddr,
-        iss: u32,
+        init: ConnInit,
         seg: &SegIn<'_>,
         view: SynView,
-        ts_offset: u32,
         ctx: &mut Ctx<'_>,
     ) -> Conn {
         let p = ctx.persona;
-        let mut c = Conn::blank(
-            id,
-            local,
-            remote,
-            TcpState::SynReceived,
-            true,
-            iss,
-            ts_offset,
-            p,
-        );
-        let v = &p.tcp.syn_validation;
-        let peer_mss = view.mss.unwrap_or(v.default_peer_mss).max(v.min_peer_mss);
-        c.syn_view = view;
+        let mut c = Conn::blank(init, TcpState::SynReceived, true);
         c.syn_urgent = seg.urgent;
         c.syn_tsval = seg.opts.timestamp.map(|t| t.0).unwrap_or(0);
         c.irs = seg.seq;
@@ -370,23 +434,31 @@ impl Conn {
         c.snd_wl2 = 0;
         let sa = &p.tcp.syn_ack;
         let rendered = sa.options.render(&view, &c.option_values(ctx, 0));
-        c.sack_ok = rendered.sack_permitted && view.sack_permitted;
-        c.ts_ok = rendered.timestamp && view.timestamp;
-        if rendered.window_scale
-            && let Some(ws) = view.window_scale
-        {
-            c.snd_wscale = ws.min(v.max_window_scale);
-            c.rcv_wscale = sa.window_scale;
-        }
+        c.negotiate_passive(view, &rendered, ctx);
         if c.ts_ok {
             c.ts_recent = seg.opts.timestamp.map(|t| t.0).unwrap_or(0);
         }
-        c.snd_mss = peer_mss.min(sa.mss.value).max(1);
-        c.ecn_ok = view.ecn_setup && sa.ecn.setup_reply.any(TcpFlags::ECE);
-        c.syn_ack_window = eval_window(&sa.window, &view, sa.mss.value, peer_mss);
-        c.rcv_adv = c.rcv_nxt.wrapping_add(u32::from(c.syn_ack_window));
-        c.init_cwnd(p);
-        c.measure_seg_options(ctx);
+        if !seg.payload.is_empty() {
+            let keep = seg
+                .payload
+                .len()
+                .min(c.rcv_cap)
+                .min(usize::from(c.syn_ack_window).max(1))
+                .min(ctx.headroom);
+            let data = seg.payload.get(..keep).unwrap_or(&[]);
+            match p.tcp.syn_data {
+                SynDataPolicy::Discard => {}
+                SynDataPolicy::Queue => c.syn_data = data.to_vec(),
+                SynDataPolicy::Accept => {
+                    c.rcv_buf.extend(data);
+                    c.advance_rcv(u32::try_from(data.len()).unwrap_or(0));
+                    c.rcv_adv = c
+                        .rcv_adv
+                        .wrapping_add(u32::try_from(data.len()).unwrap_or(0));
+                }
+            }
+            ctx.headroom = ctx.headroom.saturating_sub(keep);
+        }
         let first = sa.retransmit.timeouts_ms.first().copied().unwrap_or(1000);
         c.retx_deadline = Some(ctx.now.saturating_add(Ctx::ms(first)));
         let synack = c.syn_ack(ctx);
@@ -394,30 +466,45 @@ impl Conn {
         c
     }
 
-    /// A connection opened by the application. Returns it with its SYN queued.
-    pub(crate) fn active(
-        id: ConnId,
-        local: SocketAddr,
-        remote: SocketAddr,
-        iss: u32,
-        ts_offset: u32,
+    /// A connection completed by the final ACK of a SYN-cookie handshake: established at
+    /// once, its parameters restored from the cookie (`view`), the layout of the cookie
+    /// SYN-ACK and the ACK itself.
+    pub(crate) fn from_cookie(
+        init: ConnInit,
+        seg: &SegIn<'_>,
+        view: SynView,
+        layout: &OptionLayout,
         ctx: &mut Ctx<'_>,
     ) -> Conn {
+        let mut c = Conn::blank(init, TcpState::Established, true);
+        c.irs = seg.seq.wrapping_sub(1);
+        c.rcv_nxt = seg.seq;
+        let rendered = layout.render(&view, &c.option_values(ctx, 0));
+        c.negotiate_passive(view, &rendered, ctx);
+        c.ts_ok = c.ts_ok && seg.opts.timestamp.is_some();
+        if c.ts_ok {
+            c.ts_recent = seg.opts.timestamp.map(|t| t.0).unwrap_or(0);
+        }
+        c.snd_una = c.iss.wrapping_add(1);
+        c.snd_nxt = c.snd_una;
+        c.snd_max = c.snd_una;
+        c.snd_wnd = u32::from(seg.window) << c.snd_wscale;
+        c.snd_wl1 = seg.seq;
+        c.snd_wl2 = seg.ack;
+        c.just_established = true;
+        c.restart_keepalive(ctx);
+        c.mark();
+        c
+    }
+
+    /// A connection opened by the application. Returns it with its SYN queued.
+    pub(crate) fn active(init: ConnInit, ctx: &mut Ctx<'_>) -> Conn {
         let p = ctx.persona;
-        let mut c = Conn::blank(
-            id,
-            local,
-            remote,
-            TcpState::SynSent,
-            false,
-            iss,
-            ts_offset,
-            p,
-        );
+        let mut c = Conn::blank(init, TcpState::SynSent, false);
         let ao = &p.tcp.active_open;
         let rendered = layout_render_slots(ao.options.iter(), ao.padding, &c.option_values(ctx, 0));
         c.our_syn = SynView {
-            mss: rendered.mss.then_some(p.tcp.syn_ack.mss.value),
+            mss: rendered.mss.then_some(c.own_mss),
             window_scale: rendered.window_scale.then_some(p.tcp.syn_ack.window_scale),
             sack_permitted: rendered.sack_permitted,
             timestamp: rendered.timestamp,
@@ -442,10 +529,47 @@ impl Conn {
 
     fn option_values(&self, ctx: &Ctx<'_>, tsecr: u32) -> OptionValues {
         OptionValues {
-            mss: ctx.persona.tcp.syn_ack.mss.value,
+            mss: self.own_mss,
             window_scale: ctx.persona.tcp.syn_ack.window_scale,
             timestamp: (self.tsval(ctx), tsecr),
+            sack_blocks: SackBlocks::default(),
         }
+    }
+
+    /// SACK blocks of the out-of-order data held: the block of the most recent arrival first,
+    /// then the other recent ones, then the rest in sequence order (RFC 2018 §4).
+    fn sack_blocks(&self) -> SackBlocks {
+        let mut out = SackBlocks::default();
+        if !self.sack_ok || self.reasm.is_empty() {
+            return out;
+        }
+        let ranges = self.reasm.ranges();
+        let seq_of = |off: u64| {
+            let d = off.saturating_sub(self.rcv_off);
+            self.rcv_nxt
+                .wrapping_add(u32::try_from(d).unwrap_or(u32::MAX))
+        };
+        let mut used = [false; 64];
+        let mut emit = |i: usize, out: &mut SackBlocks| {
+            if let (Some(u), Some(r)) = (used.get_mut(i), ranges.get(i))
+                && !*u
+            {
+                *u = true;
+                let _ = out.push((seq_of(r.0), seq_of(r.1)));
+            }
+        };
+        for off in &self.sack_recent {
+            if let Some(i) = ranges.iter().position(|r| r.0 <= *off && *off < r.1) {
+                emit(i, &mut out);
+            }
+        }
+        for i in 0..ranges.len().min(64) {
+            if out.as_slice().len() >= 4 {
+                break;
+            }
+            emit(i, &mut out);
+        }
+        out
     }
 
     fn negotiated_view(&self) -> SynView {
@@ -465,7 +589,8 @@ impl Conn {
 
     fn seg_options(&self, ctx: &Ctx<'_>) -> Vec<u8> {
         let p = ctx.persona;
-        let vals = self.option_values(ctx, self.ts_recent);
+        let mut vals = self.option_values(ctx, self.ts_recent);
+        vals.sack_blocks = self.sack_blocks();
         p.tcp
             .connection
             .segment_options
@@ -483,9 +608,9 @@ impl Conn {
         let mss = if sa.mss.clamp_to_peer {
             self.syn_view
                 .mss
-                .map_or(sa.mss.value, |m| m.min(sa.mss.value))
+                .map_or(self.own_mss, |m| m.min(self.own_mss))
         } else {
-            sa.mss.value
+            self.own_mss
         };
         let mut vals = self.option_values(ctx, tsecr);
         vals.mss = mss;
@@ -536,6 +661,7 @@ impl Conn {
             .len()
             .saturating_add(self.rcv_buf.len())
             .saturating_add(self.reasm.bytes())
+            .saturating_add(self.syn_data.len())
     }
 
     pub(crate) fn is_half_open(&self) -> bool {
@@ -652,13 +778,26 @@ impl Conn {
             self.unacked_segs = 0;
             self.ack_now = false;
         }
+        let mut flags = flags;
+        let mut urgent = 0u16;
+        if let Some(up) = self.snd_up
+            && seq_lt(seq, up)
+            && flags & TcpFlags::RST == 0
+        {
+            let ptr = match ctx.persona.tcp.connection.urgent.pointer {
+                UrgentPointer::AfterLast => up.wrapping_sub(seq),
+                UrgentPointer::AtLast => up.wrapping_sub(seq).wrapping_sub(1),
+            };
+            flags |= TcpFlags::URG;
+            urgent = u16::try_from(ptr).unwrap_or(u16::MAX);
+        }
         ctx.out.push(SegOut {
             seq,
             ack: self.rcv_nxt,
             flags: TcpFlags(flags),
             window,
             x2: 0,
-            urgent: 0,
+            urgent,
             options,
             payload,
             class: ReplyClass::Established,
@@ -740,7 +879,7 @@ impl Conn {
             .mss
             .unwrap_or(v.default_peer_mss)
             .max(v.min_peer_mss)
-            .min(p.tcp.syn_ack.mss.value)
+            .min(self.own_mss)
             .max(1);
         self.ecn_ok = self.our_syn.ecn_setup && seg.has(TcpFlags::ECE);
         self.snd_wnd = u32::from(seg.window);
@@ -870,6 +1009,12 @@ impl Conn {
                 self.snd_wl2 = seg.ack;
                 self.restart_keepalive(ctx);
                 self.mark();
+                if !self.syn_data.is_empty() {
+                    let held = std::mem::take(&mut self.syn_data);
+                    let at = self.rcv_nxt;
+                    self.accept_data(ctx, at, &held);
+                    self.ack_now = true;
+                }
             } else {
                 return Outcome::StatelessReply(ProbeClass::Ack);
             }
@@ -897,6 +1042,10 @@ impl Conn {
     fn process_ack(&mut self, ctx: &mut Ctx<'_>, seg: &SegIn<'_>) {
         let p = ctx.persona;
         self.persist_unanswered = 0;
+        let sack_rec = p.tcp.connection.sack_recovery && self.sack_ok;
+        if sack_rec && !seg.opts.sack_blocks.is_empty() {
+            self.note_sack(&seg.opts.sack_blocks, ctx.max_sack_ranges);
+        }
         if seq_gt(seg.ack, self.snd_una) {
             let acked = seg.ack.wrapping_sub(self.snd_una);
             let acked_usize = usize::try_from(acked).unwrap_or(usize::MAX);
@@ -932,6 +1081,25 @@ impl Conn {
             if data_acked > 0 {
                 self.mark();
             }
+            if let Some(up) = self.snd_up
+                && seq_ge(self.snd_una, up)
+            {
+                self.snd_up = None;
+            }
+            let una = self.snd_una;
+            self.sacked.retain(|r| seq_gt(r.1, una));
+            for r in &mut self.sacked {
+                if seq_lt(r.0, una) {
+                    r.0 = una;
+                }
+            }
+            if self.in_recovery {
+                if seq_ge(seg.ack, self.recover) {
+                    self.in_recovery = false;
+                } else if sack_rec {
+                    self.retransmit_hole(ctx);
+                }
+            }
         } else if seg.ack == self.snd_una
             && seg.payload.is_empty()
             && !seg.has(TcpFlags::FIN)
@@ -945,6 +1113,12 @@ impl Conn {
                 self.ssthresh = (flight / 2).max(mss.saturating_mul(2));
                 self.cwnd = self.ssthresh;
                 self.retransmit_first(ctx);
+                if sack_rec {
+                    self.in_recovery = true;
+                    self.recover = self.snd_max;
+                }
+            } else if self.dupacks > 3 && self.in_recovery && sack_rec {
+                self.retransmit_hole(ctx);
             }
         }
         if seq_lt(self.snd_wl1, seg.seq)
@@ -977,11 +1151,42 @@ impl Conn {
         }
     }
 
+    /// Records the urgent pointer of a segment (RFC 9293 §3.8.5, RFC 6093).
+    fn note_urgent(&mut self, ctx: &mut Ctx<'_>, seg: &SegIn<'_>) {
+        if !seg.has(TcpFlags::URG) {
+            return;
+        }
+        if !self.urg_reported {
+            self.urg_reported = true;
+            ctx.anomalies.push(AnomalyKind::UrgentData);
+        }
+        let up = u32::from(seg.urgent);
+        let last = match ctx.persona.tcp.connection.urgent.pointer {
+            UrgentPointer::AfterLast if up == 0 => return,
+            UrgentPointer::AfterLast => seg.seq.wrapping_add(up).wrapping_sub(1),
+            UrgentPointer::AtLast => seg.seq.wrapping_add(up),
+        };
+        if seq_lt(last, self.rcv_nxt) {
+            return;
+        }
+        let ahead = u64::from(last.wrapping_sub(self.rcv_nxt));
+        if ahead >= u64::try_from(self.rcv_cap).unwrap_or(u64::MAX) {
+            return;
+        }
+        let off = self.rcv_off.saturating_add(ahead);
+        if self.rcv_urg_off.is_none_or(|o| off > o) {
+            self.rcv_urg_off = Some(off);
+        }
+    }
+
     fn process_data(&mut self, ctx: &mut Ctx<'_>, seg: &SegIn<'_>) {
         let receiving = matches!(
             self.state,
             TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
         );
+        if receiving {
+            self.note_urgent(ctx, seg);
+        }
         if !seg.payload.is_empty() {
             if receiving {
                 self.accept_data(ctx, seg.seq, seg.payload);
@@ -1040,37 +1245,88 @@ impl Conn {
         }
         let take = data.len().min(limit - start_usize);
         let data = data.get(..take).unwrap_or(&[]);
-        if start == 0 {
-            self.rcv_buf.extend(data);
+        let off = self.rcv_off.saturating_add(u64::from(start));
+        let first_held = self.reasm.first_offset();
+        let reaches_held =
+            first_held.is_some_and(|f| off.saturating_add(u64::try_from(take).unwrap_or(0)) > f);
+        if start == 0 && !reaches_held {
+            // In order and clear of anything held: straight to the receive buffer.
+            self.deliver(ctx, data);
             ctx.headroom = ctx.headroom.saturating_sub(data.len());
-            self.advance_rcv(u32::try_from(data.len()).unwrap_or(0));
-            while let Some(more) = self.reasm.take_from(self.rcv_off) {
-                let n = more.len();
-                self.rcv_buf.extend(more);
-                self.advance_rcv(u32::try_from(n).unwrap_or(0));
-            }
-            self.mark();
-            self.unacked_segs = self.unacked_segs.saturating_add(1);
-            if self.unacked_segs >= c.ack_every_segments
-                || !self.reasm.is_empty()
-                || c.delayed_ack_ms == 0
-            {
-                self.ack_now = true;
-            } else if self.delack_deadline.is_none() {
-                self.delack_deadline = Some(ctx.now.saturating_add(Ctx::ms(c.delayed_ack_ms)));
-            }
         } else {
-            let off = self.rcv_off.saturating_add(u64::from(start));
+            let policy = c.reassembly;
+            let max = if start == 0 {
+                // Consumed at once below.
+                usize::MAX
+            } else if policy.origin_free() {
+                ctx.max_reasm_segs
+            } else {
+                ctx.max_reasm_segs.saturating_mul(4)
+            };
             let before = self.reasm.bytes();
-            if self
-                .reasm
-                .insert(off, data, ctx.max_reasm_segs, ctx.headroom)
-            {
-                let grown = self.reasm.bytes().saturating_sub(before);
-                ctx.headroom = ctx.headroom.saturating_sub(grown);
+            let o = self.reasm.insert(off, data, max, ctx.headroom);
+            if o.conflict {
+                ctx.anomalies.push(AnomalyKind::SegmentConflict);
             }
-            self.ack_now = true;
+            let grown = self.reasm.bytes().saturating_sub(before);
+            ctx.headroom = ctx.headroom.saturating_sub(grown);
+            if start == 0 && !o.stored {
+                self.ack_now = true;
+                return;
+            }
+            if start != 0 {
+                if o.stored {
+                    self.sack_recent.retain(|x| *x != off);
+                    self.sack_recent.push_front(off);
+                    self.sack_recent.truncate(4);
+                }
+                self.ack_now = true;
+                return;
+            }
         }
+        while let Some(more) = self.reasm.take_from(self.rcv_off) {
+            if more.is_empty() {
+                break;
+            }
+            self.deliver(ctx, &more);
+        }
+        let rcv_off = self.rcv_off;
+        self.sack_recent.retain(|x| *x >= rcv_off);
+        self.mark();
+        self.unacked_segs = self.unacked_segs.saturating_add(1);
+        if self.unacked_segs >= c.ack_every_segments
+            || !self.reasm.is_empty()
+            || c.delayed_ack_ms == 0
+        {
+            self.ack_now = true;
+        } else if self.delack_deadline.is_none() {
+            self.delack_deadline = Some(ctx.now.saturating_add(Ctx::ms(c.delayed_ack_ms)));
+        }
+    }
+
+    /// Appends in-order bytes to the receive buffer, taking the urgent byte out of the stream
+    /// when the persona keeps urgent data out of band.
+    fn deliver(&mut self, ctx: &Ctx<'_>, bytes: &[u8]) {
+        let n = bytes.len();
+        let start = self.rcv_off;
+        let end = start.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        match self.rcv_urg_off {
+            Some(u) if u < start => self.rcv_urg_off = None,
+            Some(u) if u < end && ctx.persona.tcp.connection.urgent.out_of_band => {
+                let i = usize::try_from(u - start).unwrap_or(0);
+                self.rcv_buf.extend(bytes.get(..i).unwrap_or(&[]));
+                self.oob = bytes.get(i).copied();
+                self.rcv_buf
+                    .extend(bytes.get(i.saturating_add(1)..).unwrap_or(&[]));
+                self.rcv_urg_off = None;
+            }
+            Some(u) if u < end => {
+                self.rcv_buf.extend(bytes);
+                self.rcv_urg_off = None;
+            }
+            _ => self.rcv_buf.extend(bytes),
+        }
+        self.advance_rcv(u32::try_from(n).unwrap_or(0));
     }
 
     fn advance_rcv(&mut self, n: u32) {
@@ -1143,7 +1399,13 @@ impl Conn {
         let can_send = self.can_send_state();
         let mut sent_any = false;
         if can_send {
-            let eff_mss = usize::from(self.snd_mss.saturating_sub(self.seg_opt_len).max(1));
+            let opt_now = u16::try_from(self.seg_options(ctx).len()).unwrap_or(40);
+            let eff_mss = usize::from(
+                self.snd_mss
+                    .saturating_sub(self.seg_opt_len.max(opt_now))
+                    .max(1),
+            );
+            let nagle = ctx.persona.tcp.connection.nagle && !self.nodelay;
             loop {
                 let off = self.unsent_offset();
                 let avail = self.send_buf.len().saturating_sub(off);
@@ -1159,8 +1421,14 @@ impl Conn {
                     break;
                 }
                 let n = avail.min(usable).min(eff_mss);
-                let payload: Vec<u8> = self.send_buf.range(off..off + n).copied().collect();
                 let last = off + n == self.send_buf.len();
+                // Nagle (RFC 896, RFC 1122 §4.2.3.4): a short segment waits for the
+                // outstanding data to be acknowledged, except the one carrying the end of a
+                // stream being closed.
+                if nagle && n < eff_mss && flight > 0 && !(last && self.fin_queued) {
+                    break;
+                }
+                let payload: Vec<u8> = self.send_buf.range(off..off + n).copied().collect();
                 let mut flags = TcpFlags::ACK;
                 if last {
                     flags |= TcpFlags::PSH;
@@ -1208,6 +1476,90 @@ impl Conn {
         self.ack_now = false;
     }
 
+    /// Adds the peer's SACK blocks to the scoreboard (bounded; the ranges furthest from
+    /// `snd_una` are forgotten first).
+    fn note_sack(&mut self, blocks: &[(u32, u32)], max: usize) {
+        let una = self.snd_una;
+        for &(l, r) in blocks {
+            if !seq_lt(l, r) || !seq_gt(r, una) || seq_gt(r, self.snd_max) {
+                continue;
+            }
+            let mut l = if seq_lt(l, una) { una } else { l };
+            let mut r = r;
+            self.sacked.retain(|&(a, b)| {
+                let touches = seq_le(a, r) && seq_ge(b, l);
+                if touches {
+                    if seq_lt(a, l) {
+                        l = a;
+                    }
+                    if seq_gt(b, r) {
+                        r = b;
+                    }
+                }
+                !touches
+            });
+            self.sacked.push((l, r));
+        }
+        self.sacked.sort_by_key(|x| x.0.wrapping_sub(una));
+        self.sacked.truncate(max.max(1));
+    }
+
+    /// Retransmits the next hole below the highest SACKed sequence that was not yet
+    /// retransmitted in this recovery (RFC 6675's next segment, one per call).
+    fn retransmit_hole(&mut self, ctx: &mut Ctx<'_>) {
+        let una = self.snd_una;
+        let Some(highest) = self
+            .sacked
+            .iter()
+            .map(|r| r.1)
+            .max_by_key(|e| e.wrapping_sub(una))
+        else {
+            return;
+        };
+        let mut h = if seq_gt(self.high_rxt, una) {
+            self.high_rxt
+        } else {
+            una
+        };
+        for _ in 0..=self.sacked.len() {
+            match self
+                .sacked
+                .iter()
+                .find(|(a, b)| seq_le(*a, h) && seq_lt(h, *b))
+            {
+                Some(&(_, b)) => h = b,
+                None => break,
+            }
+        }
+        if !seq_lt(h, highest) || !seq_lt(h, self.snd_max) {
+            return;
+        }
+        let next_sacked = self
+            .sacked
+            .iter()
+            .map(|r| r.0)
+            .filter(|a| seq_gt(*a, h))
+            .min_by_key(|a| a.wrapping_sub(una))
+            .unwrap_or(highest);
+        let eff_mss = usize::from(self.snd_mss.saturating_sub(self.seg_opt_len).max(1));
+        let off = usize::try_from(h.wrapping_sub(una)).unwrap_or(usize::MAX);
+        let room = usize::try_from(next_sacked.wrapping_sub(h)).unwrap_or(0);
+        let n = eff_mss
+            .min(room)
+            .min(self.send_buf.len().saturating_sub(off));
+        if n == 0 {
+            return;
+        }
+        let payload: Vec<u8> = self.send_buf.range(off..off + n).copied().collect();
+        let mut flags = TcpFlags::ACK;
+        if off + n == self.send_buf.len() {
+            flags |= TcpFlags::PSH;
+        }
+        self.push_seg(ctx, h, flags, payload);
+        self.high_rxt = h.wrapping_add(u32::try_from(n).unwrap_or(0));
+        self.rtt_probe = None;
+    }
+
     fn retransmit_first(&mut self, ctx: &mut Ctx<'_>) {
         let len = self.send_buf.len();
         if len > 0 {
@@ -1216,6 +1568,7 @@ impl Conn {
             let payload: Vec<u8> = self.send_buf.range(..n).copied().collect();
             let seq = self.snd_una;
             self.push_seg(ctx, seq, TcpFlags::ACK | TcpFlags::PSH, payload);
+            self.high_rxt = seq.wrapping_add(u32::try_from(n).unwrap_or(0));
         } else if self.fin_sent() && !self.fin_acked {
             let seq = self.snd_una;
             self.push_seg(ctx, seq, TcpFlags::FIN | TcpFlags::ACK, Vec::new());
@@ -1344,6 +1697,9 @@ impl Conn {
                     return;
                 }
                 self.retx_count = self.retx_count.saturating_add(1);
+                // RFC 2018 §8: after a timeout, SACK information is not relied upon.
+                self.sacked.clear();
+                self.in_recovery = false;
                 let max = Ctx::ms(p.tcp.connection.rto.max_ms);
                 self.rto = self.rto.saturating_mul(2).min(max);
                 let flight = self.snd_max.wrapping_sub(self.snd_una);
@@ -1457,11 +1813,48 @@ impl Conn {
         if !self.can_send_state() {
             return false;
         }
-        let unsent = self.send_buf.len() > self.unsent_offset();
-        if unsent {
-            return self.usable_window() > 0;
+        let off = self.unsent_offset();
+        let avail = self.send_buf.len().saturating_sub(off);
+        if avail > 0 {
+            let usable = self.usable_window();
+            if usable == 0 {
+                return false;
+            }
+            let p = &self.persona.tcp.connection;
+            let eff_mss = usize::from(self.snd_mss.saturating_sub(self.seg_opt_len).max(1));
+            let flight = self.snd_nxt.wrapping_sub(self.snd_una);
+            let n = avail.min(usable).min(eff_mss);
+            let held = p.nagle && !self.nodelay && n < eff_mss && flight > 0 && !self.fin_queued;
+            return !held;
         }
         self.fin_queued && !self.fin_sent()
+    }
+
+    /// Disables (or re-enables) Nagle's algorithm for this connection.
+    pub(crate) fn set_nodelay(&mut self, on: bool) {
+        self.nodelay = on;
+    }
+
+    /// Queues urgent data: like [`Conn::app_send`], and the urgent pointer then designates the
+    /// last byte accepted.
+    pub(crate) fn app_send_urgent(
+        &mut self,
+        data: &[u8],
+        headroom: usize,
+    ) -> Result<usize, ConnError> {
+        let n = self.app_send(data, headroom)?;
+        if n > 0 {
+            let end = self
+                .snd_una
+                .wrapping_add(u32::try_from(self.send_buf.len()).unwrap_or(u32::MAX));
+            self.snd_up = Some(end);
+        }
+        Ok(n)
+    }
+
+    /// Takes the urgent byte held out of band, if any.
+    pub(crate) fn app_recv_urgent(&mut self) -> Option<u8> {
+        self.oob.take()
     }
 
     fn can_send_state(&self) -> bool {
@@ -1540,6 +1933,7 @@ impl Conn {
             close_reason: self.close_reason,
             bytes_in: self.bytes_in,
             bytes_out: self.bytes_out,
+            urgent_pending: self.oob.is_some(),
         }
     }
 }
@@ -1569,6 +1963,9 @@ pub struct ConnStatus {
     pub bytes_in: u64,
     /// Payload bytes sent.
     pub bytes_out: u64,
+    /// An urgent byte is held out of band (read it with `Stack::recv_urgent`).
+    #[serde(default)]
+    pub urgent_pending: bool,
 }
 
 /// Window of a SYN-ACK per the persona rule.

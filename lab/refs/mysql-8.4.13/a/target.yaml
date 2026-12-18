@@ -15,6 +15,10 @@ product:
   deployment:
     compose: lab/refs/mysql-8.4.13/compose.yaml
     service: db
+    # fresh_server probes (corpus format 2): MySQL's host cache (max_connect_errors) and connection counters reset by a container restart.
+    # Settle pause: the socat gateway accepts at once (engineering value, not measured).
+    restart: [docker, restart, rshlab-mysql-8-4-13-db-1]
+    restart_settle_ms: 10000
     network: rshlab-mysql-8-4-13_lab
     published_via: "socat gateway; the server sees every client as the gateway address"
     internal_mysql: db:3306

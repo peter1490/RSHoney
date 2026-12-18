@@ -239,7 +239,9 @@ impl ObjectSource for MemorySink {
 // ---------------------------------------------------------------------------------------------
 
 /// Stores objects as files: `<root>/objects/sha256/<first two hex>/<hex>`, written through
-/// `<root>/tmp/` and renamed into place at commit.
+/// `<root>/tmp/` and renamed into place at commit. With `fsync`, the file is synced before the
+/// rename and the directory holding it (and a newly created prefix directory's parent) after
+/// it, so a committed object survives a crash.
 #[derive(Clone, Debug)]
 pub struct DirSink {
     root: PathBuf,
@@ -248,7 +250,8 @@ pub struct DirSink {
 }
 
 impl DirSink {
-    /// Uses (and creates) `root`. With `fsync`, data is flushed to disk before the rename.
+    /// Uses (and creates) `root`. With `fsync`, data is flushed to disk before the rename and
+    /// the directory entries after it.
     pub async fn open(root: impl Into<PathBuf>, fsync: bool) -> Result<Self, StorageError> {
         let root = root.into();
         tokio::fs::create_dir_all(root.join("tmp")).await?;
@@ -363,11 +366,21 @@ impl ObjectUpload for DirUpload {
                 self.finished = true;
                 return Ok(CommitOutcome { deduplicated: true });
             }
+            let mut new_dir = false;
             if let Some(parent) = dest.parent() {
+                new_dir = !tokio::fs::try_exists(parent).await.unwrap_or(false);
                 tokio::fs::create_dir_all(parent).await?;
             }
             tokio::fs::rename(&self.tmp, &dest).await?;
             self.finished = true;
+            if self.fsync
+                && let Some(parent) = dest.parent()
+            {
+                sync_dir(parent).await?;
+                if new_dir && let Some(grand) = parent.parent() {
+                    sync_dir(grand).await?;
+                }
+            }
             Ok(CommitOutcome {
                 deduplicated: false,
             })
@@ -381,6 +394,21 @@ impl ObjectUpload for DirUpload {
             self.finished = true;
         })
     }
+}
+
+/// Makes a directory's entries durable (`fsync` on the directory). A no-op where directories
+/// cannot be opened as files.
+pub(crate) async fn sync_dir(dir: &Path) -> Result<(), StorageError> {
+    #[cfg(unix)]
+    {
+        let d = tokio::fs::File::open(dir).await?;
+        d.sync_all().await?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
 }
 
 impl ObjectSource for DirSink {
@@ -471,6 +499,11 @@ impl ObjectWriter {
     /// Bytes stored so far.
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Bytes offered so far, stored or not.
+    pub fn offered(&self) -> u64 {
+        self.offered
     }
 
     /// Commits the object.

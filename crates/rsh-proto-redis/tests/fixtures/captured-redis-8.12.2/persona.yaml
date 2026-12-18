@@ -96,7 +96,7 @@ config:
   - {"name": "databases", "value": "16", "settable": false}
   - {"name": "tls-cert-file", "value": "", "settable": true}
   - {"name": "ts-chunk-size-bytes", "value": "4096", "settable": true}
-  - {"name": "maxmemory", "value": "0", "settable": true}
+  - {"name": "maxmemory", "value": "0", "settable": true, "kind": {"memory": {"error": {"error": "ERR CONFIG SET failed (possibly related to argument '{param}') - argument must be a memory value"}}}}
   - {"name": "search-_free-resource-on-thread", "value": "yes", "settable": true}
   - {"name": "tls-dh-params-file", "value": "", "settable": true}
   - {"name": "json-legacy-rdb-depth-limit", "value": "no", "settable": true}
@@ -523,20 +523,20 @@ info:
         - "current_fork_perc:0.00"
         - "current_save_keys_processed:0"
         - "current_save_keys_total:0"
-        - "rdb_changes_since_last_save:12"
-        - "rdb_bgsave_in_progress:0"
-        - "rdb_last_save_time:{start_time}"
+        - "rdb_changes_since_last_save:{rdb_changes_since_last_save}"
+        - "rdb_bgsave_in_progress:{rdb_bgsave_in_progress}"
+        - "rdb_last_save_time:{rdb_last_save_time}"
         - "rdb_last_bgsave_status:ok"
         - "rdb_last_bgsave_time_sec:-1"
         - "rdb_current_bgsave_time_sec:-1"
-        - "rdb_saves:0"
+        - "rdb_saves:{rdb_saves}"
         - "rdb_saves_consecutive_failures:0"
         - "rdb_last_cow_size:0"
         - "rdb_last_load_keys_expired:0"
         - "rdb_last_load_keys_loaded:0"
         - "aof_enabled:0"
         - "aof_rewrite_in_progress:0"
-        - "aof_rewrite_scheduled:0"
+        - "aof_rewrite_scheduled:{aof_rewrite_scheduled}"
         - "aof_last_rewrite_time_sec:-1"
         - "aof_current_rewrite_time_sec:-1"
         - "aof_last_bgrewrite_status:ok"
@@ -564,7 +564,7 @@ info:
         - "instantaneous_input_repl_kbps:0.00"
         - "instantaneous_output_repl_kbps:0.00"
         - "rejected_connections:0"
-        - "sync_full:0"
+        - "sync_full:{sync_full}"
         - "sync_partial_ok:0"
         - "sync_partial_err:0"
         - "expired_subkeys:0"
@@ -586,7 +586,7 @@ info:
         - "pubsub_patterns:0"
         - "pubsubshard_channels:0"
         - "latest_fork_usec:0"
-        - "total_forks:0"
+        - "total_forks:{total_forks}"
         - "migrate_cached_sockets:0"
         - "slave_expires_tracked_keys:0"
         - "active_defrag_hits:0"
@@ -638,9 +638,9 @@ info:
         - "role:master"
         - "connected_slaves:0"
         - "master_failover_state:no-failover"
-        - "master_replid:e473be51bdb3245841d01963183ad3b9030cace2"
+        - "master_replid:{master_replid}"
         - "master_replid2:0000000000000000000000000000000000000000"
-        - "master_repl_offset:0"
+        - "master_repl_offset:{master_repl_offset}"
         - "second_repl_offset:-1"
         - "repl_backlog_active:0"
         - "repl_backlog_size:1048576"
@@ -727,6 +727,7 @@ dynamics:
   base_connections: 734
   base_keyspace_hits: 39
   base_keyspace_misses: 12
+  base_changes_since_save: 12
 dynamic_values:
   - {"name": "used_memory", "base": 3654264, "jitter": 70440}
   - {"name": "used_memory_rss", "base": 31326208, "jitter": 184320}
@@ -903,11 +904,12 @@ replies:
   debug_default: {"error": "ERR DEBUG command not allowed. If the enable-debug-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server."}
   shutdown: ~
   monitor: {"simple": "OK"}
-  role: {"array": [{"bulk": "master"}, {"int": 0}, {"array": []}]}
+  role: {"array": [{"bulk": "master"}, {"int": "{master_repl_offset}"}, {"array": []}]}
   client_info: "id={client_id} addr={client_ip}:{client_port} laddr={local_ip}:{local_port} fd=20 name={client_name} age={age} idle={idle} flags={client_flags} db={db} sub={sub} psub={psub} ssub={ssub} multi={multi} watch=0 qbuf={qbuf} qbuf-free={qbuf_free} argv-mem={argv_mem} multi-mem={multi_mem} rbs={rbs} rbp={rbp} obl=0 oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem={tot_mem} events=r cmd={cmd} user={user} redir=-1 resp={proto} lib-name={lib_name} lib-ver={lib_ver} io-thread=0 tot-net-in={tot_net_in} tot-net-out={tot_net_out} tot-cmds={tot_cmds} read-events={read_events} avg-pipeline-len-sum={pipeline_sum} avg-pipeline-len-cnt={pipeline_cnt}"
   lastsave: "{start_time}"
   monitor_feed: "{monitor_time} [{db} {client_ip}:{client_port}] {monitor_args}"
   role_replica: {"array": [{"bulk": "slave"}, {"bulk": "{master_host}"}, {"int": "{master_port}"}, {"bulk": "connecting"}, {"int": -1}]}
+  bgrewriteaof_scheduled: {"simple": "Background append only file rewriting scheduled"}
 recorded:
   - {"command": "ACL", "args": ["CAT"], "reply": {"array": [{"bulk": "keyspace"}, {"bulk": "read"}, {"bulk": "write"}, {"bulk": "set"}, {"bulk": "sortedset"}, {"bulk": "list"}, {"bulk": "hash"}, {"bulk": "string"}, {"bulk": "array"}, {"bulk": "bitmap"}, {"bulk": "hyperloglog"}, {"bulk": "geo"}, {"bulk": "stream"}, {"bulk": "pubsub"}, {"bulk": "admin"}, {"bulk": "fast"}, {"bulk": "slow"}, {"bulk": "blocking"}, {"bulk": "dangerous"}, {"bulk": "connection"}, {"bulk": "transaction"}, {"bulk": "scripting"}, {"bulk": "bloom"}, {"bulk": "cuckoo"}, {"bulk": "cms"}, {"bulk": "topk"}, {"bulk": "tdigest"}, {"bulk": "search"}, {"bulk": "timeseries"}, {"bulk": "json"}]}}
   - {"command": "ACL", "args": ["DRYRUN", "default", "GET", "x"], "reply": {"simple": "OK"}}
@@ -978,6 +980,27 @@ persistence:
     - ["ctime", "{unix_time}"]
   checksum: true
   existing_dirs: ["/data"]
+  compact: { hash_max_entries: hash-max-listpack-entries, hash_max_value: hash-max-listpack-value, set_max_intset_entries: set-max-intset-entries, set_max_listpack_entries: set-max-listpack-entries, set_max_listpack_value: set-max-listpack-value, list_max_listpack_size: list-max-listpack-size }
+  compression: rdbcompression
+  bgsave: {"min_ms": 11, "max_ms": 113}
+replication:
+  replid: "e473be51bdb3245841d01963183ad3b9030cace2"
+  new_replid: "{rand_hex:40}"
+  fullresync: {"simple": "FULLRESYNC {replid} {offset}"}
+  fullresync_delay: {"min_ms": 3, "max_ms": 10}
+  payload_delay: {"min_ms": 11, "max_ms": 113}
+  diskless: {"delay": {"min_ms": 5000, "max_ms": 5000}, "mark": "{rand_hex:40}"}
+  aux: [["redis-ver", "{version}"], ["redis-bits", "64"], ["ctime", "{unix_time}"], ["used-mem", "{dyn.used_memory}"], ["repl-stream-db", "0"], ["repl-id", "{replid}"], ["repl-offset", "{offset}"], ["aof-base", "0"]]
+  ping: {"command": ["ping"], "first": {"min_ms": 0, "max_ms": 960}, "period_ms": 10000}
+  replconf: [{"option": "listening-port", "reply": {"simple": "OK"}}, {"option": "capa", "reply": {"simple": "OK"}}, {"option": "rdb-only", "reply": {"simple": "OK"}}]
+acl:
+  users: [{"name": "default", "rules": ["on", "nopass", "sanitize-payload", "~*", "&*", "+@all"]}]
+  list_line: "user {name} {acl_rules}"
+  getuser_fields: ["flags", "passwords", "commands", "keys", "channels", "selectors"]
+  delete_closes: true
+  log: {"fields": [["count", {"int": "{count}"}], ["reason", {"bulk": "{reason}"}], ["context", {"bulk": "{context}"}], ["object", {"bulk": "{object}"}], ["username", {"bulk": "{username}"}], ["age-seconds", {"bulk": "{age_seconds}"}], ["client-info", {"bulk": "{client_info}"}], ["entry-id", {"int": "{entry_id}"}], ["timestamp-created", {"int": "{created_ms}"}], ["timestamp-last-updated", {"int": "{updated_ms}"}]], "auth_reason": "auth", "auth_context": "toplevel", "auth_object": "AUTH"}
+  max_log: 128
+maxmemory: { used: "{dyn.used_memory}" }
 limits:
   max_bulk_len: 536870912
   max_multibulk_len: 2147483647

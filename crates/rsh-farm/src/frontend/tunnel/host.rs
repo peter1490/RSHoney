@@ -1,12 +1,18 @@
 //! One rsh-netstack stack per decoy address: the device between it and the hub, and the loops
 //! that hand its connections and datagrams to the node.
+//!
+//! A running stack changes in place: ports opened or closed (`NetStack::set_surface`, its
+//! accept and datagram loops started or stopped), its persona replaced
+//! (`NetStack::set_persona`: connections in progress keep theirs, generators carry on), data
+//! listeners opened on it and closed again. Connections are never cut by a change; only a
+//! stopped address ends them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -14,10 +20,10 @@ use bytes::Bytes;
 use rsh_base::{BoxFuture, Env};
 use rsh_netstack::bridge::PacketIo;
 use rsh_netstack::bridge::{
-    BridgeConfig, NetObserver, NetStack, TcpListener, TcpStream, UdpSocket,
+    AbortHandle, BridgeConfig, NetObserver, NetStack, TcpListener, TcpStream, UdpSocket,
 };
 use rsh_netstack::surface::PortSet;
-use rsh_netstack::{HostConfig, NetEvent, NetPersona, Stack, StackConfig};
+use rsh_netstack::{HostConfig, NetEvent, NetPersona, Stack, StackConfig, Surface};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -26,7 +32,7 @@ use super::Shared;
 use super::events::TunnelMetrics;
 use crate::catalog::Catalog;
 use crate::frontend::data::DataSocket;
-use crate::frontend::{Accepted, Datagram, DatagramReply, Endpoint, Inbound};
+use crate::frontend::{Accepted, ConnAbort, Datagram, DatagramReply, Endpoint, Inbound};
 
 /// What one stack serves.
 #[derive(Clone, Debug)]
@@ -42,17 +48,16 @@ pub(super) struct StackSpec {
 /// Where the dispatcher delivers a stack's packets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum QueueKey {
-    /// Every packet for the address (except data-listener ports).
+    /// Every packet for the address (data listeners included: they are ports of its stack).
     Host(IpAddr),
-    /// TCP packets for one data-listener port of the address.
-    Data(IpAddr, u16),
 }
 
 /// A running stack.
 pub(super) struct StackRun {
     pub net: NetStack,
-    pub listeners: Vec<(u16, TcpListener)>,
-    pub sockets: Vec<(u16, UdpSocket)>,
+    /// Whether its persona draws predictable initial sequence numbers (read by its device;
+    /// changes with the persona).
+    pub predictable_isn: Arc<AtomicBool>,
 }
 
 /// Parses a stack persona document (rsh-netstack `NetPersona` YAML).
@@ -104,19 +109,54 @@ pub(super) fn address_uptime(
     }
 }
 
-/// Builds and starts the stack of `spec`, registers its queue under `key`, listens on its
-/// ports. On error nothing stays registered.
+/// The port surface of an address: the configured template with `tcp` and `udp` open.
+pub(super) fn surface_of(template: &Surface, tcp: &BTreeSet<u16>, udp: &BTreeSet<u16>) -> Surface {
+    let mut surface = template.clone();
+    let tcp: Vec<u16> = tcp.iter().copied().collect();
+    let udp: Vec<u16> = udp.iter().copied().collect();
+    surface.tcp.open = PortSet::of(&tcp);
+    surface.udp.open = PortSet::of(&udp);
+    surface
+}
+
+/// The TCP ports the address's data listeners hold.
+pub(super) fn data_ports(shared: &Shared, address: IpAddr) -> BTreeSet<u16> {
+    shared
+        .data_reserved
+        .lock()
+        .iter()
+        .filter(|(ip, _)| *ip == address)
+        .map(|(_, p)| *p)
+        .collect()
+}
+
+/// Sets the running stack's surface of `address` from its spec and its data listeners.
+/// Serialised, so that the address's endpoints and data listeners never undo each other.
+pub(super) async fn apply_surface(shared: &Arc<Shared>, address: IpAddr) -> Result<(), String> {
+    let _serial = shared.surface_lock.lock().await;
+    let (spec, net) = {
+        let spec = shared.specs.read().get(&address).cloned();
+        let net = shared.nets.read().get(&address).cloned();
+        match (spec, net) {
+            (Some(s), Some(n)) => (s, n),
+            _ => return Err("address not served".into()),
+        }
+    };
+    let mut tcp = spec.tcp.clone();
+    tcp.extend(data_ports(shared, address));
+    net.set_surface(address, surface_of(&shared.cfg.surface, &tcp, &spec.udp))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Builds and starts the stack of `spec` with its ports open in the surface, and registers
+/// its queue. Listening is the caller's ([`HostPorts`]). On error nothing stays registered.
 pub(super) async fn start_stack(
     shared: &Arc<Shared>,
     spec: &StackSpec,
-    key: QueueKey,
 ) -> Result<StackRun, String> {
     let cfg = &shared.cfg;
-    let mut surface = cfg.surface.clone();
-    let tcp: Vec<u16> = spec.tcp.iter().copied().collect();
-    let udp: Vec<u16> = spec.udp.iter().copied().collect();
-    surface.tcp.open = PortSet::of(&tcp);
-    surface.udp.open = PortSet::of(&udp);
+    let surface = surface_of(&cfg.surface, &spec.tcp, &spec.udp);
     let stack = Stack::new(
         StackConfig {
             hosts: vec![HostConfig {
@@ -131,11 +171,13 @@ pub(super) async fn start_stack(
     )
     .map_err(|e| e.to_string())?;
     let (tx, rx) = mpsc::channel(cfg.limits.stack_queue.max(1));
-    let predictable_isn = predictable_isn(spec, cfg.limits.unpredictable_isn_bits);
+    let isn = predictable_isn(spec, cfg.limits.unpredictable_isn_bits);
+    warn_predictable(spec, isn.as_deref());
+    let flag = Arc::new(AtomicBool::new(isn.is_some()));
     let device = TunnelDevice {
         rx,
         address: spec.address,
-        predictable_isn: predictable_isn.is_some(),
+        predictable_isn: flag.clone(),
         shared: shared.clone(),
     };
     let bridge = BridgeConfig {
@@ -147,31 +189,37 @@ pub(super) async fn start_stack(
     };
     let observer: Arc<dyn NetObserver> = Arc::new(StackObserver(shared.clone()));
     let (net, _driver) = NetStack::spawn(stack, device, shared.env.clone(), observer, bridge);
-    let mut run = StackRun {
-        net: net.clone(),
-        listeners: Vec::new(),
-        sockets: Vec::new(),
-    };
-    for p in &tcp {
-        match net.listen(*p).await {
-            Ok(l) => run.listeners.push((*p, l)),
-            Err(e) => {
-                net.shutdown().await;
-                return Err(format!("listen tcp/{p}: {e}"));
-            }
-        }
-    }
-    for p in &udp {
-        match net.bind_udp(*p).await {
-            Ok(s) => run.sockets.push((*p, s)),
-            Err(e) => {
-                net.shutdown().await;
-                return Err(format!("bind udp/{p}: {e}"));
-            }
-        }
-    }
-    shared.queues.write().insert(key, tx);
-    if let (Some(reason), QueueKey::Host(_)) = (&predictable_isn, key) {
+    shared
+        .queues
+        .write()
+        .insert(QueueKey::Host(spec.address), tx);
+    shared.nets.write().insert(spec.address, net.clone());
+    Ok(StackRun {
+        net,
+        predictable_isn: flag,
+    })
+}
+
+/// Replaces the persona of a running stack: new connections and replies use it, connections
+/// in progress keep theirs, generators whose specification is unchanged carry on (uptime, IP
+/// ID and ISN sequences).
+pub(super) async fn change_persona(
+    net: &NetStack,
+    spec: &StackSpec,
+    flag: &AtomicBool,
+    min_isn_bits: u32,
+) -> Result<(), String> {
+    net.set_persona(spec.address, spec.persona.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    let isn = predictable_isn(spec, min_isn_bits);
+    warn_predictable(spec, isn.as_deref());
+    flag.store(isn.is_some(), Ordering::Relaxed);
+    Ok(())
+}
+
+fn warn_predictable(spec: &StackSpec, reason: Option<&str>) {
+    if let Some(reason) = reason {
         tracing::warn!(
             target: "rsh_farm::tunnel",
             address = %spec.address,
@@ -180,7 +228,102 @@ pub(super) async fn start_stack(
             "stack persona has predictable initial sequence numbers: every reply on this address stays inside the amplification budget"
         );
     }
-    Ok(run)
+}
+
+/// The accept and datagram loops of one address, one per open port, each with its own
+/// cancellation (closing a port drops its listener or socket).
+pub(super) struct HostPorts {
+    pub tcp: HashMap<u16, CancellationToken>,
+    pub udp: HashMap<u16, CancellationToken>,
+}
+
+/// Where a host's loops hand their work.
+pub(super) struct LoopTargets {
+    pub tx: mpsc::Sender<Inbound>,
+    pub dtx: mpsc::Sender<Inbound>,
+    pub max_datagram: usize,
+}
+
+impl HostPorts {
+    pub fn new() -> Self {
+        Self {
+            tcp: HashMap::new(),
+            udp: HashMap::new(),
+        }
+    }
+
+    /// Listens on TCP `port` and starts its accept loop under `parent`.
+    pub async fn open_tcp(
+        &mut self,
+        net: &NetStack,
+        address: IpAddr,
+        port: u16,
+        parent: &CancellationToken,
+        to: &LoopTargets,
+        shared: &Arc<Shared>,
+    ) -> Result<(), String> {
+        if self.tcp.contains_key(&port) {
+            return Ok(());
+        }
+        let listener = net
+            .listen(port)
+            .await
+            .map_err(|e| format!("listen tcp/{port}: {e}"))?;
+        let cancel = parent.child_token();
+        tokio::spawn(accept_loop(
+            listener,
+            Endpoint::tcp(SocketAddr::new(address, port)),
+            to.tx.clone(),
+            cancel.clone(),
+            shared.clone(),
+        ));
+        self.tcp.insert(port, cancel);
+        Ok(())
+    }
+
+    /// Binds UDP `port` and starts its datagram loop under `parent`.
+    pub async fn open_udp(
+        &mut self,
+        net: &NetStack,
+        address: IpAddr,
+        port: u16,
+        parent: &CancellationToken,
+        to: &LoopTargets,
+        shared: &Arc<Shared>,
+    ) -> Result<(), String> {
+        if self.udp.contains_key(&port) {
+            return Ok(());
+        }
+        let socket = net
+            .bind_udp(port)
+            .await
+            .map_err(|e| format!("bind udp/{port}: {e}"))?;
+        let cancel = parent.child_token();
+        tokio::spawn(udp_loop(
+            socket,
+            Endpoint::udp(SocketAddr::new(address, port)),
+            to.dtx.clone(),
+            cancel.clone(),
+            shared.clone(),
+            to.max_datagram,
+        ));
+        self.udp.insert(port, cancel);
+        Ok(())
+    }
+
+    /// Stops the loop of TCP `port` (its listener is dropped; connections stay).
+    pub fn close_tcp(&mut self, port: u16) {
+        if let Some(c) = self.tcp.remove(&port) {
+            c.cancel();
+        }
+    }
+
+    /// Stops the loop of UDP `port`.
+    pub fn close_udp(&mut self, port: u16) {
+        if let Some(c) = self.udp.remove(&port) {
+            c.cancel();
+        }
+    }
 }
 
 /// Why the initial sequence numbers of `spec`'s persona are predictable (see
@@ -194,6 +337,11 @@ struct StackObserver(Arc<Shared>);
 impl NetObserver for StackObserver {
     fn on_event(&self, event: &NetEvent) {
         self.0.metrics.count_net_event(event);
+        if let NetEvent::ClientSyn(syn) = event
+            && syn.port_state == rsh_netstack::PortState::Open
+        {
+            self.0.keep_syn(syn);
+        }
     }
 }
 
@@ -202,7 +350,7 @@ struct TunnelDevice {
     rx: mpsc::Receiver<Bytes>,
     address: IpAddr,
     /// The persona's initial sequence numbers are predictable: every packet is budgeted.
-    predictable_isn: bool,
+    predictable_isn: Arc<AtomicBool>,
     shared: Arc<Shared>,
 }
 
@@ -221,8 +369,11 @@ impl PacketIo for TunnelDevice {
     fn poll_send(&mut self, _cx: &mut Context<'_>, packet: &Bytes) -> Poll<io::Result<()>> {
         // Never blocks: what the guard or the hub refuses is dropped and counted, as a
         // network interface drops on a full queue.
-        self.shared
-            .egress(self.address, packet, self.predictable_isn);
+        self.shared.egress(
+            self.address,
+            packet,
+            self.predictable_isn.load(Ordering::Relaxed),
+        );
         Poll::Ready(Ok(()))
     }
 }
@@ -254,12 +405,25 @@ pub(super) async fn accept_loop(
         TunnelMetrics::inc(&shared.metrics.streams_accepted);
         shared.counters.accepted.fetch_add(1, Ordering::Relaxed);
         let peer = stream.peer_addr();
+        let client_syn = shared.take_syn(peer, endpoint.addr);
+        let abort: Arc<dyn ConnAbort> = Arc::new(StackAbort(stream.abort_handle()));
         permit.send(Inbound::Stream(Accepted {
             io: Box::new(stream),
             peer,
             endpoint,
-            abort: None,
+            abort: Some(abort),
+            client_syn,
         }));
+    }
+}
+
+/// A userspace connection's reset: the stack sends a real RST (with the persona's fields)
+/// when the session drops the stream.
+struct StackAbort(AbortHandle);
+
+impl ConnAbort for StackAbort {
+    fn reset(&self) {
+        self.0.reset_on_drop();
     }
 }
 
@@ -333,45 +497,48 @@ pub(super) async fn udp_loop(
 // Data listeners
 // ---------------------------------------------------------------------------------------------
 
-/// How long a data-listener stack outlives its last stream (closing handshakes).
+/// How long a data port stays open after its listener and last stream are gone (closing
+/// handshakes).
 const DATA_LINGER: Duration = Duration::from_secs(10);
 
-/// Keeps a data-listener stack registered while its listener or a stream accepted from it
-/// lives.
+/// Keeps a data port of an address open (in its stack's surface) while its listener or a
+/// stream accepted from it lives; closes it a little after.
 pub(super) struct DataGuard {
-    pub key: QueueKey,
+    pub address: IpAddr,
+    pub port: u16,
     pub shared: Arc<Shared>,
-    pub net: NetStack,
 }
 
 impl Drop for DataGuard {
     fn drop(&mut self) {
         let shared = self.shared.clone();
-        let key = self.key;
-        let net = self.net.clone();
+        let (address, port) = (self.address, self.port);
         match tokio::runtime::Handle::try_current() {
             Ok(h) => {
                 h.spawn(async move {
                     tokio::time::sleep(DATA_LINGER).await;
-                    release(&shared, key);
-                    net.shutdown().await;
+                    release(&shared, address, port).await;
                 });
             }
-            Err(_) => release(&shared, key),
+            Err(_) => {
+                shared.data_reserved.lock().remove(&(address, port));
+                shared.data_open.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 }
 
-fn release(shared: &Shared, key: QueueKey) {
-    shared.queues.write().remove(&key);
-    if let QueueKey::Data(ip, port) = key {
-        shared.data_reserved.lock().remove(&(ip, port));
-    }
+/// Frees a data port and closes it in the address's surface (if the address still runs).
+pub(super) async fn release(shared: &Arc<Shared>, address: IpAddr, port: u16) {
+    shared.data_reserved.lock().remove(&(address, port));
     shared.data_open.fetch_sub(1, Ordering::Relaxed);
+    if let Err(e) = apply_surface(shared, address).await {
+        tracing::debug!(target: "rsh_farm::tunnel", %address, port, error = %e, "data port not closed in the surface");
+    }
 }
 
-/// A data listener on a tunnel address: a stack of its own (same persona and uptime as the
-/// address's) that serves one TCP port.
+/// A data listener on a tunnel address: a TCP port of the address's own stack, so its
+/// connections share the address's persona, uptime, IP ID and ISN sequences.
 pub(super) struct TunnelDataSocket {
     pub logical: SocketAddr,
     pub listener: TcpListener,
@@ -391,20 +558,23 @@ impl DataSocket for TunnelDataSocket {
         Box::pin(async move {
             let stream = self.listener.accept().await?;
             let peer = stream.peer_addr();
+            let client_syn = self.guard.shared.take_syn(peer, self.logical);
+            let abort: Arc<dyn ConnAbort> = Arc::new(StackAbort(stream.abort_handle()));
             Ok(Accepted {
                 io: Box::new(GuardedStream {
                     inner: stream,
                     _guard: self.guard.clone(),
                 }),
                 peer,
+                client_syn,
                 endpoint: Endpoint::tcp(self.logical),
-                abort: None,
+                abort: Some(abort),
             })
         })
     }
 }
 
-/// A stream that keeps its data-listener stack alive.
+/// A stream that keeps its data port open.
 struct GuardedStream {
     inner: TcpStream,
     _guard: Arc<DataGuard>,

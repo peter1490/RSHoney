@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use rsh_base::{AuthPolicy, BoxFuture, ConnInfo, RejectAll};
+use rsh_base::{AuthPolicy, BoxFuture, ConnInfo, RejectAll, TlsUpgrader};
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{RefusingBackend, SessionBackend};
@@ -20,6 +20,11 @@ pub trait TelnetHandler: Send + Sync + 'static {
     /// Resolves when the engine should stop. Must be level-triggered (a fresh call after the
     /// signal resolves at once).
     fn shutdown_signal(&self) -> BoxFuture<'_, ()>;
+    /// The TLS handshake for `START_TLS` (with `negotiation.start_tls` in the persona).
+    /// Default: none, the option's subnegotiations are recorded only.
+    fn tls_upgrader(&self) -> Option<&dyn TlsUpgrader> {
+        None
+    }
 }
 
 /// Receives events.
@@ -80,6 +85,7 @@ pub struct TelnetServices {
     auth: Arc<dyn AuthPolicy>,
     backend: Arc<dyn SessionBackend>,
     shutdown: CancellationToken,
+    tls: Option<Arc<dyn TlsUpgrader>>,
 }
 
 impl Default for TelnetServices {
@@ -98,7 +104,14 @@ impl TelnetServices {
                 message: Bytes::new(),
             }),
             shutdown: CancellationToken::new(),
+            tls: None,
         }
+    }
+
+    /// Sets the TLS upgrader used by `START_TLS`.
+    pub fn with_tls_upgrader(mut self, t: Arc<dyn TlsUpgrader>) -> Self {
+        self.tls = Some(t);
+        self
     }
 
     /// Sets the event observer.
@@ -138,5 +151,8 @@ impl TelnetHandler for TelnetServices {
     }
     fn shutdown_signal(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.shutdown.cancelled())
+    }
+    fn tls_upgrader(&self) -> Option<&dyn TlsUpgrader> {
+        self.tls.as_deref()
     }
 }

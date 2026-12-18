@@ -13,7 +13,10 @@ use parking_lot::Mutex;
 use rsh_base::{BoxFuture, Env};
 use sha2::Sha256;
 
-use super::{ActorStateStore, EventSink, ObjectStore, PortError, SecretBox, StoredObject};
+use super::{
+    ActorStateStore, EventSink, ObjectStore, PortError, Revisioned, SecretBox, StoredObject,
+    SwapOutcome,
+};
 use crate::digest::Sha256Digest;
 use crate::event::{Event, SealedSecret};
 
@@ -231,20 +234,47 @@ struct StateEntry {
     value: Bytes,
     /// Monotonic deadline; `None` never expires.
     expires_at: Option<Duration>,
+    /// Revision of the write that produced the value.
+    revision: u64,
 }
 
-/// Key-value store with expiry driven by [`Env::monotonic`].
+impl StateEntry {
+    fn live(&self, now: Duration) -> bool {
+        self.expires_at.is_none_or(|t| t > now)
+    }
+}
+
+#[derive(Debug, Default)]
+struct StateInner {
+    entries: BTreeMap<(String, String), StateEntry>,
+    /// Last revision handed out (store-wide, so a key never reuses one).
+    last_revision: u64,
+}
+
+impl StateInner {
+    fn next_revision(&mut self) -> Result<u64, PortError> {
+        let next = self
+            .last_revision
+            .checked_add(1)
+            .ok_or_else(|| PortError::Unavailable("revision counter exhausted".into()))?;
+        self.last_revision = next;
+        Ok(next)
+    }
+}
+
+/// Key-value store with expiry driven by [`Env::monotonic`], and revisions for
+/// compare-and-swap ([`ActorStateStore::compare_and_swap`]).
 pub struct MemoryActorStateStore {
     env: Arc<dyn Env>,
     limits: ActorStateLimits,
-    entries: Mutex<BTreeMap<(String, String), StateEntry>>,
+    inner: Mutex<StateInner>,
 }
 
 impl std::fmt::Debug for MemoryActorStateStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MemoryActorStateStore")
             .field("limits", &self.limits)
-            .field("entries", &self.entries.lock().len())
+            .field("entries", &self.inner.lock().entries.len())
             .finish()
     }
 }
@@ -255,7 +285,7 @@ impl MemoryActorStateStore {
         Self {
             env,
             limits,
-            entries: Mutex::new(BTreeMap::new()),
+            inner: Mutex::new(StateInner::default()),
         }
     }
 
@@ -277,9 +307,61 @@ impl MemoryActorStateStore {
         Ok(())
     }
 
-    fn purge_expired(&self, entries: &mut BTreeMap<(String, String), StateEntry>) {
+    fn check_value(&self, value: &Bytes) -> Result<(), PortError> {
+        if value.len() > self.limits.max_value_bytes {
+            return Err(PortError::LimitExceeded {
+                what: "value size",
+                limit: u64::try_from(self.limits.max_value_bytes).unwrap_or(u64::MAX),
+            });
+        }
+        Ok(())
+    }
+
+    /// Makes room for a new key, or fails when the store is full of live entries.
+    fn reserve(&self, inner: &mut StateInner, k: &(String, String)) -> Result<(), PortError> {
+        if !inner.entries.contains_key(k) && inner.entries.len() >= self.limits.max_entries {
+            let now = self.env.monotonic();
+            inner.entries.retain(|_, e| e.live(now));
+            if inner.entries.len() >= self.limits.max_entries {
+                return Err(PortError::LimitExceeded {
+                    what: "entries",
+                    limit: u64::try_from(self.limits.max_entries).unwrap_or(u64::MAX),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes under the lock already held.
+    fn write(
+        &self,
+        inner: &mut StateInner,
+        k: (String, String),
+        value: Bytes,
+        ttl: Option<Duration>,
+    ) -> Result<u64, PortError> {
+        self.reserve(inner, &k)?;
+        let revision = inner.next_revision()?;
+        let expires_at = ttl.and_then(|t| self.env.monotonic().checked_add(t));
+        inner.entries.insert(
+            k,
+            StateEntry {
+                value,
+                expires_at,
+                revision,
+            },
+        );
+        Ok(revision)
+    }
+
+    /// Current live revision of `k`.
+    fn live_revision(&self, inner: &StateInner, k: &(String, String)) -> Option<u64> {
         let now = self.env.monotonic();
-        entries.retain(|_, e| e.expires_at.is_none_or(|t| t > now));
+        inner
+            .entries
+            .get(k)
+            .filter(|e| e.live(now))
+            .map(|e| e.revision)
     }
 }
 
@@ -292,10 +374,11 @@ impl ActorStateStore for MemoryActorStateStore {
         Box::pin(async move {
             self.check(namespace, Some(key))?;
             let now = self.env.monotonic();
-            let entries = self.entries.lock();
-            Ok(entries
+            let inner = self.inner.lock();
+            Ok(inner
+                .entries
                 .get(&(namespace.to_owned(), key.to_owned()))
-                .filter(|e| e.expires_at.is_none_or(|t| t > now))
+                .filter(|e| e.live(now))
                 .map(|e| e.value.clone()))
         })
     }
@@ -309,26 +392,10 @@ impl ActorStateStore for MemoryActorStateStore {
     ) -> BoxFuture<'a, Result<(), PortError>> {
         Box::pin(async move {
             self.check(namespace, Some(key))?;
-            if value.len() > self.limits.max_value_bytes {
-                return Err(PortError::LimitExceeded {
-                    what: "value size",
-                    limit: u64::try_from(self.limits.max_value_bytes).unwrap_or(u64::MAX),
-                });
-            }
-            let expires_at = ttl.and_then(|t| self.env.monotonic().checked_add(t));
-            let mut entries = self.entries.lock();
+            self.check_value(&value)?;
+            let mut inner = self.inner.lock();
             let k = (namespace.to_owned(), key.to_owned());
-            if !entries.contains_key(&k) && entries.len() >= self.limits.max_entries {
-                self.purge_expired(&mut entries);
-                if entries.len() >= self.limits.max_entries {
-                    return Err(PortError::LimitExceeded {
-                        what: "entries",
-                        limit: u64::try_from(self.limits.max_entries).unwrap_or(u64::MAX),
-                    });
-                }
-            }
-            entries.insert(k, StateEntry { value, expires_at });
-            Ok(())
+            self.write(&mut inner, k, value, ttl).map(|_| ())
         })
     }
 
@@ -341,10 +408,11 @@ impl ActorStateStore for MemoryActorStateStore {
             self.check(namespace, Some(key))?;
             let now = self.env.monotonic();
             let removed = self
-                .entries
+                .inner
                 .lock()
+                .entries
                 .remove(&(namespace.to_owned(), key.to_owned()));
-            Ok(removed.is_some_and(|e| e.expires_at.is_none_or(|t| t > now)))
+            Ok(removed.is_some_and(|e| e.live(now)))
         })
     }
 
@@ -356,14 +424,80 @@ impl ActorStateStore for MemoryActorStateStore {
         Box::pin(async move {
             self.check(namespace, None)?;
             let now = self.env.monotonic();
-            let entries = self.entries.lock();
-            Ok(entries
+            let inner = self.inner.lock();
+            Ok(inner
+                .entries
                 .range((namespace.to_owned(), String::new())..)
                 .take_while(|((ns, _), _)| ns == namespace)
-                .filter(|(_, e)| e.expires_at.is_none_or(|t| t > now))
+                .filter(|(_, e)| e.live(now))
                 .map(|((_, k), _)| k.clone())
                 .take(limit)
                 .collect())
+        })
+    }
+
+    fn supports_revisions(&self) -> bool {
+        true
+    }
+
+    fn get_revisioned<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Revisioned>, PortError>> {
+        Box::pin(async move {
+            self.check(namespace, Some(key))?;
+            let now = self.env.monotonic();
+            let inner = self.inner.lock();
+            Ok(inner
+                .entries
+                .get(&(namespace.to_owned(), key.to_owned()))
+                .filter(|e| e.live(now))
+                .map(|e| Revisioned {
+                    value: e.value.clone(),
+                    revision: e.revision,
+                }))
+        })
+    }
+
+    fn compare_and_swap<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+        expected: Option<u64>,
+        value: Bytes,
+        ttl: Option<Duration>,
+    ) -> BoxFuture<'a, Result<SwapOutcome, PortError>> {
+        Box::pin(async move {
+            self.check(namespace, Some(key))?;
+            self.check_value(&value)?;
+            let mut inner = self.inner.lock();
+            let k = (namespace.to_owned(), key.to_owned());
+            let current = self.live_revision(&inner, &k);
+            if current != expected {
+                return Ok(SwapOutcome::Conflict { current });
+            }
+            let revision = self.write(&mut inner, k, value, ttl)?;
+            Ok(SwapOutcome::Applied { revision })
+        })
+    }
+
+    fn delete_if_revision<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+        expected: u64,
+    ) -> BoxFuture<'a, Result<SwapOutcome, PortError>> {
+        Box::pin(async move {
+            self.check(namespace, Some(key))?;
+            let mut inner = self.inner.lock();
+            let k = (namespace.to_owned(), key.to_owned());
+            let current = self.live_revision(&inner, &k);
+            if current != Some(expected) {
+                return Ok(SwapOutcome::Conflict { current });
+            }
+            inner.entries.remove(&k);
+            Ok(SwapOutcome::Applied { revision: expected })
         })
     }
 }

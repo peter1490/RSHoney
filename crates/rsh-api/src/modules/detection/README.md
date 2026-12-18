@@ -34,7 +34,7 @@ Tests: `tests/mod_detection.rs` (`hostile_values_stay_inside_their_quotes`, prop
 
 | Port | Default | Production |
 |---|---|---|
-| `dyn RuleValidator` | `StructuralRuleValidator` (keys, operators, operand types, durations, templates) | `rsh-alert` rule compiler |
+| `dyn RuleValidator` | `EngineRuleValidator` (`rsh_alert::RulePack::from_value` on a one-rule pack, plus the structural template and list checks); `StructuralRuleValidator` remains | — |
 | `dyn RuleTester` (drafts, back-tests) | `MemoryRuleTester` over `SessionStore` (≤ 5000 sessions, documented operators; others marked `approximate`) | `rsh-alert` `backtest` / `backtest_ndjson`; draft tests by the detection-content stage of `rsh-workers` running the real engines in the lab |
 | `dyn RuleRepository` | `MemoryRuleRepository` (keeps files) | rule repository writer (git or object store) fed to SIEM/IDS by `rsh-publish` |
 | `Repository<DetectionJob>`, `Repository<DraftRecord>`, `Repository<Stored<AlertRule…>>` | memory | `rsh-store` |

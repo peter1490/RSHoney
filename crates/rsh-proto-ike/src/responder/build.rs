@@ -31,6 +31,8 @@ pub(crate) struct ElemCtx<'a> {
     pub sa_v2: Option<&'a SaV2>,
     pub ke: Option<&'a [u8]>,
     pub ke_group: u16,
+    /// Reserved field of an IKEv2 key exchange payload.
+    pub ke_reserved: u16,
     pub nonce: Option<&'a [u8]>,
     pub id_v1: Option<&'a IdV1>,
     pub hash_v1: Option<&'a [u8]>,
@@ -150,6 +152,13 @@ pub(crate) fn v1_payloads(
                     data: authority.clone(),
                 }),
             )),
+            V1Payload::Certificate { encoding, data } => Some((
+                pt::V1_CERT,
+                Body::Cert(CertLike {
+                    encoding: *encoding,
+                    data: data.clone(),
+                }),
+            )),
             V1Payload::Notify {
                 doi,
                 protocol_id,
@@ -197,7 +206,7 @@ pub(crate) fn v2_payloads(
                     pt::V2_KE,
                     Body::KeV2(KeV2 {
                         group: ctx.ke_group,
-                        reserved: 0,
+                        reserved: ctx.ke_reserved,
                         data: k.to_vec(),
                     }),
                 )
@@ -231,6 +240,13 @@ pub(crate) fn v2_payloads(
                 Body::CertReq(CertLike {
                     encoding: *encoding,
                     data: authority.clone(),
+                }),
+            )),
+            V2Payload::Certificate { encoding, data } => Some((
+                pt::V2_CERT,
+                Body::Cert(CertLike {
+                    encoding: *encoding,
+                    data: data.clone(),
                 }),
             )),
             V2Payload::IdentificationR => ctx.id_v2.map(|id| (pt::V2_IDR, Body::IdV2(id.clone()))),

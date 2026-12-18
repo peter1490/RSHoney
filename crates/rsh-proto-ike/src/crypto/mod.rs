@@ -3,11 +3,13 @@
 //! Exposed publicly so that tests, interoperability harnesses and offline audit tooling can
 //! recompute what the responder computed.
 
+pub mod aesmac;
 pub mod cipher;
 pub mod dh;
 pub mod ikev1;
 pub mod ikev2;
 pub mod prf;
+pub(crate) mod sigauth;
 
 use std::convert::Infallible;
 

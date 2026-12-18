@@ -21,6 +21,24 @@ rsh-base = { workspace = true }
 rsh-core = { workspace = true }
 # Storage: PostgreSQL state store, ClickHouse events store, S3 objects (docs/05 §7).
 rsh-store = { workspace = true }
+# Credential-intelligence findings the workers store (patterns, directory and honey matches).
+rsh-credintel = { workspace = true }
+# Sample archives (AES-256 with a custody record) written by rsh-malware's export.
+rsh-malware = { workspace = true }
+# World content generation and the builder's checker (`[world] catalog_file`).
+rsh-world = { workspace = true }
+# Disclosure packages (`package::build_disclosure`).
+rsh-publish = { workspace = true }
+# The clustering engine's analyst-operation form (`AnalystAction`), written to its queue.
+rsh-cluster = { workspace = true }
+# Bus publisher health in Prometheus text (`/metrics`), when a publisher is attached.
+rsh-bus = { workspace = true }
+# Detection rules validated by the engine's own parser (`RulePack::from_value`).
+rsh-alert = { workspace = true }
+# Session custody: the recorder's sealed manifests, verified and placed in their chain.
+rsh-recorder = { workspace = true }
+# Novelty verdicts written for the workers' engine in its own form (`rsh_novelty::Verdict`).
+rsh-novelty = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
@@ -60,6 +78,8 @@ serde_urlencoded = "0.7.1"
 toml = { version = "1.2.3", default-features = false, features = ["display", "parse", "serde", "std"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "catch-panic"] }
+# PDF reports (pure Rust, MIT OR Apache-2.0; standard fonts only, nothing embedded).
+pdf-writer = "0.16.0"
 
 [dev-dependencies]
 jsonschema = { version = "0.66.1", default-features = false }
@@ -68,8 +88,6 @@ proptest = { workspace = true }
 # The end-to-end proof (tests/it/pipeline.rs) runs the workers pipeline in-process.
 # One direction only: rsh-api dev-depends on rsh-workers, never the reverse.
 rsh-workers = { path = "../rsh-workers" }
-rsh-credintel = { workspace = true }
-rsh-bus = { workspace = true }
 
 [lints]
 workspace = true

@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use rsh_base::{BoxFuture, BoxedIo, ConnInfo, TlsSummary, TlsUpgrader, UpgradeError};
 use rsh_proto_tds::{EncMode, StrictMode, TdsPersona};
-use rsh_tls::{PersonaUpgrader, ServerIdentity, TlsPersona};
 
 use super::dbcommon::{EventPump, StoredObject};
 use super::descriptor::TlsRef;
@@ -17,21 +16,8 @@ use crate::services::{DecoyContext, SessionCtx};
 use crate::shared::tls::{Captured, HandshakeCapture, tls_payload};
 use rsh_recorder::{BodyMeta, BodyRole};
 
-/// A TLS persona and the certificate it serves.
-pub struct DbTls {
-    /// Handshake behaviour.
-    pub persona: Arc<TlsPersona>,
-    /// Certificate chain and key.
-    pub identity: Arc<ServerIdentity>,
-}
-
-impl std::fmt::Debug for DbTls {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DbTls")
-            .field("persona", &self.persona.name)
-            .finish_non_exhaustive()
-    }
-}
+/// A TLS persona, the certificate it serves and the listener's session cache.
+pub use crate::shared::tls::ServiceTls as DbTls;
 
 /// Why the persona needs TLS, if it can answer with it.
 pub fn tls_offered(persona: &TdsPersona) -> Option<String> {
@@ -66,6 +52,7 @@ pub fn resolve(
         Some(t) => Some(TlsRef {
             tls_persona: t.tls_persona.clone(),
             certificate: t.certificate.clone(),
+            session_cache: descriptor.and_then(|d| d.session_cache),
         }),
         None => descriptor.cloned(),
     };
@@ -92,10 +79,10 @@ pub fn resolve(
         .catalog
         .identity(&ctx.decoy.id, &ctx.persona.persona, &r.certificate)
         .map_err(|e| e.to_string())?;
-    Ok(Some(Arc::new(DbTls {
-        persona: tls_persona,
-        identity,
-    })))
+    let capacity = r
+        .session_cache
+        .unwrap_or(crate::shared::tls::DEFAULT_SESSION_CACHE);
+    Ok(Some(Arc::new(DbTls::new(tls_persona, identity, capacity))))
 }
 
 /// The upgrader the engine gets for one session.
@@ -117,13 +104,8 @@ impl SessionTls {
         conn: &ConnInfo,
     ) -> Result<(BoxedIo, TlsSummary), UpgradeError> {
         let ctx = &self.ctx;
-        let capture = HandshakeCapture::new();
-        let upgrader = PersonaUpgrader::new(
-            self.tls.persona.clone(),
-            self.tls.identity.clone(),
-            ctx.env.clone(),
-        )
-        .with_observer(capture.clone());
+        let capture = HandshakeCapture::reporting(ctx.emitter.clone(), None);
+        let upgrader = self.tls.upgrader(ctx.env.clone(), capture.clone());
         let recording = ctx.recording_upgrader(Arc::new(upgrader));
         let result = tokio::select! {
             r = recording.upgrade(io, conn) => r,

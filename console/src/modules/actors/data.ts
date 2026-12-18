@@ -130,14 +130,33 @@ export function usePinActorSources() {
   };
 }
 
-/** Undoes an analyst operation (refused with 409 when a later operation depends on it). */
+/**
+ * Undoes an operation by its identifier: a recorded analyst operation (`ActorOperation.id`), or
+ * a request queued for the clustering engine (`ClusterOperation.id`: the contract's undo names
+ * the request, and the workers resolve it to the engine's own operation, `engine_operation`).
+ * Answers 200 (undone) or 202 (the undo is queued for the engine); 409 when it cannot be undone.
+ */
 export function useUndoActorOperation() {
   const m = useApiMutation('undoActorOperation');
   return {
     ...m,
-    run: (op: ActorOperation, reason: string) =>
-      m.mutateAsync({ path: { op: op.id }, body: { reason } }),
+    run: (op: ActorOperation['id'], reason: string) =>
+      m.mutateAsync({ path: { op }, body: { reason } }),
   };
+}
+
+/** How often a page waiting for the clustering engine asks again, ms. */
+export const CLUSTER_POLL_MS = 5_000;
+
+/**
+ * A request queued for the clustering engine (merge, split, pins and their undo) and what the
+ * engine reported: asked again every `CLUSTER_POLL_MS` while it is `pending`.
+ */
+export function useClusterOperation(id: string | null) {
+  return useApiQuery('getClusterOperation', id ? { path: { id } } : null, {
+    refetchInterval: (query) =>
+      query.state.data?.body.status === 'pending' ? CLUSTER_POLL_MS : false,
+  });
 }
 
 export interface CampaignSearch {

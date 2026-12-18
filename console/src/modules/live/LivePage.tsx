@@ -28,7 +28,7 @@ import {
   applyEvents,
   emptyFeed,
   productOf,
-  queueEvent,
+  queueEvents,
   resumeFeed,
   type Feed,
   type FeedRow,
@@ -142,11 +142,14 @@ export function LivePage() {
   const [feed, setFeed] = useState<Feed>(() => emptyFeed(effective));
   const current = feed.q === effective ? feed : emptyFeed(effective);
 
+  // Events arrive in bounded batches (one render per batch, not per event): the stream helper
+  // drops the oldest waiting events when this page cannot keep up, and counts them (`skipped`).
   const stream = useLiveSessions(effective, {
-    onEvent: ({ data }) =>
+    onBatch: (events) =>
       setFeed((f) => {
         const base = f.q === effective ? f : emptyFeed(effective);
-        return paused ? queueEvent(base, data) : applyEvents(base, [data]);
+        const data = events.map((e) => e.data);
+        return paused ? queueEvents(base, data) : applyEvents(base, data);
       }),
   });
 
@@ -267,6 +270,16 @@ export function LivePage() {
             <span>
               The API dropped {formatInt(stream.lagged)} event{stream.lagged > 1 ? 's' : ''} because
               this view could not keep up. Some activity is missing here.
+            </span>
+            <Link to={sessionsLink}>Search these sessions</Link>
+          </div>
+        )}
+        {stream.skipped > 0 && (
+          <div className={styles.notice} role="alert">
+            <span>
+              This page skipped {formatInt(stream.skipped)} update
+              {stream.skipped > 1 ? 's' : ''} it could not render in time. Some activity is missing
+              here.
             </span>
             <Link to={sessionsLink}>Search these sessions</Link>
           </div>

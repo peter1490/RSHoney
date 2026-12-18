@@ -19,13 +19,14 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use rsh_core::event::{CommandDetail, CommandExecution, DatabaseDetail, Event, Payload, Process};
 use rsh_proto_tds::{
-    AnswerInfo, CallSummary, Fact, ResponseSource, TdsEvent, TdsEventKind, TlsOutcome, TokenSpec,
+    AnswerInfo, BulkLoad, CallSummary, Fact, ResponseSource, TdsEvent, TdsEventKind, TlsOutcome,
+    TokenSpec,
 };
 use serde_json::{Value, json};
 
 use super::dbcommon::{
-    CredentialGuard, EventPump, REDACTED, StoredObject, anomaly_event, body_meta, capped, label,
-    outbound_event,
+    CredentialGuard, EventPump, FileInfo, REDACTED, StoredObject, anomaly_event, body_meta, capped,
+    file_event, label, outbound_event,
 };
 use super::descriptor::HOST_CATEGORIES;
 use crate::events::{Basis, annotate_response};
@@ -35,6 +36,8 @@ use crate::services::SessionCtx;
 pub const PROTOCOL: &str = "tds";
 /// `rshoney.db` system.
 pub const SYSTEM: &str = "mssql";
+/// Most column names of a bulk load copied into its file event.
+const MAX_BULK_COLUMNS: usize = 256;
 /// Most requests remembered between the responder and the engine's request event.
 const MAX_STASHED: usize = 64;
 /// Most candidate words checked for a password in one text.
@@ -658,6 +661,49 @@ impl Bridge {
                     );
                 }
                 vec![ctx.emitter.event(Payload::Database(d))]
+            }),
+        );
+    }
+
+    /// The decoded data of a bulk load (`INSERT BULK`, `bcp`): stored in the recording as
+    /// JSON (columns and the rows the persona's `bulk_load` limits kept), then a file event.
+    /// Nothing is inserted anywhere.
+    pub fn bulk_load(&self, load: &BulkLoad) {
+        let bytes = serde_json::to_vec(load).unwrap_or_default();
+        let columns: Vec<String> = load
+            .columns
+            .iter()
+            .take(MAX_BULK_COLUMNS)
+            .map(|c| capped(&c.name))
+            .collect();
+        let mut extra = vec![
+            ("bulk_load".to_owned(), json!(true)),
+            ("columns".to_owned(), json!(columns)),
+            ("column_count".to_owned(), json!(load.columns.len())),
+            ("row_count".to_owned(), json!(load.row_count)),
+            ("rows_kept".to_owned(), json!(load.rows.len())),
+            ("truncated".to_owned(), json!(load.truncated)),
+            ("done".to_owned(), json!(load.done)),
+            ("undecoded_bytes".to_owned(), json!(load.undecoded_len)),
+            ("message_bytes".to_owned(), json!(load.raw_len)),
+        ];
+        if let Some(e) = &load.error {
+            extra.push(("decode_error".to_owned(), json!(capped(e))));
+        }
+        let info = FileInfo {
+            path: None,
+            mime_type: Some("application/json".to_owned()),
+            via: SYSTEM.to_owned(),
+            size: None,
+            sha256: None,
+            extra,
+        };
+        let ctx = self.ctx.clone();
+        self.pump.store(
+            body_meta("tds-bulk-load", "application/json"),
+            bytes,
+            Box::new(move |stored: Option<StoredObject>| {
+                vec![file_event(&ctx, &info, stored.as_ref())]
             }),
         );
     }

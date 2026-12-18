@@ -1,7 +1,9 @@
 import { Link, useParams } from 'react-router';
+import { useApiQuery } from '@/api';
+import type { ApprovalView } from '@/api/schemas';
 import { useAuth, usePermission } from '@/auth';
 import { Card, ErrorState, KeyValues, Page, PageHeader, SkeletonText, When } from '@/components';
-import { JsonTree } from '@/investigation';
+import { FidelityGate, JsonTree } from '@/investigation';
 import { useTimeRange } from '@/app/time';
 import { quoteValue } from '@/lib/query';
 import { useApproval, useApprovalDecisions } from './data';
@@ -11,9 +13,55 @@ import { paths } from '@/app/paths';
 import { Gate } from '@/components/access';
 import { APPROVAL_KIND_PERMISSION, approvalKindLabel } from '@/components/approval';
 
+/** The profile a gate-override request names (`change.profile`, or the object itself). */
+function overriddenProfile(a: ApprovalView): string {
+  const p = a.change.profile;
+  return typeof p === 'string' && p.length > 0 && p.length <= 200 ? p : a.object_id;
+}
+
+/**
+ * The fidelity gate an approver sees before granting an exposure or a gate override (docs/05
+ * W4): for an exposure, the gate of every profile the decoy serves (read with `getDecoy`).
+ */
+function GateCard({ a }: { a: ApprovalView }) {
+  const exposure = a.kind === 'decoy.exposure';
+  const decoy = useApiQuery('getDecoy', exposure ? { path: { id: a.object_id } } : null);
+  const profiles = exposure
+    ? (decoy.data?.spec.profiles ?? []).map((p) => p.profile)
+    : [overriddenProfile(a)];
+  return (
+    <Card
+      title="Fidelity gate"
+      subtitle={
+        exposure
+          ? 'How close to the real system the decoy answers, profile by profile, before it faces the internet'
+          : 'The gate this request would let the profile past'
+      }
+    >
+      {exposure && decoy.isError ? (
+        <ErrorState error={decoy.error} onRetry={() => void decoy.refetch()} />
+      ) : exposure && decoy.isPending ? (
+        <SkeletonText lines={3} lineHeight={14} />
+      ) : profiles.length === 0 ? (
+        <p className={styles.muted}>The decoy serves no profile.</p>
+      ) : (
+        <div className={styles.stack}>
+          {profiles.map((p) => (
+            <div key={p} className={styles.stack}>
+              <Mono>{p}</Mono>
+              <FidelityGate profile={p} />
+            </div>
+          ))}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 /**
  * One two-person request: what will change, who asked and why, until when, the decision and
- * the execution, with the controls the caller may use.
+ * the execution, with the controls the caller may use. Exposure and gate-override requests show
+ * the fidelity gate before the decision (W4).
  */
 export function ApprovalPage() {
   const { id = '' } = useParams();
@@ -56,6 +104,7 @@ function ApprovalBody({ id }: { id: string }) {
         ]}
       />
       <AdminNav />
+      {(a.kind === 'decoy.exposure' || a.kind === 'profile.gate_override') && <GateCard a={a} />}
       <Card title="Decision">
         <TwoPersonPanel
           request={{

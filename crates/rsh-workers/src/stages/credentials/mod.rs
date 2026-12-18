@@ -13,15 +13,19 @@
 //! length are kept). A failed intake redacts instead of sealing; the commit step also redacts
 //! any clear secret that would still reach a sink.
 //!
-//! The stage runs on a single lane: the detectors look across sources. Detector state is not
-//! serialisable in rsh-credintel, so the stage keeps the most recent protected records (a
-//! bounded ring) in its checkpoint and replays them through the detectors on restore.
+//! The stage runs on a single lane: the detectors look across sources. Its checkpoint is
+//! rsh-credintel's own [`CredIntelSnapshot`] (detector windows, reuse pairs, word-list
+//! sketches and the aggregate store; no clear secret), serialised only when an observation or
+//! a sweep changed it. Checkpoints written by earlier versions (a ring of protected records)
+//! are still restored by replaying the records through the detectors.
+//!
+//! Pepper rotation (`rotation`, rsh-credintel's [`PepperRotation`]) names peppers of the key
+//! provider; the stage refuses to start when a named pepper is unknown.
 
 pub mod capture;
 pub mod scrub;
 pub mod sources;
 
-use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,15 +36,17 @@ use rsh_base::Env;
 use rsh_core::event::{SealedSecret, SecretField};
 use rsh_core::{Event, ExposureClass, Severity, Timestamp};
 use rsh_credintel::{
-    CredIntel, CredIntelConfig, CredentialRecord, Finding, InMemoryCredStore, KeyProvider,
-    Observation, ObservationContext, StoreLimits,
+    CREDINTEL_SNAPSHOT_VERSION, CredIntel, CredIntelConfig, CredIntelSnapshot, CredentialRecord,
+    Finding, InMemoryCredStore, KeyProvider, Observation, ObservationContext, PepperRotation,
+    StoreLimits,
 };
 use serde::{Deserialize, Serialize};
 
 pub use sources::{
     CredentialSources, DefaultsSource, DirectorySource, FileDefaultsSource, FileDirectorySource,
-    FileHoneySource, HoneyEntry, HoneySource, MemoryDefaultsSource, MemoryDirectorySource,
-    MemoryHoneySource, load_key_file,
+    FileHoneySource, HoneyEntry, HoneySource, KeyFile, KeyFileEntry, MAX_KEY_FILE_BYTES, MAX_KEY_FILE_KEYS, MAX_KEY_ID_BYTES,
+    MemoryDefaultsSource, MemoryDirectorySource, MemoryHoneySource, load_encryption_keys,
+    load_key_file,
 };
 
 use crate::annotations::CredentialAnnotation;
@@ -99,7 +105,13 @@ pub struct CredentialsConfig {
     pub honey_file: Option<PathBuf>,
     /// Default-credential descriptor list (YAML).
     pub defaults_file: Option<PathBuf>,
-    /// Protected records kept in the checkpoint and replayed through the detectors on restore.
+    /// Pepper rotation in progress (dual-hash period): `next` before the switch, `previous`
+    /// (with `previous_until`) after it. Every pepper named must be in the key provider.
+    /// Same as `intel.rotation`; setting both to different values is refused.
+    pub rotation: Option<PepperRotation>,
+    /// Most protected records replayed through the detectors when restoring a checkpoint
+    /// written by an earlier version (which kept a ring of records instead of the detector
+    /// state). Current checkpoints do not use it.
     pub replay_records: usize,
     /// How often the shared-word-list sweep runs (0 = never).
     pub sweep_interval_secs: u64,
@@ -120,6 +132,7 @@ impl Default for CredentialsConfig {
             directory_reload_secs: 300,
             honey_file: None,
             defaults_file: None,
+            rotation: None,
             replay_records: 4096,
             sweep_interval_secs: 600,
             redact_headers: vec!["authorization".into(), "proxy-authorization".into()],
@@ -132,6 +145,7 @@ struct Shared {
     intel: Arc<CredIntel>,
     cfg: CredentialsConfig,
     directory: Option<Arc<dyn sources::DirectorySource>>,
+    metrics: Arc<crate::metrics::Metrics>,
 }
 
 /// Registration.
@@ -155,8 +169,23 @@ pub fn registration() -> StageRegistration {
                 ));
             }
         };
+        let mut intel_cfg = cfg.intel.clone();
+        if let Some(r) = &cfg.rotation {
+            if intel_cfg.rotation != PepperRotation::default() && intel_cfg.rotation != *r {
+                return Err(setup_err(
+                    "pepper rotation set in both `rotation` and `intel.rotation`, differently"
+                        .to_owned(),
+                ));
+            }
+            intel_cfg.rotation = r.clone();
+        }
+        check_rotation(&intel_cfg.rotation, keys.as_ref()).map_err(setup_err)?;
+        let rotating = intel_cfg.rotation.next.is_some() || intel_cfg.rotation.previous.is_some();
+        setup
+            .metrics
+            .stage_gauge(NAME, "pepper_rotation", if rotating { 1.0 } else { 0.0 });
         let store = Arc::new(InMemoryCredStore::new(cfg.store.clone()));
-        let intel = Arc::new(CredIntel::new(cfg.intel.clone(), keys.clone(), store));
+        let intel = Arc::new(CredIntel::new(intel_cfg, keys.clone(), store));
 
         let directory: Option<Arc<dyn sources::DirectorySource>> =
             given.directory.clone().or_else(|| {
@@ -205,6 +234,7 @@ pub fn registration() -> StageRegistration {
             intel,
             cfg,
             directory,
+            metrics: setup.metrics.clone(),
         });
         let env = setup.env.clone();
         let factory = move |lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
@@ -212,7 +242,7 @@ pub fn registration() -> StageRegistration {
                 shared: shared.clone(),
                 env: env.clone(),
                 lane,
-                ring: VecDeque::new(),
+                changed: false,
                 cached: None,
                 last_directory_poll: None,
                 last_sweep: None,
@@ -228,15 +258,51 @@ struct Credentials {
     env: Arc<dyn Env>,
     #[allow(dead_code)]
     lane: LaneInfo,
-    ring: VecDeque<CredentialRecord>,
+    /// The engine's state changed since `cached` was taken.
+    changed: bool,
+    /// The checkpoint bytes of the engine's state (taken in `before_snapshot`).
     cached: Option<Vec<u8>>,
     last_directory_poll: Option<Timestamp>,
     last_sweep: Option<Timestamp>,
 }
 
+/// Format tag of the stage's checkpoint.
+const SNAPSHOT_FORMAT: &str = "credentials/2";
+
+/// The stage's checkpoint: rsh-credintel's own snapshot.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Snapshot {
+    format: String,
+    intel: CredIntelSnapshot,
+}
+
+/// Checkpoint written by earlier versions: the most recent protected records.
+#[derive(Deserialize)]
+struct LegacySnapshot {
     records: Vec<CredentialRecord>,
+}
+
+/// Every pepper a rotation names must be one the provider holds.
+fn check_rotation(r: &PepperRotation, keys: &dyn KeyProvider) -> Result<(), String> {
+    let known = keys.pepper_ids();
+    for (what, id) in [("next", &r.next), ("previous", &r.previous)] {
+        if let Some(id) = id
+            && !known.contains(id)
+        {
+            return Err(format!(
+                "pepper rotation: {what} pepper `{}` is not in the key provider",
+                id.as_str()
+            ));
+        }
+    }
+    if r.next.is_some() && r.next == r.previous {
+        return Err("pepper rotation: `next` and `previous` name the same pepper".to_owned());
+    }
+    if r.previous_until.is_some() && r.previous.is_none() {
+        return Err("pepper rotation: `previous_until` without `previous`".to_owned());
+    }
+    Ok(())
 }
 
 fn severity(s: rsh_credintel::Severity) -> Severity {
@@ -354,18 +420,6 @@ fn context(ev: &Event) -> ObservationContext {
 }
 
 impl Credentials {
-    fn remember(&mut self, record: CredentialRecord) {
-        let cap = self.shared.cfg.replay_records;
-        if cap == 0 {
-            return;
-        }
-        while self.ring.len() >= cap {
-            self.ring.pop_front();
-        }
-        self.ring.push_back(record);
-        self.cached = None;
-    }
-
     /// Redacts the configured headers and line verbs, then every other copy of the secret.
     fn scrub(&self, item: &mut WorkItem, needles: &scrub::Needles) -> Result<usize, StageError> {
         let cfg = &self.shared.cfg;
@@ -379,7 +433,8 @@ impl Credentials {
                     cfg.redact_headers.iter().any(|r| r.eq_ignore_ascii_case(n.trim()))
                 });
                 if let (true, Some(v)) = (hit, f.value.as_mut()) {
-                    *v = scrub::redact_auth_value(v);
+                    let old = std::mem::replace(v, scrub::redact_auth_value(v));
+                    scrub::wipe(old);
                     count += 1;
                 }
             }
@@ -390,12 +445,15 @@ impl Credentials {
             });
             if hit {
                 if let Some(a) = l.argument.as_mut() {
-                    *a = scrub::REDACTED.to_owned();
+                    scrub::wipe(std::mem::replace(a, scrub::REDACTED.to_owned()));
                     count += 1;
                 }
                 if let Some(r) = l.raw.as_mut() {
                     let verb = l.verb.clone().unwrap_or_default();
-                    *r = format!("{verb} {}", scrub::REDACTED);
+                    scrub::wipe(std::mem::replace(
+                        r,
+                        format!("{verb} {}", scrub::REDACTED),
+                    ));
                     count += 1;
                 }
             }
@@ -524,13 +582,14 @@ impl Stage for Credentials {
                         annotation.findings.push(d.key.clone());
                     }
                 }
-                item.derive(NAME, DerivedRecord::Credential(Box::new(record.clone())), false);
-                self.remember(record);
+                item.derive(NAME, DerivedRecord::Credential(Box::new(record)), false);
+                self.changed = true;
             }
             Err(e) => {
                 // Fail closed: no protected copy, so no copy at all.
                 if let Some(c) = item.event.as_mut().and_then(|ev| ev.rshoney.credential.as_mut())
                 {
+                    capture::wipe_clear(c);
                     c.redact_clear_secret();
                 }
                 item.annotations
@@ -571,6 +630,7 @@ impl Stage for Credentials {
         }
         self.last_sweep = Some(now);
         let findings = self.shared.intel.sweep(cx.env().as_ref());
+        self.changed = true;
         for f in findings {
             let kind = kind_name(&f);
             cx.metrics().credential_findings.add(&[kind.as_str()], 1);
@@ -600,28 +660,87 @@ impl Stage for Credentials {
         Ok(())
     }
 
-    fn snapshot(&self) -> Result<Option<Vec<u8>>, StageError> {
-        if self.ring.is_empty() {
-            return Ok(None);
-        }
-        if let Some(c) = &self.cached {
-            return Ok(Some(c.clone()));
+    fn before_snapshot(&mut self, _checkpoint: u64) {
+        if !self.changed {
+            return;
         }
         let snap = Snapshot {
-            records: self.ring.iter().cloned().collect(),
+            format: SNAPSHOT_FORMAT.to_owned(),
+            intel: self.shared.intel.snapshot(),
         };
-        serde_json::to_vec(&snap)
-            .map(Some)
-            .map_err(|e| StageError::State(e.to_string()))
+        match serde_json::to_vec(&snap) {
+            Ok(bytes) => {
+                self.cached = Some(bytes);
+                self.changed = false;
+            }
+            // `snapshot` reports it (the checkpoint fails rather than dropping state).
+            Err(e) => tracing::warn!(stage = NAME, error = %e, "credential state encode failed"),
+        }
+    }
+
+    fn snapshot(&self) -> Result<Option<Vec<u8>>, StageError> {
+        if self.changed {
+            // `before_snapshot` could not encode the current state.
+            return Err(StageError::State(
+                "credential engine state could not be encoded".to_owned(),
+            ));
+        }
+        Ok(self.cached.clone())
     }
 
     fn restore(&mut self, snapshot: &[u8]) -> Result<(), StageError> {
-        let snap: Snapshot =
+        let value: serde_json::Value =
             serde_json::from_slice(snapshot).map_err(|e| StageError::State(e.to_string()))?;
-        self.ring.clear();
-        for record in snap.records {
-            // Replay through the detectors to rebuild their windows; findings were already
-            // emitted before the checkpoint.
+        if value.get("format").is_some() {
+            let snap: Snapshot =
+                serde_json::from_value(value).map_err(|e| StageError::State(e.to_string()))?;
+            if snap.format != SNAPSHOT_FORMAT {
+                return Err(StageError::State(format!(
+                    "unknown credentials checkpoint format `{}`",
+                    snap.format
+                )));
+            }
+            if snap.intel.version != CREDINTEL_SNAPSHOT_VERSION {
+                // Learnt state only: start empty rather than refuse to start.
+                tracing::warn!(
+                    stage = NAME,
+                    found = snap.intel.version,
+                    expected = CREDINTEL_SNAPSHOT_VERSION,
+                    "credential engine checkpoint of another version dropped"
+                );
+                self.shared
+                    .metrics
+                    .stage_counter(NAME, "restore_dropped", 1);
+                return Ok(());
+            }
+            let report = self
+                .shared
+                .intel
+                .restore(&snap.intel)
+                .map_err(|e| StageError::State(format!("credential engine: {e}")))?;
+            let d = &report.detectors;
+            tracing::info!(
+                stage = NAME,
+                scopes = d.scopes,
+                events = d.events,
+                dropped_scopes = d.dropped_scopes,
+                dropped_events = d.dropped_events,
+                reuse_pairs = d.reuse_pairs,
+                wordlist_sources = d.wordlist_sources,
+                store_buckets = report.store.as_ref().map_or(0, |s| s.buckets),
+                "credential engine state restored"
+            );
+            self.cached = Some(snapshot.to_vec());
+            self.changed = false;
+            return Ok(());
+        }
+        // An earlier version's checkpoint: rebuild the detector windows by replaying the
+        // records (findings were already emitted before that checkpoint).
+        let snap: LegacySnapshot =
+            serde_json::from_value(value).map_err(|e| StageError::State(e.to_string()))?;
+        let cap = self.shared.cfg.replay_records;
+        let skip = snap.records.len().saturating_sub(cap);
+        for record in snap.records.into_iter().skip(skip) {
             let env = ItemEnv::new(
                 self.env.clone(),
                 &sha256(record.record_id.as_str().as_bytes()),
@@ -629,8 +748,8 @@ impl Stage for Credentials {
                 "credentials-replay",
             );
             let _ = self.shared.intel.analyse(&record, &env);
-            self.remember(record);
         }
+        self.changed = true;
         Ok(())
     }
 }
@@ -641,6 +760,8 @@ fn apply_record(ev: &mut Event, record: &CredentialRecord, had_clear: bool) {
         return;
     };
     let p = &record.secret;
+    // The clear secret is overwritten before the section lets go of it.
+    capture::wipe_clear(c);
     if let Some(s) = &p.sealed {
         c.secret = Some(SecretField::Sealed(SealedSecret {
             key_id: s.key_id.as_str().to_owned(),

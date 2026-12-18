@@ -83,7 +83,8 @@ pub struct AlertRule {
     pub dedup: Option<Value>,
     /// Exclusive group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exclusive: Option<String>,
+    #[schemars(with = "Option<ExclusiveGroup>")]
+    pub exclusive: Option<Value>,
     /// Auto-close after this long without a firing (duration or `never`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_close: Option<String>,
@@ -122,6 +123,24 @@ impl AlertRule {
     }
 }
 
+/// Exclusive group of a rule: its name, or `{group, by}` with the keys identifying the same
+/// activity across the group's rules (rsh-alert `RULES.md`).
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+pub enum ExclusiveGroup {
+    /// Group name.
+    Name(String),
+    /// Group name and keys.
+    Keyed {
+        /// Group name.
+        group: String,
+        /// Keys (field paths).
+        #[serde(default)]
+        by: Vec<Value>,
+    },
+}
+
 /// One problem found in a rule.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct RuleProblem {
@@ -135,6 +154,68 @@ pub struct RuleProblem {
 pub trait RuleValidator: Send + Sync + 'static {
     /// The problems of `rule` (empty when valid).
     fn validate(&self, rule: &AlertRule) -> Vec<RuleProblem>;
+}
+
+/// The engine's own validation: the rule as a one-rule pack through
+/// `rsh_alert::RulePack::from_value` (every key and form the engine accepts: `threshold.fire`,
+/// `exclusive: {group, by}`…), then the structural checks of [`StructuralRuleValidator`] the
+/// engine does not make (templates, list sizes) on the keys both know.
+#[derive(Default)]
+pub struct EngineRuleValidator;
+
+impl RuleValidator for EngineRuleValidator {
+    fn validate(&self, rule: &AlertRule) -> Vec<RuleProblem> {
+        let Ok(value) = serde_json::to_value(rule) else {
+            return vec![RuleProblem {
+                location: String::new(),
+                message: "the rule does not serialise".into(),
+            }];
+        };
+        let pack = serde_json::json!({
+            "format": rsh_alert::rule::FORMAT_VERSION,
+            "pack": "api.validation",
+            "version": 1,
+            "rules": [value],
+        });
+        let mut out: Vec<RuleProblem> = match rsh_alert::RulePack::from_value(&pack) {
+            Ok(_) => Vec::new(),
+            Err(e) => {
+                let issues = e.issues();
+                if issues.is_empty() {
+                    vec![RuleProblem {
+                        location: String::new(),
+                        message: crate::error::clip(&e.to_string(), 500),
+                    }]
+                } else {
+                    issues
+                        .iter()
+                        .take(100)
+                        .map(|i| RuleProblem {
+                            location: i
+                                .location
+                                .trim_start_matches("$.")
+                                .trim_start_matches("rules[0]")
+                                .trim_start_matches('.')
+                                .to_owned(),
+                            message: crate::error::clip(&i.message, 500),
+                        })
+                        .collect()
+                }
+            }
+        };
+        // Structural checks the engine does not make, on locations it did not contest.
+        for p in StructuralRuleValidator.validate(rule) {
+            if !out.iter().any(|o| p.location.starts_with(&o.location))
+                && matches!(
+                    p.location.split('.').next(),
+                    Some("title" | "summary" | "description" | "references" | "tags")
+                )
+            {
+                out.push(p);
+            }
+        }
+        out
+    }
 }
 
 /// Structural validator following `RULES.md`.
@@ -482,7 +563,7 @@ impl RuleValidator for StructuralRuleValidator {
                     c.only(
                         "threshold",
                         o,
-                        &["window", "type", "by", "distinct", "gte", "gt"],
+                        &["window", "type", "by", "distinct", "gte", "gt", "fire"],
                     );
                     c.duration("threshold.window", o.get("window"), true);
                     if let Some(ty) = o.get("type")
@@ -607,10 +688,22 @@ impl RuleValidator for StructuralRuleValidator {
                 None => c.add("dedup", "an object `{by: [...]}`"),
             }
         }
-        if let Some(e) = &r.exclusive
-            && !id_ok(e)
-        {
-            c.add("exclusive", "a group name of a-z 0-9 . _ -");
+        match &r.exclusive {
+            None => {}
+            Some(Value::String(e)) if id_ok(e) => {}
+            Some(Value::Object(o)) => {
+                c.only("exclusive", o, &["group", "by"]);
+                if !o.get("group").and_then(Value::as_str).is_some_and(id_ok) {
+                    c.add("exclusive.group", "a group name of a-z 0-9 . _ -");
+                }
+                if let Some(by) = o.get("by") {
+                    c.keys("exclusive.by", by, true);
+                }
+            }
+            Some(_) => c.add(
+                "exclusive",
+                "a group name of a-z 0-9 . _ -, or `{group, by}`",
+            ),
         }
         if let Some(a) = &r.auto_close
             && a != "never"

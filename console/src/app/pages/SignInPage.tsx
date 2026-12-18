@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Navigate, useNavigate, useSearchParams } from 'react-router';
 import { useAuth, type DevIdentity } from '@/auth';
 import { Badge, Button, Spinner } from '@/components';
@@ -28,13 +28,28 @@ export function safeNext(value: string | null): string {
 
 /** Sign-in: single sign-on, or the development identity picker against the mock. */
 export function SignInPage() {
-  const { status, adapter, signIn } = useAuth();
+  const { status, adapter, signIn, restore, canRestore } = useAuth();
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const next = safeNext(params.get('next'));
   const expired = params.get('reason') === 'expired';
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // An expired or missing token is first renewed silently from the provider's session; the
+  // button is offered only when that fails.
+  const [silent, setSilent] = useState<'trying' | 'done'>(() =>
+    canRestore && status !== 'loading' ? 'trying' : 'done',
+  );
+  useEffect(() => {
+    if (silent !== 'trying') return;
+    let live = true;
+    void restore().then(() => {
+      if (live) setSilent('done');
+    });
+    return () => {
+      live = false;
+    };
+  }, [silent, restore]);
 
   if (status === 'signed-in') return <Navigate to={next} replace />;
 
@@ -72,6 +87,8 @@ export function SignInPage() {
         )}
         {status === 'loading' ? (
           <Spinner label="Checking your session" />
+        ) : silent === 'trying' ? (
+          <Spinner label="Renewing your session" />
         ) : adapter.kind === 'dev' && DevSignIn ? (
           <Suspense fallback={<Spinner label="Loading" />}>
             <DevSignIn onSubmit={dev} />

@@ -347,6 +347,14 @@ impl Runner {
                 AlertAction::Updated { alert, .. } => (alert.rule_id.clone(), from_event),
                 AlertAction::Closed { alert, .. } => (alert.rule_id.clone(), false),
                 AlertAction::Suppressed { firing } => (firing.rule_id.clone(), true),
+                AlertAction::Digest { digest } => {
+                    *self
+                        .report
+                        .notifications
+                        .entry(digest.destination.clone())
+                        .or_insert(0) += 1;
+                    continue;
+                }
             };
             let Some((i, r)) = self.rule_mut(&rule_id) else {
                 continue;
@@ -391,6 +399,7 @@ impl Runner {
                             .or_insert(0) += 1;
                     }
                 }
+                AlertAction::Digest { .. } => {}
             }
             if is_firing {
                 r.firings += 1;

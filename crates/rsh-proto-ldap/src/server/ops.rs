@@ -14,9 +14,10 @@ use crate::eval::{EntryView, Evaluator};
 use crate::events::{AnomalyKind, EndReason, LdapEvent, WriteEvent};
 use crate::msg::{CompareRequest, Control, ModifyDnRequest, PartialAttribute, ProtocolOp};
 use crate::octets::Octets;
-use crate::overlay::{OverlayEntry, OverlayLimits, PrincipalView};
+use crate::overlay::{ChangeKind, ChangeNote, OverlayEntry, OverlayLimits, PrincipalView};
 use crate::persona::{
-    ControlKind, ExtendedKind, Outcome, PipelinedAction, WriteMode, expand_template,
+    ControlKind, ExtendedKind, GeneratedPassword, IntermediateSpec, Outcome, PipelinedAction,
+    TemplateInput, WriteMode, expand_template,
 };
 use crate::schema::{PasswordEncoding, Schema};
 use crate::store::{Attribute, DirectoryStore, Entry, Value};
@@ -88,6 +89,7 @@ fn apply_changes(
     schema: &Schema,
     e: &mut Entry,
     changes: &[crate::msg::Change],
+    strict: bool,
 ) -> Result<(), Outcome> {
     for ch in changes {
         let name = lossy(&ch.modification.name);
@@ -112,6 +114,8 @@ fn apply_changes(
                                 .any(|x| same_value(schema, &key, &x.bytes, v))
                             {
                                 a.values.push(Value::new(v.to_vec()));
+                            } else if strict {
+                                return Err(Outcome::AttributeOrValueExists);
                             }
                         }
                     }
@@ -267,6 +271,87 @@ impl Conn {
             .await
     }
 
+    /// The assertion control's verdict on `entry` (`None`: no assertion or it holds).
+    fn assertion_outcome(
+        &self,
+        controls: &[Control],
+        entry: &Entry,
+        id: Option<crate::store::EntryId>,
+    ) -> Option<Outcome> {
+        let p = Arc::clone(&self.p);
+        let c = controls.iter().find(|c| {
+            let oid = lossy(&c.oid);
+            p.controls
+                .iter()
+                .any(|s| s.oid == oid && s.kind == ControlKind::Assertion)
+        })?;
+        let ctx = DecodeCtx::new(p.limits.decode, p.tolerance);
+        let v = c.value.as_ref()?;
+        let mut r = Reader::new(v, &ctx);
+        let Ok(t) = r.read() else {
+            return Some(Outcome::ProtocolError);
+        };
+        let Ok(f) = crate::filter::decode_filter(
+            &r,
+            &t,
+            crate::filter::FilterLimits {
+                max_items: ctx.limits.max_filter_items,
+                max_depth: ctx.limits.max_filter_depth,
+            },
+        ) else {
+            return Some(Outcome::ProtocolError);
+        };
+        let h = Arc::clone(&self.h);
+        let hidden = self.hidden_keys();
+        let ev = Evaluator::new(
+            h.directory(),
+            &p.matching,
+            &*hidden,
+            self.env.now(),
+            p.limits.max_filter_steps,
+        );
+        match ev.eval(&f, EntryView { entry, id }) {
+            Ok(crate::eval::Tri::True) => None,
+            _ => Some(Outcome::AssertionFailed),
+        }
+    }
+
+    /// Compare against the persona's root entry.
+    fn compare_root(&self, c: &CompareRequest) -> Outcome {
+        let p = Arc::clone(&self.p);
+        if matches!(self.identity, Identity::Anonymous) && !p.root_dse.anonymous_readable {
+            return p.access.anonymous.denied;
+        }
+        let h = Arc::clone(&self.h);
+        let schema = h.directory().schema();
+        let attr = lossy(&c.ava.attribute);
+        let key = schema.canonical(&attr);
+        let Some(a) = p
+            .root_dse
+            .attributes
+            .iter()
+            .find(|a| schema.canonical(&a.name) == key)
+        else {
+            return if schema.is_known(&attr) {
+                Outcome::NoSuchAttribute
+            } else {
+                Outcome::UndefinedAttribute
+            };
+        };
+        if !schema.has_equality(&key) {
+            return Outcome::InappropriateMatching;
+        }
+        let now = self.env.now();
+        if a.values
+            .iter()
+            .any(|v| same_value(schema, &key, &v.render(now), &c.ava.value))
+        {
+            Outcome::CompareTrue
+        } else {
+            Outcome::CompareFalse
+        }
+    }
+
     fn compare_outcome(
         &mut self,
         id: i64,
@@ -277,7 +362,7 @@ impl Conn {
         if let Some(o) = self.check_controls(
             id,
             controls,
-            &|k| matches!(k, ControlKind::ManageDsaIt),
+            &|k| matches!(k, ControlKind::ManageDsaIt | ControlKind::Assertion),
             tpl,
         ) {
             return o;
@@ -293,6 +378,9 @@ impl Conn {
         let Ok(ndn) = schema.normalize_dn(&c.dn) else {
             return Outcome::InvalidDnSyntax;
         };
+        if ndn.is_empty() && p.root_dse.comparable {
+            return self.compare_root(c);
+        }
         let view = self.overlay_view();
         let Some((e, eid)) = Self::lookup_view(store, view.as_ref(), &ndn) else {
             tpl.matched = Self::closest(store, view.as_ref(), &ndn);
@@ -302,10 +390,16 @@ impl Conn {
             tpl.matched = Self::closest(store, view.as_ref(), &ndn);
             return Outcome::NoSuchObject;
         }
+        if let Some(o) = self.assertion_outcome(controls, &e, eid) {
+            return o;
+        }
         let attr = lossy(&c.ava.attribute);
         let key = schema.canonical(&attr);
-        if self.hidden_attr(&key) {
+        if self.hidden_attr_on(&key, &e.ndn) {
             return Outcome::InsufficientAccess;
+        }
+        if schema.attr(&attr).is_some_and(|d| !d.equality) {
+            return Outcome::InappropriateMatching;
         }
         let none = |_: &str| false;
         let evaluator = Evaluator::new(
@@ -463,6 +557,75 @@ impl Conn {
         self.send_msg(id, resp, None).await
     }
 
+    /// Schema checks of an entry an overlay write would produce (`requested`: canonical keys
+    /// the request writes).
+    fn schema_violation(
+        &self,
+        schema: &Schema,
+        e: &Entry,
+        requested: &[String],
+    ) -> Option<Outcome> {
+        for k in requested {
+            if schema.attr(k).is_some_and(|d| d.no_user_modification) {
+                return Some(Outcome::ConstraintViolation);
+            }
+        }
+        if !schema.has_object_classes() {
+            return None;
+        }
+        for a in &e.attributes {
+            if !schema.is_known(&a.name) {
+                return Some(Outcome::UndefinedAttributeType);
+            }
+            let def = schema.attr(&a.key);
+            if def.is_some_and(|d| d.single_valued) && a.values.len() > 1 {
+                return Some(Outcome::ConstraintViolation);
+            }
+            for v in &a.values {
+                if schema.normalize(&a.key, &v.bytes).is_none() {
+                    return Some(Outcome::InvalidAttributeSyntax);
+                }
+            }
+        }
+        let classes: Vec<&[u8]> = e
+            .get("objectclass")
+            .map(|a| a.values.iter().map(|v| &*v.bytes).collect())
+            .unwrap_or_default();
+        let req = schema.requirements(&classes);
+        if classes.is_empty() || !req.unknown.is_empty() || req.structural == 0 {
+            return Some(Outcome::ObjectClassViolation);
+        }
+        for m in &req.must {
+            if e.get(m).is_none() {
+                return Some(Outcome::ObjectClassViolation);
+            }
+        }
+        if !req.open {
+            for a in &e.attributes {
+                if !schema.is_operational(&a.key) && !req.may.iter().any(|k| *k == *a.key) {
+                    return Some(Outcome::ObjectClassViolation);
+                }
+            }
+        }
+        // The RDN's values must be among the entry's.
+        if let Ok(parsed) = Dn::parse(e.dn.as_bytes())
+            && let Some(first) = parsed.rdns.first()
+        {
+            for ava in first {
+                let key = schema.canonical(&ava.attr);
+                let present = e.get(&key).is_some_and(|a| {
+                    a.values
+                        .iter()
+                        .any(|v| same_value(schema, &key, &v.bytes, &ava.value))
+                });
+                if !present {
+                    return Some(Outcome::NotAllowedOnRdn);
+                }
+            }
+        }
+        None
+    }
+
     fn write_outcome(
         &mut self,
         id: i64,
@@ -473,21 +636,61 @@ impl Conn {
         if let Some(o) = self.check_controls(
             id,
             controls,
-            &|k| matches!(k, ControlKind::ManageDsaIt),
+            &|k| matches!(k, ControlKind::ManageDsaIt | ControlKind::Assertion),
             tpl,
         ) {
             return o;
         }
         let p = Arc::clone(&self.p);
-        let Some(principal) = self.identity.principal().map(str::to_owned) else {
-            return p.writes.anonymous;
-        };
         let h = Arc::clone(&self.h);
-        let Some(overlay) = h.overlay().filter(|_| p.writes.mode == WriteMode::Overlay) else {
-            return Outcome::WriteRefused;
-        };
+        let overlay = h.overlay().filter(|_| p.writes.mode == WriteMode::Overlay);
+        let checks_first = p.writes.checks_before_refusal;
+        let principal = self.identity.principal().map(str::to_owned);
+        if !checks_first {
+            if principal.is_none() {
+                return p.writes.anonymous;
+            }
+            if overlay.is_none() {
+                return Outcome::WriteRefused;
+            }
+        }
         let store = h.directory();
         let schema = store.schema();
+        let in_context = |ndn: &str| {
+            store
+                .naming_contexts()
+                .iter()
+                .any(|nc| dn::is_under(ndn, nc))
+        };
+        // DN syntax, then (refuse mode with checks) the naming context and the bind.
+        let target = match op {
+            ProtocolOp::AddRequest(a) => &a.dn,
+            ProtocolOp::DelRequest(d) => d,
+            ProtocolOp::ModifyRequest(m) => &m.dn,
+            ProtocolOp::ModifyDnRequest(m) => &m.dn,
+            _ => return Outcome::ProtocolError,
+        };
+        let Ok(ndn) = schema.normalize_dn(target) else {
+            return Outcome::InvalidDnSyntax;
+        };
+        if checks_first {
+            if matches!(op, ProtocolOp::AddRequest(_)) && !in_context(&ndn) {
+                return Outcome::WriteOutsideNamingContexts;
+            }
+            if principal.is_none() {
+                return p.writes.anonymous;
+            }
+        }
+        let Some(principal) = principal else {
+            return p.writes.anonymous;
+        };
+        // Refusal after the existence checks (refuse mode with checks).
+        let refusal = overlay.is_none().then(|| match op {
+            ProtocolOp::AddRequest(_) => Outcome::AddRefused,
+            ProtocolOp::DelRequest(_) => Outcome::DeleteRefused,
+            ProtocolOp::ModifyRequest(_) => Outcome::ModifyRefused,
+            _ => Outcome::ModifyDnRefused,
+        });
         let view = self.current_view();
         let view = view.as_ref();
         let limits = OverlayLimits {
@@ -495,17 +698,9 @@ impl Conn {
             max_bytes_per_principal: p.writes.max_bytes_per_principal,
             max_principals: p.writes.max_principals,
         };
-        let in_context = |ndn: &str| {
-            store
-                .naming_contexts()
-                .iter()
-                .any(|nc| dn::is_under(ndn, nc))
-        };
-        let batch: Vec<(String, OverlayEntry)> = match op {
+        let checks = p.writes.schema_checks;
+        let (batch, note): (Vec<(String, OverlayEntry)>, ChangeNote) = match op {
             ProtocolOp::AddRequest(a) => {
-                let Ok(ndn) = schema.normalize_dn(&a.dn) else {
-                    return Outcome::InvalidDnSyntax;
-                };
                 if !in_context(&ndn) || store.naming_contexts().contains(&ndn) {
                     tpl.matched = Self::closest(store, view, &ndn);
                     return if in_context(&ndn) {
@@ -522,18 +717,34 @@ impl Conn {
                     tpl.matched = Self::closest(store, view, &ndn);
                     return Outcome::NoSuchObject;
                 }
+                if let Some(o) = refusal {
+                    return o;
+                }
                 let entry = Entry {
                     dn: lossy(&a.dn).into(),
                     ndn: ndn.clone().into(),
                     attributes: attributes_from(schema, &a.attributes),
                     token: None,
                 };
-                vec![(ndn, OverlayEntry::Present(entry))]
-            }
-            ProtocolOp::DelRequest(d) => {
-                let Ok(ndn) = schema.normalize_dn(d) else {
-                    return Outcome::InvalidDnSyntax;
+                if checks {
+                    let requested: Vec<String> = a
+                        .attributes
+                        .iter()
+                        .map(|x| schema.canonical(&lossy(&x.name)))
+                        .collect();
+                    if let Some(o) = self.schema_violation(schema, &entry, &requested) {
+                        return o;
+                    }
+                }
+                let note = ChangeNote {
+                    kind: ChangeKind::Add,
+                    ndn: ndn.clone(),
+                    entry: entry.clone(),
+                    previous_dn: None,
                 };
+                (vec![(ndn, OverlayEntry::Present(entry))], note)
+            }
+            ProtocolOp::DelRequest(_) => {
                 let Some((e, eid)) = Self::lookup_view(store, view, &ndn) else {
                     tpl.matched = Self::closest(store, view, &ndn);
                     return Outcome::NoSuchObject;
@@ -541,16 +752,25 @@ impl Conn {
                 if self.entry_hidden(&e, eid) {
                     tpl.matched = Self::closest(store, view, &ndn);
                     return Outcome::NoSuchObject;
+                }
+                if let Some(o) = self.assertion_outcome(controls, &e, eid) {
+                    return o;
+                }
+                if let Some(o) = refusal {
+                    return o;
                 }
                 if Self::has_children(store, view, &ndn) {
                     return Outcome::NotAllowedOnNonLeaf;
                 }
-                vec![(ndn, OverlayEntry::Deleted)]
+                let note = ChangeNote {
+                    kind: ChangeKind::Delete,
+                    ndn: ndn.clone(),
+                    entry: e.into_owned(),
+                    previous_dn: None,
+                };
+                (vec![(ndn, OverlayEntry::Deleted)], note)
             }
             ProtocolOp::ModifyRequest(m) => {
-                let Ok(ndn) = schema.normalize_dn(&m.dn) else {
-                    return Outcome::InvalidDnSyntax;
-                };
                 let Some((e, eid)) = Self::lookup_view(store, view, &ndn) else {
                     tpl.matched = Self::closest(store, view, &ndn);
                     return Outcome::NoSuchObject;
@@ -559,19 +779,46 @@ impl Conn {
                     tpl.matched = Self::closest(store, view, &ndn);
                     return Outcome::NoSuchObject;
                 }
-                let mut next = e.into_owned();
-                if let Err(o) = apply_changes(schema, &mut next, &m.changes) {
+                if let Some(o) = self.assertion_outcome(controls, &e, eid) {
                     return o;
                 }
-                vec![(ndn, OverlayEntry::Present(next))]
+                if let Some(o) = refusal {
+                    return o;
+                }
+                let mut next = e.into_owned();
+                if let Err(o) = apply_changes(schema, &mut next, &m.changes, checks) {
+                    return o;
+                }
+                if checks {
+                    let requested: Vec<String> = m
+                        .changes
+                        .iter()
+                        .map(|c| schema.canonical(&lossy(&c.modification.name)))
+                        .collect();
+                    if let Some(o) = self.schema_violation(schema, &next, &requested) {
+                        return o;
+                    }
+                }
+                let note = ChangeNote {
+                    kind: ChangeKind::Modify,
+                    ndn: ndn.clone(),
+                    entry: next.clone(),
+                    previous_dn: None,
+                };
+                (vec![(ndn, OverlayEntry::Present(next))], note)
             }
-            ProtocolOp::ModifyDnRequest(m) => match self.rename(store, view, m, tpl) {
-                Ok(b) => b,
-                Err(o) => return o,
-            },
+            ProtocolOp::ModifyDnRequest(m) => {
+                match self.rename(store, view, m, controls, refusal, tpl) {
+                    Ok(b) => b,
+                    Err(o) => return o,
+                }
+            }
             _ => return Outcome::ProtocolError,
         };
-        match overlay.put(&principal, batch, limits) {
+        let Some(overlay) = overlay else {
+            return Outcome::WriteRefused;
+        };
+        match overlay.put_noted(&principal, batch, limits, vec![note]) {
             Ok(()) => Outcome::WriteAccepted,
             Err(_) => {
                 self.anomaly(
@@ -586,14 +833,64 @@ impl Conn {
         }
     }
 
+    /// Entries under `ndn` as the principal sees them (stored ones not deleted, overlay
+    /// versions, added ones), at most `max`; `None` beyond.
+    fn descendants(
+        &self,
+        store: &dyn DirectoryStore,
+        view: Option<&PrincipalView>,
+        ndn: &str,
+        max: usize,
+    ) -> Option<Vec<Entry>> {
+        let mut out: Vec<Entry> = Vec::new();
+        if let Some(id) = store.lookup(ndn) {
+            let mut ids = Vec::new();
+            store.subtree(id, &mut ids);
+            for i in ids {
+                if i == id {
+                    continue;
+                }
+                let Some(e) = store.entry(i) else { continue };
+                let e = match view.and_then(|v| v.get(&e.ndn)) {
+                    Some(OverlayEntry::Deleted) => continue,
+                    Some(OverlayEntry::Present(x)) => x.clone(),
+                    None => e.clone(),
+                };
+                out.push(e);
+                if out.len() > max {
+                    return None;
+                }
+            }
+        }
+        if let Some(v) = view {
+            for (k, st) in &v.entries {
+                if let OverlayEntry::Present(e) = st
+                    && store.lookup(k).is_none()
+                    && k != ndn
+                    && dn::is_under(k, ndn)
+                {
+                    out.push(e.clone());
+                    if out.len() > max {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    #[allow(clippy::type_complexity)]
     fn rename(
         &self,
         store: &dyn DirectoryStore,
         view: Option<&PrincipalView>,
         m: &ModifyDnRequest,
+        controls: &[Control],
+        refusal: Option<Outcome>,
         tpl: &mut Tpl,
-    ) -> Result<Vec<(String, OverlayEntry)>, Outcome> {
+    ) -> Result<(Vec<(String, OverlayEntry)>, ChangeNote), Outcome> {
         let schema = store.schema();
+        let p = Arc::clone(&self.p);
         let ndn = schema
             .normalize_dn(&m.dn)
             .map_err(|_| Outcome::InvalidDnSyntax)?;
@@ -605,9 +902,22 @@ impl Conn {
             tpl.matched = Self::closest(store, view, &ndn);
             return Err(Outcome::NoSuchObject);
         }
-        if Self::has_children(store, view, &ndn) {
-            return Err(Outcome::NotAllowedOnNonLeaf);
+        if let Some(o) = self.assertion_outcome(controls, &e, eid) {
+            return Err(o);
         }
+        if let Some(o) = refusal {
+            return Err(o);
+        }
+        let subtree = if Self::has_children(store, view, &ndn) {
+            if !p.writes.rename_subtrees {
+                return Err(Outcome::NotAllowedOnNonLeaf);
+            }
+            let max = p.writes.max_entries_per_principal as usize;
+            self.descendants(store, view, &ndn, max)
+                .ok_or(Outcome::OverlayFull)?
+        } else {
+            Vec::new()
+        };
         let rdn = Dn::parse(&m.new_rdn).map_err(|_| Outcome::InvalidDnSyntax)?;
         let [new_rdn] = rdn.rdns.as_slice() else {
             return Err(Outcome::InvalidDnSyntax);
@@ -648,9 +958,14 @@ impl Conn {
         {
             return Err(Outcome::UnwillingToPerform);
         }
+        if new_ndn != ndn && dn::is_under(&new_ndn, &ndn) {
+            // Moving an entry under itself.
+            return Err(Outcome::UnwillingToPerform);
+        }
         if new_ndn != ndn && Self::lookup_view(store, view, &new_ndn).is_some() {
             return Err(Outcome::EntryAlreadyExists);
         }
+        let old_dn = e.dn.to_string();
         let mut next = e.into_owned();
         // Old RDN values, when asked to remove them.
         if m.delete_old_rdn
@@ -685,15 +1000,82 @@ impl Conn {
                 }),
             }
         }
-        next.dn = new_dn.into();
+        next.dn = new_dn.clone().into();
         next.ndn = new_ndn.clone().into();
-        if new_ndn == ndn {
-            return Ok(vec![(ndn, OverlayEntry::Present(next))]);
+        if p.writes.schema_checks {
+            let requested: Vec<String> =
+                new_rdn.iter().map(|a| schema.canonical(&a.attr)).collect();
+            if let Some(o) = self.schema_violation(schema, &next, &requested) {
+                return Err(o);
+            }
         }
-        Ok(vec![
-            (ndn, OverlayEntry::Deleted),
-            (new_ndn, OverlayEntry::Present(next)),
-        ])
+        let note = ChangeNote {
+            kind: ChangeKind::ModifyDn,
+            ndn: new_ndn.clone(),
+            entry: next.clone(),
+            previous_dn: Some(old_dn.clone()),
+        };
+        if new_ndn == ndn {
+            return Ok((vec![(ndn, OverlayEntry::Present(next))], note));
+        }
+        let mut batch = vec![
+            (ndn.clone(), OverlayEntry::Deleted),
+            (new_ndn.clone(), OverlayEntry::Present(next)),
+        ];
+        // Descendants keep their relative names under the new DN.
+        let base_rdns = Dn::parse(old_dn.as_bytes()).map_or(0, |d| d.rdns.len());
+        for mut d in subtree {
+            let depth = Dn::parse(d.dn.as_bytes()).map_or(0, |x| x.rdns.len());
+            let rel = depth.saturating_sub(base_rdns);
+            let mut rest: &str = &d.dn;
+            let mut parts: Vec<&str> = Vec::new();
+            for _ in 0..rel {
+                let (first, tail) = dn::split_first(rest);
+                parts.push(first.trim());
+                rest = tail;
+            }
+            let moved = format!("{},{}", parts.join(","), new_dn);
+            let moved_ndn = schema
+                .normalize_dn(moved.as_bytes())
+                .map_err(|_| Outcome::InvalidDnSyntax)?;
+            let old_ndn = d.ndn.to_string();
+            d.dn = moved.into();
+            d.ndn = moved_ndn.clone().into();
+            batch.push((old_ndn, OverlayEntry::Deleted));
+            batch.push((moved_ndn, OverlayEntry::Present(d)));
+        }
+        Ok((batch, note))
+    }
+
+    /// A password generated for a password-modify request (RFC 3062 genPasswd).
+    fn generate_password(&self, g: &GeneratedPassword) -> String {
+        let alphabet: Vec<char> = g.alphabet.chars().collect();
+        let n = alphabet.len();
+        let mut out = String::new();
+        if n == 0 {
+            return out;
+        }
+        // Rejection sampling keeps the choice uniform.
+        let limit = 256 - (256 % n);
+        let mut produced = 0usize;
+        let mut guard = 0usize;
+        while produced < usize::from(g.length) && guard < 64 {
+            guard += 1;
+            let mut buf = [0u8; 64];
+            self.env.fill_random(&mut buf);
+            for b in buf {
+                if produced >= usize::from(g.length) {
+                    break;
+                }
+                if usize::from(b) < limit
+                    && let Some(c) = alphabet.get(usize::from(b) % n)
+                {
+                    out.push(*c);
+                    produced += 1;
+                }
+            }
+        }
+        out
     }
 
     pub(crate) async fn extended(
@@ -717,6 +1099,8 @@ impl Conn {
             Some(ExtendedKind::WhoAmI { .. }) => "who_am_i",
             Some(ExtendedKind::PasswordModify { .. }) => "password_modify",
             Some(ExtendedKind::Refuse { .. }) => "refused",
+            Some(ExtendedKind::Cancel) => "cancel",
+            Some(ExtendedKind::Static { .. }) => "static",
         };
         let echo = match &spec {
             Some(s) => s.response_name,
@@ -724,6 +1108,8 @@ impl Conn {
         };
         let mut resp_value: Option<Octets> = None;
         let mut start_tls = false;
+        let mut cancelled: Option<i64> = None;
+        let mut intermediates: Vec<IntermediateSpec> = Vec::new();
         let outcome = 'o: {
             if let Some(o) = self.check_controls(id, controls, &|_| false, &mut tpl) {
                 break 'o o;
@@ -734,8 +1120,56 @@ impl Conn {
             if matches!(self.identity, Identity::Anonymous) && !spec.anonymous {
                 break 'o Outcome::AnonymousDenied;
             }
+            if spec.reject_value && value.is_some() {
+                break 'o Outcome::ExtendedValueUnexpected;
+            }
+            if spec.require_value && value.is_none() {
+                break 'o Outcome::ExtendedValueMissing;
+            }
             match &spec.kind {
                 ExtendedKind::Refuse { outcome } => *outcome,
+                ExtendedKind::Static {
+                    outcome,
+                    value: v,
+                    intermediates: list,
+                } => {
+                    let env = Arc::clone(&self.env);
+                    let mut random = |b: &mut [u8]| env.fill_random(b);
+                    let mut counter = self.template_counter;
+                    let req = value.as_ref().map(|x| x.0.as_slice()).unwrap_or_default();
+                    resp_value = v.as_ref().map(|t| {
+                        Octets(t.encode(&mut TemplateInput {
+                            random: &mut random,
+                            counter: &mut counter,
+                            request_value: req,
+                        }))
+                    });
+                    self.template_counter = counter;
+                    intermediates = list.clone();
+                    *outcome
+                }
+                ExtendedKind::Cancel => {
+                    let ctx = DecodeCtx::new(p.limits.decode, p.tolerance);
+                    let Some(v) = &value else {
+                        break 'o Outcome::CancelMissingId;
+                    };
+                    let Some(target) = super::persist::parse_cancel(v, &ctx) else {
+                        self.anomaly(
+                            AnomalyKind::BadOperation,
+                            Some(id),
+                            "cancel value",
+                            Vec::new(),
+                            v,
+                        );
+                        break 'o Outcome::ProtocolError;
+                    };
+                    if self.persist.iter().any(|x| x.message_id == target) {
+                        cancelled = Some(target);
+                        Outcome::CancelSuccess
+                    } else {
+                        Outcome::CancelNoSuchOperation
+                    }
+                }
                 ExtendedKind::WhoAmI {
                     template,
                     anonymous_value,
@@ -755,7 +1189,12 @@ impl Conn {
                     resp_value = Some(Octets::from(text));
                     Outcome::ExtendedSuccess
                 }
-                ExtendedKind::PasswordModify { accept } => {
+                ExtendedKind::PasswordModify {
+                    accept,
+                    generate,
+                    other_users,
+                    with_old_password,
+                } => {
                     let ctx = DecodeCtx::new(p.limits.decode, p.tolerance);
                     let raw = value.as_ref().map(|v| v.0.as_slice()).unwrap_or_default();
                     let Some(pm) = parse_passwd_modify(raw, &ctx) else {
@@ -780,10 +1219,34 @@ impl Conn {
                         }
                         None => (None, None),
                     };
-                    let outcome = if *accept && self.identity.principal().is_some() {
-                        Outcome::PasswordModifyAccepted
-                    } else {
-                        Outcome::PasswordModifyRefused
+                    let h = Arc::clone(&self.h);
+                    let other = pm.user.as_deref().is_some_and(|u| {
+                        h.directory().schema().normalize_dn(u).ok() != self.bound_ndn
+                    });
+                    let mut generated: Option<String> = None;
+                    let outcome = match (other_users, with_old_password) {
+                        (Some(o), _) if other => *o,
+                        (_, Some(o)) if pm.old.is_some() => *o,
+                        _ if *accept && self.identity.principal().is_some() => {
+                            if pm.new.is_none()
+                                && let Some(g) = generate
+                            {
+                                let pw = self.generate_password(g);
+                                let inner = crate::ber::tlv(
+                                    Tag::ctx(0, false),
+                                    pw.as_bytes(),
+                                    crate::ber::LengthForm::Minimal,
+                                );
+                                resp_value = Some(Octets(crate::ber::tlv(
+                                    Tag::SEQUENCE,
+                                    &inner,
+                                    crate::ber::LengthForm::Minimal,
+                                )));
+                                generated = Some(pw);
+                            }
+                            Outcome::PasswordModifyAccepted
+                        }
+                        _ => Outcome::PasswordModifyRefused,
                     };
                     self.emit(LdapEvent::PasswordModify {
                         message_id: id,
@@ -799,7 +1262,7 @@ impl Conn {
                                 .map(secret_of)
                                 .unwrap_or(CapturedSecret::None),
                         },
-                        new_password: pm.new.map(Octets),
+                        new_password: pm.new.map(Octets).or(generated.map(Octets::from)),
                         outcome,
                     });
                     outcome
@@ -829,12 +1292,40 @@ impl Conn {
             value: if kind_name == "password_modify" {
                 None
             } else {
-                value
+                value.clone()
             },
             outcome,
             result_code: res.code,
         });
         self.pace(p.pacing.other, t0).await;
+        if let Some(target) = cancelled {
+            self.end_persistent(target, Some(Outcome::Canceled)).await?;
+        }
+        if !intermediates.is_empty() {
+            let env = Arc::clone(&self.env);
+            let req = value.as_ref().map(|x| x.0.clone()).unwrap_or_default();
+            for i in &intermediates {
+                let mut random = |b: &mut [u8]| env.fill_random(b);
+                let mut counter = self.template_counter;
+                let v = i.value.as_ref().map(|t| {
+                    Octets(t.encode(&mut TemplateInput {
+                        random: &mut random,
+                        counter: &mut counter,
+                        request_value: &req,
+                    }))
+                });
+                self.template_counter = counter;
+                self.send_msg(
+                    id,
+                    ProtocolOp::IntermediateResponse {
+                        name: i.name.as_deref().map(Octets::from),
+                        value: v,
+                    },
+                    None,
+                )
+                .await?;
+            }
+        }
         let resp = ProtocolOp::ExtendedResponse {
             result: res,
             name: echo.then_some(name),

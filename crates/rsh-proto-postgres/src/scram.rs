@@ -216,6 +216,24 @@ pub fn salted_password(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32
     t
 }
 
+/// SASLprep (RFC 4013) of a password, as SCRAM prepares it before `Hi()`: the prepared
+/// UTF-8 bytes, or the input unchanged when it is not UTF-8 or SASLprep refuses it (the
+/// fallback PostgreSQL and libpq use, so such passwords still verify).
+pub fn saslprep(password: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
+    let Ok(s) = std::str::from_utf8(password) else {
+        return Cow::Borrowed(password);
+    };
+    if s.is_ascii() {
+        return Cow::Borrowed(password);
+    }
+    match stringprep::saslprep(s) {
+        Ok(Cow::Borrowed(_)) => Cow::Borrowed(password),
+        Ok(Cow::Owned(p)) => Cow::Owned(p.into_bytes()),
+        Err(_) => Cow::Borrowed(password),
+    }
+}
+
 /// Keys derived from a password.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScramKeys {

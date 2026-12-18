@@ -554,6 +554,18 @@ impl FollowUpTracker {
         }
     }
 
+    /// Re-points every entry naming candidate `from` to `to` (after `from` was merged into
+    /// `to`), so later follow-ups attach to the surviving candidate.
+    pub fn rename_candidate(&mut self, from: &str, to: &str) {
+        for w in self.windows.values_mut() {
+            for e in w.entries.iter_mut() {
+                if e.candidate.as_deref() == Some(from) {
+                    e.candidate = Some(to.to_owned());
+                }
+            }
+        }
+    }
+
     /// Forgets windows idle for longer than `window_idle_ms`.
     pub fn expire(&mut self, now: Millis) -> usize {
         let mut n = 0;

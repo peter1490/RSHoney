@@ -1,11 +1,11 @@
 /**
  * Module discovery: every `src/modules/<id>/routes.tsx` is found at build time, so adding or
- * finishing a module needs no edit outside its folder. A module with routes is live; the others
- * keep their placeholder page (and their sidebar entry, from the registry).
+ * finishing a module needs no edit outside its folder. Every module of the registry must have
+ * one: a registry entry without pages fails at start-up (and in the tests), never a dead end.
  */
 
-import { MODULE_BY_ID } from './registry';
-import type { ModuleId, ModuleRoutes, ModuleStatus } from './types';
+import { MODULE_BY_ID, MODULES } from './registry';
+import type { ModuleId, ModuleRoutes } from './types';
 
 /** `./<id>/routes.tsx` → module id, or null for a path that is not a module folder. */
 export function moduleIdOf(path: string, file: 'routes.tsx' | 'mock.ts'): ModuleId | null {
@@ -24,6 +24,6 @@ for (const [path, routes] of Object.entries(found)) {
   MODULE_ROUTES[id] = routes;
 }
 
-export function moduleStatus(id: ModuleId): ModuleStatus {
-  return MODULE_ROUTES[id] ? 'live' : 'placeholder';
-}
+const missing = MODULES.filter((m) => !MODULE_ROUTES[m.id]).map((m) => m.id);
+if (missing.length > 0)
+  throw new Error(`modules without pages (no routes.tsx): ${missing.join(', ')}`);

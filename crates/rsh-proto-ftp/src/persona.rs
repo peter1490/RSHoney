@@ -104,6 +104,10 @@ pub struct FtpPersona {
     /// not enforced.
     #[serde(default)]
     pub unix_permissions: bool,
+    /// Delay before the engine handles a command (upper-case verb, after `aliases`), for
+    /// products that are slow on some commands. Absent verbs answer at once.
+    #[serde(default)]
+    pub command_delays: BTreeMap<String, DelayRange>,
 }
 
 fn yes() -> bool {
@@ -773,6 +777,26 @@ pub struct ListingRules {
     /// readable), with `argument: directory_or_filter`. Absent: the usual completion.
     #[serde(default)]
     pub unreadable: Option<Reply>,
+    /// With `argument: path`, an operand whose last component holds `*` or `?` (or `{a,b}`
+    /// with `braces`) is a pattern over the entries of its directory. Absent: the operand is
+    /// an ordinary path, wildcards included.
+    #[serde(default)]
+    pub glob: Option<GlobRules>,
+}
+
+/// Wildcard operands of `LIST` and `NLST` (`argument: path`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GlobRules {
+    /// `{a,b}` alternatives are recognised.
+    #[serde(default)]
+    pub braces: bool,
+    /// A matching directory lists its entries (as `ls *` does) instead of itself.
+    #[serde(default)]
+    pub expand_directories: bool,
+    /// Reply when nothing matches. Absent: `missing`, or an empty listing.
+    #[serde(default)]
+    pub no_match: Option<Reply>,
 }
 
 /// How a listing argument is understood.
@@ -990,6 +1014,25 @@ pub struct PassiveRules {
     /// `EPRT` stays allowed after `EPSV ALL` (only `PASV` and `PORT` get `after_epsv_all`).
     #[serde(default)]
     pub epsv_all_allows_eprt: bool,
+    /// A connection to the passive port from another address than the control
+    /// connection's (with `check_peer`). Default: the transfer fails with `bad_peer`.
+    #[serde(default)]
+    pub foreign_peers: ForeignPeers,
+}
+
+/// What a passive listener does with a connection from a foreign address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ForeignPeers {
+    /// The transfer fails with `passive.bad_peer`.
+    #[default]
+    Refuse,
+    /// The connection is closed and the listener waits on for the client, within
+    /// `timeouts.data_connect_secs`, closing at most `max` foreign connections.
+    Skip {
+        /// Foreign connections closed before the transfer fails with `bad_peer`.
+        max: u32,
+    },
 }
 
 /// `PORT` and `EPRT`.
@@ -1114,6 +1157,9 @@ pub struct TransferRules {
     pub stou: Option<TransferReplies>,
     /// Name given to a `STOU` file.
     pub stou_name: Template,
+    /// How `STOU` uses its argument and avoids existing names. Absent: `stou_name` as is.
+    #[serde(default)]
+    pub stou_naming: Option<StouNaming>,
     /// The preliminary reply is sent before the data connection is accepted or opened.
     pub mark_before_connect: bool,
     /// Transfer without `PORT`/`PASV` first.
@@ -1143,6 +1189,20 @@ pub struct TransferRules {
     /// `aborted`.
     #[serde(default)]
     pub stall_reply: Option<Reply>,
+}
+
+/// `STOU` naming.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StouNaming {
+    /// An argument is resolved as a path (as for `STOR`) and names the file instead of
+    /// `stou_name`.
+    #[serde(default)]
+    pub use_argument: bool,
+    /// Appended when the name exists; `{n}` is replaced by 1, 2, … (for example `.{n}`).
+    pub collision_suffix: String,
+    /// Names tried, the first one included, before `upload_denied` (1 to 1000).
+    pub max_tries: u32,
 }
 
 /// `FEAT`.
@@ -1191,6 +1251,11 @@ pub struct StatReplies {
     /// empty.
     #[serde(default)]
     pub words: Option<StatWords>,
+    /// `STAT` without argument while a transfer runs (`{bytes}`: bytes moved so far),
+    /// answered at once. Needs `transfer.watch_abor`. Absent: `STAT` waits until the
+    /// transfer ends.
+    #[serde(default)]
+    pub during_transfer: Option<Reply>,
 }
 
 /// Session-state words of the `STAT` reply.
@@ -1224,6 +1289,44 @@ pub struct SiteReplies {
     /// `SITE UMASK`. Absent: an ordinary entry of `commands` (or unknown).
     #[serde(default)]
     pub umask: Option<UmaskRules>,
+    /// `SITE CHMOD <octal> <path>`, applied to the virtual filesystem. Absent: an ordinary
+    /// entry of `commands` (or unknown).
+    #[serde(default)]
+    pub chmod: Option<SiteChmod>,
+    /// `SITE CPFR <path>` / `SITE CPTO <path>`: a copy inside the virtual filesystem.
+    /// Absent: ordinary entries of `commands` (or unknown).
+    #[serde(default)]
+    pub copy: Option<SiteCopy>,
+}
+
+/// `SITE CHMOD`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteChmod {
+    /// Mode changed (`{path}`, `{arg}`: the mode as given).
+    pub ok: Reply,
+    /// Missing path, no permission, or a filesystem that keeps no modes.
+    pub fail: Reply,
+    /// Mode or path missing, or the mode is not octal.
+    pub bad_argument: Reply,
+}
+
+/// `SITE CPFR` / `SITE CPTO`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteCopy {
+    /// Source exists (`{path}`).
+    pub cpfr_ok: Reply,
+    /// Source missing or not a file.
+    pub cpfr_fail: Reply,
+    /// Copy done (`{path}`, `{size}`).
+    pub cpto_ok: Reply,
+    /// Copy refused (permission, space, filesystem).
+    pub cpto_fail: Reply,
+    /// `CPTO` without a `CPFR` before.
+    pub cpto_without_cpfr: Reply,
+    /// Largest file copied, in bytes; larger sources get `cpto_fail`.
+    pub max_bytes: u64,
 }
 
 /// `SITE UMASK [octal]`.
@@ -1313,6 +1416,10 @@ pub struct TypeReplies {
     /// `TYPE L 8` (treated as binary). Absent: `unknown`.
     #[serde(default)]
     pub local8: Option<Reply>,
+    /// Replies to other arguments (upper case, words joined by one space: `E`, `E N`,
+    /// `A T`, `L 7`…). They change only the reply: the representation stays as it was.
+    #[serde(default)]
+    pub values: BTreeMap<String, Reply>,
     /// Anything else.
     pub unknown: Reply,
 }
@@ -1323,6 +1430,10 @@ pub struct TypeReplies {
 pub struct ParamReplies {
     /// `MODE S` / `STRU F`.
     pub accepted: Reply,
+    /// Replies to other arguments (upper case: `B`, `C`, `R`, `P`…). They change only the
+    /// reply: transfers stay in stream mode and file structure.
+    #[serde(default)]
+    pub values: BTreeMap<String, Reply>,
     /// Anything else.
     pub other: Reply,
 }
@@ -1607,6 +1718,59 @@ impl FtpPersona {
             for verb in site.commands.keys() {
                 check_verb(&format!("commands.site.commands.{verb}"), verb)?;
             }
+            if let Some(c) = &site.copy {
+                check_range("commands.site.copy.max_bytes", c.max_bytes, 0, 1 << 30)?;
+            }
+        }
+        for (verb, d) in &self.command_delays {
+            check_verb(&format!("command_delays.{verb}"), verb)?;
+            d.check(&format!("command_delays.{verb}"))?;
+        }
+        for (k, _) in &self.commands.type_.values {
+            if k.is_empty()
+                || k.len() > 16
+                || k.bytes()
+                    .any(|b| !(b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' '))
+            {
+                return Err(perr(
+                    format!("commands.type.values.{k}"),
+                    "upper-case words",
+                ));
+            }
+        }
+        for (p, x) in [
+            ("commands.mode", &self.commands.mode),
+            ("commands.stru", &self.commands.stru),
+        ] {
+            for k in x.iter().flat_map(|x| x.values.keys()) {
+                if k.is_empty()
+                    || k.len() > 16
+                    || k.bytes()
+                        .any(|b| !(b.is_ascii_uppercase() || b.is_ascii_digit()))
+                {
+                    return Err(perr(
+                        format!("{p}.values.{k}"),
+                        "upper-case letters or digits",
+                    ));
+                }
+            }
+        }
+        if let Some(s) = &self.transfer.stou_naming {
+            check_range(
+                "transfer.stou_naming.max_tries",
+                u64::from(s.max_tries),
+                1,
+                1000,
+            )?;
+            if s.collision_suffix
+                .bytes()
+                .any(|b| b == b'/' || b.is_ascii_control())
+            {
+                return Err(perr(
+                    "transfer.stou_naming.collision_suffix",
+                    "must not contain '/' or control characters",
+                ));
+            }
         }
         if let Some(tls) = &self.tls {
             if tls.mechanisms.is_empty() {
@@ -1845,6 +2009,9 @@ impl FtpPersona {
         }
         opt(f, "listing.missing", &self.listing.missing);
         opt(f, "listing.unreadable", &self.listing.unreadable);
+        if let Some(g) = &self.listing.glob {
+            opt(f, "listing.glob.no_match", &g.no_match);
+        }
         if let Some(m) = &self.mlst {
             f("mlst.not_found", &m.not_found);
             f("mlst.mlsd_not_dir", &m.mlsd_not_dir);
@@ -1908,6 +2075,7 @@ impl FtpPersona {
         if let Some(x) = &c.stat {
             f("commands.stat.general", &x.general);
             opt(f, "commands.stat.not_found", &x.not_found);
+            opt(f, "commands.stat.during_transfer", &x.during_transfer);
         }
         if let Some(x) = &c.site {
             for (k, r) in &x.commands {
@@ -1918,6 +2086,18 @@ impl FtpPersona {
             if let Some(u) = &x.umask {
                 f("commands.site.umask.show", &u.show);
                 f("commands.site.umask.set", &u.set);
+            }
+            if let Some(c) = &x.chmod {
+                f("commands.site.chmod.ok", &c.ok);
+                f("commands.site.chmod.fail", &c.fail);
+                f("commands.site.chmod.bad_argument", &c.bad_argument);
+            }
+            if let Some(c) = &x.copy {
+                f("commands.site.copy.cpfr_ok", &c.cpfr_ok);
+                f("commands.site.copy.cpfr_fail", &c.cpfr_fail);
+                f("commands.site.copy.cpto_ok", &c.cpto_ok);
+                f("commands.site.copy.cpto_fail", &c.cpto_fail);
+                f("commands.site.copy.cpto_without_cpfr", &c.cpto_without_cpfr);
             }
         }
         opt(f, "commands.pwd", &c.pwd);
@@ -1948,11 +2128,17 @@ impl FtpPersona {
         f("commands.type.ascii", &c.type_.ascii);
         f("commands.type.image", &c.type_.image);
         opt(f, "commands.type.local8", &c.type_.local8);
+        for (k, r) in &c.type_.values {
+            f(&format!("commands.type.values.{k}"), r);
+        }
         f("commands.type.unknown", &c.type_.unknown);
         for (p, x) in [("commands.mode", &c.mode), ("commands.stru", &c.stru)] {
             if let Some(x) = x {
                 f(&format!("{p}.accepted"), &x.accepted);
                 f(&format!("{p}.other"), &x.other);
+                for (k, r) in &x.values {
+                    f(&format!("{p}.values.{k}"), r);
+                }
             }
         }
         opt(f, "commands.allo", &c.allo);

@@ -20,12 +20,12 @@ use rsh_core::event::{
 use rsh_core::ids::ArtifactId;
 use rsh_proto_smb::{SessionPrincipal, SmbEvent, SmbFilesystem, SmbHandler, SmbSummary};
 use rsh_recorder::BodyRole;
-use rsh_vfs::{Actor, VPath};
+use rsh_vfs::{Actor, FileHandle, VPath};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use super::descriptor::ServiceLimits;
-use super::shares::{PathAnomaly, ShareFs, ShareWorld, TokenHits};
+use super::shares::{OpenFiles, PathAnomaly, ShareFs, ShareWorld, TokenHits};
 use crate::services::SessionCtx;
 use crate::shared::auth::HoneyAuth;
 use crate::shared::honeytokens::{NodeHoneytokens, TokenRef};
@@ -57,6 +57,12 @@ pub enum Work {
     Smb(Box<SmbEvent>),
     /// A path anomaly seen by a share's virtual filesystem.
     Path(PathAnomaly),
+    /// An engine `FileClose` event and the handle its open held (to read a written file
+    /// back through, then close).
+    Close(Box<SmbEvent>, Option<FileHandle>),
+    /// Handles of opens the engine did not make (refused `CREATE`), to close: share (upper
+    /// case) and handle.
+    Discard(Vec<(String, FileHandle)>),
 }
 
 /// The engine handler of one session.
@@ -71,11 +77,57 @@ pub struct SessionHandler {
     pub hits: Arc<TokenHits>,
     /// Queue to the telemetry task.
     pub bridge: Arc<Bridge<Work>>,
+    /// The session's open handles.
+    pub open_files: Arc<OpenFiles>,
+}
+
+impl SessionHandler {
+    /// The handle-table key of `path` on `share` (empty for a share without a filesystem).
+    fn key(&self, share: &str, path: &str) -> String {
+        self.shares
+            .get(&share.to_uppercase())
+            .map(|w| w.path_key(path))
+            .unwrap_or_default()
+    }
 }
 
 impl SmbHandler for SessionHandler {
+    /// Called by the engine in order: the outcome of a `CREATE` keeps or releases the handle
+    /// opened for it; a closed open releases its handle, closed by the telemetry task once the
+    /// written file is read back.
     fn event(&self, _conn: &ConnInfo, event: SmbEvent) {
-        self.bridge.push(Work::Smb(Box::new(event)));
+        match &event {
+            SmbEvent::FileOpen {
+                share,
+                path,
+                status,
+                ..
+            } => {
+                let released = self.open_files.opened(
+                    &share.to_uppercase(),
+                    &self.key(share, path),
+                    *status == 0,
+                );
+                self.bridge.push(Work::Smb(Box::new(event)));
+                if !released.is_empty() {
+                    self.bridge.push(Work::Discard(released));
+                }
+            }
+            SmbEvent::FileClose {
+                share,
+                path,
+                bytes_written,
+                ..
+            } => {
+                let handle = self.open_files.released(
+                    &share.to_uppercase(),
+                    &self.key(share, path),
+                    *bytes_written > 0,
+                );
+                self.bridge.push(Work::Close(Box::new(event), handle));
+            }
+            _ => self.bridge.push(Work::Smb(Box::new(event))),
+        }
     }
 
     fn token_exchange(&self) -> &dyn TokenExchangeFactory {
@@ -88,11 +140,10 @@ impl SmbHandler for SessionHandler {
         _session: &SessionPrincipal,
     ) -> Option<Arc<dyn SmbFilesystem>> {
         let world = self.shares.get(&share.to_uppercase())?.clone();
-        Some(Arc::new(ShareFs::new(
-            world,
-            self.actor.clone(),
-            self.hits.clone(),
-        )))
+        Some(Arc::new(
+            ShareFs::new(world, self.actor.clone(), self.hits.clone())
+                .with_open_files(self.open_files.clone()),
+        ))
     }
 }
 
@@ -138,6 +189,7 @@ pub struct Telemetry {
     shares: Arc<Shares>,
     actor: Actor,
     hits: Arc<TokenHits>,
+    open_files: Arc<OpenFiles>,
     honeytokens: Arc<NodeHoneytokens>,
     profile: String,
     limits: ServiceLimits,
@@ -172,8 +224,14 @@ pub struct TelemetryDeps {
 }
 
 impl Telemetry {
-    /// The task of one session.
-    pub fn new(ctx: SessionCtx, deps: TelemetryDeps, actor: Actor, hits: Arc<TokenHits>) -> Self {
+    /// The task of one session; it closes the handles `open_files` releases.
+    pub fn new(
+        ctx: SessionCtx,
+        deps: TelemetryDeps,
+        actor: Actor,
+        hits: Arc<TokenHits>,
+        open_files: Arc<OpenFiles>,
+    ) -> Self {
         Self {
             budget: Budget::new(deps.limits.max_events, BUDGET),
             ctx,
@@ -181,6 +239,7 @@ impl Telemetry {
             shares: deps.shares,
             actor,
             hits,
+            open_files,
             honeytokens: deps.honeytokens,
             profile: deps.profile,
             limits: deps.limits,
@@ -195,11 +254,37 @@ impl Telemetry {
     pub async fn run(mut self, mut rx: mpsc::Receiver<Work>) -> Self {
         while let Some(w) = rx.recv().await {
             match w {
-                Work::Smb(e) => self.smb(*e).await,
+                Work::Smb(e) => self.smb(*e, None).await,
                 Work::Path(a) => self.path_anomaly(a).await,
+                Work::Close(e, handle) => {
+                    let share = match &*e {
+                        SmbEvent::FileClose { share, .. } => share.to_uppercase(),
+                        _ => String::new(),
+                    };
+                    self.smb(*e, handle.as_ref()).await;
+                    if let Some(h) = handle {
+                        self.close_handle(&share, &h).await;
+                    }
+                }
+                Work::Discard(handles) => {
+                    for (share, h) in handles {
+                        self.close_handle(&share, &h).await;
+                    }
+                }
             }
         }
         self
+    }
+
+    /// Closes a handle the engine released (rsh-vfs reports a written file as an upload,
+    /// and drops a deleted file with its last handle).
+    async fn close_handle(&self, share: &str, handle: &FileHandle) {
+        if let Some(world) = self.shares.get(share)
+            && let Err(e) = world.vfs().close(&self.actor, handle).await
+        {
+            tracing::debug!(share, error = %e, "share handle close");
+        }
+        self.open_files.closed(share, handle);
     }
 
     /// Whether `key` is reported for the first time (always true once the memory is full).
@@ -229,7 +314,8 @@ impl Telemetry {
         self.emit(event).await;
     }
 
-    async fn smb(&mut self, event: SmbEvent) {
+    /// One engine event; `handle`: for a `FileClose`, the handle its open held.
+    async fn smb(&mut self, event: SmbEvent, handle: Option<&FileHandle>) {
         if !matches!(event, SmbEvent::Anomaly { .. }) {
             count_request(&self.ctx);
         }
@@ -531,7 +617,7 @@ impl Telemetry {
                 ..
             } => {
                 if bytes_written > 0 {
-                    self.capture(&share, &path).await;
+                    self.capture(&share, &path, handle).await;
                 }
                 if bytes_read > 0 || bytes_written > 0 {
                     let mut d = self.detail("CLOSE");
@@ -703,7 +789,9 @@ impl Telemetry {
     }
 
     /// Stores a file the client wrote (read back from the actor's overlay) and reports it.
-    async fn capture(&mut self, share: &str, path: &str) {
+    /// The path is read first, as before handles; a file no longer there (deleted on close,
+    /// renamed by another open) is read through the handle its open held.
+    async fn capture(&mut self, share: &str, path: &str, handle: Option<&FileHandle>) {
         let Some(world) = self.shares.get(&share.to_uppercase()).cloned() else {
             return;
         };
@@ -712,7 +800,23 @@ impl Telemetry {
         } else {
             0
         };
-        let Some(rb) = world.read_back(&self.actor, path, keep).await else {
+        let rb = match world.read_back(&self.actor, path, keep).await {
+            Some(rb) => Some(rb),
+            None => match handle {
+                Some(h) => world
+                    .read_back_handle(&self.actor, h, keep)
+                    .await
+                    .map(|mut rb| {
+                        // A file with no name left is reported under the open's path.
+                        if rb.canonical.is_empty() {
+                            rb.canonical = path.to_owned();
+                        }
+                        rb
+                    }),
+                None => None,
+            },
+        };
+        let Some(rb) = rb else {
             return;
         };
         let _ = world

@@ -1,0 +1,415 @@
+# Captured from the lab reference openldap-2.6.10 (OpenLDAP slapd 2.6.10+dfsg-1, Debian 13;
+# lab/refs/openldap-2.6.10), with the fictional lab persona Northwind Trading. Every result
+# code, text, matched DN, root-entry value, control and extended-operation reaction below was
+# read from the reference transcript `reference.json` in this directory (the scenarios in
+# `scenarios.yaml`; scenario ids are given in the comments).
+#
+# Values the scenarios do not exercise are marked "not observed": they keep the persona
+# loadable and the engine bounded, and are not claims about the reference.
+name: captured-openldap-2.6.10
+root_dse:
+  # rootdse-default, rootdse-plus, rootdse-star-plus, rootdse-named-*: objectClass is the only
+  # user attribute; the rest come with "+" or by name. No supportedSASLMechanisms, no vendor.
+  anonymous_readable: true
+  # compare-root-dse: comparing supportedLDAPVersion answers 18 (no equality rule).
+  comparable: true
+  attributes:
+    - { name: objectClass, values: [top, OpenLDAProotDSE] }
+    - { name: structuralObjectClass, on_request_only: true, values: [OpenLDAProotDSE] }
+    - { name: configContext, on_request_only: true, values: ["cn=config"] }
+    - { name: namingContexts, on_request_only: true, values: ["dc=northwind-trading,dc=example"] }
+    - name: supportedControl
+      on_request_only: true
+      values:
+        - 2.16.840.1.113730.3.4.18
+        - 2.16.840.1.113730.3.4.2
+        - 1.3.6.1.4.1.4203.1.10.1
+        - 1.3.6.1.1.22
+        - 1.2.840.113556.1.4.319
+        - 1.2.826.0.1.3344810.2.3
+        - 1.3.6.1.1.13.2
+        - 1.3.6.1.1.13.1
+        - 1.3.6.1.1.12
+    - name: supportedExtension
+      on_request_only: true
+      values:
+        - 1.3.6.1.4.1.1466.20037
+        - 1.3.6.1.4.1.4203.1.11.1
+        - 1.3.6.1.4.1.4203.1.11.3
+        - 1.3.6.1.1.8
+        - 1.3.6.1.1.21.3
+        - 1.3.6.1.1.21.1
+    - name: supportedFeatures
+      on_request_only: true
+      values:
+        - 1.3.6.1.1.14
+        - 1.3.6.1.4.1.4203.1.5.1
+        - 1.3.6.1.4.1.4203.1.5.2
+        - 1.3.6.1.4.1.4203.1.5.3
+        - 1.3.6.1.4.1.4203.1.5.4
+        - 1.3.6.1.4.1.4203.1.5.5
+    - { name: supportedLDAPVersion, on_request_only: true, values: ["3"] }
+    - { name: entryDN, on_request_only: true, values: [""] }
+    - { name: subschemaSubentry, on_request_only: true, values: ["cn=Subschema"] }
+encoding:
+  # Every frame of the transcript is minimal BER; extended responses carry no responseName.
+  lengths: { message: minimal, protocol_op: minimal, constructed: minimal, primitive: minimal }
+  empty_sasl_creds_on_success: false
+  echo_unknown_extended_name: false
+  explicit_false_criticality: false
+tolerance:
+  # mal-non-minimal-length, mal-long4-length, mal-non-minimal-integer,
+  # mal-boolean-non-canonical, mal-trailing-element, mal-msgid-negative,
+  # mal-search-bad-filter-tag (an element that is not a filter choice evaluates as unknown).
+  non_minimal_length: true
+  non_minimal_integer: true
+  non_canonical_boolean: true
+  trailing_data: true
+  negative_message_id: true
+  non_context_filter: true
+  # mal-indefinite-length closes; mal-constructed-string answers invalid DN (not modelled).
+  indefinite_length: false
+  high_tag_form: false
+  constructed_string: false
+limits:
+  decode:
+    # mal-oversized-just-below (5-byte header + 262143) waits for the rest;
+    # mal-oversized-just-above (+262144) closes without a word.
+    max_message_bytes: 262148
+    # Not observed: engine bounds.
+    max_depth: 64
+    max_elements: 100000
+    max_filter_items: 1000
+    max_filter_depth: 32
+    max_attributes: 256
+    max_values: 10000
+    max_controls: 16
+  # mal-oversized-authenticated: after a bind the 262149-byte message is accepted. The upper
+  # bound is not observed.
+  max_message_bytes_authenticated: 4194308
+  # Not observed: engine bounds.
+  max_examined_entries: 500000
+  max_filter_steps: 5000000
+  max_event_bytes: 4096
+results:
+  success: { code: 0 }
+  compare_true: { code: 6 }
+  compare_false: { code: 5 }
+  bind_success: { code: 0 }
+  # bind-unknown-user-in-context, bind-config-dn, bind-outside-context,
+  # bind-empty-name-with-password: 49 with no text.
+  bind_no_such_user: { code: 49 }
+  # bind-user-wrong-repeated, bind-group-entry, bind-entry-without-password, bind-admin-wrong.
+  bind_wrong_password: { code: 49 }
+  # Not observed (no account states in the lab directory).
+  bind_account_disabled: { code: 49 }
+  bind_account_expired: { code: 49 }
+  bind_password_expired: { code: 49 }
+  bind_locked_out: { code: 49 }
+  bind_must_change_password: { code: 49 }
+  bind_restricted: { code: 49 }
+  # Not observed (anonymous binds are allowed).
+  bind_anonymous_refused: { code: 49 }
+  # bind-name-no-password-user.
+  bind_unauthenticated_refused: { code: 53, message: "unauthenticated bind (DN with no password) disallowed" }
+  # bind-v0, bind-v1, bind-v127.
+  bind_version_unsupported: { code: 2, message: "requested protocol version not supported" }
+  # sasl-digest-lower, sasl-gssapi, sasl-plain, sasl-gss-spnego, sasl-long-mech.
+  bind_method_unsupported: { code: 7, message: "SASL(-4): no mechanism available: Couldn't find mech {mechanism}" }
+  # Not observed (no SASL exchange is offered).
+  bind_sasl_in_progress: { code: 14 }
+  # sasl-external, sasl-external-lower, sasl-external-with-authzid,
+  # sasl-external-after-starttls.
+  bind_sasl_failed: { code: 7, message: "SASL(-4): no mechanism available: " }
+  # bind-bare-name, bind-upn, bind-down-level, bind-trailing-comma, bind-unknown-attribute-type.
+  bind_invalid_dn: { code: 34, message: "invalid DN" }
+  # passmod-anon-empty, passmod-anon-value.
+  anonymous_denied: { code: 8, message: "only authenticated users may change passwords" }
+  # compare-userpassword-anon, passmod-user-other-user, modify-user-other-entry.
+  insufficient_access: { code: 50 }
+  # search-no-such-entry, search-no-such-deep, compare-no-such-entry, add-user-missing-parent,
+  # modify-user-missing-entry.
+  no_such_object: { code: 32, matched_dn: closest }
+  # search-invalid-dn, compare-invalid-dn, modify-anon-invalid-dn, search-unknown-attr-type-dn.
+  invalid_dn_syntax: { code: 34, message: "invalid DN" }
+  # search-cn-config-sub, search-monitor-sub, search-no-such-context-parent, compare-outside.
+  outside_naming_contexts: { code: 32 }
+  # Not observed (no referrals).
+  referral: { code: 10 }
+  # rootdse-scope-one, rootdse-scope-sub.
+  root_dse_non_base: { code: 32 }
+  # size-limit-1, order-sizelimit-*, paged-with-sizelimit.
+  size_limit_exceeded: { code: 4 }
+  # Not observed (time-limit-1 completes).
+  time_limit_exceeded: { code: 3 }
+  # Not observed.
+  admin_limit_exceeded: { code: 11 }
+  # bind-critical-unknown-control, unknown-critical-control-search, sort-critical.
+  unavailable_critical_extension: { code: 12, message: "critical extension is not recognized" }
+  # passmod-user-bad-value.
+  protocol_error: { code: 2 }
+  # compare-missing-attribute.
+  no_such_attribute: { code: 16 }
+  # compare-undefined-type.
+  undefined_attribute: { code: 17 }
+  # paged-bad-cookie, paged-forged-future-cookie.
+  paging_invalid_cookie: { code: 2, message: "paged results cookie is invalid" }
+  # passmod-user-wrong-old uses its own outcome; this one is not observed.
+  unwilling_to_perform: { code: 53 }
+  # Not observed (writes use the per-operation refusals below).
+  write_refused: { code: 50 }
+  write_accepted: { code: 0 }
+  # add-user-existing.
+  entry_already_exists: { code: 68 }
+  # Not observed (delete-user-non-leaf is refused for access first).
+  not_allowed_on_non_leaf: { code: 66 }
+  # Not observed (no overlay).
+  overlay_full: { code: 51 }
+  # extended-not-an-oid, unknown-extended-with-value, mal-extended-name-wrong-tag.
+  extended_unsupported: { code: 2, message: "unsupported extended operation" }
+  # bind-*-whoami.
+  extended_success: { code: 0 }
+  start_tls_success: { code: 0 }
+  # Not observed.
+  start_tls_unavailable: { code: 52 }
+  # starttls-twice, starttls-on-ldaps.
+  start_tls_already_active: { code: 1, message: "TLS already started" }
+  # Not observed.
+  password_modify_accepted: { code: 0 }
+  password_modify_refused: { code: 50 }
+  # mal-bind-empty, mal-search-empty, mal-compare-empty, mal-modify-empty, mal-add-empty,
+  # mal-extended-empty: notice of disconnection.
+  notice_of_disconnection: { code: 2, message: "decoding error" }
+  # Not observed.
+  busy: { code: 51 }
+  idle_timeout: { code: 3 }
+  sasl_layer_refused: { code: 1 }
+  # delete-anon-missing, modify-anon-missing-entry, moddn-anon, txn-start-anon.
+  stronger_auth_required: { code: 8, message: "modifications require authentication" }
+  # Not observed.
+  confidentiality_required: { code: 13 }
+  # bind-v2-then-v3, bind-v3-wrong-pw-v2-name.
+  bind_version_historical: { code: 2, message: "historical protocol version requested, use LDAPv3 instead" }
+  # mal-bind-auth-tag-1, mal-bind-auth-tag-2, mal-bind-auth-tag-9, mal-bind-sasl-not-constructed.
+  bind_auth_choice_unsupported: { code: 7, message: "unknown authentication method" }
+  # sasl-empty-mech.
+  bind_sasl_mechanism_missing: { code: 7, message: "no SASL mechanism provided" }
+  # add-anon-outside.
+  write_outside_naming_contexts: { code: 53, message: "no global superior knowledge" }
+  # add-user.
+  add_refused: { code: 50, message: "no write access to parent" }
+  # delete-user-own-entry, delete-user-non-leaf.
+  delete_refused: { code: 50, message: "no write access to parent" }
+  # modify-user-own-description, modify-user-other-entry.
+  modify_refused: { code: 50 }
+  # moddn-user.
+  modify_dn_refused: { code: 50, message: "no write access to parent's children" }
+  # paged-bad-value, paged-negative-size.
+  paging_bad_value: { code: 2, message: "paged results control could not be decoded" }
+  # bad-deref.
+  search_bad_deref: { code: 2, message: "invalid deref" }
+  # negative-size-limit.
+  search_bad_size_limit: { code: 2, message: "invalid size limit" }
+  # bad-scope.
+  search_bad_scope: { code: 2, message: "invalid scope" }
+  # starttls-with-value, whoami-with-value.
+  extended_value_unexpected: { code: 2, message: "no request data expected" }
+  # txn-end-anon.
+  extended_value_missing: { code: 2, message: "request data expected" }
+  # cancel-anon.
+  cancel_missing_id: { code: 2, message: "no message ID supplied" }
+  # cancel-unknown-id.
+  cancel_no_such_operation: { code: 119, message: "message ID not found" }
+  # mal-unknown-op, mal-unknown-op-primitive, mal-response-from-client, mal-high-tag-op,
+  # mal-delete-constructed.
+  unknown_request: { code: 2, message: "unknown LDAP request" }
+  # mal-bad-controls.
+  notice_bad_controls: { code: 2, message: "decoding controls error" }
+  # mal-search-missing-filter.
+  notice_bad_attributes: { code: 2, message: "decoding attrs error" }
+  # assertion-control-false.
+  assertion_failed: { code: 122 }
+  # compare-root-dse.
+  inappropriate_matching: { code: 18, message: "inappropriate matching request" }
+  # paged-old-cookie.
+  paging_old_cookie: { code: 53, message: "paged results cookie is invalid or old" }
+  # paged-abandon-with-zero.
+  paging_abandoned: { code: 0, message: "search abandoned by pagedResult size=0" }
+  # passmod-user-wrong-old.
+  password_modify_old_refused: { code: 53, message: "unwilling to verify old password" }
+bind:
+  # bind-v2-then-v3: version 2 has its own text; 0, 1 and 127 the generic one.
+  versions: [3]
+  historical_versions: [2]
+  anonymous: allow
+  # bind-name-no-password-user.
+  unauthenticated: refuse
+  # bind-bare-name, bind-upn, bind-down-level: only DNs are names.
+  identity:
+    - { form: dn }
+  reject_non_dn_names: true
+sasl:
+  # The reference offers no mechanism; EXTERNAL has its own text (sasl-external*), the others
+  # the "Couldn't find mech" text with the name as sent.
+  mechanisms:
+    - { name: EXTERNAL, behaviour: refuse, outcome: bind_sasl_failed }
+  # mal-bind-auth-tag-*: no other authentication choice.
+  other_auth: []
+  on_wrapped_traffic: { action: close }
+  max_legs: 4
+controls:
+  # paged-*.
+  - { oid: 1.2.840.113556.1.4.319, kind: paged_results }
+  # manage-dsa-it: accepted, normal results.
+  - { oid: 2.16.840.1.113730.3.4.2, kind: manage_dsa_it }
+  # assertion-control-false.
+  - { oid: 1.3.6.1.1.12, kind: assertion }
+  # subentries-control: TRUE returns only subentries (none under the context).
+  - { oid: 1.3.6.1.4.1.4203.1.10.1, kind: subentries, object_class: subentry }
+  # Advertised but not exercised: accepted and ignored.
+  - { oid: 2.16.840.1.113730.3.4.18, kind: ignore }
+  - { oid: 1.3.6.1.1.22, kind: ignore }
+  - { oid: 1.2.826.0.1.3344810.2.3, kind: ignore }
+  - { oid: 1.3.6.1.1.13.2, kind: ignore }
+  - { oid: 1.3.6.1.1.13.1, kind: ignore }
+  # Server-side sort (1.2.840.113556.1.4.473) is not loaded: sort-critical answers 12,
+  # sort-noncritical ignores it. Unknown controls behave that way already.
+extended:
+  # starttls-*: anonymous, no value allowed.
+  - { oid: 1.3.6.1.4.1.1466.20037, kind: start_tls, anonymous: true, response_name: false, reject_value: true }
+  # passmod-*: anonymous refused, another user's password refused, an old password refused.
+  - oid: 1.3.6.1.4.1.4203.1.11.1
+    kind: password_modify
+    accept: false
+    other_users: insufficient_access
+    with_old_password: password_modify_old_refused
+    anonymous: false
+    response_name: false
+  # bind-*-whoami, whoami-with-value.
+  - oid: 1.3.6.1.4.1.4203.1.11.3
+    kind: who_am_i
+    template: "dn:{dn}"
+    anonymous_value: ""
+    anonymous: true
+    response_name: false
+    reject_value: true
+  # cancel-anon, cancel-unknown-id.
+  - { oid: 1.3.6.1.1.8, kind: cancel, anonymous: true, response_name: false }
+  # txn-start-anon. Authenticated transactions are not observed and are refused the same way.
+  - { oid: 1.3.6.1.1.21.1, kind: refuse, outcome: stronger_auth_required, anonymous: true, response_name: false }
+  # txn-end-anon: the missing value is reported first.
+  - { oid: 1.3.6.1.1.21.3, kind: refuse, outcome: stronger_auth_required, anonymous: true, response_name: false, require_value: true }
+access:
+  # The rootDN (no entry in the directory) sees everything (admin-dump).
+  privileged_principals: ["cn=admin,dc=northwind-trading,dc=example"]
+  anonymous:
+    search: true
+    compare: true
+    denied: insufficient_access
+    # attrs-userpassword-anon, filter-userpassword-present-anon, compare-userpassword-anon.
+    hidden_attributes: [userPassword]
+    size_limit: 0
+    time_limit_secs: 0
+  authenticated:
+    search: true
+    compare: true
+    denied: insufficient_access
+    # attrs-userpassword-self, attrs-userpassword-other-user: only the own entry's value.
+    self_only_attributes: [userPassword]
+    size_limit: 0
+    time_limit_secs: 0
+  privileged:
+    search: true
+    compare: true
+    denied: insufficient_access
+    size_limit: 0
+    time_limit_secs: 0
+paging:
+  # Not observed: engine bounds.
+  max_page_size: 1000
+  max_concurrent: 8
+  # paged-3: the cookie is the 1-based load-order id of the last entry, 8 bytes little-endian.
+  cookie: { format: entry_id, length: 8, little_endian: true }
+  report_total: false
+  bypasses_size_limit: false
+  # paged-cookie-other-filter: a cookie from another search continues after its entry.
+  strict_cookie: false
+  # paged-size-zero-first, paged-size-zero-then-cookie.
+  zero_size_cookie: "ffffffffffffffff"
+  # paged-abandon-with-zero.
+  zero_size_abandon: true
+  # paged-with-sizelimit: 4 without the paged control.
+  control_on_size_limit: false
+malformed:
+  # mal-oversized-just-above, mal-length-octets-5, mal-indefinite-length.
+  oversized: { action: close }
+  # mal-zero-length-sequence, mal-msgid-not-integer, mal-msgid-too-large,
+  # mal-wrong-envelope-complete.
+  undecodable: { action: close }
+  # mal-*-empty.
+  bad_operation: { action: notice, outcome: notice_of_disconnection }
+  # Not observed.
+  limit_exceeded: { action: notice, outcome: notice_of_disconnection }
+  # mal-unknown-op, mal-unknown-op-primitive.
+  unknown_operation: { action: notice, outcome: unknown_request }
+  # mal-response-from-client.
+  response_from_client: { action: notice, outcome: unknown_request }
+  notice_name: 1.3.6.1.4.1.1466.20036
+  bad_parts:
+    # mal-bad-controls.
+    - { part: controls, reaction: { action: notice, outcome: notice_bad_controls } }
+    # mal-search-missing-filter.
+    - { part: search_attributes, reaction: { action: notice, outcome: notice_bad_attributes } }
+    # mal-abandon-not-integer, mal-abandon-not-integer-then-search.
+    - { part: abandon, reaction: { action: ignore } }
+    # mal-missing-op.
+    - { part: missing_operation, reaction: { action: close } }
+    # mal-high-tag-op.
+    - { part: operation_tag, reaction: { action: notice, outcome: unknown_request } }
+start_tls:
+  # Not observed: requests pipelined behind StartTLS.
+  pipelined: discard
+  # starttls-after-bind.
+  allowed_after_bind: true
+connection:
+  # Not observed: engine bounds.
+  idle_timeout_secs: 900
+  idle_reaction: { action: close }
+  max_connection_secs: 3600
+  max_operations: 10000
+  over_operations: { action: close }
+  max_read_ahead: 32
+referrals:
+  outside: { mode: no_such_object }
+writes:
+  # add-*, delete-*, modify-*, moddn-*: the DN, the naming context (add) and the bind are
+  # checked first, then existence, then the write is refused.
+  mode: refuse
+  anonymous: stronger_auth_required
+  checks_before_refusal: true
+  # Not observed: overlay bounds (the mode is refuse).
+  max_entries_per_principal: 8
+  max_bytes_per_principal: 65536
+  max_principals: 16
+matching:
+  # filter-unknown-attribute, filter-not-unknown-attribute: no results either way.
+  unknown_attribute: undefined
+  unsupported_rule: undefined
+  # filter-approx.
+  approx: evaluate
+  objectclass_always_present: true
+  # filter-userpassword-present-anon.
+  hidden_is_undefined: true
+  max_chain_depth: 16
+  max_chain_nodes: 5000
+search:
+  selectors: { all_user: "*", all_operational: "+", no_attributes: "1.1" }
+  # attrs-mixed-case, attrs-request-order: stored names, stored order.
+  attribute_names: as_stored
+  attribute_order: entry
+  work_exhausted: admin_limit_exceeded
+  bad_scope: search_bad_scope
+  # schema-scope-one, schema-scope-sub.
+  base_only_entries: ["cn=Subschema"]
+  # search-children-scope.
+  children_scope: true

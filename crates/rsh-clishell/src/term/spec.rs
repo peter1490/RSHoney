@@ -107,6 +107,8 @@ pub struct HistorySpec {
     pub skip_duplicates: bool,
     /// Do not store lines starting with a space.
     pub skip_space_prefixed: bool,
+    /// One history per CLI mode (each configuration mode recalls only its own lines).
+    pub per_mode: bool,
 }
 
 impl Default for HistorySpec {
@@ -115,6 +117,7 @@ impl Default for HistorySpec {
             enabled: true,
             skip_duplicates: true,
             skip_space_prefixed: false,
+            per_mode: false,
         }
     }
 }

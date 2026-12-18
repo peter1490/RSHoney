@@ -169,6 +169,56 @@ pub enum MechanismKind {
     Xoauth2,
     /// RFC 7628 OAUTHBEARER; the token is captured.
     Oauthbearer,
+    /// SCRAM (RFC 5802, RFC 7677) without channel binding (`SCRAM-SHA-1`,
+    /// `SCRAM-SHA-256`, `SCRAM-SHA-512`; the `-PLUS` variants are not served). The exchange
+    /// is captured; an accepted attempt succeeds only when the proof verifies against the
+    /// honey account's known password.
+    Scram {
+        /// Hash function.
+        hash: ScramHash,
+        /// PBKDF2 iteration count announced as `i=`.
+        iterations: u32,
+        /// Key the per-user salt is derived from (HMAC-SHA-256 of the user name), so a user
+        /// gets the same salt in every session, as from a real password database.
+        salt_key: String,
+        /// Salt length in bytes (4 to 32).
+        #[serde(default = "default_scram_salt_len")]
+        salt_len: usize,
+        /// Length of the server's part of the nonce, in base64 characters (8 to 64).
+        #[serde(default = "default_scram_nonce_len")]
+        nonce_len: usize,
+    },
+}
+
+/// Hash function of a SCRAM mechanism.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScramHash {
+    /// SHA-1 (`SCRAM-SHA-1`).
+    Sha1,
+    /// SHA-256 (`SCRAM-SHA-256`).
+    Sha256,
+    /// SHA-512 (`SCRAM-SHA-512`).
+    Sha512,
+}
+
+impl ScramHash {
+    /// Lower-case mechanism name, as recorded in credentials (`scram-sha-256`).
+    pub fn mechanism(self) -> &'static str {
+        match self {
+            ScramHash::Sha1 => "scram-sha-1",
+            ScramHash::Sha256 => "scram-sha-256",
+            ScramHash::Sha512 => "scram-sha-512",
+        }
+    }
+}
+
+fn default_scram_salt_len() -> usize {
+    16
+}
+
+fn default_scram_nonce_len() -> usize {
+    24
 }
 
 /// What to do with a final token returned by a successful token exchange.
@@ -228,6 +278,22 @@ pub(crate) fn check_mechanisms(
                 format!("{path}.{name}"),
                 "mechanism names must be upper-case ASCII letters, digits, '-' or '_'",
             ));
+        }
+        if let MechanismKind::Scram {
+            iterations,
+            salt_key,
+            salt_len,
+            nonce_len,
+            ..
+        } = kind
+        {
+            let at = |f: &str| format!("{path}.{name}.{f}");
+            check_range(&at("iterations"), u64::from(*iterations), 1, 100_000)?;
+            check_range(&at("salt_len"), *salt_len as u64, 4, 32)?;
+            check_range(&at("nonce_len"), *nonce_len as u64, 8, 64)?;
+            if salt_key.is_empty() {
+                return Err(perr(at("salt_key"), "must not be empty"));
+            }
         }
         if matches!(kind, MechanismKind::CramMd5) && !has_cram_challenge {
             return Err(perr(

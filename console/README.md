@@ -2,10 +2,8 @@
 
 The security team's web interface to RSHoney (docs/05). This directory holds the shell, the
 design system, the investigation components, a data layer generated from the API contract
-(`../schemas/openapi.json`), a mock of that contract, and two finished modules: **Overview** and
-**Sessions** (search and session view). The other fourteen modules are routed placeholders, so
-module teams can build them in parallel, each in its own folder. See
-[CONTRIBUTING.md](CONTRIBUTING.md).
+(`../schemas/openapi.json`), a mock of that contract, and the sixteen modules of docs/05, each in
+its own folder (`src/modules/<id>/`). See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```sh
 npm install
@@ -24,21 +22,21 @@ lucide-react. Dev dependencies add Ajv (JSON Schema validation of the mock, neve
 
 ## Layout
 
-| Path                 | What                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `src/api/generated/` | Generated from the contract (committed): schema types, operation types, the `OPERATIONS` table, role matrix, `contract.json` for validation                                                                                                                                                                                                                                                                                    |
-| `src/api/`           | `ApiError`, the transport interface, the HTTP transport, TanStack Query hooks, access decisions, downloads, secrets, session-expiry signal                                                                                                                                                                                                                                                                                     |
-| `src/api/mock/`      | Mock transport (same interface, contract-validated), the seeded world (`world/`, cross-module records in `world/shared.ts`), the object store and `downloadObject` handler (`objects.ts`), hostile fixtures, `system` handlers; module handlers live in `src/modules/<id>/mock.ts`                                                                                                                                             |
-| `src/app/`           | Shell (sidebar, top bar, global search, time-range picker, user menu), routes built from module folders, runtime selection, sign-in and status pages, `paths.ts` (every URL of every module, `entityPath`), `apiLinks.ts` (API `href` → page)                                                                                                                                                                                  |
-| `src/auth/`          | `AuthProvider` (`whoAmI`, `usePermission`, `useOperationAccess`), OIDC PKCE adapter, development adapter, `RequireAuth`                                                                                                                                                                                                                                                                                                        |
-| `src/design/`        | Tokens (light and dark), global CSS, `ThemeProvider`                                                                                                                                                                                                                                                                                                                                                                           |
-| `src/components/`    | Button, TextInput, Textarea, Field, Select, Checkbox, Tabs, Dialog, MenuButton, Toast, Badge family, Card, StatTile, EmptyState, ErrorState, Skeleton, Pagination, Page, CopyButton, Banner, ConfirmDialog, ReasonDialog, ChangeError, FieldErrors, KeyValues, When, Stepper, LoadMore, ListEditor, `useOperation`; `access.tsx` (Gate, GatedButton) and `approval.tsx` (the shared two-person presentation), imported by path |
-| `src/investigation/` | DataTable, QueryBar, ListView (with `useListUrlState`), RawBytesViewer, ByteDiffViewer, HttpExchangeView (and replay frame pairing), SessionTimeline, TerminalReplay, JsonTree, TimeSeriesChart, BarList, AttackMatrix (and `attackMatrixOf`), EntityLink                                                                                                                                                                      |
-| `src/lib/`           | Pure helpers: bytes, SHA-256, HTTP/1.x parser, byte diff, VT terminal, query language, formatting, time ranges, CSV export, hooks                                                                                                                                                                                                                                                                                              |
-| `src/modules/`       | Registry (16 modules, 5 groups), discovery (`routes.tsx`, `mock.ts` by glob), placeholder page, `overview/`, `sessions/`                                                                                                                                                                                                                                                                                                       |
-| `build/`             | `productionGuard` Vite plugin and its test                                                                                                                                                                                                                                                                                                                                                                                     |
-| `scripts/`           | `gen-api.mjs` (the generator), `module-check.mjs`                                                                                                                                                                                                                                                                                                                                                                              |
-| `src/test/`          | Test setup, `testRuntime` / `renderApp` / `renderWithProviders`, the link crawler and reference walker (`crawl.ts`, `references.ts`, `linkTargets.ts`)                                                                                                                                                                                                                                                                         |
+| Path                 | What                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `src/api/generated/` | Generated from the contract (committed): schema types, operation types, the `OPERATIONS` table, role matrix, `contract.json` for validation                                                                                                                                                                                                                                                                                                |
+| `src/api/`           | `ApiError`, the transport interface, the HTTP transport, TanStack Query hooks, access decisions, downloads, secrets, session-expiry signal                                                                                                                                                                                                                                                                                                 |
+| `src/api/mock/`      | Mock transport (same interface, contract-validated), the seeded world (`world/`, cross-module records in `world/shared.ts`), the object store and `downloadObject` handler (`objects.ts`), hostile fixtures, `system` handlers; module handlers live in `src/modules/<id>/mock.ts`                                                                                                                                                         |
+| `src/app/`           | Shell (sidebar, top bar, global search, time-range picker, user menu), routes built from module folders, runtime selection, sign-in and status pages, `paths.ts` (every URL of every module, `entityPath`), `apiLinks.ts` (API `href` → page)                                                                                                                                                                                              |
+| `src/auth/`          | `AuthProvider` (`whoAmI`, `usePermission`, `useOperationAccess`, `restore`), OIDC PKCE adapter (pop-up sign-in; silent renewal by refresh token or a hidden `prompt=none` frame), development adapter, `RequireAuth`                                                                                                                                                                                                                       |
+| `src/design/`        | Tokens (light and dark), global CSS, `ThemeProvider`                                                                                                                                                                                                                                                                                                                                                                                       |
+| `src/components/`    | Button, ActionLink, TextInput, Textarea, Field, Select, Checkbox, Tabs, Dialog, MenuButton, Toast, Badge family, Card, StatTile, EmptyState, ErrorState, Skeleton, Pagination, Page, CopyButton, Banner, ConfirmDialog, ReasonDialog, ChangeError, FieldErrors, KeyValues, When, Stepper, LoadMore, ListEditor, `useOperation`; `access.tsx` (Gate, GatedButton) and `approval.tsx` (the shared two-person presentation), imported by path |
+| `src/investigation/` | DataTable, QueryBar, ListView (with `useListUrlState`), RawBytesViewer, ByteDiffViewer, HttpExchangeView (and replay frame pairing), SessionTimeline, TerminalReplay, JsonTree, TimeSeriesChart, BarList, AttackMatrix (and `attackMatrixOf`), EntityLink, HuntDialog / HuntButton (SIEM hunt written here) and ApiHuntButton (written by the API, `buildHuntQuery`), FidelityGate                                                         |
+| `src/lib/`           | Pure helpers: bytes, SHA-256, HTTP/1.x parser, bounded body decompression (`decompress.ts`), byte diff, VT terminal, query language, formatting, time ranges, CSV export, indicators (`indicators.ts`), SIEM hunt queries (`hunt.ts`), hooks                                                                                                                                                                                               |
+| `src/modules/`       | Registry (16 modules, 5 groups), discovery (`routes.tsx`, `mock.ts` by glob; a registry module without pages fails at start-up), one folder per module                                                                                                                                                                                                                                                                                     |
+| `build/`             | `productionGuard` Vite plugin and its test                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `scripts/`           | `gen-api.mjs` (the generator; a `application/…+json` request body, e.g. TAXII, keeps its media type as `bodyMediaType`), `module-check.mjs`                                                                                                                                                                                                                                                                                                |
+| `src/test/`          | Test setup, `testRuntime` / `renderApp` / `renderWithProviders`, the link crawler and reference walker (`crawl.ts`, `references.ts`, `linkTargets.ts`)                                                                                                                                                                                                                                                                                     |
 
 ## Public API sketch (what module pages use)
 
@@ -47,13 +45,16 @@ lucide-react. Dev dependencies add Ajv (JSON Schema validation of the mock, neve
 useApiQuery(id, args | null, options?)            // { data, error: ApiError, … }
 useApiInfiniteList(id, args, { limit })           // { rows, total, fetchNextPage, hasNextPage, … }
 useApiMutation(id, { invalidates? })              // never retried; refetches the module on success
+useApiStream(id, args | null, { onEvent | onBatch, batching?, onLagged? })
+                                                  // x-rsh-stream: reconnects with backoff, bounded
+                                                  // queue, batched delivery; { status, skipped, restart }
 useSecretMutation(id)                             // { reveal, result, clear }: memory only
 useDownload(); useDownloadHref(); useExport()     // API download operations and exports only
 etagOf(row); isAccepted(result); rangeParams(range); invalidateModules(qc, modules)
 transport.call(id, { path, query, body, ifMatch, signal }) → { status, body, etag }
 
 // Context
-useAuth(): { status, identity: WhoAmI, signIn, signOut, decide, decideOperation }
+useAuth(): { status, identity: WhoAmI, signIn, signOut, restore, canRestore, decide, decideOperation }
 usePermission(p): { allowed, mode, reason, needsGrant }; useOperationAccess(id); useCan(p)
 useTimeRange(); useToast(); useSearchParamState(); useSetSearchParams(); useTableUrlState()
 
@@ -64,6 +65,9 @@ useTimeRange(); useToast(); useSearchParamState(); useSetSearchParams(); useTabl
 <TerminalReplay events label />  <JsonTree value label />  <EntityLink kind id label? />
 <ListView … /> <OperationListView operationId search … />  <ConfirmDialog … />  <ReasonDialog … />
 <ApprovalNeeded approvalId what />  <ApprovalStatus approval />   // @/components/approval
+<HuntButton spec={() => HuntSpec} />  <ApiHuntButton subject={{ kind, id }} />  // KQL/Lucene to copy
+<FidelityGate profile />  <ActionLink to disabled title />
+useOperation(onStale).run(fn, success | (result) => success)  // e.g. "queued" for a 202
 
 // Links (src/app/paths.ts)
 paths.*; entityPath(kind, id); consolePathOf(apiHref)
@@ -143,15 +147,37 @@ captured from a reference system`). Documentation address ranges only, `.example
   parameters are assumptions about the API.
 - Session action permissions come from the description of `runSessionAction`, not from a
   machine-readable field.
-- OIDC against a real provider (discovery, pop-up callback, refresh) has not been exercised.
+- OIDC against a real provider (discovery, pop-up callback, refresh, `prompt=none` renewal) has
+  not been exercised.
+- Body decompression relies on the browser's `DecompressionStream` (gzip, deflate, deflate-raw;
+  brotli only where the browser offers it) and has no test of its own.
+- SIEM hunt queries (KQL, Lucene) assume ECS field names in the organisation's SIEM (the API's
+  text for one session, artifact or directory match is shown as it comes).
+- Written without tests (code-only change, 2026-12-17): the session custody card and Lab replay
+  tab, the API hunt dialogs, the share-partner list, queued clustering requests on the actor
+  page, route rate limits and digests, window calendars and severity caps, structured revealed
+  secrets, candidate `session_ids`. Their mock handlers (sessions: custody, lab evidence, hunt)
+  are illustrative.
 - **Accessibility:** no automated axe or browser end-to-end run.
 
 ## Known gaps
 
-- Every module has pages; the placeholder routes remain for a module folder without `routes.tsx`.
-- Tokens live in memory only: a reload asks to sign in again (no silent renewal).
-- No streaming helper for `x-rsh-stream` operations (`streamSessions`, the live feed).
-- Session detail shows what `getSession` returns: no attribution reasons, enrichment, custody
-  record or reference responses, so the reference diff tab was dropped.
-- Compressed HTTP bodies are shown as bytes, not decompressed.
+- Silent renewal after a reload needs the deployed CSP to allow it: `frame-src` for the
+  identity provider's origin, and `frame-ancestors 'self'` on `/oidc-callback.html`
+  (`deploy/docker/console/sws.toml` sends `default-src 'none'` and `frame-ancestors 'none'`).
+  Until then a reload falls back to one click on "Sign in" (a pop-up, usually without a prompt).
+  Within a page's life, tokens are renewed with the refresh token when the provider issues one.
+- No list of attribution reasons beyond the events' attribution blocks and matched routes.
+- The session's lab evidence is read only: the lab replay is started from the session actions
+  (`replay_in_lab`), and the reference bytes are compared with the decoy's HTTP answer of the same
+  transaction only (other protocols show the reference bytes alone).
+- No SIEM or EDR integration: the hunt dialogs show KQL and Lucene to copy (the API writes them
+  for one subject; the directory page still writes the hunt over every loaded match itself), and
+  the EDR pivot is copy buttons, not links.
+- Requests queued for the clustering engine (merge, split, pins and their undo) are reachable
+  only by identifier (`getClusterOperation`): the actor page follows those made in the view (in
+  the URL, `requests`), not those made elsewhere; the actors mock answers them at once (200).
+- The share-partner list (`listShareDestinations`) has no mock handler, so in development the
+  share dialog falls back to the typed partner identifier, as it does when the read fails.
+- Existing tests were not rerun after this change (code-only mode).
 - No end-to-end browser tests.

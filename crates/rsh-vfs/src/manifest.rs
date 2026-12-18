@@ -80,6 +80,10 @@ pub enum EntryType {
     Dir,
     /// Symbolic link (needs `target`).
     Symlink,
+    /// Hard link (needs `target`: the absolute path of a file entry listed earlier). The
+    /// link shares the file's content, metadata, streams and honeytoken flag; it takes no
+    /// content or metadata of its own.
+    Hardlink,
 }
 
 /// One entry of the base layer.
@@ -139,6 +143,20 @@ pub struct EntrySpec {
     /// Marks the file as a honeytoken: every read is reported.
     #[serde(default)]
     pub honeytoken: Option<HoneytokenSpec>,
+    /// Named alternate data streams of a file (Windows rules with `alternate_streams`),
+    /// for example a `Zone.Identifier`. Content must be `inline` or `inline_base64`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub streams: Vec<StreamSpec>,
+}
+
+/// A named alternate data stream of a base file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamSpec {
+    /// Stream name, without the `:` and `:$DATA` parts.
+    pub name: String,
+    /// The stream's bytes (`inline` or `inline_base64`).
+    pub content: ContentSpec,
 }
 
 /// Where a file's bytes come from. Written as a map with exactly one key:

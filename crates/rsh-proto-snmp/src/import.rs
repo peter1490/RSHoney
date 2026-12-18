@@ -12,9 +12,13 @@
 //! * `Opaque:` values rendered as a decoded float or double, enumerated `INTEGER`s with
 //!   labels, values followed by units, and `Wrong Type` annotations.
 //!
-//! Lines that cannot be parsed (textual identifiers, unknown types) are reported and skipped.
+//! Lines that cannot be parsed (unknown types, and textual identifiers unless a name map is
+//! given) are reported and skipped. With a [`NameMap`] ([`import_walk_with_names`]) textual
+//! identifiers (`IF-MIB::ifDescr.1`, `ifDescr.1`, `ifDescr[1]`, `.iso.org.dod…`) and textual
+//! OID values are resolved through it; string index parts (`."public"`) are encoded with a
+//! length prefix and flagged, since an IMPLIED index cannot be told from the text.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
@@ -40,6 +44,189 @@ pub struct ImportReport {
     pub duplicates: Vec<Oid>,
     /// Whether the walk ended with an end-of-view or no-such marker line.
     pub end_marker: Option<String>,
+}
+
+/// Textual names and the identifiers they stand for, as `snmptranslate -Tz` prints them
+/// (`"sysDescr"  "1.3.6.1.2.1.1.1"`, quotes optional), one per line. A name may carry its
+/// module (`SNMPv2-MIB::sysDescr`); lookups try the module-qualified form, then the bare name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NameMap {
+    names: BTreeMap<String, Oid>,
+}
+
+impl NameMap {
+    /// An empty map.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds `name` for `oid`.
+    pub fn insert(&mut self, name: &str, oid: Oid) {
+        self.names.insert(name.to_owned(), oid);
+    }
+
+    /// Number of names.
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Whether the map is empty.
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// Parses `name oid` lines; returns the map and the numbers of the lines it could not
+    /// read. Blank lines and lines starting with `#` are ignored.
+    pub fn parse(text: &str) -> (Self, Vec<usize>) {
+        let mut m = NameMap::new();
+        let mut bad = Vec::new();
+        for (i, line) in text.lines().enumerate() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let mut parts = t.split_whitespace().map(|p| p.trim_matches('"'));
+            let (Some(name), Some(oid), None) = (parts.next(), parts.next(), parts.next()) else {
+                bad.push(i + 1);
+                continue;
+            };
+            match oid.parse::<Oid>() {
+                Ok(o) if !name.is_empty() => m.insert(name, o),
+                _ => bad.push(i + 1),
+            }
+        }
+        (m, bad)
+    }
+
+    /// The identifier of a name, module-qualified first.
+    pub fn get(&self, name: &str) -> Option<&Oid> {
+        self.names.get(name).or_else(|| {
+            let (_, bare) = name.rsplit_once("::")?;
+            self.names.get(bare)
+        })
+    }
+
+    /// Resolves a textual identifier. Returns the identifier and what was assumed.
+    pub fn resolve(&self, text: &str) -> Result<(Oid, Vec<String>), String> {
+        let t = text.trim();
+        if let Ok(o) = t.parse::<Oid>() {
+            return Ok((o, Vec::new()));
+        }
+        let segments = split_identifier(t)?;
+        // The last name decides the prefix; what follows it is the index.
+        let named = segments
+            .iter()
+            .rposition(|s| matches!(s, Segment::Name(_)))
+            .ok_or_else(|| format!("no name in identifier {t:?}"))?;
+        let Some(Segment::Name(name)) = segments.get(named) else {
+            return Err(format!("no name in identifier {t:?}"));
+        };
+        // A module prefix stays with the first segment only.
+        let lookup = if named == 0 {
+            name.clone()
+        } else {
+            name.rsplit_once("::")
+                .map_or(name.clone(), |(_, n)| n.to_owned())
+        };
+        let base = self
+            .get(&lookup)
+            .ok_or_else(|| format!("unknown name {lookup:?}"))?;
+        let mut arcs = base.arcs().to_vec();
+        let mut notes = Vec::new();
+        for seg in segments.iter().skip(named + 1) {
+            match seg {
+                Segment::Number(n) => arcs.push(*n),
+                Segment::Text(bytes) => {
+                    let len = u32::try_from(bytes.len()).map_err(|_| "index too long")?;
+                    arcs.push(len);
+                    arcs.extend(bytes.iter().map(|b| u32::from(*b)));
+                    notes.push(
+                        "string index encoded with a length prefix (IMPLIED not known)".into(),
+                    );
+                }
+                Segment::Name(n) => return Err(format!("name {n:?} after the index")),
+            }
+            if arcs.len() > 128 {
+                return Err("identifier longer than 128 sub-identifiers".into());
+            }
+        }
+        Ok((Oid::from(arcs), notes))
+    }
+}
+
+enum Segment {
+    Name(String),
+    Number(u32),
+    Text(Vec<u8>),
+}
+
+/// Splits `MOD::name.1."two".3` or `name[1]["two"]` into segments.
+fn split_identifier(t: &str) -> Result<Vec<Segment>, String> {
+    let mut out = Vec::new();
+    let b = t.as_bytes();
+    let mut i = 0usize;
+    let mut cur = String::new();
+    let flush = |cur: &mut String, out: &mut Vec<Segment>| -> Result<(), String> {
+        if cur.is_empty() {
+            return Ok(());
+        }
+        let seg = if cur.bytes().all(|c| c.is_ascii_digit()) {
+            Segment::Number(
+                cur.parse::<u32>()
+                    .map_err(|_| format!("arc {cur:?} too large"))?,
+            )
+        } else {
+            Segment::Name(std::mem::take(cur))
+        };
+        cur.clear();
+        out.push(seg);
+        Ok(())
+    };
+    while let Some(&c) = b.get(i) {
+        match c {
+            b'.' | b'[' | b']' => {
+                flush(&mut cur, &mut out)?;
+                i += 1;
+            }
+            b'"' => {
+                flush(&mut cur, &mut out)?;
+                let mut text = Vec::new();
+                i += 1;
+                loop {
+                    match b.get(i) {
+                        None => return Err("unterminated string index".into()),
+                        Some(b'\\') => {
+                            if let Some(&n) = b.get(i + 1) {
+                                text.push(n);
+                            }
+                            i += 2;
+                        }
+                        Some(b'"') => {
+                            i += 1;
+                            break;
+                        }
+                        Some(&x) => {
+                            text.push(x);
+                            i += 1;
+                        }
+                    }
+                    if text.len() > 128 {
+                        return Err("string index too long".into());
+                    }
+                }
+                out.push(Segment::Text(text));
+            }
+            _ => {
+                cur.push(char::from(c));
+                i += 1;
+            }
+        }
+        if out.len() > 160 {
+            return Err("identifier too long".into());
+        }
+    }
+    flush(&mut cur, &mut out)?;
+    Ok(out)
 }
 
 fn unquote(s: &str) -> Option<(String, bool)> {
@@ -114,7 +301,7 @@ struct Parsed {
     flags: Vec<String>,
 }
 
-fn parse_value(rest: &str) -> Result<Parsed, String> {
+fn parse_value(rest: &str, names: Option<&NameMap>) -> Result<Parsed, String> {
     let mut rest = rest.trim_start();
     let mut flags = Vec::new();
     if let Some(r) = rest.strip_prefix("Wrong Type (should be ") {
@@ -251,10 +438,19 @@ fn parse_value(rest: &str) -> Result<Parsed, String> {
             )
         }
         "OID" => {
-            let o: Oid = body
-                .trim()
-                .parse()
-                .map_err(|_| format!("textual or bad OID value {body:?} (use -On)"))?;
+            let o: Oid = match (body.trim().parse::<Oid>(), names) {
+                (Ok(o), _) => o,
+                (Err(_), Some(n)) => {
+                    let (o, notes) = n
+                        .resolve(body.trim())
+                        .map_err(|e| format!("OID value {body:?}: {e}"))?;
+                    flags.extend(notes);
+                    o
+                }
+                (Err(_), None) => {
+                    return Err(format!("textual or bad OID value {body:?} (use -On)"));
+                }
+            };
             p(
                 ValueType::Oid,
                 Some(Scalar::Text(o.to_string())),
@@ -280,6 +476,19 @@ fn parse_value(rest: &str) -> Result<Parsed, String> {
 
 /// Parses walk output into a tree descriptor and a report. `source` records provenance.
 pub fn import_walk(text: &str, source: &str) -> (TreeDescriptor, ImportReport) {
+    import(text, source, None)
+}
+
+/// As [`import_walk`], resolving textual identifiers and OID values through `names`.
+pub fn import_walk_with_names(
+    text: &str,
+    source: &str,
+    names: &NameMap,
+) -> (TreeDescriptor, ImportReport) {
+    import(text, source, Some(names))
+}
+
+fn import(text: &str, source: &str, names: Option<&NameMap>) -> (TreeDescriptor, ImportReport) {
     let mut report = ImportReport::default();
     let mut instances: Vec<InstanceDesc> = Vec::new();
     let mut seen: BTreeSet<Oid> = BTreeSet::new();
@@ -294,9 +503,16 @@ pub fn import_walk(text: &str, source: &str) -> (TreeDescriptor, ImportReport) {
             continue;
         }
         let starts_record = line.split_once(" = ").is_some_and(|(o, _)| {
-            o.trim().starts_with('.')
-                || o.trim().starts_with(|c: char| c.is_ascii_digit())
+            let o = o.trim();
+            o.starts_with('.')
+                || o.starts_with(|c: char| c.is_ascii_digit())
                 || o.contains("::")
+                || names.is_some_and(|n| {
+                    !o.contains(' ')
+                        && o.split(['.', '['])
+                            .next()
+                            .is_some_and(|first| n.get(first).is_some())
+                })
         });
         let in_string = records.last().is_some_and(|(_, r)| {
             let body = r.split_once(" = ").map(|x| x.1).unwrap_or("");
@@ -327,9 +543,22 @@ pub fn import_walk(text: &str, source: &str) -> (TreeDescriptor, ImportReport) {
             report.end_marker = Some(rest_trim.to_owned());
             continue;
         }
-        let oid: Oid = match oid_text.trim().parse() {
-            Ok(o) => o,
-            Err(_) => {
+        let mut id_notes = Vec::new();
+        let oid: Oid = match (oid_text.trim().parse(), names) {
+            (Ok(o), _) => o,
+            (Err(_), Some(n)) => match n.resolve(oid_text) {
+                Ok((o, notes)) => {
+                    id_notes = notes;
+                    o
+                }
+                Err(e) => {
+                    report
+                        .skipped
+                        .push((line_no, format!("identifier {:?}: {e}", oid_text.trim())));
+                    continue;
+                }
+            },
+            (Err(_), None) => {
                 report.skipped.push((
                     line_no,
                     format!("not a numeric identifier: {:?}", oid_text.trim()),
@@ -337,13 +566,14 @@ pub fn import_walk(text: &str, source: &str) -> (TreeDescriptor, ImportReport) {
                 continue;
             }
         };
-        let parsed = match parse_value(rest) {
+        let mut parsed = match parse_value(rest, names) {
             Ok(p) => p,
             Err(e) => {
                 report.skipped.push((line_no, e));
                 continue;
             }
         };
+        parsed.flags.extend(id_notes);
         if !seen.insert(oid.clone()) {
             report.duplicates.push(oid);
             continue;

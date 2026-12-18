@@ -33,6 +33,61 @@ pub fn is_actor_id(s: &str) -> bool {
     platform_id(s, "act_")
 }
 
+/// Contract `ActorOperationId`: `^aop_[0-7][0-9a-hjkmnp-tv-z]{25}$` (an analyst operation, or
+/// a request queued for the clustering engine).
+pub fn is_actor_operation_id(s: &str) -> bool {
+    platform_id(s, "aop_")
+}
+
+/// Contract `LabReplayId`: `^lrp_[0-7][0-9a-hjkmnp-tv-z]{25}$`.
+pub fn is_lab_replay_id(s: &str) -> bool {
+    platform_id(s, "lrp_")
+}
+
+/// Contract `TransactionId`: `^txn_[0-7][0-9a-hjkmnp-tv-z]{25}$`.
+pub fn is_transaction_id(s: &str) -> bool {
+    platform_id(s, "txn_")
+}
+
+/// Contract `Sha256Digest`: `^[0-9a-f]{64}$`.
+pub fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A file digest as a hunt lists it (MD5, SHA-1, SHA-256 or SHA-512 in hex), lower-cased.
+pub fn canonical_hash(s: &str) -> Option<String> {
+    let ok = matches!(s.len(), 32 | 40 | 64 | 128) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    ok.then(|| s.to_ascii_lowercase())
+}
+
+/// A directory-match row identifier as this server passes it on (the contract gives no
+/// pattern; rows are keyed by a SHA-256 prefix): 1–128 letters, digits, `-`, `_`, `.`, `:`,
+/// starting with a letter or digit.
+pub fn is_directory_match_id(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// A product (profile name) as `assistExploitActivity` accepts it: 1–128 letters, digits,
+/// `-`, `_`, `.`, starting with a letter or digit.
+pub fn is_product(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// A public key or signature in hex (at most 256 hex digits), lower-cased.
+pub fn canonical_hex_key(s: &str) -> Option<String> {
+    let ok = !s.is_empty()
+        && s.len() <= 256
+        && s.len().is_multiple_of(2)
+        && s.bytes().all(|b| b.is_ascii_hexdigit());
+    ok.then(|| s.to_ascii_lowercase())
+}
+
 /// A vulnerability identifier as the API accepts it (1–64 characters of letters, digits, `-`,
 /// `_`, `.`, `:`), and, stricter, starting with a letter or digit (no `.`/`..` path segment).
 pub fn is_vuln_id(s: &str) -> bool {
@@ -120,6 +175,32 @@ pub const SOURCE_CLASSES: &[&str] = &[
     "hands_on_operator",
     "targeted",
 ];
+
+/// Contract `SealStatus`.
+pub const SEAL_STATUSES: &[&str] = &[
+    "trusted",
+    "valid_unpinned",
+    "untrusted_key",
+    "invalid",
+    "unsealed",
+];
+/// Contract `PrincipalKind`.
+pub const PRINCIPAL_KINDS: &[&str] = &["anonymous", "user", "api_key", "node", "system"];
+/// Contract `AuditOutcome`.
+pub const AUDIT_OUTCOMES: &[&str] = &["success", "denied", "failed"];
+/// Contract `LabReplayStatus`.
+pub const LAB_REPLAY_STATUSES: &[&str] = &["queued", "running", "completed", "failed"];
+/// Contract `LabComparison`.
+pub const LAB_COMPARISONS: &[&str] =
+    &["identical", "different", "no_answer", "misbehaved", "error"];
+/// Contract `HuntSubjectKind`.
+pub const HUNT_SUBJECT_KINDS: &[&str] = &["session", "artifact", "directory_match"];
+/// Contract `Tlp`.
+pub const TLP_MARKINGS: &[&str] = &["clear", "green", "amber", "amber_strict", "red"];
+/// Contract `ClusterOpStatus`.
+pub const CLUSTER_OP_STATUSES: &[&str] = &["pending", "applied", "refused"];
+/// Kinds of a `ClusterOperation` (the contract's description of `kind`).
+pub const CLUSTER_OP_KINDS: &[&str] = &["merge", "split", "pin_together", "pin_apart", "undo"];
 
 /// The contract's spelling of `s` if it is one of `set`.
 pub fn known(set: &'static [&'static str], s: &str) -> Option<&'static str> {

@@ -11,7 +11,8 @@
 //!   and a privileged [`jetstream::JetStreamBus`] (provisioning, consumers, key-value).
 //! * [`spool::SpoolingPublisher`] — store-and-forward: bounded memory queue, on-disk journal
 //!   when the bus is unreachable or slow, ordered replay, explicit back-pressure.
-//! * [`telemetry`] — health snapshot and typed events.
+//! * [`telemetry`] — health snapshot and typed events; [`telemetry::prometheus_text`] renders
+//!   the snapshot in the Prometheus text exposition format.
 #![forbid(unsafe_code)]
 
 pub mod config;
@@ -24,13 +25,17 @@ pub mod subject;
 pub mod telemetry;
 pub mod traits;
 
-pub use config::{ConsumerSpec, KvBucketSpec, ProvisionReport, StorageKind, StreamSpec, Topology};
+pub use config::{
+    ConsumerSpec, KvBucketSpec, ProvisionReport, StartTimeSpec, StorageKind, StreamSpec, Topology,
+};
 pub use error::BusError;
 pub use message::{
     DeadLetterReason, Delivery, DeliveryParts, Headers, OutboundMessage, PublishAck, header,
 };
-pub use telemetry::{BusEvent, BusMetrics, BusObserver, DropReason, HealthSnapshot, Telemetry};
+pub use telemetry::{
+    BusEvent, BusMetrics, BusObserver, DropReason, HealthSnapshot, Telemetry, prometheus_text,
+};
 pub use traits::{
-    ConnectionState, Consumer, ConsumerSource, KvEntry, KvEvent, KvSource, KvStore, Provisioner,
-    Publisher,
+    ConnectionState, Consumer, ConsumerSource, KeyListing, KvEntry, KvEvent, KvSource, KvStore,
+    Provisioner, Publisher,
 };

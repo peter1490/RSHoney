@@ -233,20 +233,46 @@ captures (the fidelity loop in `docs/03-fidelity-engine.md`).
 
 ## Known gaps
 
-- No hard links, named alternate data streams, ACLs or security descriptors.
-- `atime` is not updated on read.
-- Operations are path-based; no open handles are tracked. Renaming or deleting a file that
-  another session "has open" does not keep the old content for that session.
-- In shared mode, quotas apply to the world, not to each actor.
+This round added hard links (`Vfs::link`, `type: hardlink` manifest entries sharing an
+inode with an earlier file), open handles (`Vfs::open` → `FileHandle`, `read_at`,
+`write_at`, `set_len`, `stat_handle`, `close`; content survives rename and delete while a
+handle is open), named alternate data streams (`PathRules::alternate_streams`, Windows only:
+`name:stream[:$DATA]`, `Vfs::list_streams`, manifest `streams:`), and per-actor quotas in
+shared mode (`VfsConfig::actor_quota`). None of these has dedicated tests yet; existing
+tests were only adapted to compile. Remaining gaps:
+
+- Handles do not survive eviction or idle/max-age expiry (the world is reloaded with a new
+  epoch and old handles get `InvalidArgument`); worlds with open handles are never evicted
+  automatically. Handles are not persisted in snapshots.
+- A read-only open of an overlay-owned file promotes it to a shared inode (cheap, but it
+  shows in snapshots as a link entry). A base-file handle's link count is not updated when
+  the file disappears inside a removed directory.
+- Per-actor quotas charge content, nodes and streams to the creator, and content moves to
+  the last writer; copy-ups of base files and whiteouts are not charged to anyone.
+- Streams on directories are not supported (writes `InvalidName`, reads `NotFound`); stream
+  names are not listed by `list`, only by `list_streams`; `::$DATA` remains the unnamed
+  stream.
+- `Vfs::link` follows a symbolic link in the source (Windows `CreateHardLink`, Linux
+  `link(2)` with `AT_SYMLINK_FOLLOW`); linking a directory is refused.
+- ACLs and security descriptors are stored opaquely (`Metadata::security`,
+  `Vfs::security`/`set_security`, header checks only): permission checks still use `mode`
+  and the read-only attribute, and base-tree manifests cannot seed them.
+- `atime` updates on read follow `VfsConfig::atime` (`never` by default, `relatime`,
+  `strict`); listings and `stat` do not update it, and the update is skipped when the node
+  quota refuses the copy-up.
 - Blob reads happen while holding the world's lock (correct, but serialises one world's
   readers during a blob-store fetch).
-- Restore is all-or-nothing: one inconsistent entry discards the whole snapshot (and an
-  event says so).
+- Restore is all-or-nothing unless `persist.partial_restore` is set; then entries that fail
+  validation (and everything below a dropped directory) are left out and reported in
+  `OverlayPartiallyRestored`. A snapshot of another version, filesystem or world is always
+  refused.
 - No cross-node locking: the same world must be served by one node at a time (sticky
   routing).
 - Names are `&str`. Protocol engines decode non-UTF-8 names (for example SMB OEM code pages
   or raw FTP bytes) before calling, and record the raw bytes themselves.
 - `remove_all` checks permissions only on the parent of the root it removes.
+- Every public async method returns a `Send` future; `fs.rs` holds a compile-time guard
+  (`_assert_send_futures`) so `cargo check` catches a regression.
 
 ## Tests
 

@@ -36,6 +36,214 @@ pub struct H2Persona {
     pub cleartext: CleartextPolicy,
     /// What an HTTP/1 request gets on this endpoint when it is not upgraded.
     pub http1_on_h2_endpoint: Http1Reaction,
+    /// CONNECT and extended CONNECT (RFC 8441) rules. Absent: as before this section
+    /// existed (`:protocol` accepted like any known pseudo-header).
+    #[serde(default)]
+    pub connect: ConnectPolicy,
+    /// Server push (RFC 9113 §8.4). Absent: no PUSH_PROMISE is ever sent.
+    #[serde(default)]
+    pub push: Option<PushPolicy>,
+}
+
+/// Server push: which responses carry promises, what the promised requests look like and
+/// where the PUSH_PROMISE frames go.
+///
+/// Nothing is pushed while the client's `SETTINGS_ENABLE_PUSH` is 0, after a GOAWAY in either
+/// direction, on a stream the server has already ended, or beyond the client's
+/// `SETTINGS_MAX_CONCURRENT_STREAMS` (pushed streams not yet closed, reserved ones included).
+/// The promised request goes to the handler like any request, with
+/// [`crate::StreamMeta::pushed_from`] set; its answer is written on the promised stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushPolicy {
+    /// Where the PUSH_PROMISE frames go on the associated stream.
+    pub placement: PushPlacement,
+    /// Pseudo-header order of each promised request: a permutation of `:method`, `:scheme`,
+    /// `:authority`, `:path`. `:scheme` and `:authority` are those of the associated request.
+    pub pseudo_order: Vec<String>,
+    /// Request fields copied, in this order, from the associated request when it has them
+    /// (lowercase names, for example `user-agent`, `accept-encoding`).
+    #[serde(default)]
+    pub copy_headers: Vec<String>,
+    /// Most promises per associated response.
+    pub max_per_response: u32,
+    /// Most promises per connection.
+    pub max_per_connection: u32,
+    /// RFC 9218 urgency of pushed responses (`data.priority: rfc9218`). Absent: 3. Under
+    /// `rfc7540` a pushed stream depends on its associated stream with weight 16 (RFC 7540
+    /// §5.3.5).
+    #[serde(default = "default_urgency")]
+    pub urgency: u8,
+    /// RFC 9218 incremental flag of pushed responses. Absent: `false`.
+    #[serde(default)]
+    pub incremental: bool,
+    /// Rules, first match wins.
+    pub rules: Vec<PushRule>,
+}
+
+fn default_urgency() -> u8 {
+    3
+}
+
+fn default_get() -> String {
+    "GET".into()
+}
+
+/// Position of the PUSH_PROMISE frames on the associated stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushPlacement {
+    /// Before the response HEADERS (after the response delay).
+    BeforeHeaders,
+    /// After the response HEADERS, before its DATA. A response whose HEADERS end the stream
+    /// gets its promises before the HEADERS instead.
+    AfterHeaders,
+}
+
+/// Which requests carry promises.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushRule {
+    /// `:path` of the request, exact, or a prefix when it ends with `*` (the query is part
+    /// of the path).
+    pub path: String,
+    /// `:method` of the request. Absent: `GET`.
+    #[serde(default = "default_get")]
+    pub method: String,
+    /// Response statuses that carry the promises. Absent or empty: 200 only.
+    #[serde(default)]
+    pub statuses: Vec<u16>,
+    /// The promised requests, in promise order.
+    pub promises: Vec<PushPromiseSpec>,
+}
+
+/// One promised request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushPromiseSpec {
+    /// `:path` of the promised request.
+    pub path: String,
+    /// `:method`: `GET` or `HEAD` (RFC 9113 §8.4: safe and cacheable). Absent: `GET`.
+    #[serde(default = "default_get")]
+    pub method: String,
+    /// Fields added after the copied ones, in this order.
+    #[serde(default)]
+    pub headers: Vec<PushField>,
+}
+
+/// A field of a promised request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushField {
+    pub name: String,
+    pub value: String,
+}
+
+impl PushPolicy {
+    const MAX_RULES: usize = 256;
+    const MAX_PROMISES: usize = 64;
+    const MAX_FIELDS: usize = 64;
+
+    fn validate(&self) -> Result<(), String> {
+        let mut order = self.pseudo_order.clone();
+        order.sort();
+        if order != [":authority", ":method", ":path", ":scheme"] {
+            return Err(
+                "push.pseudo_order must be a permutation of :method, :scheme, :authority, :path"
+                    .into(),
+            );
+        }
+        if self.urgency > 7 {
+            return Err("push.urgency must be in 0..=7".into());
+        }
+        if self.rules.len() > Self::MAX_RULES {
+            return Err(format!("push.rules: at most {}", Self::MAX_RULES));
+        }
+        let lower_token = |n: &str| {
+            !n.is_empty()
+                && n.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.!#$%&'*+^`|~".contains(&b)
+                })
+        };
+        if self.copy_headers.len() > Self::MAX_FIELDS
+            || !self.copy_headers.iter().all(|n| lower_token(n))
+        {
+            return Err(format!(
+                "push.copy_headers: at most {} lowercase field names",
+                Self::MAX_FIELDS
+            ));
+        }
+        for (i, r) in self.rules.iter().enumerate() {
+            if r.path.is_empty() || r.promises.len() > Self::MAX_PROMISES {
+                return Err(format!(
+                    "push.rules[{i}]: a path and at most {} promises",
+                    Self::MAX_PROMISES
+                ));
+            }
+            for (j, p) in r.promises.iter().enumerate() {
+                if !p.path.starts_with('/') || p.path.bytes().any(|b| b <= b' ' || b == 0x7f) {
+                    return Err(format!(
+                        "push.rules[{i}].promises[{j}].path: an origin-form path"
+                    ));
+                }
+                if p.method != "GET" && p.method != "HEAD" {
+                    return Err(format!("push.rules[{i}].promises[{j}].method: GET or HEAD"));
+                }
+                if p.headers.len() > Self::MAX_FIELDS
+                    || !p.headers.iter().all(|f| {
+                        lower_token(&f.name)
+                            && !f.value.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
+                    })
+                {
+                    return Err(format!(
+                        "push.rules[{i}].promises[{j}].headers: at most {} lowercase fields",
+                        Self::MAX_FIELDS
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// CONNECT handling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConnectPolicy {
+    /// Check `:protocol` (RFC 8441 §4): allowed only on CONNECT, and only when the preface
+    /// advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`; otherwise
+    /// [`Violation::ProtocolNotEnabled`]. Off: `:protocol` is accepted anywhere.
+    pub check_protocol: bool,
+}
+
+/// How written frames are grouped into transport writes (each group is one `write_all`
+/// followed by a flush, which usually becomes its own TCP segment or TLS record).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlushPolicy {
+    /// Everything produced in one engine turn is written at once.
+    #[default]
+    Batch,
+    /// A write ends after each response HEADERS block (with its CONTINUATION frames).
+    AfterHeaders,
+    /// A write ends after each response frame (HEADERS block, DATA, RST_STREAM).
+    PerFrame,
+}
+
+/// Whether client priority signals order response writing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriorityMode {
+    /// Priority signals are recorded only; ready streams are served by stream identifier.
+    #[default]
+    Ignore,
+    /// RFC 7540 §5.3: a stream is served before the streams that depend on it; among
+    /// streams at the same depth, higher weight first, then stream identifier. Uses the
+    /// priority block of HEADERS and later PRIORITY frames.
+    Rfc7540,
+    /// RFC 9218: lower urgency first, then stream identifier. Uses the `priority` request
+    /// header and PRIORITY_UPDATE frames (type 0x10); urgency 3 when absent.
+    Rfc9218,
 }
 
 /// When the server connection preface is written.
@@ -160,6 +368,32 @@ pub struct DataPolicy {
     /// or wait for a window large enough for the whole frame (`false`).
     pub split_to_window: bool,
     pub scheduling: Scheduling,
+    /// Transport write boundaries. Absent: `batch`.
+    #[serde(default)]
+    pub flush: FlushPolicy,
+    /// Use of client priority signals for the order in `scheduling`. Absent: `ignore`.
+    #[serde(default)]
+    pub priority: PriorityMode,
+    /// How streams share the connection when `priority` is not `ignore`. Absent: `order`.
+    #[serde(default)]
+    pub priority_share: PriorityShare,
+}
+
+/// How priority signals divide the connection between ready streams.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriorityShare {
+    /// Priority only orders the streams of each turn; `scheduling` then applies.
+    #[default]
+    Order,
+    /// Priority divides the bytes written (`scheduling` is not used):
+    /// * `rfc7540`: a stream is served only when none of its ancestors with a response under
+    ///   way can progress; the streams served share the bytes in proportion to their weight
+    ///   (RFC 7540 §5.3.2). The exclusive flag is not applied to the tree.
+    /// * `rfc9218`: only the lowest urgency that can progress is served (RFC 9218 §4). Within
+    ///   it, the incremental streams (`i`) share the bytes equally, together with the
+    ///   lowest-numbered non-incremental stream, which is served alone before the next one.
+    Proportional,
 }
 
 /// When received DATA is credited back with WINDOW_UPDATE.
@@ -310,6 +544,23 @@ pub struct Limits {
     pub max_pending_control_frames: u32,
     /// Items kept in telemetry lists (violations, settings, priorities, unknown frames).
     pub max_telemetry_items: u32,
+    /// `Anomaly` events emitted per violation kind and connection; further occurrences are
+    /// counted and reported once, at the end, as `AnomaliesSuppressed` (reactions still
+    /// apply to every occurrence). Absent: 32.
+    #[serde(default = "default_anomaly_events")]
+    pub max_anomaly_events_per_kind: u32,
+    /// Response bytes a streaming handler may queue on one stream (through its
+    /// `ResponseWriter`) before its writes wait for the engine. Absent: 65536.
+    #[serde(default = "default_queued_response")]
+    pub max_queued_response_bytes: u32,
+}
+
+fn default_anomaly_events() -> u32 {
+    32
+}
+
+fn default_queued_response() -> u32 {
+    65_536
 }
 
 /// Timeouts. Each raises the matching [`Violation`].
@@ -326,6 +577,11 @@ pub struct Timeouts {
     pub write_ms: u64,
     /// Total connection lifetime.
     pub lifetime_ms: u64,
+    /// Time the client has to acknowledge the server's SETTINGS (RFC 9113 §6.5.3), from
+    /// the moment they are written; [`Violation::SettingsTimeout`] afterwards. Absent: no
+    /// limit.
+    #[serde(default)]
+    pub settings_ack_ms: Option<u64>,
 }
 
 /// HTTP/2 over cleartext TCP.
@@ -409,6 +665,9 @@ pub enum Violation {
     ConnectionSpecificHeader,
     ContentLengthMismatch,
     InvalidTrailers,
+    /// `:protocol` on a request that is not CONNECT, or without our
+    /// `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1` (checked when `connect.check_protocol`).
+    ProtocolNotEnabled,
     // Limits and abuse.
     ConcurrentStreamsExceeded,
     StreamsPerConnectionExceeded,
@@ -428,6 +687,8 @@ pub enum Violation {
     IdleTimeout,
     SendStall,
     LifetimeExceeded,
+    /// The client did not acknowledge our SETTINGS within `timeouts.settings_ack_ms`.
+    SettingsTimeout,
 }
 
 /// What RFC 9113 prescribes for a violation.
@@ -478,7 +739,9 @@ impl Violation {
             | InvalidHeaderValue
             | ConnectionSpecificHeader
             | ContentLengthMismatch
-            | InvalidTrailers => Stream(ErrorCode::PROTOCOL_ERROR),
+            | InvalidTrailers
+            | ProtocolNotEnabled => Stream(ErrorCode::PROTOCOL_ERROR),
+            SettingsTimeout => Connection(ErrorCode::SETTINGS_TIMEOUT),
             ZeroWindowIncrement => Either(ErrorCode::PROTOCOL_ERROR),
             WindowOverflow | FlowControlViolation => Either(ErrorCode::FLOW_CONTROL_ERROR),
             ConcurrentStreamsExceeded => Stream(ErrorCode::REFUSED_STREAM),
@@ -518,6 +781,7 @@ impl Violation {
                 | ConnectionSpecificHeader
                 | ContentLengthMismatch
                 | InvalidTrailers
+                | ProtocolNotEnabled
                 | HeaderListTooLarge
                 | RequestBodyTooLarge
         )
@@ -531,6 +795,8 @@ pub struct LocalSettings {
     pub header_table_size: u32,
     pub initial_window_size: u32,
     pub max_frame_size: u32,
+    /// `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1` is advertised (RFC 8441).
+    pub connect_protocol: bool,
 }
 
 impl H2Persona {
@@ -565,6 +831,14 @@ impl H2Persona {
             ("timeouts.send_stall_ms", self.timeouts.send_stall_ms),
             ("timeouts.write_ms", self.timeouts.write_ms),
             ("timeouts.lifetime_ms", self.timeouts.lifetime_ms),
+            (
+                "timeouts.settings_ack_ms",
+                self.timeouts.settings_ack_ms.unwrap_or(1),
+            ),
+            (
+                "limits.max_queued_response_bytes",
+                u64::from(l.max_queued_response_bytes),
+            ),
         ];
         for (name, v) in positive {
             if v == 0 {
@@ -584,6 +858,9 @@ impl H2Persona {
                 return Err(format!("limits.{name}.window_ms must be greater than zero"));
             }
         }
+        if let Some(p) = &self.push {
+            p.validate()?;
+        }
         let local = self.local_settings();
         if local.header_table_size > MAX_DECODER_TABLE_SIZE {
             return Err(format!(
@@ -599,9 +876,11 @@ impl H2Persona {
             header_table_size: 4096,
             initial_window_size: crate::frame::DEFAULT_INITIAL_WINDOW,
             max_frame_size: crate::frame::DEFAULT_MAX_FRAME_SIZE,
+            connect_protocol: false,
         };
         for e in &self.preface.settings {
             match e.id {
+                SettingId::ENABLE_CONNECT_PROTOCOL => s.connect_protocol = e.value == 1,
                 SettingId::HEADER_TABLE_SIZE => s.header_table_size = e.value,
                 SettingId::INITIAL_WINDOW_SIZE => {
                     s.initial_window_size = e.value.min(crate::frame::MAX_WINDOW);

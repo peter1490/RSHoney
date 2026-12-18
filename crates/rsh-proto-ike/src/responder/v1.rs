@@ -1,5 +1,6 @@
 //! IKEv1 responder: main mode up to the encrypted identity message, aggressive mode with
-//! pre-shared-key authentication, then the persona's refusal.
+//! pre-shared-key authentication, fragment reassembly, then the persona's refusal (or XAUTH
+//! and mode-config, see `xauth.rs`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,20 +9,21 @@ use rsh_base::{CapturedCredential, CapturedSecret};
 use zeroize::Zeroizing;
 
 use crate::codec::{
-    self, Anomaly, Body, Header, IdV1, IkeVersion, Notify, Payload, SaV1, flags, pt,
+    self, Anomaly, Body, FragmentV1, Header, IdV1, IkeVersion, Notify, Payload, SaV1, flags, pt,
 };
-use crate::crypto::{cipher, dh, ikev1};
+use crate::crypto::{cipher, dh, ikev1, sigauth};
 use crate::event::{CloseReason, DropReason, IdentitySource, ProtocolAnomaly};
 use crate::persona::{
-    MessageIdRule, NotifySpi, Reaction, ResponseKind, SelectionOrder, SpiChoice, V1NotifySpec,
-    V1Persona, is_v1_psk,
+    MainModePsk, MessageIdRule, NotifySpi, Reaction, ResponseKind, SelectionOrder, SignatureAnswer,
+    SpiChoice, V1Fragmentation, V1NotifySpec, V1Persona, is_v1_psk,
 };
 
 use super::build::{self, ElemCtx};
 use super::select::{self, V1Choice};
-use super::table::{Sa, SaKey, Stage, V1State};
+use super::table::{Sa, SaKey, Stage, V1Reassembly, V1State, XauthPhase};
+use super::xauth::EXCH_TRANSACTION;
 use super::{
-    Dest, Out, ReactExtras, Req, Responder, client_notifies, client_vids, has_certreq,
+    Dest, Out, ReactExtras, Req, Responder, client_notifies, client_vids, has_certreq, id_text,
     is_malformed, missing,
 };
 
@@ -67,6 +69,33 @@ fn find_data(payloads: &[Payload], ptype: u8) -> Option<Vec<u8>> {
             (Body::Hash { data } | Body::Sig { data }, true) => Some(data.clone()),
             _ => None,
         })
+}
+
+/// The fragment payload of a fragment message (also when it arrived with the encryption flag,
+/// which leaves the body undecoded).
+fn fragment_of(msg: &codec::Message, limits: &codec::CodecLimits) -> Option<FragmentV1> {
+    let find = |payloads: &[Payload]| {
+        payloads.iter().find_map(|p| match &p.body {
+            Body::FragV1(f) => Some(f.clone()),
+            _ => None,
+        })
+    };
+    if let Some(f) = find(&msg.payloads) {
+        return Some(f);
+    }
+    let enc = msg.encrypted_v1.as_ref()?;
+    let chain = codec::parse_chain(V1, msg.header.next_payload, enc, codec::HEADER_LEN, limits);
+    find(&chain.payloads)
+}
+
+/// Whether the initiator announced fragmentation support with one of the persona's vendor
+/// identifiers (prefix match).
+pub(crate) fn announced(cfg: &V1Fragmentation, client_vids: &[Vec<u8>]) -> bool {
+    client_vids.iter().any(|v| {
+        cfg.client_vendor_ids
+            .iter()
+            .any(|p| !p.0.is_empty() && v.starts_with(&p.0))
+    })
 }
 
 fn certs_of(payloads: &[Payload]) -> Vec<Vec<u8>> {
@@ -131,11 +160,212 @@ impl Responder {
             }
             return;
         };
-        if self.v1_continue(req, out, p1, &mut sa, anomalies) {
+        let keep = if h.next_payload == pt::V1_FRAG {
+            self.v1_fragment(req, out, p1, &mut sa)
+        } else {
+            self.v1_continue(req, out, p1, &mut sa, anomalies)
+        };
+        if keep {
             self.restore_sa(sa);
         } else {
             self.discard_sa(sa);
         }
+    }
+
+    /// Whether `req` may continue `sa` from where it came (floating the exchange to the
+    /// NAT-traversal port when allowed); otherwise answers it as an unknown exchange.
+    fn v1_peer_ok(&mut self, req: &Req<'_>, out: &mut Out, sa: &mut Sa) -> bool {
+        if req.peer == sa.peer && req.local == sa.local {
+            return true;
+        }
+        let persona = Arc::clone(&self.persona);
+        let natt = sa.v1.as_ref().is_some_and(|s| s.natt_variant.is_some());
+        if persona.nat_traversal.port_float && natt && req.peer.ip() == sa.peer.ip() {
+            self.sas.repoint(&sa.key, sa.peer, req.peer);
+            sa.peer = req.peer;
+            sa.local = req.local;
+            sa.nat_t_port = req.nat_t_port;
+            return true;
+        }
+        self.protocol_anomaly(req, V1, ProtocolAnomaly::UnknownSa);
+        self.react(
+            req,
+            out,
+            &persona.reactions.v1.invalid_cookie,
+            "invalid_cookie",
+            ReactExtras::default(),
+        );
+        false
+    }
+
+    /// A fragment of a message of an exchange: stored until the message is complete, which is
+    /// then handled as if it had arrived whole.
+    fn v1_fragment(&mut self, req: &Req<'_>, out: &mut Out, p1: &V1Persona, sa: &mut Sa) -> bool {
+        if !self.v1_peer_ok(req, out, sa) {
+            return true;
+        }
+        let max_bytes = self.config.limits.max_reassembly_bytes;
+        let frag = fragment_of(req.msg, &self.config.limits.codec);
+        let reject = |s: &mut Self, out: &mut Out| {
+            s.counters.drop(DropReason::Fragment);
+            s.protocol_anomaly(req, V1, ProtocolAnomaly::BadFragment);
+            out.outcome = "dropped:fragment".into();
+        };
+        let (Some(cfg), Some(frag), Some(st)) = (p1.fragmentation.as_ref(), frag, sa.v1.as_mut())
+        else {
+            reject(self, out);
+            return true;
+        };
+        let allowed = cfg.client_vendor_ids.is_empty() || announced(cfg, &st.client_vids);
+        if !allowed || frag.number == 0 || frag.number > cfg.max_fragments {
+            reject(self, out);
+            return true;
+        }
+        if st.frags.as_ref().is_some_and(|r| r.id != frag.id) {
+            st.frags = None;
+        }
+        let r = st.frags.get_or_insert_with(|| V1Reassembly {
+            id: frag.id,
+            parts: std::collections::BTreeMap::new(),
+            last: None,
+            bytes: 0,
+        });
+        if r.parts.contains_key(&frag.number) {
+            out.outcome = "fragment_duplicate".into();
+            return true;
+        }
+        let bytes = r.bytes.saturating_add(frag.data.len());
+        let beyond_last = r.last.is_some_and(|l| frag.number > l)
+            || (frag.is_last() && r.parts.keys().any(|n| *n > frag.number));
+        if bytes > max_bytes || beyond_last || (frag.is_last() && r.last.is_some()) {
+            st.frags = None;
+            reject(self, out);
+            return true;
+        }
+        r.bytes = bytes;
+        if frag.is_last() {
+            r.last = Some(frag.number);
+        }
+        r.parts.insert(frag.number, frag.data);
+        let complete = r.last.is_some_and(|l| r.parts.len() == usize::from(l));
+        if !complete {
+            sa.expires = req.now.saturating_add(self.lifetime());
+            out.outcome = "fragment_stored".into();
+            return true;
+        }
+        let whole: Vec<u8> = st
+            .frags
+            .take()
+            .map(|r| r.parts.into_values().flatten().collect())
+            .unwrap_or_default();
+        let parsed = match codec::parse(&whole, &self.config.limits.codec) {
+            Ok(p) => p,
+            Err(a) => {
+                let conn = self.sa_conn(sa);
+                self.anomaly(&conn, Some(V1), crate::event::AnomalyDetail::Codec(a));
+                reject(self, out);
+                return true;
+            }
+        };
+        let h = &parsed.message.header;
+        if h.next_payload == pt::V1_FRAG
+            || h.initiator_spi != sa.key.i_spi
+            || h.responder_spi != sa.key.r_spi
+        {
+            reject(self, out);
+            return true;
+        }
+        let conn = self.sa_conn(sa);
+        for a in &parsed.anomalies {
+            self.anomaly(
+                &conn,
+                Some(V1),
+                crate::event::AnomalyDetail::Codec(a.clone()),
+            );
+        }
+        let inner = Req {
+            now: req.now,
+            peer: req.peer,
+            local: req.local,
+            nat_t_port: req.nat_t_port,
+            wire: &whole,
+            ike: &whole,
+            msg: &parsed.message,
+        };
+        self.v1_continue(&inner, out, p1, sa, &parsed.anomalies)
+    }
+
+    /// Sends a response of the exchange, as fragments when [`Responder::v1_fragments`] says so.
+    fn v1_send(
+        &mut self,
+        req: &Req<'_>,
+        out: &mut Out,
+        sa: &mut Sa,
+        bytes: Vec<u8>,
+        kind: ResponseKind,
+    ) -> Option<(Vec<Vec<u8>>, Duration)> {
+        let parts = match sa.v1.as_deref_mut() {
+            Some(st) => self.v1_fragments(st, bytes),
+            None => vec![bytes],
+        };
+        self.send_all_to(&Dest::from_req(req), out, &mut sa.amp, parts, kind)
+    }
+
+    /// The datagrams of a response: the message itself, or its fragments when the
+    /// persona fragments responses this long and the initiator announced support.
+    pub(crate) fn v1_fragments(&self, st: &mut V1State, message: Vec<u8>) -> Vec<Vec<u8>> {
+        let Some(cfg) = self
+            .persona
+            .ikev1
+            .as_ref()
+            .and_then(|p| p.fragmentation.as_ref())
+        else {
+            return vec![message];
+        };
+        let Some(limit) = cfg.fragment_responses_over else {
+            return vec![message];
+        };
+        let Some(header) = Header::parse(&message) else {
+            return vec![message];
+        };
+        let chunk = limit.saturating_sub(codec::HEADER_LEN.saturating_add(8));
+        let count = message.len().div_ceil(chunk.max(1));
+        if message.len() <= limit
+            || !announced(cfg, &st.client_vids)
+            || chunk == 0
+            || count > usize::from(u8::MAX)
+        {
+            return vec![message];
+        }
+        let id = st
+            .next_frag_id
+            .unwrap_or_else(|| u16::from_be_bytes(rsh_base::random_array::<2>(self.env.as_ref())));
+        if cfg.first_fragment_id.is_some() {
+            st.next_frag_id = Some(id.wrapping_add(1));
+        }
+        let mut out = Vec::with_capacity(count);
+        for (i, part) in message.chunks(chunk).enumerate() {
+            let number = u8::try_from(i.saturating_add(1)).unwrap_or(u8::MAX);
+            let last = i.saturating_add(1) == count;
+            let hdr = Header {
+                next_payload: pt::V1_FRAG,
+                flags: header.flags & !flags::V1_ENCRYPTION,
+                length: 0,
+                ..header.clone()
+            };
+            let frag = FragmentV1 {
+                id,
+                number,
+                flags: if last { FragmentV1::LAST } else { 0 },
+                data: part.to_vec(),
+            };
+            let p = Payload::new(pt::V1_FRAG, cfg.payload_header_byte, Body::FragV1(frag));
+            match build::plain(hdr, vec![p]) {
+                Some(b) => out.push(b),
+                None => return vec![message],
+            }
+        }
+        out
     }
 
     fn select_natt(&self, vids: &[Vec<u8>]) -> Option<usize> {
@@ -317,10 +547,14 @@ impl Responder {
             psk: None,
             keys: None,
             last_block: Vec::new(),
+            client_vids: vids.to_vec(),
+            frags: None,
+            next_frag_id: p1.fragmentation.as_ref().and_then(|f| f.first_fragment_id),
+            xauth: None,
         }));
-        if let Some((wire, delay)) = self.send(req, out, &mut sa.amp, bytes, ResponseKind::V1MainSa)
+        if let Some((wires, delay)) = self.v1_send(req, out, &mut sa, bytes, ResponseKind::V1MainSa)
         {
-            sa.last_response = Some(wire);
+            sa.set_last_responses(wires);
             self.arm_retransmit(&mut sa, req.now.saturating_add(delay));
         }
         out.outcome = "main_sa_sent".into();
@@ -520,11 +754,15 @@ impl Responder {
             psk: Some(psk),
             keys,
             last_block: iv,
+            client_vids: vids.to_vec(),
+            frags: None,
+            next_frag_id: p1.fragmentation.as_ref().and_then(|f| f.first_fragment_id),
+            xauth: None,
         }));
         if let Some((wire, delay)) =
-            self.send(req, out, &mut sa.amp, bytes, ResponseKind::V1Aggressive)
+            self.v1_send(req, out, &mut sa, bytes, ResponseKind::V1Aggressive)
         {
-            sa.last_response = Some(wire);
+            sa.set_last_responses(wire);
             self.arm_retransmit(&mut sa, req.now.saturating_add(delay));
         }
         out.outcome = if random_key {
@@ -545,24 +783,8 @@ impl Responder {
     ) -> bool {
         let persona = Arc::clone(&self.persona);
         let rx = &persona.reactions.v1;
-        if req.peer != sa.peer || req.local != sa.local {
-            let natt = sa.v1.as_ref().is_some_and(|s| s.natt_variant.is_some());
-            if persona.nat_traversal.port_float && natt && req.peer.ip() == sa.peer.ip() {
-                self.sas.repoint(&sa.key, sa.peer, req.peer);
-                sa.peer = req.peer;
-                sa.local = req.local;
-                sa.nat_t_port = req.nat_t_port;
-            } else {
-                self.protocol_anomaly(req, V1, ProtocolAnomaly::UnknownSa);
-                self.react(
-                    req,
-                    out,
-                    &rx.invalid_cookie,
-                    "invalid_cookie",
-                    ReactExtras::default(),
-                );
-                return true;
-            }
+        if !self.v1_peer_ok(req, out, sa) {
+            return true;
         }
         if sa.last_request == req.ike {
             self.duplicate(req, out, sa);
@@ -586,6 +808,14 @@ impl Responder {
             (Stage::V1Aggressive, EXCH_AGGRESSIVE) => {
                 self.refresh(sa, req);
                 self.v1_aggressive_final(req, out, sa)
+            }
+            (Stage::V1Xauth, EXCH_TRANSACTION) => {
+                self.refresh(sa, req);
+                self.v1_transaction(req, out, sa)
+            }
+            (Stage::V1Xauth, _) => {
+                self.refresh(sa, req);
+                self.v1_xauth_other(req, out, sa)
             }
             (Stage::V1AwaitAuth, _) => {
                 self.counters.drop(DropReason::OutOfSequence);
@@ -715,9 +945,8 @@ impl Responder {
         }
         self.disarm_retransmit(sa);
         sa.stage = Stage::V1MainKe;
-        if let Some((wire, delay)) = self.send(req, out, &mut sa.amp, bytes, ResponseKind::V1MainKe)
-        {
-            sa.last_response = Some(wire);
+        if let Some((wires, delay)) = self.v1_send(req, out, sa, bytes, ResponseKind::V1MainKe) {
+            sa.set_last_responses(wires);
             self.arm_retransmit(sa, req.now.saturating_add(delay));
         }
         out.outcome = "main_ke_sent".into();
@@ -754,53 +983,121 @@ impl Responder {
     fn v1_main_auth(&mut self, req: &Req<'_>, out: &mut Out, sa: &mut Sa) -> bool {
         let persona = Arc::clone(&self.persona);
         let rx = &persona.reactions.v1;
-        let Some(st) = sa.v1.take() else {
+        let Some(mut st) = sa.v1.take() else {
             return false;
         };
         let suite = st.suite;
         let h = &req.msg.header;
-        let skeyid: Option<Zeroizing<Vec<u8>>> = if is_v1_psk(suite.auth_method) {
-            st.psk
-                .as_ref()
-                .map(|k| ikev1::skeyid_psk(suite.hash, k, &st.ni_b, &st.nr_b))
+        let valid_chain = |p: &[Payload]| {
+            p.first().is_some_and(|f| f.payload_type == pt::V1_ID)
+                && p.iter()
+                    .any(|x| matches!(x.payload_type, pt::V1_HASH | pt::V1_SIG))
+        };
+        // Each attempt: the identity its key belongs to (if restricted), the key, SKEYID.
+        type Attempt = (
+            Option<String>,
+            Option<Zeroizing<Vec<u8>>>,
+            Zeroizing<Vec<u8>>,
+        );
+        let attempts: Vec<Attempt> = if is_v1_psk(suite.auth_method) {
+            self.main_mode_keys(&st)
+                .into_iter()
+                .map(|(owner, k)| {
+                    let skeyid = ikev1::skeyid_psk(suite.hash, &k, &st.ni_b, &st.nr_b);
+                    (owner, Some(k), skeyid)
+                })
+                .collect()
         } else {
             st.shared
                 .as_ref()
                 .map(|g| ikev1::skeyid_sig(suite.hash, &st.ni_b, &st.nr_b, g))
+                .map(|s| vec![(None, None, s)])
+                .unwrap_or_default()
         };
-        let keys = match (&skeyid, &st.shared) {
-            (Some(s), Some(g)) => {
-                ikev1::derive(suite.hash, s, g, &phase1_of(sa, &st), suite.encr).ok()
-            }
-            _ => None,
-        };
-        let mut st = st;
-        let payloads: Option<Vec<Payload>> = match (&req.msg.encrypted_v1, &keys) {
-            (Some(ct), Some(k)) => {
-                if !self.expensive_ok(req.now) {
-                    sa.v1 = Some(st);
-                    self.react(req, out, &rx.overload, "overload", ReactExtras::default());
-                    return true;
-                }
-                match self.v1_decrypt(req, &st, &k.enc_key, &k.iv, ct) {
-                    Some((p, last)) => {
-                        st.last_block = last;
-                        Some(p)
+        let no_attempt = attempts.is_empty();
+        type Chosen = (
+            Option<Zeroizing<Vec<u8>>>,
+            Option<Zeroizing<Vec<u8>>>,
+            Option<ikev1::V1Keys>,
+            Vec<Payload>,
+        );
+        let mut chosen: Option<Chosen> = None;
+        let mut fallback: Option<(Option<Zeroizing<Vec<u8>>>, Option<ikev1::V1Keys>)> = None;
+        for (i, (owner, psk, skeyid)) in attempts.into_iter().enumerate() {
+            let keys = st.shared.as_ref().and_then(|g| {
+                ikev1::derive(suite.hash, &skeyid, g, &phase1_of(sa, &st), suite.encr).ok()
+            });
+            let attempt: Option<(Vec<Payload>, Option<Vec<u8>>)> =
+                match (&req.msg.encrypted_v1, &keys) {
+                    (Some(ct), Some(k)) => {
+                        if !self.expensive_ok(req.now) {
+                            if i == 0 {
+                                sa.v1 = Some(st);
+                                self.react(
+                                    req,
+                                    out,
+                                    &rx.overload,
+                                    "overload",
+                                    ReactExtras::default(),
+                                );
+                                return true;
+                            }
+                            break;
+                        }
+                        self.v1_decrypt(req, &st, &k.enc_key, &k.iv, ct)
+                            .map(|(p, last)| (p, Some(last)))
                     }
-                    None => None,
+                    (Some(_), None) => None,
+                    (None, _) => Some((req.msg.payloads.clone(), None)),
+                };
+            let fits = attempt.as_ref().is_some_and(|(p, _)| {
+                valid_chain(p)
+                    && owner.as_ref().is_none_or(|o| {
+                        id_of(p).is_some_and(|(id, _)| id_text(id.id_type, &id.data) == *o)
+                    })
+            });
+            match attempt {
+                Some((p, last)) if fits => {
+                    if let Some(l) = last {
+                        st.last_block = l;
+                    }
+                    chosen = Some((psk, Some(skeyid), keys, p));
+                    break;
+                }
+                _ => {
+                    if fallback.is_none() {
+                        fallback = Some((psk, keys));
+                    }
                 }
             }
-            (Some(_), None) => None,
-            (None, _) => Some(req.msg.payloads.clone()),
+        }
+        if chosen.is_none()
+            && no_attempt
+            && req.msg.encrypted_v1.is_none()
+            && valid_chain(&req.msg.payloads)
+        {
+            chosen = Some((None, None, None, req.msg.payloads.clone()));
+        }
+        let skeyid = match chosen {
+            Some((psk, skeyid, keys, p)) => {
+                if psk.is_some() {
+                    st.psk = psk;
+                }
+                st.keys = keys;
+                Ok((skeyid, p))
+            }
+            None => {
+                if let Some((psk, keys)) = fallback {
+                    if psk.is_some() {
+                        st.psk = psk;
+                    }
+                    st.keys = keys;
+                }
+                Err(())
+            }
         };
-        st.keys = keys;
-        let valid = payloads.filter(|p| {
-            p.first().is_some_and(|f| f.payload_type == pt::V1_ID)
-                && p.iter()
-                    .any(|x| matches!(x.payload_type, pt::V1_HASH | pt::V1_SIG))
-        });
         let conn = self.sa_conn(sa);
-        let Some(payloads) = valid else {
+        let Ok((skeyid, payloads)) = skeyid else {
             // Wrong key or garbage: keep what an offline audit would need.
             let credential = CapturedCredential {
                 mechanism: "ike-main-mode".into(),
@@ -844,6 +1141,7 @@ impl Responder {
         };
         let identity = self.emit_identity(&conn, IdentitySource::V1Main, idii.id_type, &idii.data);
         let certs = certs_of(&payloads);
+        let mut direct: Option<bool> = None;
         let expected = skeyid
             .as_ref()
             .map(|s| ikev1::hash_i(suite.hash, s, &phase1_of(sa, &st), &idii_b));
@@ -877,6 +1175,30 @@ impl Responder {
             c
         } else {
             let sig = find_data(&payloads, pt::V1_SIG).unwrap_or_default();
+            let cfg = persona
+                .ikev1
+                .as_ref()
+                .and_then(|p1| p1.main_mode_signature.as_ref());
+            let check = match (cfg, expected.as_ref()) {
+                (Some(cfg), Some(hash_i)) if self.expensive_ok(req.now) => Some(sigauth::check(
+                    sigauth::Proto::V1,
+                    suite.auth_method,
+                    &sig,
+                    hash_i,
+                    &certs,
+                    cfg,
+                    rsh_base::unix_seconds(self.env.as_ref()),
+                )),
+                _ => None,
+            };
+            let matches = check.as_ref().and_then(|c| sigauth::matches(c.verdict));
+            if let (Some(cfg), Some(c)) = (cfg, check.as_ref()) {
+                direct = match sigauth::answer(cfg, c.verdict) {
+                    SignatureAnswer::Policy => None,
+                    SignatureAnswer::Reject => Some(false),
+                    SignatureAnswer::Accept => Some(true),
+                };
+            }
             let c = CapturedCredential {
                 mechanism: "ike-main-signature".into(),
                 username: Some(identity.clone()),
@@ -889,7 +1211,7 @@ impl Responder {
                     crackable: None,
                 },
             };
-            self.emit_credential(&conn, &c, None, certs);
+            self.emit_credential_checked(&conn, &c, matches, certs, check);
             c
         };
         st.idii_b = Some(idii_b);
@@ -897,6 +1219,14 @@ impl Responder {
         sa.v1 = Some(st);
         self.disarm_retransmit(sa);
         sa.stage = Stage::V1AwaitAuth;
+        if let Some(accepted) = direct {
+            // The persona answers the verdict itself: no question to the farm.
+            let keep = self.v1_finish(req.now, sa, accepted, out);
+            if !keep {
+                self.close(sa, CloseReason::Finished);
+            }
+            return keep;
+        }
         self.authorize(out, sa, credential);
         out.outcome = "main_identity_captured".into();
         true
@@ -1030,8 +1360,63 @@ impl Responder {
         true
     }
 
-    /// Sends the persona's final IKEv1 answer and leaves the exchange to be discarded.
-    pub(crate) fn v1_finish(&mut self, now: Duration, sa: &mut Sa, accepted: bool, out: &mut Out) {
+    /// Candidate main-mode keys, per [`MainModePsk`]: the key chosen by address (if any),
+    /// then with `by_identity` the default key and the per-identity keys, each with the
+    /// identity it is restricted to.
+    fn main_mode_keys(&self, st: &V1State) -> Vec<(Option<String>, Zeroizing<Vec<u8>>)> {
+        let mut out: Vec<(Option<String>, Zeroizing<Vec<u8>>)> = Vec::new();
+        if let Some(k) = st.psk.clone() {
+            out.push((None, k));
+        }
+        let Some(p1) = self.persona.ikev1.as_ref() else {
+            return out;
+        };
+        if let MainModePsk::ByIdentity { max_keys } = p1.main_mode_psk {
+            // A key already tried without restriction need not be tried again.
+            let tried = |out: &[(Option<String>, Zeroizing<Vec<u8>>)], k: &[u8]| {
+                out.iter().any(|(o, x)| o.is_none() && x.as_slice() == k)
+            };
+            if let Some(d) = &p1.psk.default {
+                let k = Zeroizing::new(d.bytes());
+                if !tried(&out, &k) {
+                    out.push((None, k));
+                }
+            }
+            for e in &p1.psk.per_identity {
+                let k = Zeroizing::new(e.psk.bytes());
+                if !tried(&out, &k) {
+                    out.push((Some(e.identity.clone()), k));
+                }
+            }
+            out.truncate(max_keys);
+        }
+        out
+    }
+
+    /// Answers the farm's verdict: the persona's final IKEv1 answer (the exchange is then
+    /// discarded), or XAUTH when it follows. Returns whether the exchange stays.
+    pub(crate) fn v1_finish(
+        &mut self,
+        now: Duration,
+        sa: &mut Sa,
+        accepted: bool,
+        out: &mut Out,
+    ) -> bool {
+        if let Some(phase) = sa
+            .v1
+            .as_ref()
+            .and_then(|st| st.xauth.as_ref())
+            .map(|x| x.phase)
+        {
+            if phase == XauthPhase::AwaitDecision {
+                return self.v1_xauth_decided(now, sa, accepted, out);
+            }
+            out.outcome = "xauth:stale_decision".into();
+            return true;
+        }
+        if accepted && self.v1_xauth_applies(sa) {
+            return self.v1_xauth_start(now, sa, out);
+        }
         let persona = Arc::clone(&self.persona);
         let rx = &persona.reactions.v1;
         let (reaction, label) = if accepted {
@@ -1057,10 +1442,11 @@ impl Responder {
             i_spi: sa.key.i_spi,
         };
         self.v1_keyed_reaction(&dest, sa, reaction, label, out, &header);
+        false
     }
 
     /// A reaction inside an exchange that may have keys.
-    fn v1_keyed_reaction(
+    pub(crate) fn v1_keyed_reaction(
         &mut self,
         dest: &Dest,
         sa: &mut Sa,
@@ -1166,7 +1552,7 @@ impl Responder {
 }
 
 /// The phase-1 values of an exchange in progress.
-fn phase1_of<'a>(sa: &'a Sa, st: &'a V1State) -> ikev1::Phase1<'a> {
+pub(crate) fn phase1_of<'a>(sa: &'a Sa, st: &'a V1State) -> ikev1::Phase1<'a> {
     ikev1::Phase1 {
         g_xi: &st.g_xi,
         g_xr: &st.g_xr,

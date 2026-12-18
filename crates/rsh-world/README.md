@@ -73,7 +73,8 @@ country's first language), `people`, `sites`, `reference_time` (the world's "now
 10/8, 172.16/12 or 192.168/16), `external_domains`, `products` (`product`, `role`, `count`,
 `exposed`, `site`), `public_ca`, `naming` (override the naming pack to mirror an internal
 convention), `content` (mailboxes 24, threads per mailbox 6, files per share 60, home
-directories 12, CMS posts 18, log tail days 3, workstations, directory) and `limits`
+directories 12, CMS posts 18, log tail days 3, workstations, directory, background hosts 6,
+turnover 120 ‰ a year), `ipv6` (absent: IPv4 only; see below) and `limits`
 (people 20 000, hosts 40 000, sites 32, messages 50 000, files 100 000, log entries 200 000,
 certificates 20 000, policies 2 000; every limit is capped at 1 000 000). `spec.validate()`
 rejects anything outside these bounds before generation starts.
@@ -85,17 +86,38 @@ checker's `NonFictionalDomain` rule reports any domain in the world that is neit
 Internal domains are `<label>.<public domain>`; documentation ranges (RFC 5737) are accepted
 for public addresses with a warning.
 
+**IPv6** (`ipv6: { prefix, public_prefix, servers, workstations }`). Dual-stack worlds get
+one /64 per subnet: sixteen per site carved in plan order from `prefix` (a unique-local
+`fc00::/7` /48; a random RFC 4193 /48 when absent), and the public subnets' /64s from
+`public_prefix` (operator-supplied; a /48 of the documentation prefix `2001:db8::/32` when
+absent, which the checker flags like the IPv4 documentation ranges). Interface identifiers
+follow `servers` and `workstations`: `v4_suffix` (`10.1.10.25` gives `::25`, the static
+habit; the default for servers), `eui64` (from the MAC) or `random` (privacy addresses; the
+default for workstations). Every interface gets `ip6`, exposed hosts `public_ip6`, device
+interfaces and personas list both families. IPv6 is drawn from its own RNG stream after the
+IPv4 plan, so turning it on changes nothing else.
+
+**Background hosts.** Besides the decoys, `content.background_hosts` non-decoy servers (jump
+hosts first, then a deterministic sample; never workstations, network devices or printers)
+get shell histories, process lists, home-directory files and logs, so a pivot from a decoy
+lands on lived-in hosts.
+
 ### Catalogue (`Catalog`, YAML)
 
 Everything an attacker could fingerprint about a product comes from the catalogue the caller
 supplies, never from the crate: product kind and family, editions, releases and patch
 releases with dates, interface names, local admin account, services and ports, serial format,
 certificate practice per role (issuer, key size, validity, renewal lead, SAN habits), shell
-history and process templates, log descriptors, CMS material (plugins, versions), plus
-`role_defaults` and `default_mac_ouis`. `Catalog::validate` bounds every list and string.
+history and process templates, home-directory file templates (`shell.files`: `path`,
+`mode`, `text`, `permille`, `people_only`, `requires`; `{token.ssh_key}` in `text` plants an
+SSH private key slot whose context names the host the key opens), log descriptors, CMS
+material (plugins, versions), plus `role_defaults` and `default_mac_ouis`. `Catalog::validate`
+bounds every list and string (file paths relative, without `..`, octal modes).
 `tests/fixtures/illustrative-catalog.yaml` is a **fictional, unverified** catalogue used only
 by the tests (products named corvid-server, larkspur-linux, palisade-fw, tern-desktop,
-quill-cms).
+quill-cms, kestrel-netos for switches and routers, wren-wlc and wren-ap for wireless,
+plover-print for printers). Host roles include `wireless_controller`, `access_point` and
+`printer` besides the servers, firewalls, VPN gateways, routers, switches and workstations.
 
 ### Data packs (`data/`, YAML, embedded; operator-replaceable)
 
@@ -121,10 +143,22 @@ last boot inside the maintenance window, certificate chains renewed before expir
 practice's lead time, mail and documents in working hours in the organisation's time zone
 (holidays and weekends excluded), logs ending 1–20 minutes before `reference_time`.
 
-`refresh` advances `reference_time` (at most 400 days) by **appending**: new threads and
-messages, new log segments, renewed certificates as new entities with a `predecessor`. Nothing
-already seen changes; `verify_refresh` proves it with a diff that may only contain additions
-(and the `meta` record).
+`refresh` advances `reference_time` (at most 400 days). It adds new threads and messages, new
+log segments, renewed certificates (new entities with a `predecessor`), documents on the
+department shares at each share's historical rate, and new hires (turnover from
+`content.turnover_permille_per_year`, names unique per site so no directory name changes,
+accounts created inside the window, a workstation each, department, site, staff and VPN group
+memberships). It also moves time forward on existing entities, after the previous reference
+time only: departures (ordinary staff without administrative duty; account disabled, removed
+from groups), logons and password rotations at expiry, patches (the newest patch of the
+release line once the role's lag has passed, in a maintenance window) and reboots (with the
+rebooted hosts' process lists rebuilt), and the directory entries that mirror all of this.
+`verify_refresh` accepts only additions, the `meta` record and the fields in
+`REFRESH_MUTABLE_FIELDS` (people: `left`, `disabled`, `last_logon`, `password_last_set`;
+hosts: `patch`, `last_boot`; groups: `members`; file trees: `entries`; shells: `processes`;
+directory: `attributes`), and checks that those only move forward: a departure is never
+undone or backdated, a boot or logon never goes back, a share only gains entries (folders may
+only see their modification time advance), processes change only on a reboot.
 
 ## Honeytokens
 
@@ -180,12 +214,19 @@ holidays are not modelled.
 
 ## Known gaps
 
-- IPv4 only. No switches, routers, wireless or printers in the illustrative catalogue.
-- `ssh_key` slots exist but no generator plants one yet.
-- Shell histories, process lists and logs are generated for decoy hosts only (or one jump
-  host when there is no decoy).
-- `refresh` appends mail, logs and certificate renewals; it does not patch or reboot hosts,
-  hire or remove people, or add documents.
+- Behaviour added in this round (IPv6, background hosts, shell files with `ssh_key` slots,
+  wireless and printer roles, refresh evolution) compiles but has not been run: the golden
+  hash in `tests/fixtures/golden-world.sha256` must be regenerated
+  (`RSH_UPDATE_GOLDEN=1 cargo test --test determinism`) and the suite run.
+- No DNS zone content (`AAAA` records): IPv6 addresses live on interfaces only. Device
+  configurations carry `ip6` per interface but no IPv6 policies or address objects.
+- Routers, switches, wireless and printers get addresses, names, patches and directory
+  entries, but no device configuration, shell or log material (only firewalls and VPN
+  gateways have configurations).
+- Refresh: departures leave mailboxes, home directories and workstations in place (as many
+  organisations do) and never touch IT staff, heads or service-account owners; hires get no
+  mailbox, home directory or mail history; a release line never moves to a new major version;
+  home directories and the IT notes do not grow.
 - Personas reference content by `world:` roots; the integration layer maps them to virtual
   filesystems, mail stores and directories.
 - Directory attributes use neutral keys; mapping to a product schema belongs in the catalogue

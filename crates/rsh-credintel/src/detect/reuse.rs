@@ -39,18 +39,20 @@ impl Default for ReuseConfig {
     }
 }
 
-#[derive(Debug)]
-struct PairInfo {
-    first: u64,
-    last: u64,
-    attempts: u64,
-    decoys: Vec<String>,
-    products: Vec<String>,
-    sources: Vec<IpAddr>,
-    username: String,
-    secret_hash: KeyedHash,
-    fired_decoys: bool,
-    fired_products: bool,
+#[derive(Debug, Clone)]
+pub(crate) struct PairInfo {
+    pub first: u64,
+    pub last: u64,
+    pub attempts: u64,
+    pub decoys: Vec<String>,
+    pub products: Vec<String>,
+    pub sources: Vec<IpAddr>,
+    pub username: String,
+    pub secret_hash: KeyedHash,
+    pub fired_decoys: bool,
+    pub fired_products: bool,
+    /// Pair key and secret hash under the next pepper (dual-hash period).
+    pub next: Option<(K, KeyedHash)>,
 }
 
 /// What a reuse finding reports.
@@ -75,6 +77,8 @@ pub(crate) struct ReuseInput<'a> {
     pub source: IpAddr,
     pub username: &'a str,
     pub secret_hash: &'a KeyedHash,
+    /// Pair key and secret hash under the next pepper (dual-hash period).
+    pub next: Option<(K, &'a KeyedHash)>,
 }
 
 #[derive(Debug, Default)]
@@ -92,6 +96,64 @@ fn add_bounded<T: PartialEq>(v: &mut Vec<T>, x: T, cap: usize) {
 impl ReuseTracker {
     pub fn len(&self) -> usize {
         self.pairs.len()
+    }
+
+    /// Pairs in first-seen order (oldest first), for snapshots.
+    pub fn pairs_in_order(&self) -> Vec<(K, &PairInfo)> {
+        let mut seen = std::collections::HashSet::new();
+        self.order
+            .iter()
+            .filter(|k| seen.insert(**k))
+            .filter_map(|k| self.pairs.get(k).map(|p| (*k, p)))
+            .collect()
+    }
+
+    /// Rebuilds the tracker from pairs in first-seen order, keeping the newest
+    /// `cfg.max_pairs` and capping each pair's value lists. Returns how many were dropped.
+    pub fn restore(&mut self, cfg: &ReuseConfig, pairs: Vec<(K, PairInfo)>) -> usize {
+        self.pairs.clear();
+        self.order.clear();
+        let total = pairs.len();
+        let keep = cfg.max_pairs;
+        let skip = total.saturating_sub(keep);
+        let cap = cfg.max_values_per_pair.max(2);
+        for (k, mut p) in pairs.into_iter().skip(skip) {
+            p.decoys.truncate(cap);
+            p.products.truncate(cap);
+            p.sources.truncate(cap);
+            if self.pairs.insert(k, p).is_none() {
+                self.order.push_back(k);
+            }
+        }
+        total.saturating_sub(self.pairs.len())
+    }
+
+    /// Switches every pair to its next-pepper key and secret hash; pairs without one are
+    /// dropped. Returns how many were dropped.
+    pub fn rekey(&mut self) -> usize {
+        let order: Vec<K> = self.order.drain(..).collect();
+        let mut old = std::mem::take(&mut self.pairs);
+        let total = old.len();
+        for k in order {
+            let Some(mut p) = old.remove(&k) else {
+                continue;
+            };
+            let Some((nk, nh)) = p.next.take() else {
+                continue;
+            };
+            p.secret_hash = nh;
+            if self.pairs.insert(nk, p).is_none() {
+                self.order.push_back(nk);
+            }
+        }
+        total.saturating_sub(self.pairs.len())
+    }
+
+    /// Forgets the next-pepper keys.
+    pub fn strip_next(&mut self) {
+        for p in self.pairs.values_mut() {
+            p.next = None;
+        }
     }
 
     pub fn observe(&mut self, cfg: &ReuseConfig, i: ReuseInput<'_>) -> Option<ReuseHit> {
@@ -135,10 +197,14 @@ impl ReuseTracker {
                     secret_hash: i.secret_hash.clone(),
                     fired_decoys: false,
                     fired_products: false,
+                    next: None,
                 },
             );
         }
         let p = self.pairs.get_mut(&i.pair)?;
+        if let Some((nk, nh)) = i.next {
+            p.next = Some((nk, nh.clone()));
+        }
         let cap = cfg.max_values_per_pair.max(2);
         p.last = p.last.max(i.t);
         p.attempts = p.attempts.saturating_add(1);

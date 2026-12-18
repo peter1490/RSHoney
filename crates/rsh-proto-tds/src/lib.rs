@@ -42,12 +42,14 @@ use std::sync::Arc;
 use rsh_base::{ConnInfo, Env, Io, TlsSummary};
 use serde::{Deserialize, Serialize};
 
+pub use codec::bulk::{BulkColumn, BulkLoad};
 pub use events::{
     AnomalyKind, AnswerInfo, CallSummary, EndReason, FailureReason, MissRequest, ParamSummary,
     ResponseSource, TdsEvent, TdsEventKind, TlsOutcome,
 };
 pub use handler::{
-    EventLog, LoginTracker, MemoryLoginTracker, NullObserver, TdsHandler, TdsObserver, TdsServices,
+    BatchRelay, EventLog, LoginTracker, MemoryLoginTracker, NullObserver, RelayAnswer,
+    RelayRequest, TdsHandler, TdsObserver, TdsServices,
 };
 pub use persona::*;
 pub use responder::{

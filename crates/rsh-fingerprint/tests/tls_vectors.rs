@@ -1,7 +1,6 @@
 //! TLS fingerprints against published vectors (JA3 README, JA4 technical specification) and
 //! hand-derived expectations where no vector exists.
 
-use rsh_fingerprint::FingerprintError;
 use rsh_fingerprint::tls::{
     self, ClientHello, HelloFlavor, Ja4Transport, ServerHello, TlsLimits, build, ext,
 };
@@ -205,16 +204,14 @@ fn dtls_client_hello_with_cookie() {
 }
 
 #[test]
-fn sslv2_hello_is_reported_unsupported() {
+fn truncated_sslv2_hello_is_flagged() {
     let v2 = [
         0x80, 0x2e, 0x01, 0x00, 0x02, 0x00, 0x15, 0x00, 0x00, 0x00, 0x10,
     ];
-    assert_eq!(
-        ClientHello::parse(&v2),
-        Err(FingerprintError::Unsupported(
-            "SSLv2-compatible ClientHello"
-        ))
-    );
+    let ch = ClientHello::parse(&v2).expect("parse");
+    assert!(ch.truncated);
+    assert_eq!(ch.legacy_version, 0x0002);
+    assert!(ch.sslv2.is_some());
 }
 
 #[test]

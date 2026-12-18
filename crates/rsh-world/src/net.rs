@@ -1,7 +1,7 @@
-//! IPv4 networks and MAC addresses for the address plan.
+//! IPv4 and IPv6 networks and MAC addresses for the address plan.
 
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -158,6 +158,147 @@ impl<'de> Deserialize<'de> for Ipv4Net {
         let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
         s.parse().map_err(serde::de::Error::custom)
     }
+}
+
+/// An IPv6 network in CIDR notation, always stored with its host bits cleared.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ipv6Net {
+    base: u128,
+    prefix: u8,
+}
+
+fn mask6(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - u32::from(prefix.min(128)))
+    }
+}
+
+impl Ipv6Net {
+    /// Builds a network; `None` when `prefix > 128` or host bits are set.
+    pub fn new(addr: Ipv6Addr, prefix: u8) -> Option<Self> {
+        if prefix > 128 {
+            return None;
+        }
+        let base = u128::from(addr);
+        if base & !mask6(prefix) != 0 {
+            return None;
+        }
+        Some(Self { base, prefix })
+    }
+
+    /// Network address.
+    pub fn network(&self) -> Ipv6Addr {
+        Ipv6Addr::from(self.base)
+    }
+
+    /// Prefix length.
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    /// Whether `addr` is inside.
+    pub fn contains(&self, addr: Ipv6Addr) -> bool {
+        u128::from(addr) & mask6(self.prefix) == self.base
+    }
+
+    /// Whether `other` is entirely inside.
+    pub fn contains_net(&self, other: &Ipv6Net) -> bool {
+        other.prefix >= self.prefix && self.contains(other.network())
+    }
+
+    /// Whether the two networks share any address.
+    pub fn overlaps(&self, other: &Ipv6Net) -> bool {
+        self.contains_net(other) || other.contains_net(self)
+    }
+
+    /// The address at `index` from the network address; `None` outside the network.
+    pub fn nth(&self, index: u128) -> Option<Ipv6Addr> {
+        let host_bits = 128 - u32::from(self.prefix);
+        if host_bits < 128 && index >> host_bits != 0 {
+            return None;
+        }
+        self.base.checked_add(index).map(Ipv6Addr::from)
+    }
+
+    /// The `index`-th sub-network of length `prefix`; `None` when out of range.
+    pub fn subnet(&self, prefix: u8, index: u64) -> Option<Ipv6Net> {
+        if prefix < self.prefix || prefix > 128 {
+            return None;
+        }
+        let bits = u32::from(prefix) - u32::from(self.prefix);
+        if bits < 64 && u128::from(index) >> bits != 0 {
+            return None;
+        }
+        let step_bits = 128 - u32::from(prefix);
+        let offset = u128::from(index).checked_shl(step_bits)?;
+        Some(Ipv6Net {
+            base: self.base.checked_add(offset)?,
+            prefix,
+        })
+    }
+
+    /// Whether the network is inside the documentation prefix `2001:db8::/32` (RFC 3849).
+    pub fn is_documentation(&self) -> bool {
+        Ipv6Net::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32)
+            .is_some_and(|d| d.contains_net(self))
+    }
+
+    /// Whether the network is unique-local (`fc00::/7`, RFC 4193).
+    pub fn is_unique_local(&self) -> bool {
+        self.prefix >= 7 && (self.base >> 121) == (0xfc >> 1)
+    }
+}
+
+impl fmt::Display for Ipv6Net {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.network(), self.prefix)
+    }
+}
+
+impl fmt::Debug for Ipv6Net {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// Why an IPv6 CIDR string is invalid.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid IPv6 network `{0}`: expected addr/len with host bits clear")]
+pub struct Net6ParseError(pub String);
+
+impl FromStr for Ipv6Net {
+    type Err = Net6ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.len() > 50 {
+            return Err(Net6ParseError(s.chars().take(64).collect()));
+        }
+        let (addr, prefix) = s.split_once('/').ok_or_else(|| Net6ParseError(s.into()))?;
+        let addr: Ipv6Addr = addr.parse().map_err(|_| Net6ParseError(s.into()))?;
+        let prefix: u8 = prefix.parse().map_err(|_| Net6ParseError(s.into()))?;
+        Ipv6Net::new(addr, prefix).ok_or_else(|| Net6ParseError(s.into()))
+    }
+}
+
+impl Serialize for Ipv6Net {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Ipv6Net {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// The modified EUI-64 interface identifier of `mac` (RFC 4291 appendix A).
+pub fn eui64(mac: Mac) -> u64 {
+    let m = mac.0;
+    u64::from_be_bytes([m[0] ^ 0x02, m[1], m[2], 0xff, 0xfe, m[3], m[4], m[5]])
 }
 
 /// Classification of an address by the special-purpose registries (RFC 6890 and successors).

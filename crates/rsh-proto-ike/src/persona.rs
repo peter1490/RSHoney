@@ -289,6 +289,9 @@ pub enum ResponseKind {
     V1MainKe,
     V1Aggressive,
     V1AuthResult,
+    /// IKEv1 XAUTH and mode-config messages (transaction exchanges) and the final main-mode
+    /// message that precedes them.
+    V1Xauth,
     V2SaInit,
     V2Cookie,
     V2Auth,
@@ -434,6 +437,12 @@ pub enum V1Payload {
         #[serde(with = "hex_bytes")]
         authority: Vec<u8>,
     },
+    /// A certificate of the responder, as captured from the product (encoding 4 is X.509).
+    Certificate {
+        encoding: u8,
+        #[serde(with = "hex_bytes")]
+        data: Vec<u8>,
+    },
     Notify {
         doi: u32,
         protocol_id: u8,
@@ -490,6 +499,12 @@ pub enum V2Payload {
         encoding: u8,
         #[serde(with = "hex_bytes")]
         authority: Vec<u8>,
+    },
+    /// A certificate of the responder, as captured from the product (encoding 4 is X.509).
+    Certificate {
+        encoding: u8,
+        #[serde(with = "hex_bytes")]
+        data: Vec<u8>,
     },
     /// The responder's identification (per [`V2AuthPersona::responder_id`]).
     IdentificationR,
@@ -551,6 +566,143 @@ pub struct V1Persona {
     pub unknown_identity: UnknownIdentity,
     /// Padding of encrypted responses.
     pub padding: PaddingRule,
+    /// Fragmented messages (the IKEv1 fragmentation extension); absent or `null`: fragments
+    /// are not reassembled.
+    #[serde(default)]
+    pub fragmentation: Option<V1Fragmentation>,
+    /// How main mode chooses the pre-shared key; absent: by the peer's address.
+    #[serde(default)]
+    pub main_mode_psk: MainModePsk,
+    /// XAUTH and mode-config after phase 1; absent or `null`: none, the persona's refusal
+    /// follows phase 1.
+    #[serde(default)]
+    pub xauth: Option<V1Xauth>,
+    /// Verification of main-mode signature authentication (RSA signatures, method 3, and
+    /// ECDSA, methods 9 to 11) against the presented certificates. Absent: captured, never
+    /// verified (the earlier behaviour).
+    #[serde(default)]
+    pub main_mode_signature: Option<SignatureAuth>,
+}
+
+/// IKEv1 fragmentation: the vendor extension (payload type 132) that splits a message into
+/// fragments, each carrying a slice of the whole encoded message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V1Fragmentation {
+    /// Vendor identifiers by which an initiator announces support, matched as prefixes of the
+    /// vendor identifiers of its first message. Fragments from an initiator that announced
+    /// none are refused; empty: accepted from any initiator.
+    #[serde(default)]
+    pub client_vendor_ids: Vec<crate::event::HexBytes>,
+    /// Largest fragment number accepted.
+    pub max_fragments: u8,
+    /// Responses longer than this (bytes of the IKE message) are sent as fragments to an
+    /// initiator that announced support with one of `client_vendor_ids` (so never when that
+    /// list is empty); `null` or absent: never. Fragments carry the response's header flags
+    /// without the encryption bit.
+    #[serde(default)]
+    pub fragment_responses_over: Option<usize>,
+    /// Byte after next-payload in the fragment payloads sent.
+    #[serde(default)]
+    pub payload_header_byte: u8,
+    /// Fragment identifier of the first fragmented response of an exchange (incremented for
+    /// the next ones); `null` or absent: random.
+    #[serde(default)]
+    pub first_fragment_id: Option<u16>,
+}
+
+/// How main mode chooses the pre-shared key. Main mode derives its keys before the identity
+/// is revealed, so a key by identity can only be found by trying the candidates on the
+/// encrypted identity message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MainModePsk {
+    /// The entry of `psk.per_identity` whose identity is the peer's address in text form,
+    /// else the default key.
+    #[default]
+    ByAddress,
+    /// The address key, then the default key, then each `psk.per_identity` key in order, are
+    /// tried on the encrypted identity message until one decrypts it to a valid payload chain;
+    /// a per-identity key counts only when the identity it reveals is its entry's. At most
+    /// `max_keys` keys are tried.
+    ByIdentity { max_keys: usize },
+}
+
+/// XAUTH (draft-beaulieu-ike-xauth) and mode-config (draft-ietf-ipsec-isakmp-mode-cfg) after
+/// phase 1. They run only after the farm's policy accepted the phase-1 proof (so the
+/// initiator holds the group key), then the user name and password are captured in clear and
+/// judged in turn. No tunnel is ever built: `finally` closes the flow.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V1Xauth {
+    /// Negotiated phase-1 authentication methods after which XAUTH runs (pre-shared-key
+    /// methods only).
+    pub auth_methods: Vec<u64>,
+    /// Main mode: the responder's final phase-1 message, sent encrypted. Must contain
+    /// `identification` and `hash` (`HASH_R`).
+    pub main_final_response: V1Template,
+    /// Header version byte of the transaction exchanges.
+    pub version: u8,
+    /// Header flags of the transaction exchanges (the encryption flag is always added).
+    pub flags: u8,
+    /// Byte after next-payload in the hash and attribute payloads.
+    pub payload_header_byte: u8,
+    /// The XAUTH request.
+    pub request: V1CfgMessage,
+    /// The status message after the farm's policy rejected the user's credentials.
+    pub on_reject: V1CfgMessage,
+    /// The status message after it accepted them.
+    pub on_accept: V1CfgMessage,
+    /// Answer to the initiator's mode-config request that follows an accepted XAUTH; `null`:
+    /// none, `finally` follows the status acknowledgement.
+    #[serde(deserialize_with = "explicit")]
+    pub mode_config_reply: Option<V1CfgMessage>,
+    /// What ends the flow: after a rejected status is acknowledged, and in answer to any
+    /// request that follows the mode-config reply (quick mode, typically).
+    pub finally: Reaction,
+}
+
+/// A configuration message of a transaction exchange.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V1CfgMessage {
+    /// 1 request, 2 reply, 3 set, 4 acknowledge.
+    pub cfg_type: u8,
+    /// Reserved byte after the message type; absent: zero.
+    #[serde(default)]
+    pub reserved: u8,
+    pub identifier: CfgIdentifier,
+    /// Attributes in wire order.
+    pub attributes: Vec<V1CfgAttribute>,
+}
+
+/// Identifier field of a configuration message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CfgIdentifier {
+    /// Drawn from the environment's randomness.
+    Random,
+    /// The identifier of the initiator's message being answered.
+    Echo,
+    Fixed(u16),
+}
+
+/// One data attribute of a configuration message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V1CfgAttribute {
+    pub attr_type: u16,
+    pub value: CfgValue,
+}
+
+/// Value of a configuration attribute: the short (type/value) form, or the variable form with
+/// these bytes (empty in a request).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CfgValue {
+    Short(u16),
+    Hex(#[serde(with = "hex_bytes")] Vec<u8>),
+    Text(String),
 }
 
 /// IKEv1 responder identification.
@@ -690,6 +842,9 @@ pub struct V2Persona {
     /// Answer to an INFORMATIONAL request inside a half-open SA (often empty).
     pub informational_response: V2Template,
     pub padding: PaddingRule,
+    /// Reserved field of the key exchange payload sent; absent: zero.
+    #[serde(default)]
+    pub ke_reserved: u16,
 }
 
 /// One acceptable IKEv2 proposal.
@@ -791,6 +946,11 @@ pub struct V2Fragmentation {
     pub accept: bool,
     /// Largest total-fragments value accepted.
     pub max_fragments: u16,
+    /// Encrypted responses longer than this (bytes of the whole IKE message) are sent as
+    /// fragments (RFC 7383 §2.5) to an initiator that sent `IKEV2_FRAGMENTATION_SUPPORTED`;
+    /// `null` or absent: never.
+    #[serde(default)]
+    pub fragment_responses_over: Option<usize>,
 }
 
 /// IKEv2 authentication behaviour.
@@ -808,6 +968,48 @@ pub struct V2AuthPersona {
     /// EAP flow when the client asks for EAP, or `null`.
     #[serde(deserialize_with = "explicit")]
     pub eap: Option<V2EapFlow>,
+    /// Verification of signature `AUTH` (methods 1, 9, 10, 11 and the RFC 7427 method 14)
+    /// against the presented certificates. Absent: captured, never verified, and the farm's
+    /// policy decides (the earlier behaviour).
+    #[serde(default)]
+    pub signature: Option<SignatureAuth>,
+}
+
+/// Verification of certificate-based signature authentication and the answer to each
+/// verdict.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignatureAuth {
+    /// Trust anchors: PEM certificates (an entry may hold several blocks) or one DER
+    /// certificate as hex. A chain is trusted when it ends at a certificate signed by, or
+    /// equal to, one of them.
+    #[serde(default)]
+    pub trust_anchors: Vec<String>,
+    /// Check every certificate's validity period against the clock.
+    pub check_validity: bool,
+    /// Most certificates of the presented chain examined, the end entity included.
+    pub max_chain: usize,
+    /// Signature verified with the end-entity key and the chain trusted.
+    pub on_valid: SignatureAnswer,
+    /// Signature verified, but the chain is not anchored or a certificate is out of its
+    /// validity period.
+    pub on_untrusted: SignatureAnswer,
+    /// Signature does not verify with the end-entity key.
+    pub on_invalid: SignatureAnswer,
+    /// Nothing to verify with: no certificate, an unparsable one, or an algorithm not served.
+    pub on_unverifiable: SignatureAnswer,
+}
+
+/// What the responder does after a signature verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureAnswer {
+    /// Ask the farm's policy, with the verdict as `matches_persona_key`.
+    Policy,
+    /// Answer as a rejection (`on_reject` / `auth_rejected`) without asking the policy.
+    Reject,
+    /// Answer as an acceptance (`on_accept` / `auth_accepted`) without asking the policy.
+    Accept,
 }
 
 /// IKEv2 responder identification.
@@ -992,6 +1194,11 @@ impl IkePersona {
                 .any(|i| matches!(i, SpiInput::TimeBucket { secs: 0 }))
         {
             return Err(err("responder_spi", "time bucket must be positive"));
+        }
+        if let SpiMethod::KeyedHash { hash, .. } = &self.responder_spi.method
+            && !hash.is_hash()
+        {
+            return Err(err("responder_spi.method.hash", "must be a hash function"));
         }
         check_delay("delays.default", self.delays.default)?;
         for (k, d) in &self.delays.per_kind {
@@ -1255,6 +1462,92 @@ impl V1Persona {
         if let UnknownIdentity::React(r) = &self.unknown_identity {
             check_reaction("ikev1.unknown_identity", r, Ctx::V1)?;
         }
+        if let Some(f) = &self.fragmentation {
+            if f.max_fragments == 0 {
+                return Err(err("ikev1.fragmentation.max_fragments", "must be positive"));
+            }
+            if f.client_vendor_ids.iter().any(|v| v.0.is_empty()) {
+                return Err(err(
+                    "ikev1.fragmentation.client_vendor_ids",
+                    "vendor identifiers must not be empty",
+                ));
+            }
+            if let Some(n) = f.fragment_responses_over
+                && !(68..=65_535).contains(&n)
+            {
+                return Err(err(
+                    "ikev1.fragmentation.fragment_responses_over",
+                    "must be in 68..=65535",
+                ));
+            }
+        }
+        if let MainModePsk::ByIdentity { max_keys } = self.main_mode_psk
+            && !(1..=16).contains(&max_keys)
+        {
+            return Err(err("ikev1.main_mode_psk.max_keys", "must be in 1..=16"));
+        }
+        if let Some(sig) = &self.main_mode_signature {
+            sig.validate("ikev1.main_mode_signature")?;
+        }
+        if let Some(x) = &self.xauth {
+            if x.auth_methods.is_empty() || x.auth_methods.iter().any(|m| !is_v1_psk(*m)) {
+                return Err(err(
+                    "ikev1.xauth.auth_methods",
+                    "non-empty, pre-shared-key methods only",
+                ));
+            }
+            let t = &x.main_final_response;
+            if self.main_mode
+                && !(v1_elements_have(t, |e| matches!(e.payload, V1Payload::Identification))
+                    && v1_elements_have(t, |e| matches!(e.payload, V1Payload::Hash)))
+            {
+                return Err(err(
+                    "ikev1.xauth.main_final_response",
+                    "must contain identification and hash",
+                ));
+            }
+            for (name, m, initiated) in [
+                ("request", &x.request, true),
+                ("on_reject", &x.on_reject, true),
+                ("on_accept", &x.on_accept, true),
+            ]
+            .into_iter()
+            .chain(
+                x.mode_config_reply
+                    .iter()
+                    .map(|m| ("mode_config_reply", m, false)),
+            ) {
+                if initiated && m.identifier == CfgIdentifier::Echo {
+                    return Err(err(
+                        &format!("ikev1.xauth.{name}.identifier"),
+                        "nothing to echo in a message the responder initiates",
+                    ));
+                }
+                if m.attributes.len() > 64 {
+                    return Err(err(&format!("ikev1.xauth.{name}"), "at most 64 attributes"));
+                }
+                for a in &m.attributes {
+                    if a.attr_type > 0x7fff {
+                        return Err(err(
+                            &format!("ikev1.xauth.{name}"),
+                            "attribute types are 15 bits",
+                        ));
+                    }
+                    let len = match &a.value {
+                        CfgValue::Short(_) => 0,
+                        CfgValue::Hex(b) => b.len(),
+                        CfgValue::Text(t) => t.len(),
+                    };
+                    if len > 1024 {
+                        return Err(err(
+                            &format!("ikev1.xauth.{name}"),
+                            "attribute values of at most 1024 bytes",
+                        ));
+                    }
+                }
+            }
+            check_reaction("ikev1.xauth.finally", &x.finally, Ctx::V1Keyed)?;
+        }
         check_padding("ikev1.padding", &self.padding)
     }
 }
@@ -1269,10 +1562,24 @@ pub(crate) fn is_v1_sig(m: u64) -> bool {
     matches!(m, 3 | 65005 | 65006)
 }
 
+impl SignatureAuth {
+    fn validate(&self, path: &str) -> Result<(), PersonaError> {
+        if !(1..=16).contains(&self.max_chain) {
+            return Err(err(&format!("{path}.max_chain"), "must be in 1..=16"));
+        }
+        crate::crypto::sigauth::anchors(self)
+            .map(|_| ())
+            .map_err(|e| err(&format!("{path}.trust_anchors"), e))
+    }
+}
+
 impl V2Persona {
     fn validate(&self) -> Result<(), PersonaError> {
         if self.proposals.is_empty() {
             return Err(err("ikev2.proposals", "must not be empty"));
+        }
+        if let Some(sig) = &self.auth.signature {
+            sig.validate("ikev2.auth.signature")?;
         }
         if !(16..=256).contains(&self.nonce_len) {
             return Err(err("ikev2.nonce_len", "must be in 16..=256"));
@@ -1356,6 +1663,14 @@ impl V2Persona {
         }
         if self.fragmentation.max_fragments == 0 {
             return Err(err("ikev2.fragmentation.max_fragments", "must be positive"));
+        }
+        if let Some(n) = self.fragmentation.fragment_responses_over
+            && !(128..=65_535).contains(&n)
+        {
+            return Err(err(
+                "ikev2.fragmentation.fragment_responses_over",
+                "must be in 128..=65535",
+            ));
         }
         check_padding("ikev2.padding", &self.padding)
     }

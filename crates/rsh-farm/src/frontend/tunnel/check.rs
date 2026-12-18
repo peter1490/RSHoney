@@ -97,12 +97,6 @@ pub fn check(
             )),
             Some(Owner::Sensor(_)) => {
                 tunnel_addresses = tunnel_addresses.saturating_add(1);
-                if a.is_ipv6() {
-                    out.errors.push(format!(
-                        "decoy address {a}: IPv6 is not served through the tunnel yet"
-                    ));
-                    continue;
-                }
                 match sensors::persona_for(cfg, &chosen, *a) {
                     Some(p) => {
                         out.addresses.push(format!("{a} {p}"));
@@ -142,17 +136,28 @@ pub fn check(
                 list.join(", ")
             ));
         }
-        let probe = StackConfig {
-            hosts: vec![HostConfig {
-                address: IpAddr::from([192, 0, 2, 1]),
-                persona,
-                surface: cfg.surface.clone(),
-                uptime_at_origin: Duration::from_secs(cfg.uptime.min_secs),
-            }],
-            limits: cfg.stack.clone(),
-        };
-        if let Err(e) = Stack::new(probe, env.clone()) {
-            out.errors.push(format!("stack persona {name}: {e}"));
+        // One probe per address family the persona serves (documentation addresses).
+        let mut probes: Vec<IpAddr> = Vec::new();
+        if addresses.iter().any(IpAddr::is_ipv4) {
+            probes.push(IpAddr::from([192, 0, 2, 1]));
+        }
+        if addresses.iter().any(IpAddr::is_ipv6) {
+            probes.push(IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]));
+        }
+        for address in probes {
+            let probe = StackConfig {
+                hosts: vec![HostConfig {
+                    address,
+                    persona: persona.clone(),
+                    surface: cfg.surface.clone(),
+                    uptime_at_origin: Duration::from_secs(cfg.uptime.min_secs),
+                }],
+                limits: cfg.stack.clone(),
+            };
+            if let Err(e) = Stack::new(probe, env.clone()) {
+                out.errors
+                    .push(format!("stack persona {name} ({address}): {e}"));
+            }
         }
     }
     out

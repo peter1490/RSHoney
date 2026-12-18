@@ -85,7 +85,7 @@ export function createHttpTransport(options: HttpTransportOptions): Transport {
     if (a.ifNoneMatch !== undefined && meta.ifNoneMatch) headers['If-None-Match'] = a.ifNoneMatch;
     let body: string | null = null;
     if (a.body !== undefined && meta.body !== 'none') {
-      headers['Content-Type'] = 'application/json';
+      headers['Content-Type'] = meta.bodyMediaType ?? 'application/json';
       body = JSON.stringify(a.body);
     }
     let res: Response;

@@ -2,7 +2,7 @@
 //! suppresses declared noise, re-notifies, auto-closes, and routes.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -24,9 +24,12 @@ use crate::path::{FieldPath, cap_key_part, scalar_string};
 use crate::route::Router;
 use crate::rule::{FirstSeenMode, Rule, RuleKind, RulePack};
 use crate::sequence::{SequenceState, StepEvent};
-use crate::state::StateStore;
+use crate::state::{
+    ImportMode, ImportReport, StateExport, StateStore, StateWrite, export_store, import_store,
+};
 use crate::suppress::{MaintenanceSpec, MuteSpec, SuppressionReport, Suppressor};
 use crate::template::{ENTITY_KINDS, VarSource};
+use crate::throttle::{DestinationStats, Throttle};
 use crate::time::{Millis, Timestamp};
 use crate::window::{Entry, ThresholdState, WindowLimits};
 
@@ -89,6 +92,13 @@ pub struct EngineStats {
     pub superseded: u64,
     /// Open alerts closed to respect the open-alert cap.
     pub open_alerts_evicted: u64,
+    /// Open alerts closed because a more severe alert of their exclusive group opened for
+    /// the same activity.
+    #[serde(default)]
+    pub superseded_closed: u64,
+    /// Digests released to destinations.
+    #[serde(default)]
+    pub digests: u64,
     /// Per-rule counters.
     pub rules: BTreeMap<String, RuleStats>,
 }
@@ -137,6 +147,8 @@ pub struct EngineSnapshot {
     seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     state_store: Option<crate::state::MemoryStateExport>,
+    #[serde(default)]
+    throttle: Throttle,
 }
 
 impl EngineSnapshot {
@@ -255,6 +267,9 @@ pub struct Engine {
     open: LruMap<String, Alert>,
     ids: BTreeMap<String, String>,
     closed_index: LruMap<String, String>,
+    /// Open alerts per exclusive activity (`group \u{1f} activity` → dedup keys).
+    exclusive_index: BTreeMap<String, BTreeSet<String>>,
+    throttle: Throttle,
     stats: EngineStats,
     seq: u64,
 }
@@ -312,6 +327,8 @@ impl Engine {
             open: LruMap::new(crate::config::Limits::default().max_open_alerts),
             ids: BTreeMap::new(),
             closed_index: LruMap::new(crate::config::Limits::default().max_closed_index),
+            exclusive_index: BTreeMap::new(),
+            throttle: Throttle::default(),
             stats: EngineStats::default(),
             seq: 0,
         }
@@ -376,6 +393,8 @@ impl Engine {
             open: LruMap::new(lim.max_open_alerts),
             ids: BTreeMap::new(),
             closed_index: LruMap::new(lim.max_closed_index),
+            exclusive_index: BTreeMap::new(),
+            throttle: Throttle::default(),
             stats: EngineStats::default(),
             seq: 0,
             pack: RulePack::default(),
@@ -555,9 +574,104 @@ impl Engine {
         self.pack.set_enabled(id, enabled)
     }
 
-    /// Destinations for `alert` at a lifecycle moment.
+    /// Destinations for `alert` at a lifecycle moment (routing only: rate limits and
+    /// digests are not applied).
     pub fn route(&self, alert: &Alert, reason: NotifyReason) -> Vec<RoutedAlert> {
         self.router.route(alert, reason, &self.ctx(Timestamp(0)))
+    }
+
+    /// Routes, then applies each destination's digest schedule and rate limit.
+    fn deliver(&mut self, alert: &Alert, reason: NotifyReason, now: Timestamp) -> Vec<RoutedAlert> {
+        let routes = self.router.route(alert, reason, &self.ctx(Timestamp(0)));
+        if routes.is_empty() {
+            return routes;
+        }
+        let router = &self.router;
+        self.throttle.admit(routes, |n| router.spec(n), now)
+    }
+
+    /// Delivery counters per destination that has a rate limit or a digest schedule.
+    pub fn destination_stats(&self) -> BTreeMap<String, DestinationStats> {
+        self.throttle
+            .dests
+            .iter()
+            .map(|(n, s)| (n.clone(), s.stats.clone()))
+            .collect()
+    }
+
+    /// Notifications currently held for a digest, per destination.
+    pub fn held_notifications(&self) -> BTreeMap<String, u64> {
+        self.throttle.held()
+    }
+
+    /// Releases every held digest now (operator action, shutdown).
+    pub fn flush_digests(&mut self) -> Vec<AlertAction> {
+        let now = self.now();
+        let out: Vec<AlertAction> = self
+            .throttle
+            .flush_all(now)
+            .into_iter()
+            .map(|digest| AlertAction::Digest { digest })
+            .collect();
+        self.stats.digests = self.stats.digests.saturating_add(out.len() as u64);
+        out
+    }
+
+    /// Namespaces used by the first-seen rules of the pack.
+    pub fn state_namespaces(&self) -> Vec<String> {
+        self.pack
+            .rules
+            .iter()
+            .filter(|r| matches!(r.kind, RuleKind::FirstSeen(_)))
+            .map(|r| format!("first_seen/{}", r.id))
+            .collect()
+    }
+
+    /// Exports the first-seen memory of every first-seen rule (at most `max_entries`
+    /// values). Works for any store that can enumerate its keys ([`StateStore::scan`]).
+    pub fn export_state(&mut self, max_entries: usize) -> Result<StateExport, crate::StateError> {
+        let ns = self.state_namespaces();
+        export_store(self.store.as_mut(), &ns, 1_000, max_entries)
+    }
+
+    /// Imports first-seen memory into the store (any store).
+    pub fn import_state(
+        &mut self,
+        export: &StateExport,
+        mode: ImportMode,
+    ) -> Result<ImportReport, crate::StateError> {
+        import_store(self.store.as_mut(), export, mode)
+    }
+
+    /// Loads known first-seen entries into the store without treating them as new writes
+    /// (warm start of a cached store from its database).
+    pub fn warm_state(
+        &mut self,
+        namespace: &str,
+        entries: Vec<(String, String)>,
+    ) -> Result<u64, crate::StateError> {
+        self.store.warm(namespace, entries)
+    }
+
+    /// Takes up to `max` state writes not yet persisted, for the caller to persist
+    /// asynchronously ([`StateStore::take_writes`]).
+    pub fn take_state_writes(&mut self, max: usize) -> Vec<StateWrite> {
+        self.store.take_writes(max)
+    }
+
+    /// Puts back state writes that could not be persisted.
+    pub fn requeue_state_writes(&mut self, writes: Vec<StateWrite>) {
+        self.store.requeue_writes(writes);
+    }
+
+    /// Persists pending state writes through the store's own backend.
+    pub fn flush_state(&mut self) -> Result<u64, crate::StateError> {
+        self.store.flush()
+    }
+
+    /// State writes waiting to be persisted.
+    pub fn pending_state_writes(&self) -> usize {
+        self.store.pending_writes()
     }
 
     /// Replaces the rule pack. State is kept for rules whose id, version and kind are
@@ -590,15 +704,82 @@ impl Engine {
     }
 
     fn close_key(&mut self, key: &str, reason: CloseReason, now: Timestamp) -> Option<AlertAction> {
+        self.close_key_with(key, reason, None, now)
+    }
+
+    fn close_key_with(
+        &mut self,
+        key: &str,
+        reason: CloseReason,
+        superseded_by: Option<String>,
+        now: Timestamp,
+    ) -> Option<AlertAction> {
         let mut alert = self.open.remove(&key.to_owned())?;
         self.ids.remove(&alert.id);
+        self.index_remove(&alert);
         alert.status = AlertStatus::Closed;
         alert.closed_at = Some(now);
         alert.close_reason = Some(reason);
+        alert.superseded_by = superseded_by;
         self.closed_index.insert(key.to_owned(), alert.id.clone());
         self.stats.closed += 1;
-        let routes = self.route(&alert, NotifyReason::Closed);
+        let routes = self.deliver(&alert, NotifyReason::Closed, now);
         Some(AlertAction::Closed { alert, routes })
+    }
+
+    fn activity_slot(alert: &Alert) -> Option<String> {
+        match (&alert.exclusive_group, &alert.activity) {
+            (Some(g), Some(a)) => Some(format!("{g}\u{1f}{a}")),
+            _ => None,
+        }
+    }
+
+    fn index_add(&mut self, alert: &Alert) {
+        if let Some(slot) = Self::activity_slot(alert) {
+            self.exclusive_index
+                .entry(slot)
+                .or_default()
+                .insert(alert.dedup_key.clone());
+        }
+    }
+
+    fn index_remove(&mut self, alert: &Alert) {
+        if let Some(slot) = Self::activity_slot(alert)
+            && let Some(set) = self.exclusive_index.get_mut(&slot)
+        {
+            set.remove(&alert.dedup_key);
+            if set.is_empty() {
+                self.exclusive_index.remove(&slot);
+            }
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        self.exclusive_index.clear();
+        let alerts: Vec<Alert> = self.open.iter().map(|(_, a)| a.clone()).collect();
+        for a in &alerts {
+            self.index_add(a);
+        }
+    }
+
+    /// Activity key of a firing within its rule's exclusive group.
+    fn activity_of(&self, rule: &Rule, f: &Firing<'_>, parts: &[String]) -> Option<String> {
+        rule.exclusive.as_ref()?;
+        let lim = &self.config.limits;
+        let values: Vec<String> = if rule.exclusive_by.is_empty() {
+            parts.to_vec()
+        } else {
+            rule.exclusive_by
+                .iter()
+                .map(|k| k.render(&f.doc, 16, lim.max_key_part_bytes))
+                .collect()
+        };
+        let mut h = Sha256::new();
+        for p in &values {
+            h.update(p.as_bytes());
+            h.update([0x1f]);
+        }
+        Some(hex::encode(&h.finalize()[..12]))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -995,13 +1176,21 @@ impl Engine {
             alert.pending_firings = 0;
             let alert = alert.clone();
             self.stats.renotified += 1;
-            let routes = self.route(&alert, NotifyReason::Renotified);
+            let routes = self.deliver(&alert, NotifyReason::Renotified, now);
             actions.push(AlertAction::Updated {
                 alert,
                 renotified: true,
                 routes,
             });
         }
+        let router = &self.router;
+        let digests = self.throttle.flush_due(|n| router.spec(n), now);
+        self.stats.digests = self.stats.digests.saturating_add(digests.len() as u64);
+        actions.extend(
+            digests
+                .into_iter()
+                .map(|digest| AlertAction::Digest { digest }),
+        );
         actions
     }
 
@@ -1089,12 +1278,41 @@ impl Engine {
             }
         }
         for (f, key, parts) in survivors {
-            let superseded = self.pack.rules.get(f.rule).is_some_and(|rule| {
-                rule.exclusive
-                    .as_ref()
-                    .and_then(|x| best.get(x))
-                    .is_some_and(|b| rule.severity < *b)
-            });
+            let Some(rule) = self.pack.rules.get(f.rule) else {
+                continue;
+            };
+            let severity = rule.severity;
+            let mut superseded = rule
+                .exclusive
+                .as_ref()
+                .and_then(|x| best.get(x))
+                .is_some_and(|b| severity < *b);
+            let activity = self.activity_of(rule, &f, &parts);
+            let slot = match (&rule.exclusive, &activity) {
+                (Some(g), Some(a)) if self.config.exclusive_across_events => {
+                    Some(format!("{g}\u{1f}{a}"))
+                }
+                _ => None,
+            };
+            // Across events: a more severe open alert of the group for the same activity
+            // supersedes this firing; less severe ones are closed once this one is in.
+            let mut lower: Vec<String> = Vec::new();
+            if let Some(slot) = &slot
+                && let Some(keys) = self.exclusive_index.get(slot)
+            {
+                for k in keys {
+                    if *k == key {
+                        continue;
+                    }
+                    if let Some(a) = self.open.peek(k) {
+                        if a.severity > severity {
+                            superseded = true;
+                        } else if a.severity < severity {
+                            lower.push(k.clone());
+                        }
+                    }
+                }
+            }
             if superseded {
                 self.stats.superseded += 1;
                 if let Some(rs) = self.rule_stats.get_mut(f.rule) {
@@ -1102,7 +1320,19 @@ impl Engine {
                 }
                 continue;
             }
-            actions.extend(self.upsert(f, key, parts, now));
+            let out = self.upsert(f, key.clone(), parts, activity, now);
+            actions.extend(out);
+            if !lower.is_empty() {
+                let by = self.open.peek(&key).map(|a| a.id.clone());
+                for k in lower {
+                    if let Some(a) =
+                        self.close_key_with(&k, CloseReason::Superseded, by.clone(), now)
+                    {
+                        self.stats.superseded_closed += 1;
+                        actions.push(a);
+                    }
+                }
+            }
         }
         actions
     }
@@ -1118,6 +1348,7 @@ impl Engine {
         f: Firing<'_>,
         key: String,
         parts: Vec<String>,
+        activity: Option<String>,
         now: Timestamp,
     ) -> Vec<AlertAction> {
         let mut out = Vec::new();
@@ -1155,14 +1386,14 @@ impl Engine {
             self.stats.updated += 1;
             if due {
                 self.stats.renotified += 1;
-                let routes = self.route(&alert, NotifyReason::Renotified);
+                let routes = self.deliver(&alert, NotifyReason::Renotified, now);
                 out.push(AlertAction::Updated {
                     alert,
                     renotified: true,
                     routes,
                 });
             } else {
-                let routes = self.route(&alert, NotifyReason::Updated);
+                let routes = self.deliver(&alert, NotifyReason::Updated, now);
                 if self.config.emit_silent_updates || !routes.is_empty() {
                     out.push(AlertAction::Updated {
                         alert,
@@ -1208,24 +1439,29 @@ impl Engine {
             last_notified_at: now,
             pending_firings: 0,
             previous_alert: self.closed_index.peek(&key).cloned(),
+            exclusive_group: activity.as_ref().and(rule.exclusive.clone()),
+            activity,
+            superseded_by: None,
         };
         if let Some(rs) = self.rule_stats.get_mut(f.rule) {
             rs.opened += 1;
         }
         self.stats.opened += 1;
         self.ids.insert(alert.id.clone(), key.clone());
+        self.index_add(&alert);
         if let Some((old_key, mut old)) = self.open.insert(key, alert.clone()) {
             self.ids.remove(&old.id);
+            self.index_remove(&old);
             old.status = AlertStatus::Closed;
             old.closed_at = Some(now);
             old.close_reason = Some(CloseReason::Evicted);
             self.closed_index.insert(old_key, old.id.clone());
             self.stats.closed += 1;
             self.stats.open_alerts_evicted += 1;
-            let routes = self.route(&old, NotifyReason::Closed);
+            let routes = self.deliver(&old, NotifyReason::Closed, now);
             out.push(AlertAction::Closed { alert: old, routes });
         }
-        let routes = self.route(&alert, NotifyReason::Opened);
+        let routes = self.deliver(&alert, NotifyReason::Opened, now);
         out.push(AlertAction::Opened { alert, routes });
         out
     }
@@ -1264,6 +1500,7 @@ impl Engine {
             stats: self.stats.clone(),
             seq: self.seq,
             state_store: self.store.snapshot_entries(),
+            throttle: self.throttle.clone(),
         }
     }
 
@@ -1321,6 +1558,8 @@ impl Engine {
             .collect();
         report.open_alerts = open.len();
         self.open = open;
+        self.rebuild_index();
+        self.throttle = snap.throttle;
         let mut closed = snap.closed_index;
         closed.set_cap(lim.max_closed_index);
         self.closed_index = closed;

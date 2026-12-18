@@ -57,8 +57,8 @@ pub async fn serve_connection(
 ### `FtpFileSystem`
 
 - Async methods: `stat`, `list(dir, max)` and `read(path, offset, len)`.
-- Optional: `mkdir`, `remove_file`, `remove_dir`, `rename` and `open_write`. They return
-  `ReadOnly` by default. `directory_order(dir)` gives the `readdir` order (default `None`).
+- Optional: `mkdir`, `remove_file`, `remove_dir`, `rename`, `open_write` and `set_mode`
+  (`SITE CHMOD`; `OverlayFs` implements it). They return `ReadOnly` by default. `directory_order(dir)` gives the `readdir` order (default `None`).
 - Implementations:
   - `MemoryFs::from_seed(&FsSeed)`: an immutable tree with optional case-insensitive names.
     Synthetic content (`size` + `pattern`) costs no memory.
@@ -136,13 +136,14 @@ Two shared shapes:
 | `anonymous` | names; password rule (`any`, `non_empty`, `email_like`); replies; principal; jail root; upload directories; writable |
 | `tls` | `AUTH` mechanisms and replies; `PBSZ`/`PROT` replies; TLS before login (anonymous exemption); private data required; `CCC` (reply only, never downgrades); plain bytes pipelined after `AUTH` (`discard` or `process`); implicit `PROT P`; `AUTH SSL` ⇒ `PROT P`; `private_mechanisms` ⇒ `PROT P`; `prot_requires_pbsz`; `auth_after_login`; `refused_users`; `close_notify`; data handshake after the 150 (`data_handshake_after_mark`); `data_tls_failed_close`; `data_not_resumed` |
 | `paths` | backslash as separator; empty argument; `..` above the root (`clamp` or `fail`); `tilde_home` |
-| `listing` | line format (`{mode} {nlink:>3} {owner:<8} … {name}{link}`); recent/old date formats, window, future tolerance, offset; sort; hidden files; `.`/`..` entries; option words (`honour`, `ignore`, `as_path`); `total` line; directory size text; link arrow; missing-path reply; NLST prefix; `argument: directory_or_filter` (one option word, then a directory or a `*?{a,b}` filter) with `honoured_flags` (`aAdrtFl`), `dot_filter_implies_all`, `classify` marks, `dot_entries_sorted`, `unreadable` reply |
+| `listing` | line format (`{mode} {nlink:>3} {owner:<8} … {name}{link}`); recent/old date formats, window, future tolerance, offset; sort; hidden files; `.`/`..` entries; option words (`honour`, `ignore`, `as_path`); `total` line; directory size text; link arrow; missing-path reply; NLST prefix; `glob` (wildcard operands with `argument: path`: `braces`, `expand_directories`, `no_match`); `argument: directory_or_filter` (one option word, then a directory or a `*?{a,b}` filter) with `honoured_flags` (`aAdrtFl`), `dot_filter_implies_all`, `classify` marks, `dot_entries_sorted`, `unreadable` reply |
 | `mlst` | facts (spelling, order, defaults); type and perm values; modify format; cdir/pdir lines; MLST layout; replies; `OPTS MLST` |
-| `passive` | PASV/EPSV replies; announced address (`control_local`, `listener`, `fixed`); port range; IPv6, `EPSV ALL` and bad-protocol replies (`epsv_bad_argument`, `epsv_all_allows_eprt`); peer check and its reply |
+| `passive` | PASV/EPSV replies; announced address (`control_local`, `listener`, `fixed`); port range; IPv6, `EPSV ALL` and bad-protocol replies (`epsv_bad_argument`, `epsv_all_allows_eprt`); peer check and its reply; `foreign_peers` (`refuse`, or `skip` with `max`) |
 | `active` | PORT/EPRT replies; syntax and protocol errors; refusal of foreign and privileged targets; `eprt_parse` (`strict` or C-like `lenient`), `eprt_bad_syntax`, `eprt_refused`; `clear_setup_first` |
-| `transfer` | opening/complete replies per verb (`already_open` 125 variant); STOU name template; preliminary reply before or after connecting; error replies; over-cap action (`truncate` or `abort`); ASCII conversions; `watch_abor`; `stall_reply` |
-| `commands` | one optional block per verb (an absent block means `not_implemented`), including FEAT plain/TLS, HELP, STAT (`path_all`, `words` for `{type_word}` `{control_word}` `{data_word}`), SITE sub-commands and `SITE UMASK` (`{umask}`), `REST` (`lenient_max_digits`), `OPTS` (`utf8_exact`), `ABOR` (`idle_keeps_data`) and the rest |
+| `transfer` | opening/complete replies per verb (`already_open` 125 variant); STOU name template and `stou_naming` (`use_argument`, `collision_suffix` with `{n}`, `max_tries`); preliminary reply before or after connecting; error replies; over-cap action (`truncate` or `abort`); ASCII conversions; `watch_abor`; `stall_reply` |
+| `commands` | one optional block per verb (an absent block means `not_implemented`), including FEAT plain/TLS, HELP, STAT (`path_all`, `words` for `{type_word}` `{control_word}` `{data_word}`), SITE sub-commands, `SITE UMASK` (`{umask}`), `SITE CHMOD` (`site.chmod`) and `SITE CPFR`/`CPTO` (`site.copy`, `max_bytes`), STAT `during_transfer` (`{bytes}`), MODE/STRU/TYPE `values` (per-argument replies), `REST` (`lenient_max_digits`), `OPTS` (`utf8_exact`), `ABOR` (`idle_keeps_data`) and the rest |
 | `aliases`, `custom_commands` | e.g. `XPWD: PWD`; extra verbs with fixed replies |
+| `command_delays` | per verb (after aliases): a `{min_ms, max_ms, draws}` delay before the command is handled |
 
 Filesystem seeds (`FsSeed`):
 - `{case_insensitive, defaults{owner, group, uid, gid, dir_mode, file_mode, mtime}, entries[]}`;
@@ -286,12 +287,22 @@ For the illustrative personas (product behaviour not taken from a reference):
 - Timers use tokio time, because `rsh_base::Env` has no sleep. Wall clock, elapsed time and
   randomness do come from `Env`.
 - Not implemented:
-  - wildcards in `LIST`/`NLST` outside `listing.argument: directory_or_filter`;
-  - `MODE B/C`, `STRU R/P`, `TYPE E`;
-  - `STAT` during a transfer (it is queued);
-  - `SITE` sub-commands with behaviour, except `UMASK` (other replies are fixed);
+  - `MODE B/C`, `STRU R/P` and `TYPE E` transfers: `commands.mode/stru/type.values` give
+    each argument its own reply, but transfers stay in stream mode, file structure and the
+    current representation;
   - `LANG` and `CLNT` beyond `custom_commands`;
-  - per-command delays other than `delay_ms` on replies.
-- One data connection per `PASV`. A second client connecting to the same listener is never
-  accepted.
-- `STOU` ignores its argument for naming.
+  - `SITE` sub-commands with behaviour other than `UMASK`, `CHMOD` and `CPFR`/`CPTO`;
+  - `SITE CHMOD` on the seeded `MemoryFs` alone and on filesystems that keep the default
+    `FtpFileSystem::set_mode` (read-only): the reply is `chmod.fail`.
+- Wildcards (`listing.glob`): only the last component of an operand is a pattern (`*`, `?`,
+  optionally `{a,b}`; `[…]` is literal); matches come in listing order; an expanded
+  directory lists its entries without a header line.
+- `STAT` during a transfer needs `transfer.watch_abor`; other commands still wait for the
+  end of the transfer.
+- One data connection per `PASV`: after the client's connection the listener is closed.
+  `passive.foreign_peers: skip` only lets connections from foreign addresses be closed while
+  waiting.
+- None of the options added in this round (`listing.glob`, `values` replies,
+  `stat.during_transfer`, `site.chmod`, `site.copy`, `command_delays`,
+  `transfer.stou_naming`, `passive.foreign_peers`) has values captured from a real server,
+  and no tests cover them yet. Their defaults keep the vsftpd 3.0.5 bytes.

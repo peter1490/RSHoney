@@ -2,6 +2,7 @@
 
 mod bind;
 mod ops;
+mod persist;
 mod search;
 
 use std::collections::{HashSet, VecDeque};
@@ -67,6 +68,9 @@ pub async fn serve_connection(
         tls,
         pages: Vec::new(),
         cookie_counter: 0,
+        bound_ndn: None,
+        persist: Vec::new(),
+        template_counter: 0,
         summary: LdapSummary {
             tls,
             ..LdapSummary::default()
@@ -90,6 +94,8 @@ pub(crate) struct Compiled {
     /// Indexed by [`class_index`].
     pub hidden_entries: [Option<Filter>; 3],
     pub hidden_attrs: [HashSet<String>; 3],
+    /// Indexed by [`class_index`]: attributes shown only on the bound identity's own entry.
+    pub self_only: [HashSet<String>; 3],
     pub never: HashSet<String>,
 }
 
@@ -137,6 +143,11 @@ impl Compiled {
                 keys(&p.access.anonymous.hidden_attributes),
                 keys(&p.access.authenticated.hidden_attributes),
                 keys(&p.access.privileged.hidden_attributes),
+            ],
+            self_only: [
+                keys(&p.access.anonymous.self_only_attributes),
+                keys(&p.access.authenticated.self_only_attributes),
+                keys(&p.access.privileged.self_only_attributes),
             ],
             never: keys(&p.access.never_returned),
         })
@@ -192,6 +203,8 @@ pub(crate) struct PageState {
     pub cookie: Vec<u8>,
     pub signature: u64,
     pub offset: usize,
+    /// Position number of the last entry sent (entry-id cookies).
+    pub last_id: Option<u64>,
 }
 
 /// Template variables of a result.
@@ -248,8 +261,20 @@ pub(crate) struct Conn {
     pub tls: bool,
     pub pages: Vec<PageState>,
     pub cookie_counter: u64,
+    /// Normalised DN of the bound identity (its entry, or the bind name).
+    pub bound_ndn: Option<String>,
+    /// Open persistent and synchronising searches.
+    pub(crate) persist: Vec<persist::Persistent>,
+    /// Counter of persona BER templates on this connection.
+    pub template_counter: u64,
     pub summary: LdapSummary,
     started: tokio::time::Instant,
+}
+
+/// What woke a wait for input.
+enum Wake {
+    Read(Result<io::Result<usize>, tokio::time::error::Elapsed>),
+    Changed,
 }
 
 /// A stream that yields `prefix` before reading from `inner`.
@@ -371,6 +396,34 @@ impl Conn {
                 .hidden_attrs
                 .get(class_index(self.identity.class()))
                 .is_some_and(|s| s.contains(key))
+    }
+
+    /// Whether canonical attribute `key` of the entry `ndn` is hidden from the current
+    /// identity (class rules, then self-only attributes on other entries).
+    pub fn hidden_attr_on(&self, key: &str, ndn: &str) -> bool {
+        self.hidden_attr(key)
+            || (self.self_only_keys().contains(key) && self.bound_ndn.as_deref() != Some(ndn))
+    }
+
+    /// Self-only attribute keys of the current class.
+    pub fn self_only_keys(&self) -> HashSet<String> {
+        self.cp
+            .self_only
+            .get(class_index(self.identity.class()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The class-level hiding rule as an owned closure (for evaluators).
+    pub fn hidden_keys(&self) -> Box<dyn Fn(&str) -> bool + Send + Sync> {
+        let never = self.cp.never.clone();
+        let hidden = self
+            .cp
+            .hidden_attrs
+            .get(class_index(self.identity.class()))
+            .cloned()
+            .unwrap_or_default();
+        Box::new(move |k: &str| never.contains(k) || hidden.contains(k))
     }
 
     /// The result of outcome `o`.
@@ -605,12 +658,13 @@ impl Conn {
             self.inbuf.clear();
             return Some(Incoming::Wrapped { raw });
         }
-        let ctx = DecodeCtx::new(self.p.limits.decode, self.p.tolerance);
+        let limits = self.decode_limits();
+        let ctx = DecodeCtx::new(limits, self.p.tolerance);
         match ber::frame_len(&self.inbuf, &ctx) {
             Ok(Some(n)) => {
                 let frame: Vec<u8> = self.inbuf.drain(..n.min(self.inbuf.len())).collect();
                 Some(
-                    match msg::decode_message(&frame, self.p.limits.decode, self.p.tolerance) {
+                    match msg::decode_message(&frame, limits, self.p.tolerance) {
                         Ok(d) => Incoming::Msg {
                             decoded: Box::new(d),
                             raw: frame,
@@ -635,6 +689,18 @@ impl Conn {
         }
     }
 
+    /// Decode limits for the next message: the bound size limit applies once bound.
+    fn decode_limits(&self) -> ber::DecodeLimits {
+        let mut l = self.p.limits.decode;
+        if let (Some(n), Identity::Bound { .. }) = (
+            self.p.limits.max_message_bytes_authenticated,
+            &self.identity,
+        ) {
+            l.max_message_bytes = n;
+        }
+        l
+    }
+
     async fn read_more(&mut self) -> Result<(), EndReason> {
         let lifetime = Duration::from_secs(self.p.connection.max_connection_secs);
         let remaining = lifetime
@@ -642,11 +708,40 @@ impl Conn {
             .ok_or(EndReason::LifetimeExceeded)?;
         let idle = Duration::from_secs(self.p.connection.idle_timeout_secs);
         let wait = idle.min(remaining);
-        let io = self.io.as_mut().ok_or(EndReason::Io {
-            error: "stream gone".into(),
-        })?;
-        self.inbuf.reserve(16 * 1024);
-        match tokio::time::timeout(wait, io.read_buf(&mut self.inbuf)).await {
+        let h = Arc::clone(&self.h);
+        let watched = match (h.overlay(), self.identity.principal()) {
+            (Some(o), Some(p)) if !self.persist.is_empty() => Some((o, p.to_owned())),
+            _ => None,
+        };
+        let wake = {
+            let io = self.io.as_mut().ok_or(EndReason::Io {
+                error: "stream gone".into(),
+            })?;
+            self.inbuf.reserve(16 * 1024);
+            let read = tokio::time::timeout(wait, io.read_buf(&mut self.inbuf));
+            match &watched {
+                Some((overlay, principal)) => {
+                    let changed = overlay.changed();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    let seen = self.persist.iter().map(|p| p.seen).min().unwrap_or(0);
+                    if overlay.seq(principal) > seen {
+                        Wake::Changed
+                    } else {
+                        tokio::select! {
+                            r = read => Wake::Read(r),
+                            _ = changed => Wake::Changed,
+                        }
+                    }
+                }
+                None => Wake::Read(read.await),
+            }
+        };
+        let r = match wake {
+            Wake::Changed => return self.push_persistent().await,
+            Wake::Read(r) => r,
+        };
+        match r {
             Err(_) => {
                 if wait < idle {
                     return Err(EndReason::LifetimeExceeded);
@@ -701,7 +796,7 @@ impl Conn {
         let max = self.p.connection.max_read_ahead as usize;
         if !self.eof
             && self.queue.len() < max
-            && self.inbuf.len() < self.p.limits.decode.max_message_bytes
+            && self.inbuf.len() < self.decode_limits().max_message_bytes
         {
             if let Some(io) = self.io.as_mut() {
                 let mut tmp = [0u8; 4096];
@@ -780,6 +875,11 @@ impl Conn {
             if let Err(e) = self.handle(inc).await {
                 return e;
             }
+            if !self.persist.is_empty()
+                && let Err(e) = self.push_persistent().await
+            {
+                return e;
+            }
         }
     }
 
@@ -818,13 +918,24 @@ impl Conn {
                 self.dispatch(*decoded, raw).await
             }
             Incoming::Bad { failure, raw } => {
+                let by_part = failure.part.and_then(|pt| {
+                    self.p
+                        .malformed
+                        .bad_parts
+                        .iter()
+                        .find(|r| r.part == pt)
+                        .map(|r| r.reaction)
+                });
                 let (kind, reaction) = match (&failure.error, failure.message_id) {
                     (
                         BerError::Limit { .. } | BerError::TooManyElements | BerError::TooDeep,
                         Some(_),
                     ) => (AnomalyKind::LimitExceeded, self.p.malformed.limit_exceeded),
                     (_, None) => (AnomalyKind::BadEnvelope, self.p.malformed.undecodable),
-                    (_, Some(_)) => (AnomalyKind::BadOperation, self.p.malformed.bad_operation),
+                    (_, Some(_)) => (
+                        AnomalyKind::BadOperation,
+                        by_part.unwrap_or(self.p.malformed.bad_operation),
+                    ),
                 };
                 self.anomaly(
                     kind,
@@ -896,10 +1007,11 @@ impl Conn {
             | ProtocolOp::ModifyDnRequest(_)) => self.write(id, op, &controls).await,
             ProtocolOp::CompareRequest(c) => self.compare(id, c, &controls).await,
             ProtocolOp::AbandonRequest(target) => {
+                let effective = self.end_persistent(target, None).await?;
                 self.emit(LdapEvent::Abandon {
                     message_id: id,
                     target,
-                    effective: false,
+                    effective,
                 });
                 Ok(())
             }

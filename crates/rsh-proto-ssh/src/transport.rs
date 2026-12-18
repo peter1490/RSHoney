@@ -21,6 +21,8 @@ pub(crate) enum DecodeError {
 pub(crate) struct Packet {
     pub seq: u32,
     pub payload: Vec<u8>,
+    /// `padding_length` as received.
+    pub padding: u8,
 }
 
 /// zlib state for one direction.
@@ -215,7 +217,8 @@ impl Decoder {
                 OpenError::Mac => DecodeError::Mac,
                 OpenError::Length => DecodeError::BadLength(len),
             })?;
-        let pad = usize::from(*packet.get(4).ok_or(DecodeError::BadPadding)?);
+        let pad_u8 = *packet.get(4).ok_or(DecodeError::BadPadding)?;
+        let pad = usize::from(pad_u8);
         if pad < 4 || pad.checked_add(1).is_none_or(|p| p > body_len) {
             return Err(DecodeError::BadPadding);
         }
@@ -238,7 +241,11 @@ impl Decoder {
             }
             _ => payload,
         };
-        Ok(Some(Packet { seq, payload }))
+        Ok(Some(Packet {
+            seq,
+            payload,
+            padding: pad_u8,
+        }))
     }
 }
 

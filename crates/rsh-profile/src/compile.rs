@@ -9,6 +9,7 @@ use indexmap::IndexMap;
 use time::UtcOffset;
 use time::macros::format_description;
 
+use crate::coding::Coding;
 use crate::cond::{BytesMatcher, CondNames, PathPattern, compile_cond};
 use crate::error::{Diagnostic, Location, Severity};
 use crate::generators::{
@@ -17,21 +18,23 @@ use crate::generators::{
 };
 use crate::lit::TemplateSource;
 use crate::model::{
-    CompiledAction, CompiledBody, CompiledCredential, CompiledFlow, CompiledLayer, CompiledPack,
-    CompiledProfile, CompiledResponse, CompiledRoute, CompiledSeeded, CompiledState,
-    CompiledTransition, CompiledVar, Distribution, FactRef, FramingTemplate, HeaderTemplate,
-    HoneytokenDecl, HttpTemplate, Limits, RouteKey, walk_response,
+    CompiledAction, CompiledBody, CompiledCredential, CompiledFlow, CompiledInterim, CompiledLayer,
+    CompiledPack, CompiledProfile, CompiledResponse, CompiledRoute, CompiledScheme, CompiledSeeded,
+    CompiledState, CompiledTransition, CompiledVar, CompiledWrap, Distribution, FactRef,
+    FramingTemplate, HeaderTemplate, HoneytokenDecl, HttpTemplate, Limits, RouteKey, walk_headers,
+    walk_response,
 };
 use crate::plan::{ConnectionDisposition, LineEnding};
 use crate::spec::{
-    ActionSpec, BodySpec, ConditionSpec, ConnectionSpec, DistributionSpec, FlowSpec, FlowVarSpec,
-    FramingSpec, HeaderSpec, LineEndingSpec, MatchSpec, PROFILE_FORMAT, PackSpec, ProfileSpec,
-    RandomSpec, ResponseSpec, RouteFileSpec, TimeFormatSpec, TimeSourceSpec, ValueScope,
-    VariableSpec,
+    ActionSpec, AuthSchemeSpec, BodySpec, ConditionSpec, ConnectionSpec, DigestQopSpec,
+    DistributionSpec, FieldSourceSpec, FlowSpec, FlowVarSpec, FramingSpec, HeaderSpec,
+    InterimFileSpec, InterimPhaseSpec, InterimSpec, LineEndingSpec, MatchSpec, PROFILE_FORMAT,
+    PackSpec, ProfileSpec, RandomSpec, ResponseSpec, RouteFileSpec, TimeFormatSpec, TimeSourceSpec,
+    ValueScope, VariableSpec,
 };
 use crate::state::FlowValue;
 use crate::template::{
-    BUILTIN_ENCODERS, Encoder, FactPath, FlowNames, Names, Seg, Source, Template, VarId,
+    BUILTIN_ENCODERS, Encoder, FactPath, FlowNames, Names, ReqPart, Seg, Source, Template, VarId,
     compile_bytes, parse_expr, resolve_filter,
 };
 
@@ -50,6 +53,8 @@ pub(crate) struct CompileInput<'a> {
     pub profile: &'a ProfileSpec,
     pub profile_file: &'a str,
     pub routes: &'a [(String, RouteFileSpec)],
+    /// `interim/*.yaml`.
+    pub interims: &'a [(String, InterimFileSpec)],
     pub flows: &'a [(String, FlowSpec)],
     pub packs: &'a [PackInput],
     pub blobs: &'a BTreeMap<String, Bytes>,
@@ -227,7 +232,69 @@ fn compile_random(r: &RandomSpec) -> Result<RandomGen, String> {
                 number: NumberFormat::from(&i.number),
             }
         }
+        RandomSpec::OneOf(o) => {
+            if o.values.is_empty() || o.values.len() > MAX_RANDOM_LEN {
+                return Err(format!(
+                    "`one_of` lists between 1 and {MAX_RANDOM_LEN} values"
+                ));
+            }
+            if o.values.iter().any(|v| v.0.len() > MAX_RANDOM_LEN) {
+                return Err(format!(
+                    "a `one_of` value is at most {MAX_RANDOM_LEN} bytes"
+                ));
+            }
+            if !o.weights.is_empty() && o.weights.len() != o.values.len() {
+                return Err("`weights` has one weight per value".into());
+            }
+            let mut cumulative = Vec::with_capacity(o.values.len());
+            let mut total = 0u64;
+            for i in 0..o.values.len() {
+                let w = if o.weights.is_empty() {
+                    1
+                } else {
+                    o.weights.get(i).copied().unwrap_or(0)
+                };
+                total = total.saturating_add(u64::from(w));
+                cumulative.push(total);
+            }
+            if total == 0 {
+                return Err("`weights` sum to more than zero".into());
+            }
+            RandomGen::OneOf {
+                values: o.values.iter().map(|v| v.0.clone()).collect(),
+                cumulative,
+            }
+        }
+        RandomSpec::CharsRange(c) => {
+            range(c.min_length, c.max_length)?;
+            RandomGen::CharsRange {
+                min: c.min_length,
+                max: c.max_length,
+                alphabet: alphabet_chars(&c.alphabet)?,
+            }
+        }
+        RandomSpec::Bytes(b) => {
+            range(b.min_length, b.max_length)?;
+            RandomGen::Bytes {
+                min: b.min_length,
+                max: b.max_length,
+                encoding: b.encoding,
+            }
+        }
     })
+}
+
+/// A length range of a random generator: `min ≤ max`, `1 ≤ max ≤ MAX_RANDOM_LEN`.
+fn range(min: usize, max: usize) -> Result<(), String> {
+    if max == 0 || max > MAX_RANDOM_LEN {
+        return Err(format!(
+            "`max_length` must be between 1 and {MAX_RANDOM_LEN}"
+        ));
+    }
+    if min > max {
+        return Err("`min_length` is greater than `max_length`".into());
+    }
+    Ok(())
 }
 
 fn deps_of(generator: &Gen) -> Vec<VarId> {
@@ -439,6 +506,35 @@ impl<'a> Ctx<'a> {
     }
 
     fn compile_body(
+        &mut self,
+        spec: &BodySpec,
+        names: &Names<'_>,
+        seeded: Option<(usize, &HashMap<String, usize>)>,
+        loc: &Location,
+    ) -> Option<CompiledBody> {
+        let body = self.compile_body_source(spec, names, seeded, loc)?;
+        let Some(enc) = &spec.encode else {
+            return Some(body);
+        };
+        let coding = match Coding::compile(enc) {
+            Ok(c) => c,
+            Err(m) => {
+                self.diags.err(loc.child("encode"), m);
+                return None;
+            }
+        };
+        Some(match body {
+            // Constant bodies are coded once here.
+            CompiledBody::Static(b) => CompiledBody::Static(Bytes::from(coding.encode(&b))),
+            CompiledBody::Empty => CompiledBody::Static(Bytes::from(coding.encode(&[]))),
+            other => CompiledBody::Encoded {
+                inner: Box::new(other),
+                coding,
+            },
+        })
+    }
+
+    fn compile_body_source(
         &mut self,
         spec: &BodySpec,
         names: &Names<'_>,
@@ -767,8 +863,241 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// Compiles a challenge–response scheme of a credential extractor.
+fn compile_scheme(
+    cx: &mut Ctx<'_>,
+    spec: &AuthSchemeSpec,
+    loc: &Location,
+) -> Option<CompiledScheme> {
+    let token = |s: &str| -> bool {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?={}".contains(&b))
+    };
+    match spec {
+        AuthSchemeSpec::TokenExchange(t) => {
+            let mut ok = true;
+            if !token(&t.scheme) {
+                cx.diags.err(
+                    loc.child("token_exchange").child("scheme"),
+                    "not an HTTP token",
+                );
+                ok = false;
+            }
+            if !token(&t.header) {
+                cx.diags.err(
+                    loc.child("token_exchange").child("header"),
+                    "not a header name",
+                );
+                ok = false;
+            }
+            ok.then(|| CompiledScheme::TokenExchange {
+                mechanism: t.mechanism,
+                scheme: t.scheme.as_bytes().to_ascii_lowercase(),
+                header: t.header.as_bytes().to_ascii_lowercase(),
+                service: t.service.clone(),
+            })
+        }
+        AuthSchemeSpec::Digest(d) => {
+            let dl = loc.child("digest");
+            let mut ok = true;
+            if !token(&d.scheme) {
+                cx.diags.err(dl.child("scheme"), "not an HTTP token");
+                ok = false;
+            }
+            if !token(&d.header) {
+                cx.diags.err(dl.child("header"), "not a header name");
+                ok = false;
+            }
+            if d.algorithms.is_empty() {
+                cx.diags
+                    .err(dl.child("algorithms"), "at least one algorithm");
+                ok = false;
+            }
+            if !(16..=64).contains(&d.nonce.bytes) {
+                cx.diags
+                    .err(dl.child("nonce").child("bytes"), "16 to 64 bytes");
+                ok = false;
+            }
+            if d.nonce.lifetime_secs == 0 {
+                cx.diags.err(
+                    dl.child("nonce").child("lifetime_secs"),
+                    "limits are positive",
+                );
+                ok = false;
+            }
+            // Persona facts and literals only: the realm is rendered once per decoy.
+            let names = Names {
+                vars: &[],
+                encoders: Rc::clone(&cx.encoders),
+                honeytokens: &[],
+                flows: None,
+                params: None,
+                allow_req: false,
+                allow_body_len: false,
+                allow_input: false,
+            };
+            let realm = match compile_template(&d.realm, &names) {
+                Ok(t) => Some(t),
+                Err(m) => {
+                    cx.diags.err(dl.child("realm"), m);
+                    None
+                }
+            };
+            let realm = realm?;
+            if !collect_sources(|f| realm.walk(f))
+                .iter()
+                .all(|s| matches!(s, Source::Fact(_)))
+            {
+                cx.diags
+                    .err(dl.child("realm"), "the realm may only read persona facts");
+                ok = false;
+            }
+            let qop = d
+                .qop
+                .clone()
+                .unwrap_or_else(|| vec![DigestQopSpec::None, DigestQopSpec::Auth]);
+            if qop.is_empty() {
+                cx.diags
+                    .err(dl.child("qop"), "at least one quality of protection");
+                ok = false;
+            }
+            if let Some(nc) = &d.nonce_count
+                && !(1..=MAX_TRACKED_NONCES).contains(&nc.max_nonces)
+            {
+                cx.diags.err(
+                    dl.child("nonce_count").child("max_nonces"),
+                    format!("1 to {MAX_TRACKED_NONCES} nonces"),
+                );
+                ok = false;
+            }
+            ok.then(|| CompiledScheme::Digest {
+                realm,
+                scheme: d.scheme.as_bytes().to_ascii_lowercase(),
+                header: d.header.as_bytes().to_ascii_lowercase(),
+                algorithms: d.algorithms.clone(),
+                nonce: d.nonce,
+                service: d.service.clone(),
+                qop,
+                nonce_count: d.nonce_count,
+            })
+        }
+        AuthSchemeSpec::External(e) => {
+            if e.mechanism.as_deref().is_some_and(str::is_empty) {
+                cx.diags.err(
+                    loc.child("external").child("mechanism"),
+                    "a mechanism name is not empty",
+                );
+                return None;
+            }
+            Some(CompiledScheme::External)
+        }
+    }
+}
+
+/// Whether a status line is an interim one: code 100 to 199, except 101 (which ends HTTP/1).
+pub(crate) fn is_interim_status(line: &[u8]) -> bool {
+    crate::plan::parse_status_code(line).is_some_and(|c| (100..=199).contains(&c) && c != 101)
+}
+
+/// Compiles one interim response of a route, in the route's scope.
+fn compile_interim(
+    cx: &mut Ctx<'_>,
+    it: &InterimSpec,
+    view: &View<'_>,
+    params: Option<&[String]>,
+    flows: &HashMap<String, FlowNames>,
+    latency_names: &HashMap<String, usize>,
+    l: &Location,
+) -> Option<CompiledInterim> {
+    let when = match &it.when {
+        Some(w) => Some(cx.compile_cond_at(w, flows, true, params, &l.child("when"))?),
+        None => None,
+    };
+    let on_head = it.before == InterimPhaseSpec::Body;
+    if on_head && when.as_ref().is_some_and(|w| w.reads_body()) {
+        cx.diags.err(
+            l.child("when"),
+            "an interim response sent before the body cannot test the body",
+        );
+        return None;
+    }
+    // No body: `body.length` has nothing to measure.
+    let names = cx.names(view, params, true, false);
+    let status = match compile_template(&it.status, &names) {
+        Ok(t) => t,
+        Err(m) => {
+            cx.diags.err(l.child("status"), m);
+            return None;
+        }
+    };
+    if status.segs.iter().all(|s| matches!(s, Seg::Lit(_))) {
+        let line: Vec<u8> = status
+            .segs
+            .iter()
+            .flat_map(|s| match s {
+                Seg::Lit(b) => b.clone(),
+                Seg::Expr(_) => Vec::new(),
+            })
+            .collect();
+        if !is_interim_status(&line) {
+            cx.diags.err(
+                l.child("status"),
+                "an interim status line has a code from 100 to 199, other than 101",
+            );
+            return None;
+        }
+    }
+    let headers = cx.compile_headers(&it.headers, &names, &l.child("headers"));
+    let latency = match &it.latency {
+        Some(n) => match latency_names.get(n) {
+            Some(&i) => Some(i),
+            None => {
+                cx.diags
+                    .err(l.child("latency"), format!("unknown latency class `{n}`"));
+                return None;
+            }
+        },
+        None => None,
+    };
+    Some(CompiledInterim {
+        when,
+        phase: it.before,
+        status,
+        headers,
+        line_ending: match it.line_ending {
+            LineEndingSpec::Crlf => LineEnding::Crlf,
+            LineEndingSpec::Lf => LineEnding::Lf,
+        },
+        latency,
+        stateful_vars: Vec::new(),
+    })
+}
+
+/// Most nonces a Digest extractor tracks (`nonce_count.max_nonces`).
+pub(crate) const MAX_TRACKED_NONCES: usize = 100_000;
+
 fn compile_distribution(d: &DistributionSpec) -> Result<Distribution, String> {
     Ok(match d {
+        DistributionSpec::Split(sp) => {
+            let part = |d: &DistributionSpec, what: &str| -> Result<Distribution, String> {
+                if matches!(d, DistributionSpec::Split(_)) {
+                    return Err(format!("`{what}` of a split is not itself a split"));
+                }
+                compile_distribution(d).map_err(|e| format!("{what}: {e}"))
+            };
+            Distribution::Split {
+                first: Box::new(part(&sp.first_byte, "first_byte")?),
+                per_chunk: match &sp.per_chunk {
+                    Some(d) => Some(Box::new(part(d, "per_chunk")?)),
+                    None => None,
+                },
+                last: match &sp.last_byte {
+                    Some(d) => Some(Box::new(part(d, "last_byte")?)),
+                    None => None,
+                },
+            }
+        }
         DistributionSpec::FixedUs(v) => Distribution::Fixed(*v),
         DistributionSpec::QuantilesUs(q) => {
             if q.is_empty() {
@@ -844,6 +1173,38 @@ fn limits_from(spec: &crate::spec::LimitsSpec, diags: &mut Diags, loc: &Location
             None => d.max_eval_depth,
         },
         max_near_misses: d.max_near_misses,
+        // Zero retries is meaningful (fail on the first conflict).
+        max_state_retries: spec.max_state_retries.unwrap_or(d.max_state_retries),
+        max_auth_exchanges: pick(
+            spec.max_auth_exchanges,
+            d.max_auth_exchanges,
+            "max_auth_exchanges",
+            diags,
+        ),
+        max_auth_token_bytes: pick(
+            spec.max_auth_token_bytes,
+            d.max_auth_token_bytes,
+            "max_auth_token_bytes",
+            diags,
+        ),
+        max_handler_effects: pick(
+            spec.max_handler_effects,
+            d.max_handler_effects,
+            "max_handler_effects",
+            diags,
+        ),
+        max_handler_state_keys: pick(
+            spec.max_handler_state_keys,
+            d.max_handler_state_keys,
+            "max_handler_state_keys",
+            diags,
+        ),
+        max_handler_state_bytes: pick(
+            spec.max_handler_state_bytes,
+            d.max_handler_state_bytes,
+            "max_handler_state_bytes",
+            diags,
+        ),
     }
 }
 
@@ -907,7 +1268,10 @@ fn stateful_order(direct: &BTreeSet<VarId>, vars: &[CompiledVar], rank: &[usize]
 }
 
 fn source_uses_request(s: &Source) -> bool {
-    matches!(s, Source::Req(_) | Source::Auth(_) | Source::Param(_))
+    matches!(
+        s,
+        Source::Req(_) | Source::Auth(_) | Source::Param(_) | Source::RequestCount(_)
+    )
 }
 
 /// True when the templates' variable closure reads the request.
@@ -1376,13 +1740,39 @@ pub(crate) fn compile(
     let mut credentials = Vec::new();
     for (i, c) in p.credentials.iter().enumerate() {
         let l = root.child("credentials").index(i);
-        if c.username.is_none() && c.password.is_none() {
-            cx.diags
-                .err(l.clone(), "an extractor reads a username or a password");
+        let fields = c.username.is_some() || c.password.is_some() || c.domain.is_some();
+        match (&c.scheme, fields) {
+            (None, _) if c.username.is_none() && c.password.is_none() => {
+                cx.diags
+                    .err(l.clone(), "an extractor reads a username or a password");
+            }
+            (Some(_), true) => cx.diags.err(
+                l.clone(),
+                "an extractor with a `scheme` reads no `username`, `password` or `domain`",
+            ),
+            _ => {}
         }
+        let scheme = match &c.scheme {
+            None => None,
+            Some(sch) => compile_scheme(&mut cx, sch, &l.child("scheme")),
+        };
         if let Some(when) =
             cx.compile_cond_at(&c.when, &profile_flows, false, None, &l.child("when"))
         {
+            let body_field = |f: &Option<FieldSourceSpec>| {
+                matches!(f, Some(FieldSourceSpec::Form(_) | FieldSourceSpec::Json(_)))
+            };
+            let head_only = !when.reads_body()
+                && !body_field(&c.username)
+                && !body_field(&c.password)
+                && !body_field(&c.domain);
+            let verdict_mechanism = match (&c.scheme, &scheme) {
+                (_, Some(CompiledScheme::Digest { .. })) => None,
+                (Some(AuthSchemeSpec::External(e)), _) => {
+                    Some(e.mechanism.clone().unwrap_or_else(|| c.mechanism.clone()))
+                }
+                _ => Some(c.mechanism.clone()),
+            };
             credentials.push(CompiledCredential {
                 id: c.id.clone(),
                 when,
@@ -1391,6 +1781,9 @@ pub(crate) fn compile(
                 password: c.password.clone(),
                 domain: c.domain.clone(),
                 split_domain: c.split_domain,
+                scheme,
+                head_only,
+                verdict_mechanism,
             });
         }
     }
@@ -1610,12 +2003,14 @@ pub(crate) fn compile(
     // --- Layers --------------------------------------------------------------------------------
     let mut layers: Vec<CompiledLayer> = Vec::new();
     let mut layer_ids: HashMap<String, usize> = HashMap::new();
+    let mut wrap_sources: Vec<(usize, usize, Vec<Source>, Location)> = Vec::new();
     if p.layers.is_empty() {
         layers.push(CompiledLayer {
             id: "default".into(),
             answers_when: None,
             next_on_no_match: false,
             fallback: None,
+            wraps: Vec::new(),
         });
     }
     for (i, ly) in p.layers.iter().enumerate() {
@@ -1639,12 +2034,71 @@ pub(crate) fn compile(
                 None
             }
         };
+        let mut wraps = Vec::new();
+        if !ly.wrap.is_empty() && i + 1 == p.layers.len() {
+            cx.diags.warn(
+                l.child("wrap"),
+                "the last layer has no layer behind it; its `wrap` never applies",
+            );
+        }
+        let view = View {
+            vars: vec![&profile_vars],
+            hts: vec![&profile_hts],
+            flows: Some(&profile_flows),
+            allow_req: true,
+            allow_input: false,
+        };
+        for (wi, w) in ly.wrap.iter().enumerate() {
+            let wl = l.child("wrap").index(wi);
+            let when = match &w.when {
+                Some(c) => {
+                    match cx.compile_cond_at(c, &profile_flows, true, None, &wl.child("when")) {
+                        Some(c) => Some(c),
+                        None => continue,
+                    }
+                }
+                None => None,
+            };
+            for (hi, h) in w.set_headers.iter().enumerate() {
+                if matches!(h, HeaderSpec::Raw(_)) {
+                    cx.diags.err(
+                        wl.child("set_headers").index(hi),
+                        "`set_headers` entries name their header (`[name, value]`)",
+                    );
+                }
+            }
+            let names = cx.names(&view, None, true, false);
+            let set = cx.compile_headers(&w.set_headers, &names, &wl.child("set_headers"));
+            let prepend =
+                cx.compile_headers(&w.prepend_headers, &names, &wl.child("prepend_headers"));
+            let append = cx.compile_headers(&w.append_headers, &names, &wl.child("append_headers"));
+            let sources = collect_sources(|f| {
+                walk_headers(&set, f);
+                walk_headers(&prepend, f);
+                walk_headers(&append, f);
+            });
+            wrap_sources.push((layers.len(), wraps.len(), sources, wl));
+            wraps.push(CompiledWrap {
+                when,
+                status: w.status.as_ref().map(crate::cond::Range::from),
+                remove: w
+                    .remove_headers
+                    .iter()
+                    .map(|n| n.as_bytes().to_ascii_lowercase())
+                    .collect(),
+                set,
+                prepend,
+                append,
+                stateful_vars: Vec::new(),
+            });
+        }
         layer_ids.insert(ly.id.clone(), layers.len());
         layers.push(CompiledLayer {
             id: ly.id.clone(),
             answers_when,
             next_on_no_match: ly.on_no_match == crate::spec::NoMatchSpec::Next,
             fallback: None,
+            wraps,
         });
     }
 
@@ -1662,6 +2116,19 @@ pub(crate) fn compile(
             route_files.push((f.as_str(), r, Some(pi)));
         }
     }
+    // Interim responses, by the route they precede.
+    let mut interim_by_route: HashMap<&str, Vec<(Location, &InterimSpec)>> = HashMap::new();
+    for (file, f) in input.interims {
+        for (ii, it) in f.interim.iter().enumerate() {
+            let il = Location::new(file.as_str(), "").child("interim").index(ii);
+            interim_by_route
+                .entry(it.route.as_str())
+                .or_default()
+                .push((il, it));
+        }
+    }
+    // (route, interim, sources) of each compiled interim response.
+    let mut interim_sources: Vec<(usize, usize, Vec<Source>)> = Vec::new();
     let mut order = 0usize;
     for (file, rf, pack) in route_files {
         for (ri, r) in rf.routes.iter().enumerate() {
@@ -1718,14 +2185,16 @@ pub(crate) fn compile(
                         cx.diags.err(el.child("method"), "method is not empty");
                         continue;
                     }
-                    // Persona facts and literals only: the target is rendered once per decoy.
+                    // Persona facts and literals are rendered once per decoy; the local
+                    // address (`req.local_ip`, `req.local_port`, `req.local_host`) once per
+                    // request, for absolute-form targets naming the address the client hit.
                     let names = Names {
                         vars: &[],
                         encoders: Rc::clone(&cx.encoders),
                         honeytokens: &[],
                         flows: None,
                         params: None,
-                        allow_req: false,
+                        allow_req: true,
                         allow_body_len: false,
                         allow_input: false,
                     };
@@ -1736,15 +2205,30 @@ pub(crate) fn compile(
                             continue;
                         }
                     };
-                    key_sources = collect_sources(|f| target.walk(f));
-                    if !key_sources.iter().all(|s| matches!(s, Source::Fact(_))) {
-                        cx.diags
-                            .err(el.child("target"), "the target may only read persona facts");
+                    let sources = collect_sources(|f| target.walk(f));
+                    let local = |s: &Source| {
+                        matches!(
+                            s,
+                            Source::Req(ReqPart::LocalIp | ReqPart::LocalPort | ReqPart::LocalHost)
+                        )
+                    };
+                    if !sources
+                        .iter()
+                        .all(|s| matches!(s, Source::Fact(_)) || local(s))
+                    {
+                        cx.diags.err(
+                            el.child("target"),
+                            "the target may only read persona facts and `req.local_ip`, \
+                             `req.local_port`, `req.local_host`",
+                        );
                         continue;
                     }
+                    let per_connection = sources.iter().any(local);
+                    key_sources = sources.into_iter().filter(|s| !local(s)).collect();
                     RouteKey::ExactRendered {
                         method: e.method.0.clone(),
                         target,
+                        per_connection,
                     }
                 }
                 MatchSpec::Exact(e) => {
@@ -1912,6 +2396,23 @@ pub(crate) fn compile(
             }
             let mut sources = collect_sources(|f| walk_response(&response, &packs, f));
             sources.extend(key_sources);
+            let mut interim = Vec::new();
+            for (il, it) in interim_by_route.remove(r.id.as_str()).unwrap_or_default() {
+                if let Some(ci) = compile_interim(
+                    &mut cx,
+                    it,
+                    &view,
+                    params.as_deref(),
+                    fview,
+                    &latency_names,
+                    &il,
+                ) {
+                    let isrc = collect_sources(|f| ci.walk(f));
+                    sources.extend(isrc.iter().cloned());
+                    interim_sources.push((routes.len(), interim.len(), isrc));
+                    interim.push(ci);
+                }
+            }
             route_sources.push((sources, l.clone()));
             route_ids.insert(r.id.clone(), routes.len());
             routes.push(CompiledRoute {
@@ -1932,8 +2433,18 @@ pub(crate) fn compile(
                 order,
                 stateful_vars: Vec::new(),
                 before_body: r.before_body.map(|b| b.body),
+                interim,
             });
         }
+    }
+    let mut orphans: Vec<(Location, &str)> = interim_by_route
+        .into_iter()
+        .flat_map(|(id, v)| v.into_iter().map(move |(l, _)| (l, id)))
+        .collect();
+    orphans.sort_by(|a, b| (&a.0.file, &a.0.path).cmp(&(&b.0.file, &b.0.path)));
+    for (l, id) in orphans {
+        cx.diags
+            .err(l.child("route"), format!("unknown route `{id}`"));
     }
 
     // --- Fallbacks -----------------------------------------------------------------------------
@@ -2033,15 +2544,8 @@ pub(crate) fn compile(
     }
     for (pi, pk) in packs.iter_mut().enumerate() {
         for (si, s) in pk.seeded.iter_mut().enumerate() {
-            let sources = collect_sources(|f| match &s.body {
-                CompiledBody::Template(t) => t.walk(f),
-                CompiledBody::Spliced { splices, .. } => {
-                    for (_, _, t) in splices {
-                        t.walk(f);
-                    }
-                }
-                _ => {}
-            });
+            // Seeded content is never itself seeded, so no pack table is needed.
+            let sources = collect_sources(|f| crate::model::walk_body(&s.body, &[], f));
             if uses_request(&sources, &vars) {
                 let dir = input
                     .packs
@@ -2076,6 +2580,16 @@ pub(crate) fn compile(
         }
         route.stateful_vars = stateful_order(&var_refs(&sources), &vars, &rank);
     }
+    for (li, wi, sources, _) in &wrap_sources {
+        if let Some(w) = layers.get_mut(*li).and_then(|l| l.wraps.get_mut(*wi)) {
+            w.stateful_vars = stateful_order(&var_refs(sources), &vars, &rank);
+        }
+    }
+    for (ri, ii, sources) in &interim_sources {
+        if let Some(ci) = routes.get_mut(*ri).and_then(|r| r.interim.get_mut(*ii)) {
+            ci.stateful_vars = stateful_order(&var_refs(sources), &vars, &rank);
+        }
+    }
 
     // --- Facts referenced ------------------------------------------------------------------------
     let mut fact_refs: Vec<FactRef> = Vec::new();
@@ -2107,6 +2621,18 @@ pub(crate) fn compile(
     }
     for (ri, (sources, loc)) in route_sources.iter().enumerate() {
         push_facts(sources, loc, routes.get(ri).and_then(|r| r.pack));
+    }
+    for (_, _, sources, loc) in &wrap_sources {
+        push_facts(sources, loc, None);
+    }
+    for (ci, c) in credentials.iter().enumerate() {
+        if let Some(CompiledScheme::Digest { realm, .. }) = &c.scheme {
+            push_facts(
+                &collect_sources(|f| realm.walk(f)),
+                &root.child("credentials").index(ci).child("scheme"),
+                None,
+            );
+        }
     }
     for (name, (t, _)) in &texts {
         push_facts(
@@ -2178,6 +2704,60 @@ pub(crate) fn compile(
     if cx.diags.has_errors() {
         return Err(cx.diags.0);
     }
+    let mut count_scopes = Vec::new();
+    {
+        let mut add = |c: &crate::cond::Cond| c.count_scopes(&mut count_scopes);
+        for l in &layers {
+            l.answers_when.iter().for_each(&mut add);
+            for w in &l.wraps {
+                w.when.iter().for_each(&mut add);
+            }
+        }
+        for r in &routes {
+            r.when.iter().for_each(&mut add);
+            for i in &r.interim {
+                i.when.iter().for_each(&mut add);
+            }
+        }
+        for f in &flows {
+            for t in &f.transitions {
+                t.guard.iter().for_each(&mut add);
+            }
+        }
+        for c in &credentials {
+            add(&c.when);
+        }
+    }
+    // Scopes `request_count(…)` reads in templates.
+    {
+        let mut add = |s: &Source| {
+            if let Source::RequestCount(f) = s
+                && !count_scopes.contains(&f.scope)
+            {
+                count_scopes.push(f.scope);
+            }
+        };
+        for v in &vars {
+            v.generator.walk(&mut add);
+        }
+        for (sources, _) in &route_sources {
+            sources.iter().for_each(&mut add);
+        }
+        for (_, _, sources, _) in &wrap_sources {
+            sources.iter().for_each(&mut add);
+        }
+        for f in &flows {
+            for t in &f.transitions {
+                for a in &t.actions {
+                    if let CompiledAction::Set(_, tp) = a {
+                        tp.walk(&mut add);
+                    }
+                }
+            }
+        }
+    }
+    let mut latency_names: Vec<(String, usize)> = latency_names.into_iter().collect();
+    latency_names.sort_by_key(|(_, i)| *i);
     Ok((
         CompiledProfile {
             vars,
@@ -2189,11 +2769,13 @@ pub(crate) fn compile(
             packs,
             credentials,
             latency,
+            latency_names: latency_names.into_iter().map(|(n, _)| n).collect(),
             default_latency,
             texts,
             miss_fallback,
             fact_refs,
             limits,
+            count_scopes,
         },
         cx.diags.0,
     ))

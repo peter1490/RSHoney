@@ -86,6 +86,13 @@ pub(crate) fn le_u16(buf: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_le_bytes([s[0], s[1]]))
 }
 
+/// Little-endian `u32` at `offset`.
+pub(crate) fn le_u32(buf: &[u8], offset: usize) -> Option<u32> {
+    let mut a = [0u8; 4];
+    a.copy_from_slice(sub(buf, offset, 4)?);
+    Some(u32::from_le_bytes(a))
+}
+
 /// Little-endian `u64` at `offset`.
 pub(crate) fn le_u64(buf: &[u8], offset: usize) -> Option<u64> {
     let mut a = [0u8; 8];

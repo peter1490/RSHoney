@@ -409,6 +409,14 @@ pub struct AsConfig {
     /// Answer when the request carries only pre-authentication types the façade does not
     /// implement (PKINIT, FAST, encrypted challenge…).
     pub unsupported_preauth: Outcome,
+    /// Answer to a request armored with FAST (PA-FX-FAST) and no encrypted timestamp.
+    /// Absent: `unsupported_preauth`.
+    #[serde(default)]
+    pub fast: Option<Outcome>,
+    /// Answer to a PKINIT request (PA-PK-AS-REQ, either form) and no encrypted timestamp.
+    /// Absent: `unsupported_preauth`. The certificate is captured either way.
+    #[serde(default)]
+    pub pkinit: Option<Outcome>,
     /// Whether an AS-REQ may obtain a ticket for a service other than the ticket-granting
     /// service (refused with `policy` otherwise).
     pub service_tickets: bool,
@@ -505,6 +513,85 @@ pub struct TicketConfig {
     pub last_req: Vec<LastReq>,
     /// key-expiration.
     pub key_expiration: KeyExpiration,
+    /// A PAC built from this section and the directory, signed with the decoy's keys.
+    /// Absent: no PAC (only `authorization_data`).
+    #[serde(default)]
+    pub pac: Option<PacConfig>,
+}
+
+/// One buffer of a built PAC, in emission order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PacBuffer {
+    /// `KERB_VALIDATION_INFO` (type 1), from the directory's `pac` identity.
+    LogonInfo,
+    /// `PAC_CLIENT_INFO` (type 10).
+    ClientInfo,
+    /// `UPN_DNS_INFO` (type 12), with the SAM name and SID when `upn_dns_flags` has 0x2.
+    UpnDnsInfo,
+    /// `PAC_ATTRIBUTES_INFO` (type 17): whether the client asked for the PAC.
+    Attributes,
+    /// `PAC_REQUESTOR` (type 18): the account SID.
+    Requestor,
+    /// Server signature (type 6), keyed with the ticket's key.
+    ServerChecksum,
+    /// KDC signature (type 7), keyed with the decoy's ticket-granting key.
+    KdcChecksum,
+    /// Any buffer, verbatim (for example captured claims).
+    Raw {
+        /// ulType.
+        ul_type: u32,
+        /// Contents, hex.
+        hex: String,
+    },
+}
+
+/// Fixed `KERB_VALIDATION_INFO` values that are not per account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PacLogonConfig {
+    /// `UserFlags` (`LOGON_EXTRA_SIDS` is added when extra SIDs are present).
+    pub user_flags: u32,
+    /// Attributes of every group membership.
+    pub group_attributes: u32,
+    /// Attributes of every extra SID.
+    pub extra_sid_attributes: u32,
+    /// `LogoffTime` and `KickOffTime`, as FILETIME values.
+    pub logoff_time: u64,
+    pub kickoff_time: u64,
+    /// `PasswordMustChange`, as a FILETIME value.
+    pub password_must_change: u64,
+    /// `PasswordCanChange` = `PasswordLastSet` plus this many seconds (absent: zero).
+    #[serde(default)]
+    pub password_can_change_after_secs: Option<u64>,
+}
+
+/// How tickets carry a PAC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PacConfig {
+    /// Put a PAC in ticket-granting tickets.
+    pub in_tgt: bool,
+    /// Put a PAC in service tickets (from the AS, or from the TGS when the TGT had one).
+    pub in_service_tickets: bool,
+    /// A PA-PAC-REQUEST with `include-pac` false suppresses the PAC.
+    pub honour_pac_request: bool,
+    /// PACTYPE `Version`.
+    pub version: u32,
+    /// Buffers, in order.
+    pub buffers: Vec<PacBuffer>,
+    /// The account domain SID (`S-1-5-21-…`).
+    pub domain_sid: String,
+    /// `LogonDomainName` (NetBIOS).
+    pub logon_domain_name: String,
+    /// `LogonServer`.
+    pub logon_server: String,
+    /// The DNS domain name of `UPN_DNS_INFO`.
+    pub dns_domain_name: String,
+    /// `UPN_DNS_INFO` flags.
+    pub upn_dns_flags: u32,
+    /// Fixed logon values.
+    pub logon: PacLogonConfig,
 }
 
 /// Allow or refuse an option.
@@ -917,6 +1004,12 @@ pub struct RateConfig {
     pub max_sources: usize,
     /// Over-budget behaviour.
     pub over_budget: OverBudget,
+    /// Aggregation window of `RateLimited` events, ms: the first over-budget datagram of a
+    /// window (per budget and answer) gets its event, the others are counted and reported
+    /// once as a `rate_limited_summary` anomaly when the window ends. 0: one event per
+    /// datagram.
+    #[serde(default)]
+    pub event_window_ms: u64,
 }
 
 /// A delay range.
@@ -993,6 +1086,35 @@ pub struct KpasswdConfig {
     pub malformed: KpasswdResult,
     /// Result when the AP-REQ does not verify.
     pub auth_error: KpasswdResult,
+    /// Requests whose ticket verifies: decrypted, the new password captured, and answered
+    /// per this section (the password is never changed). Absent: they get `auth_error`.
+    #[serde(default)]
+    pub change: Option<KpasswdChange>,
+}
+
+/// How the result of an authenticated password change is carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KpasswdReplyForm {
+    /// AP-REP and KRB-PRIV, keyed like a real answer (RFC 3244).
+    Priv,
+    /// KRB-ERROR, like the failure results.
+    Error,
+}
+
+/// Answers to authenticated password-change requests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KpasswdChange {
+    /// Result of a decrypted request.
+    pub result: KpasswdResult,
+    /// How it is carried.
+    pub reply: KpasswdReplyForm,
+    /// Write the decoy's address as the KRB-PRIV `s-address`.
+    pub s_address: bool,
+    /// Result when the ticket verifies but the authenticator or KRB-PRIV does not decrypt or
+    /// decode.
+    pub undecryptable: KpasswdResult,
 }
 
 fn check_hex(path: &str, hex: &str, max: usize) -> Result<(), PersonaError> {
@@ -1172,6 +1294,34 @@ impl KdcPersona {
             ));
         }
         check_hex("tickets.transited_hex", &t.transited_hex, 1024)?;
+        if let Some(pac) = &t.pac {
+            crate::pac::Sid::parse(&pac.domain_sid)
+                .map_err(|e| perr("tickets.pac.domain_sid", &e.to_string()))?;
+            if pac.buffers.len() > 32 {
+                return Err(perr("tickets.pac.buffers", "more than 32 buffers"));
+            }
+            let count = |b: &PacBuffer| pac.buffers.iter().filter(|x| *x == b).count();
+            if count(&PacBuffer::ServerChecksum) != 1 || count(&PacBuffer::KdcChecksum) != 1 {
+                return Err(perr(
+                    "tickets.pac.buffers",
+                    "exactly one server_checksum and one kdc_checksum",
+                ));
+            }
+            for (i, b) in pac.buffers.iter().enumerate() {
+                if let PacBuffer::Raw { hex, .. } = b {
+                    check_hex(&format!("tickets.pac.buffers[{i}].hex"), hex, 16_384)?;
+                }
+            }
+            for (field, v) in [
+                ("logon_domain_name", &pac.logon_domain_name),
+                ("logon_server", &pac.logon_server),
+                ("dns_domain_name", &pac.dns_domain_name),
+            ] {
+                if v.len() > 256 {
+                    return Err(perr("tickets.pac", &format!("{field} longer than 256")));
+                }
+            }
+        }
         for (name, rules) in [
             ("tickets.tgt_flags", &t.tgt_flags),
             ("tickets.service_flags", &t.service_flags),
@@ -1212,17 +1362,25 @@ impl KdcPersona {
                 EData::Raw { hex } => check_hex(&format!("{path}.e_data"), hex, 4096)?,
             }
         }
-        if matches!(
-            self.as_exchange.unsupported_preauth,
-            Outcome::ResponseTooBig
-                | Outcome::RateLimited
-                | Outcome::RequestTooLarge
-                | Outcome::LengthHighBit
-        ) {
-            return Err(perr(
+        for (path, o) in [
+            (
                 "as_exchange.unsupported_preauth",
-                "not a request outcome",
-            ));
+                Some(self.as_exchange.unsupported_preauth),
+            ),
+            ("as_exchange.fast", self.as_exchange.fast),
+            ("as_exchange.pkinit", self.as_exchange.pkinit),
+        ] {
+            if matches!(
+                o,
+                Some(
+                    Outcome::ResponseTooBig
+                        | Outcome::RateLimited
+                        | Outcome::RequestTooLarge
+                        | Outcome::LengthHighBit
+                )
+            ) {
+                return Err(perr(path, "not a request outcome"));
+            }
         }
         check_delay("pacing.success", &self.pacing.success)?;
         check_delay("pacing.error", &self.pacing.error)?;

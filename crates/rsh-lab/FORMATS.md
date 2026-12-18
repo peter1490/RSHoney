@@ -44,7 +44,8 @@ lab/captures/<capture_id>/
 | `steps` | `[{index, kind, t_start_us, t_end_us, tx?: [a,b], rx?: [a,b], end?, response_us?, error?}]` — `tx`/`rx` are ranges in the application streams; `end` ∈ `complete`, `idle`, `eof`, `reset`, `timeout`, `max-bytes`, `refused`, `error`; `response_us` = first byte of this `recv` minus the last write before it |
 | `tx`, `rx` | `{sha256, len}` blobs: every application byte written / read |
 | `events` | `[{t_us, dir: tx|rx, off, len}]` every read and write in time order (one `rx` event per UDP datagram) |
-| `expansions` | `[{expr, value, step, off, len}]` placeholder values and where they are in `tx` |
+| `expansions` | `[{expr, value, step, off, len}]` placeholder values and where they are in `tx` (format-2 `fact.*`, `var.*` and `len*` placeholders included) |
+| `extractions` | corpus format 2: `[{var, step, off, len}]` values extracted by `recv.extract`, located in `rx` (absent when none) |
 | `tls` | `[{at_step?, t_us, version, cipher_suite, alpn?, sni?, certs: [blob…]}]` (`at_step` null for `transport: tls`) |
 | `wire` | TLS only: `{tx, rx, events}` raw wire bytes (records included) |
 | `outcome` | `{kind, by, t_us, detail?}`; `kind` ∈ `fin`, `rst`, `timeout`, `open`, `refused`, `connect-timeout`, `tls-error`, `io-error`; `by` ∈ `server`, `client`, `none` |
@@ -109,7 +110,7 @@ the value was seen to change.
 | `counter` | `base`, `width?`, `step_min`, `step_max` | increase between requests by a step in range |
 | `random` | `alphabet`, `len_min`, `len_max`, `structure` (tagged by `kind`: `uuid {version, upper}`, `decimal`, `hex`, `base64 {padded}`, `base64-url`, `token`, `text`, `binary`), `entropy {max_bits_per_char, observed_bits_per_char, estimated_bits}`, `fixed: [{pos, byte}]`, `distinct`, `samples` | draw a fresh value with that alphabet, length, structure and fixed positions |
 | `enumerated` | `values` | pick one of the values |
-| `persona` | `fact`, `transform` (`identity`, `lower`, `upper`, `first-label`, `first-label-upper`, `hex`, `hex-upper`, `base64`, `url-encoded`), `confirmed`, `alternatives` | write the persona fact through the transform (`confirmed`: seen to follow the fact across variants) |
+| `persona` | `fact`, `transform` (`identity`, `lower`, `upper`, `first-label`, `first-label-upper`, `hex`, `hex-upper`, `base64`, `url-encoded`), `confirmed`, `alternatives`, `index` | write the persona fact through the transform (`confirmed`: seen to follow the fact across variants; `index`: which value of a fact with several values, from 0, absent for a single value) |
 | `client` | `source` (`placeholder:<expr>@<n>`, `target.host`, `target.addr`, `target.port`, `client.addr`, `client.port`), `transform`, `confirmed` | reflect that request value |
 | `length` | `of` (`body`/`chunk`), `base` (10/16) | write the actual length |
 | `state` | `source: {kind: echo, field}` or `{kind: condition, by_label}` | repeat an earlier field of the connection / depend on history |
@@ -202,12 +203,36 @@ Before the rules, the target's `host:port`, host, vhost, port (whole number) and
 (≥ 4 characters) are replaced by `{{hostport}}`, `{{host}}`, `{{vhost}}`, `{{port}}` and
 `{{fact:<key>}}`.
 
+## 4.1 Fingerprints and consistency — `rsh-lab/fingerprints@1`, `rsh-lab/consistency@1`
+
+`rsh-lab fingerprints --reference <captures>… --candidate <captures>… --json f.json
+--consistency c.json --report r.md` measures, through `rsh-fingerprint`, per probe and over
+every run: `ja3s` (the server's TLS records from `wire.rx`: ServerHello version, cipher and
+extension order as on the wire), `x509_shape[<n>]` (every certificate presented, leaf 0),
+`tls_session` (`<version> <cipher> alpn=<alpn|->`), `hassh_server` (responses that start with
+`SSH-`) and `http_server_headers@<step>` (header order and casing of every HTTP response).
+`{schema, tool, kinds, checked, passed, items: [{probe, kind, reference: [values], candidate:
+[values], passed, detail?}], parse_errors}`: an item passes when every candidate value is a
+reference value; a kind seen on one side only fails.
+
+Consistency relates what the services of one host say about it, per service: `Server` header
+values (`<svc>.http.server`), hosts of absolute `Location` headers
+(`<svc>.http.location-host`), the leaf certificate's subject CN and DNS SANs
+(`<svc>.tls.cert-names`), the SSH identification line (`<svc>.ssh.identification`).
+`{schema, tool, sources: {<source>: distinct values}, checked, passed, relations: [{kind:
+shared|single, sources, passed, detail}]}`: every pair of sources sharing a value on the
+reference must share one on the candidate; a source with one value on the reference must have
+one on the candidate. Values are compared as captured, so a candidate with its own persona
+keeps a relation (its certificate names its own host) without matching the reference's values.
+
 ## 5. Score — `rsh-lab/score@1`
 
 `{schema, tool, verdict: pass|fail|incomplete, score, components: [{name, state, value?, threshold?, detail}], gate}`;
 components `bytes`, `tools`, `timing`, `fingerprints`, `detectors`, `consistency`; `state` ∈
 `passed`, `failed`, `not-measured`, `waived`. The gate passes only when nothing failed and
 nothing required is unmeasured; `score` (0–100) is a weighted mean for trends only.
+`rsh-lab score --fingerprints f.json --consistency c.json` measures those two components
+(passed when every item passes); without them they stay `not-measured`.
 
 ### Gate file (`rsh-lab score --gate gate.yaml`)
 
@@ -345,9 +370,24 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
   outcome. A server FIN that comes more than `idle_close_ms` after the last response byte in
   every run, with every request fully sent, is an idle timeout: the route keeps the
   connection, and `profile.yaml` gets `connection_policy: {timeouts: {keepalive_idle:
-  {after_ms: <shortest observed gap>}}}` (the only policy value written; everything else is
-  the engine default); **latency** per route class (`class:<x>`, else the probe) as a quantile
+  {after_ms: <shortest observed gap>}}}`; **latency** per route class (`class:<x>`, else the probe) as a quantile
   distribution of the captured response times.
+- **Interim responses**: a 1xx message other than `101` belongs to the exchange of the next
+  final message. A constant `100 Continue` answering `Expect: 100-continue` compiles to the
+  engine's interim policy, `connection_policy.interim: {expect_continue: [<bytes>],
+  only_with_body, min_version}`: one policy for the whole profile, so every such request of
+  every probe must have received the same bytes (a request with the expectation and no interim
+  response, unless answered on the head, fails its probe). `only_with_body` is true when every
+  observed request declared a body, `min_version` is the lowest version observed: outside
+  what was observed the engine sends none. Other 1xx codes (102, 103), a 100 to a request
+  without the expectation, or interim bytes that vary have no runtime form (probe error).
+  These, `timeouts.keepalive_idle` and the probe-level forms below are the only
+  `connection_policy` values written; everything else is the engine default.
+- **Request position**: routes sharing a key that no request feature separates are told apart
+  by the request's position in its connection when their members' positions are disjoint
+  (`when: {request_count: {scope: session, min, max}}`, contiguous positions as one range;
+  reported as a `request-count` flow: Apache's `Keep-Alive: timeout=5, max=<101 − n>`);
+  connection history (`flow_state`, reported as `history`) comes after.
 - **Persona separation**: every persona value is a `facts.*` reference. Compile fails when a
   reference-specific literal survives in a compiled file: target host, service host, vhost,
   SNI, any fact value in identity, lower, upper, hex, base64 or URL-encoded form (≥
@@ -428,8 +468,34 @@ than template expressions, or a blob byte is not covered by equal capture bytes.
 
 ### Compile report — `rsh-lab/compile@1`
 
-`{schema, profile, digest, routes, probes: [{set, probe, tier: exact|parametric|class|failed|skipped, routes, errors}], proposals: [{kind, family, route, members, trained, held_out, accepted, reason, exceptions?}], flows: [{kind: history|issued-value|connection-policy, detail}], unproven, required_facts: [{path, note}], warnings, errors: [{set, probe, field?, message}]}`.
+`{schema, profile, digest, routes, probes: [{set, probe, tier: exact|parametric|class|failed|skipped, routes, errors}], proposals: [{kind, family, route, members, trained, held_out, accepted, reason, exceptions?, exclusions?}], flows: [{kind: history|request-count|issued-value|connection-policy, detail}], unproven, required_facts: [{path, note}], warnings, errors: [{set, probe, field?, message}], runtime_needs: [{form, probes}]}`.
 Skip reasons start with `not compiled: `.
+`exclusions` (class proposals) lists the conditions added to an accepted rule so that its
+exceptions (requests the rule covers but the reference answered otherwise) fall outside it,
+only when the exceptions are fewer than the requests the rule answers in its own form (else
+the rule's answer is the product's answer to unseen requests and the exceptions are only
+reported): `{condition, covers}`, a
+`not path contains <n-gram>` shared by at least two exceptions and absent from every kept
+member, else `not path one_of [...]`, at most 8; the rule with its exclusions is checked
+again through the runtime against every member, and a failing check drops the exclusions
+(the rule is then refused as before).
+`runtime_needs` groups the probe errors whose cause is a generator or form the runtime lacks
+(message prefix `needs <form>:`): random characters with a length range, random choice
+among fixed values (`one_of`), random bytes. When a compile fails, `--report` still gets a
+report with the errors and these needs.
+
+Generators the runtime has are preferred to errors: a variable-length decimal or hex random
+value becomes `random: {integer: {min, max, number}}` when the digits fit (no leading zeros
+observed, `min = base^(lmin−1)`, `max = min(base^lmax − 1, 2^bits − 1)` from the observed
+lengths, and the share of longest-length values consistent with a uniform integer: binomial
+test at 10⁻³); an enumerated field whose values are contiguous integers becomes the same
+integer generator over the observed range.
+
+Header-order variance and optional body rows are modelled in the analysis
+(`MessageModel.header_orders`, the distinct header-name orders observed, first run first;
+`MessageModel.body_variants`, the distinct row-presence shapes), up to 16 shapes each, and
+the differ accepts any observed shape; beyond 16, or for the compiler's single-response
+routes, they stay issues.
 `unproven` lists sequences that look stateful (a response differs by connection history or by
 an earlier request) but cannot be compiled to a proven flow.
 
@@ -456,7 +522,11 @@ floor. `floor_corrections_us` is, per repetition, the floor in use minus the rig
 `residuals_us` the median `first byte − target` (0: the replica met its targets), and
 `residuals_by_class_us` the same per timing class over all repetitions: a class far from 0 is
 one whose answers cost the replica more or less than the floor. The floor
-uses only the replica's own targets and measurements, never the reference's. Non-TCP probes are listed in `skipped`. `tools`,
+uses only the replica's own targets and measurements, never the reference's.
+By default the floor is per timing class (`floor_mode: per-class`, `class_floors_us: {<class>:
+[samples, correction µs]}`): a class with at least `--class-floor-min-samples` (8) in-situ
+samples uses its own median correction, the others the global one; `--global-floor` keeps one
+floor for every class. Non-TCP probes are listed in `skipped`. `tools`,
 `fingerprints`, `detectors` and `consistency` are `not_measured` and waived for this gate.
 
 ### Sources, learn and drift

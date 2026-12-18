@@ -35,10 +35,14 @@ rules:
     dedup: { by: [source.ip, rshoney.decoy.id] }
 
   - id: low.bruteforce
-    version: 1
+    version: 2
     severity: low
     title: "Brute force from {{source.ip}} on {{rshoney.decoy.id}}: {{$count}} attempts in {{$window}}"
-    when: { field: event.dataset, eq: rshoney.credential }
+    # Attempts that carry a secret: an SSH client's `none` method probe is not a guess.
+    when:
+      all:
+        - { field: event.dataset, eq: rshoney.credential }
+        - not: { field: rshoney.credential.secret_kind, eq: none }
     threshold: { window: 10m, by: [source.ip, rshoney.decoy.id], gte: 5 }
 
   - id: low.credential-attempt

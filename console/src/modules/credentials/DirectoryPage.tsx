@@ -1,6 +1,9 @@
 import type { DirectoryMatchRow, MatchClass, MatchStrength } from '@/api/schemas';
 import { Badge, Field, Page, PageHeader, Select } from '@/components';
+import type { HuntSpec } from '@/lib/hunt';
 import {
+  ApiHuntButton,
+  HuntButton,
   type ColumnDef,
   EntityLink,
   OperationListView,
@@ -38,6 +41,7 @@ const STRENGTH_LABEL: Record<MatchStrength, string> = {
   local_part_only: 'Local part only',
   confusable: 'Confusable',
   pattern: 'Naming pattern',
+  format_variant: 'Spelling variant',
 };
 
 /** Quick account filters, ANDed to the analyst's query. */
@@ -176,14 +180,59 @@ const DIRECTORY_COLUMNS: readonly ColumnDef<DirectoryMatchRow>[] = [
     sortable: false,
     defaultHidden: true,
   },
+  {
+    id: 'hunt',
+    header: 'SIEM',
+    value: () => '',
+    // One match at a time: the API writes the hunt for the account and its sources.
+    cell: (r) => (
+      <ApiHuntButton
+        subject={{ kind: 'directory_match', id: r.id }}
+        label="Hunt"
+        variant="ghost"
+        ariaLabel={`Hunt in SIEM for ${r.username}`}
+        description="Did this account sign in, or fail to, on real systems? The API writes the queries for the SIEM's authentication logs."
+      />
+    ),
+    width: 100,
+    sortable: false,
+  },
 ];
 
 /**
  * Directory matches (W2, docs/05 §2.6): attempted user names that exist in the corporate
  * directory, compared by keyed hash only (no password is read). Real, privileged and executive
  * accounts are flagged; the account filter and the query live in the URL, and the export goes
- * through the API so the identity team gets exactly the rows shown.
+ * through the API so the identity team gets exactly the rows shown. The SIEM hunt looks for the
+ * same accounts and sources in the organisation's real authentication logs: per match from the
+ * API (`buildHuntQuery`, the row's "Hunt"), or over every loaded match, written here.
  */
+/**
+ * The SIEM hunt for the loaded matches (W2): the same accounts and sources in the organisation's
+ * real authentication logs, from the first attempt to the last. The directory domain is dropped:
+ * the SIEM's `user.name` holds the bare account name.
+ */
+export function directoryHunt(rows: readonly DirectoryMatchRow[]): HuntSpec | null {
+  if (rows.length === 0) return null;
+  let from = Infinity;
+  let to = -Infinity;
+  for (const r of rows) {
+    const f = Date.parse(r.first_seen);
+    const l = Date.parse(r.last_seen);
+    if (Number.isFinite(f)) from = Math.min(from, f);
+    if (Number.isFinite(l)) to = Math.max(to, l);
+  }
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return null;
+  return {
+    title: `Directory accounts attempted on the decoys (${rows.length} loaded)`,
+    accounts: rows.map((r) => r.username),
+    sources: rows.flatMap((r) => r.source_ips),
+    from,
+    // The hunt's end is exclusive: one minute past the last attempt.
+    to: to + 60_000,
+  };
+}
+
 export function DirectoryPage() {
   const [accounts, setAccounts] = useSearchParamState('accounts', 'all');
   const filter: AccountFilter = accounts in ACCOUNT_FILTERS ? (accounts as AccountFilter) : 'all';
@@ -193,6 +242,7 @@ export function DirectoryPage() {
     ACCOUNT_FILTERS[filter].q || undefined,
   );
   const result = useDirectoryMatchSearch(search);
+  const hunt = directoryHunt(result.rows);
 
   return (
     <Page>
@@ -218,17 +268,30 @@ export function DirectoryPage() {
           r.flags.privileged || r.flags.executive ? 'danger' : r.accepted > 0 ? 'warning' : null
         }
         controls={
-          <Field label="Accounts">
-            <Select<AccountFilter>
-              options={Object.entries(ACCOUNT_FILTERS).map(([value, f]) => ({
-                value: value as AccountFilter,
-                label: f.label,
-              }))}
-              value={filter}
-              onChange={(v) => setAccounts(v === 'all' ? '' : v)}
-              size="sm"
+          <>
+            <Field label="Accounts">
+              <Select<AccountFilter>
+                options={Object.entries(ACCOUNT_FILTERS).map(([value, f]) => ({
+                  value: value as AccountFilter,
+                  label: f.label,
+                }))}
+                value={filter}
+                onChange={(v) => setAccounts(v === 'all' ? '' : v)}
+                size="sm"
+              />
+            </Field>
+            <HuntButton
+              label="Hunt the loaded matches"
+              spec={() => hunt ?? { title: 'No match', from: 0, to: 0 }}
+              disabled={!hunt}
+              title={
+                hunt
+                  ? 'The same accounts and sources in the real authentication logs (written here: the API hunts one match at a time, from its row)'
+                  : 'No match loaded'
+              }
+              description="Did the same accounts sign in, or fail to, on real systems? Runs in the SIEM, over the matches loaded on this page."
             />
-          </Field>
+          </>
         }
         empty={{
           title: 'No directory match',

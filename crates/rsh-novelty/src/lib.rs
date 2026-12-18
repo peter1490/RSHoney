@@ -40,6 +40,8 @@
 #![warn(missing_docs)]
 
 mod b64serde;
+pub mod baseline;
+pub mod body;
 pub mod candidate;
 pub mod decode;
 pub mod descriptor;
@@ -59,6 +61,7 @@ pub mod span;
 pub mod state;
 pub mod template;
 
+pub use baseline::{Baseline, BaselineLimits, BaselineSnapshot, Contribution};
 pub use candidate::{Candidate, CandidateState, QueueConfig};
 pub use descriptor::{MarkerDescriptor, STARTER_DESCRIPTOR_JSON};
 pub use engine::{
@@ -76,5 +79,5 @@ pub use observation::{Millis, Observation, ObservationContext, RouteMatch, Sourc
 pub use replay::{LabelledObservation, Report, ReportDiff, replay};
 pub use score::{NoveltyScore, ScoringConfig, Signal, Term};
 pub use span::{Evidence, Field, Span};
-pub use state::{MemoryState, NoveltyState, StateLimits};
+pub use state::{MemoryState, MergeReport, NoveltyState, StateLimits};
 pub use template::{Template, TemplateConfig};

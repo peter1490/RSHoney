@@ -43,6 +43,9 @@ for d in c.fetch(256, Duration::from_secs(1)).await? {     // Consumer
         Err(e) => d.dead_letter(&e.to_string()).await?,    // quarantine
     }
 }
+// Replay from a point in time: an ephemeral consumer, removed when dropped.
+let r = admin.bind_from_time(&StartTimeSpec::new("EVENTS", start)).await?;  // ConsumerSource
+let admin = JetStreamBus::with_config(client, &admin_cfg, telemetry)?;  // own client, same prefix
 let kv = admin.open_kv("ACTORS").await?;                   // KvSource -> Arc<dyn KvStore>
 let rev = kv.compare_and_set("actor.42", state, None, Some(Duration::from_secs(3600))).await?;
 ```
@@ -68,6 +71,13 @@ let rev = kv.compare_and_set("actor.42", state, None, Some(Duration::from_secs(3
   `Rsh-Dlq-Deliveries`, `Rsh-Dlq-Original-Msg-Id`, and `Nats-Msg-Id: dlq:<stream>:<consumer>:<seq>`.
   If that publish fails, the original stays pending and comes back after `ack_wait`. Without
   a dead-letter subject the message is dropped and counted.
+* `bind_from_time(spec)` delivers the stream's messages published at or after `spec.start`
+  (with `filter_subjects`), through an ephemeral consumer that the server removes after
+  `inactive_threshold_ms` and the memory backend when the handle is dropped. Its delivery
+  policy (`max_deliveries`, dead-letter subject) is enforced as for durable consumers.
+  Backends without it return `BusError::Unsupported`.
+* `BusError::TooLarge { limit }` carries the configured limit, or the server's `max_payload`
+  (or the bucket's value limit) when the server refused the message.
 * KV: `get` returns `None` for absent, deleted or expired keys. `compare_and_set(None)` creates
   only if the key is absent (deleted counts as absent). `compare_and_set(Some(rev))` writes only
   if the last write to the key has revision `rev`. Otherwise `BusError::KvConflict`. TTLs are
@@ -112,6 +122,8 @@ nats:
   connect_timeout_ms: 5000
   request_timeout_ms: 5000         # API requests and publish acknowledgements
   retry_on_initial_connect: false
+  jetstream_domain: hub            # optional: API prefix $JS.hub.API (leaf nodes)
+  jetstream_api_prefix: null       # optional, exclusive with the domain: e.g. JS.acc-a.API
 
 spooling:
   producer_id: farm-01             # header Rsh-Producer-Id, prefix of generated idempotency keys
@@ -204,6 +216,9 @@ histogram with bounds `LATENCY_BUCKETS_US`). `BusEvent` (serde, tagged `event`):
 `connection_changed`, `spool_engaged`, `spool_drained`, `spool_recovered`, `dropped`,
 `backpressure`, `redelivered`, `dead_lettered`, `health_report`. Pass a `BusObserver` in
 `Telemetry`; call `SpoolingPublisher::emit_health()` on a timer for periodic reports.
+`prometheus_text(&snapshot, "rsh_bus", &[("node", "farm-01")])` renders a snapshot in the
+Prometheus text exposition format (gauges, `_total` counters, the latency histogram in seconds
+with cumulative buckets); serving it is the caller's job.
 
 ## Verified against a real system, and not
 
@@ -238,9 +253,17 @@ credential test also runs against that server.
 * The server-side consumer redelivers without limit (`max_deliver: -1`). The delivery limit is
   enforced by this crate when a consumer runs, using the policy stored in consumer metadata
   (`rsh.max_deliveries`, `rsh.dead_letter_subject`).
-* JetStream domains and API prefixes (`use_jetstream_prefix` KV buckets) are not supported.
-* `BusError::TooLarge { limit: 0 }` when the server limit is not known to the client.
-* No metrics exporter (Prometheus or OpenTelemetry). The snapshot and events are the interface.
+* JetStream domains, API prefixes and the start-time consumer were not run against a real
+  server in this round (leaf-node domain setups in particular).
+* `BusError::TooLarge { limit: 0 }` remains possible only when the client has no server info
+  yet (not connected).
+* No OpenTelemetry exporter, and no HTTP endpoint: `prometheus_text` renders, the caller
+  serves (rsh-workers serves it as `rsh_workers_bus_*` on its operations endpoint).
+* `KvStore::keys(prefix, limit)` (added this round, default `Unsupported` for other
+  implementations): the memory bucket filters its live keys; JetStream reads every key of
+  the bucket (`Store::keys`, headers only, last value per subject) and filters by prefix
+  client-side, so its cost grows with the bucket, not the prefix. Callers bound it with a
+  timeout. Not run against a real server this round, and no test covers it yet.
 
 ## Tests
 

@@ -2,8 +2,8 @@
 
 use super::{Conn, Reply, Request, Target, nt};
 use crate::events::{AnomalyKind, EndReason, SmbEvent};
-use crate::persona::ValidateNegotiatePolicy;
-use crate::smb2::{FileId, cmd, msg};
+use crate::persona::{TransceiveInterim, ValidateNegotiatePolicy};
+use crate::smb2::{FileId, Header, cmd, flags, msg};
 use crate::wire::{Put, Reader};
 
 const FSCTL_VALIDATE_NEGOTIATE_INFO: u32 = 0x0014_0204;
@@ -52,6 +52,23 @@ impl Conn {
             status: reply.status,
         });
         reply
+    }
+
+    /// `FSCTL_VALIDATE_NEGOTIATE_INFO` on a request without a session; `None` when the request
+    /// is another control code (handled as usual).
+    pub(crate) fn sessionless_validate_negotiate(&mut self, req: &Request<'_>) -> Option<Reply> {
+        let io = msg::parse_ioctl(req.msg)?;
+        if io.flags != IOCTL_IS_FSCTL || io.ctl_code != FSCTL_VALIDATE_NEGOTIATE_INFO {
+            return None;
+        }
+        let reply = self.validate_negotiate(&io.input, io.file_id);
+        self.emit(SmbEvent::Ioctl {
+            session_id: req.session_id,
+            ctl_code: io.ctl_code,
+            path: None,
+            status: reply.status,
+        });
+        Some(reply)
     }
 
     fn validate_negotiate(&mut self, input: &[u8], file_id: FileId) -> Reply {
@@ -150,6 +167,50 @@ impl Conn {
             ),
             None => Reply::err(st.pipe_empty),
         };
+        let interim = match self.persona.rpc.transceive_interim {
+            TransceiveInterim::Never => false,
+            TransceiveInterim::Always => true,
+            TransceiveInterim::Bind => matches!(input.get(2), Some(11 | 14)),
+        };
+        if interim {
+            return (self.go_async(req, reply), Some(name));
+        }
         (reply, Some(name))
+    }
+
+    /// Turns `reply` into an interim `STATUS_PENDING` answer and queues the final response as
+    /// an asynchronous message (`AsyncId` = `MessageId`, no credit granted), sent after the
+    /// current frame.
+    fn go_async(&mut self, req: &Request<'_>, reply: Reply) -> Reply {
+        let async_id = req.hdr.message_id;
+        let h = Header {
+            credit_charge: req.hdr.credit_charge,
+            status: reply.status,
+            command: req.hdr.command,
+            credits: 0,
+            flags: flags::SERVER_TO_REDIR
+                | flags::ASYNC
+                | (req.hdr.flags & self.persona.echo_request_flags),
+            next_command: 0,
+            message_id: req.hdr.message_id,
+            async_id,
+            process_id: 0,
+            tree_id: 0,
+            session_id: req.session_id,
+            signature: [0; 16],
+        };
+        let mut m = Vec::new();
+        h.encode(&mut m);
+        m.extend_from_slice(&reply.body);
+        let seal = self.seal_for(req.session_id, req.tree_id, req.hdr.command);
+        let sign = self.response_key(req.session_id, req.signed());
+        let m = self.finish_out_of_band(m, seal, sign);
+        self.late_out.push(m);
+        let pad = self.persona.rpc.interim_pad;
+        let mut r = Reply::with_status(nt::PENDING, vec![9, 0, 0, 0, 0, 0, 0, 0, pad]);
+        r.async_id = Some(async_id);
+        r.no_sign = true;
+        r.interim = true;
+        r
     }
 }

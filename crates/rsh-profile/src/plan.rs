@@ -262,6 +262,26 @@ pub struct HoneytokenEmission {
     pub kind: String,
     /// Pack that declares it, if any.
     pub pack: Option<String>,
+    /// The planted value, when a handler derived it itself (`Register`); profile tokens and
+    /// minted ones are resolved again from `token` by the honeytoken source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// When each part of an answer is due, for profiles whose latency class splits it
+/// (`latency.classes.<name>.split`). Durations count from the end of the request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimingPlan {
+    /// Delay before the first byte; equal to [`ResponsePlan::delay`].
+    pub first_byte: Duration,
+    /// For a chunked body: the pause before each chunk after the first, in order (one entry
+    /// per chunk after the first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunk_gaps: Vec<Duration>,
+    /// Pause before the last part: the terminating chunk and trailers of a chunked body, or
+    /// the body of any other framing (the head goes at `first_byte`).
+    #[serde(default)]
+    pub last_byte: Duration,
 }
 
 /// A flow transition caused by the request.
@@ -304,6 +324,24 @@ pub struct Annotations {
     pub handler: Option<String>,
     /// Capture reference of the route.
     pub evidence: Option<String>,
+    /// Split timing of the answer, when its latency class has one. Callers that ignore it
+    /// still honour [`ResponsePlan::delay`] (the first-byte time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<TimingPlan>,
+    /// Labels a handler attached to the answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+/// An interim (1xx) response sent before an answer (`interim/*.yaml`, FORMAT.md §7.8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterimResponse {
+    /// Pause before it is written, counted from the previous interim response of the same
+    /// request, or from the end of the request (of its head, for those
+    /// [`crate::HeadCheck::interim`] gives) for the first.
+    pub delay: Duration,
+    /// Status line and headers; no body ([`Framing::NoBody`]).
+    pub message: HttpMessage,
 }
 
 /// A complete answer.
@@ -316,15 +354,35 @@ pub struct ResponsePlan {
     /// own processing time up to this value.
     pub delay: Duration,
     pub annotations: Annotations,
+    /// Interim responses to write before `message`, in order. Their delays run first; the
+    /// answer follows at `delay` from the end of the request, or right after the last
+    /// interim response when they take longer ([`ResponsePlan::delay_after_interim`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interim: Vec<InterimResponse>,
 }
 
 impl ResponsePlan {
-    /// The exact bytes to write (empty when silent).
+    /// The exact bytes to write (empty when silent): the interim responses, then the answer.
     pub fn wire_bytes(&self) -> Vec<u8> {
-        self.message
-            .as_ref()
-            .map(PlannedMessage::wire_bytes)
-            .unwrap_or_default()
+        let mut out: Vec<u8> = Vec::new();
+        for i in &self.interim {
+            out.extend_from_slice(&i.message.wire_bytes());
+        }
+        if let Some(m) = &self.message {
+            out.extend_from_slice(&m.wire_bytes());
+        }
+        out
+    }
+
+    /// Pause between the last interim response and the answer: [`ResponsePlan::delay`] less
+    /// the interim responses' delays (zero when they exceed it). Equal to `delay` when there
+    /// is no interim response.
+    pub fn delay_after_interim(&self) -> Duration {
+        let spent = self
+            .interim
+            .iter()
+            .fold(Duration::ZERO, |a, i| a.saturating_add(i.delay));
+        self.delay.saturating_sub(spent)
     }
 
     /// The structured HTTP message, if any.

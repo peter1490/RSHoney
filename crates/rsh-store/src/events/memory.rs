@@ -704,6 +704,36 @@ impl EventStore for MemoryEventStore {
         })
     }
 
+    fn delete_rollup_network<'a>(
+        &'a self,
+        rollup: Rollup,
+        dim: &'a str,
+        network: ipnet::IpNet,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            let spec = rollup.spec();
+            let i = spec
+                .dims
+                .iter()
+                .position(|d| d.name == dim && d.ty == DimType::Ip)
+                .ok_or_else(|| StoreError::invalid("unknown rollup address dimension"))?;
+            let lo = crate::events::columns::ip_to_v6(network.trunc().network()).octets();
+            let hi = crate::events::columns::ip_to_v6(network.trunc().broadcast()).octets();
+            let mut inner = self.inner.write();
+            if let Some(t) = inner.rollups.get_mut(&rollup) {
+                t.retain(|(_, dims), _| {
+                    let inside = dims
+                        .get(i)
+                        .and_then(|v| v.parse::<std::net::IpAddr>().ok())
+                        .map(|a| crate::events::columns::ip_to_v6(a).octets())
+                        .is_some_and(|o| o >= lo && o <= hi);
+                    !inside
+                });
+            }
+            Ok(())
+        })
+    }
+
     fn health(&self) -> BoxFuture<'_, HealthReport> {
         Box::pin(async move {
             let mut r = HealthReport::new(Backend::Memory, Duration::ZERO);

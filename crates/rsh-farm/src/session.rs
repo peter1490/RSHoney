@@ -469,7 +469,23 @@ impl Pipeline {
         let counting = CountingIo::new(accepted.io, counters.clone());
         let recorded = rec.wrap_connection(counting);
         let wire = recorded.handle();
-        emitter.emit(emitter.connection_open(engine)).await;
+        let mut open = emitter.connection_open(engine);
+        if let Some(syn) = accepted.client_syn.as_deref()
+            && let Some(c) = open.rshoney.connection.as_mut()
+            && let Ok(v) = serde_json::to_value(syn)
+        {
+            // The stack's lossless SYN (headers verbatim, options in order, decoded fields)
+            // as `rshoney.connection.client_syn`: rsh-core's section reads the stack's
+            // serialisation unchanged; should it ever refuse it, the raw form travels in
+            // `extra` under the same name.
+            match serde_json::from_value::<rsh_core::event::ClientSynDetail>(v.clone()) {
+                Ok(d) => c.client_syn = Some(d),
+                Err(_) => {
+                    c.extra.insert("client_syn".to_owned(), v);
+                }
+            }
+        }
+        emitter.emit(open).await;
         let cancel = decoy.session_token();
         let data_listeners = self
             .data

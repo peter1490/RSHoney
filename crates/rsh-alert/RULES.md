@@ -39,7 +39,7 @@ The file is at most 4 MiB. Rule ids are unique within a pack.
 | `when` | yes, except sequences | Condition (§3) selecting the events the rule looks at. `when: true` matches everything. For a sequence it is an optional pre-filter applied before the steps. |
 | `threshold` / `sequence` / `absence` / `first_seen` | at most one | Rule kind (§4). None of them: the rule fires on every event matching `when`. |
 | `dedup` | no | `{by: [key, …]}`: which firings belong to the same alert (§5). |
-| `exclusive` | no | Group name. When one event fires several rules of the same group, only the most severe one survives; the others are counted as *superseded*. |
+| `exclusive` | no | Group name, or `{group: <name>, by: [key, …]}`. When one event fires several rules of the same group, only the most severe one survives; the others are counted as *superseded*. Across events (engine option `exclusive_across_events`, default on), an open alert of the group for the same *activity* (the `by` keys, default the rule's dedup values) closes as `superseded` when a more severe rule of the group fires, and a less severe firing is superseded while a more severe alert is open for that activity. |
 | `auto_close` | no | Duration or `never`. Close the alert after this long without a new firing. Default from the engine configuration (24 h). |
 | `renotify` | no | List of durations or `never`. Escalating re-notification intervals (§5). Default from the engine configuration (`[15m, 1h, 4h, 1d]`). |
 
@@ -139,6 +139,7 @@ threshold:
   by: [source.ip, rshoney.decoy.id]
   distinct: user.name    # optional: count distinct values instead of events
   gte: 10                # or gt: 9 — one of them, 1 to 100 000
+  fire: every_event      # or once_per_window (default every_event)
 ```
 
 * **Sliding**: windows are half-open, `(x − window, x]`. When an event arrives, every window
@@ -148,8 +149,11 @@ threshold:
   (`1h` windows start on the hour, UTC). Fires when the event's bucket reaches the threshold.
 * `distinct` counts distinct values of the path's first value (events without it count
   towards neither the distinct set nor, for `distinct` rules, the threshold).
-* Every further event while the threshold holds fires again; deduplication folds these into
-  the same alert (`Updated`, count grows, evidence rolls).
+* `fire: every_event` (default): every further event while the threshold holds fires again;
+  deduplication folds these into the same alert (`Updated`, count grows, evidence rolls).
+* `fire: once_per_window`: a tumbling bucket fires once, when it first reaches the
+  threshold. A sliding group that fired on the window `(x − window, x]` fires again only for
+  a window ending at `x + window` or later, i.e. one made only of later events.
 * Bounded: `max_groups_per_rule` groups (least recently used evicted), at most
   `max(max_entries_per_group, threshold)` entries per group (oldest evicted). Evictions are
   counted per rule.

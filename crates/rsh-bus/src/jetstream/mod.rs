@@ -4,7 +4,11 @@
 //!   acknowledgement on its own reply inbox; it never calls the JetStream API, so a credential
 //!   allowed to publish to the event subjects and to subscribe to its own inbox prefix is
 //!   enough (see the crate README for the server permissions).
-//! * [`JetStreamBus`] — privileged: provisioning, durable pull consumers, key-value buckets.
+//! * [`JetStreamBus`] — privileged: provisioning, durable pull consumers, ephemeral
+//!   start-time consumers (replays), key-value buckets.
+//!
+//! A JetStream domain or API prefix ([`NatsConfig::jetstream_domain`],
+//! [`NatsConfig::jetstream_api_prefix`]) applies to every API call and key-value write.
 
 mod config;
 mod kv;
@@ -30,7 +34,7 @@ pub use self::config::{NatsAuth, NatsConfig, NatsTls, Secret};
 pub use self::kv::JetStreamKv;
 
 use crate::config::{
-    ConsumerSpec, KvBucketSpec, ProvisionReport, StorageKind, StreamSpec, Topology,
+    ConsumerSpec, KvBucketSpec, ProvisionReport, StartTimeSpec, StorageKind, StreamSpec, Topology,
 };
 use crate::error::BusError;
 use crate::message::{
@@ -105,26 +109,34 @@ pub(crate) fn from_nats_headers(map: Option<&HeaderMap>) -> Headers {
     h
 }
 
+/// Maps a publish error. `limit` is the best limit known (the server's largest payload, or a
+/// stream limit), reported in [`BusError::TooLarge`].
 pub(crate) fn map_publish_error(
     e: &async_nats::jetstream::context::PublishError,
     subject: &str,
     size: usize,
+    limit: usize,
 ) -> BusError {
     match e.kind() {
         PublishErrorKind::StreamNotFound => BusError::NoStream(subject.to_owned()),
         PublishErrorKind::TimedOut => BusError::Timeout(format!("publish to {subject}")),
         PublishErrorKind::BrokenPipe => BusError::Disconnected,
-        PublishErrorKind::MaxPayloadExceeded => BusError::TooLarge { size, limit: 0 },
+        PublishErrorKind::MaxPayloadExceeded => BusError::TooLarge { size, limit },
         PublishErrorKind::WrongLastSequence => BusError::KvConflict(subject.to_owned()),
         _ => {
             let text = e.to_string();
             if text.contains("maximum") && text.contains("size") {
-                BusError::TooLarge { size, limit: 0 }
+                BusError::TooLarge { size, limit }
             } else {
                 BusError::Backend(text)
             }
         }
     }
+}
+
+/// The largest payload the server announced on connection (0 when not connected yet).
+pub(crate) fn server_limit(js: &jetstream::Context) -> usize {
+    js.client().server_info().max_payload
 }
 
 async fn publish_once(
@@ -133,6 +145,7 @@ async fn publish_once(
     headers: HeaderMap,
 ) -> Result<PublishAck, BusError> {
     let size = msg.payload.len();
+    let limit = server_limit(js);
     let fut = js
         .send_publish(
             msg.subject.clone(),
@@ -141,10 +154,10 @@ async fn publish_once(
                 .headers(headers),
         )
         .await
-        .map_err(|e| map_publish_error(&e, &msg.subject, size))?;
+        .map_err(|e| map_publish_error(&e, &msg.subject, size, limit))?;
     let ack = fut
         .await
-        .map_err(|e| map_publish_error(&e, &msg.subject, size))?;
+        .map_err(|e| map_publish_error(&e, &msg.subject, size, limit))?;
     Ok(PublishAck {
         stream: ack.stream,
         sequence: ack.sequence,
@@ -176,10 +189,16 @@ async fn publish_with_retry(
     }
 }
 
-fn build_context(client: async_nats::Client, timeout: Duration) -> jetstream::Context {
-    jetstream::ContextBuilder::new()
-        .timeout(timeout)
-        .build(client)
+pub(crate) fn build_context(
+    client: async_nats::Client,
+    timeout: Duration,
+    api_prefix: Option<&str>,
+) -> jetstream::Context {
+    let builder = jetstream::ContextBuilder::new().timeout(timeout);
+    match api_prefix {
+        Some(p) => builder.api_prefix(p).build(client),
+        None => builder.build(client),
+    }
 }
 
 /// A publish-only JetStream client, for farm nodes holding a write-only credential.
@@ -202,7 +221,12 @@ impl JetStreamPublisher {
     /// Connects with `config`. Makes no JetStream API call.
     pub async fn connect(config: &NatsConfig, settings: PublishSettings) -> Result<Self, BusError> {
         let client = config.connect().await?;
-        Ok(Self::new(client, config.request_timeout(), settings))
+        let js = config.jetstream_context(client.clone())?;
+        Ok(Self {
+            client,
+            js,
+            settings,
+        })
     }
 
     /// Wraps an existing connection. `ack_timeout` bounds each wait for an acknowledgement.
@@ -211,7 +235,7 @@ impl JetStreamPublisher {
         ack_timeout: Duration,
         settings: PublishSettings,
     ) -> Self {
-        let js = build_context(client.clone(), ack_timeout);
+        let js = build_context(client.clone(), ack_timeout, None);
         Self {
             client,
             js,
@@ -238,6 +262,7 @@ pub struct JetStreamBus {
     js: jetstream::Context,
     telemetry: Telemetry,
     settings: PublishSettings,
+    api_prefix: Option<String>,
 }
 
 impl std::fmt::Debug for JetStreamBus {
@@ -250,7 +275,29 @@ impl JetStreamBus {
     /// Connects with `config`.
     pub async fn connect(config: &NatsConfig, telemetry: Telemetry) -> Result<Self, BusError> {
         let client = config.connect().await?;
-        Ok(Self::new(client, config.request_timeout(), telemetry))
+        Self::with_config(client, config, telemetry)
+    }
+
+    /// Wraps an existing connection, with the JetStream domain or API prefix and the request
+    /// timeout of `config`.
+    pub fn with_config(
+        client: async_nats::Client,
+        config: &NatsConfig,
+        telemetry: Telemetry,
+    ) -> Result<Self, BusError> {
+        let api_prefix = config.jetstream_prefix()?;
+        let js = build_context(
+            client.clone(),
+            config.request_timeout(),
+            api_prefix.as_deref(),
+        );
+        Ok(Self {
+            client,
+            js,
+            telemetry,
+            settings: PublishSettings::default(),
+            api_prefix,
+        })
     }
 
     /// Wraps an existing connection.
@@ -259,12 +306,13 @@ impl JetStreamBus {
         request_timeout: Duration,
         telemetry: Telemetry,
     ) -> Self {
-        let js = build_context(client.clone(), request_timeout);
+        let js = build_context(client.clone(), request_timeout, None);
         Self {
             client,
             js,
             telemetry,
             settings: PublishSettings::default(),
+            api_prefix: None,
         }
     }
 
@@ -352,6 +400,60 @@ pub fn consumer_config(spec: &ConsumerSpec) -> pull::Config {
     }
 }
 
+/// The JetStream pull consumer configuration of an ephemeral [`StartTimeSpec`] consumer: no
+/// durable name (the server names it), delivery from the first message stored at or after
+/// the start time, removed by the server after the inactivity threshold.
+pub fn start_time_config(spec: &StartTimeSpec) -> pull::Config {
+    let mut metadata = HashMap::new();
+    metadata.insert(
+        META_MAX_DELIVERIES.to_owned(),
+        spec.max_deliveries.to_string(),
+    );
+    if let Some(d) = &spec.dead_letter_subject {
+        metadata.insert(META_DEAD_LETTER_SUBJECT.to_owned(), d.clone());
+    }
+    let (filter_subject, filter_subjects) = match spec.filter_subjects.as_slice() {
+        [] => (String::new(), Vec::new()),
+        [one] => (one.clone(), Vec::new()),
+        many => (String::new(), many.to_vec()),
+    };
+    pull::Config {
+        durable_name: None,
+        name: None,
+        deliver_policy: DeliverPolicy::ByStartTime {
+            start_time: spec.start.into(),
+        },
+        ack_policy: AckPolicy::Explicit,
+        ack_wait: Duration::from_millis(spec.ack_wait_ms),
+        max_deliver: -1,
+        filter_subject,
+        filter_subjects,
+        max_ack_pending: i64::from(spec.max_ack_pending),
+        inactive_threshold: Duration::from_millis(spec.inactive_threshold_ms),
+        metadata,
+        ..Default::default()
+    }
+}
+
+fn consumer_error(
+    e: &async_nats::jetstream::stream::ConsumerError,
+    stream: &str,
+    name: &str,
+    what: &str,
+) -> BusError {
+    use async_nats::jetstream::stream::ConsumerErrorKind as K;
+    match e.kind() {
+        K::JetStream(j) if j.error_code() == jetstream::ErrorCode::CONSUMER_NOT_FOUND => {
+            BusError::ConsumerNotFound(name.to_owned())
+        }
+        K::JetStream(j) if j.error_code() == jetstream::ErrorCode::STREAM_NOT_FOUND => {
+            BusError::StreamNotFound(stream.to_owned())
+        }
+        K::TimedOut => BusError::Timeout(format!("{what} {stream}/{name}")),
+        _ => BusError::Backend(format!("{what} {stream}/{name}: {e}")),
+    }
+}
+
 fn kv_config(spec: &KvBucketSpec) -> jetstream::kv::Config {
     jetstream::kv::Config {
         bucket: spec.bucket.clone(),
@@ -429,21 +531,24 @@ impl ConsumerSource for JetStreamBus {
             .js
             .get_consumer_from_stream(name, stream)
             .await
-            .map_err(|e| {
-                use async_nats::jetstream::stream::ConsumerErrorKind as K;
-                match e.kind() {
-                    K::JetStream(j)
-                        if j.error_code() == jetstream::ErrorCode::CONSUMER_NOT_FOUND =>
-                    {
-                        BusError::ConsumerNotFound(name.to_owned())
-                    }
-                    K::JetStream(j) if j.error_code() == jetstream::ErrorCode::STREAM_NOT_FOUND => {
-                        BusError::StreamNotFound(stream.to_owned())
-                    }
-                    K::TimedOut => BusError::Timeout(format!("bind consumer {stream}/{name}")),
-                    _ => BusError::Backend(format!("bind consumer {stream}/{name}: {e}")),
-                }
-            })?;
+            .map_err(|e| consumer_error(&e, stream, name, "bind consumer"))?;
+        Ok(Arc::new(self.wrap(stream, name, consumer)))
+    }
+
+    async fn bind_from_time(&self, spec: &StartTimeSpec) -> Result<Arc<dyn Consumer>, BusError> {
+        spec.validate()?;
+        let consumer: PullConsumer = self
+            .js
+            .create_consumer_on_stream(start_time_config(spec), spec.stream.as_str())
+            .await
+            .map_err(|e| consumer_error(&e, &spec.stream, "(start time)", "create consumer"))?;
+        let name = consumer.cached_info().name.clone();
+        Ok(Arc::new(self.wrap(&spec.stream, &name, consumer)))
+    }
+}
+
+impl JetStreamBus {
+    fn wrap(&self, stream: &str, name: &str, consumer: PullConsumer) -> JetStreamConsumer {
         let meta = &consumer.cached_info().config.metadata;
         let max_deliveries = meta
             .get(META_MAX_DELIVERIES)
@@ -451,7 +556,7 @@ impl ConsumerSource for JetStreamBus {
             .filter(|v| *v > 0)
             .unwrap_or(u32::MAX);
         let dead_letter_subject = meta.get(META_DEAD_LETTER_SUBJECT).cloned();
-        Ok(Arc::new(JetStreamConsumer {
+        JetStreamConsumer {
             inner: Arc::new(ConsumerInner {
                 js: self.js.clone(),
                 stream: stream.to_owned(),
@@ -464,14 +569,16 @@ impl ConsumerSource for JetStreamBus {
                 settings: self.settings.clone(),
             }),
             consumer,
-        }))
+        }
     }
 }
 
 #[async_trait]
 impl KvSource for JetStreamBus {
     async fn open_kv(&self, bucket: &str) -> Result<Arc<dyn KvStore>, BusError> {
-        Ok(Arc::new(JetStreamKv::open(&self.js, bucket).await?))
+        Ok(Arc::new(
+            JetStreamKv::open_with_prefix(&self.js, bucket, self.api_prefix.as_deref()).await?,
+        ))
     }
 }
 

@@ -1,15 +1,18 @@
-//! HTTP/1 front-end: rsh-http's engine with the session as its handler.
+//! HTTP/1 front-end: rsh-http's engine with the session as its handler, answering on the
+//! head when the profile's route says so (`before_body`).
 
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use rsh_base::{BoxedIo, ConnInfo};
 use rsh_http::{
-    ConnPolicy, EndReason, Exchange, ExchangeInput, HttpEvent, HttpHandler, Request, ResponsePlan,
+    Anomaly, BodyAction, BodyInfo, ConnPolicy, EndReason, Exchange, ExchangeInput, HttpEvent,
+    HttpHandler, Request, RequestHead, ResponsePlan,
 };
+use rsh_profile::spec::BodyFate;
 
 use super::plan;
-use super::session::{ExchangeIn, HttpSession, Reply};
+use super::session::{ExchangeIn, HeadReply, HttpSession, Reply};
 use super::view;
 use crate::services::{SessionCtx, SessionEnd};
 
@@ -70,23 +73,68 @@ impl HttpHandler for H1Front {
         let reply = self
             .session
             .exchange(ExchangeIn {
+                key: input.index,
                 view: &v,
                 raw,
                 head_raw,
                 h2: false,
                 head_request,
+                streamed_body: None,
             })
             .await;
         match reply {
             Reply::Profile(p) => plan::to_h1(&p),
-            Reply::Twin { bytes, close } => plan::raw_h1(bytes, close),
+            Reply::Twin(a) => plan::raw_h1(a.bytes, a.close),
             Reply::Close => plan::close_h1(),
         }
     }
 
+    /// The profile checks the head (`Runtime::check_head`): a route it answers before the
+    /// body (`before_body`) answers now, the body then drained by its framing before the
+    /// route's connection fate applies (`drain`), or not read at all (`ignore`). Any other
+    /// request reads its body first, and [`HttpHandler::respond`] completes the check.
+    async fn before_body(
+        &self,
+        _conn: &ConnInfo,
+        head: &RequestHead,
+        anomalies: &[Anomaly],
+        info: &BodyInfo,
+    ) -> BodyAction {
+        let v = view::from_h1_head(head, anomalies);
+        let early = self
+            .session
+            .before_body(ExchangeIn {
+                key: info.index,
+                view: &v,
+                raw: head.raw.bytes().clone(),
+                head_raw: Some(head.raw.bytes().clone()),
+                h2: false,
+                head_request: head.method.as_slice().eq_ignore_ascii_case(b"HEAD"),
+                streamed_body: None,
+            })
+            .await;
+        match early {
+            // The route's `before: body` interim responses (`100 Continue`…) leave now; with
+            // none, the connection policy's own `Expect` handling applies.
+            HeadReply::Read(interim) => BodyAction::Read {
+                interim: plan::interim_h1(&interim),
+            },
+            HeadReply::Early(p, BodyFate::Drain) => BodyAction::RespondThenDrain {
+                plan: plan::to_h1(&p),
+            },
+            HeadReply::Early(p, BodyFate::Ignore) => BodyAction::Respond {
+                plan: plan::to_h1(&p),
+                drain_body: false,
+            },
+        }
+    }
+
     fn on_event(&self, _conn: &ConnInfo, event: &HttpEvent) {
-        if let HttpEvent::Credential { credential, .. } = event {
-            self.session.engine_credential(credential.clone());
+        if let HttpEvent::Credential {
+            index, credential, ..
+        } = event
+        {
+            self.session.engine_credential(*index, credential.clone());
         }
     }
 }

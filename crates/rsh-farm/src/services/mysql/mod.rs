@@ -20,13 +20,14 @@
 //! * `ctx.cancel` ends the session.
 
 pub mod descriptor;
+pub mod keys;
 mod responder;
 use crate::shared::sqlcommon;
 mod telemetry;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -39,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::descriptor::{
     CapturedSpec, KIND, KIND_DIALECT, KIND_HEURISTICS, KIND_PERSONA, MyServiceDescriptor,
-    SessionLimits,
+    ServerState, SessionLimits,
 };
 use self::responder::SessionResponder;
 use self::sqlcommon::{
@@ -117,6 +118,28 @@ fn honey_auth(ctx: &DecoyContext<'_>) -> HoneyAuth {
         .with_verifier("caching_sha2_password", Arc::new(verify_caching_sha2))
 }
 
+/// Name of the per-decoy server state in the node's [`DecoyScope`](crate::shared::scope).
+const SERVER_STATE: &str = "mysql-server";
+
+/// What one MySQL server keeps across its connections: the connection counter and the
+/// `caching_sha2_password` cache. One per decoy, shared by its surfaces and versions.
+#[derive(Debug)]
+pub struct DecoyServer {
+    next_id: AtomicU32,
+    cache: Mutex<BTreeSet<String>>,
+    capacity: usize,
+}
+
+impl DecoyServer {
+    fn new(s: ServerState) -> Self {
+        Self {
+            next_id: AtomicU32::new(s.first_connection_id),
+            cache: Mutex::new(BTreeSet::new()),
+            capacity: s.auth_cache_capacity,
+        }
+    }
+}
+
 /// One built MySQL surface.
 pub struct MyInstance {
     profile: String,
@@ -129,6 +152,8 @@ pub struct MyInstance {
     captured: Arc<CapturedSpec>,
     limits: Arc<SessionLimits>,
     bridge: BridgeLimits,
+    server: Option<Arc<DecoyServer>>,
+    twin: Option<Arc<crate::twin::TwinManager>>,
     warnings: Vec<String>,
 }
 
@@ -154,10 +179,14 @@ impl MyInstance {
             .map_err(|e| what(e.to_string()))?;
         let desc = MyServiceDescriptor::from_yaml(&text).map_err(what)?;
         desc.validate().map_err(what)?;
-        let persona: MyPersona = load_yaml(ctx, KIND_PERSONA, &desc.persona)?;
+        let mut persona: MyPersona = load_yaml(ctx, KIND_PERSONA, &desc.persona)?;
         persona
             .validate()
             .map_err(|e| format!("{KIND_PERSONA}/{}: {e}", desc.persona))?;
+        // The persona's key pair says the product has one; the decoy serves its own.
+        if let Some(lab) = persona.auth.key_pair.take() {
+            persona.auth.key_pair = Some(keys::decoy_key_pair(ctx, &lab)?);
+        }
         let dialect_text = ctx
             .catalog
             .descriptor(KIND_DIALECT, &desc.dialect)
@@ -209,6 +238,28 @@ impl MyInstance {
         }
         let auth = Arc::new(honey_auth(ctx));
         let guard = SecretGuard::new(auth.clone(), SYSTEM);
+        let server = desc.server.map(|s| {
+            ctx.shared
+                .scope
+                .get_or_insert_with(&ctx.decoy.id.to_string(), SERVER_STATE, || {
+                    DecoyServer::new(s)
+                })
+        });
+        if desc.server.is_none()
+            && matches!(persona.auth.fast_auth, rsh_proto_mysql::FastAuth::Cached)
+        {
+            warnings.push(format!(
+                "persona {} keeps a caching_sha2_password cache but the descriptor has no \
+                 `server` section: every login takes full authentication",
+                desc.persona
+            ));
+        }
+        // Statements the persona cannot answer qualify the actor for a twin on its next
+        // connection when the decoy may have one (`twins.stream` hands it over).
+        let twin = match (&ctx.twin, &ctx.shared.twins) {
+            (Some(_), Some(m)) => Some(m.clone()),
+            _ => None,
+        };
         Ok(Self {
             profile: ctx.binding.profile.to_string(),
             persona: Arc::new(persona),
@@ -220,6 +271,8 @@ impl MyInstance {
             captured: Arc::new(desc.captured.clone()),
             limits: Arc::new(desc.limits.clone()),
             bridge: desc.bridge,
+            server,
+            twin,
             warnings,
         })
     }
@@ -254,6 +307,7 @@ impl MyInstance {
                 statements: AtomicU64::new(0),
                 stored: Mutex::new(BTreeSet::new()),
                 limit_hit: AtomicBool::new(false),
+                twin: self.twin.clone(),
             },
             classifier: self.classifier.clone(),
             sink: RecorderSink {
@@ -261,6 +315,7 @@ impl MyInstance {
                 slots,
             },
             stop,
+            server: self.server.clone(),
         });
         let engine = rsh_proto_mysql::serve_connection(
             io,
@@ -327,6 +382,7 @@ struct MySession {
     classifier: Arc<Classifier>,
     sink: RecorderSink,
     stop: CancellationToken,
+    server: Option<Arc<DecoyServer>>,
 }
 
 impl MyHandler for MySession {
@@ -356,6 +412,33 @@ impl MyHandler for MySession {
 
     fn shutdown_signal(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.stop.cancelled())
+    }
+
+    fn connection_id(&self, _conn: &ConnInfo) -> Option<u32> {
+        self.server
+            .as_ref()
+            .map(|s| s.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn auth_cache_contains(&self, user: &str) -> bool {
+        self.server
+            .as_ref()
+            .is_some_and(|s| s.cache.lock().contains(user))
+    }
+
+    fn auth_cache_insert(&self, user: &str) {
+        if let Some(s) = &self.server {
+            let mut g = s.cache.lock();
+            if g.len() < s.capacity || g.contains(user) {
+                g.insert(user.to_owned());
+            }
+        }
+    }
+
+    fn auth_cache_flush(&self) {
+        if let Some(s) = &self.server {
+            s.cache.lock().clear();
+        }
     }
 }
 

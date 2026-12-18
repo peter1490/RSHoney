@@ -13,6 +13,7 @@ use rsh_novelty::{EngineConfig, MarkerDescriptor, MemoryState};
 use serde::{Deserialize, Serialize};
 
 use super::NAME;
+use super::verdicts::VerdictFeedConfig;
 use crate::error::WorkerError;
 
 /// Largest marker or baseline file read, in bytes.
@@ -38,6 +39,34 @@ pub struct NoveltyConfig {
     pub max_raw_bytes: usize,
     /// Which findings are raised.
     pub findings: FindingsConfig,
+    /// Hand-over of the lanes' rarity deltas to the baseline job (used only when the job
+    /// runs: `store.novelty_baseline.enabled`).
+    pub deltas: DeltaConfig,
+    /// Polling of the analysts' verdicts the API writes for the engine (namespace
+    /// `novelty_verdicts`; needs a [`super::NoveltyVerdictStore`] in `Services`).
+    #[serde(default)]
+    pub verdicts: VerdictFeedConfig,
+}
+
+/// How often lanes split their recent rarity state off for the baseline job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeltaConfig {
+    /// Least event time between two splits of one lane, in milliseconds (a split happens at
+    /// a checkpoint barrier).
+    pub interval_ms: u64,
+    /// Deltas a lane keeps while the job has not stored them; beyond, it stops splitting
+    /// (its local state keeps growing within its caps).
+    pub max_pending: usize,
+}
+
+impl Default for DeltaConfig {
+    fn default() -> Self {
+        Self {
+            interval_ms: 300_000,
+            max_pending: 4,
+        }
+    }
 }
 
 impl Default for NoveltyConfig {
@@ -55,6 +84,8 @@ impl Default for NoveltyConfig {
             baseline_file: None,
             max_raw_bytes: 64 * 1024,
             findings: FindingsConfig::default(),
+            deltas: DeltaConfig::default(),
+            verdicts: VerdictFeedConfig::default(),
         }
     }
 }
@@ -182,6 +213,10 @@ pub fn validate(cfg: &NoveltyConfig) -> Result<(), WorkerError> {
             "engine seeds too large (max_seeds <= 1000000, seed_raw_bytes <= 1048576)",
         ));
     }
+    if cfg.deltas.max_pending == 0 || cfg.deltas.max_pending > 64 {
+        return Err(setup_err("deltas.max_pending must be in 1..=64"));
+    }
+    cfg.verdicts.validate().map_err(setup_err)?;
     let s = &cfg.findings.severity;
     let unit = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
     if !unit(s.high_at) || !unit(s.medium_at) || s.medium_at > s.high_at {

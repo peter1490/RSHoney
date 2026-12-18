@@ -60,6 +60,8 @@ pub struct LineEditor {
     pending: Vec<u8>,
     swallow: bool,
     secret: bool,
+    /// A line read by a running command: no history, `^D` on an empty line ends input.
+    input: bool,
     history: VecDeque<Vec<u8>>,
     hist_pos: Option<usize>,
     saved: Vec<u8>,
@@ -84,6 +86,7 @@ impl LineEditor {
             pending: Vec::new(),
             swallow: false,
             secret: false,
+            input: false,
             history: VecDeque::new(),
             hist_pos: None,
             saved: Vec::new(),
@@ -101,7 +104,15 @@ impl LineEditor {
         self.begin_inner(prompt, true);
     }
 
+    /// Starts a line read by a running command (`cat`, `read`): echoed unless `echo` is
+    /// false, kept out of the history, ended by `^D` on an empty line.
+    pub fn begin_input(&mut self, prompt: &[u8], echo: bool) {
+        self.begin_inner(prompt, !echo);
+        self.input = true;
+    }
+
     fn begin_inner(&mut self, prompt: &[u8], secret: bool) {
+        self.input = false;
         self.prompt = prompt.to_vec();
         self.buf.clear();
         self.cursor = 0;
@@ -119,6 +130,18 @@ impl LineEditor {
     /// Cursor position in bytes.
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// Replaces the stored history (oldest first) and returns the previous one; used for
+    /// per-mode histories.
+    pub fn swap_history(&mut self, history: VecDeque<Vec<u8>>) -> VecDeque<Vec<u8>> {
+        self.hist_pos = None;
+        std::mem::replace(&mut self.history, history)
+    }
+
+    /// Whether the terminal keeps one history per mode.
+    pub fn per_mode_history(&self) -> bool {
+        self.spec.history.per_mode
     }
 
     /// Stored history, oldest first.
@@ -359,7 +382,7 @@ impl LineEditor {
                 self.swallow = seq.last() == Some(&b'\r');
                 let line = std::mem::take(&mut self.buf);
                 self.cursor = 0;
-                if !self.secret {
+                if !self.secret && !self.input {
                     self.remember(&line);
                 }
                 return Some(EditOutcome::Line(line));
@@ -490,6 +513,9 @@ impl LineEditor {
                 return Some(EditOutcome::Interrupt);
             }
             EditAction::Eof => {
+                if self.buf.is_empty() && self.input {
+                    return Some(EditOutcome::Eof);
+                }
                 if self.buf.is_empty() {
                     match self.spec.eof_on_empty {
                         EofOnEmpty::Logout => {

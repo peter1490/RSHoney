@@ -54,6 +54,8 @@ pub(crate) fn mac_spec(name: &str) -> Option<MacSpec> {
         "hmac-sha1-96" => (20, 12),
         "hmac-md5" => (16, 16),
         "hmac-md5-96" => (16, 12),
+        "umac-64" | "umac-64@openssh.com" => (16, 8),
+        "umac-128" | "umac-128@openssh.com" => (16, 16),
         _ => return None,
     };
     Some(MacSpec {
@@ -158,11 +160,12 @@ impl BlockState {
     }
 }
 
-/// An HMAC keyed for one direction.
+/// A MAC (HMAC or UMAC) keyed for one direction.
 pub(crate) struct MacState {
     kind: MacKind,
     key: Zeroizing<Vec<u8>>,
     out_len: usize,
+    umac: Option<Box<crate::umac::Umac>>,
 }
 
 #[derive(Clone, Copy)]
@@ -171,6 +174,8 @@ enum MacKind {
     Sha256,
     Sha512,
     Md5,
+    /// UMAC: the sequence number is the nonce, not part of the data.
+    Umac,
 }
 
 macro_rules! hmac_parts {
@@ -197,12 +202,19 @@ impl MacState {
             "hmac-sha2-256" => MacKind::Sha256,
             "hmac-sha2-512" => MacKind::Sha512,
             "hmac-md5" | "hmac-md5-96" => MacKind::Md5,
+            b if b.starts_with("umac-") => MacKind::Umac,
             _ => return None,
+        };
+        let key = Zeroizing::new(key.get(..spec.key_len)?.to_vec());
+        let umac = match kind {
+            MacKind::Umac => Some(Box::new(crate::umac::Umac::new(&key, spec.out_len)?)),
+            _ => None,
         };
         Some(Self {
             kind,
-            key: Zeroizing::new(key.get(..spec.key_len)?.to_vec()),
+            key,
             out_len: spec.out_len,
+            umac,
         })
     }
 
@@ -212,6 +224,11 @@ impl MacState {
             MacKind::Sha256 => hmac_parts!(sha2::Sha256, &self.key, seq, parts),
             MacKind::Sha512 => hmac_parts!(sha2::Sha512, &self.key, seq, parts),
             MacKind::Md5 => hmac_parts!(md5::Md5, &self.key, seq, parts),
+            MacKind::Umac => self
+                .umac
+                .as_ref()
+                .and_then(|u| u.tag(u64::from(seq), parts))
+                .unwrap_or_default(),
         };
         full.truncate(self.out_len);
         full

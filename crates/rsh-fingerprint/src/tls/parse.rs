@@ -103,8 +103,26 @@ pub struct ClientHello {
     pub truncated: bool,
     /// Structural oddities noticed while parsing.
     pub anomalies: Vec<String>,
-    /// The handshake body as received (without the handshake header).
+    /// The handshake body as received (without the handshake header). For an SSLv2-compatible
+    /// hello: the message after the 2-byte record header, from `msg_type` on.
     pub raw_body: Vec<u8>,
+    /// Present when the hello was an SSLv2-compatible CLIENT-HELLO (RFC 5246 Appendix E.2).
+    /// The other fields then hold its TLS reading: `cipher_suites` the specs whose first
+    /// byte is zero, `random` the challenge right-justified in 32 bytes, `compression_methods`
+    /// `[0]`, no extensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sslv2: Option<Sslv2Hello>,
+}
+
+/// The SSLv2-specific fields of an SSLv2-compatible ClientHello.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sslv2Hello {
+    /// Every 3-byte cipher spec in wire order (`0x00XXXX` are TLS suites, others SSLv2-only).
+    pub cipher_specs: Vec<u32>,
+    /// The challenge as sent.
+    pub challenge: Vec<u8>,
+    /// `msg_length` of the 2-byte record header.
+    pub declared_len: u16,
 }
 
 /// A parsed ServerHello (or HelloRetryRequest).
@@ -326,9 +344,109 @@ fn looks_like_sslv2_hello(bytes: &[u8]) -> bool {
     matches!(bytes, [h, _, 1, ..] if h & 0x80 != 0)
 }
 
+/// Parses an SSLv2-compatible CLIENT-HELLO (2-byte record header, RFC 5246 Appendix E.2):
+/// `msg_type(1) version(2) cipher_spec_length(2) session_id_length(2) challenge_length(2)
+/// cipher_specs session_id challenge`.
+fn parse_sslv2(bytes: &[u8], limits: &TlsLimits) -> Result<ClientHello, FingerprintError> {
+    let mut r = Reader::new(bytes);
+    let hdr = r
+        .u16()
+        .ok_or(FingerprintError::Truncated("SSLv2 record header"))?;
+    let declared = hdr & 0x7fff;
+    let len = usize::from(declared);
+    if len > limits.max_handshake_len {
+        return Err(FingerprintError::LimitExceeded("SSLv2 message length"));
+    }
+    let body = r.take_up_to(len);
+    let mut anomalies = Vec::new();
+    let mut truncated = body.len() < len;
+    if !r.is_empty() {
+        anomalies.push(format!("{} bytes after the SSLv2 message", r.remaining()));
+    }
+    let mut b = Reader::new(body);
+    let _msg_type = b
+        .u8()
+        .ok_or(FingerprintError::Truncated("SSLv2 msg_type"))?;
+    let legacy_version = b
+        .u16()
+        .ok_or(FingerprintError::Truncated("SSLv2 version"))?;
+    let mut ch = ClientHello {
+        flavor: HelloFlavor::Tls,
+        legacy_version,
+        random: Vec::new(),
+        session_id: Vec::new(),
+        cookie: Vec::new(),
+        cipher_suites: Vec::new(),
+        compression_methods: vec![0],
+        extensions: Vec::new(),
+        truncated,
+        anomalies: Vec::new(),
+        raw_body: body.to_vec(),
+        sslv2: None,
+    };
+    let lens = (b.u16(), b.u16(), b.u16());
+    let (Some(spec_len), Some(sid_len), Some(chal_len)) = lens else {
+        ch.truncated = true;
+        anomalies.push("SSLv2 hello truncated in its lengths".into());
+        ch.anomalies = anomalies;
+        ch.sslv2 = Some(Sslv2Hello {
+            cipher_specs: Vec::new(),
+            challenge: Vec::new(),
+            declared_len: declared,
+        });
+        return Ok(ch);
+    };
+    if spec_len % 3 != 0 {
+        anomalies.push("cipher_spec_length not a multiple of 3".into());
+    }
+    if sid_len != 0 && sid_len != 16 {
+        anomalies.push(format!("SSLv2 session_id_length {sid_len}"));
+    }
+    if !(16..=32).contains(&chal_len) {
+        anomalies.push(format!("SSLv2 challenge_length {chal_len}"));
+    }
+    let specs_raw = b.take_up_to(usize::from(spec_len));
+    truncated |= specs_raw.len() < usize::from(spec_len);
+    let cipher_specs: Vec<u32> = specs_raw
+        .chunks_exact(3)
+        .filter_map(|c| match c {
+            [x, y, z] => Some(u32::from_be_bytes([0, *x, *y, *z])),
+            _ => None,
+        })
+        .collect();
+    ch.cipher_suites = cipher_specs
+        .iter()
+        .filter_map(|s| u16::try_from(*s).ok())
+        .collect();
+    let sid = b.take_up_to(usize::from(sid_len));
+    truncated |= sid.len() < usize::from(sid_len);
+    ch.session_id = sid.to_vec();
+    let challenge = b.take_up_to(usize::from(chal_len));
+    truncated |= challenge.len() < usize::from(chal_len);
+    // E.2: the challenge is the ClientHello random, right-justified with leading zeros.
+    let tail = challenge
+        .get(challenge.len().saturating_sub(32)..)
+        .unwrap_or(&[]);
+    let mut random = vec![0u8; 32usize.saturating_sub(tail.len())];
+    random.extend_from_slice(tail);
+    ch.random = random;
+    if !b.is_empty() {
+        anomalies.push(format!("{} bytes after the SSLv2 challenge", b.remaining()));
+    }
+    ch.truncated = truncated;
+    ch.anomalies = anomalies;
+    ch.sslv2 = Some(Sslv2Hello {
+        cipher_specs,
+        challenge: challenge.to_vec(),
+        declared_len: declared,
+    });
+    Ok(ch)
+}
+
 impl ClientHello {
     /// Parses a ClientHello from any of: a TLS record stream (first byte `0x16`), a bare
-    /// handshake message (first byte `0x01`). Uses default limits and TLS flavour.
+    /// handshake message (first byte `0x01`), an SSLv2-compatible CLIENT-HELLO (2-byte
+    /// header with the high bit set). Uses default limits and TLS flavour.
     pub fn parse(bytes: &[u8]) -> Result<Self, FingerprintError> {
         Self::parse_with(bytes, HelloFlavor::Tls, &TlsLimits::default())
     }
@@ -353,9 +471,9 @@ impl ClientHello {
             (HelloFlavor::Dtls, Some(&CT_HANDSHAKE)) => {
                 Self::parse_handshake(dtls_first_record(bytes)?, flavor, limits)
             }
-            (HelloFlavor::Tls, Some(_)) if looks_like_sslv2_hello(bytes) => Err(
-                FingerprintError::Unsupported("SSLv2-compatible ClientHello"),
-            ),
+            (HelloFlavor::Tls, Some(_)) if looks_like_sslv2_hello(bytes) => {
+                parse_sslv2(bytes, limits)
+            }
             _ => Self::parse_handshake(bytes, flavor, limits),
         }
     }
@@ -389,6 +507,7 @@ impl ClientHello {
             truncated,
             anomalies: Vec::new(),
             raw_body: body.to_vec(),
+            sslv2: None,
         };
         let mut parse_rest = || -> Option<()> {
             ch.session_id = r.vec8()?.to_vec();

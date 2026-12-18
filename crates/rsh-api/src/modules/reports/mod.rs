@@ -7,7 +7,9 @@
 //! (docs/07 §5) unless the request sets `include_internals` and the caller holds
 //! `deception.manage`. Scheduled reports go to principals of the organisation only.
 
+pub mod content;
 pub mod model;
+pub mod pdf;
 pub mod render;
 
 use std::sync::Arc;
@@ -312,6 +314,14 @@ async fn create_report(ctx: Ctx, ApiJson(body): ApiJson<NewReport>) -> Result<Re
     let subject = body.subject.as_deref().map(&mut clean);
     let id = ReportId::generate(ctx.env());
     let period = ReportPeriod { from, to };
+    let content = content::gather(
+        &ctx,
+        body.kind,
+        period,
+        body.subject.as_deref(),
+        body.include_internals,
+    )
+    .await;
     let job = RenderJob {
         report_id: id,
         kind: body.kind,
@@ -322,6 +332,7 @@ async fn create_report(ctx: Ctx, ApiJson(body): ApiJson<NewReport>) -> Result<Re
         opsec: snapshot,
         requested_by: ctx.principal().id.clone(),
         requested_at: now,
+        content,
     };
     let renderer = ctx.port::<dyn ReportRenderer>()?;
     let mut report = Report {

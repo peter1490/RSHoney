@@ -192,6 +192,9 @@ pub enum RenderError {
     /// State store failure.
     #[error("state store: {0}")]
     State(String),
+    /// An interim response rendered a status line that is not an interim one (1xx, not 101).
+    #[error("interim response: {0}")]
+    Interim(String),
 }
 
 /// Failure of a [`crate::StateStore`].

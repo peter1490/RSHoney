@@ -21,6 +21,38 @@ pub fn captured_credential(ev: &Event) -> Option<CapturedCredential> {
     })
 }
 
+/// Zeroises every secret-bearing field of a captured secret in place (the buffers are
+/// overwritten before they are freed).
+pub fn wipe_captured(secret: &mut CapturedSecret) {
+    use zeroize::Zeroize;
+    match secret {
+        CapturedSecret::None | CapturedSecret::PublicKey { .. } => {}
+        CapturedSecret::Plaintext { password } => password.zeroize(),
+        CapturedSecret::PlaintextBytes { password } => password.zeroize(),
+        CapturedSecret::ChallengeResponse {
+            challenge,
+            response,
+            crackable,
+            ..
+        } => {
+            challenge.zeroize();
+            response.zeroize();
+            if let Some(c) = crackable {
+                c.zeroize();
+            }
+        }
+        CapturedSecret::Hash { value, .. } => value.zeroize(),
+    }
+}
+
+/// Wipes the clear secret of the event's credential section, if any (the section keeps a
+/// `Clear` marker with emptied buffers until the caller replaces it).
+pub fn wipe_clear(c: &mut rsh_core::event::CredentialDetail) {
+    if let Some(SecretField::Clear { value }) = c.secret.as_mut() {
+        wipe_captured(value);
+    }
+}
+
 /// Whether the event carries a secret in clear.
 pub fn has_clear(ev: &Event) -> bool {
     matches!(

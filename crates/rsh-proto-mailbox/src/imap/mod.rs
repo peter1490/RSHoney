@@ -22,8 +22,8 @@ use crate::events::{
 };
 use crate::handler::MailboxHandler;
 use crate::persona::{
-    ImapPersona, ImapReply, ImapStatus, MailboxEncoding, OversizeNonSync, StartTlsPipelined,
-    ViolationAction,
+    ImapCheck, ImapPersona, ImapReply, ImapStatus, MailboxEncoding, MechanismKind, OversizeNonSync,
+    StartTlsPipelined, ViolationAction,
 };
 use crate::sasl::{self, SaslHost, SaslOutcome, SaslParams, Step};
 use crate::stream::{EXCERPT, Line, Stream, StreamError};
@@ -123,6 +123,16 @@ pub(crate) struct Session {
     cur: CurCmd,
     pending_end: Option<EndReason>,
     limits: ParseLimits,
+    /// CONDSTORE is enabled (RFC 7162 §3.1).
+    condstore: bool,
+    /// QRESYNC is enabled (RFC 7162 §3.2).
+    qresync: bool,
+    /// UTF8=ACCEPT is enabled (RFC 6855): mailbox names are UTF-8 on the wire.
+    utf8_accept: bool,
+    /// COMPRESS=DEFLATE is active.
+    compressed: bool,
+    /// IMAP4rev2 is enabled (RFC 9051): UTF-8 names, ESEARCH, no \Recent.
+    rev2: bool,
 }
 
 fn lossy(b: &[u8]) -> String {
@@ -150,6 +160,13 @@ impl Session {
             id_fields: l.id_fields_max,
             flags: l.flags_max,
             case_insensitive: p.syntax.verbs_case_insensitive,
+            binary: [
+                &p.capabilities.plain,
+                &p.capabilities.tls,
+                &p.capabilities.authenticated,
+            ]
+            .iter()
+            .any(|l| l.iter().any(|c| c.eq_ignore_ascii_case("BINARY"))),
         };
         let stream = Stream::new(
             io,
@@ -179,6 +196,11 @@ impl Session {
             cur: CurCmd::default(),
             pending_end: None,
             limits,
+            condstore: false,
+            qresync: false,
+            utf8_accept: false,
+            compressed: false,
+            rev2: false,
         }
     }
 
@@ -261,6 +283,20 @@ impl Session {
 
     fn caps_text(&self) -> String {
         self.caps().join(" ")
+    }
+
+    /// CONDSTORE is advertised in this state and the persona describes its responses.
+    fn condstore_available(&self) -> bool {
+        self.p.condstore.is_some() && (self.has_cap("CONDSTORE") || self.has_cap("QRESYNC"))
+    }
+
+    /// A CONDSTORE-enabling command was used: turns the extension on. `false` when it is not
+    /// available (the command is then a syntax error).
+    fn enable_condstore(&mut self) -> bool {
+        if self.condstore_available() {
+            self.condstore = true;
+        }
+        self.condstore
     }
 
     fn state_name(&self) -> &'static str {
@@ -743,8 +779,9 @@ impl Session {
         .await?;
         match p.greeting.reply.status {
             ImapStatus::Preauth => {
-                // The default account of the store serves a pre-authenticated session.
-                self.principal = Some(String::new());
+                // The persona's account (default: the store's empty principal) serves a
+                // pre-authenticated session.
+                self.principal = Some(p.greeting.preauth_principal.clone());
                 self.state = State::Auth;
             }
             ImapStatus::Bye => {
@@ -858,6 +895,8 @@ impl Session {
         }
         let need = match verb {
             "IDLE" | "NAMESPACE" | "ID" | "ENABLE" | "UNSELECT" | "MOVE" => verb,
+            "GETQUOTA" | "GETQUOTAROOT" | "SETQUOTA" => "QUOTA",
+            "COMPRESS" => "COMPRESS=DEFLATE",
             _ => return true,
         };
         let pre = c.not_authenticated.iter().any(|v| v == verb);
@@ -866,7 +905,12 @@ impl Session {
         } else {
             self.p.capabilities.for_state(self.tls(), !pre)
         };
-        list.iter().any(|x| x.eq_ignore_ascii_case(need))
+        list.iter().any(|x| {
+            x.eq_ignore_ascii_case(need)
+                || need == "QUOTA"
+                    && x.len() > 6
+                    && x.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("QUOTA="))
+        })
     }
 
     fn allowed_now(&self, verb: &str) -> bool {
@@ -915,16 +959,36 @@ impl Session {
                 .send(&p.errors.syntax_error, &tag, Values::default())
                 .await;
         }
-        if !self.verb_enabled(verb) {
+        let mut parsed = None;
+        for check in &p.syntax.check_order {
+            match check {
+                ImapCheck::Enabled => {
+                    if !self.verb_enabled(verb) {
+                        return self
+                            .send(&p.errors.unknown_command, &tag, Values::default())
+                            .await;
+                    }
+                }
+                ImapCheck::State => {
+                    if let Some(r) = self.state_error(verb) {
+                        let r = r.clone();
+                        return self.send(&r, &tag, Values::default()).await;
+                    }
+                }
+                ImapCheck::Arguments => {
+                    parsed = Some(parser::parse_command(bytes, &self.limits));
+                    if matches!(parsed, Some(Err(_))) {
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(parsed) = parsed else {
             return self
-                .send(&p.errors.unknown_command, &tag, Values::default())
+                .send(&p.errors.syntax_error, &tag, Values::default())
                 .await;
-        }
-        if let Some(r) = self.state_error(verb) {
-            let r = r.clone();
-            return self.send(&r, &tag, Values::default()).await;
-        }
-        match parser::parse_command(bytes, &self.limits) {
+        };
+        match parsed {
             Ok(cmd) => self.dispatch(cmd, &tag, bytes).await,
             Err(f) => match f.kind {
                 FailKind::BadTag => {
@@ -1023,11 +1087,29 @@ impl Session {
                 self.cmd_list(tag, verb == "LSUB", &reference, &pattern)
                     .await
             }
+            (
+                "LIST",
+                Args::ListExtended {
+                    reference,
+                    patterns,
+                    selection,
+                    returns,
+                    status,
+                },
+            ) => {
+                self.cmd_list_extended(tag, &reference, &patterns, &selection, &returns, status)
+                    .await
+            }
             ("STATUS", Args::Status { mailbox, items }) => {
                 self.cmd_status(tag, &mailbox, &items).await
             }
             ("SELECT" | "EXAMINE", Args::Mailbox(m)) => {
-                self.cmd_select(tag, &m, verb == "EXAMINE").await
+                self.cmd_select(tag, &m, verb == "EXAMINE", Default::default())
+                    .await
+            }
+            ("SELECT" | "EXAMINE", Args::Select { mailbox, params }) => {
+                self.cmd_select(tag, &mailbox, verb == "EXAMINE", params)
+                    .await
             }
             ("CREATE", Args::Mailbox(m)) => {
                 self.cmd_folder(tag, crate::events::FolderOp::Create, &m, None)
@@ -1050,6 +1132,12 @@ impl Session {
                     .await
             }
             ("IDLE", _) => self.cmd_idle(tag).await,
+            ("GETQUOTA", Args::Quota(root)) => self.cmd_getquota(tag, &root).await,
+            ("GETQUOTAROOT", Args::Quota(m)) => self.cmd_getquotaroot(tag, &m).await,
+            ("SETQUOTA", Args::SetQuota { root, limits }) => {
+                self.cmd_setquota(tag, &root, &limits).await
+            }
+            ("COMPRESS", Args::Compress(alg)) => self.cmd_compress(tag, &alg).await,
             ("CLOSE", _) => self.cmd_close(tag, true).await,
             ("UNSELECT", _) => self.cmd_close(tag, false).await,
             ("EXPUNGE", Args::None) => self.cmd_expunge(tag, None).await,
@@ -1061,11 +1149,30 @@ impl Session {
                 }
                 self.cmd_expunge(tag, Some(set)).await
             }
-            ("SEARCH", Args::Search { charset, key, span }) => {
+            (
+                "SEARCH",
+                Args::Search {
+                    charset,
+                    key,
+                    span,
+                    ret,
+                },
+            ) => {
                 let raw = bytes.get(span).unwrap_or(&[]).to_vec();
-                self.cmd_search(tag, uid, charset, key, raw).await
+                self.cmd_search(tag, uid, charset, key, raw, ret).await
             }
-            ("FETCH", Args::Fetch { set, items }) => self.cmd_fetch(tag, uid, &set, items).await,
+            (
+                "FETCH",
+                Args::Fetch {
+                    set,
+                    items,
+                    changed_since,
+                    vanished,
+                },
+            ) => {
+                self.cmd_fetch(tag, uid, &set, items, changed_since, vanished)
+                    .await
+            }
             (
                 "STORE",
                 Args::Store {
@@ -1073,8 +1180,12 @@ impl Session {
                     op,
                     silent,
                     flags,
+                    unchanged_since,
                 },
-            ) => self.cmd_store(tag, uid, &set, op, silent, flags).await,
+            ) => {
+                self.cmd_store(tag, uid, &set, op, silent, flags, unchanged_since)
+                    .await
+            }
             ("COPY" | "MOVE", Args::Copy { set, mailbox }) => {
                 let is_move = verb == "MOVE";
                 if is_move && uid && !self.has_cap("MOVE") {
@@ -1108,7 +1219,11 @@ impl Session {
                 .await;
         }
         let handler = Arc::clone(&self.handler);
-        let Some(upgrader) = handler.tls_upgrader().filter(|_| self.has_cap("STARTTLS")) else {
+        // RFC 4978 §4: TLS is never layered over an active compression layer.
+        let Some(upgrader) = handler
+            .tls_upgrader()
+            .filter(|_| self.has_cap("STARTTLS") && !self.compressed)
+        else {
             self.event(MailboxEventKind::StartTls(StartTlsOutcome::Refused));
             return self
                 .send(&p.starttls.unavailable, tag, Values::default())
@@ -1353,6 +1468,13 @@ impl Session {
             final_token: p.auth.final_token,
             max_legs: p.limits.auth_legs_max,
             service: SERVICE,
+            scram_random: if matches!(kind, MechanismKind::Scram { .. }) {
+                let mut r = vec![0u8; sasl::SCRAM_RANDOM];
+                self.env.fill_random(&mut r);
+                r
+            } else {
+                Vec::new()
+            },
         };
         let handler = Arc::clone(&self.handler);
         let conn = self.conn.clone();
@@ -1446,6 +1568,20 @@ impl Session {
                 newly.push(e.clone());
             }
         }
+        for c in &newly {
+            if c.eq_ignore_ascii_case("CONDSTORE") {
+                self.enable_condstore();
+            } else if c.eq_ignore_ascii_case("QRESYNC")
+                && self.has_cap("QRESYNC")
+                && self.enable_condstore()
+            {
+                self.qresync = true;
+            } else if c.eq_ignore_ascii_case("UTF8=ACCEPT") && self.has_cap("UTF8=ACCEPT") {
+                self.utf8_accept = true;
+            } else if c.eq_ignore_ascii_case("IMAP4rev2") && self.has_cap("IMAP4rev2") {
+                self.rev2 = true;
+            }
+        }
         self.enabled.extend(newly.iter().cloned());
         if self.profile.enabled.len() < PROFILE_CAP {
             self.profile.enabled.extend(newly.iter().cloned());
@@ -1462,6 +1598,47 @@ impl Session {
             enabled: newly,
         });
         self.send(&p.enable.ok, tag, Values::default()).await
+    }
+
+    // -----------------------------------------------------------------------------------
+    // COMPRESS (RFC 4978)
+    // -----------------------------------------------------------------------------------
+
+    async fn cmd_compress(&mut self, tag: &str, algorithm: &str) -> R {
+        let p = Arc::clone(&self.p);
+        let Some(c) = p.compress.as_ref() else {
+            return self
+                .send(&p.errors.unknown_command, tag, Values::default())
+                .await;
+        };
+        if self.compressed {
+            return self.send(&c.already_active, tag, Values::default()).await;
+        }
+        if algorithm != "DEFLATE" {
+            return self
+                .send(
+                    &c.unknown_algorithm,
+                    tag,
+                    Values {
+                        arg: Some(algorithm),
+                        ..Values::default()
+                    },
+                )
+                .await;
+        }
+        self.send(&c.ok, tag, Values::default()).await?;
+        self.flush().await?;
+        let Some(io) = self.stream.take_io() else {
+            return Err(End(EndReason::Io {
+                error: "stream unavailable".into(),
+            }));
+        };
+        // Bytes the client sent after the command are already compressed.
+        let pending = self.stream.take_buffer();
+        self.stream
+            .set_io(Box::new(crate::compress::DeflateIo::new(io, &pending)));
+        self.compressed = true;
+        Ok(())
     }
 
     async fn cmd_namespace(&mut self, tag: &str) -> R {
@@ -1503,15 +1680,21 @@ impl Session {
     fn string_style(&self) -> wire::StringStyle {
         wire::StringStyle {
             max_quoted: self.p.syntax.max_quoted_len,
-            allow_8bit: self.p.syntax.mailbox_encoding == MailboxEncoding::Utf8,
+            allow_8bit: self.utf8_names(),
         }
+    }
+
+    /// Mailbox names travel as UTF-8: the persona's encoding, or UTF8=ACCEPT enabled.
+    fn utf8_names(&self) -> bool {
+        self.utf8_accept || self.rev2 || self.p.syntax.mailbox_encoding == MailboxEncoding::Utf8
     }
 
     /// A store folder name encoded for the wire.
     fn wire_name(&self, name: &str) -> Vec<u8> {
-        match self.p.syntax.mailbox_encoding {
-            MailboxEncoding::ModifiedUtf7 => crate::mutf7::encode(name).into_bytes(),
-            MailboxEncoding::Utf8 => name.as_bytes().to_vec(),
+        if self.utf8_names() {
+            name.as_bytes().to_vec()
+        } else {
+            crate::mutf7::encode(name).into_bytes()
         }
     }
 

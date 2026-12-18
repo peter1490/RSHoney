@@ -16,14 +16,27 @@ use crate::control::StreamError;
 use crate::events::{
     AnomalyKind, DataDirection, DataOutcome, EndReason, FtpEventKind, LineEndingSeen,
 };
-use crate::fs::{FileWriter, FsError, WriteMode};
+use crate::fs::{DirEntry, FileWriter, FsError, WriteMode};
 use crate::listing::{self, MlsKind};
 use crate::path::{self, FtpPath};
-use crate::persona::{AsciiDownload, AsciiUpload, ListArgument, OverCap, TransferReplies};
+use crate::persona::{
+    AsciiDownload, AsciiUpload, ForeignPeers, ListArgument, OverCap, TransferReplies,
+};
 use crate::reply::Reply;
 use crate::session::{DataSetup, Extra, Flow, Session, XferType, peer_matches, stream_end};
 use crate::template::RenderContext;
 use crate::upload::{HashingUpload, UploadInfo};
+
+/// What a wildcard listing operand matched.
+#[derive(Default)]
+struct GlobMatches {
+    /// Directory part of the operand as given, with its final `/` (empty for none).
+    prefix: Vec<u8>,
+    /// The directory searched.
+    dir: Option<FtpPath>,
+    /// Matching entries; a directory to expand comes with its own entries.
+    matches: Vec<(DirEntry, Option<Vec<DirEntry>>)>,
+}
 
 /// Watching state of the control connection during one transfer.
 #[derive(Default)]
@@ -36,6 +49,8 @@ struct Watch {
     next_check: Option<Instant>,
     /// Data moved since the previous periodic check.
     progress: bool,
+    /// Bytes moved on the data connection so far (for `STAT` during the transfer).
+    moved: u64,
 }
 
 /// Why the data connection could not be used.
@@ -78,6 +93,12 @@ enum CtlSignal {
     Abort {
         raw: Vec<u8>,
         ending: LineEndingSeen,
+    },
+    /// `STAT` without argument, answered during the transfer; `total` bytes to consume.
+    Status {
+        raw: Vec<u8>,
+        ending: LineEndingSeen,
+        total: usize,
     },
     Stop,
     Ended(EndReason),
@@ -147,14 +168,87 @@ impl Session {
                 ending,
             };
         }
+        if verb.as_deref() == Some("STAT")
+            && parsed.arg.is_none()
+            && p.commands
+                .stat
+                .as_ref()
+                .is_some_and(|s| s.during_transfer.is_some())
+        {
+            let ending = if total.saturating_sub(content.len()) >= 2 {
+                LineEndingSeen::Crlf
+            } else {
+                LineEndingSeen::Lf
+            };
+            return CtlSignal::Status {
+                raw: content,
+                ending,
+                total,
+            };
+        }
         // Any other command waits until the transfer ends.
         CtlSignal::Stop
+    }
+
+    /// Answers a `STAT` received during a transfer, and records it as a command.
+    async fn status_during_transfer(
+        &mut self,
+        raw: Vec<u8>,
+        ending: LineEndingSeen,
+        total: usize,
+        w: &mut Watch,
+    ) {
+        self.ctl.consume(total);
+        let p = Arc::clone(&self.persona);
+        let Some(r) = p
+            .commands
+            .stat
+            .as_ref()
+            .and_then(|s| s.during_transfer.as_ref())
+        else {
+            return;
+        };
+        let outer = std::mem::take(&mut self.replies_this_cmd);
+        let x = Extra {
+            bytes: Some(w.moved),
+            command: Some("STAT"),
+            ..Extra::default()
+        };
+        let flow = self.reply(r, &x).await;
+        let codes = std::mem::replace(&mut self.replies_this_cmd, outer);
+        self.deferred.push(FtpEventKind::Command {
+            verb: "STAT".into(),
+            raw,
+            redacted: false,
+            line_ending: ending,
+            replies: codes,
+        });
+        self.commands = self.commands.saturating_add(1);
+        if let Flow::Close(reason) = flow {
+            w.stopped = true;
+            w.end = Some(reason);
+        }
+    }
+
+    /// Examines a control line already buffered: answers `STAT`, returns an abort request.
+    async fn buffered_signal(&mut self, w: &mut Watch) -> Option<(Vec<u8>, LineEndingSeen)> {
+        while !w.stopped && self.ctl.buffered() > 0 {
+            match self.control_signal(Ok(())) {
+                CtlSignal::Status { raw, ending, total } => {
+                    self.status_during_transfer(raw, ending, total, w).await;
+                }
+                CtlSignal::Continue => return None,
+                other => return self.apply_signal(other, w),
+            }
+        }
+        None
     }
 
     /// Applies a control signal; returns an abort request.
     fn apply_signal(&mut self, s: CtlSignal, w: &mut Watch) -> Option<(Vec<u8>, LineEndingSeen)> {
         match s {
-            CtlSignal::Continue => None,
+            // Answered by the watched data operation, which can write.
+            CtlSignal::Continue | CtlSignal::Status { .. } => None,
             CtlSignal::Stop => {
                 w.stopped = true;
                 None
@@ -216,6 +310,9 @@ impl Session {
         let sleep = tokio::time::sleep_until(self.stall_deadline(w));
         tokio::pin!(sleep);
         loop {
+            if let Some((raw, ending)) = self.buffered_signal(w).await {
+                return Step::Abort { raw, ending };
+            }
             let Some(rest) = chunk.get(off..).filter(|r| !r.is_empty()) else {
                 return Step::Done(());
             };
@@ -227,6 +324,7 @@ impl Session {
                         Ok(0) => return Step::Broken("write returned zero".into()),
                         Ok(n) => {
                             off = off.saturating_add(n);
+                            w.moved = w.moved.saturating_add(n as u64);
                             w.progress = true;
                             if w.next_check.is_none() {
                                 sleep.as_mut().reset(self.stall_deadline(w));
@@ -263,6 +361,9 @@ impl Session {
         let sleep = tokio::time::sleep_until(self.stall_deadline(w));
         tokio::pin!(sleep);
         loop {
+            if let Some((raw, ending)) = self.buffered_signal(w).await {
+                return Step::Abort { raw, ending };
+            }
             // A data read is cancel-safe, so it is rebuilt each round.
             tokio::select! {
                 biased;
@@ -271,6 +372,7 @@ impl Session {
                     return match r {
                         Ok(n) => {
                             w.progress = true;
+                            w.moved = w.moved.saturating_add(n as u64);
                             Step::Done(n)
                         }
                         Err(e) => Step::Broken(e.to_string()),
@@ -314,34 +416,56 @@ impl Session {
         let (io, peer, direction) = match setup {
             DataSetup::None => return Err(Ok(p.transfer.no_data_connection.clone())),
             DataSetup::Passive { mut listener } => {
-                match tokio::time::timeout(connect, listener.accept()).await {
-                    Err(_) => {
-                        self.data_event(DataDirection::Passive, None, DataOutcome::Timeout, false);
-                        return Err(Ok(p.transfer.cant_open.clone()));
-                    }
-                    Ok(Err(_)) => {
-                        self.data_event(DataDirection::Passive, None, DataOutcome::Failed, false);
-                        return Err(Ok(p.transfer.cant_open.clone()));
-                    }
-                    Ok(Ok((io, peer))) => {
-                        if p.passive.check_peer && !peer_matches(peer.ip(), self.conn.peer.ip()) {
+                let deadline = Instant::now() + connect;
+                let mut foreign = 0u32;
+                loop {
+                    match tokio::time::timeout_at(deadline, listener.accept()).await {
+                        Err(_) => {
                             self.data_event(
                                 DataDirection::Passive,
-                                Some(peer),
-                                DataOutcome::BadPeer,
+                                None,
+                                DataOutcome::Timeout,
                                 false,
                             );
-                            self.anomaly(
-                                AnomalyKind::DataPeerMismatch,
-                                &format!(
-                                    "data connection from {peer}, control from {}",
-                                    self.conn.peer
-                                ),
-                                None,
-                            );
-                            return Err(Ok(p.passive.bad_peer.clone()));
+                            return Err(Ok(p.transfer.cant_open.clone()));
                         }
-                        (io, Some(peer), DataDirection::Passive)
+                        Ok(Err(_)) => {
+                            self.data_event(
+                                DataDirection::Passive,
+                                None,
+                                DataOutcome::Failed,
+                                false,
+                            );
+                            return Err(Ok(p.transfer.cant_open.clone()));
+                        }
+                        Ok(Ok((io, peer))) => {
+                            if p.passive.check_peer && !peer_matches(peer.ip(), self.conn.peer.ip())
+                            {
+                                self.data_event(
+                                    DataDirection::Passive,
+                                    Some(peer),
+                                    DataOutcome::BadPeer,
+                                    false,
+                                );
+                                self.anomaly(
+                                    AnomalyKind::DataPeerMismatch,
+                                    &format!(
+                                        "data connection from {peer}, control from {}",
+                                        self.conn.peer
+                                    ),
+                                    None,
+                                );
+                                if let ForeignPeers::Skip { max } = p.passive.foreign_peers
+                                    && foreign < max
+                                {
+                                    foreign = foreign.saturating_add(1);
+                                    drop(io);
+                                    continue;
+                                }
+                                return Err(Ok(p.passive.bad_peer.clone()));
+                            }
+                            break (io, Some(peer), DataDirection::Passive);
+                        }
                     }
                 }
             }
@@ -694,6 +818,82 @@ impl Session {
         }
     }
 
+    /// The entries a wildcard operand (`listing.glob`) matches: `None` when `given` is not
+    /// one. `Ok` holds the operand's directory part as given (with its `/`), the directory,
+    /// and the matches with, for each directory to expand, its own entries.
+    async fn glob_entries(
+        &mut self,
+        given: &[u8],
+        all: bool,
+    ) -> Option<Result<GlobMatches, Reply>> {
+        let p = Arc::clone(&self.persona);
+        let g = p.listing.glob.as_ref()?;
+        if p.listing.argument != ListArgument::Path {
+            return None;
+        }
+        let cut = given.iter().rposition(|&b| b == b'/');
+        let (prefix, pat) = match cut {
+            Some(i) => (given.get(..=i)?, given.get(i.saturating_add(1)..)?),
+            None => (&given[..0], given),
+        };
+        let wild = |s: &[u8]| {
+            s.iter()
+                .any(|&b| b == b'*' || b == b'?' || (g.braces && b == b'{'))
+        };
+        if pat.is_empty() || !wild(pat) || wild(prefix) {
+            return None;
+        }
+        let dir_arg: &[u8] = match prefix {
+            [] => b".",
+            [b'/'] => b"/",
+            p => p.get(..p.len().saturating_sub(1))?,
+        };
+        let no_match = || g.no_match.clone().or_else(|| p.listing.missing.clone());
+        let dir = self.resolve_listing(Some(dir_arg));
+        let fs = self.fs();
+        let (Some(dir), Some(fs)) = (dir, fs) else {
+            return Some(no_match().map_or_else(|| Ok(GlobMatches::default()), Err));
+        };
+        if !self.may_reach(fs.as_ref(), &dir).await {
+            return Some(no_match().map_or_else(|| Ok(GlobMatches::default()), Err));
+        }
+        let entries = fs
+            .list(&dir, p.limits.max_listing_entries)
+            .await
+            .unwrap_or_default();
+        let entries = listing::prepare(&p.listing, entries, all);
+        let mut matches = Vec::new();
+        for e in entries {
+            if !crate::dirlist::glob_match_with(pat, &e.name, g.braces) {
+                continue;
+            }
+            let children = if g.expand_directories && e.meta.is_dir() {
+                let child = dir.join(&e.name);
+                let list = fs
+                    .list(&child, p.limits.max_listing_entries)
+                    .await
+                    .unwrap_or_default();
+                Some(listing::prepare(&p.listing, list, all))
+            } else {
+                None
+            };
+            matches.push((e, children));
+            if matches.len() >= p.limits.max_listing_entries {
+                break;
+            }
+        }
+        if matches.is_empty()
+            && let Some(r) = no_match()
+        {
+            return Some(Err(r));
+        }
+        Some(Ok(GlobMatches {
+            prefix: prefix.to_vec(),
+            dir: Some(dir),
+            matches,
+        }))
+    }
+
     async fn list_body(
         &mut self,
         arg: Option<&[u8]>,
@@ -704,6 +904,38 @@ impl Session {
             p.listing.flags,
             p.listing.honoured_flags.as_deref().unwrap_or("aAd"),
         );
+        if let Some(given) = &args.path
+            && let Some(found) = self.glob_entries(given, args.all).await
+        {
+            let found = found?;
+            let now = self.now_unix();
+            let eol = p.listing.line_ending.bytes();
+            let mut body = Vec::new();
+            let mut n = 0u32;
+            for (e, children) in &found.matches {
+                match children {
+                    Some(list) => {
+                        for c in list {
+                            body.extend_from_slice(&listing::long_line(
+                                &p.listing, &c.name, &c.meta, now,
+                            ));
+                            body.extend_from_slice(eol);
+                            n = n.saturating_add(1);
+                        }
+                    }
+                    None => {
+                        let mut name = found.prefix.clone();
+                        name.extend_from_slice(&e.name);
+                        body.extend_from_slice(&listing::long_line(
+                            &p.listing, &name, &e.meta, now,
+                        ));
+                        body.extend_from_slice(eol);
+                        n = n.saturating_add(1);
+                    }
+                }
+            }
+            return Ok((body, n, found.dir));
+        }
         let target = self.resolve_listing(args.path.as_deref());
         let lines = match &target {
             Some(t) => {
@@ -738,6 +970,35 @@ impl Session {
             p.listing.flags,
             p.listing.honoured_flags.as_deref().unwrap_or("aAd"),
         );
+        if let Some(given) = &args.path
+            && let Some(found) = self.glob_entries(given, args.all).await
+        {
+            let found = found?;
+            let eol = p.listing.line_ending.bytes();
+            let mut body = Vec::new();
+            let mut n = 0u32;
+            let mut push = |name: &[u8]| {
+                body.extend(name.iter().copied().filter(|&b| b != b'\r' && b != b'\n'));
+                body.extend_from_slice(eol);
+                n = n.saturating_add(1);
+            };
+            for (e, children) in &found.matches {
+                let mut name = found.prefix.clone();
+                name.extend_from_slice(&e.name);
+                match children {
+                    Some(list) => {
+                        for c in list {
+                            let mut full = name.clone();
+                            full.push(b'/');
+                            full.extend_from_slice(&c.name);
+                            push(&full);
+                        }
+                    }
+                    None => push(&name),
+                }
+            }
+            return Ok((body, n, found.dir));
+        }
         let target = self.resolve_listing(args.path.as_deref());
         let fs = self.fs();
         let meta = match (&target, &fs) {
@@ -1002,7 +1263,9 @@ impl Session {
         if let Some(r) = self.transfer_precheck() {
             return self.reply(&r, &x).await;
         }
-        let (target, name_raw) = if mode == WriteMode::Unique {
+        let naming = p.transfer.stou_naming.as_ref();
+        let stou_given = arg.filter(|_| naming.is_some_and(|n| n.use_argument));
+        let (target, name_raw) = if mode == WriteMode::Unique && stou_given.is_none() {
             let ctx = RenderContext {
                 user: self.user_raw.as_deref(),
                 arg,
@@ -1043,9 +1306,46 @@ impl Session {
             (r.path, given.to_vec())
         };
         let fs = self.fs();
-        let (Some(target), Some(fs)) = (target, fs) else {
+        let (Some(mut target), Some(fs)) = (target, fs) else {
             return self.reply(&p.transfer.upload_denied, &x).await;
         };
+        let mut name_raw = name_raw;
+        if mode == WriteMode::Unique
+            && let Some(n) = naming
+        {
+            // The first free name among `name`, `name` + suffix(1), … (`max_tries` in all).
+            let base = target.name().map(<[u8]>::to_vec).unwrap_or_default();
+            let parent = target.parent();
+            let mut free = None;
+            for i in 0..n.max_tries {
+                let candidate = if i == 0 {
+                    target.clone()
+                } else {
+                    let mut name = base.clone();
+                    name.extend_from_slice(
+                        n.collision_suffix.replace("{n}", &i.to_string()).as_bytes(),
+                    );
+                    parent.join(&name)
+                };
+                if fs.stat(&candidate).await.is_err() {
+                    free = Some(candidate);
+                    break;
+                }
+            }
+            let Some(free) = free else {
+                return self.reply(&p.transfer.upload_denied, &x).await;
+            };
+            if free != target {
+                if let Some(nm) = free.name() {
+                    let mut shown = name_raw.clone();
+                    let cut = shown.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+                    shown.truncate(cut);
+                    shown.extend_from_slice(nm);
+                    name_raw = shown;
+                }
+                target = free;
+            }
+        }
         let shown = self.display(&target);
         let x = Extra {
             path: Some(&shown),

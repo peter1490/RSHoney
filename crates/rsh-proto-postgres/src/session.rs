@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use rsh_base::{AuthDecision, BoxedIo, CapturedCredential, CapturedSecret, ConnInfo, Env};
+use rsh_base::{
+    AuthDecision, BoxedIo, CapturedCredential, CapturedSecret, ConnInfo, Env, Mechanism,
+    TokenExchange, TokenStep,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
@@ -14,6 +17,8 @@ use crate::codec::{
     CodecError, FieldDesc, Frontend, Out, StartupPacket, parse_frontend, parse_sasl_initial,
     parse_startup,
 };
+use crate::copycount::RowCounter;
+use crate::cursor::{self, CursorStmt};
 use crate::events::{
     AnomalyKind, EncryptionRequest, EndReason, ParamValue, PgEvent, PgEventKind, StartupParam,
     StatementOutcome, TlsOutcome,
@@ -21,11 +26,13 @@ use crate::events::{
 use crate::handler::{Admission, PgHandler};
 use crate::io::PrefixedIo;
 use crate::persona::{
-    ConnType, EarlyData, ErrorSpec, LimitAction, Method, PgPersona, TlsAnswer, UnverifiableBinding,
+    ConnType, EarlyData, ErrorSpec, GssEncAnswer, KeywordError, KeywordValue, LimitAction, Method,
+    PgPersona, ResumedPortalTag, Setting, TlsAnswer, UnverifiableBinding,
 };
 use crate::responder::{
-    Answer, BoundParams, Cell, Completion, CopyDirective, Effect, ErrorOut, FunctionAnswer,
-    FunctionRequest, QueryPath, QueryRequest, SessionState, Statement, StatementResult, TxStatus,
+    Answer, BoundParams, Cell, Completion, ConnectionKind, CopyDirective, CursorInfo, Effect,
+    ErrorOut, FunctionAnswer, FunctionRequest, QueryPath, QueryRequest, SessionState, Statement,
+    StatementResult, TxStatus,
 };
 use crate::scram::{self, Cbind, ScramError};
 use crate::sqltok::{Dialect, normalize, split_statements, tokenize};
@@ -63,6 +70,25 @@ struct Portal {
     pending: Option<(Rows, StatementResult)>,
 }
 
+/// An open SQL cursor.
+struct Cursor {
+    columns: Vec<FieldDesc>,
+    rows: Vec<Vec<Cell>>,
+    /// 0 before the first row, `rows.len() + 1` after the last.
+    pos: usize,
+    binary: bool,
+    scroll: bool,
+    hold: bool,
+    /// Declared in the current transaction block.
+    in_block: bool,
+    query: String,
+    /// Tag of the declared query (`SELECT 3`).
+    tag: Option<String>,
+}
+
+/// Roles before a `SET LOCAL` changed them: (current user, session user, role).
+type SavedRoles = (String, String, Option<String>);
+
 /// Which deadline a wait is bounded by.
 #[derive(Clone, Copy)]
 enum Wait {
@@ -94,6 +120,27 @@ pub(crate) struct Session {
     pending_status: Vec<(String, String)>,
     upload_index: u32,
     logged_in: bool,
+    /// An `SSLRequest` / `GSSENCRequest` was answered already.
+    ssl_done: bool,
+    gss_done: bool,
+    /// Negotiated protocol minor version.
+    minor: u16,
+    /// The startup packet asked for a physical replication connection.
+    replication_physical: bool,
+    /// Relation named by the COPY statement being run (error context).
+    copy_table: String,
+    /// The COPY statement being run uses CSV.
+    copy_csv: bool,
+    /// SQL cursors by name.
+    cursors: HashMap<String, Cursor>,
+    /// The next simple-path result is sent in binary format (a `BINARY` cursor's rows).
+    binary_result: bool,
+    /// A cancel request arrived while the current statement waited.
+    cancel_pending: bool,
+    /// Roles to restore at the end of the transaction block (`SET LOCAL ROLE`).
+    local_roles: Option<SavedRoles>,
+    /// Size limit of authentication messages in place of the persona's (GSSAPI tokens).
+    auth_limit: Option<u32>,
 }
 
 impl Session {
@@ -132,6 +179,17 @@ impl Session {
             pending_status: Vec::new(),
             upload_index: 0,
             logged_in: false,
+            ssl_done: false,
+            gss_done: false,
+            minor: 0,
+            replication_physical: false,
+            copy_table: String::new(),
+            copy_csv: false,
+            cursors: HashMap::new(),
+            binary_result: false,
+            cancel_pending: false,
+            local_roles: None,
+            auth_limit: None,
         }
     }
 
@@ -300,6 +358,8 @@ impl Session {
         }
         match name {
             "user" => Some(self.state.user.clone()),
+            "current_user" => Some(self.state.effective_user().to_owned()),
+            "session_user" => Some(self.state.session_user_name().to_owned()),
             "database" => Some(self.state.database.clone()),
             "host" => Some(self.conn.peer.ip().to_string()),
             "port" => Some(self.conn.peer.port().to_string()),
@@ -359,6 +419,11 @@ impl Session {
         };
         if let Some(h) = &spec.raw_hex {
             self.out.raw(&hex::decode(h).unwrap_or_default());
+        } else if let Some(t) = &spec.legacy {
+            let text = t.render(&|n, a| self.var(n, a, vars));
+            self.out.raw(&[tag]);
+            self.out.raw(text.as_bytes());
+            self.out.raw(&[0]);
         } else {
             let fields = self.render_spec(spec, vars);
             self.out.fields(tag, &fields);
@@ -389,14 +454,92 @@ impl Session {
             ErrorOut::Persona { key, vars } => {
                 let v: Vec<(&str, String)> =
                     vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-                let key = if self.persona.errors.contains_key(key) {
-                    key.clone()
-                } else {
-                    "miss".to_owned()
-                };
+                let key = self.resolve_key(key);
                 self.put_error(&key, &v)
             }
         }
+    }
+
+    /// `key` if the persona defines it, else its documented fallback, else `miss`.
+    fn resolve_key(&self, key: &str) -> String {
+        let mut k = key;
+        loop {
+            if self.persona.errors.contains_key(k) {
+                return k.to_owned();
+            }
+            k = match k {
+                "setting_unknown_show" => "setting_unknown",
+                "portal_missing_execute" => "portal_missing",
+                _ => return "miss".to_owned(),
+            };
+        }
+    }
+
+    /// `startup_<key>` when the persona defines it, else `key`.
+    fn startup_key(&self, key: &str) -> String {
+        let k = format!("startup_{key}");
+        if self.persona.errors.contains_key(&k) {
+            k
+        } else {
+            key.to_owned()
+        }
+    }
+
+    /// Error key that rejects changing `s` (by `SET`, or by the startup packet).
+    fn setting_error(&self, s: &Setting, startup: bool) -> Option<String> {
+        let allowed_here = startup && s.startup_allowed;
+        if let Some(k) = &s.set_error
+            && !allowed_here
+        {
+            return Some(k.clone());
+        }
+        if s.set_error.is_none() && s.read_only && !allowed_here {
+            return Some("setting_read_only".to_owned());
+        }
+        if let Some(k) = &s.non_superuser_error
+            && !self.is_superuser()
+        {
+            return Some(k.clone());
+        }
+        None
+    }
+
+    /// The current role has the superuser attribute.
+    fn is_superuser(&self) -> bool {
+        let who = self.state.effective_user();
+        self.persona.superusers.iter().any(|u| u == who)
+    }
+
+    /// Error key and variables for a rejected keyword value.
+    fn keyword_error(
+        kw: &KeywordValue,
+        e: KeywordError,
+        name: &str,
+        value: &str,
+    ) -> (String, Vec<(String, String)>) {
+        let (key, word) = match e {
+            KeywordError::Invalid(w) => (kw.invalid_error.clone(), w),
+            KeywordError::Syntax => (
+                kw.syntax_error
+                    .clone()
+                    .unwrap_or_else(|| kw.invalid_error.clone()),
+                String::new(),
+            ),
+            KeywordError::Conflict => (
+                kw.conflict_error
+                    .clone()
+                    .unwrap_or_else(|| kw.invalid_error.clone()),
+                String::new(),
+            ),
+        };
+        (
+            key,
+            vec![
+                ("name".to_owned(), name.to_owned()),
+                ("value".to_owned(), value.to_owned()),
+                ("word".to_owned(), word),
+            ],
+        )
     }
 
     // -----------------------------------------------------------------------------------------
@@ -415,6 +558,9 @@ impl Session {
         let _ = self.flush().await;
         if let Some(io) = self.io.as_mut() {
             let _ = tokio::time::timeout(Duration::from_millis(100), io.shutdown()).await;
+        }
+        if self.logged_in {
+            self.handler.on_backend_end(&self.conn, self.pid);
         }
         self.emit(PgEventKind::SessionEnd {
             reason: reason.clone(),
@@ -483,6 +629,16 @@ impl Session {
             match parse_startup(body, persona.limits.max_startup_params) {
                 Err(e) => {
                     self.anomaly(AnomalyKind::Malformed { tag: 0, error: e });
+                    // The version is checked before the layout of the options.
+                    if matches!(e, CodecError::InvalidStartupLayout)
+                        && let Some(&[a, b, c, d]) = body.get(..4)
+                    {
+                        let code = u32::from_be_bytes([a, b, c, d]);
+                        let (major, minor) = ((code >> 16) as u16, (code & 0xffff) as u16);
+                        if let Some(end) = self.refuse_version(major, minor).await {
+                            return Err(end);
+                        }
+                    }
                     let key = match e {
                         CodecError::InvalidStartupLayout => {
                             self.pick(&["invalid_startup_layout", "protocol_violation"])
@@ -492,18 +648,9 @@ impl Session {
                     return Err(self.fail(key, &[]).await);
                 }
                 Ok(StartupPacket::Ssl) => self.ssl_request(tls_active).await?,
-                Ok(StartupPacket::GssEnc) => {
-                    if tls_active {
-                        return Err(self.repeated_request("1234", "5680").await);
-                    }
-                    self.out.raw(b"N");
-                    self.flush().await?;
-                    self.emit(PgEventKind::EncryptionRequest {
-                        request: EncryptionRequest::GssEnc,
-                        answer: b'N',
-                    });
-                }
+                Ok(StartupPacket::GssEnc) => self.gssenc_request(tls_active).await?,
                 Ok(StartupPacket::Cancel { pid, secret }) => {
+                    self.handler.on_cancel_request(&self.conn, pid, &secret);
                     self.emit(PgEventKind::CancelRequest { pid, secret });
                     return Err(EndReason::CancelRequest);
                 }
@@ -546,10 +693,63 @@ impl Session {
         self.fail(&key, &vars).await
     }
 
+    async fn gssenc_request(&mut self, tls_active: bool) -> Flow {
+        if tls_active || (self.gss_done && self.persona.tls.refuse_repeated_requests) {
+            return Err(self.repeated_request("1234", "5680").await);
+        }
+        self.gss_done = true;
+        let g = self.persona.tls.gssenc.clone();
+        let answer = match g.answer {
+            GssEncAnswer::Refuse => b'N',
+            GssEncAnswer::Accept => b'G',
+        };
+        self.out.raw(&[answer]);
+        self.flush().await?;
+        self.emit(PgEventKind::EncryptionRequest {
+            request: EncryptionRequest::GssEnc,
+            answer,
+        });
+        if g.answer == GssEncAnswer::Refuse {
+            return Ok(());
+        }
+        // No GSSAPI acceptor: read the first token frame, then close as a server that cannot
+        // accept it does. The raw token stays in the caller's stream record.
+        self.fill(4, Wait::Auth).await?;
+        let mut lenb = [0u8; 4];
+        lenb.copy_from_slice(self.rbuf.get(..4).unwrap_or(&[0; 4]));
+        let len = u32::from_be_bytes(lenb);
+        if len == 0 || len > g.max_token_bytes {
+            self.anomaly(AnomalyKind::InvalidStartupLength { length: len });
+            return Err(EndReason::Oversized);
+        }
+        let total = 4usize.saturating_add(len as usize);
+        self.fill(total, Wait::Auth).await?;
+        let frame = self.rbuf.split_to(total);
+        let token = frame.get(4..).unwrap_or_default().to_vec();
+        // The token is credential material (a Kerberos AP-REQ, usually): captured, refused.
+        let cred = CapturedCredential {
+            mechanism: "gssapi".into(),
+            username: None,
+            domain: None,
+            workstation: None,
+            secret: CapturedSecret::ChallengeResponse {
+                scheme: token_scheme(&token).into(),
+                challenge: Vec::new(),
+                response: self.truncate(&token),
+                crackable: None,
+            },
+        };
+        self.record_credential(cred, AuthDecision::Reject, None);
+        Err(EndReason::TlsFailed {
+            error: "GSSAPI token not accepted (no acceptor)".into(),
+        })
+    }
+
     async fn ssl_request(&mut self, tls_active: bool) -> Flow {
-        if tls_active {
+        if tls_active || (self.ssl_done && self.persona.tls.refuse_repeated_requests) {
             return Err(self.repeated_request("1234", "5679").await);
         }
+        self.ssl_done = true;
         let accept = self.persona.tls.ssl_request == TlsAnswer::Accept
             && self.handler.tls_upgrader().is_some();
         let answer = if accept { b'S' } else { b'N' };
@@ -621,6 +821,29 @@ impl Session {
         String::from_utf8_lossy(cut).into_owned()
     }
 
+    /// The `unsupported_protocol` answer to a protocol version the persona does not speak.
+    async fn refuse_version(&mut self, major: u16, minor: u16) -> Option<EndReason> {
+        let (min_minor, max_minor) = (
+            self.persona.protocol.min_minor,
+            self.persona.protocol.max_minor,
+        );
+        if major == 3 && minor >= min_minor {
+            return None;
+        }
+        let vars = [
+            ("major", major.to_string()),
+            ("minor", minor.to_string()),
+            ("server_major", "3".to_owned()),
+            ("server_minor", max_minor.to_string()),
+        ];
+        let key = if major < 3 {
+            self.pick(&["unsupported_protocol_legacy", "unsupported_protocol"])
+        } else {
+            "unsupported_protocol"
+        };
+        Some(self.fail(key, &vars).await)
+    }
+
     async fn login(
         &mut self,
         major: u16,
@@ -651,15 +874,25 @@ impl Session {
                 .collect(),
             raw,
         });
+        if let Some(end) = self.refuse_version(major, minor).await {
+            return Err(end);
+        }
         let pv = &persona.protocol;
-        if major != 3 || minor < pv.min_minor {
-            let vars = [
-                ("major", major.to_string()),
-                ("minor", minor.to_string()),
-                ("server_major", "3".to_owned()),
-                ("server_minor", pv.max_minor.to_string()),
-            ];
-            return Err(self.fail("unsupported_protocol", &vars).await);
+        self.minor = minor.min(pv.max_minor);
+        if let Some(rc) = &persona.startup.replication
+            && let Some((_, v)) = self.startup_params.iter().find(|(k, _)| k == "replication")
+        {
+            let is = |list: &[String]| list.iter().any(|x| x.eq_ignore_ascii_case(v));
+            if is(&rc.physical) {
+                self.replication_physical = true;
+                self.state.connection = ConnectionKind::Physical;
+            } else if rc.logical.contains(v) {
+                self.state.connection = ConnectionKind::Logical;
+            } else if !is(&rc.off) {
+                let vars = [("name", "replication".to_owned()), ("value", v.clone())];
+                let key = rc.invalid_error.clone();
+                return Err(self.fail(&key, &vars).await);
+            }
         }
         let unrecognised: Vec<Vec<u8>> = params
             .iter()
@@ -677,7 +910,12 @@ impl Session {
                 return Err(self.fail("unsupported_protocol", &vars).await);
             }
             let offered = minor.min(pv.max_minor);
-            self.out.negotiate(u32::from(offered), &unrecognised);
+            let newest = if pv.negotiate_full_version {
+                (3u32 << 16) | u32::from(offered)
+            } else {
+                u32::from(offered)
+            };
+            self.out.negotiate(newest, &unrecognised);
             self.emit(PgEventKind::ProtocolNegotiated {
                 requested_minor: minor,
                 offered_minor: offered,
@@ -696,6 +934,8 @@ impl Session {
             return Err(self.fail("no_user", &[]).await);
         }
         self.state.user = self.cut_identifier(&user);
+        self.state.current_user = self.state.user.clone();
+        self.state.session_user = self.state.user.clone();
         let database = params
             .iter()
             .find(|(k, _)| k == b"database")
@@ -704,10 +944,11 @@ impl Session {
             .unwrap_or(user);
         self.state.database = self.cut_identifier(&database);
         self.init_settings();
-        // Startup options that set parameters, and those that are unknown.
-        let mut unknown: Option<String> = None;
-        let mut read_only: Option<String> = None;
+        // Startup options that set parameters (those of `options` first), and the first one
+        // that fails: (error key, variables).
+        let mut startup_fail: Option<(String, Vec<(String, String)>)> = None;
         let mut sets: Vec<(String, String)> = Vec::new();
+        let mut plain: Vec<(String, String)> = Vec::new();
         for (k, v) in &self.startup_params {
             if k.starts_with("_pq_.") || persona.startup.special_params.iter().any(|s| s == k) {
                 if k == "options" {
@@ -715,20 +956,46 @@ impl Session {
                 }
                 continue;
             }
-            sets.push((k.clone(), v.clone()));
+            plain.push((k.clone(), v.clone()));
         }
+        sets.extend(plain);
         for (k, v) in sets {
+            if startup_fail.is_some() {
+                break;
+            }
             match persona.setting(&k) {
-                Some(s) if s.read_only => {
-                    read_only.get_or_insert(s.name.clone());
-                }
                 Some(s) => {
+                    if let Some(key) = self.setting_error(s, true) {
+                        let key = self.startup_key(&key);
+                        startup_fail = Some((key, vec![("name".to_owned(), s.name.clone())]));
+                        continue;
+                    }
+                    let v = match &s.keywords {
+                        Some(kw) => {
+                            let cur = self.state.setting(&s.name).unwrap_or_default().to_owned();
+                            match kw.canonical(&v, &cur) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    let (key, vars) = Self::keyword_error(kw, e, &s.name, &v);
+                                    startup_fail = Some((self.startup_key(&key), vars));
+                                    continue;
+                                }
+                            }
+                        }
+                        None => v,
+                    };
                     self.state
                         .settings
                         .insert(s.name.to_ascii_lowercase(), (s.name.clone(), v));
                 }
+                None if persona.custom_settings && k.contains('.') => {
+                    let lower = k.to_ascii_lowercase();
+                    self.state.settings.insert(lower.clone(), (lower, v));
+                }
                 None => {
-                    unknown.get_or_insert(k);
+                    if let Some(key) = persona.startup.unknown_param_error.clone() {
+                        startup_fail = Some((key, vec![("name".to_owned(), k)]));
+                    }
                 }
             }
         }
@@ -737,6 +1004,7 @@ impl Session {
         }
         // Authentication rule.
         let tls = self.conn.tls.is_some();
+        let physical = self.replication_physical;
         let rule = persona.auth.rules.iter().enumerate().find(|(_, r)| {
             let conn_ok = match r.connection {
                 ConnType::Any => true,
@@ -744,6 +1012,7 @@ impl Session {
                 ConnType::Plain => !tls,
             };
             conn_ok
+                && r.replication == physical
                 && r.databases
                     .as_ref()
                     .is_none_or(|d| d.contains(&self.state.database))
@@ -756,10 +1025,15 @@ impl Session {
                 method: Method::Reject,
                 rule: None,
             });
-            let key = if tls {
-                self.pick(&["no_hba_entry_tls", "no_hba_entry"])
-            } else {
-                "no_hba_entry"
+            let key = match (physical, tls) {
+                (true, true) => self.pick(&[
+                    "no_hba_entry_replication_tls",
+                    "no_hba_entry_replication",
+                    "no_hba_entry",
+                ]),
+                (true, false) => self.pick(&["no_hba_entry_replication", "no_hba_entry"]),
+                (false, true) => self.pick(&["no_hba_entry_tls", "no_hba_entry"]),
+                (false, false) => "no_hba_entry",
             };
             return Err(self.fail(key, &[]).await);
         };
@@ -786,16 +1060,19 @@ impl Session {
         };
         Self::sleep_ms(persona.pacing.auth_ok_ms).await;
         self.out.auth(0, &[]);
-        if !persona.databases.contains(&self.state.database) {
-            return Err(self.fail("unknown_database", &[]).await);
+        // A physical replication connection is not bound to a database.
+        if !physical {
+            if let Some(k) = persona.database_errors.get(&self.state.database) {
+                return Err(self.fail(k, &[]).await);
+            }
+            if !persona.databases.contains(&self.state.database) {
+                return Err(self.fail("unknown_database", &[]).await);
+            }
         }
-        if let Some(name) = unknown
-            && let Some(k) = persona.startup.unknown_param_error.clone()
-        {
-            return Err(self.fail(&k, &[("name", name)]).await);
-        }
-        if let Some(name) = read_only {
-            return Err(self.fail("setting_read_only", &[("name", name)]).await);
+        if let Some((key, vars)) = startup_fail {
+            let v: Vec<(&str, String)> =
+                vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            return Err(self.fail(&key, &v).await);
         }
         for e in &persona.startup.parameter_status {
             let v = e.value.render(&|n, a| self.var(n, a, &[]));
@@ -806,13 +1083,14 @@ impl Session {
             let span = u64::from(bk.pid_max - bk.pid_min) + 1;
             bk.pid_min + u32::try_from(self.random_u64() % span).unwrap_or(0)
         });
-        let mut secret = vec![0u8; persona.startup.backend_key.secret_len];
+        let mut secret = vec![0u8; persona.startup.backend_key.secret_len_for(self.minor)];
         self.env.fill_random(&mut secret);
         self.secret = secret;
         let secret = self.secret.clone();
         self.out.backend_key(self.pid, &secret);
         self.out.ready(b'I');
         self.flush().await?;
+        self.handler.on_backend_key(&self.conn, self.pid, &secret);
         self.state.principal = Some(principal.clone());
         self.logged_in = true;
         let database = self.state.database.clone();
@@ -827,7 +1105,8 @@ impl Session {
         let persona = self.persona.clone();
         let mut m = BTreeMap::new();
         for s in &persona.settings {
-            let v = s.value.render(&|n, a| self.var(n, a, &[]));
+            let tpl = s.per_user.get(&self.state.user).unwrap_or(&s.value);
+            let v = tpl.render(&|n, a| self.var(n, a, &[]));
             m.insert(s.name.to_ascii_lowercase(), (s.name.clone(), v));
         }
         self.state.settings = m.clone();
@@ -838,17 +1117,21 @@ impl Session {
     // Authentication
     // -----------------------------------------------------------------------------------------
 
-    /// Reads one authentication message. Anything but `p` is a protocol violation.
-    async fn read_auth(&mut self) -> Flow<Vec<u8>> {
+    /// Reads one authentication message. Anything but `p` is a protocol violation, reported
+    /// with the SASL or password variant of the error.
+    async fn read_auth(&mut self, sasl: bool) -> Flow<Vec<u8>> {
         let (tag, body) = self.read_message(Wait::Auth).await?;
         if tag != b'p' {
             self.anomaly(AnomalyKind::UnexpectedMessage {
                 tag,
                 state: "auth".into(),
             });
-            return Err(self
-                .fail("protocol_violation", &[("type", tag.to_string())])
-                .await);
+            let key = if sasl {
+                self.pick(&["sasl_unexpected_message", "protocol_violation"])
+            } else {
+                self.pick(&["password_unexpected_message", "protocol_violation"])
+            };
+            return Err(self.fail(key, &[("type", tag.to_string())]).await);
         }
         Ok(body)
     }
@@ -909,7 +1192,7 @@ impl Session {
             Method::Password => {
                 self.out.auth(3, &[]);
                 self.flush().await?;
-                let body = self.read_auth().await?;
+                let body = self.read_auth(false).await?;
                 let pw = body.split(|&b| b == 0).next().unwrap_or_default().to_vec();
                 if !body.ends_with(&[0]) || body.len() != pw.len() + 1 {
                     self.anomaly(AnomalyKind::MalformedAuthResponse);
@@ -932,7 +1215,7 @@ impl Session {
                 let salt = rsh_base::random_array::<4>(self.env.as_ref());
                 self.out.auth(5, &salt);
                 self.flush().await?;
-                let body = self.read_auth().await?;
+                let body = self.read_auth(false).await?;
                 let resp = body.split(|&b| b == 0).next().unwrap_or_default().to_vec();
                 let crackable = scram::md5_crackable(&self.state.user, &salt, &resp);
                 if crackable.is_none() {
@@ -968,10 +1251,105 @@ impl Session {
                 })
             }
             Method::ScramSha256 => self.scram().await,
+            Method::Gss => self.gss(7, "gss").await,
+            Method::Sspi => self.gss(9, "sspi").await,
+        }
+    }
+
+    /// GSSAPI (`code` 7) or SSPI (9): tokens are shuttled through the handler's token
+    /// exchange for NTLM and SPNEGO when the persona allows it; otherwise the first token is
+    /// captured and the policy decides.
+    async fn gss(&mut self, code: u32, method: &str) -> Flow<Option<String>> {
+        let persona = self.persona.clone();
+        let cfg = &persona.auth.gss;
+        self.out.auth(code, &[]);
+        self.flush().await?;
+        self.auth_limit = cfg.max_token_bytes;
+        let mut exchange: Option<Box<dyn TokenExchange>> = None;
+        let mut tokens = 0usize;
+        loop {
+            let (tag, body) = self.read_message(Wait::Auth).await?;
+            if tag != b'p' {
+                self.anomaly(AnomalyKind::UnexpectedMessage {
+                    tag,
+                    state: "auth".into(),
+                });
+                let key = self.pick(&[
+                    "gss_unexpected_message",
+                    "password_unexpected_message",
+                    "protocol_violation",
+                ]);
+                return Err(self.fail(key, &[("type", tag.to_string())]).await);
+            }
+            tokens += 1;
+            if tokens > cfg.max_tokens {
+                self.anomaly(AnomalyKind::MalformedAuthResponse);
+                return Ok(None);
+            }
+            if exchange.is_none() {
+                let mech = token_mechanism(&body);
+                let handler = self.handler.clone();
+                let factory = handler.token_exchange().filter(|_| cfg.exchange);
+                match (factory, mech) {
+                    (Some(f), Some(m)) => exchange = Some(f.start(m, SERVICE, &self.conn)),
+                    _ => {
+                        // No acceptor for this token: it is captured as is.
+                        let cred = self.credential(
+                            method,
+                            CapturedSecret::ChallengeResponse {
+                                scheme: format!("{method}-{}", token_scheme(&body)),
+                                challenge: Vec::new(),
+                                response: self.truncate(&body),
+                                crackable: None,
+                            },
+                        );
+                        let decision = self.decide(&cred).await;
+                        self.record_credential(cred, decision.clone(), None);
+                        return Ok(match decision {
+                            AuthDecision::Accept { principal } => Some(principal),
+                            AuthDecision::Reject => None,
+                        });
+                    }
+                }
+            }
+            let Some(x) = exchange.as_mut() else {
+                return Ok(None);
+            };
+            match x.step(&body) {
+                TokenStep::Continue(out) => {
+                    self.out.auth(8, &out);
+                    self.flush().await?;
+                }
+                TokenStep::Complete {
+                    output,
+                    credential,
+                    decision,
+                    session_key: _,
+                } => {
+                    let accepted = matches!(decision, AuthDecision::Accept { .. });
+                    if let Some(o) = output.filter(|o| !o.is_empty() && accepted) {
+                        self.out.auth(8, &o);
+                    }
+                    self.record_credential(credential, decision.clone(), None);
+                    return Ok(match decision {
+                        AuthDecision::Accept { principal } => Some(principal),
+                        AuthDecision::Reject => None,
+                    });
+                }
+                TokenStep::Failed { output: _, reason } => {
+                    tracing::debug!(%reason, "postgres GSSAPI token exchange failed");
+                    self.anomaly(AnomalyKind::MalformedAuthResponse);
+                    return Ok(None);
+                }
+            }
         }
     }
 
     async fn scram_fail(&mut self, e: ScramError) -> EndReason {
+        self.scram_fail_with(e, &[]).await
+    }
+
+    async fn scram_fail_with(&mut self, e: ScramError, vars: &[(&str, String)]) -> EndReason {
         self.anomaly(AnomalyKind::ScramViolation { error: e });
         let key = match e {
             ScramError::Malformed => self.pick(&["scram_malformed", "protocol_violation"]),
@@ -994,7 +1372,7 @@ impl Session {
                 "protocol_violation",
             ]),
         };
-        self.fail(key, &[]).await
+        self.fail(key, vars).await
     }
 
     async fn scram(&mut self) -> Flow<Option<String>> {
@@ -1009,7 +1387,25 @@ impl Session {
         let names: Vec<&str> = offered.iter().map(String::as_str).collect();
         self.out.auth_sasl(&names);
         self.flush().await?;
-        let body = self.read_auth().await?;
+        let body = self.read_auth(true).await?;
+        // The mechanism is checked before the rest of the message is parsed.
+        let named = body
+            .iter()
+            .position(|&b| b == 0)
+            .and_then(|i| body.get(..i))
+            .map(|m| String::from_utf8_lossy(m).into_owned());
+        if let Some(m) = named
+            && !offered.contains(&m)
+        {
+            self.emit(PgEventKind::SaslNegotiation {
+                offered: offered.clone(),
+                chosen: m,
+                cbind: None,
+                binding_data: None,
+                scram_username: None,
+            });
+            return Err(self.fail("scram_invalid_mechanism", &[]).await);
+        }
         let (mech, data) = match parse_sasl_initial(&body) {
             Ok(x) => x,
             Err(e) => {
@@ -1036,7 +1432,21 @@ impl Session {
         };
         let first = match scram::parse_client_first(&data) {
             Ok(f) => f,
-            Err(e) => return Err(self.scram_fail(e).await),
+            Err(e) => {
+                // `flag`: the first byte of the message (the channel-binding flag), as
+                // `'c'` when printable and `0x..` otherwise.
+                let flag = data
+                    .first()
+                    .map(|&b| {
+                        if b == b' ' || b.is_ascii_graphic() {
+                            format!("'{}'", b as char)
+                        } else {
+                            format!("0x{b:02x}")
+                        }
+                    })
+                    .unwrap_or_default();
+                return Err(self.scram_fail_with(e, &[("flag", flag)]).await);
+            }
         };
         let plus = mech.ends_with("-PLUS");
         let negotiation_ok = match &first.cbind {
@@ -1065,7 +1475,7 @@ impl Session {
         let server_first = scram::server_first(&first.nonce, &server_nonce, &salt, sc.iterations);
         self.out.auth(11, server_first.as_bytes());
         self.flush().await?;
-        let body = self.read_auth().await?;
+        let body = self.read_auth(true).await?;
         let fin = match scram::parse_client_final(&body) {
             Ok(f) => f,
             Err(e) => return Err(self.scram_fail(e).await),
@@ -1117,7 +1527,12 @@ impl Session {
                 .auth_policy()
                 .known_password(SERVICE, &user, Some(&self.state.database));
         let signature = known.as_ref().and_then(|pw| {
-            let k = scram::keys(pw.as_bytes(), &salt, sc.iterations);
+            let prepared = if sc.saslprep {
+                scram::saslprep(pw.as_bytes())
+            } else {
+                std::borrow::Cow::Borrowed(pw.as_bytes())
+            };
+            let k = scram::keys(&prepared, &salt, sc.iterations);
             scram::verify_proof(&k, auth_message.as_bytes(), &fin.proof)
         });
         let verified = known.as_ref().map(|_| signature.is_some());
@@ -1139,16 +1554,35 @@ impl Session {
     // Messages
     // -----------------------------------------------------------------------------------------
 
-    fn limit_for(&self, tag: u8) -> u32 {
+    fn product_limit(&self, tag: u8) -> u32 {
         let l = &self.persona.limits;
-        let product = if tag == b'p' {
-            l.auth_message_max
+        if tag == b'p' {
+            self.auth_limit.unwrap_or(l.auth_message_max)
         } else if l.large_types.as_bytes().contains(&tag) {
             l.large_message_max
         } else {
             l.small_message_max
-        };
-        product.min(l.engine_message_max)
+        }
+    }
+
+    fn limit_for(&self, tag: u8) -> u32 {
+        self.product_limit(tag)
+            .min(self.persona.limits.engine_message_max)
+    }
+
+    /// Reads and discards `remaining` bytes (a message the engine will not buffer), then ends.
+    async fn drain(&mut self, mut remaining: usize, wait: Wait) -> EndReason {
+        loop {
+            let k = remaining.min(self.rbuf.len());
+            let _ = self.rbuf.split_to(k);
+            remaining -= k;
+            if remaining == 0 {
+                return EndReason::Oversized;
+            }
+            if let Err(end) = self.fill(1, wait).await {
+                return end;
+            }
+        }
     }
 
     /// Reads one typed message: (type, body).
@@ -1166,7 +1600,14 @@ impl Session {
         let ulen = len as u32;
         if ulen > self.limit_for(tag) {
             self.anomaly(AnomalyKind::Oversized { tag, length: ulen });
-            let a = self.persona.limits.oversized.clone();
+            if self.persona.limits.engine_drain && ulen <= self.product_limit(tag) {
+                return Err(self.drain(1 + ulen as usize, wait).await);
+            }
+            let l = &self.persona.limits;
+            let a = match (&l.auth_oversized, tag) {
+                (Some(a), b'p') => a.clone(),
+                _ => l.oversized.clone(),
+            };
             return Err(self.limit_action(&a).await);
         }
         let total = 1 + ulen as usize;
@@ -1176,6 +1617,11 @@ impl Session {
     }
 
     async fn ready(&mut self) -> Flow {
+        // The implicit transaction of a query (or of a pipeline up to Sync) ends here: it
+        // takes the cursors declared without WITH HOLD along.
+        if self.state.transaction == TxStatus::Idle && !self.cursors.is_empty() {
+            self.end_block_cursors(true);
+        }
         for (n, v) in std::mem::take(&mut self.pending_status) {
             self.out.parameter_status(&n, &v);
         }
@@ -1221,6 +1667,34 @@ impl Session {
                     continue;
                 }
             };
+            if self.state.connection != ConnectionKind::Normal
+                && let Some(rc) = &self.persona.startup.replication
+            {
+                let key = match tag {
+                    b'P' | b'B' | b'D' | b'E' | b'C' => rc.extended_query_error.clone(),
+                    b'F' => rc.function_call_error.clone(),
+                    _ => None,
+                };
+                if let Some(k) = key {
+                    self.anomaly(AnomalyKind::UnexpectedMessage {
+                        tag,
+                        state: "replication".into(),
+                    });
+                    let fatal = self.put_error(&k, &[]);
+                    self.on_error();
+                    if fatal {
+                        let _ = self.flush().await;
+                        return Ok(EndReason::FatalError { error: k });
+                    }
+                    if tag == b'F' {
+                        self.ready().await?;
+                    } else {
+                        self.ignore_till_sync = true;
+                        self.flush().await?;
+                    }
+                    continue;
+                }
+            }
             match msg {
                 Frontend::Query(q) => {
                     self.simple_query(q).await?;
@@ -1258,10 +1732,13 @@ impl Session {
                             .prepared
                             .remove(&String::from_utf8_lossy(&name).into_owned());
                     } else {
-                        self.portals.remove(&name);
-                        self.state
-                            .portals
-                            .remove(&String::from_utf8_lossy(&name).into_owned());
+                        let sname = String::from_utf8_lossy(&name).into_owned();
+                        if self.portals.remove(&name).is_some() {
+                            self.state.portals.remove(&sname);
+                        } else if self.cursors.remove(&sname).is_some() {
+                            // A cursor is a portal too.
+                            self.state.cursors.remove(&sname);
+                        }
                     }
                     self.out.empty(b'3');
                 }
@@ -1408,6 +1885,40 @@ impl Session {
         whole: bool,
         params: Option<BoundParams<'_>>,
     ) -> Answer {
+        if std::mem::take(&mut self.cancel_pending) {
+            return Answer::Results(vec![canceled_result()]);
+        }
+        if let Some(r) = self.show_denied(st) {
+            return Answer::Results(vec![r]);
+        }
+        if !whole && let Some(a) = self.cursor_answer(path, st, params).await {
+            return a;
+        }
+        let mut answer = match self.respond(path, st, whole, params).await {
+            Some(a) => a,
+            None => return Answer::Results(vec![canceled_result()]),
+        };
+        if !whole
+            && let Some(effect) = role_switch(&st.tokens)
+            && let Answer::Results(rs) = &mut answer
+            && let Some(r) = rs.first_mut()
+            && r.error.is_none()
+            && !r.effects.iter().any(is_role_effect)
+        {
+            r.effects.push(effect);
+        }
+        answer
+    }
+
+    /// Asks the responder. `None`: a cancel request arrived first (only listened to when the
+    /// persona defines `query_canceled`).
+    async fn respond(
+        &mut self,
+        path: QueryPath,
+        st: &Statement,
+        whole: bool,
+        params: Option<BoundParams<'_>>,
+    ) -> Option<Answer> {
         let h = self.handler.clone();
         let facts = self.persona.facts.clone();
         let req = QueryRequest {
@@ -1422,7 +1933,324 @@ impl Session {
             utc_offset_minutes: self.persona.clock.utc_offset_minutes,
             pid: self.pid,
         };
-        h.responder().respond(&req).await
+        if !self.persona.errors.contains_key("query_canceled") {
+            return Some(h.responder().respond(&req).await);
+        }
+        tokio::select! {
+            a = h.responder().respond(&req) => Some(a),
+            _ = h.cancel_signal(&self.conn) => None,
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Cursors
+    // -----------------------------------------------------------------------------------------
+
+    /// Answers `DECLARE`, `FETCH`, `MOVE` and `CLOSE` when the persona keeps cursors.
+    async fn cursor_answer(
+        &mut self,
+        path: QueryPath,
+        st: &Statement,
+        params: Option<BoundParams<'_>>,
+    ) -> Option<Answer> {
+        let cfg = self.persona.cursors.clone()?;
+        // In a failed block every statement but the transaction verbs fails: the responder
+        // gives that answer.
+        if self.state.transaction == TxStatus::Failed {
+            return None;
+        }
+        let first = st.tokens.first()?;
+        if !["declare", "fetch", "move", "close"]
+            .iter()
+            .any(|w| first.is_word(w))
+        {
+            return None;
+        }
+        // Tokens of the raw text, so that spans index it.
+        let toks = tokenize(st.raw.as_bytes(), &D, self.persona.limits.max_tokens);
+        let stmt = cursor::parse(&toks.tokens)?;
+        let error = |key: &str, name: &str| {
+            let mut r = cursor_result("session:cursor");
+            r.error = Some(ErrorOut::Persona {
+                key: key.to_owned(),
+                vars: vec![("name".into(), name.to_owned())],
+            });
+            Answer::Results(vec![r])
+        };
+        match stmt {
+            CursorStmt::Declare(d) => {
+                let mut ok = cursor_result("session:declare");
+                ok.completion = Completion::Tag(cfg.declare_tag.clone());
+                if path == QueryPath::Parse {
+                    return Some(Answer::Results(vec![ok]));
+                }
+                if self.cursors.contains_key(&d.name) {
+                    return Some(error(&cfg.exists_error, &d.name));
+                }
+                if !d.hold
+                    && self.state.transaction == TxStatus::Idle
+                    && let Some(k) = &cfg.no_transaction_error
+                {
+                    return Some(error(k, &d.name));
+                }
+                if self.cursors.len() >= cfg.max_cursors {
+                    self.anomaly(AnomalyKind::TooManyPrepared);
+                    let key = self.pick(&["too_many_prepared", "protocol_violation"]);
+                    return Some(error(key, &d.name));
+                }
+                let query = st.raw.get(d.query_start..).unwrap_or_default();
+                let (inner, _) = self.statement(query.as_bytes());
+                let answer = match self.respond(path, &inner, false, params).await {
+                    Some(a) => a,
+                    None => return Some(Answer::Results(vec![canceled_result()])),
+                };
+                let mut rs = match answer {
+                    Answer::Miss => return Some(Answer::Miss),
+                    Answer::Results(rs) => rs,
+                };
+                if rs.is_empty() {
+                    return Some(Answer::Miss);
+                }
+                let r = rs.swap_remove(0);
+                if r.error.is_some() && r.columns.is_none() {
+                    return Some(Answer::Results(vec![r]));
+                }
+                let Some(columns) = r.columns else {
+                    return Some(match &cfg.not_query_error {
+                        Some(k) => error(k, &d.name),
+                        None => Answer::Miss,
+                    });
+                };
+                let tag = match r.completion {
+                    Completion::Tag(t) => Some(t),
+                    _ => None,
+                };
+                ok.effects.push(Effect::DeclareCursor {
+                    name: d.name,
+                    query: crate::classify::truncate_str(
+                        &inner.raw,
+                        self.persona.limits.max_event_bytes,
+                    )
+                    .to_owned(),
+                    columns,
+                    rows: r.rows,
+                    tag,
+                    binary: d.binary,
+                    scroll: d.scroll.unwrap_or(cfg.scroll_by_default),
+                    hold: d.hold,
+                });
+                Some(Answer::Results(vec![ok]))
+            }
+            CursorStmt::Fetch {
+                fetch,
+                direction,
+                name,
+            } => {
+                let label = if fetch { &cfg.fetch_tag } else { &cfg.move_tag };
+                let Some(c) = self.cursors.get(&name) else {
+                    if path == QueryPath::Parse {
+                        let mut r = cursor_result("session:fetch");
+                        r.completion = Completion::Tag(format!("{label} 0"));
+                        return Some(Answer::Results(vec![r]));
+                    }
+                    return Some(error(&cfg.missing_error, &name));
+                };
+                let mut r = cursor_result(if fetch {
+                    "session:fetch"
+                } else {
+                    "session:move"
+                });
+                if fetch {
+                    r.columns = Some(c.columns.clone());
+                }
+                if path == QueryPath::Parse {
+                    r.completion = Completion::Tag(format!("{label} 0"));
+                    return Some(Answer::Results(vec![r]));
+                }
+                let m = cursor::motion(direction, c.pos, c.rows.len());
+                if m.backward && !c.scroll {
+                    return Some(error(&cfg.no_scroll_error, &name));
+                }
+                if fetch {
+                    r.rows = m
+                        .rows
+                        .iter()
+                        .filter_map(|i| c.rows.get(i.wrapping_sub(1)).cloned())
+                        .collect();
+                    if c.binary && path == QueryPath::Simple {
+                        self.binary_result = true;
+                    }
+                }
+                r.completion = Completion::Tag(format!("{label} {}", m.rows.len()));
+                r.effects.push(Effect::MoveCursor {
+                    name,
+                    position: m.position,
+                });
+                Some(Answer::Results(vec![r]))
+            }
+            CursorStmt::Close(name) => {
+                let mut r = cursor_result("session:close");
+                match &name {
+                    Some(n) => {
+                        if path != QueryPath::Parse && !self.cursors.contains_key(n) {
+                            return Some(error(&cfg.missing_error, n));
+                        }
+                        r.completion = Completion::Tag(cfg.close_tag.clone());
+                    }
+                    None => r.completion = Completion::Tag(cfg.close_all_tag.clone()),
+                }
+                r.effects.push(Effect::CloseCursor { name });
+                Some(Answer::Results(vec![r]))
+            }
+        }
+    }
+
+    fn sync_cursor_info(&mut self, name: &str) {
+        match self.cursors.get(name) {
+            Some(c) => {
+                self.state.cursors.insert(
+                    name.to_owned(),
+                    CursorInfo {
+                        query: c.query.clone(),
+                        rows: c.rows.len(),
+                        position: c.pos,
+                        binary: c.binary,
+                        scroll: c.scroll,
+                        hold: c.hold,
+                    },
+                );
+            }
+            None => {
+                self.state.cursors.remove(name);
+            }
+        }
+    }
+
+    /// Closes the cursors a transaction end closes: those without `WITH HOLD`, and on
+    /// rollback also those declared in the block.
+    fn end_block_cursors(&mut self, commit: bool) {
+        let gone: Vec<String> = self
+            .cursors
+            .iter()
+            .filter(|(_, c)| !c.hold || (!commit && c.in_block))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for n in gone {
+            self.cursors.remove(&n);
+            self.state.cursors.remove(&n);
+        }
+        for c in self.cursors.values_mut() {
+            c.in_block = false;
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Roles
+    // -----------------------------------------------------------------------------------------
+
+    fn switch_roles(&mut self, current: String, session: String, role: Option<String>) {
+        self.state.current_user = current;
+        self.state.session_user = session;
+        self.state.role = role;
+        let rc = self.persona.roles.clone();
+        if let Some(n) = &rc.role_setting {
+            let v = self
+                .state
+                .role
+                .clone()
+                .unwrap_or_else(|| rc.no_role_value.clone());
+            self.set_named_setting(n, v);
+        }
+        if let Some(n) = &rc.session_setting {
+            let v = self.state.session_user_name().to_owned();
+            self.set_named_setting(n, v);
+        }
+        for n in &rc.follow_role {
+            let Some(s) = self.persona.setting(n).cloned() else {
+                continue;
+            };
+            let who = self.state.effective_user().to_owned();
+            let tpl = s.per_user.get(&who).unwrap_or(&s.value);
+            let v = tpl.render(&|n, a| self.var(n, a, &[]));
+            self.set_named_setting(&s.name, v);
+        }
+    }
+
+    fn set_named_setting(&mut self, name: &str, value: String) {
+        let (canonical, report) = match self.persona.setting(name) {
+            Some(s) => (s.name.clone(), s.report),
+            None => (name.to_owned(), false),
+        };
+        if self.state.setting(&canonical) != Some(value.as_str()) {
+            self.set_setting(&canonical, report, value);
+        }
+    }
+
+    fn apply_role_effect(&mut self, e: &Effect) {
+        let (local, current, session, role) = match e {
+            Effect::SetRole { role, local } => {
+                let current = role
+                    .clone()
+                    .unwrap_or_else(|| self.state.session_user_name().to_owned());
+                let session = self.state.session_user_name().to_owned();
+                (*local, current, session, role.clone())
+            }
+            Effect::SetSessionAuthorization { user, local } => {
+                let session = user.clone().unwrap_or_else(|| self.state.user.clone());
+                (*local, session.clone(), session, None)
+            }
+            _ => return,
+        };
+        if local {
+            // Without a block, SET LOCAL changes nothing.
+            if self.state.transaction == TxStatus::Idle {
+                return;
+            }
+            if self.local_roles.is_none() {
+                self.local_roles = Some((
+                    self.state.effective_user().to_owned(),
+                    self.state.session_user_name().to_owned(),
+                    self.state.role.clone(),
+                ));
+            }
+        } else {
+            // A session-level change survives the block's end.
+            self.local_roles = None;
+        }
+        self.switch_roles(current, session, role);
+    }
+
+    fn end_block_roles(&mut self) {
+        if let Some((current, session, role)) = self.local_roles.take() {
+            self.switch_roles(current, session, role);
+        }
+    }
+
+    /// `SHOW <setting>` of a setting with a `show_error`, by a role not in `superusers`.
+    fn show_denied(&self, st: &Statement) -> Option<StatementResult> {
+        let toks = &st.tokens;
+        if !toks.first()?.is_word("show") {
+            return None;
+        }
+        let name: String = toks.get(1..)?.iter().map(|t| t.value.as_str()).collect();
+        let key = self.persona.setting(&name)?.show_error.clone()?;
+        if self.is_superuser() {
+            return None;
+        }
+        Some(StatementResult {
+            source: "session:show".into(),
+            notices: Vec::new(),
+            columns: None,
+            rows: Vec::new(),
+            completion: Completion::None,
+            error: Some(ErrorOut::Persona {
+                key,
+                vars: vec![("name".into(), name.to_ascii_lowercase())],
+            }),
+            effects: Vec::new(),
+            param_types: Some(Vec::new()),
+            copy: None,
+        })
     }
 
     async fn pace(&mut self) {
@@ -1430,9 +2258,20 @@ impl Session {
         if hi == 0 {
             return;
         }
-        let span = hi - lo + 1;
-        let ms = lo + self.random_u64() % span;
-        Self::sleep_ms(ms).await;
+        let span = hi.saturating_sub(lo).saturating_add(1);
+        let ms = lo.saturating_add(self.random_u64() % span);
+        if ms == 0 {
+            return;
+        }
+        if !self.persona.errors.contains_key("query_canceled") {
+            Self::sleep_ms(ms).await;
+            return;
+        }
+        let h = self.handler.clone();
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
+            _ = h.cancel_signal(&self.conn) => self.cancel_pending = true,
+        }
     }
 
     fn param_values(
@@ -1479,20 +2318,14 @@ impl Session {
                 let c = self.classify(&whole);
                 let source = rs.first().map(|r| r.source.clone()).unwrap_or_default();
                 self.pace().await;
-                let mut error = false;
-                for r in rs {
-                    if self.send_result(r, None).await? {
-                        error = true;
-                        break;
-                    }
-                }
+                let (error, fatal) = self.send_results(rs, &whole).await;
                 self.record_statement(
                     QueryPath::Simple,
                     &whole,
                     c,
                     StatementOutcome::Answered { source, error },
                 );
-                return Ok(());
+                return fatal.map_or(Ok(()), Err);
             }
         }
         for span in spans {
@@ -1508,24 +2341,22 @@ impl Session {
                 Answer::Miss => {
                     self.record_miss(QueryPath::Simple, &st, Vec::new());
                     self.record_statement(QueryPath::Simple, &st, c, StatementOutcome::Miss);
-                    self.miss_error();
+                    self.miss_error(Some(&st));
                     return Ok(());
                 }
                 Answer::Results(rs) => {
                     let source = rs.first().map(|r| r.source.clone()).unwrap_or_default();
-                    let mut error = false;
-                    for r in rs {
-                        if self.send_result(r, None).await? {
-                            error = true;
-                            break;
-                        }
-                    }
+                    let (error, fatal) = self.send_results(rs, &st).await;
+                    // A statement answered with a fatal error is reported like any other.
                     self.record_statement(
                         QueryPath::Simple,
                         &st,
                         c,
                         StatementOutcome::Answered { source, error },
                     );
+                    if let Some(e) = fatal {
+                        return Err(e);
+                    }
                     if error {
                         return Ok(());
                     }
@@ -1535,9 +2366,67 @@ impl Session {
         Ok(())
     }
 
-    fn miss_error(&mut self) {
-        self.put_error("miss", &[]);
+    /// Sends the results of one statement on the simple path. Returns whether one ended in
+    /// an error, and the end of the session when that error was fatal.
+    async fn send_results(
+        &mut self,
+        rs: Vec<StatementResult>,
+        st: &Statement,
+    ) -> (bool, Option<EndReason>) {
+        self.copy_table = copy_relation(&st.tokens);
+        self.copy_csv = copy_is_csv(&st.tokens);
+        for r in rs {
+            match self.send_result(r, None).await {
+                Ok(false) => {}
+                Ok(true) => return (true, None),
+                Err(e) => return (true, Some(e)),
+            }
+        }
+        (false, None)
+    }
+
+    /// Variables of the `miss` error: `query` (the statement) and `token` (its first word as
+    /// written).
+    fn miss_vars(&self, st: Option<&Statement>) -> Vec<(&'static str, String)> {
+        let Some(st) = st else {
+            return Vec::new();
+        };
+        let raw = st.raw.as_str();
+        let word: String = raw
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let token = if word.is_empty() {
+            raw.chars().next().map(String::from).unwrap_or_default()
+        } else {
+            word
+        };
+        vec![
+            (
+                "query",
+                crate::classify::truncate_str(raw, self.persona.limits.max_event_bytes).to_owned(),
+            ),
+            ("token", token),
+        ]
+    }
+
+    fn miss_error(&mut self, st: Option<&Statement>) {
+        let vars = self.miss_vars(st);
+        let key = self.miss_key();
+        self.put_error(&key, &vars);
         self.on_error();
+    }
+
+    /// The error a miss is answered with: `miss`, or the persona's error for SQL on a
+    /// physical replication connection.
+    fn miss_key(&self) -> String {
+        match &self.persona.startup.replication {
+            Some(rc) if self.state.connection == ConnectionKind::Physical => rc
+                .physical_sql_error
+                .clone()
+                .unwrap_or_else(|| "miss".to_owned()),
+            _ => "miss".to_owned(),
+        }
     }
 
     fn on_error(&mut self) {
@@ -1549,21 +2438,30 @@ impl Session {
     /// Checks effects; returns the error to send instead of the result, if any.
     fn check_effects(&self, effects: &[Effect]) -> Option<ErrorOut> {
         for e in effects {
-            if let Effect::Set { name, .. } = e {
+            if let Effect::Set { name, value } = e {
                 match self.persona.setting(name) {
+                    None if self.persona.custom_settings && name.contains('.') => {}
                     None => {
                         return Some(ErrorOut::Persona {
                             key: "setting_unknown".into(),
                             vars: vec![("name".into(), name.clone())],
                         });
                     }
-                    Some(s) if s.read_only => {
-                        return Some(ErrorOut::Persona {
-                            key: "setting_read_only".into(),
-                            vars: vec![("name".into(), s.name.clone())],
-                        });
+                    Some(s) => {
+                        if let Some(key) = self.setting_error(s, false) {
+                            return Some(ErrorOut::Persona {
+                                key,
+                                vars: vec![("name".into(), s.name.clone())],
+                            });
+                        }
+                        if let (Some(kw), Some(v)) = (&s.keywords, value) {
+                            let cur = self.state.setting(&s.name).unwrap_or_default();
+                            if let Err(e) = kw.canonical(v, cur) {
+                                let (key, vars) = Self::keyword_error(kw, e, &s.name, v);
+                                return Some(ErrorOut::Persona { key, vars });
+                            }
+                        }
                     }
-                    Some(_) => {}
                 }
             }
         }
@@ -1574,14 +2472,75 @@ impl Session {
         for e in effects {
             match e {
                 Effect::Begin => self.state.transaction = TxStatus::InBlock,
-                Effect::Commit | Effect::Rollback => self.state.transaction = TxStatus::Idle,
+                Effect::Commit | Effect::Rollback => {
+                    self.state.transaction = TxStatus::Idle;
+                    self.end_block_cursors(matches!(e, Effect::Commit));
+                    self.end_block_roles();
+                }
+                Effect::DeclareCursor {
+                    name,
+                    query,
+                    columns,
+                    rows,
+                    tag,
+                    binary,
+                    scroll,
+                    hold,
+                } => {
+                    let in_block = self.state.transaction != TxStatus::Idle;
+                    self.cursors.insert(
+                        name.clone(),
+                        Cursor {
+                            columns: columns.clone(),
+                            rows: rows.clone(),
+                            pos: 0,
+                            binary: *binary,
+                            scroll: *scroll,
+                            hold: *hold,
+                            in_block,
+                            query: query.clone(),
+                            tag: tag.clone(),
+                        },
+                    );
+                    self.sync_cursor_info(name);
+                }
+                Effect::MoveCursor { name, position } => {
+                    if let Some(c) = self.cursors.get_mut(name) {
+                        c.pos = (*position).min(c.rows.len().saturating_add(1));
+                    }
+                    self.sync_cursor_info(name);
+                }
+                Effect::CloseCursor { name } => match name {
+                    Some(n) => {
+                        self.cursors.remove(n);
+                        self.state.cursors.remove(n);
+                    }
+                    None => {
+                        self.cursors.clear();
+                        self.state.cursors.clear();
+                    }
+                },
+                Effect::SetRole { .. } | Effect::SetSessionAuthorization { .. } => {
+                    self.apply_role_effect(e);
+                }
                 Effect::Set { name, value } => {
                     let Some(s) = self.persona.setting(name).cloned() else {
+                        if self.persona.custom_settings && name.contains('.') {
+                            let lower = name.to_ascii_lowercase();
+                            let v = value.clone().unwrap_or_default();
+                            self.set_setting(&lower, false, v);
+                        }
                         continue;
                     };
                     let key = s.name.to_ascii_lowercase();
                     let v = match value {
-                        Some(v) => v.clone(),
+                        Some(v) => match &s.keywords {
+                            Some(kw) => {
+                                let cur = self.state.setting(&s.name).unwrap_or_default();
+                                kw.canonical(v, cur).unwrap_or_else(|_| v.clone())
+                            }
+                            None => v.clone(),
+                        },
                         None => self
                             .initial_settings
                             .get(&key)
@@ -1605,10 +2564,11 @@ impl Session {
     }
 
     fn set_setting(&mut self, name: &str, report: bool, value: String) {
+        let changed = self.state.setting(name) != Some(value.as_str());
         self.state
             .settings
             .insert(name.to_ascii_lowercase(), (name.to_owned(), value.clone()));
-        if report {
+        if report && (changed || self.persona.protocol.report_unchanged_settings) {
             self.pending_status.retain(|(n, _)| n != name);
             self.pending_status.push((name.to_owned(), value.clone()));
         }
@@ -1664,6 +2624,7 @@ impl Session {
         r: StatementResult,
         ext: Option<(&[i16], i32, &[u8])>,
     ) -> Flow<bool> {
+        let binary = std::mem::take(&mut self.binary_result);
         for n in &r.notices {
             self.out.fields(b'N', n);
         }
@@ -1681,11 +2642,15 @@ impl Session {
         if let Some(copy) = &r.copy {
             return self.copy(copy.clone(), &r).await;
         }
-        let formats: Vec<i16> = ext.map(|(f, _, _)| f.to_vec()).unwrap_or_default();
+        let formats: Vec<i16> = match ext {
+            Some((f, _, _)) => f.to_vec(),
+            None if binary => vec![1],
+            None => Vec::new(),
+        };
         if let Some(cols) = &r.columns {
             let Some(rows) = self.encode_rows(cols, &r.rows, &formats) else {
                 self.stats.misses += 1;
-                self.miss_error();
+                self.miss_error(None);
                 return Ok(true);
             };
             let fmt: Vec<i16> = (0..cols.len()).map(|i| format_at(&formats, i)).collect();
@@ -1757,91 +2722,141 @@ impl Session {
             } => {
                 self.out.copy_response(b'G', format, &columns);
                 self.flush().await?;
-                let meta = UploadMeta {
-                    origin: UploadOrigin::CopyIn,
-                    index: self.upload_index,
-                    statement: None,
-                    label: Some(r.source.clone()),
-                };
-                self.upload_index = self.upload_index.saturating_add(1);
-                self.stats.uploads += 1;
-                self.emit(PgEventKind::UploadStart { meta: meta.clone() });
-                let h = self.handler.clone();
-                let cap = self.persona.limits.max_upload_bytes;
-                let mut up = UploadStream::open(h.upload_sink(), &self.conn, &meta, cap).await;
-                let mut rows: u64 = 0;
-                let outcome: Result<(), Option<Vec<u8>>> = loop {
-                    let (tag, body) = match self.read_message(Wait::Command).await {
-                        Ok(m) => m,
-                        Err(e) => {
-                            let sink_error = up.sink_error.clone();
-                            let o = up.finish(false).await;
-                            self.emit(PgEventKind::Upload {
-                                meta,
-                                outcome: o,
-                                sink_error,
-                            });
-                            return Err(e);
-                        }
-                    };
-                    match tag {
-                        b'd' => {
-                            if format == 0 {
-                                rows = rows.saturating_add(
-                                    body.iter().filter(|&&b| b == b'\n').count() as u64,
-                                );
-                            } else {
-                                rows = rows.saturating_add(1);
-                            }
-                            up.write(&body).await;
-                        }
-                        b'c' => break Ok(()),
-                        b'f' => {
-                            let reason =
-                                body.split(|&b| b == 0).next().unwrap_or_default().to_vec();
-                            break Err(Some(reason));
-                        }
-                        b'H' | b'S' => {}
-                        other => {
-                            self.anomaly(AnomalyKind::UnexpectedMessage {
-                                tag: other,
-                                state: "copy".into(),
-                            });
-                            break Err(None);
-                        }
-                    }
-                };
-                let sink_error = up.sink_error.clone();
-                let o = up.finish(outcome.is_ok()).await;
-                self.emit(PgEventKind::Upload {
-                    meta,
-                    outcome: o,
-                    sink_error,
-                });
+                let mut counter = RowCounter::new(format != 0, self.copy_csv);
+                let outcome = self
+                    .copy_stream(UploadOrigin::CopyIn, &r.source, &mut counter)
+                    .await?;
+                if counter.invalid() {
+                    self.anomaly(AnomalyKind::Malformed {
+                        tag: b'd',
+                        error: CodecError::InvalidFormat,
+                    });
+                }
                 match outcome {
                     Ok(()) => {
+                        let rows = counter.finish();
                         self.out.command_complete(&format!("{tag_prefix}{rows}"));
                         self.apply_effects(&r.effects);
                         Ok(false)
                     }
                     Err(reason) => {
-                        let reason = reason
-                            .map(|r| String::from_utf8_lossy(&r).into_owned())
-                            .unwrap_or_default();
-                        let key = if reason.is_empty()
-                            && self.persona.errors.contains_key("copy_protocol_violation")
-                        {
-                            "copy_protocol_violation"
-                        } else {
-                            "copy_fail"
-                        };
-                        self.put_error(key, &[("reason", reason)]);
-                        self.on_error();
+                        self.copy_failed(reason, counter.rows());
+                        Ok(true)
+                    }
+                }
+            }
+            CopyDirective::Both {
+                format,
+                columns,
+                data,
+                tag,
+            } => {
+                self.out.copy_response(b'W', format, &columns);
+                for d in &data {
+                    self.out.copy_data(d);
+                }
+                self.flush().await?;
+                let mut counter = RowCounter::new(format != 0, false);
+                let outcome = self
+                    .copy_stream(UploadOrigin::CopyBoth, &r.source, &mut counter)
+                    .await?;
+                match outcome {
+                    Ok(()) => {
+                        self.out.empty(b'c');
+                        if let Some(t) = &tag {
+                            self.out.command_complete(t);
+                        }
+                        self.apply_effects(&r.effects);
+                        Ok(false)
+                    }
+                    Err(reason) => {
+                        self.copy_failed(reason, 0);
                         Ok(true)
                     }
                 }
             }
         }
+    }
+
+    /// Streams the client's `CopyData` to the upload sink until `CopyDone` (`Ok(Ok)`),
+    /// `CopyFail` (`Ok(Err(Some(reason)))`) or another message (`Ok(Err(None))`).
+    async fn copy_stream(
+        &mut self,
+        origin: UploadOrigin,
+        source: &str,
+        counter: &mut RowCounter,
+    ) -> Flow<Result<(), Option<Vec<u8>>>> {
+        let meta = UploadMeta {
+            origin,
+            index: self.upload_index,
+            statement: None,
+            label: Some(source.to_owned()),
+        };
+        self.upload_index = self.upload_index.saturating_add(1);
+        self.stats.uploads += 1;
+        self.emit(PgEventKind::UploadStart { meta: meta.clone() });
+        let h = self.handler.clone();
+        let cap = self.persona.limits.max_upload_bytes;
+        let mut up = UploadStream::open(h.upload_sink(), &self.conn, &meta, cap).await;
+        let outcome: Result<(), Option<Vec<u8>>> = loop {
+            let (tag, body) = match self.read_message(Wait::Command).await {
+                Ok(m) => m,
+                Err(e) => {
+                    let sink_error = up.sink_error.clone();
+                    let o = up.finish(false).await;
+                    self.emit(PgEventKind::Upload {
+                        meta,
+                        outcome: o,
+                        sink_error,
+                    });
+                    return Err(e);
+                }
+            };
+            match tag {
+                b'd' => {
+                    counter.feed(&body);
+                    up.write(&body).await;
+                }
+                b'c' => break Ok(()),
+                b'f' => {
+                    let reason = body.split(|&b| b == 0).next().unwrap_or_default().to_vec();
+                    break Err(Some(reason));
+                }
+                b'H' | b'S' => {}
+                other => {
+                    self.anomaly(AnomalyKind::UnexpectedMessage {
+                        tag: other,
+                        state: "copy".into(),
+                    });
+                    break Err(None);
+                }
+            }
+        };
+        let sink_error = up.sink_error.clone();
+        let o = up.finish(outcome.is_ok()).await;
+        self.emit(PgEventKind::Upload {
+            meta,
+            outcome: o,
+            sink_error,
+        });
+        Ok(outcome)
+    }
+
+    /// The error of a COPY the client failed (`reason`) or broke (`None`), after `rows`.
+    fn copy_failed(&mut self, reason: Option<Vec<u8>>, rows: u64) {
+        let reason = reason
+            .map(|r| String::from_utf8_lossy(&r).into_owned())
+            .unwrap_or_default();
+        let key =
+            if reason.is_empty() && self.persona.errors.contains_key("copy_protocol_violation") {
+                "copy_protocol_violation"
+            } else {
+                "copy_fail"
+            };
+        let line = rows.saturating_add(1).to_string();
+        let table = self.copy_table.clone();
+        self.put_error(key, &[("reason", reason), ("table", table), ("line", line)]);
+        self.on_error();
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1911,12 +2926,14 @@ impl Session {
             Answer::Miss => {
                 self.record_miss(QueryPath::Parse, &st, Vec::new());
                 self.record_statement(QueryPath::Parse, &st, c, StatementOutcome::Miss);
-                return self.ext_error("miss", &[]).await;
+                let vars = self.miss_vars(Some(&st));
+                return self.ext_error("miss", &vars).await;
             }
             Answer::Results(mut rs) => {
                 if rs.is_empty() {
                     self.record_statement(QueryPath::Parse, &st, c, StatementOutcome::Miss);
-                    return self.ext_error("miss", &[]).await;
+                    let vars = self.miss_vars(Some(&st));
+                    return self.ext_error("miss", &vars).await;
                 }
                 rs.swap_remove(0)
             }
@@ -2085,6 +3102,12 @@ impl Session {
             }
             b'P' => {
                 let Some(p) = self.portals.get(&name) else {
+                    if let Some(c) = self.cursors.get(&sname) {
+                        let fmt = vec![i16::from(c.binary); c.columns.len()];
+                        let cols = c.columns.clone();
+                        self.out.row_description(&cols, &fmt);
+                        return Ok(());
+                    }
                     return self.ext_error("portal_missing", &[("name", sname)]).await;
                 };
                 let cols = self
@@ -2111,9 +3134,13 @@ impl Session {
     async fn execute(&mut self, portal: Vec<u8>, max_rows: i32) -> Flow {
         let pname = String::from_utf8_lossy(&portal).into_owned();
         let Some(p) = self.portals.get_mut(&portal) else {
-            return self.ext_error("portal_missing", &[("name", pname)]).await;
+            if self.cursors.contains_key(&pname) {
+                return self.execute_cursor(pname, max_rows).await;
+            }
+            let key = self.pick(&["portal_missing_execute", "portal_missing"]);
+            return self.ext_error(key, &[("name", pname)]).await;
         };
-        if let Some((rows, result)) = p.pending.take() {
+        if let Some((rows, mut result)) = p.pending.take() {
             let (now, later) = if max_rows > 0 && rows.len() > max_rows as usize {
                 split_rows(rows, max_rows as usize)
             } else {
@@ -2128,6 +3155,11 @@ impl Session {
                     p.pending = Some((later, result));
                 }
                 return Ok(());
+            }
+            if self.persona.protocol.resumed_portal_tag == ResumedPortalTag::LastBatch
+                && let Completion::Tag(t) = &mut result.completion
+            {
+                *t = retag(t, now.len());
             }
             if self.finish_result(&result).await? {
                 self.ignore_till_sync = true;
@@ -2157,11 +3189,66 @@ impl Session {
                 let values = self.param_values(&params, &pf, &types);
                 self.record_miss(QueryPath::Execute, &stmt, values);
                 self.stats.statements += 1;
-                return self.ext_error("miss", &[]).await;
+                let vars = self.miss_vars(Some(&stmt));
+                return self.ext_error("miss", &vars).await;
             }
         };
+        self.copy_table = copy_relation(&stmt.tokens);
+        self.copy_csv = copy_is_csv(&stmt.tokens);
         if self.send_result(r, Some((&rf, max_rows, &portal))).await? {
             self.ignore_till_sync = true;
+        }
+        Ok(())
+    }
+
+    /// `Execute` of a cursor's portal: up to `max_rows` rows forward (0: all), then
+    /// `PortalSuspended` or the declared query's tag with the count.
+    async fn execute_cursor(&mut self, name: String, max_rows: i32) -> Flow {
+        let Some(c) = self.cursors.get(&name) else {
+            return Ok(());
+        };
+        let count = if max_rows > 0 {
+            cursor::Count::N(i64::from(max_rows))
+        } else {
+            cursor::Count::All
+        };
+        let n = c.rows.len();
+        let m = cursor::motion(cursor::Direction::Forward(count), c.pos, n);
+        let cols = c.columns.clone();
+        let rows: Vec<Vec<Cell>> = m
+            .rows
+            .iter()
+            .filter_map(|i| c.rows.get(i.wrapping_sub(1)).cloned())
+            .collect();
+        let formats = vec![i16::from(c.binary)];
+        let tag = c.tag.clone();
+        let Some(encoded) = self.encode_rows(&cols, &rows, &formats) else {
+            self.stats.misses += 1;
+            self.miss_error(None);
+            self.ignore_till_sync = true;
+            return Ok(());
+        };
+        for row in &encoded {
+            self.out.data_row(row);
+        }
+        if let Some(c) = self.cursors.get_mut(&name) {
+            c.pos = m.position;
+        }
+        self.sync_cursor_info(&name);
+        if m.position <= n {
+            self.out.empty(b's');
+        } else {
+            let fallback = self
+                .persona
+                .cursors
+                .as_ref()
+                .map(|c| c.fetch_tag.clone())
+                .unwrap_or_default();
+            let t = match tag {
+                Some(t) => retag(&t, encoded.len()),
+                None => format!("{fallback} {}", encoded.len()),
+            };
+            self.out.command_complete(&t);
         }
         Ok(())
     }
@@ -2219,7 +3306,7 @@ impl Session {
             }
             FunctionAnswer::Miss => {
                 self.stats.misses += 1;
-                self.miss_error();
+                self.miss_error(None);
             }
         }
         Ok(())
@@ -2235,6 +3322,201 @@ fn format_at(formats: &[i16], i: usize) -> i16 {
 }
 
 type Rows = Vec<Vec<Option<Vec<u8>>>>;
+
+/// `tag` with its final number replaced by `rows` (`SELECT 4` → `SELECT 2`).
+fn retag(tag: &str, rows: usize) -> String {
+    match tag.rsplit_once(' ') {
+        Some((head, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{head} {rows}")
+        }
+        _ => tag.to_owned(),
+    }
+}
+
+/// Relation a `COPY` statement names (last identifier before `(`, `FROM` or `TO`).
+fn copy_relation(tokens: &[crate::sqltok::Token]) -> String {
+    use crate::sqltok::TokenKind;
+    if !tokens.first().is_some_and(|t| t.is_word("copy")) {
+        return String::new();
+    }
+    let mut name = String::new();
+    for t in tokens.iter().skip(1) {
+        if t.is_punct("(") || t.is_word("from") || t.is_word("to") {
+            break;
+        }
+        if matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent) {
+            name = t.value.clone();
+        }
+    }
+    name
+}
+
+/// The `COPY` statement asks for CSV (`CSV`, `FORMAT csv`, `FORMAT 'csv'`).
+fn copy_is_csv(tokens: &[crate::sqltok::Token]) -> bool {
+    use crate::sqltok::TokenKind;
+    tokens.first().is_some_and(|t| t.is_word("copy"))
+        && tokens.iter().any(|t| {
+            t.is_word("csv") || (t.kind == TokenKind::String && t.value.eq_ignore_ascii_case("csv"))
+        })
+}
+
+/// Result skeleton of a cursor statement.
+fn cursor_result(source: &str) -> StatementResult {
+    StatementResult {
+        source: source.to_owned(),
+        notices: Vec::new(),
+        columns: None,
+        rows: Vec::new(),
+        completion: Completion::None,
+        error: None,
+        effects: Vec::new(),
+        param_types: Some(Vec::new()),
+        copy: None,
+    }
+}
+
+/// The answer to a statement a cancel request interrupted.
+fn canceled_result() -> StatementResult {
+    let mut r = cursor_result("session:cancel");
+    r.error = Some(ErrorOut::Persona {
+        key: "query_canceled".into(),
+        vars: Vec::new(),
+    });
+    r
+}
+
+fn is_role_effect(e: &Effect) -> bool {
+    matches!(
+        e,
+        Effect::SetRole { .. } | Effect::SetSessionAuthorization { .. }
+    )
+}
+
+/// A role name or `DEFAULT`/`NONE` (`None`) at `t`.
+fn role_name(t: Option<&crate::sqltok::Token>, none_word: &str) -> Option<Option<String>> {
+    use crate::sqltok::TokenKind;
+    let t = t?;
+    if t.is_word(none_word) {
+        return Some(None);
+    }
+    match t.kind {
+        TokenKind::Word | TokenKind::QuotedIdent | TokenKind::String => Some(Some(t.value.clone())),
+        _ => None,
+    }
+}
+
+/// The role change a `SET ROLE`, `SET SESSION AUTHORIZATION`, `SET role/session_authorization
+/// TO …` or `RESET …` statement asks for.
+fn role_switch(toks: &[crate::sqltok::Token]) -> Option<Effect> {
+    let first = toks.first()?;
+    if first.is_word("reset") {
+        let rest = toks.get(1..)?;
+        return match rest {
+            [r] if r.is_word("role") => Some(Effect::SetRole {
+                role: None,
+                local: false,
+            }),
+            [r] if r.is_word("session_authorization") => Some(Effect::SetSessionAuthorization {
+                user: None,
+                local: false,
+            }),
+            [a, b] if a.is_word("session") && b.is_word("authorization") => {
+                Some(Effect::SetSessionAuthorization {
+                    user: None,
+                    local: false,
+                })
+            }
+            _ => None,
+        };
+    }
+    if !first.is_word("set") {
+        return None;
+    }
+    let mut i = 1;
+    let mut local = false;
+    if toks.get(i).is_some_and(|t| t.is_word("local")) {
+        local = true;
+        i += 1;
+    } else if toks.get(i).is_some_and(|t| t.is_word("session"))
+        && !toks.get(i + 1).is_some_and(|t| t.is_word("authorization"))
+    {
+        i += 1;
+    }
+    let skip_to = |j: usize| -> usize {
+        if toks
+            .get(j)
+            .is_some_and(|t| t.is_word("to") || t.is_punct("="))
+        {
+            j + 1
+        } else {
+            j
+        }
+    };
+    let t = toks.get(i)?;
+    let (value_at, session) = if t.is_word("role") {
+        (skip_to(i + 1), false)
+    } else if t.is_word("session") && toks.get(i + 1).is_some_and(|t| t.is_word("authorization")) {
+        (i + 2, true)
+    } else if t.is_word("session_authorization") {
+        (skip_to(i + 1), true)
+    } else {
+        return None;
+    };
+    if toks.len() != value_at + 1 {
+        return None;
+    }
+    if session {
+        let user = role_name(toks.get(value_at), "default")?;
+        Some(Effect::SetSessionAuthorization { user, local })
+    } else {
+        let v = toks.get(value_at)?;
+        let role = if v.is_word("default") {
+            None
+        } else {
+            role_name(Some(v), "none")?
+        };
+        Some(Effect::SetRole { role, local })
+    }
+}
+
+/// The token-exchange mechanism of a GSSAPI or SSPI token (`None`: one the exchange does not
+/// handle, such as a bare Kerberos token).
+fn token_mechanism(t: &[u8]) -> Option<Mechanism> {
+    match token_scheme(t) {
+        "ntlmssp" => Some(Mechanism::Ntlm),
+        "spnego" => Some(Mechanism::Spnego),
+        _ => None,
+    }
+}
+
+/// The mechanism a GSSAPI token's framing names (RFC 2743 initial context token).
+fn token_scheme(t: &[u8]) -> &'static str {
+    const SPNEGO: &[u8] = &[0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02];
+    const KRB5: &[u8] = &[
+        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02,
+    ];
+    if t.starts_with(b"NTLMSSP\0") {
+        return "ntlmssp";
+    }
+    match t.first() {
+        Some(0xa1) => return "spnego",
+        Some(0x60) => {}
+        _ => return "unknown",
+    }
+    let header = match t.get(1) {
+        Some(&l) if l < 0x80 => 2,
+        Some(&l) => 2 + usize::from(l & 0x7f),
+        None => return "unknown",
+    };
+    let rest = t.get(header..).unwrap_or_default();
+    if rest.starts_with(SPNEGO) {
+        "spnego"
+    } else if rest.starts_with(KRB5) {
+        "kerberos"
+    } else {
+        "unknown"
+    }
+}
 
 fn split_rows(mut rows: Rows, n: usize) -> (Rows, Rows) {
     let later = rows.split_off(n.min(rows.len()));
@@ -2281,6 +3563,24 @@ mod tests {
         assert_eq!(format_at(&[], 3), 0);
         assert_eq!(format_at(&[1], 3), 1);
         assert_eq!(format_at(&[0, 1], 1), 1);
+    }
+
+    #[test]
+    fn retagging() {
+        assert_eq!(retag("SELECT 4", 2), "SELECT 2");
+        assert_eq!(retag("INSERT 0 4", 1), "INSERT 0 1");
+        assert_eq!(retag("SHOW", 1), "SHOW");
+    }
+
+    #[test]
+    fn copy_relations() {
+        let t = |s: &str| tokenize(s.as_bytes(), &D, 100).tokens;
+        assert_eq!(copy_relation(&t("COPY public.t(a) FROM STDIN")), "t");
+        assert_eq!(
+            copy_relation(&t("copy rshlab_copy from stdin")),
+            "rshlab_copy"
+        );
+        assert_eq!(copy_relation(&t("SELECT 1")), "");
     }
 
     #[test]

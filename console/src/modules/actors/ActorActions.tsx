@@ -41,7 +41,9 @@ export function lockedReason(actor: ActorDetail): string {
 /**
  * Analyst operations on an actor (docs/05 §2.4): name, annotate, merge, split and pin sources.
  * Each is sent once with the actor's entity tag and a reason; merge and split ask for
- * confirmation. Buttons the caller cannot use are disabled with the reason.
+ * confirmation. Merge, split and pins may be queued for the clustering engine (202 with a
+ * `ClusterOperation`): the page then follows the request rather than claim it done. Buttons the
+ * caller cannot use are disabled with the reason.
  */
 export function ActorActions({
   actor,
@@ -49,6 +51,7 @@ export function ActorActions({
   onOpen,
   preselected,
   onStale,
+  onQueued,
 }: {
   actor: ActorDetail;
   open: ActorDialog | null;
@@ -56,6 +59,8 @@ export function ActorActions({
   /** Sources picked in the sources table, for a split. */
   preselected: readonly string[];
   onStale: () => void;
+  /** A merge, split or pin the API queued for the clustering engine (202): follow it. */
+  onQueued: (requestId: string) => void;
 }) {
   const perm = usePermission('intel.write');
   const locked = lockedReason(actor);
@@ -92,7 +97,12 @@ export function ActorActions({
         <NoteDialog actor={actor} onClose={() => onOpen(null)} onStale={onStale} />
       )}
       {open === 'merge' && (
-        <MergeDialog actor={actor} onClose={() => onOpen(null)} onStale={onStale} />
+        <MergeDialog
+          actor={actor}
+          onClose={() => onOpen(null)}
+          onStale={onStale}
+          onQueued={onQueued}
+        />
       )}
       {open === 'split' && (
         <SplitDialog
@@ -100,9 +110,17 @@ export function ActorActions({
           preselected={preselected}
           onClose={() => onOpen(null)}
           onStale={onStale}
+          onQueued={onQueued}
         />
       )}
-      {open === 'pin' && <PinDialog actor={actor} onClose={() => onOpen(null)} onStale={onStale} />}
+      {open === 'pin' && (
+        <PinDialog
+          actor={actor}
+          onClose={() => onOpen(null)}
+          onStale={onStale}
+          onQueued={onQueued}
+        />
+      )}
     </>
   );
 }
@@ -111,6 +129,29 @@ interface DialogProps {
   actor: ActorDetail;
   onClose: () => void;
   onStale: () => void;
+}
+
+interface QueuedProps {
+  /** The API queued the operation for the clustering engine (202 with the request). */
+  onQueued: (requestId: string) => void;
+}
+
+const QUEUED = {
+  title: 'Queued for the clustering engine',
+  description: 'The engine applies it in the workers; the operations tab follows the request.',
+};
+
+/** Sends an operation; a 202 hands the queued request to `onQueued` instead of claiming it done. */
+async function queuedOr<R extends { status: number; body: unknown }>(
+  send: () => Promise<R>,
+  onQueued: (requestId: string) => void,
+): Promise<R> {
+  const res = await send();
+  if (res.status === 202) {
+    const id = (res.body as { id?: unknown }).id;
+    if (typeof id === 'string') onQueued(id);
+  }
+  return res;
 }
 
 function NameDialog({ actor, onClose, onStale }: DialogProps) {
@@ -178,7 +219,7 @@ function NoteDialog({ actor, onClose, onStale }: DialogProps) {
   );
 }
 
-function MergeDialog({ actor, onClose, onStale }: DialogProps) {
+function MergeDialog({ actor, onClose, onStale, onQueued }: DialogProps & QueuedProps) {
   const merge = useMergeActors();
   const op = useOperation(onStale);
   const [text, setText] = useState('');
@@ -206,10 +247,16 @@ function MergeDialog({ actor, onClose, onStale }: DialogProps) {
       onClose={onClose}
       onConfirm={(reason) =>
         void op
-          .run(() => merge.run(actor, { actors: ids, reason }), {
-            title: 'Actors merged',
-            description: `${formatInt(ids.length)} absorbed into ${actor.name ?? actor.id}.`,
-          })
+          .run(
+            () => queuedOr(() => merge.run(actor, { actors: ids, reason }), onQueued),
+            (res) =>
+              res.status === 202
+                ? QUEUED
+                : {
+                    title: 'Actors merged',
+                    description: `${formatInt(ids.length)} absorbed into ${actor.name ?? actor.id}.`,
+                  },
+          )
           .then((ok) => ok && onClose())
       }
     >
@@ -229,7 +276,8 @@ function SplitDialog({
   preselected,
   onClose,
   onStale,
-}: DialogProps & { preselected: readonly string[] }) {
+  onQueued,
+}: DialogProps & QueuedProps & { preselected: readonly string[] }) {
   const split = useSplitActor();
   const op = useOperation(onStale);
   const all = actor.sources.map((s) => s.source);
@@ -260,12 +308,19 @@ function SplitDialog({
         void op
           .run(
             () =>
-              split.run(actor, {
-                sources: [...picked],
-                reason,
-                ...(name.trim() ? { name: name.trim() } : {}),
-              }),
-            { title: 'Sources split', description: `${picked.size} moved to a new actor.` },
+              queuedOr(
+                () =>
+                  split.run(actor, {
+                    sources: [...picked],
+                    reason,
+                    ...(name.trim() ? { name: name.trim() } : {}),
+                  }),
+                onQueued,
+              ),
+            (res) =>
+              res.status === 202
+                ? QUEUED
+                : { title: 'Sources split', description: `${picked.size} moved to a new actor.` },
           )
           .then((ok) => ok && onClose())
       }
@@ -295,7 +350,7 @@ function SplitDialog({
   );
 }
 
-function PinDialog({ actor, onClose, onStale }: DialogProps) {
+function PinDialog({ actor, onClose, onStale, onQueued }: DialogProps & QueuedProps) {
   const pin = usePinActorSources();
   const op = useOperation(onStale);
   const sources = actor.sources.map((s) => s.source);
@@ -315,9 +370,15 @@ function PinDialog({ actor, onClose, onStale }: DialogProps) {
       onClose={onClose}
       onConfirm={(reason) =>
         void op
-          .run(() => pin.run(actor, { a, b: bTrim, mode, reason }), {
-            title: mode === 'together' ? 'Sources pinned together' : 'Sources pinned apart',
-          })
+          .run(
+            () => queuedOr(() => pin.run(actor, { a, b: bTrim, mode, reason }), onQueued),
+            (res) =>
+              res.status === 202
+                ? QUEUED
+                : {
+                    title: mode === 'together' ? 'Sources pinned together' : 'Sources pinned apart',
+                  },
+          )
           .then((ok) => ok && onClose())
       }
     >

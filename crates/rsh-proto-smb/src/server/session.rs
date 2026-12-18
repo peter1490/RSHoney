@@ -5,14 +5,15 @@ use std::net::IpAddr;
 
 use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret, Mechanism, TokenStep};
 
-use super::{Conn, Negotiated, Reply, Request, Session, Tree, nt};
+use super::{Conn, Negotiated, Reply, Request, Session, SessionCipher, Tree, nt};
 use crate::crypto;
 use crate::events::{
     AnomalyKind, AuthOutcome, ClientContext, NegotiateInfo, SessionKind, SessionPrincipal,
     SessionSummary, SmbEvent,
 };
 use crate::persona::{
-    ContextRule, DialectPersona, DialectSelection, NoCommon, ShareKind, StartTimeSource,
+    ContextRule, DialectPersona, DialectSelection, NoCommon, ShareKind, SharePersona,
+    StartTimeSource,
 };
 use crate::smb2::{self, msg};
 use crate::wire::{Put, Reader, filetime_from_unix, from_utf16le};
@@ -75,6 +76,30 @@ impl Conn {
         self.persona.dialect(chosen).cloned()
     }
 
+    /// The dialect entry as sent on this connection: client-echoed capabilities, capabilities
+    /// cleared by an encryption context, and the NetBIOS transport override applied.
+    pub(crate) fn effective_entry(
+        &self,
+        entry: &DialectPersona,
+        client_capabilities: u32,
+        encryption_context: bool,
+    ) -> DialectPersona {
+        let mut e = entry.clone();
+        e.capabilities |= client_capabilities & entry.echo_client_capabilities;
+        if encryption_context {
+            e.capabilities &= !entry.clear_capabilities_with_encryption_context;
+        }
+        if let Some(nb) = &self.persona.negotiate.netbios_transport
+            && nb.ports.contains(&self.conn.local.port())
+        {
+            e.capabilities &= !nb.clear_capabilities;
+            e.max_transact_size = e.max_transact_size.min(nb.max_size);
+            e.max_read_size = e.max_read_size.min(nb.max_size);
+            e.max_write_size = e.max_write_size.min(nb.max_size);
+        }
+        e
+    }
+
     pub(crate) fn system_time(&self) -> u64 {
         self.now_filetime()
     }
@@ -116,9 +141,10 @@ impl Conn {
     fn negotiate_contexts(
         &self,
         client: &[(u16, Vec<u8>)],
-    ) -> Result<(Vec<NegContext>, Option<u16>), u32> {
+    ) -> Result<(Vec<NegContext>, Option<u16>, Option<u16>), u32> {
         let mut out = Vec::new();
         let mut signing = None;
+        let mut cipher = None;
         let offered = |t: u16| {
             client
                 .iter()
@@ -136,7 +162,8 @@ impl Conn {
                 } => {
                     let theirs = u16_list(pre, 0, 4);
                     let Some(alg) = pick(hash_algorithms, &theirs, false) else {
-                        return Err(self.persona.status.invalid_parameter);
+                        let st = self.persona.status;
+                        return Err(st.no_preauth_hash_overlap.unwrap_or(st.invalid_parameter));
                     };
                     let mut salt = vec![0u8; usize::from(*salt_length)];
                     self.env.fill_random(&mut salt);
@@ -156,6 +183,7 @@ impl Conn {
                         let theirs = u16_list(data, 0, 2);
                         match (pick(ciphers, &theirs, *client_order), on_no_common) {
                             (Some(c), _) => {
+                                cipher = Some(c);
                                 out.push((CTX_ENCRYPTION, [1u16, c].map(u16::to_le_bytes).concat()))
                             }
                             (None, NoCommon::Zero) => out.push((CTX_ENCRYPTION, vec![1, 0, 0, 0])),
@@ -230,7 +258,7 @@ impl Conn {
                 }
             }
         }
-        Ok((out, signing))
+        Ok((out, signing, cipher))
     }
 
     pub(crate) fn negotiate(&mut self, req: &Request<'_>) -> Reply {
@@ -282,19 +310,30 @@ impl Conn {
         }
         let Some(entry) = selected else {
             let mut r = Reply::err(st.no_common_dialect);
-            r.close = Some(crate::events::EndReason::ServerClosed {
-                detail: "no common dialect".into(),
-            });
+            if !self.persona.negotiate.keep_open_on_no_common_dialect {
+                r.close = Some(crate::events::EndReason::ServerClosed {
+                    detail: "no common dialect".into(),
+                });
+            }
             return r;
         };
         let dialect = entry.dialect;
-        let (contexts, signing_algo) = if dialect == 0x0311 {
+        let encryption_context =
+            dialect == 0x0311 && n.contexts.iter().any(|(t, _)| *t == CTX_ENCRYPTION);
+        let entry = self.effective_entry(&entry, n.capabilities, encryption_context);
+        let (contexts, signing_algo, cipher) = if dialect == 0x0311 {
             match self.negotiate_contexts(&n.contexts) {
                 Ok(c) => c,
                 Err(status) => return Reply::err(status),
             }
+        } else if dialect >= 0x0300
+            && entry.capabilities & smb2::CAP_ENCRYPTION != 0
+            && n.capabilities & smb2::CAP_ENCRYPTION != 0
+        {
+            // 3.0 and 3.0.2: AES-128-CCM when both sides advertise encryption.
+            (Vec::new(), None, Some(1))
         } else {
-            (Vec::new(), None)
+            (Vec::new(), None, None)
         };
         if dialect == 0x0311 {
             self.preauth = [0u8; 64];
@@ -309,6 +348,7 @@ impl Conn {
             client_security_mode: n.security_mode,
             client_capabilities: n.capabilities,
             signing_algo,
+            cipher,
         });
         self.summary.dialect = Some(dialect);
         let mut r = Reply::ok(body);
@@ -332,6 +372,23 @@ impl Conn {
             );
             return Reply::err(st.invalid_parameter);
         };
+        if ss.token.is_empty()
+            && let Some(status) = self.persona.session.empty_token_status
+        {
+            self.anomaly(
+                AnomalyKind::AuthTokenMalformed,
+                Some(smb2::cmd::SESSION_SETUP),
+                "empty security buffer",
+                &[],
+            );
+            return Reply::err(status);
+        }
+        if self.persona.session.binding_checks_session_first
+            && req.hdr.session_id != 0
+            && !self.sessions.contains_key(&req.hdr.session_id)
+        {
+            return Reply::err(st.user_session_deleted);
+        }
         if ss.flags & SESSION_SETUP_BINDING != 0 {
             self.anomaly(
                 AnomalyKind::Other,
@@ -341,7 +398,19 @@ impl Conn {
             );
             return Reply::err(st.request_not_accepted);
         }
+        let sp = &self.persona.session;
+        if sp.encrypt_data && sp.reject_unencrypted && neg.cipher.is_none() {
+            // MS-SMB2 3.3.5.5: encryption required, and this connection cannot encrypt.
+            self.anomaly(
+                AnomalyKind::Other,
+                Some(smb2::cmd::SESSION_SETUP),
+                "encryption required but no cipher negotiated",
+                &[],
+            );
+            return Reply::err(st.access_denied);
+        }
         let mut sid = req.hdr.session_id;
+        let new_session = sid == 0;
         if sid == 0 {
             if self.sessions.len() >= self.persona.limits.max_sessions as usize {
                 self.anomaly(
@@ -365,6 +434,8 @@ impl Conn {
                         domain: None,
                     },
                     signing_key: None,
+                    cipher: None,
+                    encrypt_data: false,
                     signing_required: false,
                     preauth: self.preauth,
                     exchange: None,
@@ -441,7 +512,13 @@ impl Conn {
                     &ss.token,
                 );
                 let mut r = Reply::err(st.auth_malformed);
-                r.session_id = Some(sid);
+                r.session_id = Some(
+                    if new_session && self.persona.session.first_leg_failure_session_id_zero {
+                        0
+                    } else {
+                        sid
+                    },
+                );
                 r.no_sign = true;
                 r
             }
@@ -478,12 +555,18 @@ impl Conn {
         let p = self.persona.clone();
         let st = p.status;
         let anonymous = is_anonymous(&credential);
+        let guest_ok = p.session.guest_fallback
+            && (!p.session.guest_unknown_accounts_only
+                || self.handler.account_exists(
+                    credential.username.as_deref().unwrap_or(""),
+                    credential.domain.as_deref(),
+                ) != Some(true));
         let outcome = match &decision {
             AuthDecision::Accept { .. } => AuthOutcome::Authenticated,
             AuthDecision::Reject if anonymous && p.session.allow_anonymous => {
                 AuthOutcome::Anonymous
             }
-            AuthDecision::Reject if !anonymous && p.session.guest_fallback => AuthOutcome::Guest,
+            AuthDecision::Reject if !anonymous && guest_ok => AuthOutcome::Guest,
             AuthDecision::Reject => AuthOutcome::Rejected,
         };
         let principal = match &decision {
@@ -502,7 +585,12 @@ impl Conn {
             }
             AuthOutcome::Anonymous | AuthOutcome::Guest => {
                 let (kind, flag) = if outcome == AuthOutcome::Anonymous {
-                    (SessionKind::Anonymous, smb2::SESSION_FLAG_IS_NULL)
+                    (
+                        SessionKind::Anonymous,
+                        p.session
+                            .anonymous_session_flags
+                            .unwrap_or(smb2::SESSION_FLAG_IS_NULL),
+                    )
                 } else {
                     (SessionKind::Guest, smb2::SESSION_FLAG_IS_GUEST)
                 };
@@ -512,6 +600,8 @@ impl Conn {
                     s.exchange = None;
                     s.signing_key = None;
                     s.signing_required = false;
+                    s.cipher = None;
+                    s.encrypt_data = false;
                     s.principal = SessionPrincipal {
                         kind,
                         principal: None,
@@ -524,15 +614,49 @@ impl Conn {
                 r
             }
             AuthOutcome::Authenticated => {
-                let key = session_key.as_deref().map(|k| {
-                    let preauth = self.sessions.get(&sid).map(|s| s.preauth);
-                    crypto::derive_signing_key(neg.dialect, k, preauth.as_ref(), neg.signing_algo)
-                });
+                let preauth = self.sessions.get(&sid).map(|s| s.preauth);
+                // A re-authentication keeps the keys derived by the first one (MS-SMB2
+                // 3.3.5.5.3 derives them only for a new session).
+                let previous = self
+                    .sessions
+                    .get(&sid)
+                    .filter(|s| s.valid && s.kind == SessionKind::Authenticated)
+                    .and_then(|s| s.signing_key.clone().map(|k| (k, s.cipher.clone())));
+                let (key, cipher) = match previous {
+                    Some((k, c)) => (Some(k), c),
+                    None => {
+                        let key = session_key.as_deref().map(|k| {
+                            crypto::derive_signing_key(
+                                neg.dialect,
+                                k,
+                                preauth.as_ref(),
+                                neg.signing_algo,
+                            )
+                        });
+                        let cipher = session_key.as_deref().and_then(|k| {
+                            let keys = crypto::derive_cipher_keys(
+                                neg.dialect,
+                                k,
+                                preauth.as_ref(),
+                                neg.cipher?,
+                            )?;
+                            Some(SessionCipher {
+                                keys,
+                                nonce_low: 0,
+                                nonce_high: self.random_u64(),
+                            })
+                        });
+                        (key, cipher)
+                    }
+                };
+                let encrypt = p.session.encrypt_data && cipher.is_some();
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     s.valid = true;
                     s.kind = SessionKind::Authenticated;
                     s.exchange = None;
                     s.signing_key = key.clone();
+                    s.cipher = cipher;
+                    s.encrypt_data = encrypt;
                     s.signing_required = signing_required && key.is_some();
                     s.principal = SessionPrincipal {
                         kind: SessionKind::Authenticated,
@@ -542,7 +666,12 @@ impl Conn {
                     };
                 }
                 let token = output.unwrap_or_default();
-                let mut r = Reply::ok(msg::session_setup_response(0, &token));
+                let session_flags = if encrypt {
+                    smb2::SESSION_FLAG_ENCRYPT_DATA
+                } else {
+                    0
+                };
+                let mut r = Reply::ok(msg::session_setup_response(session_flags, &token));
                 let sign_final =
                     neg.dialect >= p.session.sign_final_response_min_dialect || signing_required;
                 if let Some(k) = key.filter(|_| sign_final) {
@@ -593,7 +722,11 @@ impl Conn {
     pub(crate) fn logoff(&mut self, req: &Request<'_>) -> Reply {
         let mut r = Reply::ok(smb2::empty4_body());
         r.sign = self.response_key(req.session_id, req.signed());
-        if let Some(_s) = self.sessions.remove(&req.session_id) {
+        if let Some(s) = self.sessions.remove(&req.session_id) {
+            if let Some(c) = s.cipher {
+                // Lets `assemble` encrypt this very response.
+                self.retired_cipher = Some((req.session_id, c));
+            }
             let ids: Vec<u64> = self
                 .opens
                 .iter()
@@ -604,6 +737,8 @@ impl Conn {
                 self.drop_open(id);
             }
             self.notifies.retain(|n| n.session_id != req.session_id);
+            self.pending_reads
+                .retain(|n| n.session_id != req.session_id);
             self.emit(SmbEvent::Logoff {
                 session_id: req.session_id,
             });
@@ -611,7 +746,7 @@ impl Conn {
         r
     }
 
-    fn server_name_ok(&self, server: &str) -> bool {
+    pub(crate) fn server_name_ok(&self, server: &str) -> bool {
         let p = &self.persona;
         if !p.tree.strict_name_checking {
             return true;
@@ -696,11 +831,16 @@ impl Conn {
         if !self.server_name_ok(server) {
             return Err(st.bad_network_name);
         }
-        let Some((index, sp)) = p.share(share) else {
-            return Err(st.bad_network_name);
-        };
         let Some(session) = self.sessions.get(&req.session_id) else {
             return Err(st.user_session_deleted);
+        };
+        let home = self.home_share(&session.principal);
+        let (index, sp) = match p.share(share) {
+            Some((i, sp)) => (i, std::borrow::Cow::Borrowed(sp)),
+            None => match home.filter(|h| h.name.eq_ignore_ascii_case(share)) {
+                Some(h) => (p.shares.len(), std::borrow::Cow::Owned(h)),
+                None => return Err(st.bad_network_name),
+            },
         };
         let access = match session.kind {
             SessionKind::Anonymous => sp.access.anonymous,
@@ -710,6 +850,14 @@ impl Conn {
         let Some(maximal_access) = access else {
             return Err(st.access_denied);
         };
+        if session.kind == SessionKind::Authenticated
+            && let Some(users) = &sp.valid_users
+        {
+            let user = session.principal.username.as_deref().unwrap_or("");
+            if !users.iter().any(|u| u.eq_ignore_ascii_case(user)) {
+                return Err(st.access_denied);
+            }
+        }
         let fs = if sp.kind == ShareKind::Pipe {
             None
         } else {
@@ -720,6 +868,17 @@ impl Conn {
         };
         if session.trees.len() >= p.limits.max_trees as usize {
             return Err(st.insufficient_resources);
+        }
+        // MS-SMB2 3.3.5.7: an encrypted share needs a session that can encrypt; without one the
+        // tree is refused (RejectUnencryptedAccess) or served in clear without the flag.
+        let mut share_flags = sp.flags;
+        let mut encrypt = sp.flags & smb2::SHAREFLAG_ENCRYPT_DATA != 0;
+        if encrypt && session.cipher.is_none() {
+            if p.session.reject_unencrypted {
+                return Err(st.access_denied);
+            }
+            share_flags &= !smb2::SHAREFLAG_ENCRYPT_DATA;
+            encrypt = false;
         }
         let tree_id = self.alloc_tree_id(req.session_id);
         let Some(session) = self.sessions.get_mut(&req.session_id) else {
@@ -733,16 +892,65 @@ impl Conn {
                 kind: sp.kind,
                 maximal_access,
                 fs,
+                encrypt,
             },
         );
         let mut r = Reply::ok(msg::tree_connect_response(
             sp.kind.wire(),
-            sp.flags,
+            share_flags,
             sp.capabilities,
             maximal_access,
         ));
         r.tree_id = Some(tree_id);
         Ok(r)
+    }
+
+    /// The home share of `principal` (Samba `[homes]`): named after the user, or after the guest
+    /// account for anonymous and guest sessions.
+    pub(crate) fn home_share(&self, principal: &SessionPrincipal) -> Option<SharePersona> {
+        let h = self.persona.homes.as_ref()?;
+        let user = principal
+            .username
+            .as_deref()
+            .filter(|u| !u.is_empty() && principal.kind == SessionKind::Authenticated);
+        let (name, path) = match user {
+            Some(u) => (u.to_owned(), h.path_template.replace("{user}", u)),
+            None => (h.guest_name.clone(), h.guest_path.clone()),
+        };
+        Some(SharePersona {
+            name,
+            kind: ShareKind::Disk,
+            srvsvc_type: h.srvsvc_type,
+            remark: h.remark.clone(),
+            listed: true,
+            flags: h.flags,
+            capabilities: h.capabilities,
+            access: h.access,
+            writable: h.writable,
+            volume: Some(h.volume.clone()),
+            security_descriptor: h.security_descriptor.clone(),
+            shi1005_flags: 0,
+            share_security_descriptor: h.share_security_descriptor.clone(),
+            path,
+            valid_users: None,
+        })
+    }
+
+    /// The share persona of a tree's `share_index` (one past the list is the home share).
+    pub(crate) fn share_at(&self, index: usize) -> Option<std::borrow::Cow<'_, SharePersona>> {
+        if let Some(s) = self.persona.shares.get(index) {
+            return Some(std::borrow::Cow::Borrowed(s));
+        }
+        if index != self.persona.shares.len() {
+            return None;
+        }
+        let anyone = SessionPrincipal {
+            kind: SessionKind::Guest,
+            principal: None,
+            username: None,
+            domain: None,
+        };
+        self.home_share(&anyone).map(std::borrow::Cow::Owned)
     }
 
     fn alloc_tree_id(&mut self, sid: u64) -> u32 {

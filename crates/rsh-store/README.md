@@ -26,6 +26,9 @@ trait EventStore { insert, search, aggregate, export, tail, rollup, delete,
 // Typed, serde-able queries: Filter (Eq/Ne/Lt/Le/Gt/Ge/In/IsNull/NotNull/Contains/Prefix/Has/
 // HasAny/Cidr/Text/And/Or/Not), Aggregation (Count/CountDistinct/TopN/Histogram),
 // SearchQuery with keyset Cursor, ExportQuery (streamed), TailQuery, RollupQuery.
+// Session lists at scale (Rollup::SessionDaily, ClickHouse):
+let rows = events.rollup(&SessionSummary::query(range, filters, SessionOrder::LastSeen, 100)).await?;
+let sessions: Vec<SessionSummary> = rows.iter().filter_map(SessionSummary::from_row).collect();
 
 // State
 rsh_store::state::migrate(&cfg.postgres).await?;    // forward-only, checksummed, advisory-locked
@@ -46,13 +49,19 @@ trait StateStoreExt { create, get, get_any, update(expected_revision), delete, r
 // Pipeline tables (state::pipeline, migration 0003; model::all_tables() lists them with the
 // rest): SessionRow (sessions), VisitRow (visits), FindingRow (findings), SourceLinkRow
 // (source_links), AlertDetails (alert_details, same id as the alerts row, with history).
+// Intake tables (migration 0004, model::all_tables()): CredentialRow (credential_records),
+// EnrichmentRow (enrichment_updates), QuarantineRow (quarantines).
+// Typed sorted reads: StateStoreExt::query_records::<E>(&RowQuery) -> SortedRecords<E>.
+// Op::RewriteHistory { table, id, revision, snapshot }: rewrites one history snapshot
+// (erasure only; audited by the caller).
 
 // Objects (rsh-core ObjectStore + ObjectStoreExt)
 let captures = S3ObjectStore::new(&cfg.s3, ObjectKind::Capture, env.clone())?;
 captures.ensure_bucket().await?; captures.apply_lifecycle(&cfg.retention).await?;
 trait ObjectStoreExt: ObjectStore { put_with(PutOptions{expected, expirable}), put_stream,
     get_stream (verifying), head, delete, list (keyset by digest), set_legal_hold, legal_hold,
-    set_expirable, expirable, health }
+    set_expirable, expirable, health,
+    versions(sha) -> Vec<ObjectVersion>, purge_versions(sha) -> u64 }   // default bodies
 
 // Actor state
 let actors = PgActorStateStore::from_state_store(&state);
@@ -105,8 +114,11 @@ queue depth. Errors are classed as `Retryable` or `Permanent` (`StoreError::clas
 - **Roll-ups** are `AggregatingMergeTree` tables fed by materialised views:
   `<table>_hourly` (overview), `_source_daily` (per address, personal data),
   `_credential_daily` (carries the secret hash), `_username_daily` (kept after credentials
-  expire) and `_vuln_daily`. `rebuild_rollups(range)` recomputes whole days, because the views
-  count re-delivered events twice until a rebuild.
+  expire), `_vuln_daily` and `_session_daily` (one row per session, decoy, address and day:
+  events, credential attempts, commands, files, exploit events, highest novelty, first and
+  last event). `rebuild_rollups(range)` recomputes whole days, because the views count
+  re-delivered events twice until a rebuild. `ensure_schema` creates a roll-up added later
+  (such as `_session_daily`), but its view only sees new events: rebuild the days before.
 - **Retention as TTL**, with periods from `RetentionPolicy`: credential events expire after
   90 days, all events after 395, roll-ups after their own period. An optional move to a cold
   volume needs a storage policy.
@@ -177,14 +189,17 @@ queue depth. Errors are classed as `Retryable` or `Permanent` (`StoreError::clas
   (`PutOptions::expected`). `x-amz-checksum-sha256` lets the server verify single PUTs, and
   `Content-MD5` covers each part. An existing object is not rewritten.
 - **Multipart** above `multipart_threshold`, with at most one part buffered. If the digest is
-  unknown, the upload goes to `staging/` and is then copied into place. If the claimed digest
+  unknown, the upload goes to `staging/` and is then copied into place (`CopyObject` up to
+  5 GiB, `UploadPartCopy` parts of 1 GiB or more above, with the store's write headers). If the claimed digest
   does not match, the multipart upload is aborted and nothing becomes visible.
 - **Reads** are verified. `get` (bounded by `max_in_memory_bytes`) returns
   `Integrity`. The stream from `get_stream` ends with `Err(Integrity)` if the bytes do not
   match.
 - **SSE** (`AES256` or `aws:kms` with a key id) and **object-lock retention** (mode and days)
   come from `S3Config`. Legal holds go through object lock, and `delete` refuses while a hold
-  is set.
+  is set. `versions` reads `ListObjectVersions` for one key; `purge_versions` deletes every
+  version and delete marker (refused under a legal hold; a version still under object-lock
+  retention fails the call, never bypassed).
 - **Lifecycle rules** come from `RetentionPolicy`: abort incomplete uploads, expire staging,
   expire non-current versions, an optional storage-class transition, and in the captures
   bucket, expire objects tagged `rsh-retention=expire` after `captures_days`. Captures that
@@ -207,9 +222,14 @@ These are the interpretations, and they are assumptions:
 - Captures are deleted after `captures_days` unless flagged, under a legal hold (state flag
   or object lock), referenced by any case item (digest, object or session) or above `low`
   severity.
-- Erasure deletes events whose source falls in the network, the `_source_daily` rows of the
-  addresses found, objects, records and honeytoken trips. It spares held case evidence (event
-  ids, sessions, objects). Alerts are counted for review, not changed.
+- Erasure deletes events whose source falls in the network, the `_source_daily` and
+  `_session_daily` rows of the network (by address range in ClickHouse, else by the
+  addresses found), objects (every version), records and honeytoken trips, the pipeline and
+  intake rows (sessions, visits, findings, source and actor links, credential records,
+  enrichment updates, quarantines). It spares held case evidence: event ids, content keys
+  (`h:…`), sessions and objects. Alert rows, alert details and their history snapshots are
+  rewritten with the addresses replaced by `[erased]` (`ERASED`). A run stops after a bounded
+  number of rows and reports `more`; the request is completed only when nothing is left.
 
 ## Verified against real systems (in throwaway containers, same images as compose.yaml)
 - **ClickHouse 26.8.**
@@ -260,18 +280,29 @@ test window is shorter than the merge interval).
   about 500 MiB, just above the memory held in the allocator, and dropping their tables did not
   raise it. That is why the load step runs on its own server. A long-running 1 GB node may hit
   the same ceiling, so this needs watching under real traffic.
-- `put_stream` without a claimed digest is limited to 5 GiB (single `CopyObject`). Pass
-  `expected` for larger objects.
-- Erasure cannot exempt held events that have no `event.id` (content key `h:…`) except
-  through their session. The roll-up rows of addresses that appear only in roll-ups (their
-  events already expired) are deleted only for single-address subjects.
-- Alert rows and history snapshots that mention an erased address are not rewritten. The same
-  is true of the pipeline tables (sessions, visits, findings, source links, alert details):
-  `erase_source` does not visit them yet.
-- The session summaries live in PostgreSQL, one row per session. That suits the console's
-  lists, but at hundreds of millions of sessions they belong in ClickHouse; the events
-  themselves already are.
+- Erasure rewrites addresses in alerts by text match (canonical forms of the addresses
+  found, plus the subject network); an address written in another notation (zero-padded,
+  IPv4-mapped, inside a URL-encoded string) is not recognised. Other documents (case notes,
+  approvals, reports in JSON settings) are not rewritten.
+- The memory double cannot delete a roll-up network without enumerating it (at most 4096
+  addresses); larger networks fall back to the addresses found in the events.
+- `_session_daily` gives the session lists at scale, but the console reads the PostgreSQL
+  `sessions` rows (one per session) for the detail and lists today; moving the lists is the
+  API's change. A session spanning midnight has one row per day; the query merges them.
+- The generated init SQL in `deploy/dev/init/` was regenerated for migration 0004 and the
+  roll-up (`RSH_UPDATE_SQL=1 cargo test --test ddl_fresh`); regenerate it after any new
+  migration.
+- Both keyed-document stores implement rsh-core's `ActorStateStore` revision methods
+  (`supports_revisions`, `get_revisioned`, `compare_and_swap`, `delete_if_revision`) over
+  `CasActorStateStore`, atomically (PostgreSQL: advisory lock and `FOR UPDATE` in one
+  transaction). Port revisions are the store's revisions as `u64`; an expected revision
+  above `i64::MAX` never matches. No new test covers the port methods this round (only
+  `cargo check --all-targets`).
+- `keys(namespace, limit)` has no cursor: callers that page through a large namespace
+  (the workers' cluster operation queue, the checkpoint orphan sweep) see the first `limit`
+  keys in key order only.
 - Outbox sequence numbers can have gaps in PostgreSQL (rolled-back transactions). Consumers
   must not assume they are contiguous.
-- No `UploadPartCopy`, `ListObjectVersions` or version purge: deleting in a versioned bucket
-  leaves a delete marker, and the lifecycle rule expires the old versions.
+- `delete` in a versioned bucket still only adds a delete marker (the lifecycle rule expires
+  the old versions); erasure uses `purge_versions`. Neither was run against a real versioned
+  bucket in this round (`UploadPartCopy` neither).

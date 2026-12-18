@@ -9,7 +9,8 @@ publish.workspace = true
 
 [features]
 default = []
-# JA4+ extended family (JA4S, JA4H, JA4X, JA4T, JA4TS). These methods are published by FoxIO
+# JA4+ extended family (JA4S, JA4H, JA4X, JA4T, JA4TS, JA4SSH, JA4L/JA4LS, JA4D, JA4N). These
+# methods are published by FoxIO
 # under the FoxIO License 1.1, separate from the BSD-licensed JA4 TLS client fingerprint. The
 # licence has not been cleared for this project yet: keep this feature OFF unless it has been.
 ja4plus = []

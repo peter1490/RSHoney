@@ -22,6 +22,8 @@ pub enum EngineKind {
     Cli,
     /// Unix-like shell emulator.
     Shell,
+    /// Windows `cmd.exe` emulator.
+    Cmd,
 }
 
 /// Where an answer came from (see plan 03 §9).

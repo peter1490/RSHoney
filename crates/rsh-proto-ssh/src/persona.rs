@@ -9,9 +9,12 @@
 //! Host-key *material* is not part of the persona (it is per-decoy and secret); see
 //! [`crate::HostKeySet`].
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::algorithms;
+use crate::files::FsError;
 
 /// Complete wire-visible behaviour of one SSH server build.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -47,6 +50,9 @@ pub struct SshPersona {
     /// Re-key policy.
     #[serde(default)]
     pub rekey: RekeyPolicy,
+    /// Transport-layer extras (`ping@openssh.com`).
+    #[serde(default)]
+    pub transport: TransportBehaviour,
     /// Reaction to each protocol violation.
     #[serde(default)]
     pub violations: ViolationPolicy,
@@ -58,6 +64,14 @@ pub struct SshPersona {
     /// default: [`SshPersona::validate`] rejects such proposals.
     #[serde(default)]
     pub allow_unimplemented_algorithms: bool,
+    /// SFTP served by the engine against the handler's [`crate::files::SshFileSystem`].
+    /// `None` (or a handler without a file system): `subsystem sftp` goes to the backend.
+    #[serde(default)]
+    pub sftp: Option<SftpPersona>,
+    /// Legacy SCP (`exec scp -t|-f …`) served by the engine against the handler's file
+    /// system. `None` (or no file system): the command goes to the backend.
+    #[serde(default)]
+    pub scp: Option<ScpPersona>,
 }
 
 /// Line terminator of lines the server sends before the binary protocol.
@@ -125,8 +139,55 @@ pub struct Identification {
     pub kexinit_timing: KexInitTiming,
     /// Protocol versions accepted in the client identification (`2.0`, and `1.99` for
     /// compatibility clients). Anything else triggers `violations.unsupported_version`.
+    /// Entries may use `*` and `?` wildcards (`2.*`).
     #[serde(default = "default_accepted_versions")]
     pub accepted_client_versions: Vec<String>,
+    /// Delay before the identification line is sent (a forking server's start-up time).
+    #[serde(default)]
+    pub delay: DelayRange,
+    /// Delay before the first KEXINIT when it follows the client identification.
+    #[serde(default)]
+    pub kexinit_delay: DelayRange,
+    /// Replaces `delay` when the server has been idle before the connection arrived. Idle
+    /// means: no connection served with this persona (same `Arc`) arrived or reached its first
+    /// KEXINIT in that time.
+    #[serde(default)]
+    pub delay_after_idle: Option<IdleDelay>,
+    /// Replaces `kexinit_delay` when the server has been idle (as above) before the client
+    /// identification arrived.
+    #[serde(default)]
+    pub kexinit_delay_after_idle: Option<IdleDelay>,
+    /// How strictly the client identification line is validated.
+    #[serde(default)]
+    pub client_line: ClientLinePolicy,
+}
+
+/// Validation of the client identification line. The defaults accept any line that starts
+/// with `SSH-` and split it at the first `-` after the protocol version.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientLinePolicy {
+    /// A NUL byte in a client line is `violations.bad_identification` (checked as bytes
+    /// arrive, before the line is complete).
+    #[serde(default)]
+    pub reject_nul: bool,
+    /// A CR not immediately followed by LF is `violations.bad_identification`.
+    #[serde(default)]
+    pub reject_bare_cr: bool,
+    /// Parse the line the way C's `sscanf(line, "SSH-%d.%d-%[^\n]")` does: two decimal
+    /// integers (leading blanks and a sign allowed), a `-`, then at least one character. A
+    /// line that does not parse is `violations.bad_identification`; the version compared
+    /// with `accepted_client_versions` is the normalised `major.minor`.
+    #[serde(default)]
+    pub numeric_version: bool,
+    /// An empty software version (`SSH-2.0-`) is `violations.bad_identification`.
+    #[serde(default)]
+    pub require_software: bool,
+    /// Longest line content, terminator excluded; longer is
+    /// `violations.identification_too_long` (checked as bytes arrive). `limits.max_identification_line`
+    /// still bounds the buffer.
+    #[serde(default)]
+    pub max_content_length: Option<usize>,
 }
 
 fn default_accepted_versions() -> Vec<String> {
@@ -160,7 +221,8 @@ pub struct KexInitProposal {
     /// `languages_server_to_client`.
     #[serde(default)]
     pub languages_server_to_client: Vec<String>,
-    /// `first_kex_packet_follows` as sent. The server never sends a guessed packet.
+    /// `first_kex_packet_follows` as sent. A guessed packet follows only with
+    /// `transport.server_guess`.
     #[serde(default)]
     pub first_kex_packet_follows: bool,
     /// The reserved `uint32` (0 in RFC 4253).
@@ -189,6 +251,14 @@ pub struct ExtInfoPolicy {
     /// Extensions sent immediately before USERAUTH_SUCCESS (RFC 8308 §2.4). Empty: none.
     #[serde(default)]
     pub before_auth_success: Vec<Extension>,
+    /// Extensions sent before the answer to the first USERAUTH_REQUEST (OpenSSH's
+    /// `ext-info-in-auth@openssh.com`). Empty: none.
+    #[serde(default)]
+    pub at_first_auth_request: Vec<Extension>,
+    /// When set, `at_first_auth_request` and `before_auth_success` are sent only to a client
+    /// whose own EXT_INFO named this extension.
+    #[serde(default)]
+    pub in_auth_requires_client_extension: Option<String>,
 }
 
 /// How padding bytes are filled in unencrypted packets (encrypted padding is always random).
@@ -253,7 +323,8 @@ pub struct GexPolicy {
     pub groups: Vec<GexGroup>,
 }
 
-/// A delay drawn uniformly from `[min_ms, max_ms]` with environment randomness.
+/// A delay drawn from `[min_ms, max_ms]` (microsecond resolution) with environment
+/// randomness.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DelayRange {
@@ -263,6 +334,62 @@ pub struct DelayRange {
     /// Upper bound in milliseconds (values below `min_ms` mean exactly `min_ms`).
     #[serde(default)]
     pub max_ms: u64,
+    /// Distribution over the range.
+    #[serde(default)]
+    pub shape: DelayShape,
+}
+
+/// A delay that replaces the usual one after the server has been idle: a forking server
+/// starts its per-connection processes more slowly when nothing ran for a while. Below
+/// `from_ms` of idleness the usual delay applies; from `to_ms` on this one always does; in
+/// between this one applies with a probability rising linearly. A server that has not been
+/// active yet counts as idle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdleDelay {
+    /// Idle time (ms) below which the usual delay applies.
+    #[serde(default)]
+    pub from_ms: u64,
+    /// Idle time (ms) from which this delay always applies.
+    #[serde(default)]
+    pub to_ms: u64,
+    /// The delay.
+    pub delay: DelayRange,
+}
+
+/// Distribution of a [`DelayRange`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelayShape {
+    /// Uniform over the range.
+    #[default]
+    Uniform,
+    /// Mean of three uniform draws: bell-shaped, centred on the middle of the range (the
+    /// shape of Linux-PAM's fail-delay randomisation).
+    MeanOfThree,
+}
+
+/// Per-user minimum response time for unsuccessful authentication requests, as servers use
+/// to hide which user names exist: `base_us` plus a per-user part derived from a per-server
+/// secret, stretched when the request itself took longer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserDelay {
+    /// Fixed part, microseconds.
+    pub base_us: u64,
+    /// Range of the per-user part, microseconds (`H(secret, user) mod spread_us`).
+    #[serde(default)]
+    pub spread_us: u64,
+    /// Methods answered without the minimum (e.g. `none`).
+    #[serde(default)]
+    pub exempt_methods: Vec<String>,
+    /// When the request already took longer than the minimum, double the minimum until it
+    /// exceeds the elapsed time and wait for the difference (else no extra wait).
+    #[serde(default)]
+    pub double_until_elapsed: bool,
+    /// No wait at all once the request took longer than this, microseconds (0: no cap).
+    #[serde(default)]
+    pub max_elapsed_us: u64,
 }
 
 /// How the engine reacts to an event it must not tolerate.
@@ -270,7 +397,11 @@ pub struct DelayRange {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reaction {
     /// Send SSH_MSG_DISCONNECT and close. `description` may contain the placeholders
-    /// `{user}`, `{peer_ip}`, `{peer_port}`, `{local_ip}`, `{local_port}` and `{detail}`.
+    /// `{user}`, `{peer_ip}`, `{peer_port}`, `{local_ip}`, `{local_port}`, `{detail}`,
+    /// `{msg_type}` and `{seqnr}` (number and sequence number of the packet being handled),
+    /// `{channel_id}` (channel number named by the packet being handled),
+    /// `{service}` (service of the last USERAUTH_REQUEST), and `{old_user}` / `{old_service}`
+    /// (user and service of the first USERAUTH_REQUEST).
     Disconnect {
         /// Reason code (RFC 4253 §11.1).
         code: u32,
@@ -394,6 +525,62 @@ pub struct PublicKeyPolicy {
     /// Whether a rejected query counts towards `max_attempts`.
     #[serde(default = "yes")]
     pub count_queries: bool,
+    /// OpenSSH certificates (`*-cert-v01@openssh.com`; the algorithms must also be in
+    /// `accepted_algorithms`).
+    #[serde(default)]
+    pub certificates: CertificatePolicy,
+    /// Security keys (`sk-*`; the algorithms must also be in `accepted_algorithms`).
+    #[serde(default)]
+    pub security_keys: SecurityKeyPolicy,
+}
+
+/// When a user certificate may authenticate (besides the policy's verdict and a valid
+/// signature by the certified key).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertificatePolicy {
+    /// SHA-256 fingerprints (`SHA256:…`) of the CA keys trusted to sign user certificates.
+    /// Empty: no certificate authenticates (they are still parsed and captured).
+    #[serde(default)]
+    pub trusted_ca_fingerprints: Vec<String>,
+    /// The user name must be one of the certificate's principals.
+    #[serde(default = "yes")]
+    pub require_principal: bool,
+    /// A certificate without principals matches any user name (else none).
+    #[serde(default)]
+    pub empty_principals_match_any: bool,
+    /// The validity window is checked against the environment clock.
+    #[serde(default = "yes")]
+    pub check_validity: bool,
+    /// A critical option other than `force-command`, `source-address` and `verify-required`
+    /// refuses the certificate. `source-address` is checked against the peer address,
+    /// `verify-required` against the security-key flags; `force-command` is captured only.
+    #[serde(default = "yes")]
+    pub refuse_unknown_critical_options: bool,
+}
+
+impl Default for CertificatePolicy {
+    fn default() -> Self {
+        Self {
+            trusted_ca_fingerprints: Vec::new(),
+            require_principal: true,
+            empty_principals_match_any: false,
+            check_validity: true,
+            refuse_unknown_critical_options: true,
+        }
+    }
+}
+
+/// When a security-key signature may authenticate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityKeyPolicy {
+    /// The user-presence flag must be set.
+    #[serde(default)]
+    pub require_user_presence: bool,
+    /// The user-verification flag must be set.
+    #[serde(default)]
+    pub require_user_verification: bool,
 }
 
 fn yes() -> bool {
@@ -406,6 +593,8 @@ impl Default for PublicKeyPolicy {
             accepted_algorithms: Vec::new(),
             answer_queries: true,
             count_queries: true,
+            certificates: CertificatePolicy::default(),
+            security_keys: SecurityKeyPolicy::default(),
         }
     }
 }
@@ -448,6 +637,27 @@ pub struct AuthBehaviour {
     /// Public-key behaviour.
     #[serde(default)]
     pub publickey: PublicKeyPolicy,
+    /// A `none` request that is the connection's first USERAUTH_REQUEST never counts, even
+    /// with `count_none`.
+    #[serde(default)]
+    pub none_free_on_first_request: bool,
+    /// Per-user minimum response time for failed (and postponed) requests.
+    #[serde(default)]
+    pub user_delay: Option<UserDelay>,
+    /// A password-change request (`change` flag set) never authenticates and fails without
+    /// `failure_delay` (no verification takes place).
+    #[serde(default)]
+    pub refuse_password_change: bool,
+    /// Reaction to SERVICE_REQUEST and USERAUTH_REQUEST after authentication. `None`:
+    /// USERAUTH_REQUEST is ignored and SERVICE_REQUEST gets `violations.unknown_service`.
+    #[serde(default)]
+    pub after_success: Option<Reaction>,
+    /// A USERAUTH_REQUEST naming a service other than `ssh-connection` proceeds as for an
+    /// invalid user: it can only fail, with the usual delays; when the credential would have
+    /// been accepted, `on_unknown_service` applies after `success_delay`. Off:
+    /// `on_unknown_service` applies as soon as the request arrives.
+    #[serde(default)]
+    pub unknown_service_fails_auth: bool,
 }
 
 fn reaction_ignore() -> Reaction {
@@ -524,6 +734,35 @@ pub enum CloseStep {
     ExitStatus,
     /// CHANNEL_CLOSE.
     Close,
+    /// `eow@openssh.com` request ("no more input will be read"), sent only when the client
+    /// has not sent CHANNEL_EOF and its software matches `eow_client_software`.
+    Eow,
+}
+
+/// One possible order of the messages that end a session channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseOrder {
+    /// Only for sessions with (`true`) or without (`false`) a pty; absent: both.
+    #[serde(default)]
+    pub pty: Option<bool>,
+    /// Only when the client had (`true`) or had not (`false`) sent CHANNEL_EOF when the
+    /// session ended; absent: both.
+    #[serde(default)]
+    pub client_eof: Option<bool>,
+    /// Only when the client's CHANNEL_EOF came at most this long after the session started
+    /// (before it counts too); absent: any time.
+    #[serde(default)]
+    pub client_eof_within_ms: Option<u64>,
+    /// Relative weight among the matching orders.
+    #[serde(default = "weight_one")]
+    pub weight: u32,
+    /// The order.
+    pub sequence: Vec<CloseStep>,
+}
+
+fn weight_one() -> u32 {
+    1
 }
 
 /// Session-channel behaviour.
@@ -545,6 +784,34 @@ pub struct SessionPolicy {
     /// Order of the messages that end a session channel.
     #[serde(default = "default_close_sequence")]
     pub close_sequence: Vec<CloseStep>,
+    /// Order for sessions that have a pty (`None`: `close_sequence`).
+    #[serde(default)]
+    pub close_sequence_pty: Option<Vec<CloseStep>>,
+    /// Alternative orders, for a reference that races the end of the child's output against
+    /// its exit status: one is drawn by weight among those whose conditions match the
+    /// session. None matching (or empty): `close_sequence_pty` / `close_sequence`.
+    #[serde(default)]
+    pub close_orders: Vec<CloseOrder>,
+    /// Client software patterns (`*`, `?`; matched against the identification text after
+    /// `SSH-x.y-`) that receive `CloseStep::Eow`. Empty: every client.
+    #[serde(default)]
+    pub eow_client_software: Vec<String>,
+    /// WINDOW_ADJUST sent when `shell`, `exec` or `subsystem` starts, before its success
+    /// reply. With it, `initial_window_size` may be 0.
+    #[serde(default)]
+    pub window_on_start: Option<u32>,
+    /// SSH_MSG_DEBUG text (always_display false) sent before refusing `x11-req`.
+    #[serde(default)]
+    pub x11_refusal_debug: Option<String>,
+    /// Delay before an accepted `shell`, `exec` or `subsystem` is acknowledged (a forking
+    /// server creating the session process).
+    #[serde(default)]
+    pub start_delay: DelayRange,
+    /// Delay between that acknowledgement and the backend starting (the product executing
+    /// the user's shell). Decides, for instance, whether a client's early EOF arrives before
+    /// a short command ends.
+    #[serde(default)]
+    pub backend_delay: DelayRange,
 }
 
 fn reply_success() -> RequestReply {
@@ -563,6 +830,13 @@ impl Default for SessionPolicy {
             agent_req: RequestReply::Failure,
             env_accept: Vec::new(),
             close_sequence: default_close_sequence(),
+            close_sequence_pty: None,
+            close_orders: Vec::new(),
+            eow_client_software: Vec::new(),
+            window_on_start: None,
+            x11_refusal_debug: None,
+            start_delay: DelayRange::default(),
+            backend_delay: DelayRange::default(),
         }
     }
 }
@@ -577,6 +851,13 @@ pub struct RemoteForwardPolicy {
     /// On success with port 0, the port reported back (random in this range if set).
     #[serde(default)]
     pub assigned_port_range: Option<(u16, u16)>,
+    /// `cancel-tcpip-forward` succeeds only for an address and port granted earlier on the
+    /// connection (else it follows `reply`).
+    #[serde(default)]
+    pub cancel_requires_forward: bool,
+    /// Ports below this are refused (non-root users cannot bind them); 0: none.
+    #[serde(default)]
+    pub refuse_ports_below: u16,
 }
 
 /// Connection-protocol behaviour.
@@ -614,6 +895,127 @@ pub struct ConnectionBehaviour {
     /// Global requests answered with success (all others fail when a reply is wanted).
     #[serde(default)]
     pub global_requests_success: Vec<String>,
+    /// Reaction to a session CHANNEL_OPEN after `no-more-sessions@openssh.com`. `None`: the
+    /// `too_many_channels` refusal.
+    #[serde(default)]
+    pub session_after_no_more_sessions: Option<Reaction>,
+    /// Host-key announcement sent after authentication (`hostkeys-00@openssh.com`).
+    #[serde(default)]
+    pub hostkeys_announcement: Option<HostKeysAnnouncement>,
+}
+
+/// Global request listing the server's host keys, sent after USERAUTH_SUCCESS (OpenSSH
+/// `UpdateHostKeys` support).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostKeysAnnouncement {
+    /// Request name, e.g. `hostkeys-00@openssh.com`.
+    pub request: String,
+    /// Key types announced, in this order (`ssh-rsa`, `ecdsa-sha2-nistp256`, `ssh-ed25519`…);
+    /// types without key material are skipped.
+    pub key_types: Vec<String>,
+    /// Delay after USERAUTH_SUCCESS.
+    #[serde(default)]
+    pub delay: DelayRange,
+    /// Request name of the client's proof request (`hostkeys-prove-00@openssh.com`),
+    /// answered with one signature per requested key. `None`: treated as any other request.
+    #[serde(default)]
+    pub prove_request: Option<String>,
+    /// Signature algorithm for an RSA proof when the negotiated host-key algorithm is not
+    /// an RSA one: the first of these the client's first KEXINIT offered…
+    #[serde(default = "default_rsa_proof_preference")]
+    pub rsa_proof_preference: Vec<String>,
+    /// …else this one.
+    #[serde(default = "default_rsa_proof_fallback")]
+    pub rsa_proof_fallback: String,
+}
+
+fn default_rsa_proof_preference() -> Vec<String> {
+    vec!["rsa-sha2-512".to_owned(), "rsa-sha2-256".to_owned()]
+}
+
+fn default_rsa_proof_fallback() -> String {
+    "ssh-rsa".to_owned()
+}
+
+/// Transport-layer extras.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportBehaviour {
+    /// `ping@openssh.com` handling. `None`: the PING number is an unknown message.
+    #[serde(default)]
+    pub ping: Option<PingPolicy>,
+    /// What happens to the packet a client sends after a KEXINIT with
+    /// `first_kex_packet_follows` set.
+    #[serde(default)]
+    pub client_guess: ClientGuess,
+    /// A guessed key-exchange packet the server sends right after its KEXINIT when the
+    /// proposal has `first_kex_packet_follows` set. `None`: nothing follows.
+    #[serde(default)]
+    pub server_guess: Option<ServerGuess>,
+}
+
+/// Treatment of a client's guessed key-exchange packet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientGuess {
+    /// RFC 4253 §7: a wrong guess (first key-exchange or host-key choice differs from the
+    /// negotiated one) is ignored, whatever its message number; a right guess is used.
+    #[default]
+    Rfc,
+    /// The packet after a flagged KEXINIT is always ignored, right guess or not.
+    AlwaysIgnore,
+    /// The flag is not honoured: the packet is processed as if no guess had been announced.
+    NeverIgnore,
+}
+
+/// The server's guessed key-exchange packet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerGuess {
+    /// The packet payload (message number first), hex.
+    pub payload_hex: String,
+    /// Also after re-key KEXINITs (else only the first).
+    #[serde(default)]
+    pub on_rekey: bool,
+}
+
+/// Decodes hex (either case, no separators).
+pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    let b = text.as_bytes();
+    if !b.len().is_multiple_of(2) {
+        return None;
+    }
+    let digit = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    b.chunks(2)
+        .map(|pair| match pair {
+            [h, l] => Some(digit(*h)? << 4 | digit(*l)?),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `ping@openssh.com` (OpenSSH PROTOCOL §1.9): PING carries a string echoed in PONG.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PingPolicy {
+    /// Message number of PING.
+    pub request: u8,
+    /// Message number of PONG (a PONG from the client is ignored).
+    pub reply: u8,
+    /// Answer before authentication (else ignore).
+    #[serde(default)]
+    pub before_auth: bool,
+    /// Answer while a key exchange is in progress (else ignore).
+    #[serde(default)]
+    pub during_kex: bool,
 }
 
 fn default_window() -> u32 {
@@ -653,6 +1055,8 @@ impl Default for ConnectionBehaviour {
             unknown_channel_type: unknown_channel_refusal(),
             too_many_channels: resource_refusal(),
             global_requests_success: Vec::new(),
+            session_after_no_more_sessions: None,
+            hostkeys_announcement: None,
         }
     }
 }
@@ -802,15 +1206,53 @@ pub struct ViolationPolicy {
     /// Data beyond the advertised window or maximum packet size.
     #[serde(default)]
     pub window_exceeded: Reaction,
-    /// Reference to a channel that does not exist.
+    /// Reference to a channel that does not exist (see also `unknown_channel_by_message`).
     #[serde(default)]
     pub unknown_channel: Reaction,
+    /// Per message number, the reaction to a reference to a channel that does not exist
+    /// (placeholder `{channel_id}`); numbers not listed use `unknown_channel`.
+    #[serde(default)]
+    pub unknown_channel_by_message: std::collections::BTreeMap<u8, Reaction>,
     /// Decompression failure or bomb.
     #[serde(default)]
     pub compression_error: Reaction,
     /// A hard resource limit was hit (`limits`).
     #[serde(default)]
     pub resource_limit: Reaction,
+    /// A message number outside the transport range (1–49) before the first key exchange
+    /// has completed. `None`: `unexpected_message` or `unknown_message` as for any message.
+    #[serde(default)]
+    pub non_transport_before_kex: Option<Reaction>,
+    /// Strict KEX: the client's KEXINIT was not its first packet. `None`: `strict_kex`.
+    #[serde(default)]
+    pub strict_kex_not_first: Option<Reaction>,
+    /// During a strict initial key exchange, out-of-sequence key-exchange messages (a second
+    /// KEXINIT, an early NEWKEYS, another method's message) get `strict_kex` instead of
+    /// `kex_unexpected_message`.
+    #[serde(default)]
+    pub strict_kex_covers_sequence: bool,
+    /// After a MAC error, keep reading and discarding what the client sends before applying
+    /// `mac_error` (a server that hides where the corruption was found). `None`: at once.
+    #[serde(default)]
+    pub read_on_mac_error: Option<ReadOn>,
+    /// The same after a bad packet length (`bad_packet_length`).
+    #[serde(default)]
+    pub read_on_bad_length: Option<ReadOn>,
+}
+
+/// Reading on after a framing error, before the reaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOn {
+    /// Bytes to have read, counted from the start of the offending packet.
+    pub bytes: u64,
+    /// React anyway after this long.
+    #[serde(default = "default_read_on_ms")]
+    pub max_ms: u64,
+}
+
+fn default_read_on_ms() -> u64 {
+    60_000
 }
 
 fn reaction_unimplemented() -> Reaction {
@@ -837,8 +1279,381 @@ impl Default for ViolationPolicy {
             unknown_service: Reaction::Close,
             window_exceeded: Reaction::Close,
             unknown_channel: Reaction::Close,
+            unknown_channel_by_message: std::collections::BTreeMap::new(),
             compression_error: Reaction::Close,
             resource_limit: Reaction::Close,
+            non_transport_before_kex: None,
+            strict_kex_not_first: None,
+            strict_kex_covers_sequence: false,
+            read_on_mac_error: None,
+            read_on_bad_length: None,
+        }
+    }
+}
+
+/// SFTP requests extended with `SSH_FXP_EXTENDED` that the engine can answer. Others may be
+/// advertised only with `allow_unimplemented_extensions` (they are then answered as
+/// unsupported).
+pub const SFTP_EXTENSIONS_IMPLEMENTED: &[&str] = &[
+    "posix-rename@openssh.com",
+    "statvfs@openssh.com",
+    "fstatvfs@openssh.com",
+    "hardlink@openssh.com",
+    "fsync@openssh.com",
+    "lsetstat@openssh.com",
+    "limits@openssh.com",
+    "expand-path@openssh.com",
+    "home-directory",
+    "copy-data",
+];
+
+/// SFTP (protocol version 3 wire format) served by the engine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SftpPersona {
+    /// Subsystem names the engine serves itself.
+    #[serde(default = "default_sftp_subsystems")]
+    pub subsystems: Vec<String>,
+    /// Version announced in SSH_FXP_VERSION (1 to 3; the wire format is version 3's).
+    #[serde(default = "default_sftp_version")]
+    pub version: u32,
+    /// Announce the client's version when it is lower than `version` (else always
+    /// `version`).
+    #[serde(default)]
+    pub answer_lower_client_version: bool,
+    /// Extension pairs of SSH_FXP_VERSION, in order (`value` is the data string). Requests
+    /// for extensions not listed here are unsupported.
+    #[serde(default)]
+    pub extensions: Vec<Extension>,
+    /// Allow `extensions` to name requests the engine cannot answer.
+    #[serde(default)]
+    pub allow_unimplemented_extensions: bool,
+    /// Message text of SSH_FXP_STATUS by status code (absent: empty).
+    #[serde(default)]
+    pub status_messages: BTreeMap<u32, String>,
+    /// Language tag of SSH_FXP_STATUS.
+    #[serde(default)]
+    pub status_language: String,
+    /// Status code per file-system failure (absent: `not_found` 2, `permission_denied` 3,
+    /// `unsupported` 8, every other kind 4).
+    #[serde(default)]
+    pub error_status: BTreeMap<FsError, u32>,
+    /// Status code of a request that cannot be parsed (`close_on_malformed` off).
+    #[serde(default = "default_bad_message")]
+    pub malformed_status: u32,
+    /// A request that cannot be parsed ends the subsystem instead of being answered.
+    #[serde(default)]
+    pub close_on_malformed: bool,
+    /// Long-listing lines of SSH_FXP_NAME replies to READDIR.
+    #[serde(default)]
+    pub longname: LongnameFormat,
+    /// Handle strings.
+    #[serde(default)]
+    pub handles: HandleFormat,
+    /// Entries per READDIR reply.
+    #[serde(default = "default_readdir_batch")]
+    pub readdir_batch: u32,
+    /// READDIR lists `.` and `..` first.
+    #[serde(default)]
+    pub readdir_dot_entries: bool,
+    /// REALPATH of a path that does not exist fails (else the normalised path is returned).
+    #[serde(default)]
+    pub realpath_must_exist: bool,
+    /// Long name of REALPATH and READLINK replies; placeholder `{path}`.
+    #[serde(default)]
+    pub realpath_longname: String,
+    /// REALPATH replies carry the target's attributes (else an empty attribute set).
+    #[serde(default)]
+    pub realpath_attributes: bool,
+    /// SSH_FXP_SYMLINK carries the target first and the link second (else link, target).
+    #[serde(default)]
+    pub symlink_target_first: bool,
+    /// Mode reported for a file being uploaded before it exists in the file system.
+    #[serde(default = "default_created_mode")]
+    pub created_mode: u32,
+    /// `exit-status` when the client ends the subsystem (`None`: no exit status).
+    #[serde(default)]
+    pub exit_status: Option<u32>,
+    /// Values of the `limits@openssh.com` reply (`None`: from `limits`).
+    #[serde(default)]
+    pub limits_reply: Option<SftpLimitsReply>,
+    /// Bounds.
+    #[serde(default)]
+    pub limits: SftpLimits,
+}
+
+fn default_sftp_subsystems() -> Vec<String> {
+    vec!["sftp".to_owned()]
+}
+fn default_sftp_version() -> u32 {
+    3
+}
+fn default_bad_message() -> u32 {
+    5
+}
+fn default_readdir_batch() -> u32 {
+    100
+}
+fn default_created_mode() -> u32 {
+    0o100_644
+}
+
+/// The four values of a `limits@openssh.com` reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SftpLimitsReply {
+    /// Longest packet.
+    pub max_packet_length: u64,
+    /// Longest READ.
+    pub max_read_length: u64,
+    /// Longest WRITE.
+    pub max_write_length: u64,
+    /// Open handles.
+    pub max_open_handles: u64,
+}
+
+/// SFTP bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SftpLimits {
+    /// Longest request packet accepted (longer ends the subsystem).
+    #[serde(default = "default_sftp_packet")]
+    pub max_packet: u32,
+    /// READ lengths are clamped to this.
+    #[serde(default = "default_sftp_read")]
+    pub max_read: u32,
+    /// Open handles at once (more: failure status).
+    #[serde(default = "default_sftp_handles")]
+    pub max_handles: u32,
+    /// Bytes of one upload captured.
+    #[serde(default = "default_upload_capture")]
+    pub max_upload_capture: usize,
+    /// Longest path.
+    #[serde(default = "default_max_path")]
+    pub max_path: usize,
+    /// Directory entries read from the file system for one listing.
+    #[serde(default = "default_dir_entries")]
+    pub max_dir_entries: usize,
+    /// Bound on each file-system call, milliseconds.
+    #[serde(default = "default_fs_timeout")]
+    pub fs_timeout_ms: u64,
+}
+
+fn default_sftp_packet() -> u32 {
+    262_144
+}
+fn default_sftp_read() -> u32 {
+    65_536
+}
+fn default_sftp_handles() -> u32 {
+    256
+}
+fn default_upload_capture() -> usize {
+    16 * 1024 * 1024
+}
+fn default_max_path() -> usize {
+    4096
+}
+fn default_dir_entries() -> usize {
+    10_000
+}
+fn default_fs_timeout() -> u64 {
+    10_000
+}
+
+impl Default for SftpLimits {
+    fn default() -> Self {
+        Self {
+            max_packet: default_sftp_packet(),
+            max_read: default_sftp_read(),
+            max_handles: default_sftp_handles(),
+            max_upload_capture: default_upload_capture(),
+            max_path: default_max_path(),
+            max_dir_entries: default_dir_entries(),
+            fs_timeout_ms: default_fs_timeout(),
+        }
+    }
+}
+
+/// How handle strings look.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandleFormat {
+    /// Encoding of the handle number.
+    #[serde(default)]
+    pub encoding: HandleEncoding,
+    /// Number of the first handle.
+    #[serde(default)]
+    pub first: u32,
+}
+
+/// Encoding of a handle number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandleEncoding {
+    /// Four bytes, big-endian.
+    #[default]
+    U32Be,
+    /// ASCII decimal digits.
+    Decimal,
+}
+
+/// Long-listing line template. Placeholders `{perms} {nlink} {owner} {group} {uid} {gid}
+/// {size} {mtime} {name}`, each optionally aligned in N columns: `{owner:<8}`, `{size:>8}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LongnameFormat {
+    /// The line.
+    #[serde(default = "default_longname")]
+    pub template: String,
+    /// `{mtime}` format (`%Y %y %m %d %e %H %M %S %b`) for times within `recent_seconds` of
+    /// now.
+    #[serde(default = "default_old_time")]
+    pub recent_time: String,
+    /// `{mtime}` format otherwise.
+    #[serde(default = "default_old_time")]
+    pub old_time: String,
+    /// Window for `recent_time` (0: always `old_time`).
+    #[serde(default)]
+    pub recent_seconds: u64,
+    /// Times in the future use `old_time` even inside the window.
+    #[serde(default)]
+    pub future_is_old: bool,
+    /// Offset of the displayed times from UTC.
+    #[serde(default)]
+    pub utc_offset_minutes: i32,
+}
+
+fn default_longname() -> String {
+    "{perms} {nlink} {owner} {group} {size} {mtime} {name}".to_owned()
+}
+fn default_old_time() -> String {
+    "%Y-%m-%d %H:%M".to_owned()
+}
+
+impl Default for LongnameFormat {
+    fn default() -> Self {
+        Self {
+            template: default_longname(),
+            recent_time: default_old_time(),
+            old_time: default_old_time(),
+            recent_seconds: 0,
+            future_is_old: false,
+            utc_offset_minutes: 0,
+        }
+    }
+}
+
+/// Legacy SCP served by the engine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScpPersona {
+    /// Program names recognised as the first word of an `exec` command (a leading path is
+    /// ignored: `/usr/bin/scp` matches `scp`).
+    #[serde(default = "default_scp_programs")]
+    pub programs: Vec<String>,
+    /// Text of a per-file error, sent as an SCP warning (`\x01`, newline appended).
+    /// Placeholders `{program} {path} {reason}`.
+    #[serde(default = "default_scp_error")]
+    pub error_template: String,
+    /// `{reason}` per failure kind (absent: neutral English).
+    #[serde(default)]
+    pub reasons: BTreeMap<FsError, String>,
+    /// Text of a fatal protocol error (`\x02`); placeholders `{program} {detail}`.
+    #[serde(default = "default_scp_protocol_error")]
+    pub protocol_error: String,
+    /// Source mode, a directory named without `-r`: `{reason}` (absent: `is_a_directory`).
+    #[serde(default)]
+    pub not_regular_file: Option<String>,
+    /// Sink mode, a directory received without `-r`: `{reason}` (absent:
+    /// `is_a_directory`).
+    #[serde(default)]
+    pub directory_without_recursive: Option<String>,
+    /// Standard-error text for a command whose options cannot be served (newline appended
+    /// when not empty).
+    #[serde(default)]
+    pub usage: String,
+    /// Exit status after a transfer without errors.
+    #[serde(default)]
+    pub exit_success: u32,
+    /// Exit status after errors.
+    #[serde(default = "default_scp_failure")]
+    pub exit_failure: u32,
+    /// Bounds.
+    #[serde(default)]
+    pub limits: ScpLimits,
+}
+
+fn default_scp_programs() -> Vec<String> {
+    vec!["scp".to_owned()]
+}
+fn default_scp_error() -> String {
+    "{program}: {path}: {reason}".to_owned()
+}
+fn default_scp_protocol_error() -> String {
+    "{program}: protocol error: {detail}".to_owned()
+}
+fn default_scp_failure() -> u32 {
+    1
+}
+
+/// SCP bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScpLimits {
+    /// Longest control line.
+    #[serde(default = "default_scp_line")]
+    pub max_line: usize,
+    /// Bytes of one upload captured (the rest is read and dropped).
+    #[serde(default = "default_upload_capture")]
+    pub max_file_capture: usize,
+    /// Largest size a `C` line may announce (larger: protocol error).
+    #[serde(default = "default_scp_file_size")]
+    pub max_file_size: u64,
+    /// Files per command, either direction.
+    #[serde(default = "default_scp_files")]
+    pub max_files: u32,
+    /// Directory depth.
+    #[serde(default = "default_scp_depth")]
+    pub max_depth: u32,
+    /// Bytes per read from the file system when sending.
+    #[serde(default = "default_scp_chunk")]
+    pub read_chunk: u32,
+    /// Longest path.
+    #[serde(default = "default_max_path")]
+    pub max_path: usize,
+    /// Bound on each file-system call and on each wait for the client, milliseconds.
+    #[serde(default = "default_fs_timeout")]
+    pub timeout_ms: u64,
+}
+
+fn default_scp_line() -> usize {
+    4096
+}
+fn default_scp_file_size() -> u64 {
+    1 << 32
+}
+fn default_scp_files() -> u32 {
+    1024
+}
+fn default_scp_depth() -> u32 {
+    32
+}
+fn default_scp_chunk() -> u32 {
+    16_384
+}
+
+impl Default for ScpLimits {
+    fn default() -> Self {
+        Self {
+            max_line: default_scp_line(),
+            max_file_capture: default_upload_capture(),
+            max_file_size: default_scp_file_size(),
+            max_files: default_scp_files(),
+            max_depth: default_scp_depth(),
+            read_chunk: default_scp_chunk(),
+            max_path: default_max_path(),
+            timeout_ms: default_fs_timeout(),
         }
     }
 }
@@ -877,6 +1692,13 @@ pub struct Limits {
     /// Time a write to the client may stall before the connection is dropped.
     #[serde(default = "default_write_stall")]
     pub write_stall_ms: u64,
+    /// Time the handler's forwarding policy may take to decide (then the persona decides).
+    #[serde(default = "default_forward_decision")]
+    pub forward_decision_ms: u64,
+}
+
+fn default_forward_decision() -> u64 {
+    10_000
 }
 
 fn default_ident_len() -> usize {
@@ -920,6 +1742,7 @@ impl Default for Limits {
             max_forward_capture: default_capture(),
             max_pending_output: default_pending(),
             write_stall_ms: default_write_stall(),
+            forward_decision_ms: default_forward_decision(),
         }
     }
 }
@@ -1019,10 +1842,29 @@ impl SshPersona {
             );
         }
         let c = &self.connection;
-        if c.max_packet_size < 512 || c.initial_window_size == 0 {
+        let opens_later = c.session.window_on_start.is_some_and(|w| w > 0);
+        if c.max_packet_size < 512 || (c.initial_window_size == 0 && !opens_later) {
             issue(
                 "connection",
-                "max_packet_size must be >= 512 and initial_window_size > 0".to_owned(),
+                "max_packet_size must be >= 512 and initial_window_size > 0 (or \
+                 session.window_on_start set)"
+                    .to_owned(),
+            );
+        }
+        if let Some(g) = &self.transport.server_guess
+            && decode_hex(&g.payload_hex).is_none_or(|b| b.is_empty() || b.len() > 32_768)
+        {
+            issue(
+                "transport.server_guess.payload_hex",
+                "must be 1 to 32768 bytes of hex".to_owned(),
+            );
+        }
+        if let Some(p) = &self.transport.ping
+            && (p.request < 50 || p.reply < 50 || p.request == p.reply)
+        {
+            issue(
+                "transport.ping",
+                "request and reply must be distinct message numbers >= 50".to_owned(),
             );
         }
         for (i, g) in self.gex.groups.iter().enumerate() {
@@ -1048,6 +1890,53 @@ impl SshPersona {
             && ka.interval_ms == 0
         {
             issue("keepalive.interval_ms", "must be positive".to_owned());
+        }
+        if let Some(s) = &self.sftp {
+            if s.subsystems.is_empty() {
+                issue("sftp.subsystems", "at least one name is needed".to_owned());
+            }
+            if !(1..=3).contains(&s.version) {
+                issue("sftp.version", "must be 1, 2 or 3".to_owned());
+            }
+            if s.readdir_batch == 0 || s.limits.max_read == 0 || s.limits.max_handles == 0 {
+                issue(
+                    "sftp",
+                    "readdir_batch, limits.max_read and limits.max_handles must be positive"
+                        .to_owned(),
+                );
+            }
+            if s.limits.max_packet < 1024 || s.limits.max_path < 2 {
+                issue(
+                    "sftp.limits",
+                    "max_packet must be >= 1024 and max_path >= 2".to_owned(),
+                );
+            }
+            for e in &s.extensions {
+                if e.name.is_empty() {
+                    issue("sftp.extensions", "empty extension name".to_owned());
+                } else if !s.allow_unimplemented_extensions
+                    && !SFTP_EXTENSIONS_IMPLEMENTED.contains(&e.name.as_str())
+                {
+                    issue(
+                        "sftp.extensions",
+                        format!(
+                            "{} is advertised but not implemented by this engine",
+                            e.name
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(s) = &self.scp {
+            if s.programs.is_empty() {
+                issue("scp.programs", "at least one name is needed".to_owned());
+            }
+            if s.limits.max_line < 64 || s.limits.read_chunk == 0 || s.limits.max_path < 2 {
+                issue(
+                    "scp.limits",
+                    "max_line must be >= 64, read_chunk positive, max_path >= 2".to_owned(),
+                );
+            }
         }
         if issues.is_empty() {
             Ok(())

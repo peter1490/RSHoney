@@ -97,6 +97,18 @@ asserts the cross-checks named below and fails rather than guess.
 | `replies.*` | S1 and S2 replies of PING, MULTI, RESET, SAVE, BGSAVE, BGREWRITEAOF, REPLICAOF, MONITOR, ROLE, MODULE LIST, LASTSAVE, CLIENT INFO, the monitor feed |
 | `recorded` | S1, S3 and S5 replies of commands the engine does not implement (ACL, CLIENT HELP, CLUSTER, OBJECT ENCODING, SHUTDOWN ABORT, FAILOVER, SWAPDB 0 99, READONLY, READWRITE, REPLCONF, MEMORY USAGE of the seeded keys, ACL LOG, ACL DRYRUN, COMMAND GETKEYS) with the arguments surveyed, and of the EVAL probe scripts, keyed by their SHA-1 |
 | `persistence.rdb_version`, `aux` names | the RDB header the reference streamed in the corpus `psync` probe (`REDIS0017`, `redis-ver`, `redis-bits`, `ctime`) |
+| `persistence.compact`, `compression` | the corpus `psync` payload: quicklist-of-listpack list, set listpack, hash listpack, plain strings, the list's listpack LZF-compressed (type bytes and the `0xC3` marker asserted); thresholds named after the `CONFIG GET` parameters that hold them (`rdbcompression yes` asserted) |
+| `persistence.bgsave` | the time the reference took between FULLRESYNC and the payload in the five `psync` repetitions (its fork and save); S2 `m-bgsave`/`m-bgrewriteaof` and `clients/ref.txt` (BGREWRITEAOF right after BGSAVE answers "scheduled") |
+| `replication.replid`, `new_replid` | INFO `master_replid` before the first PSYNC; the five repetitions all got one other ID (asserted), drawn when the first replica attached |
+| `replication.fullresync`, `fullresync_delay`, `payload_delay`, `ping` | the five `psync` repetitions: `+FULLRESYNC <id> <offset>`, offsets 0, 14, 28, 42, 56 (one 14-byte `ping` each, asserted), `$<len>` disk-based payload, then `*1 ping`; delays are the observed ranges (event timestamps) |
+| `replication.aux` | the payload's auxiliary fields in order (`used-mem` mapped to `{dyn.used_memory}`, `repl-id`/`repl-offset` asserted equal to the FULLRESYNC values) |
+| `replication.diskless` | `clients/ref.txt` `redis-cli --rdb` (REPLCONF capa eof, then "until EOF marker"); the delay is the captured `repl-diskless-sync-delay 5` |
+| `replication.replconf` | the S5 `REPLCONF` replies (listening-port, capa, rdb-only) |
+| `acl.users`, `list_line`, `getuser_fields` | S1/S5 `ACL LIST` and `ACL GETUSER default` (field order asserted) |
+| `acl.delete_closes` | S2 `m-auth-after-setuser` (`ACL DELUSER ops` while logged in as ops: `:1`, then closed) |
+| `acl.log` | `clients/ref.txt` `ACL LOG` (field names and order, reason `auth`, context `toplevel`, object `AUTH`); `max_log` from `acllog-max-len` |
+| `config[maxmemory].kind`, `maxmemory` | S2 `m-config-set-memory` (`abc` refused with the memory-value error); S4 `s4-oom` (`maxmemory 1` then SET refused with `errors.oom`) |
+| INFO `rdb_saves`, `rdb_changes_since_last_save`, `rdb_last_save_time`, `rdb_bgsave_in_progress`, `aof_rewrite_scheduled`, `total_forks`, `sync_full`, `master_replid`, `master_repl_offset`; ROLE offset | placeholders over the scope's state; their values in the five corpus repetitions move exactly as a disk-based full sync moves them (+1 save, fork and full sync, changes reset, save time, new ID, offset +14 per ping); `dynamics.base_changes_since_save` is the repetition-0 value |
 | `seed.yaml` | S1 `TYPE`, `GET`, `HGETALL`, `LRANGE`, `SMEMBERS` probes, in KEYS order |
 | `responses.yaml` | S1 (`session`), S2 (`mutating`), S4 and S5 (`survey`) replies to `probes.yaml` |
 
@@ -116,11 +128,20 @@ asserts the cross-checks named below and fails rather than guess.
 - **`keyspace_layout.max_load` 1**: S4 adds three keys to the six seeded ones; the SCAN cursor
   after the ninth key (4 from cursor 0) is what both an 8-bucket table and one rehashing to 16
   buckets return, so the growth threshold was not observed.
-- **Counters that moved only because of the corpus `psync` probe** (`rdb_saves`, `sync_full`,
-  `total_forks`, `latest_fork_usec`, `rdb_last_cow_size`, `master_repl_offset`,
-  `repl_backlog_*`, `total_net_repl_output_bytes`, `rdb_changes_since_last_save`,
-  `rdb_last_bgsave_time_sec`, `mem_replication_backlog`): kept at their value before the first
-  PSYNC (equal to S1's, asserted), since the engine never forks, saves or streams.
+- **Counters that moved only because of the corpus `psync` probe and that the engine does not
+  keep** (`latest_fork_usec`, `rdb_last_cow_size`, `repl_backlog_*`,
+  `total_net_repl_output_bytes`, `rdb_last_bgsave_time_sec`, `mem_replication_backlog`): kept
+  at their value before the first PSYNC (equal to S1's, asserted).
+- **Inferred, not observed**: the RESP types of `ACL LOG` fields (the transcript is redis-cli
+  text: `count`, `entry-id` and the timestamps as integers, `age-seconds` as a bulk string);
+  the diskless mark (`{rand_hex:40}`, 40 characters like the IDs); the ping period
+  (`repl-ping-replica-period 10`, the 2.5 s capture saw only the first ping); a created user's
+  rules before SETUSER's (none: `ACL LIST`/`GETUSER` of a created user were not captured);
+  memory units of `maxmemory` (none accepted: only `abc`, `1` and `0` were captured).
+- **Not in this persona** (the engine supports them, nothing captured them): `REPLCONF ACK`
+  (answered like any other unlisted option), write propagation on the stream
+  (`replication.propagate`), keepalive bytes before a payload, `BGSAVE` during a save,
+  `ACL SETUSER` rule errors, `ACL DELUSER default`.
 - **`expire_cycle_cpu_milliseconds`**: rises by about 0.02 ms per second on the reference; a
   dynamic value cannot express a fraction per second, so it stays at the repetition-0 value.
 - **`reply_buffer_shrinks`**: modelled as one per connection (77 shrinks over 91 connections

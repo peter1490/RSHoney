@@ -1,7 +1,7 @@
 //! Hosts, administration relations, published names, certificates and flows.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::calendar::{DAY, Date, HOUR, MINUTE};
 use crate::catalog::{CertPractice, PracticeIssuer, ProductDescriptor, ProductKind};
@@ -12,9 +12,10 @@ use crate::model::{
     SubnetId, World, Zone,
 };
 use crate::naming::NameValues;
-use crate::net::Mac;
+use crate::net::{Ipv6Net, Mac, eui64};
 use crate::packs::AdminTeam;
 use crate::rng::Rng;
+use crate::spec::InterfaceIdScheme;
 use crate::text::Slots;
 
 use super::{Ctx, secs, ts};
@@ -43,6 +44,14 @@ pub(crate) struct Allocator {
 }
 
 impl Allocator {
+    /// An allocator that never hands out the addresses already in use.
+    pub(crate) fn with_used(used: impl IntoIterator<Item = Ipv4Addr>) -> Self {
+        Self {
+            next: BTreeMap::new(),
+            used: used.into_iter().collect(),
+        }
+    }
+
     pub(crate) fn alloc(
         &mut self,
         w: &World,
@@ -82,7 +91,7 @@ impl Allocator {
     }
 }
 
-fn subnet_of(w: &World, site: usize, zone: Zone) -> Option<SubnetId> {
+pub(crate) fn subnet_of(w: &World, site: usize, zone: Zone) -> Option<SubnetId> {
     let site_id = &w.sites.get(site)?.id;
     w.address_plan
         .subnets
@@ -99,7 +108,7 @@ fn public_subnet(w: &World) -> Option<SubnetId> {
         .map(|s| s.id.clone())
 }
 
-fn software(
+pub(crate) fn software(
     p: &ProductDescriptor,
     release: &crate::catalog::Release,
     installed: i64,
@@ -433,6 +442,7 @@ pub(super) fn hosts(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
                 ip: wan,
                 interface: iface_name(0),
                 mac: next_mac(&mut hrng),
+                ip6: None,
             });
             let site_id = &site.id;
             for (k, s) in w
@@ -448,6 +458,7 @@ pub(super) fn hosts(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
                     ip: s.gateway,
                     interface: iface_name(k + 1),
                     mac: next_mac(&mut hrng),
+                    ip6: None,
                 });
             }
         } else {
@@ -460,6 +471,7 @@ pub(super) fn hosts(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
                 ip,
                 interface: iface_name(0),
                 mac: next_mac(&mut hrng),
+                ip6: None,
             });
             if planned.exposed || planned.role == HostRole::VpnGateway {
                 let pub_net = public_subnet(w)
@@ -507,6 +519,7 @@ pub(super) fn hosts(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
             applications,
             addresses,
             public_ip,
+            public_ip6: None,
             public_names: Vec::new(),
             installed: ts(installed),
             last_boot: ts(last_boot),
@@ -613,6 +626,165 @@ pub(super) fn hosts(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
     wm.hosts = hosts;
     wm.domains.subdomains = subdomains;
     wm.admin_relations = relations;
+    Ok(())
+}
+
+/// Hexadecimal digits that read as the decimal value (`25` gives `0x25`): how administrators
+/// number static IPv6 addresses after the IPv4 ones.
+fn decimal_looking(v: u8) -> u64 {
+    let mut out = 0u64;
+    for d in v.to_string().bytes() {
+        out = (out << 4) | u64::from(d.saturating_sub(b'0'));
+    }
+    out
+}
+
+/// The interface identifier of `ip` in a subnet of length `prefix` under the `V4Suffix`
+/// scheme: one 16-bit group per octet of the IPv4 host part (at most the last two).
+fn v4_suffix(ip: Ipv4Addr, prefix: u8) -> u64 {
+    let o = ip.octets();
+    let last = decimal_looking(o[3]);
+    if prefix < 24 {
+        (decimal_looking(o[2]) << 16) | last
+    } else {
+        last
+    }
+}
+
+/// An unused IPv6 address in `net` for an interface with IPv4 address `ip` (in a subnet of
+/// length `p4`) and MAC `mac`, under `scheme`; random identifiers on collision.
+pub(crate) fn pick_ip6(
+    net: Ipv6Net,
+    scheme: InterfaceIdScheme,
+    ip: Ipv4Addr,
+    p4: u8,
+    mac: Option<Mac>,
+    rng: &mut Rng,
+    used: &mut BTreeSet<Ipv6Addr>,
+) -> Option<Ipv6Addr> {
+    let mut iid = match (scheme, mac) {
+        (InterfaceIdScheme::V4Suffix, _) => v4_suffix(ip, p4),
+        (InterfaceIdScheme::Eui64, Some(m)) => eui64(m),
+        _ => rng.next_u64(),
+    };
+    for _ in 0..64 {
+        if (iid > 1 || (iid == 1 && scheme == InterfaceIdScheme::V4Suffix))
+            && let Some(a) = net.nth(u128::from(iid))
+            && used.insert(a)
+        {
+            return Some(a);
+        }
+        iid = rng.next_u64() | 0x0200_0000_0000_0000;
+    }
+    None
+}
+
+/// Dual-stack addressing: a /64 per subnet carved from the private and public prefixes, and an
+/// IPv6 address on every interface and public address. Drawn after the IPv4 plan from a stream
+/// of its own, so that turning IPv6 on changes nothing else in the world.
+pub(super) fn ipv6(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
+    let Some(v6) = ctx.spec.ipv6.clone() else {
+        return Ok(());
+    };
+    let mut rng = ctx.stream("ipv6");
+    let prefix = match v6.prefix {
+        Some(p) => p,
+        None => {
+            // RFC 4193: fd00::/8 followed by a 40-bit random global identifier.
+            let global = u128::from(rng.next_u64() & 0xff_ffff_ffff);
+            Ipv6Net::new(Ipv6Addr::from((0xfd_u128 << 120) | (global << 80)), 48)
+                .ok_or_else(|| WorldError::Generation("unique-local prefix".into()))?
+        }
+    };
+    let public = match v6.public_prefix {
+        Some(p) => p,
+        None => {
+            // A /48 of the documentation prefix (RFC 3849): never routed.
+            let site = u128::from(rng.range_u32(1, 0xffff));
+            Ipv6Net::new(Ipv6Addr::from((0x2001_0db8_u128 << 96) | (site << 80)), 48)
+                .ok_or_else(|| WorldError::Generation("documentation prefix".into()))?
+        }
+    };
+    let w = ctx.w()?;
+    // One /64 per subnet: sixteen per site in the private prefix, in plan order.
+    let mut per_site: BTreeMap<String, u64> = BTreeMap::new();
+    let mut public_index = 0u64;
+    let mut nets: Vec<Option<Ipv6Net>> = Vec::with_capacity(w.address_plan.subnets.len());
+    for s in &w.address_plan.subnets {
+        let net = if s.zone == Zone::Public {
+            let n = public.subnet(64, public_index);
+            public_index += 1;
+            n
+        } else {
+            let site_index = w.sites.iter().position(|x| x.id == s.site).unwrap_or(0) as u64;
+            let k = per_site.entry(s.site.to_string()).or_insert(0);
+            let n = if *k < 16 {
+                site_index
+                    .checked_mul(16)
+                    .and_then(|b| b.checked_add(*k))
+                    .and_then(|i| prefix.subnet(64, i))
+            } else {
+                None
+            };
+            *k += 1;
+            n
+        };
+        nets.push(net);
+    }
+    let net_of = |id: &SubnetId| -> Option<(Ipv6Net, u8)> {
+        let i = w.address_plan.subnets.iter().position(|s| &s.id == id)?;
+        let net = nets.get(i).copied().flatten()?;
+        let p4 = w.address_plan.subnets.get(i)?.network.prefix();
+        Some((net, p4))
+    };
+    let mut used: BTreeSet<Ipv6Addr> = BTreeSet::new();
+    let mut pick = |net: Ipv6Net,
+                    scheme: InterfaceIdScheme,
+                    ip: Ipv4Addr,
+                    p4: u8,
+                    mac: Option<Mac>,
+                    rng: &mut Rng|
+     -> Option<Ipv6Addr> { pick_ip6(net, scheme, ip, p4, mac, rng, &mut used) };
+    let mut updates: Vec<(usize, Vec<Option<Ipv6Addr>>, Option<Ipv6Addr>)> = Vec::new();
+    for (hi, h) in w.hosts.iter().enumerate() {
+        let scheme = if h.role == HostRole::Workstation {
+            v6.workstations
+        } else {
+            v6.servers
+        };
+        let mut addrs = Vec::with_capacity(h.addresses.len());
+        for a in &h.addresses {
+            addrs.push(
+                net_of(&a.subnet)
+                    .and_then(|(net, p4)| pick(net, scheme, a.ip, p4, Some(a.mac), &mut rng)),
+            );
+        }
+        let public6 = h.public_ip.and_then(|pip| {
+            let i = w
+                .address_plan
+                .subnets
+                .iter()
+                .position(|s| s.zone == Zone::Public && s.network.contains(pip))?;
+            let net = nets.get(i).copied().flatten()?;
+            let p4 = w.address_plan.subnets.get(i)?.network.prefix();
+            pick(net, InterfaceIdScheme::V4Suffix, pip, p4, None, &mut rng)
+        });
+        updates.push((hi, addrs, public6));
+    }
+    let wm = ctx.wm()?;
+    wm.address_plan.prefix6 = Some(prefix);
+    wm.address_plan.public_prefix6 = Some(public);
+    for (s, n) in wm.address_plan.subnets.iter_mut().zip(nets) {
+        s.network6 = n;
+    }
+    for (hi, addrs, public6) in updates {
+        if let Some(h) = wm.hosts.get_mut(hi) {
+            for (a, v) in h.addresses.iter_mut().zip(addrs) {
+                a.ip6 = v;
+            }
+            h.public_ip6 = public6;
+        }
+    }
     Ok(())
 }
 
@@ -937,7 +1109,7 @@ pub(super) fn flows(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
             if let Some(m) = monitoring.filter(|m| m.id != h.id) {
                 push(FlowSource::Host(m.id.clone()), &h.id, "snmp", "udp", 161);
             }
-            if let Some(b) = backup.filter(|b| b.id != h.id) {
+            if let Some(b) = backup.filter(|b| b.id != h.id && !h.role.is_embedded()) {
                 push(FlowSource::Host(b.id.clone()), &h.id, "smb", "tcp", 445);
             }
         }

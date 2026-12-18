@@ -1,5 +1,8 @@
 //! Host limits and trust settings.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 /// Limits and policy of a [`ScriptHost`](crate::ScriptHost). Operator configuration, not
@@ -37,6 +40,64 @@ pub struct HostConfig {
     /// Random bytes drawn per call by [`ScriptHost::fresh_inputs`](crate::ScriptHost::fresh_inputs).
     pub random_bytes_per_call: u32,
     pub signatures: SignaturePolicy,
+    /// Limits of some modules or handlers, keyed `<module>` or `<module>/<handler>`. For a
+    /// call, each field comes from the handler's entry, else the module's, else the fields
+    /// above. A module's entry also bounds its description at load.
+    pub handler_limits: BTreeMap<String, CallLimits>,
+    /// Directory of an on-disk cache of compiled modules (wasmtime's cache), so a restart
+    /// does not compile again. Operator configuration: the directory must be writable only by
+    /// the host's account, since what it holds is executed as native code. `None`: compiled
+    /// modules are kept in memory only.
+    pub cache_dir: Option<PathBuf>,
+    /// Soft limit of the on-disk cache, bytes (older entries are evicted past it).
+    pub cache_max_bytes: u64,
+    /// Instance memory from a pool reserved at start instead of mapped per call: faster
+    /// calls, a fixed bound on concurrent calls. `None`: on-demand allocation.
+    pub pooling: Option<PoolingConfig>,
+}
+
+/// Limits of one module or handler, overriding the host's ([`HostConfig::handler_limits`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CallLimits {
+    pub fuel_per_call: Option<u64>,
+    pub timeout_ms: Option<u64>,
+    pub max_memory_bytes: Option<u64>,
+    pub max_output_bytes: Option<u32>,
+    pub max_delay_ms: Option<u32>,
+}
+
+/// Limits given with a module at [`ScriptHost::upsert_with_limits`](crate::ScriptHost::upsert_with_limits),
+/// for that version of the module. For each field of a call's limits the first set one wins:
+/// the handler's entry here, the module's entry here, then [`HostConfig::handler_limits`]
+/// (handler, then module), then the host's own field.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModuleLimits {
+    /// Limits of every call of the module, and of its description at load.
+    pub module: CallLimits,
+    /// Limits of some of its handlers, by handler name (each must be in its manifest).
+    pub handlers: BTreeMap<String, CallLimits>,
+}
+
+/// The pooling instance allocator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PoolingConfig {
+    /// Instances (one per call in flight, and one per module being described) the pool
+    /// holds. A call beyond it fails with `ScriptError::Instantiation`.
+    pub max_instances: u32,
+    /// Instance slots kept warm (memory left mapped) after use.
+    pub max_unused_warm_slots: u32,
+}
+
+impl Default for PoolingConfig {
+    fn default() -> Self {
+        Self {
+            max_instances: 64,
+            max_unused_warm_slots: 16,
+        }
+    }
 }
 
 impl Default for HostConfig {
@@ -57,6 +118,10 @@ impl Default for HostConfig {
             max_cached_modules: 64,
             random_bytes_per_call: 64,
             signatures: SignaturePolicy::default(),
+            handler_limits: BTreeMap::new(),
+            cache_dir: None,
+            cache_max_bytes: 512 * 1024 * 1024,
+            pooling: None,
         }
     }
 }
@@ -69,4 +134,8 @@ pub struct SignaturePolicy {
     pub required: bool,
     /// Trusted ed25519 public keys, 64 hexadecimal digits each.
     pub trusted_keys: Vec<String>,
+    /// Accept only signatures that bind the module id too
+    /// ([`signing_message_for`](crate::signing_message_for)). Otherwise signatures over the
+    /// module bytes alone ([`signing_message`](crate::signing_message)) are accepted as well.
+    pub bind_module_id: bool,
 }

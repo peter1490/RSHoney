@@ -115,11 +115,16 @@ impl RedisInstance {
         let desc: RedisDescriptor = load_descriptor(ctx, DESCRIPTOR_KIND, profile)?;
         desc.validate()
             .map_err(|e| format!("{DESCRIPTOR_KIND}/{profile}: {e}"))?;
-        let facts = resolve_facts(ctx, KEPT_KIND, &desc.facts)?;
+        let mut facts = resolve_facts(ctx, KEPT_KIND, &desc.facts)?;
+        let run_id = deployment_run_id(ctx, &mut facts)?;
         let what = format!("{PERSONA_KIND}/{}", desc.persona);
         let text = load_text(ctx, PERSONA_KIND, &desc.persona)?;
         let text = persona_with_facts(&what, &text, &facts)?;
-        let persona = RedisPersona::from_yaml(&text).map_err(|e| format!("{what}: {e}"))?;
+        let mut persona = RedisPersona::from_yaml(&text).map_err(|e| format!("{what}: {e}"))?;
+        // What belongs to this server, not to the product: its run id (one per decoy, kept
+        // across restarts; a captured persona carries the reference's) and its port.
+        persona.server.run_id = run_id;
+        persona.server.port = ctx.surface.port;
 
         let limits = StoreLimits {
             max_principals: desc.keyspace.max_actors,
@@ -217,6 +222,7 @@ impl RedisInstance {
             bridge,
             sink,
             key: ticket.key.clone(),
+            scope: ticket.scope.clone(),
             cancel: ctx.cancel.clone(),
         });
         let result = rsh_proto_redis::serve_connection(
@@ -249,6 +255,31 @@ impl RedisInstance {
     }
 }
 
+/// Name of the run-id fact.
+pub const RUN_ID_FACT: &str = "run_id";
+
+/// The decoy's run id: the descriptor's `run_id` fact when it names one, else 20 random
+/// bytes in hex generated once per decoy and kept across restarts (the same storage as a
+/// `run_id: { kept: { octets: 20 } }` fact), so the run id is the decoy's whatever the
+/// persona says. Added to `facts` for `${fact:run_id}` placeholders.
+fn deployment_run_id(
+    ctx: &DecoyContext<'_>,
+    facts: &mut std::collections::BTreeMap<String, String>,
+) -> Result<String, String> {
+    if let Some(v) = facts.get(RUN_ID_FACT) {
+        return Ok(v.clone());
+    }
+    let implicit = std::collections::BTreeMap::from([(
+        RUN_ID_FACT.to_owned(),
+        crate::shared::facts::FactSource::Kept { octets: 20 },
+    )]);
+    let v = resolve_facts(ctx, KEPT_KIND, &implicit)?
+        .remove(RUN_ID_FACT)
+        .ok_or_else(|| "run id: no value".to_owned())?;
+    facts.insert(RUN_ID_FACT.to_owned(), v.clone());
+    Ok(v)
+}
+
 /// The close reason of a summary (`client_closed`, `quit`, `idle_timeout`…); a server
 /// shutdown the node asked for is `cancelled`.
 fn close_reason(summary: &RedisSummary, cancelled: bool) -> String {
@@ -265,6 +296,8 @@ struct SessionHandler {
     bridge: Bridge,
     sink: SessionSink,
     key: String,
+    /// Scope of the actor's server-wide state (stable across its sessions).
+    scope: String,
     cancel: tokio_util::sync::CancellationToken,
 }
 
@@ -293,6 +326,17 @@ impl RedisHandler for SessionHandler {
     fn shutdown_signal(&self) -> BoxFuture<'_, ()> {
         let t = self.cancel.clone();
         Box::pin(async move { t.cancelled_owned().await })
+    }
+
+    fn shared_state(&self) -> &dyn rsh_proto_redis::state::SharedState {
+        // The engine store's state, bounded by `keyspace.max_actors` scopes; the actor's scope
+        // is loaded from and saved to the node's state store with its keyspace.
+        self.instance.keyspaces.store().shared_state()
+    }
+
+    fn state_scope(&self, _conn: &ConnInfo, _principal: Option<&str>) -> String {
+        // One server-wide state per actor, kept across its connections.
+        self.scope.clone()
     }
 }
 

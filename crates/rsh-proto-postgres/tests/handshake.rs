@@ -192,6 +192,58 @@ async fn gssenc_request_refused() {
     finish(h).await;
 }
 
+fn gss_accepting() -> rsh_proto_postgres::PgPersona {
+    let mut p = alpha();
+    p.tls.gssenc = rsh_proto_postgres::GssEncConfig {
+        answer: rsh_proto_postgres::GssEncAnswer::Accept,
+        max_token_bytes: 64,
+    };
+    p
+}
+
+#[tokio::test]
+async fn gssenc_answer_comes_from_the_persona() {
+    let mut h = start(Opts::new(gss_accepting()));
+    send(&mut h.client, &[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x30]).await;
+    let mut one = [0u8; 1];
+    tokio::io::AsyncReadExt::read_exact(&mut h.client, &mut one)
+        .await
+        .unwrap();
+    assert_eq!(&one, b"G");
+    // A token frame: read, then the connection closes (no GSSAPI acceptor).
+    let mut token = 8u32.to_be_bytes().to_vec();
+    token.extend_from_slice(&[0x60; 8]);
+    send(&mut h.client, &token).await;
+    assert!(until_close(&mut h.client).await.is_empty());
+    let (s, ev) = finish(h).await;
+    assert!(matches!(s.end_reason, EndReason::TlsFailed { .. }));
+    assert!(
+        ev.iter()
+            .any(|e| matches!(&e.kind, PgEventKind::EncryptionRequest { answer: b'G', .. }))
+    );
+}
+
+#[tokio::test]
+async fn gssenc_token_length_out_of_bounds_closes() {
+    for len in [0u32, 65] {
+        let mut h = start(Opts::new(gss_accepting()));
+        send(&mut h.client, &[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x30]).await;
+        let mut one = [0u8; 1];
+        tokio::io::AsyncReadExt::read_exact(&mut h.client, &mut one)
+            .await
+            .unwrap();
+        assert_eq!(&one, b"G");
+        send(&mut h.client, &len.to_be_bytes()).await;
+        assert!(until_close(&mut h.client).await.is_empty());
+        let (s, ev) = finish(h).await;
+        assert_eq!(s.end_reason, EndReason::Oversized);
+        assert!(ev.iter().any(|e| matches!(
+            &e.kind,
+            PgEventKind::Anomaly { kind: rsh_proto_postgres::AnomalyKind::InvalidStartupLength { length } } if *length == len
+        )));
+    }
+}
+
 #[tokio::test]
 async fn cancel_request_recorded_and_closed() {
     let mut h = start(Opts::new(alpha()));

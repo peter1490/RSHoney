@@ -12,16 +12,34 @@ pub struct CertifiedKey {
     /// DER `OCSPResponse` to staple when the client asks and the persona lists
     /// `status_request`.
     pub ocsp_response: Option<Vec<u8>>,
+    /// RFC 6962 `SignedCertificateTimestampList` (TLS encoding: a two-byte length, then each
+    /// SCT behind its own two-byte length) to send in the `signed_certificate_timestamp`
+    /// extension when the client asks and the persona lists it. See
+    /// [`crate::cert::sct_list`].
+    pub sct_list: Option<Vec<u8>>,
 }
 
 impl CertifiedKey {
-    /// A chain and its key, without OCSP response.
+    /// A chain and its key, without OCSP response or SCT list.
     pub fn new(chain: Vec<Vec<u8>>, key: PrivateKey) -> Self {
         Self {
             chain,
             key,
             ocsp_response: None,
+            sct_list: None,
         }
+    }
+
+    /// The same key with an OCSP response to staple.
+    pub fn with_ocsp_response(mut self, der: Vec<u8>) -> Self {
+        self.ocsp_response = Some(der);
+        self
+    }
+
+    /// The same key with a TLS-encoded `SignedCertificateTimestampList`.
+    pub fn with_sct_list(mut self, list: Vec<u8>) -> Self {
+        self.sct_list = Some(list);
+        self
     }
 }
 

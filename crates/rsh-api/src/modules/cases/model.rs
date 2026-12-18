@@ -280,6 +280,29 @@ pub struct EvidenceExport {
     pub requested_at: Timestamp,
 }
 
+/// Filterable fields of a case's evidence exports.
+pub fn export_fields() -> &'static FieldSet {
+    static SET: LazyLock<FieldSet> = LazyLock::new(|| {
+        FieldSet::builder("/id")
+            .keyword("id", "/id", "Export identifier.")
+            .keyword("requested_by", "/requested_by", "Requester.")
+            .sortable()
+            .boolean(
+                "redact_internals",
+                "/redact_internals",
+                "Whether documents were scrubbed.",
+            )
+            .number("case_revision", "/case_revision", "Case revision exported.")
+            .sortable()
+            .date("requested_at", "/requested_at", "Request time.")
+            .sortable()
+            .time()
+            .free_text("/reason")
+            .build()
+    });
+    &SET
+}
+
 /// Filterable fields of cases.
 pub fn case_fields() -> &'static FieldSet {
     static SET: LazyLock<FieldSet> = LazyLock::new(|| {

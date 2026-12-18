@@ -33,6 +33,10 @@ pub struct PagingConfig {
     pub name: String,
     /// Events API URL.
     pub url: ConfigUrl,
+    /// Secret holding the URL's credential part: replaces `{secret}` in `url`, or, when `url`
+    /// has no placeholder, is the whole URL (same scheme, host and port as `url`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_secret: Option<SecretRef>,
     /// URL rules.
     #[serde(default)]
     pub url_policy: UrlPolicy,
@@ -87,9 +91,10 @@ impl PagingSink {
         env: Arc<dyn Env>,
     ) -> Result<Self, SinkConfigError> {
         let body = JsonTemplate::compile(&cfg.body)?;
-        let target = HttpTarget::new(
+        let target = HttpTarget::new_with_url_secret(
             &cfg.name,
             cfg.url.as_str(),
+            cfg.url_secret.as_ref(),
             &cfg.url_policy,
             &cfg.http,
             &cfg.headers,

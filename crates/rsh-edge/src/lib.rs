@@ -18,6 +18,7 @@
 //! * [`tunnel`] — one WireGuard tunnel (boringtun, driven sans-IO) with direction and
 //!   liveness rules;
 //! * [`path`] — the full-size requirement and the path probe;
+//! * [`bpf`] — the classic BPF capture filter built from the decoy set;
 //! * [`limit`] — capture and reply caps;
 //! * [`sensor`] — the sensor core; [`hub`] — the farm-side hub (+ a tokio runner);
 //! * [`config`], [`control`] (signed desired state), [`keys`], [`event`], [`heartbeat`].
@@ -27,6 +28,7 @@
 //! and the runtime loop.
 #![deny(unsafe_code)]
 
+pub mod bpf;
 pub mod claim;
 pub mod config;
 pub mod control;

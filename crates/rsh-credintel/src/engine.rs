@@ -6,21 +6,22 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::detect::snapshot::SnapshotError;
 use crate::detect::{
-    DefaultCredentialList, DetectionConfig, DetectorStats, Detectors, RecordContext,
-    SimilarityLink, evidence_of, internal_floor, single_entities,
+    DefaultCredentialList, DetectionConfig, DetectorRestoreReport, DetectorSnapshot, DetectorStats,
+    Detectors, RecordContext, SimilarityLink, evidence_of, internal_floor, single_entities,
 };
 use crate::directory::{
     DirectoryLimits, DirectoryMatch, DirectoryMatcher, MatchClass, MatchStrength,
 };
 use crate::finding::{Finding, FindingDetail, FindingKind, SeverityPolicy, finding_id};
 use crate::honey::{HoneyHit, HoneyMatchKind, HoneyRegistry};
-use crate::intake::{IntakeError, IntakeLimits, Protector};
+use crate::intake::{IntakeError, IntakeLimits, PepperRotation, Protector};
 use crate::keys::KeyProvider;
 use crate::names::{self, NormalizedName};
 use crate::observation::{CredentialRecord, Observation};
 use crate::shape::ShapeConfig;
-use crate::store::CredStore;
+use crate::store::{CredStore, StoreRestoreReport, StoreSnapshot};
 use crate::validity::{Validity, ValidityResult};
 
 /// Configuration of the whole crate. Every field has a documented default.
@@ -37,6 +38,37 @@ pub struct CredIntelConfig {
     pub severity: SeverityPolicy,
     /// Directory snapshot limits.
     pub directory: DirectoryLimits,
+    /// Pepper rotation in progress (dual-hash period).
+    pub rotation: PepperRotation,
+}
+
+/// Current [`CredIntelSnapshot::version`].
+pub const CREDINTEL_SNAPSHOT_VERSION: u32 = 1;
+
+/// Checkpoint of the engine's learnt state: detector state and, when the store supports it,
+/// the aggregates. Holds no clear secret. Directory snapshots, honey credentials and the
+/// default-credential list are not included: they are configuration, supplied again at
+/// start-up.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredIntelSnapshot {
+    /// Format version ([`CREDINTEL_SNAPSHOT_VERSION`]).
+    pub version: u32,
+    /// Detector state.
+    pub detectors: DetectorSnapshot,
+    /// Store aggregates (absent when the store persists on its own).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<StoreSnapshot>,
+}
+
+/// What [`CredIntel::restore`] kept and dropped.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredIntelRestoreReport {
+    /// Detector part.
+    pub detectors: DetectorRestoreReport,
+    /// Store part, when the snapshot carried one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<StoreRestoreReport>,
 }
 
 /// Everything learnt from one observation.
@@ -80,14 +112,63 @@ impl CredIntel {
         keys: Arc<dyn KeyProvider>,
         store: Arc<dyn CredStore>,
     ) -> Self {
+        let mut detectors = Detectors::new(config.detection);
+        detectors.set_next_pepper(config.rotation.next.clone());
         Self {
-            protector: Protector::new(keys, config.shape, config.intake),
+            protector: Protector::new(keys, config.shape, config.intake)
+                .with_rotation(config.rotation),
             directory: DirectoryMatcher::new(config.directory),
             honey: HoneyRegistry::default(),
-            detectors: Mutex::new(Detectors::new(config.detection)),
+            detectors: Mutex::new(detectors),
             store,
             severity: config.severity,
         }
+    }
+
+    /// Checkpoint of the detector state and the store aggregates. Taking it holds the
+    /// detector lock for the copy (observations wait meanwhile).
+    pub fn snapshot(&self) -> CredIntelSnapshot {
+        let detectors = self.detectors.lock().snapshot();
+        CredIntelSnapshot {
+            version: CREDINTEL_SNAPSHOT_VERSION,
+            detectors,
+            store: self.store.snapshot(),
+        }
+    }
+
+    /// Replaces the detector state (and the store aggregates, when the snapshot carries
+    /// them) with a checkpoint, under the current configuration's caps. Call before the
+    /// first observation. On an error nothing is changed, except when the store refuses its
+    /// part after the detectors were restored (the error says so).
+    pub fn restore(
+        &self,
+        snap: &CredIntelSnapshot,
+    ) -> Result<CredIntelRestoreReport, SnapshotError> {
+        if snap.version != CREDINTEL_SNAPSHOT_VERSION {
+            return Err(SnapshotError::Version {
+                found: snap.version,
+                expected: CREDINTEL_SNAPSHOT_VERSION,
+            });
+        }
+        let detectors = self.restore_detectors(&snap.detectors)?;
+        let store = match &snap.store {
+            Some(s) => Some(self.store.restore(s)?),
+            None => None,
+        };
+        Ok(CredIntelRestoreReport { detectors, store })
+    }
+
+    /// Checkpoint of the detector state only.
+    pub fn snapshot_detectors(&self) -> DetectorSnapshot {
+        self.detectors.lock().snapshot()
+    }
+
+    /// Restores the detector state only.
+    pub fn restore_detectors(
+        &self,
+        snap: &DetectorSnapshot,
+    ) -> Result<DetectorRestoreReport, SnapshotError> {
+        self.detectors.lock().restore(snap)
     }
 
     /// The intake.
@@ -222,6 +303,9 @@ impl CredIntel {
                     .unwrap_or_else(|| self.severity.base(FindingKind::DirectoryMatch));
                 if m.strength == Some(MatchStrength::Confusable) {
                     sev = sev.min(self.severity.confusable_cap);
+                }
+                if m.strength == Some(MatchStrength::FormatVariant) {
+                    sev = sev.min(self.severity.format_variant_cap);
                 }
                 sev = internal_floor(sev, record, &self.severity);
                 let mut entities = single_entities(record);

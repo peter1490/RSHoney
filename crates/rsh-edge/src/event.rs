@@ -247,6 +247,8 @@ pub enum EdgeEvent {
     },
     /// Hub: a sensor key was revoked.
     SensorRevoked { sensor: String },
+    /// Hub: the revocation of a key was lifted at run time; the key may be authorised again.
+    KeyUnrevoked { public_key: crate::keys::PublicKey },
     /// Hub: a heartbeat arrived.
     Heartbeat {
         sensor: String,

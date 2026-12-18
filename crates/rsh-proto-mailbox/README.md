@@ -1,6 +1,6 @@
 # rsh-proto-mailbox
 
-Persona-driven IMAP4rev1 and POP3 server engines for RSHoney decoy mail servers.
+Persona-driven IMAP4rev1 (with IMAP4rev2 behind ENABLE) and POP3 server engines for RSHoney decoy mail servers.
 
 The crate captures every credential an attacker tries. When the `AuthPolicy` accepts a honey
 credential, the attacker gets a believable mailbox they can browse, search and download with a
@@ -14,8 +14,8 @@ serde persona, including:
 - continuation texts, delays, limits and timers;
 - the case and placement of FETCH items, LIST attributes and SEARCH formatting.
 
-Nothing observable is a constant in code, apart from the exceptions listed under
-[Known gaps](#known-gaps).
+Nothing observable is a constant in code; behaviours that are options with defaults not yet
+compared with a real server are listed under [Known gaps](#known-gaps).
 
 The crate depends only on `rsh-base` and external crates. It never binds or listens.
 
@@ -48,7 +48,9 @@ MailboxServices::new(store).with_observer(o).with_tls(t).with_auth_policy(p)
 
 pub trait MailStore: Send + Sync { /* folders, status, open, messages, read, search,
     set_flags, expunge, copy, move_messages, append_budget, append, create, delete, rename,
-    subscribe — all keyed by principal */ }
+    subscribe — all keyed by principal; with default bodies: expunged_since (QRESYNC),
+    storage_quota (QUOTA), lock_maildrop / unlock_maildrop (POP3) */ }
+// MessageMeta.modseq and FolderStatus.highest_modseq carry CONDSTORE mod-sequences.
 MemoryStore::new(&StoreSeed, StoreLimits) -> Result<MemoryStore, PersonaError>;
 MemoryAppendSink::new(budget) / NullAppendSink;   EventLog::new(cap) (observer for tests)
 ```
@@ -86,11 +88,12 @@ Credentials are recorded in these forms:
 | SASL PLAIN, LOGIN | `plain`, `login` | plaintext |
 | XOAUTH2, OAUTHBEARER | `xoauth2`, `oauthbearer` | the token, as plaintext |
 | CRAM-MD5 | `cram-md5` | challenge–response; `crackable` is `$cram_md5$<b64 chal>$<b64 resp>` (hashcat 16400) |
+| SCRAM-SHA-1/-256/-512 | `scram-sha-…` | challenge–response: `challenge` is client-first-bare `,` server-first (salt and iterations), `response` the client-final message; no `crackable` line |
 | APOP | `apop` | challenge–response; `crackable` is `digest:timestamp` (hashcat 20) |
 | NTLM, SPNEGO | from the `TokenExchange` | whatever the exchange reports |
 
-CRAM-MD5 and APOP are accepted only if the policy accepts them *and* the digest verifies
-against `AuthPolicy::known_password`.
+CRAM-MD5, SCRAM and APOP are accepted only if the policy accepts them *and* the digest or
+proof verifies against `AuthPolicy::known_password`.
 
 ## Persona reference
 
@@ -118,8 +121,12 @@ The full table is in `src/template.rs`. `{{` and `}}` are literal braces.
 | `identity` | `hostname` |
 | `date_format` | optional |
 | `greeting` | `reply` (OK, PREAUTH or BYE), `delay_ms`, `early_talker` (tolerate, discard_input or reject) |
-| `capabilities` | `plain`, `tls`, `authenticated`, `tls_authenticated` (optional). Extensions are switched on by appearing here: LITERAL+, LITERAL-, SASL-IR, IDLE, NAMESPACE, ID, ENABLE, UNSELECT, UIDPLUS, MOVE, CHILDREN, SPECIAL-USE, LOGINDISABLED, STARTTLS, AUTH=… |
-| `syntax` | `line_ending` (crlf_only or lf_accepted), `verbs_case_insensitive`, `mailbox_encoding`, `mailbox_quoting`, `max_quoted_len` |
+| `greeting` (cont.) | `preauth_principal` (store principal of a PREAUTH session, default `""`) |
+| `capabilities` | `plain`, `tls`, `authenticated`, `tls_authenticated` (optional). Extensions are switched on by appearing here: LITERAL+, LITERAL-, SASL-IR, IDLE, NAMESPACE, ID, ENABLE, UNSELECT, UIDPLUS, MOVE, CHILDREN, SPECIAL-USE, LOGINDISABLED, STARTTLS, AUTH=…, CONDSTORE, QRESYNC, ESEARCH, LIST-EXTENDED, LIST-STATUS, QUOTA, MULTIAPPEND, BINARY, COMPRESS=DEFLATE, UTF8=ACCEPT, IMAP4rev2 (the last four, CONDSTORE and QRESYNC also need `enable.enableable` where ENABLE applies) |
+| `syntax` | `line_ending` (crlf_only or lf_accepted), `verbs_case_insensitive`, `mailbox_encoding`, `mailbox_quoting`, `max_quoted_len`, `check_order` (`[enabled, state, arguments]` in any order), `expunge_order` (ascending or descending) |
+| `condstore` | required with CONDSTORE/QRESYNC: `highest_modseq` (SELECT line text), `closed` (`[CLOSED]` line text), `modified` (tagged reply of a STORE that failed UNCHANGEDSINCE, `{set}`), `vanished_ranges_max` |
+| `quota` | required with QUOTA: `root` (name of the single root), `ok`, `no_such_root`, `set_refused` (SETQUOTA is never allowed) |
+| `compress` | required with COMPRESS=DEFLATE: `ok`, `already_active`, `unknown_algorithm` |
 | `limits` | `line_max`, `command_max`, `literal_max`, `literals_per_command`, `append_max`, `sequence_ranges_max`, `search_keys_max`, `nesting_max`, `fetch_items_max`, `id_fields_max`, `flags_max`, `mime_depth_max`, `mime_parts_max`, `search_scan_bytes_max`, `list_results_max`, `auth_line_max`, `auth_legs_max`, `session {max_input_bytes, max_secs, write_timeout_secs}` |
 | `timeouts` | `not_authenticated_secs`, `authenticated_secs`, `idle_secs`, `literal_secs`, `auth_secs`, `tls_handshake_secs`, `autologout` |
 | `commands` | verbs allowed per state: `not_authenticated`, `authenticated`, `selected` |
@@ -127,7 +134,7 @@ The full table is in `src/template.rs`. `{{` and `}}` are literal braces.
 | `literals` | `continuation`, `too_large`, `nonsync_too_large` (discard or disconnect), `nonsync_unadvertised` |
 | `starttls` | `ok`, `unavailable`, `already_active`, `pipelined_input` (discard, process or reject) |
 | `auth` | `login_ok`, `authenticate_ok`, `untagged_capability_on_success`, `login_failed`, `authenticate_failed`, `login_disabled`, `mechanisms {NAME: {kind: plain, login, cram_md5, xoauth2, oauthbearer or token_exchange}}`, `accept_unadvertised`, `cram_md5_challenge`, `login_username_prompt`, `login_password_prompt`, `empty_continuation`, `oauth_failure`, `final_token` (challenge or omit), `unsupported`, `cancelled`, `bad_base64`, `max_failures`, `too_many_failures` |
-| per-command replies | `id`, `enable`, `namespace`, `list` (attribute styles), `status`, `select` (`untagged` lines with `when` conditions, read-write and read-only OK), `mailboxes`, `fetch` (`uid_placement`, `header_fields_case`, `report_implicit_seen`, `internaldate_day`, `bodystructure_case`), `search` (`charsets`, `bad_charset`, `empty_trailing_space`), `store`, `copy`, `append` (`early_checks`), `idle` (`continuation`, `keepalive`, `poll_secs`), `flags` (`mailbox`, `permanent`), `replies` |
+| per-command replies | `id`, `enable`, `namespace`, `list` (attribute styles), `status`, `select` (`untagged` lines with `when` conditions, read-write and read-only OK), `mailboxes`, `list` also `root_attributes` (of `LIST "" ""`, default `[\Noselect]`), `fetch` (`uid_placement`, `header_fields_case`, `report_implicit_seen`, `internaldate_day`, `bodystructure_case`, `unknown_cte` (required with BINARY), `rfc2231_params` (raw, merge or decode), `envelope_missing_host`, `section_strings` (literal or quoted), `missing_section` (nil or empty)), `search` (`charsets`, `bad_charset`, `empty_trailing_space`, `esearch_order`), `store`, `copy`, `append` (`early_checks`, `multi_ok_uidplus` (`{set}` of UIDs; required with MULTIAPPEND and UIDPLUS)), `idle` (`continuation`, `keepalive`, `poll_secs`), `flags` (`mailbox`, `permanent`), `replies` |
 
 **POP3 (`Pop3Persona`):**
 
@@ -143,14 +150,17 @@ The full table is in `src/template.rs`. `{{` and `}}` are literal braces.
 | `errors` | `unknown_command`, `syntax_error`, `needs_auth`, `already_authenticated`, `empty_line`, `invalid_number`, `no_such_message`, `message_deleted`, `server_failure`, `bad_limit`, `bad_limit_reply`, `shutdown` |
 | `auth` | the same SASL fields as IMAP, plus `user_ok`, `pass_without_user`, `ok`, `failed`, `plaintext_disabled`, `apop_unsupported`, `list_mechanisms`, `auth_failed` |
 | `stls` | `ok`, `unavailable`, `already_active`, `pipelined_input` |
-| `maildrop` | `stat_ok`, `list_all_ok`, `list_one_ok`, `uidl_all_ok`, `uidl_one_ok`, `uidl_format` (for example `{uid_validity_hex8}{uid_hex8}` or `{guid}`), `retr_ok`, `top_ok`, `dele_ok`, `retr_marks_seen` |
+| `maildrop` | `stat_ok`, `list_all_ok`, `list_one_ok`, `uidl_all_ok`, `uidl_one_ok`, `uidl_format` (for example `{uid_validity_hex8}{uid_hex8}` or `{guid}`), `retr_ok`, `top_ok`, `dele_ok`, `retr_marks_seen`, `locked` (optional: maildrop held by another session; locking is off when absent) |
 | `replies` | `capa_ok`, `noop_ok`, `rset_ok`, `quit_ok`, `quit_update_ok` |
 | `pipelining` | `flush` (each_reply or when_input_drained) |
 
 **Store seed (`StoreSeed`):**
 
 - Top level: `delimiter`, `empty_uid_validity`, `default_account`, and `accounts`.
-- Each account has `folders`.
+- Each account has `folders` and an optional `quota_bytes` (the QUOTA STORAGE limit).
+- SASL mechanisms (both protocols) also take `{kind: scram, hash: sha1|sha256|sha512,
+  iterations, salt_key, salt_len, nonce_len}`; the salt of a user is derived from
+  `salt_key`, so it is stable across sessions.
 - Each folder has `name`, `special_use`, `attributes`, `subscribed`, `uid_validity`,
   `uid_next` and `messages`.
 - Each message has `uid`, `flags`, `internal_date` (RFC 3339), `recent`, `guid`, and either
@@ -207,22 +217,34 @@ What the suites cover:
 
 ## Known gaps
 
-- **Missing IMAP extensions:** CONDSTORE, QRESYNC, ESEARCH, IMAP4rev2, BINARY, MULTIAPPEND,
-  CATENATE, COMPRESS, LIST-EXTENDED/LIST-STATUS, QUOTA, ACL, METADATA. ENABLE reports what
-  the persona lists as enableable, but changes no behaviour (for example, no UTF8=ACCEPT
-  semantics).
-- **Missing mechanisms and features:** neither protocol has SASL SCRAM or DIGEST-MD5. POP3
-  maildrop locking against concurrent sessions is not modelled.
-- **MIME:** RFC 2231 parameter continuations and charsets are not decoded in BODYSTRUCTURE.
-  SEARCH decodes RFC 2047 words in UTF-8, ISO-8859-1 and windows-1252 (treated as Latin-1),
-  quoted-printable and base64 bodies. Its case folding is ASCII only.
-- **Fixed in code rather than in the persona:**
-  - the order of protocol checks (tag, verb, enabled, state, then arguments);
-  - EXPUNGE numbering;
-  - an empty domain is rendered as `""` in ENVELOPE;
-  - BODY sections are always sent as literals, and a missing part is `NIL`;
-  - the `LIST "" ""` reply, whose form RFC 3501 fixes.
-- **PREAUTH** sessions have principal `""`.
+- **Missing IMAP extensions:** CATENATE, ACL, METADATA, SEARCHRES (`RETURN (SAVE)` is a
+  syntax error), NOTIFY, SORT/THREAD, URLAUTH, the `-PLUS` SCRAM variants (no channel
+  binding), DIGEST-MD5.
+- **IMAP4rev2** (after ENABLE) changes only: UTF-8 mailbox names, ESEARCH for every
+  SEARCH, no `\Recent`, and the `imap4rev1` / `imap4rev2` SELECT line conditions. STATUS
+  SIZE and DELETED, LIST replacing LSUB and the other RFC 9051 differences are not modelled.
+- **Partial extension semantics:**
+  - CONDSTORE/QRESYNC: every FETCH that returns FLAGS also returns MODSEQ once CONDSTORE is
+    on (the engine's reading of RFC 7162). The `MemoryStore` keeps 4096 vanished UIDs per
+    folder; an older `modseq` falls back to announcing every UID not present.
+  - BINARY: base64 and quoted-printable are removed; any other transfer encoding sends the
+    item as NIL and ends with `fetch.unknown_cte`. `BINARY[]` is the stored message.
+  - MULTIAPPEND: messages are stored one after the other once all are received; a store
+    failure part-way leaves the earlier ones stored.
+  - QUOTA: one root per principal, STORAGE only, usage is the sum of raw message sizes.
+  - COMPRESS: raw DEFLATE at level 6, flushed with a sync flush after each batch of
+    responses; the session input limit counts inflated bytes.
+  - UTF8=ACCEPT: UTF-8 names, `UTF8 (~{n})` APPEND, CHARSET refused in SEARCH; header
+    fields are not checked for UTF-8 validity.
+- **MIME:** SEARCH decodes RFC 2047 words in UTF-8, ISO-8859-1 and windows-1252 (treated as
+  Latin-1), quoted-printable and base64 bodies. Its case folding is ASCII only. RFC 2231
+  decoding knows UTF-8, US-ASCII and ISO-8859-1 only.
+- **POP3 locking** goes through `MailStore::lock_maildrop`; a store that keeps the default
+  body never refuses, and a lock dies with the process.
+- **Not verified:** none of the new persona options (check order, expunge order, section
+  strings, missing host, root attributes) has values captured from a real server; their
+  defaults keep the earlier bytes. No tests exist yet for the extensions added in this
+  round.
 - **Time:** sleeps and timeouts use tokio timers, not `Env`, because `Env` has no sleep. The
   times in events and templates do come from `Env`.
 - **Store:** the `MemoryStore` overlay lives in memory and is lost on restart. A persistent

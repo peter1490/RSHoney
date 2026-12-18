@@ -25,6 +25,20 @@ enricher.provider_permission(ip)?;                   // would this address be se
 enricher.replace_lists(ListEngine::build(lists)?);   // after a list refresh
 enricher.spawn_database_reloader();                  // hot reload of .mmdb files
 enricher.provider_health();                          // breaker state, quota, counters
+
+// Provider requests skipped by a rate limit or a quota are queued (provider_retry config).
+enricher.spawn_provider_retry();                     // or retry_provider_requests().await
+enricher.provider_retry_stats();  enricher.pending_provider_retries();
+
+// Scheduled list refresh: the caller supplies the fetcher, the crate opens no connection.
+impl ListFetcher for MyFetcher { fn fetch<'a>(&'a self, r: &'a FetchRequest)
+    -> BoxFuture<'a, Result<FetchResponse, FetchError>> { … } }
+enricher.spawn_list_refresher(Arc::new(MyFetcher));  // or refresh_lists(&fetcher).await -> Vec<RefreshReport>
+let saved = enricher.list_refresh_states();  enricher.restore_list_refresh_states(saved);
+
+// Allow-list ASN entries expanded through an ASN database.
+let asns = AsnPrefixes::from_mmdb(&asn_db, None, asndb::DEFAULT_MAX_PREFIXES)?;  // or parse_table(text, ..)
+let report = listfmt::overlaps_with_asns(&engine, &candidates, &block_exempt_classes(), 10, &asns);
 ```
 
 Building blocks, usable on their own:
@@ -33,7 +47,10 @@ Building blocks, usable on their own:
 |---|---|
 | `prefix` | `PrefixTable<V>`: immutable longest-prefix match for IPv4 and IPv6 (sorted disjoint intervals + parent chain; binary search). `longest_match`, `matches`, `covering`, `within`. IPv4-mapped IPv6 folded into IPv4. |
 | `lists` | `NetList` (name, source, class, freshness, label, reason; prefixes and ASNs), `ListEngine` (all lists an address or ASN is on, most specific prefix per list). |
-| `listfmt` | `parse_list` (one entry per line: prefix, address, `a-b` range, `AS64500`; `#`, `;`, `//` comments; bounded), `aggregate`/`merge` (dedupe, merge adjacent), `overlaps` (block candidates vs allow-list or every block-exempt class), `load_list` (file, size-bounded, mtime as freshness). |
+| `listfmt` | `parse_list` (one entry per line: prefix, address, `a-b` range, `AS64500`; `#`, `;`, `//` comments; bounded; or `ListFormat::TorExitAddresses` / `ListFormat::Csv(CsvFormat { column, delimiter, header, bare_asn })`), `aggregate`/`merge` (dedupe, merge adjacent), `overlaps` (block candidates vs allow-list or every block-exempt class), `overlaps_with_asns` (ASN entries expanded through an `AsnPrefixes`), `load_list` (file, size-bounded, mtime as freshness). |
+| `asndb` | `AsnPrefixes`: prefixes per ASN, from an ASN `.mmdb` (`MmdbDatabase::for_each_asn_network`), a prefix-to-AS text table (`pfx2as` tab layout or `prefix asn`), or pairs. |
+| `refresh` | `ListFetcher` trait (caller-supplied), `RefreshSpec` (in `ListSource::refresh`), `ListRefresher` (schedule with `Env` jitter, validators, `min_entries` / `max_shrink_percent` acceptance, atomic persist), `RefreshReport`, `RefreshState`. |
+| `retry` | `RetryConfig`, `RetryStats`: bounded queue of provider requests skipped by rate limit or quota. |
 | `mmdb` | `MmdbDatabase`: MaxMind-format reader with field paths (`/country/iso_code`) for geography, ASN and class flags; `reload_if_changed`, `spawn_watcher`. |
 | `rdns` | `Resolver` trait, `MockResolver`, `resolve` (PTR + forward confirmation, sanitised names), `NameRule`/`NameRuleSet` (regex rules over names, as data). |
 | `rdns_system` | `SystemResolver` (hickory, pure Rust): system configuration or explicit name servers. Feature `system-resolver`. |
@@ -71,7 +88,24 @@ databases:
       - { path: /connection_type, equals: Cellular, class: mobile }
 database_reload_secs: 300
 lists:
-  - { name: tor-exits, source: "https://…", class: tor, path: /var/lib/rshoney/lists/tor.txt }
+  - name: tor-exits
+    source: "https://…"
+    class: tor
+    path: /var/lib/rshoney/lists/tor.txt
+    format: tor_exit_addresses    # `ExitAddress <ip> …` lines
+    refresh:                      # optional; needs spawn_list_refresher with a ListFetcher
+      location: "https://…"       # handed to the fetcher as is
+      every_secs: 3600
+      retry_secs: 300
+      jitter_percent: 10
+      min_entries: 100            # refuse a near-empty fetch
+      max_shrink_percent: 50      # refuse a sudden collapse
+      persist: true               # write accepted content back to `path`
+  - name: hosting-csv
+    source: "vendor export"
+    class: hosting
+    path: /var/lib/rshoney/lists/hosting.csv
+    format: { csv: { column: 2, delimiter: ",", header: true, bare_asn: false } }
   - { name: allow-partners, source: "SOC", class: allow, reason: "partner monitoring", path: … }
   - { name: our-scanners, source: "ASM team", class: own_tooling, path: … }
 list_limits: { max_line_len: 4096, max_entries: 20000000, max_issues: 100, max_prefixes_per_range: 256 }
@@ -107,6 +141,8 @@ providers:
       policy: { enabled: true, timeout_ms: 3000, rate_per_sec: 1, burst: 5, daily_quota: 1000,
                 breaker_failures: 5, breaker_cooldown_secs: 300, ttl_secs: 86400, negative_ttl_secs: 21600 }
 cache: { provider_capacity: 200000, rdns_capacity: 200000 }
+provider_retry: { enabled: true, capacity: 10000, max_attempts: 5, min_delay_ms: 1000,
+                  max_age_secs: 172800, batch: 100, interval_ms: 1000 }
 privacy:
   forbidden_terms: ["<organisation name>", "<org domain>", "dcy_", "ses_"]
 ```
@@ -145,18 +181,21 @@ resolver, mock providers and a local HTTP server.
 - The HTTP provider is tested over plain HTTP only; the TLS path (rustls + ring + platform
   verifier) is constructed in every test but no TLS handshake is exercised.
 - No real reputation service mapping is shipped; mappings are configuration.
+- The Tor exit list layout (`ExitAddress` keyword) and the RouteViews `pfx2as` layout are
+  parsed as publicly documented, not from a captured file.
 
 ## Known gaps and follow-ups
 
-- ASN entries in allow-lists are not covered by `listfmt::overlaps` (needs an ASN database
-  to expand ASNs to prefixes).
-- Non-prefix list formats (Tor `exit-addresses` with `ExitAddress` keywords, CSV with the
-  address in a later column) are not parsed; use the one-address-per-line exports.
-- No list fetching/scheduling: lists are files; refresh them out of band and call
-  `replace_lists`.
-- Provider requests skipped by rate limit or quota are not queued for later; the next
-  enrichment of the address retries.
-- `prefetch`/`enrich_full` need a Tokio runtime (they spawn lookup tasks).
+- `prefetch`/`enrich_full` need a Tokio runtime (they spawn lookup tasks); so do the retry
+  and list-refresh tasks.
 - Reverse DNS sends a PTR query for the attacker's address through the configured
   resolver, which the attacker's DNS server sees. Point it at resolvers unrelated to the
   organisation (plan 07 §5.1) or disable it.
+- The provider retry queue lives in memory: it does not survive a restart.
+- `overlaps_with_asns` builds a prefix table of the listed ASNs at each call; an ASN unknown
+  to the database is not reported (use `AsnPrefixes::missing`). `AsnPrefixes::from_mmdb`
+  walks the whole file (blocking).
+- A list refresh rebuilds the whole list snapshot from `ListEngine::to_lists`, which
+  reports canonical, deduplicated prefixes (aggregation-equivalent to the source, not the
+  original lines). CSV fields are read from one line: quoted fields spanning lines are not
+  supported.

@@ -224,6 +224,7 @@ impl DataSocket for SocketData {
                 peer,
                 endpoint: Endpoint::tcp(self.logical),
                 abort: None,
+                client_syn: None,
             })
         })
     }

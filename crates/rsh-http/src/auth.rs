@@ -1,7 +1,8 @@
 //! Credentials carried by `Authorization` and `Proxy-Authorization` fields.
 //!
-//! The engine captures `Basic` credentials as [`CapturedCredential`] events. Other schemes
-//! (`NTLM`, `Negotiate`, `Bearer`, `Digest`) are exposed as raw tokens through
+//! The engine captures `Basic` and `Digest` credentials as [`CapturedCredential`] events.
+//! `Digest` parameters are parsed ([`DigestAuthorization`]) losslessly, in order. Other
+//! schemes (`NTLM`, `Negotiate`, `Bearer`) are exposed as raw tokens through
 //! [`authorizations`]: their exchanges are multi-leg and response-dependent, so the handler
 //! drives them (for NTLM and SPNEGO through `rsh_base::TokenExchangeFactory`).
 
@@ -103,12 +104,263 @@ pub fn basic_credential(auth: &Authorization) -> Option<CapturedCredential> {
     })
 }
 
+/// Most parameters read from one `Digest` authorization.
+const MAX_DIGEST_PARAMS: usize = 64;
+
+/// One `name=value` parameter of a `Digest` authorization.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DigestParam {
+    /// Parameter name with original casing.
+    pub name: RawBytes,
+    /// The value with quotes removed and quoted-pair escapes resolved.
+    pub value: RawBytes,
+    /// Exact bytes of the value (quotes included when it was quoted).
+    pub raw: RawBytes,
+    /// Whether the value was a quoted string.
+    pub quoted: bool,
+}
+
+/// A `Digest` authorization (RFC 7616), parameters in received order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DigestAuthorization {
+    /// Every parameter, in order (duplicates kept).
+    pub params: Vec<DigestParam>,
+    /// The parameter list did not parse to its end (the rest is in `rest`).
+    pub malformed: bool,
+    /// Bytes after the last parameter that parsed.
+    pub rest: RawBytes,
+    /// More than [`MAX_DIGEST_PARAMS`] parameters: the others are in `rest`.
+    pub truncated: bool,
+}
+
+impl DigestAuthorization {
+    /// The value of the first parameter named `name` (ASCII case-insensitive).
+    pub fn get(&self, name: &str) -> Option<&RawBytes> {
+        self.params
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name.as_bytes()))
+            .map(|p| &p.value)
+    }
+
+    pub fn username(&self) -> Option<&RawBytes> {
+        self.get("username")
+    }
+    pub fn realm(&self) -> Option<&RawBytes> {
+        self.get("realm")
+    }
+    pub fn nonce(&self) -> Option<&RawBytes> {
+        self.get("nonce")
+    }
+    pub fn uri(&self) -> Option<&RawBytes> {
+        self.get("uri")
+    }
+    pub fn response(&self) -> Option<&RawBytes> {
+        self.get("response")
+    }
+    pub fn algorithm(&self) -> Option<&RawBytes> {
+        self.get("algorithm")
+    }
+    pub fn qop(&self) -> Option<&RawBytes> {
+        self.get("qop")
+    }
+    pub fn nc(&self) -> Option<&RawBytes> {
+        self.get("nc")
+    }
+    pub fn cnonce(&self) -> Option<&RawBytes> {
+        self.get("cnonce")
+    }
+    pub fn opaque(&self) -> Option<&RawBytes> {
+        self.get("opaque")
+    }
+}
+
+/// The parameters of a `Digest` authorization, if it is one.
+pub fn digest_authorization(auth: &Authorization) -> Option<DigestAuthorization> {
+    if !auth.is_scheme("digest") {
+        return None;
+    }
+    Some(parse_digest_params(&auth.credentials))
+}
+
+/// Parses `name=value` / `name="quoted"` parameters separated by commas. Never fails: what
+/// does not parse is kept in `rest`.
+fn parse_digest_params(input: &RawBytes) -> DigestAuthorization {
+    let s = input.as_slice();
+    let b = input.bytes();
+    let mut out = DigestAuthorization::default();
+    let mut i = 0usize;
+    let skip_ws = |mut i: usize| {
+        while s.get(i).is_some_and(|&c| is_ws(c) || c == b',') {
+            i = i.saturating_add(1);
+        }
+        i
+    };
+    loop {
+        i = skip_ws(i);
+        if i >= s.len() {
+            break;
+        }
+        if out.params.len() >= MAX_DIGEST_PARAMS {
+            out.truncated = true;
+            break;
+        }
+        let name_start = i;
+        while s.get(i).is_some_and(|&c| crate::head::is_tchar(c)) {
+            i = i.saturating_add(1);
+        }
+        let name_end = i;
+        while s.get(i).is_some_and(|&c| is_ws(c)) {
+            i = i.saturating_add(1);
+        }
+        if name_end == name_start || s.get(i) != Some(&b'=') {
+            out.malformed = true;
+            i = name_start;
+            break;
+        }
+        i = i.saturating_add(1);
+        while s.get(i).is_some_and(|&c| is_ws(c)) {
+            i = i.saturating_add(1);
+        }
+        let value_start = i;
+        let (value, quoted) = if s.get(i) == Some(&b'"') {
+            i = i.saturating_add(1);
+            let mut v = Vec::new();
+            let mut closed = false;
+            while let Some(&c) = s.get(i) {
+                i = i.saturating_add(1);
+                match c {
+                    b'"' => {
+                        closed = true;
+                        break;
+                    }
+                    b'\\' => {
+                        if let Some(&n) = s.get(i) {
+                            v.push(n);
+                            i = i.saturating_add(1);
+                        }
+                    }
+                    _ => v.push(c),
+                }
+            }
+            if !closed {
+                out.malformed = true;
+            }
+            (RawBytes::from(v), true)
+        } else {
+            while s.get(i).is_some_and(|&c| c != b',' && !is_ws(c)) {
+                i = i.saturating_add(1);
+            }
+            (
+                RawBytes(b.slice(value_start.min(s.len())..i.min(s.len()))),
+                false,
+            )
+        };
+        out.params.push(DigestParam {
+            name: RawBytes(b.slice(name_start.min(s.len())..name_end.min(s.len()))),
+            value,
+            raw: RawBytes(b.slice(value_start.min(s.len())..i.min(s.len()))),
+            quoted,
+        });
+        // After a value: whitespace, then a comma or the end.
+        let after = skip_ws(i);
+        if after < s.len() && !s.get(i..after).is_some_and(|r| r.contains(&b',')) {
+            out.malformed = true;
+            i = after;
+            break;
+        }
+        i = after;
+    }
+    out.rest = RawBytes(b.slice(i.min(s.len())..));
+    out
+}
+
+/// The credential of a `Digest` authorization, if it is one.
+///
+/// `secret` is a [`CapturedSecret::ChallengeResponse`] with scheme `http-digest-<algorithm>`
+/// (lower case; `md5` when absent), `challenge` the text
+/// `realm:nonce:method:uri:qop:nc:cnonce` (the inputs of the response computation, `method`
+/// from the request line) and `response` the `response` parameter as sent. `domain` is the
+/// realm.
+pub fn digest_credential(auth: &Authorization, method: &[u8]) -> Option<CapturedCredential> {
+    let d = digest_authorization(auth)?;
+    let text = |v: Option<&RawBytes>| v.map(|r| String::from_utf8_lossy(r).into_owned());
+    let part = |v: Option<&RawBytes>| v.map(|r| r.to_vec()).unwrap_or_default();
+    let algorithm = text(d.algorithm()).unwrap_or_else(|| "md5".to_owned());
+    let mut challenge = Vec::new();
+    for (i, p) in [
+        part(d.realm()),
+        part(d.nonce()),
+        method.to_vec(),
+        part(d.uri()),
+        part(d.qop()),
+        part(d.nc()),
+        part(d.cnonce()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        if i > 0 {
+            challenge.push(b':');
+        }
+        challenge.extend_from_slice(p);
+    }
+    Some(CapturedCredential {
+        mechanism: "digest".to_owned(),
+        username: text(d.username()),
+        domain: text(d.realm()),
+        workstation: None,
+        secret: CapturedSecret::ChallengeResponse {
+            scheme: format!("http-digest-{}", algorithm.to_ascii_lowercase()),
+            challenge,
+            response: part(d.response()),
+            crackable: None,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::anomaly::AnomalySink;
     use crate::head::parse_head;
     use bytes::Bytes;
+
+    #[test]
+    fn digest_is_parsed() {
+        let h = head(
+            b"GET /dir/index.html HTTP/1.1\r\nAuthorization: Digest username=\"Mufasa\", realm=\"a \\\"b\\\"\", nonce=\"n1\", uri=\"/dir/index.html\", qop=auth, nc=00000001, cnonce=\"c1\", response=\"6629\", opaque=\"o\"\r\n\r\n",
+        );
+        let a = authorizations(&h);
+        let d = digest_authorization(&a[0]).unwrap();
+        assert!(!d.malformed);
+        assert_eq!(*d.username().unwrap(), "Mufasa");
+        assert_eq!(*d.realm().unwrap(), "a \"b\"");
+        assert_eq!(*d.qop().unwrap(), "auth");
+        assert_eq!(*d.nc().unwrap(), "00000001");
+        assert_eq!(d.params.len(), 9);
+        let c = digest_credential(&a[0], b"GET").unwrap();
+        assert_eq!(c.username.as_deref(), Some("Mufasa"));
+        match c.secret {
+            CapturedSecret::ChallengeResponse {
+                scheme,
+                challenge,
+                response,
+                ..
+            } => {
+                assert_eq!(scheme, "http-digest-md5");
+                assert_eq!(
+                    challenge,
+                    b"a \"b\":n1:GET:/dir/index.html:auth:00000001:c1"
+                );
+                assert_eq!(response, b"6629");
+            }
+            other => panic!("{other:?}"),
+        }
+        let bad = parse_digest_params(&RawBytes::from("username=\"x\" garbage"));
+        assert!(bad.malformed);
+        assert_eq!(bad.params.len(), 1);
+        assert_eq!(bad.rest, "garbage");
+    }
 
     fn head(raw: &'static [u8]) -> RequestHead {
         parse_head(Bytes::from_static(raw), false, &mut AnomalySink::new(8))

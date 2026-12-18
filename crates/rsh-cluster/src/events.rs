@@ -25,6 +25,14 @@ pub enum Cause {
         /// The undo operation.
         op: OpId,
     },
+    /// Sources not seen for longer than `limits.source_ttl_secs` were forgotten
+    /// ([`crate::Clusterer::expire`]).
+    Expiry {
+        /// Sources forgotten from the actor concerned (at most 32 listed).
+        sources: Vec<SourceId>,
+        /// How many.
+        total: usize,
+    },
 }
 
 /// One change.
@@ -73,7 +81,8 @@ pub enum Change {
         /// Why.
         cause: Cause,
     },
-    /// An actor lost sources to other actors. `parent_retired` when nothing was left.
+    /// An actor lost sources to other actors. `parent_retired` when nothing was left. With
+    /// no `children` and cause `expiry`, the sources were forgotten (retention).
     ActorSplit {
         /// The actor that was split.
         parent: ActorId,

@@ -19,7 +19,7 @@ use rsh_profile::{ConnectionDisposition, RequestContext, Runtime};
 
 use crate::capture::model::{BlobRef, ChunkEvent, Dir, OutcomeKind, Party};
 use crate::capture::view::{CaptureMeta, Captures, RunView};
-use crate::compiler::request::{send_bounds, split_exchanges};
+use crate::compiler::request::{asks_before_body, head_view, split_run};
 use crate::target::TargetDef;
 use crate::util::sha256_hex;
 
@@ -70,6 +70,64 @@ impl Env for ClockEnv {
 /// Recv step of every exchange's response, per probe (`None`: no response expected).
 pub type Layout = HashMap<String, Vec<Option<usize>>>;
 
+/// The interim bytes the engine writes for `req` under `policy` (`interim.expect_continue`),
+/// when its conditions hold.
+fn engine_interim(policy: &ConnPolicy, req: &rsh_profile::HttpRequestView) -> Option<Vec<u8>> {
+    let ip = &policy.interim;
+    if ip.expect_continue.is_empty() || !crate::compiler::plan::expects_continue(req) {
+        return None;
+    }
+    if ip.only_with_body
+        && req.body_length == 0
+        && !req.headers.iter().any(|(n, _)| {
+            n.eq_ignore_ascii_case(b"content-length")
+                || n.eq_ignore_ascii_case(b"transfer-encoding")
+        })
+    {
+        return None;
+    }
+    if let Some(min) = ip.min_version {
+        let v = &req.version;
+        let parsed = (v.len() == 8
+            && v.starts_with(b"HTTP/")
+            && v[5].is_ascii_digit()
+            && v[6] == b'.'
+            && v[7].is_ascii_digit())
+        .then(|| rsh_http::HttpVersion {
+            major: v[5] - b'0',
+            minor: v[7] - b'0',
+        });
+        if parsed.is_none_or(|p| p < min) {
+            return None;
+        }
+    }
+    let mut out = Vec::new();
+    for i in &ip.expect_continue {
+        out.extend_from_slice(&i.payload.to_bytes());
+    }
+    Some(out)
+}
+
+/// The first `recv` step after the step that sent the end of request `e`'s head.
+fn interim_step(r: &RunView, e: &crate::compiler::request::ExchangeView) -> Option<usize> {
+    let bytes = r.tx.get(e.tx.clone())?;
+    let head_len = crate::util::find(bytes, b"\r\n\r\n").map(|i| i.saturating_add(4))?;
+    let last = e.tx.start.saturating_add(head_len).saturating_sub(1);
+    let sent = r.run.steps.iter().find_map(|s| {
+        let [a, b] = s.tx?;
+        let (a, b) = (
+            usize::try_from(a).unwrap_or(usize::MAX),
+            usize::try_from(b).unwrap_or(usize::MAX),
+        );
+        (a <= last && last < b).then_some(s.index)
+    })?;
+    r.run
+        .steps
+        .iter()
+        .find(|s| s.kind == "recv" && s.index > sent)
+        .map(|s| s.index)
+}
+
 /// A request the runtime did not answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PredictedMiss {
@@ -88,6 +146,24 @@ pub struct Prediction {
 
 fn addr(s: Option<&str>, default: SocketAddr) -> SocketAddr {
     s.and_then(|a| a.parse().ok()).unwrap_or(default)
+}
+
+/// `bytes` (one response) with `edits` applied to its head, as the engine applies
+/// `last_request` edits.
+fn edited_head(bytes: Vec<u8>, edits: &[rsh_http::HeaderEdit]) -> Vec<u8> {
+    if edits.is_empty() {
+        return bytes;
+    }
+    let payload = rsh_http::Payload::Raw {
+        segments: vec![rsh_http::Segment::new(bytes.clone())],
+    };
+    match rsh_http::edit_response_head(&payload, edits) {
+        rsh_http::Payload::Raw { segments } => segments
+            .iter()
+            .flat_map(|s| s.bytes.as_slice().iter().copied())
+            .collect(),
+        _ => bytes,
+    }
 }
 
 /// Replays the runs of `caps` whose probe is in `probes` (all probes of `layout` when `None`).
@@ -131,7 +207,7 @@ pub async fn predict(
             .map(|s| s.index)
             .collect();
         let last_recv = recv_steps.last().copied();
-        let (exchanges, _) = split_exchanges(&r.tx, &send_bounds(&r.run), policy);
+        let (exchanges, _) = split_run(&r.tx, &r.run, policy);
         let conn = ConnInfo {
             peer: addr(
                 r.run.client.as_deref(),
@@ -154,15 +230,21 @@ pub async fn predict(
                 r.response_unix(s)
             });
             env.set_unix(t);
-            let outcome = runtime
-                .respond(
-                    &e.view,
-                    &RequestContext {
-                        conn: &conn,
-                        actor: None,
-                    },
-                )
-                .await;
+            let ctx = RequestContext {
+                conn: &conn,
+                actor: None,
+            };
+            // As the engine does: a request that announces a body is first offered on its
+            // head; a route compiled `before_body` that the head selects answers it there.
+            let early = if asks_before_body(&e.view) {
+                runtime.respond_before_body(&head_view(&e.view), &ctx).await
+            } else {
+                None
+            };
+            let outcome = match early {
+                Some(a) => rsh_profile::Outcome::Answer(a.plan),
+                None => runtime.respond(&e.view, &ctx).await,
+            };
             if let rsh_profile::Outcome::Miss(m) = &outcome {
                 out.misses.push(PredictedMiss {
                     run: r.run.run.clone(),
@@ -175,7 +257,21 @@ pub async fn predict(
                 end = Some(ConnectionDisposition::Close);
                 break;
             };
-            let bytes = plan.wire_bytes();
+            // The engine's own interim responses, written once the head is read.
+            if let Some(interim) = engine_interim(policy, &e.view) {
+                let at = interim_step(r, e).filter(|&s| step.is_none_or(|f| s <= f));
+                if let Some(s) = at.or(step) {
+                    per_step.entry(s).or_default().extend_from_slice(&interim);
+                }
+            }
+            let mut bytes = plan.wire_bytes();
+            // The last exchange `max_requests` allows: the engine edits the head and closes.
+            let last_allowed = policy
+                .max_requests
+                .is_some_and(|m| u64::try_from(k).unwrap_or(u64::MAX).saturating_add(1) >= m);
+            if last_allowed {
+                bytes = edited_head(bytes, &policy.last_request.edits);
+            }
             if let Some(s) = step
                 && !bytes.is_empty()
             {
@@ -183,6 +279,11 @@ pub async fn predict(
             }
             if plan.connection != ConnectionDisposition::KeepAlive {
                 end = Some(plan.connection);
+                break;
+            }
+            if last_allowed {
+                // The compiler derives `last_request.after: None`: close (FIN).
+                end = Some(ConnectionDisposition::Close);
                 break;
             }
         }
@@ -239,8 +340,15 @@ pub async fn predict(
                 run.outcome.by = Party::Server;
             }
             Some(ConnectionDisposition::Hang(_)) => {
-                run.outcome.kind = OutcomeKind::Timeout;
-                run.outcome.by = Party::None;
+                // The engine closes (FIN) when the hang ends; a client that gave up earlier
+                // sees a timeout.
+                if r.run.outcome.kind == OutcomeKind::Fin && r.run.outcome.by == Party::Server {
+                    run.outcome.kind = OutcomeKind::Fin;
+                    run.outcome.by = Party::Server;
+                } else {
+                    run.outcome.kind = OutcomeKind::Timeout;
+                    run.outcome.by = Party::None;
+                }
             }
             Some(ConnectionDisposition::KeepAlive) | None => {
                 // The engine closes an idle kept-alive connection after the policy's timeout;
@@ -251,7 +359,11 @@ pub async fn predict(
                     .as_ref()
                     .zip(crate::compiler::plan::idle_gap_us(&r.run))
                     .is_some_and(|(rule, gap)| gap >= rule.after_ms.saturating_mul(1000));
-                if idle_close {
+                // A client that half-closed (format 2 `shutdown`) before the server's close:
+                // the engine reads the end of stream after its answers and closes.
+                let eof_close = r.run.steps.iter().any(|s| s.kind == "shutdown")
+                    && crate::compiler::plan::client_ended_first(&r.run).is_some();
+                if idle_close || eof_close {
                     run.outcome.kind = OutcomeKind::Fin;
                     run.outcome.by = Party::Server;
                 } else if r.run.outcome.by == Party::Server {

@@ -316,11 +316,21 @@ fn persona_class(obs: &[Obs<'_>]) -> Option<FieldClass> {
             m
         });
     let all: BTreeSet<&[u8]> = by_variant.values().flatten().copied().collect();
+    // The position of the value in a fact with several values, from the first observation.
+    let index = first.meta.target.facts.get(&fact).and_then(|vs| {
+        (vs.len() > 1)
+            .then(|| {
+                vs.iter()
+                    .position(|v| transform.apply(v).as_bytes() == first.value)
+            })
+            .flatten()
+    });
     Some(FieldClass::Persona {
         fact,
         transform,
         confirmed: by_variant.len() > 1 && all.len() > 1,
         alternatives,
+        index,
     })
 }
 

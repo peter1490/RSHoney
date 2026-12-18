@@ -550,6 +550,19 @@ pub(super) fn check(w: &World, sink: &mut Sink) {
         }
     }
     for s in &c.shells {
+        for f in &s.files {
+            let at = path("shells", &s.id, &format!("files[{}:{}]", f.account, f.path));
+            clock.future(sink, at.clone(), f.created);
+            if let Some(h) = hosts.get(s.host.as_str()) {
+                order(
+                    sink,
+                    Error,
+                    at,
+                    ("host installed", h.installed),
+                    ("file created", f.created),
+                );
+            }
+        }
         for p in &s.processes {
             let at = path("shells", &s.id, &format!("processes[{}]", p.pid));
             clock.future(sink, at.clone(), p.started);

@@ -1,24 +1,48 @@
 //! Translating answers to the wire engines, and reading HTTP/1 responses (twin answers).
 //!
 //! HTTP/1: the profile's plan is written as its exact bytes (`ResponsePlan::wire_bytes`),
-//! with its delay and connection fate. Delays are rounded *up* to whole milliseconds (the
-//! wire engine's unit).
+//! with its delay and connection fate. When the route's latency class splits the answer's
+//! timing (`annotations.timing`, rsh-profile's `TimingPlan`), the bytes are cut into write
+//! segments: the head (with the first chunk of a chunked body) after the first-byte delay,
+//! each further chunk after its gap, and the last part (the terminating chunk and trailers,
+//! or the body of any other framing) after the last-byte pause. Without a timing plan the
+//! answer is one write, as before. Delays are rounded *up* to whole milliseconds (the wire
+//! engine's unit); parts whose pause rounds to zero are merged into the write before them.
+//! Interim (1xx) responses of the answer (`ResponsePlan::interim`, rsh-profile FORMAT.md
+//! §7.8) become the engine's interim writes, each after its own pause (the first counted
+//! from the end of the request), and the answer follows the last one after what remains of
+//! the answer's delay (`ResponsePlan::delay_after_interim`). Those the runtime gives on the
+//! head (`HeadCheck::interim`, `before: body`) are written before the body is read
+//! ([`interim_h1`]).
 //!
 //! HTTP/2: the message's status, headers (names lower-cased, connection-specific fields
-//! dropped, as RFC 9113 requires) and body are sent through the HTTP/2 persona's framing.
+//! dropped, as RFC 9113 requires) and body are sent through the HTTP/2 persona's framing
+//! (`data.max_frame_size`). HTTP/2 has no chunks: a timing plan's first-byte delay goes
+//! before HEADERS and the rest of its time (chunk gaps and last-byte pause) is spread
+//! evenly over the DATA frames of the body (the engine has one delay for every DATA frame).
+//! Interim responses are not sent over HTTP/2 (the engine's plans have no 1xx HEADERS); the
+//! answer keeps its whole delay.
+//!
+//! Twin answers (and raw profile answers) are read with rsh-http's response parser
+//! ([`rsh_http::parse_response`]): its framing rules (HEAD, 1xx, 204/304, CONNECT tunnels,
+//! chunked with trailers, close-delimited), its limits and its anomaly checks.
 
 use std::time::Duration;
 
 use bytes::Bytes;
-use rsh_http::{After, Payload, ResponsePlan as H1Plan, Segment};
+use rsh_http::{
+    After, Interim, ParsedResponse, Payload, ResponseContext, ResponseFraming, ResponseHead,
+    ResponseLimits, ResponseParse, ResponsePlan as H1Plan, Segment,
+};
 use rsh_http2::{ErrorCode, Response as H2Response, ResponseField, ResponsePlan as H2Plan};
-use rsh_profile::{ConnectionDisposition, PlannedHeader, PlannedMessage, ResponsePlan};
+use rsh_profile::{
+    ConnectionDisposition, Framing, HttpMessage, InterimResponse, PlannedHeader, PlannedMessage,
+    ResponsePlan, TimingPlan,
+};
 use rsh_twin::ResponseBoundary;
 
-/// Largest head parsed from a twin response.
-const MAX_HEAD: usize = 64 * 1024;
-/// Most header fields read from a twin response.
-const MAX_FIELDS: usize = 256;
+/// Most write segments one paced answer is cut into; further chunks join the last one.
+const MAX_SEGMENTS: usize = 4096;
 
 /// Milliseconds, rounded up.
 pub fn ceil_ms(d: Duration) -> u64 {
@@ -38,17 +62,178 @@ fn after(c: ConnectionDisposition) -> After {
     }
 }
 
+/// Length of a chunk-size line as rsh-profile writes it (`{n:0width$x}`).
+fn size_line_len(n: usize, width: usize) -> usize {
+    let mut digits = 1usize;
+    let mut v = n >> 4;
+    while v > 0 {
+        digits = digits.saturating_add(1);
+        v >>= 4;
+    }
+    digits.max(width)
+}
+
+/// Where a structured message's wire bytes are cut, and the pause before each part:
+/// `(end offset, pause before the part)`, the first part (head) without pause. `None` when
+/// the message has nothing to pace (a body-less answer).
+fn paced_parts(m: &HttpMessage, timing: &TimingPlan) -> Option<Vec<(usize, Duration)>> {
+    let mut head = m.clone();
+    head.body = Bytes::new();
+    head.framing = Framing::NoBody;
+    let head_len = head.wire_bytes().len();
+    let mut parts = Vec::new();
+    match &m.framing {
+        Framing::NoBody => return None,
+        Framing::ContentLength | Framing::CloseDelimited => {
+            if m.body.is_empty() {
+                return None;
+            }
+            parts.push((head_len, Duration::ZERO));
+            parts.push((head_len.checked_add(m.body.len())?, timing.last_byte));
+        }
+        Framing::Chunked(c) => {
+            // Mirrors `HttpMessage::wire_bytes`: empty chunks are skipped and the bytes the
+            // sizes do not cover go in a last chunk.
+            let len = m.body.len();
+            let mut pos = 0usize;
+            let mut end = head_len;
+            let mut chunk = 0usize;
+            let sizes = c.sizes.iter().copied().chain(std::iter::once(usize::MAX));
+            for size in sizes {
+                let stop = pos.saturating_add(size).min(len);
+                let n = stop.saturating_sub(pos);
+                if n == 0 {
+                    continue;
+                }
+                let wire = size_line_len(n, c.width)
+                    .checked_add(2)?
+                    .checked_add(n)?
+                    .checked_add(2)?;
+                end = end.checked_add(wire)?;
+                if chunk == 0 || parts.len() >= MAX_SEGMENTS {
+                    // The first chunk goes with the head; past the cap, chunks join the last
+                    // part already cut.
+                    match parts.last_mut() {
+                        Some(last) => last.0 = end,
+                        None => parts.push((end, Duration::ZERO)),
+                    }
+                } else {
+                    let gap = timing
+                        .chunk_gaps
+                        .get(chunk.saturating_sub(1))
+                        .copied()
+                        .unwrap_or_default();
+                    parts.push((end, gap));
+                }
+                chunk = chunk.saturating_add(1);
+                pos = stop;
+            }
+            if parts.is_empty() {
+                parts.push((head_len, Duration::ZERO));
+            }
+            // The terminating chunk, trailers and the final CRLF: the rest of the bytes.
+            parts.push((usize::MAX, timing.last_byte));
+        }
+    }
+    Some(parts)
+}
+
+/// The write segments of `wire` cut at `parts` (see [`paced_parts`]); `None` when the cut
+/// does not cover the bytes exactly.
+fn segments(wire: &Bytes, parts: &[(usize, Duration)]) -> Option<Vec<Segment>> {
+    // (start, end, pause in ms) of each write.
+    let mut cuts: Vec<(usize, usize, u64)> = Vec::with_capacity(parts.len());
+    let mut start = 0usize;
+    for (i, (end, pause)) in parts.iter().enumerate() {
+        let end = if *end == usize::MAX && i.saturating_add(1) == parts.len() {
+            wire.len()
+        } else {
+            *end
+        };
+        if end < start || end > wire.len() {
+            return None;
+        }
+        if end == start {
+            continue;
+        }
+        let delay = ceil_ms(*pause);
+        match cuts.last_mut() {
+            // Without a pause, a part goes in the same write as the one before.
+            Some(last) if delay == 0 => last.1 = end,
+            Some(_) => cuts.push((start, end, delay)),
+            None => cuts.push((start, end, 0)),
+        }
+        start = end;
+    }
+    if start != wire.len() {
+        return None;
+    }
+    Some(
+        cuts.into_iter()
+            .map(|(s, e, d)| Segment::delayed(d, wire.slice(s..e)))
+            .collect(),
+    )
+}
+
+/// The HTTP/1 engine's interim writes for interim responses of the profile: each its exact
+/// bytes after its pause.
+pub fn interim_h1(interim: &[InterimResponse]) -> Vec<Interim> {
+    interim
+        .iter()
+        .map(|i| Interim {
+            delay_ms: ceil_ms(i.delay),
+            payload: Payload::Raw {
+                segments: vec![Segment::new(Bytes::from(i.message.wire_bytes()))],
+            },
+        })
+        .collect()
+}
+
 /// The HTTP/1 plan for a profile answer.
 pub fn to_h1(plan: &ResponsePlan) -> H1Plan {
-    let response = match &plan.message {
+    let mut response = match &plan.message {
         None => Payload::None,
-        Some(m) => Payload::Raw {
-            segments: vec![Segment::new(Bytes::from(m.wire_bytes()))],
-        },
+        Some(m) => {
+            let wire = Bytes::from(m.wire_bytes());
+            let paced = match (m, &plan.annotations.timing) {
+                (PlannedMessage::Http(h), Some(t)) => {
+                    paced_parts(h, t).and_then(|p| segments(&wire, &p))
+                }
+                _ => None,
+            };
+            Payload::Raw {
+                segments: paced.unwrap_or_else(|| vec![Segment::new(wire)]),
+            }
+        }
+    };
+    let interim = interim_h1(&plan.interim);
+    let delay_ms = if interim.is_empty() {
+        ceil_ms(plan.delay)
+    } else {
+        // The first interim response's pause counts from the end of the request; the answer
+        // follows the last one after what remains of its delay.
+        let rest = ceil_ms(plan.delay_after_interim());
+        if rest > 0 {
+            match &mut response {
+                Payload::Raw { segments } => {
+                    if let Some(first) = segments.first_mut() {
+                        first.delay_ms = first.delay_ms.saturating_add(rest);
+                    }
+                }
+                // A silent answer still waits before its connection fate.
+                Payload::None => {
+                    response = Payload::Raw {
+                        segments: vec![Segment::delayed(rest, Bytes::new())],
+                    };
+                }
+                Payload::Message(_) => {}
+            }
+        }
+        0
     };
     H1Plan {
-        delay_ms: ceil_ms(plan.delay),
-        interim: Vec::new(),
+        delay_ms,
+        interim,
         response,
         after: after(plan.connection),
     }
@@ -108,8 +293,34 @@ fn h2_fields<'a>(headers: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Vec<Res
         .collect()
 }
 
-/// The HTTP/2 plan for a profile answer.
-pub fn to_h2(plan: &ResponsePlan) -> H2Plan {
+/// The (name, value) pairs of a parsed head, in order (lines without a colon left out).
+pub fn head_fields(head: &ResponseHead) -> Vec<(Bytes, Bytes)> {
+    head.headers
+        .iter()
+        .filter(|h| h.has_colon)
+        .map(|h| (h.name.bytes().clone(), h.value.bytes().clone()))
+        .collect()
+}
+
+/// The pause before each DATA frame that spreads `timing`'s body time over a body of
+/// `body_len` bytes sent in frames of at most `max_frame` bytes.
+fn data_delay(timing: &TimingPlan, body_len: usize, max_frame: u32) -> u64 {
+    if body_len == 0 {
+        return 0;
+    }
+    let total = timing
+        .chunk_gaps
+        .iter()
+        .fold(timing.last_byte, |acc, g| acc.saturating_add(*g));
+    let frame = usize::try_from(max_frame.max(1)).unwrap_or(usize::MAX);
+    let frames = body_len.div_ceil(frame).max(1);
+    let frames = u32::try_from(frames).unwrap_or(u32::MAX);
+    ceil_ms(total / frames)
+}
+
+/// The HTTP/2 plan for a profile answer; `max_frame` is the persona's
+/// `data.max_frame_size` (to spread a timing plan over the DATA frames).
+pub fn to_h2(plan: &ResponsePlan, max_frame: u32) -> H2Plan {
     let delay_ms = ceil_ms(plan.delay);
     match plan.connection {
         ConnectionDisposition::Reset => {
@@ -121,30 +332,40 @@ pub fn to_h2(plan: &ResponsePlan) -> H2Plan {
         ConnectionDisposition::Hang(_) => return H2Plan::NoResponse,
         _ => {}
     }
-    let parsed = match &plan.message {
+    let parsed: Option<(u16, Vec<(Bytes, Bytes)>, Bytes)> = match &plan.message {
         None => {
             return H2Plan::Close { delay_ms };
         }
         // A status line without a code cannot be expressed in HTTP/2: the stream is reset.
-        Some(PlannedMessage::Http(m)) => m.status_code.map(|status| ParsedResponse {
-            status,
-            headers: m
-                .headers
-                .iter()
-                .filter_map(|h| match h {
-                    PlannedHeader::Pair { name, value, .. } => Some((name.clone(), value.clone())),
-                    PlannedHeader::Raw(raw) => split_raw_header(raw),
-                })
-                .collect(),
-            body: m.body.clone(),
+        Some(PlannedMessage::Http(m)) => m.status_code.map(|status| {
+            (
+                status,
+                m.headers
+                    .iter()
+                    .filter_map(|h| match h {
+                        PlannedHeader::Pair { name, value, .. } => {
+                            Some((name.clone(), value.clone()))
+                        }
+                        PlannedHeader::Raw(raw) => split_raw_header(raw),
+                    })
+                    .collect(),
+                m.body.clone(),
+            )
         }),
-        Some(PlannedMessage::Raw(b)) => parse_response(b),
+        Some(PlannedMessage::Raw(b)) => read_response(b, false).and_then(|p| {
+            p.head
+                .status_code
+                .map(|s| (s, head_fields(&p.head), p.body.data.into_bytes()))
+        }),
     };
     match parsed {
-        Some(p) => {
-            let mut r = H2Response::new(p.status);
-            r.headers = h2_fields(p.headers.iter().map(|(n, v)| (n.as_ref(), v.as_ref())));
-            r.body = p.body;
+        Some((status, headers, body)) => {
+            let mut r = H2Response::new(status);
+            r.headers = h2_fields(headers.iter().map(|(n, v)| (n.as_ref(), v.as_ref())));
+            if let Some(t) = &plan.annotations.timing {
+                r.data_delay_ms = data_delay(t, body.len(), max_frame);
+            }
+            r.body = body;
             r.delay_ms = delay_ms;
             H2Plan::Respond(r)
         }
@@ -155,13 +376,19 @@ pub fn to_h2(plan: &ResponsePlan) -> H2Plan {
     }
 }
 
-/// The HTTP/2 plan for an HTTP/1 response from a twin.
-pub fn twin_to_h2(bytes: &[u8]) -> H2Plan {
-    match parse_response(bytes) {
-        Some(p) => {
-            let mut r = H2Response::new(p.status);
-            r.headers = h2_fields(p.headers.iter().map(|(n, v)| (n.as_ref(), v.as_ref())));
-            r.body = p.body;
+/// The HTTP/2 plan for an HTTP/1 response from a twin: reset when the twin's answer could
+/// not be read whole.
+pub fn twin_to_h2(answer: &TwinAnswer) -> H2Plan {
+    match answer
+        .parsed
+        .as_ref()
+        .and_then(|p| p.head.status_code.map(|s| (s, p)))
+    {
+        Some((status, p)) => {
+            let mut r = H2Response::new(status);
+            let fields = head_fields(&p.head);
+            r.headers = h2_fields(fields.iter().map(|(n, v)| (n.as_ref(), v.as_ref())));
+            r.body = p.body.data.bytes().clone();
             H2Plan::Respond(r)
         }
         None => H2Plan::Reset {
@@ -182,146 +409,114 @@ fn split_raw_header(raw: &Bytes) -> Option<(Bytes, Bytes)> {
     Some((Bytes::copy_from_slice(name), Bytes::copy_from_slice(value)))
 }
 
-/// An HTTP/1 response read back from bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParsedResponse {
-    /// Status code.
-    pub status: u16,
-    /// Header fields in order.
-    pub headers: Vec<(Bytes, Bytes)>,
-    /// Decoded body (de-chunked).
-    pub body: Bytes,
+fn parse(b: &[u8], head_request: bool, at_eof: bool) -> ResponseParse {
+    rsh_http::parse_response(
+        b,
+        &ResponseContext {
+            head_request,
+            connect_request: false,
+            at_eof,
+        },
+        &ResponseLimits::default(),
+    )
 }
 
-fn head_end(b: &[u8]) -> Option<(usize, usize)> {
-    let limit = b.len().min(MAX_HEAD);
-    let window = b.get(..limit)?;
-    if let Some(i) = window.windows(4).position(|w| w == b"\r\n\r\n") {
-        return Some((i, i.saturating_add(4)));
+/// Reads a complete HTTP/1 response (the final one; interim 1xx responses are kept in
+/// `interim`) from bytes that end where the stream ended.
+pub fn read_response(b: &[u8], head_request: bool) -> Option<ParsedResponse> {
+    match parse(b, head_request, true) {
+        ResponseParse::Complete { response, .. } => Some(*response),
+        _ => None,
     }
-    window
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|i| (i, i.saturating_add(2)))
 }
 
-struct Head {
-    status: u16,
-    headers: Vec<(Bytes, Bytes)>,
-    body_start: usize,
+/// The head of the final response in `b`, also when its body is cut short.
+pub fn read_head(b: &[u8]) -> Option<ResponseHead> {
+    match parse(b, true, true) {
+        ResponseParse::Complete { response, .. } => Some(response.head),
+        _ => None,
+    }
 }
 
-fn parse_head(b: &[u8]) -> Option<Head> {
-    let (end, body_start) = head_end(b)?;
-    let head = b.get(..end)?;
-    let mut lines = head.split(|&c| c == b'\n');
-    let status_line = lines.next()?;
-    let mut parts = status_line.split(|&c| c == b' ');
-    let version = parts.next()?;
-    if !version.starts_with(b"HTTP/") {
-        return None;
-    }
-    let code = parts.next()?;
-    let status: u16 = std::str::from_utf8(code).ok()?.trim().parse().ok()?;
-    let mut headers = Vec::new();
-    for line in lines.take(MAX_FIELDS) {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if let Some(c) = line.iter().position(|&x| x == b':') {
-            let name = line.get(..c)?;
-            let value = line.get(c.saturating_add(1)..)?.trim_ascii();
-            headers.push((Bytes::copy_from_slice(name), Bytes::copy_from_slice(value)));
-        }
-    }
-    Some(Head {
-        status,
-        headers,
-        body_start,
+fn connection_close(head: &ResponseHead) -> bool {
+    head.headers.iter().filter(|h| h.is("connection")).any(|h| {
+        h.value
+            .split(|&c| c == b',')
+            .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"close"))
     })
 }
 
-fn header<'a>(h: &'a [(Bytes, Bytes)], name: &str) -> Option<&'a Bytes> {
-    h.iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(name.as_bytes()))
-        .map(|(_, v)| v)
+/// A twin's HTTP/1 answer to one relayed request.
+#[derive(Clone, Debug)]
+pub struct TwinAnswer {
+    /// What the client is sent: the twin's bytes up to the end of its response.
+    pub bytes: Bytes,
+    /// The client connection closes after it (close-delimited body, `Connection: close`, a
+    /// tunnel, or an answer that could not be read whole).
+    pub close: bool,
+    /// The twin connection can carry the next request (a cleanly framed answer and nothing
+    /// after it).
+    pub reusable: bool,
+    /// The response, when it was read whole.
+    pub parsed: Option<Box<ParsedResponse>>,
+    /// The final response's head, also when its body was cut short.
+    pub head: Option<ResponseHead>,
 }
 
-fn content_length(h: &[(Bytes, Bytes)]) -> Option<usize> {
-    std::str::from_utf8(header(h, "content-length")?)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
-}
-
-fn is_chunked(h: &[(Bytes, Bytes)]) -> bool {
-    header(h, "transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().windows(7).any(|w| w == b"chunked"))
-}
-
-/// Decodes a chunked body; `Some((body, consumed))` once the last chunk and trailers are in.
-fn dechunk(b: &[u8]) -> Option<(Vec<u8>, usize)> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let rest = b.get(pos..)?;
-        let eol = rest.windows(2).position(|w| w == b"\r\n")?;
-        let line = rest.get(..eol)?;
-        let size_txt = line.split(|&c| c == b';').next()?;
-        let size = usize::from_str_radix(std::str::from_utf8(size_txt).ok()?.trim(), 16).ok()?;
-        pos = pos.checked_add(eol)?.checked_add(2)?;
-        if size == 0 {
-            // Trailers until an empty line.
-            loop {
-                let rest = b.get(pos..)?;
-                let eol = rest.windows(2).position(|w| w == b"\r\n")?;
-                pos = pos.checked_add(eol)?.checked_add(2)?;
-                if eol == 0 {
-                    return Some((out, pos));
+impl TwinAnswer {
+    /// Reads `bytes`, the twin's side of one exchange; `at_eof`: the twin closed or went
+    /// quiet (a close-delimited body ends there), rather than the boundary completing.
+    pub fn read(bytes: Bytes, head_request: bool, at_eof: bool) -> Self {
+        let parsed = match parse(&bytes, head_request, at_eof) {
+            ResponseParse::Incomplete if !at_eof => parse(&bytes, head_request, true),
+            other => other,
+        };
+        match parsed {
+            ResponseParse::Complete { response, consumed } => {
+                let framed = !matches!(
+                    response.framing,
+                    ResponseFraming::CloseDelimited | ResponseFraming::Tunnel
+                );
+                let close = !framed || connection_close(&response.head);
+                let whole = consumed >= bytes.len();
+                let out = bytes.slice(..consumed.min(bytes.len()));
+                Self {
+                    bytes: out,
+                    close,
+                    // Bytes after the response leave the twin connection out of step.
+                    reusable: !close && whole && !at_eof,
+                    head: Some(response.head.clone()),
+                    parsed: Some(response),
                 }
             }
+            ResponseParse::Incomplete | ResponseParse::Invalid { .. } => Self {
+                head: read_head(&bytes),
+                bytes,
+                close: true,
+                reusable: false,
+                parsed: None,
+            },
         }
-        let data = b.get(pos..pos.checked_add(size)?)?;
-        out.extend_from_slice(data);
-        pos = pos.checked_add(size)?.checked_add(2)?;
-        if pos > b.len() {
-            return None;
-        }
+    }
+
+    /// Status code of the final response.
+    pub fn status(&self) -> Option<u16> {
+        self.head.as_ref().and_then(|h| h.status_code)
+    }
+
+    /// Decoded body length, when the response was read whole.
+    pub fn body_len(&self) -> Option<usize> {
+        self.parsed.as_ref().map(|p| p.body.data.len())
     }
 }
 
-/// Parses a complete HTTP/1 response (final response; interim 1xx responses are skipped).
-pub fn parse_response(b: &[u8]) -> Option<ParsedResponse> {
-    let mut start = 0usize;
-    for _ in 0..8 {
-        let rest = b.get(start..)?;
-        let head = parse_head(rest)?;
-        let body_bytes = rest.get(head.body_start..)?;
-        if (100..200).contains(&head.status) {
-            start = start.checked_add(head.body_start)?;
-            continue;
-        }
-        let body = if is_chunked(&head.headers) {
-            Bytes::from(dechunk(body_bytes).map(|(d, _)| d).unwrap_or_default())
-        } else if let Some(n) = content_length(&head.headers) {
-            Bytes::copy_from_slice(body_bytes.get(..n.min(body_bytes.len()))?)
-        } else {
-            Bytes::copy_from_slice(body_bytes)
-        };
-        return Some(ParsedResponse {
-            status: head.status,
-            headers: head.headers,
-            body,
-        });
-    }
-    None
+/// Whether a twin's answer is delimited by the connection closing.
+pub fn close_delimited(bytes: &[u8], head_request: bool) -> bool {
+    TwinAnswer::read(Bytes::copy_from_slice(bytes), head_request, true).close
 }
 
-/// Status code of the first final response in `b`, if readable.
-pub fn status_of(b: &[u8]) -> Option<u16> {
-    parse_response(b).map(|p| p.status)
-}
-
-/// Tells the twin relay when an HTTP/1 response is complete.
+/// Tells the twin relay when an HTTP/1 response is complete (rsh-http's response framing;
+/// a close-delimited body completes only when the twin closes or goes quiet).
 #[derive(Debug, Clone, Copy)]
 pub struct Http1Boundary {
     /// The request was HEAD: no body follows the head.
@@ -330,32 +525,10 @@ pub struct Http1Boundary {
 
 impl ResponseBoundary for Http1Boundary {
     fn is_complete(&self, response: &[u8]) -> bool {
-        let mut start = 0usize;
-        for _ in 0..8 {
-            let Some(rest) = response.get(start..) else {
-                return false;
-            };
-            let Some(head) = parse_head(rest) else {
-                return false;
-            };
-            if (100..200).contains(&head.status) {
-                start = start.saturating_add(head.body_start);
-                continue;
-            }
-            if self.head_request || head.status == 204 || head.status == 304 {
-                return true;
-            }
-            let body = rest.get(head.body_start..).unwrap_or_default();
-            if is_chunked(&head.headers) {
-                return dechunk(body).is_some();
-            }
-            return match content_length(&head.headers) {
-                Some(n) => body.len() >= n,
-                // Close-delimited: complete when the twin closes or goes quiet.
-                None => false,
-            };
-        }
-        false
+        matches!(
+            parse(response, self.head_request, false),
+            ResponseParse::Complete { .. }
+        )
     }
 }
 
@@ -382,17 +555,21 @@ mod tests {
         assert!(!b.is_complete(&chunked[..chunked.len() - 2]));
         assert!(b.is_complete(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"));
         assert!(!b.is_complete(b"HTTP/1.1 200 OK\r\n\r\nclose-delimited"));
-        let p = parse_response(chunked).expect("parse");
-        assert_eq!(p.status, 200);
-        assert_eq!(p.body.as_ref(), b"abc");
+        let p = read_response(chunked, false).expect("parse");
+        assert_eq!(p.head.status_code, Some(200));
+        assert_eq!(p.body.data.as_slice(), b"abc");
     }
 
     #[test]
     fn h2_translation_drops_connection_fields() {
-        let plan = twin_to_h2(
-            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nX-A: b\r\nContent-Length: 2\r\n\r\nno",
+        let answer = TwinAnswer::read(
+            Bytes::from_static(
+                b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nX-A: b\r\nContent-Length: 2\r\n\r\nno",
+            ),
+            false,
+            true,
         );
-        match plan {
+        match twin_to_h2(&answer) {
             H2Plan::Respond(r) => {
                 assert_eq!(r.status, 404);
                 assert!(r.headers.iter().all(|f| f.name.as_ref() != b"connection"));
@@ -401,5 +578,20 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn close_delimited_answers() {
+        assert!(close_delimited(b"HTTP/1.1 200 OK\r\n\r\nbody", false));
+        assert!(!close_delimited(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody",
+            false
+        ));
+        assert!(close_delimited(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\nbody",
+            false
+        ));
+        assert!(!close_delimited(b"HTTP/1.1 204 No Content\r\n\r\n", false));
+        assert!(!close_delimited(b"HTTP/1.1 200 OK\r\n\r\n", true));
     }
 }

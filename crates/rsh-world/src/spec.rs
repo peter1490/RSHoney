@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::WorldError;
 use crate::model::HostRole;
 use crate::naming::NamingConvention;
-use crate::net::Ipv4Net;
+use crate::net::{Ipv4Net, Ipv6Net};
 
 /// Largest specification document accepted, in bytes.
 pub const MAX_SPEC_BYTES: usize = 1 << 20;
@@ -54,6 +54,58 @@ pub struct PublicCaSpec {
     pub key_bits: u32,
 }
 
+/// How interface identifiers (the low 64 bits) of IPv6 addresses are chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceIdScheme {
+    /// The IPv4 address's last octet written as hexadecimal digits that read as the decimal
+    /// value (`10.1.10.25` gives `::25`), the usual habit for statically numbered servers.
+    V4Suffix,
+    /// Modified EUI-64 from the interface's MAC address (SLAAC without privacy extensions).
+    Eui64,
+    /// Random 64-bit identifiers (SLAAC with stable-privacy or temporary addresses).
+    Random,
+}
+
+/// Dual-stack addressing. Absent: the world is IPv4 only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ipv6Spec {
+    /// Private prefix the subnets' /64s are carved from: a unique-local (`fc00::/7`) prefix of
+    /// length 48 or shorter. A random unique-local /48 (RFC 4193) when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<Ipv6Net>,
+    /// Public prefix the organisation pretends to own, supplied by the operator; a /48 of the
+    /// documentation prefix `2001:db8::/32` (RFC 3849) when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_prefix: Option<Ipv6Net>,
+    /// Interface identifiers of servers and network devices.
+    #[serde(default = "v4_suffix")]
+    pub servers: InterfaceIdScheme,
+    /// Interface identifiers of workstations.
+    #[serde(default = "random_ids")]
+    pub workstations: InterfaceIdScheme,
+}
+
+fn v4_suffix() -> InterfaceIdScheme {
+    InterfaceIdScheme::V4Suffix
+}
+
+fn random_ids() -> InterfaceIdScheme {
+    InterfaceIdScheme::Random
+}
+
+impl Default for Ipv6Spec {
+    fn default() -> Self {
+        Self {
+            prefix: None,
+            public_prefix: None,
+            servers: InterfaceIdScheme::V4Suffix,
+            workstations: InterfaceIdScheme::Random,
+        }
+    }
+}
+
 /// How much content to generate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -74,6 +126,12 @@ pub struct ContentSpec {
     pub workstations: bool,
     /// Generate directory entries.
     pub directory: bool,
+    /// Non-decoy servers that also get shell histories, process lists, home-directory files
+    /// and logs (jump hosts first), so that lateral movement from a decoy finds lived-in hosts.
+    pub background_hosts: u32,
+    /// Staff turnover per year, per mille of the active headcount: a refresh removes and hires
+    /// about this many people over its window.
+    pub turnover_permille_per_year: u32,
 }
 
 impl Default for ContentSpec {
@@ -87,6 +145,8 @@ impl Default for ContentSpec {
             log_tail_days: 3,
             workstations: true,
             directory: true,
+            background_hosts: 6,
+            turnover_permille_per_year: 120,
         }
     }
 }
@@ -183,6 +243,9 @@ pub struct WorldSpec {
     /// Bounds.
     #[serde(default)]
     pub limits: Limits,
+    /// Dual-stack addressing; IPv4 only when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<Ipv6Spec>,
 }
 
 impl WorldSpec {
@@ -212,6 +275,7 @@ impl WorldSpec {
             naming: None,
             content: ContentSpec::default(),
             limits: Limits::default(),
+            ipv6: None,
         }
     }
 
@@ -263,6 +327,8 @@ impl WorldSpec {
             || c.home_directories > l.max_people
             || c.cms_posts > 10_000
             || c.log_tail_days > 366
+            || c.background_hosts > l.max_hosts
+            || c.turnover_permille_per_year > 1000
         {
             return invalid("content volumes are out of range".into());
         }
@@ -294,6 +360,20 @@ impl WorldSpec {
         for d in self.domains.iter().chain(&self.external_domains) {
             if !crate::check::is_dns_name(d) {
                 return invalid(format!("`{d}` is not a DNS name"));
+            }
+        }
+        if let Some(v6) = &self.ipv6 {
+            if let Some(p) = v6.prefix
+                && (p.prefix() > 48 || !p.is_unique_local())
+            {
+                return invalid(
+                    "ipv6.prefix must be a unique-local (fc00::/7) /48 or larger".into(),
+                );
+            }
+            if let Some(p) = v6.public_prefix
+                && (p.prefix() > 56 || p.is_unique_local())
+            {
+                return invalid("ipv6.public_prefix must be a global /56 or larger".into());
             }
         }
         if let Some(n) = self.private_supernet {

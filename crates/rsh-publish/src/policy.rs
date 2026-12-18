@@ -171,6 +171,10 @@ pub struct FeedPolicy {
     /// Fewest labels in a published domain (2 refuses bare top-level domains).
     #[serde(default = "default_min_labels")]
     pub min_domain_labels: u8,
+    /// Public-suffix list supplied by the operator: a domain that is itself a public suffix
+    /// (a registry-level name) is refused (`public_suffix`). Off when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_suffix: Option<crate::psl::PublicSuffixPolicy>,
     /// Size limits.
     #[serde(default)]
     pub limits: ValueLimits,
@@ -207,6 +211,9 @@ pub enum PolicyError {
     /// A URL scheme is not lower-case ASCII.
     #[error("invalid URL scheme in policy")]
     Scheme,
+    /// The public-suffix list could not be loaded.
+    #[error(transparent)]
+    PublicSuffix(#[from] crate::psl::PublicSuffixError),
 }
 
 impl FeedPolicy {
@@ -234,6 +241,7 @@ impl FeedPolicy {
             aggregation: None,
             url_schemes: default_schemes(),
             min_domain_labels: default_min_labels(),
+            public_suffix: None,
             limits: ValueLimits::default(),
         }
     }

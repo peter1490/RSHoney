@@ -19,6 +19,10 @@ hmac = { workspace = true }
 md-5 = { workspace = true }
 # CredSSP version 5+ binding hash.
 sha2 = { workspace = true }
+# Standard RDP security: session key derivation (SHA-1 with MD5) and the RSA decryption of the
+# client random (pure Rust, MIT OR Apache-2.0).
+sha1 = { workspace = true }
+num-bigint = "0.5"
 
 [dev-dependencies]
 proptest = { workspace = true }

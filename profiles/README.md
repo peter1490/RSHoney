@@ -56,7 +56,9 @@ rsh-lab diff --analysis lab/out/work/analysis.json \
 
 nginx 1.28.3 is produced by the same commands with `nginx-1.28.3`, `lab/refs/nginx-1.28.3/a/target.yaml`
 and `profiles/nginx/1.28.3/compiler.yaml`: no code differs between the two versions, every
-difference between the bundles comes from the captures.
+difference between the bundles comes from the captures. Apache httpd 2.4.72 is produced by the
+same commands with `httpd-2.4.72`, `lab/refs/httpd-2.4.72/a/target.yaml`,
+`profiles/apache-httpd/2.4.72/compiler.yaml` and `--captures-out lab/out/replica-httpd-2472`.
 
 The commands must run from the checkout root: `sources.json` records paths relative to it.
 The gate's replay runs one warm-up repetition (captured and discarded), then one capture per
@@ -99,8 +101,12 @@ Not proved:
   distribution.
 - Behaviour with another persona than the illustrative one, under load, after long uptime,
   or across connections beyond the flows the compiler proved.
-- Connection-policy limits other than the observed ones (keep-alive idle timeout): other
-  limits are the engine's defaults.
+- Connection-policy values the captures do not determine: the compile report lists each
+  derived value with its probes (`connection-policy`) and each one left at the engine's
+  default with the reason (`connection-policy-unknown`). The published bundles derive the
+  keep-alive idle timeout and, for Apache 2.4.72, `max_requests`, the interim
+  `100 Continue` and the request-line limit; limits, grammar and timeouts that only
+  `http-malformed` exercises are not part of a published bundle.
 
 ## Privacy
 
@@ -112,19 +118,88 @@ appear are the lab's own: loopback ports of the gateway, the lab's internal netw
 
 ## Profiles
 
-Both bundles: corpus `http-core` v1 (176 probes), lab variant A, 10 reference runs per probe,
-compiled **without `--partial`**, gated with 10 replica repetitions. Of the 176 probes, 19 are
-TLS probes: they are not compiled (skipped: this gate replays HTTP over TCP only) and not
-replayed. The other 157 are compiled: 154 by an exact route, 3 by the class rule
-`notfound@GET` (trained on 2 probes, the third held out and predicted through the runtime).
+Every bundle: lab variant A, 10 reference runs per probe, compiled **without `--partial`**,
+gated with 10 replica repetitions on every corpus set it was compiled from. TLS probes are
+not compiled (skipped: the gate replays HTTP over TCP only) and not replayed: 19 of the 176
+`http-core` probes, 229 of the 242 `wordpress` probes.
 
-| profile | image | routes | bytes | timing classes tested / failed | omnibus (van Elteren) | `range` (140 vs 140) |
-|---|---|---|---|---|---|---|
-| [`nginx/1.30.9`](nginx/1.30.9/reports/build.md) | `nginx:1.30.9-alpine@sha256:83cc137b…` | 148 | 157/157 | 98 / 0 (smallest adjusted p 0.12) | z = -0.36, p = 0.72, P(replica slower) = 0.496 | medians 629 / 648 µs, D = 0.129 (fails at 0.243) |
-| [`nginx/1.28.3`](nginx/1.28.3/reports/build.md) | `nginx:1.28.3-alpine@sha256:a8b39bd9…` | 149 | 157/157 | 98 / 0 (smallest adjusted p 0.36) | z = 1.27, p = 0.20, P(replica slower) = 0.513 | medians 667 / 652 µs, D = 0.086 (fails at 0.243) |
+| profile | image | sets | routes | bytes | timing classes tested / failed | omnibus (van Elteren) | `range` (140 vs 140) |
+|---|---|---|---|---|---|---|---|
+| [`nginx/1.30.9`](nginx/1.30.9/reports/build.md) | `nginx:1.30.9-alpine@sha256:83cc137b…` | `http-core` | 148 | 157/157 | 98 / 0 (smallest adjusted p 0.12) | z = -0.36, p = 0.72, P(replica slower) = 0.496 | medians 629 / 648 µs, D = 0.129 (fails at 0.243) |
+| [`nginx/1.28.3`](nginx/1.28.3/reports/build.md) | `nginx:1.28.3-alpine@sha256:a8b39bd9…` | `http-core` | 149 | 157/157 | 98 / 0 (smallest adjusted p 0.36) | z = 1.27, p = 0.20, P(replica slower) = 0.513 | medians 667 / 652 µs, D = 0.086 (fails at 0.243) |
+| [`apache-httpd/2.4.72`](apache-httpd/2.4.72/reports/build.md) | `httpd:2.4.72-alpine@sha256:d56f7c9e…` | `http-core`, `http-class` | 361 | 157/157, 233/233 | 98 / 0 (smallest adjusted p 0.21); 8 / 0 (0.96) | core z = 2.88, p = 0.0039 (adjusted 0.39), P = 0.530; class z = -1.78, p = 0.074 (adjusted 0.67), P = 0.485 | medians 837 / 837 µs, D = 0.050 (fails at 0.243) |
+| [`wordpress/7.2.0`](wordpress/7.2.0/reports/build.md) | `rshlab/wordpress-lamp:deb13-apache2.4.71-php8.4.28-mariadb11.8.9` (local build), core archive sha256 `acacf7a3…` | `wordpress` (13 plain-HTTP probes) | 14 | 13/13 | 12 / 0 (smallest adjusted p 1.00) | z = -0.30, p = 0.76, P = 0.489 (detects ≥ 0.131) | — |
 
-Verdict of both gates: **Pass** (bytes and timing; tools, fingerprints, detectors and
+Verdict of every gate: **Pass** (bytes and timing; tools, fingerprints, detectors and
 consistency not measured, waived).
+
+### Apache httpd 2.4.72
+
+Revision of 2026-12-17 compiled from `http-core` (capture `…T112848Z-16bb`) and `http-class`
+(`…T114801Z-a0f3`) together. It replaced the `http-core`-only revision of the same day after
+passing the gate on both sets. 361 routes: 276 probes by an exact route, 90 by parametric
+routes, 24 by three accepted class rules (`notfound@GET`, `header@GET`, `limits@GET path /`).
+Two forms nginx did not need:
+
+- **Interim response**: Apache answers `Expect: 100-continue` (`post-expect-100`) with
+  `HTTP/1.1 100 Continue` before the body. It compiles to the engine's
+  `connection_policy.interim` (requests declaring a body, HTTP/1.1 and later: what was
+  observed). The probe's first-byte timing is the engine's interim, not the route's padded
+  answer: its residual (about −0.6 ms) is the only one far from zero.
+- **Request position**: `Keep-Alive: timeout=5, max=<101 − n>` on the n-th request of a
+  connection compiles to the counted value `${request_count(offset=100, step=-1)}` (107
+  answers at positions 1–100), so identical requests at different positions share a route.
+  `max_requests = 101` is derived from `pipeline-120` (101 answers, then FIN), with the edit
+  of the last allowed answer (`Keep-Alive` removed, `Connection: close`). Keep-alive idle
+  timeout 5005 ms (`keepalive-timeout`); `max_request_line` 8115 bytes (`q-16k` refused with
+  414).
+
+`notfound@GET` lists 64 exceptions (existing resources, each answered by its exact route);
+an unseen path gets the rule's 404 as Apache gives. Variant B (persona `kestrel`, 3 runs of
+`http-core`, manifest in `reports/`) was captured to check the persona bindings: B serves
+another site, so A and B cannot be compiled together, but the bindings of dates, site title,
+tagline, telephone, organisation, city and admin e-mail follow the persona, and the
+`server_names` values turn out to be the client's `Host` reflected. The bundle's facts stay
+`unconfirmed` in the analysis of A alone.
+
+`http-malformed` (149 probes, capture `…T142922Z-71d6`) and the format-2 set `http-state`
+(22 probes, `…T142339Z-7319`) were captured too. `http-state` compiles completely (partial
+compile: 17 exact or parametric, 3 class, 1 policy); `http-malformed` compiles with 4 probes
+dropped, so no strict bundle includes it: `leading-crlf` (2 empty lines, answered 200) and
+`many-leading-crlf` (200, refused with 400) differ only in the number of leading empty
+lines, which the engine's grammar (`leading_empty_lines`: allowed or not) cannot express;
+Apache answers incomplete heads with `408` after 20 s once the request line is complete
+(`partial-headers`, `slowloris-25s`, hence `byte-split`, the same bytes sent fast) and closes
+silently before (`partial-request-line`); the compiler has no route form for an answer to a
+header timeout.
+
+### Apache httpd 2.4.65 (compiled, not published)
+
+`httpd:2.4.65-alpine@sha256:07b2fabb…` through the same pipeline (`compiler.yaml` here,
+lab ref `httpd-2.4.65`): `http-core` and `http-class` analyse with every field classified
+(1533 and 871) and compile strict to 363 routes (276 exact, 90 parametric, 24 by class
+rules, 19 TLS skipped). The gate gives **bytes 157/157 and 233/233** and no runtime miss, but
+**timing failed** twice, on two pairs of captures (15:26/15:45 and 18:00/18:19): in both, the
+reference was the slower side (replica slower in 61 and 38 of the 157 `http-core` probes;
+pooled medians 1392 µs reference, 1273 µs replica). The reference captures' connect times
+(median 237–279 µs, against 204 µs for 2.4.72 and 159 µs for the replica) show a slower
+capture path at the time of capture, not a property of 2.4.65. The bundle is not published;
+`reports/` holds the analyses, compile report, capture manifests and the failed `build.md`
+of the second attempt. `http-malformed` was captured too (1490 runs) and not compiled.
+
+### WordPress 7.2.0
+
+Captured 2026-12-17 (`wordpress-7.2.0-A-immediate-20261217T152532Z-0616`, all 242 probes, 10
+runs each; analysis 10 580 fields, all classified). Only the 13 probes of `plain-http.yaml`
+are HTTP over TCP; the other 229 are HTTPS and are skipped by the compile and the gate. The
+13 compile to 12 exact routes and one parametric route; responses are whole WordPress pages
+(up to about 120 KB) whose persona content (site title, URL, post titles, user names, page
+slugs) is written from persona facts, list facts by position (`users.display_names.2`,
+`page_slugs.1`). A `Host` that is the decoy's address (`http-host-addr`) is told apart from
+the persona host name by its IP-literal form. Persona bindings are `unconfirmed` (variant B,
+persona `kestrel`, was not captured); the timing figures (`reports/diff-wordpress.md`) are
+computed on the 13 replayed probes. A short persona value inside other text is bound by
+coincidence when it matches (`contact` in `contact-form-7` was bound to `page_slugs.1`).
 
 ### The timing test, and what it can detect
 
@@ -188,31 +263,49 @@ Both bundles were compiled by the same code and configuration (only the identity
 | `range-unit` | own route, 200 OK | same answer as `range-many` (one route) |
 | every answer | `Server: nginx/1.28.3` | `Server: nginx/1.30.9` |
 
-### Generalisation beyond `http-core` (nginx 1.30.9; partial compiles, not published as bundles)
+### Generalisation beyond `http-core` (nginx 1.30.9; compiled and gated, not published)
 
-`reports/compile-http-class-partial.md` and `reports/compile-http-malformed-partial.md` are
-partial compiles of the two other corpus sets captured on the same reference (10 runs per
-probe; analyses in `reports/analysis-http-*.md`). They test generalisation layers: a class
-rule is accepted only if, trained on part of its family, it predicts the held-out members
-through the real runtime and reproduces every member, and still predicts the held-out members
-of the rules accepted before it.
+The three HTTP sets were captured again on the same reference (2026-12-17, 10 runs per probe:
+`http-malformed` `…T125153Z-94ae`, `http-class` `…T133904Z-8154`, `http-core`
+`…T133906Z-3056`) and compiled together **strict**: 423 routes, no probe dropped (383 exact,
+90 parametric, 58 by eight accepted class rules, 7 by the connection policy alone, 20 skipped:
+TLS, or no `recv` step). The 33 `http-malformed` probes the earlier partial compile dropped
+all compile now, through the connection policy derived from the captures (crates/rsh-lab
+README, compiler step 0): limits `max_request_line` 8115, `max_header_line` 8103, `max_head`
+8280 bytes, `max_headers` raised to 1003 lines so that the head limit fires first as it did;
+the request-line grammar (method bytes: tchar without lower case; CR must be followed by LF;
+a line ending after the method refused; SP only); `parse.version` (2 digits, no leading zeros;
+`HTTP/3`, read by nginx unlike other versions, stays on its exact route); initial-idle 60006
+ms, header 60010 ms and keep-alive 65012 ms timeouts; FIN-first lingering close, with a route-level 5 s hang for
+the two probes whose close nginx delayed (`chunk-no-last`, `cl-long-wait`). Absolute-form
+targets holding `{{target.addr}}` compile to a target-pattern route.
 
-- **`http-class`** (233 probes): five class rules accepted: `notfound@GET` (140 members, 92
-  trained, 48 held out), `header@GET` (17: 11 / 6), `autoindex` (6: 4 / 2), `query path /`
-  (9: 6 / 3) and `limits path /` (4: 3 / 1). 176 probes are answered by a class rule, 43 by
-  an exact route and 13 by a parametric route: 61 routes instead of 211. Rejected, with the
-  counter-example: `deep`, `normalise`, `query`, `limits` (mixing an existing page with missing
-  ones; their per-path parts were proposed and two accepted) and the parametric `/{p}`. One
-  probe dropped (`q-16k`: a request line beyond the engine's 16 KiB limit). `notfound@GET`
-  lists 22 exceptions, percent-encoded paths that nginx normalises: an unseen request of that
-  shape gets the rule's 404.
-- **`http-malformed`** (149 probes): 104 exact, 11 by two accepted class rules
-  (`limits@GET@no-version` 3 / 1, `request-line@GET path /` 5 / 2), 1 skipped (no `recv`
-  step), 33 dropped with a reason. 9 answers that nginx gives to request lines it rejects on
-  their first bytes ("responses for 0 requests": the engine waits for the line end), and
-  `get-body-no-length` (two answers for one request). 7 probes that send no complete request.
-  6 version variants whose raw token the request view lacks. 4 oversized headers or header
-  counts (the engine's limits are its own, not derived). 2 with two placeholders in one path
-  segment. 2 `{{target.addr}}` absolute URIs. 1 oversized request line (70 KiB). 1 chunked
-  body without its last chunk.
+Gate (`build`, 10 replica repetitions, `lab/out/work/n1309/build-all4.md`, not copied here):
+**bytes 157/157, 233/233 and 148/148**, no runtime miss, but **timing failed** in all three
+sets: the replica was slower than the reference in 92 of 157, 151 of 233 and 66 of 141
+probes (pooled medians 1055/1061, 759/777 and 1127/1131 µs), enough for the omnibus test. The
+machine was shared with other builds during both the captures and the gate. The published
+1.30.9 revision (`http-core` only, the captures of 2026-12-15) stays; the wider bundle
+replaces it only after a gate that passes.
 
+## Known gaps
+
+- Only HTTP over TCP is gated: TLS probes are skipped and not replayed, so TLS, certificate
+  and other fingerprints are not part of any gate (`rsh-lab fingerprints` can compare
+  captures, but the replica serves no TLS). For WordPress this leaves 13 of 242 probes.
+  Tools, detectors and consistency are waived.
+- `http-malformed` is in no published bundle: nginx 1.30.9 compiles it completely (bytes
+  148/148 in the gate) but the wider bundle failed the timing gate; Apache 2.4.72 drops 4 of
+  its probes (leading empty lines counted, answers to header timeouts). `http-state` (format
+  2) needs a restart of the server before its `fresh_server` probes, which the build's
+  in-process replica does not do, so it is compiled but not gated.
+- Every bundle is compiled from one instance (variant A): persona bindings are
+  `unconfirmed`. Variant B was captured for Apache 2.4.72 only (it confirms the bindings it
+  shares with A, see above); short persona values can be bound by coincidence inside other
+  text (WordPress `contact-form-7`), which only a second persona would show.
+- Request position: values counted from the position (Apache `Keep-Alive: max`) and
+  `max_requests` are derived when the captures show them; nginx's `keepalive_requests`
+  is never reached by a probe and stays the engine default.
+- The timing gate compares one replica session with one reference session under the host's
+  load at that time (see "What the timing gate taught us"); this machine is shared with other
+  builds, which shifted the nginx wider bundle's replica by 1–2 % and failed its gate.

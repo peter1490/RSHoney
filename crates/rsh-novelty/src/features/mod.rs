@@ -235,6 +235,8 @@ pub struct Prepared<'a> {
     pub fields: Vec<FieldScan>,
     /// Scan caps were reached: some bytes were not analysed.
     pub truncated: bool,
+    /// Body codings undone before the body was scanned (chunked, gzip, deflate).
+    pub body_codings: Vec<crate::body::BodyCoding>,
 }
 
 struct Budget {
@@ -292,6 +294,44 @@ pub fn prepare<'a>(
             layers,
         });
     };
+    // A field taken from a decoded view (de-chunked or inflated body) rather than a raw span.
+    let add_view = |fields: &mut Vec<FieldScan>,
+                    b: &mut Budget,
+                    field: Field,
+                    role: Role,
+                    view: View,
+                    field_end: usize,
+                    text: bool,
+                    plus: bool| {
+        if b.fields == 0 || b.remaining == 0 {
+            b.truncated = true;
+            return;
+        }
+        let take = view.len().min(lim.max_field_scan).min(b.remaining);
+        if take < view.len() {
+            b.truncated = true;
+        }
+        b.remaining -= take;
+        b.fields -= 1;
+        let span = view.raw_span(0, view.len(), field_end);
+        let scanned = view.raw_span(0, take, field_end);
+        let scanned_end = view
+            .origin
+            .get(take)
+            .map_or(field_end, |&o| o as usize)
+            .max(scanned.end);
+        let prefix = sub_view(&view, 0, take);
+        let layers = layers_over(&prefix, scanned_end, lim.max_decode_layers, plus);
+        fields.push(FieldScan {
+            field,
+            role,
+            span,
+            scanned,
+            text_expected: text,
+            layers,
+        });
+    };
+    let mut body_codings = Vec::new();
     match http {
         Some(v) => {
             add(
@@ -337,6 +377,68 @@ pub fn prepare<'a>(
                     true,
                     false,
                 );
+            }
+            let decoded =
+                crate::body::decode_body(raw, v, &markers.desc.body, &markers.desc.headers);
+            if let Some(d) = decoded {
+                // Scan the decoded body; its bytes keep raw origins for evidence.
+                if d.truncated {
+                    b.truncated = true;
+                }
+                let class = v.body_class_of(raw, &d.view.bytes);
+                body_class = Some(class);
+                body_codings = d.codings.clone();
+                match class {
+                    BodyClass::Empty => {}
+                    BodyClass::Form => {
+                        for ((ks, ke), val) in form_pairs_in(&d.view.bytes, lim.max_fields) {
+                            let key = sub_view(&d.view, ks, ke);
+                            let name = lossy_name(&key.bytes, 64);
+                            add_view(
+                                &mut fields,
+                                &mut b,
+                                Field::BodyKey(name.clone()),
+                                Role::BodyKey,
+                                key,
+                                d.field_end,
+                                true,
+                                true,
+                            );
+                            if let Some((vs, ve)) = val {
+                                add_view(
+                                    &mut fields,
+                                    &mut b,
+                                    Field::BodyParam(name),
+                                    Role::BodyParam,
+                                    sub_view(&d.view, vs, ve),
+                                    d.field_end,
+                                    true,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                    c => add_view(
+                        &mut fields,
+                        &mut b,
+                        Field::Body,
+                        Role::Body,
+                        d.view,
+                        d.field_end,
+                        c.expects_text(),
+                        false,
+                    ),
+                }
+                return Prepared {
+                    raw,
+                    http,
+                    protocol: protocol.to_ascii_lowercase(),
+                    text_protocol,
+                    body_class,
+                    fields,
+                    truncated: b.truncated,
+                    body_codings,
+                };
             }
             let class = v.body_class(raw);
             body_class = Some(class);
@@ -425,7 +527,65 @@ pub fn prepare<'a>(
         body_class,
         fields,
         truncated: b.truncated,
+        body_codings,
     }
+}
+
+/// Bytes `[s, e)` of a view with their origins.
+fn sub_view(v: &View, s: usize, e: usize) -> View {
+    let e = e.min(v.bytes.len()).min(v.origin.len());
+    let s = s.min(e);
+    View {
+        bytes: v.bytes.get(s..e).map(<[u8]>::to_vec).unwrap_or_default(),
+        origin: v.origin.get(s..e).map(<[u32]>::to_vec).unwrap_or_default(),
+    }
+}
+
+/// Decoding rounds over a view whose bytes already carry raw origins (a decoded body):
+/// every decoded byte maps back through the view to the raw request.
+fn layers_over(base: &View, field_end: usize, max_layers: usize, plus: bool) -> Layers {
+    let inner = decode_layers(&base.bytes, 0, max_layers, plus);
+    let end = u32::try_from(field_end).unwrap_or(u32::MAX);
+    let layers = inner
+        .layers
+        .iter()
+        .map(|l| View {
+            bytes: l.bytes.clone(),
+            origin: l
+                .origin
+                .iter()
+                .map(|&o| base.origin.get(o as usize).copied().unwrap_or(end))
+                .collect(),
+        })
+        .collect();
+    Layers {
+        layers,
+        stats: inner.stats,
+        field_end,
+        hit_cap: inner.hit_cap,
+    }
+}
+
+/// `key[=value]` pairs of form-encoded bytes, as index ranges into `bytes`.
+fn form_pairs_in(bytes: &[u8], max: usize) -> Vec<((usize, usize), Option<(usize, usize)>)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for i in 0..=bytes.len() {
+        if i == bytes.len() || bytes.get(i) == Some(&b'&') {
+            if i > start {
+                let pair = bytes.get(start..i).unwrap_or_default();
+                match pair.iter().position(|&c| c == b'=') {
+                    Some(eq) => out.push(((start, start + eq), Some((start + eq + 1, i)))),
+                    None => out.push(((start, i), None)),
+                }
+                if out.len() >= max {
+                    break;
+                }
+            }
+            start = i + 1;
+        }
+    }
+    out
 }
 
 /// Decodes a non-identity first view and maps the decoded origins back through it.

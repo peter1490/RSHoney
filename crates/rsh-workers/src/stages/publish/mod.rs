@@ -23,6 +23,7 @@ mod config;
 mod ledger;
 mod observe;
 mod outbox;
+pub mod package;
 mod policy;
 
 pub use self::config::PublishStageConfig;
@@ -34,7 +35,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rsh_base::{BoxFuture, Env};
 use rsh_publish::delivery::{
-    DeliveryEngine, DeliveryLog, DestinationSpec, MemoryDeadLetters, MemoryDeliveryLog, Outcome,
+    DeadLetterStore, DeliveryEngine, DeliveryLog, DestinationSpec, FileDeadLetterConfig,
+    FileDeadLetters, FileDeliveryLog, FileLogConfig, MemoryDeadLetters, MemoryDeliveryLog,
+    Outcome,
 };
 use rsh_publish::opsec::OpsecPolicy;
 use rsh_publish::sink::ItemKind;
@@ -47,6 +50,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 pub use self::ledger::{DeliveryLedger, LedgerStats, StoreDeliveryLedger};
+pub use self::package::{PackageConfig, load_signer};
 use config::ItemClass;
 use observe::Observations;
 use outbox::{Delivery, Entry, OutboxState, Tracker};
@@ -106,7 +110,10 @@ struct Shared {
     /// The durable delivery ledger (rsh-store), from `Services`.
     durable: Option<Arc<dyn DeliveryLedger>>,
     log: Arc<dyn DeliveryLog>,
-    dead: Arc<MemoryDeadLetters>,
+    dead: Arc<dyn DeadLetterStore>,
+    /// The file-backed log and dead letters, with `delivery.state_dir`.
+    file_log: Option<Arc<FileDeliveryLog>>,
+    file_dead: Option<Arc<FileDeadLetters>>,
     env: Arc<dyn Env>,
     /// Destinations exist and this is not a configuration check.
     live: bool,
@@ -190,14 +197,38 @@ pub fn registration() -> StageRegistration {
                     prefix: cfg.secret_env_prefix.clone(),
                 }),
             };
+        let signer = match &cfg.packages {
+            Some(pk) if prepared.iter().any(|p| p.cfg.package) => {
+                let s = pk.load_signer().map_err(|e| WorkerError::setup(NAME, e))?;
+                tracing::info!(
+                    stage = NAME,
+                    key_id = s.key_id(),
+                    public_key = %s.public_key_hex(),
+                    "evidence packages are signed"
+                );
+                Some(s)
+            }
+            _ => None,
+        };
         let mut dests = Vec::new();
         for p in prepared {
             // Building a sink validates it (URL policy, templates, directory) and opens nothing.
-            let sink = p
+            let mut sink = p
                 .cfg
                 .sink
                 .build(resolver.clone(), setup.env.clone())
                 .map_err(|e| WorkerError::setup(NAME, format!("{}: {e}", p.name)))?;
+            if let (true, config::SinkConfig::File(file), Some(pk), Some(signer)) =
+                (p.cfg.package, &p.cfg.sink, &cfg.packages, &signer)
+            {
+                sink = Arc::new(package::PackagedFileSink::new(
+                    sink,
+                    file,
+                    pk,
+                    signer.clone(),
+                    setup.env.clone(),
+                ));
+            }
             let mut opsec = p.cfg.opsec.clone();
             opsec.sensor_networks.extend(
                 cfg.own
@@ -216,14 +247,52 @@ pub fn registration() -> StageRegistration {
                 sink: (!setup.check_only).then_some(sink),
             });
         }
-        let ledger = setup.services.get::<Arc<MemoryDeliveryLog>>();
-        let log: Arc<dyn DeliveryLog> = match &ledger {
-            Some(l) => l.clone(),
-            None => Arc::new(MemoryDeliveryLog::new(cfg.delivery.log_capacity)),
-        };
         let live = !dests.is_empty() && !setup.check_only;
+        let (file_log, file_dead) = match (&cfg.delivery.state_dir, live) {
+            (Some(dir), true) => {
+                let d = &cfg.delivery;
+                let log = FileDeliveryLog::open(FileLogConfig {
+                    sync: d.sync,
+                    max_file_bytes: d.log_file_bytes,
+                    max_files: d.log_files,
+                    ..FileLogConfig::new(dir)
+                })
+                .map_err(|e| {
+                    WorkerError::setup(NAME, format!("delivery log in {}: {e}", dir.display()))
+                })?;
+                let dead = FileDeadLetters::open(FileDeadLetterConfig {
+                    capacity: d.dead_letter_capacity,
+                    sync: d.sync,
+                    ..FileDeadLetterConfig::new(dir)
+                })
+                .map_err(|e| {
+                    WorkerError::setup(NAME, format!("dead letters in {}: {e}", dir.display()))
+                })?;
+                if dead.corrupt_lines() > 0 {
+                    tracing::warn!(
+                        stage = NAME,
+                        lines = dead.corrupt_lines(),
+                        "dead-letter journal: unreadable lines skipped"
+                    );
+                }
+                (Some(Arc::new(log)), Some(Arc::new(dead)))
+            }
+            _ => (None, None),
+        };
+        let ledger = setup.services.get::<Arc<MemoryDeliveryLog>>();
+        let log: Arc<dyn DeliveryLog> = match (&ledger, &file_log) {
+            (Some(l), _) => l.clone(),
+            (None, Some(f)) => f.clone(),
+            (None, None) => Arc::new(MemoryDeliveryLog::new(cfg.delivery.log_capacity)),
+        };
+        let dead: Arc<dyn DeadLetterStore> = match &file_dead {
+            Some(f) => f.clone(),
+            None => Arc::new(MemoryDeadLetters::new(cfg.delivery.dead_letter_capacity)),
+        };
         let shared = Arc::new(Shared {
-            dead: Arc::new(MemoryDeadLetters::new(cfg.delivery.dead_letter_capacity)),
+            dead,
+            file_log,
+            file_dead,
             cfg,
             dests,
             scanner,
@@ -910,6 +979,14 @@ impl Stage for Publish {
         self.ensure_started();
         self.check_ledger().await;
         self.settle(cx);
+        cx.gauge("dead_letters", self.shared.dead.len() as f64);
+        if let Some(l) = &self.shared.file_log {
+            cx.gauge("delivery_log_write_errors", l.write_errors() as f64);
+        }
+        if let Some(d) = &self.shared.file_dead {
+            cx.gauge("dead_letter_write_errors", d.write_errors() as f64);
+            cx.gauge("dead_letters_dropped", d.dropped() as f64);
+        }
         Ok(())
     }
 

@@ -22,7 +22,9 @@ use parking_lot::Mutex;
 use rsh_base::Env;
 use tokio::sync::{Notify, broadcast};
 
-use crate::config::{ConsumerSpec, KvBucketSpec, ProvisionReport, StreamSpec, Topology};
+use crate::config::{
+    ConsumerSpec, KvBucketSpec, ProvisionReport, StartTimeSpec, StreamSpec, Topology,
+};
 use crate::error::BusError;
 use crate::message::{
     Acker, DeadLetterReason, Delivery, DeliveryParts, Headers, OutboundMessage, PublishAck,
@@ -31,7 +33,8 @@ use crate::message::{
 use crate::subject::{patterns_overlap, subject_matches, validate_key, validate_key_pattern};
 use crate::telemetry::{BusEvent, Telemetry};
 use crate::traits::{
-    Consumer, ConsumerSource, KvEntry, KvEvent, KvSource, KvStore, Provisioner, Publisher, ttl_secs,
+    Consumer, ConsumerSource, KeyListing, KvEntry, KvEvent, KvSource, KvStore, Provisioner,
+    Publisher, ttl_secs,
 };
 
 /// Default largest payload accepted, matching the NATS server default (1 MiB).
@@ -133,6 +136,8 @@ impl MemStream {
 struct State {
     streams: BTreeMap<String, MemStream>,
     buckets: BTreeMap<String, Arc<MemKvBucket>>,
+    /// Counter naming ephemeral (start-time) consumers.
+    next_ephemeral: u64,
 }
 
 struct Inner {
@@ -369,15 +374,77 @@ impl ConsumerSource for MemoryBus {
             bus: self.clone(),
             stream: stream.to_owned(),
             name: name.to_owned(),
+            ephemeral: false,
+        }))
+    }
+
+    async fn bind_from_time(&self, spec: &StartTimeSpec) -> Result<Arc<dyn Consumer>, BusError> {
+        spec.validate()?;
+        let mut st = self.inner.state.lock();
+        let State {
+            streams,
+            next_ephemeral,
+            ..
+        } = &mut *st;
+        let s = streams
+            .get_mut(&spec.stream)
+            .ok_or_else(|| BusError::StreamNotFound(spec.stream.clone()))?;
+        let name = loop {
+            *next_ephemeral = next_ephemeral.saturating_add(1);
+            let candidate = format!("rsh-start-time-{next_ephemeral}");
+            if !s.consumers.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        let first = s
+            .msgs
+            .iter()
+            .find(|(_, m)| m.published >= spec.start)
+            .map_or(s.next_seq, |(k, _)| *k);
+        let consumer_spec = ConsumerSpec {
+            stream: spec.stream.clone(),
+            name: name.clone(),
+            filter_subjects: spec.filter_subjects.clone(),
+            ack_wait_ms: spec.ack_wait_ms,
+            max_deliveries: spec.max_deliveries,
+            dead_letter_subject: spec.dead_letter_subject.clone(),
+            max_ack_pending: spec.max_ack_pending,
+        };
+        s.consumers.insert(
+            name.clone(),
+            MemConsumerState {
+                spec: consumer_spec,
+                next_seq: first,
+                in_flight: BTreeMap::new(),
+            },
+        );
+        Ok(Arc::new(MemoryConsumer {
+            bus: self.clone(),
+            stream: spec.stream.clone(),
+            name,
+            ephemeral: true,
         }))
     }
 }
 
-/// A durable consumer on a [`MemoryBus`].
+/// A durable consumer on a [`MemoryBus`], or an ephemeral start-time one (removed when the
+/// handle is dropped).
 pub struct MemoryConsumer {
     bus: MemoryBus,
     stream: String,
     name: String,
+    ephemeral: bool,
+}
+
+impl Drop for MemoryConsumer {
+    fn drop(&mut self) {
+        if self.ephemeral {
+            let mut st = self.bus.inner.state.lock();
+            if let Some(s) = st.streams.get_mut(&self.stream) {
+                s.consumers.remove(&self.name);
+            }
+        }
+    }
 }
 
 struct DeadLetterJob {
@@ -915,5 +982,22 @@ impl KvStore for MemoryKv {
             futures::future::ready(keep)
         });
         Ok(stream.boxed())
+    }
+
+    async fn keys(&self, prefix: &str, limit: usize) -> Result<KeyListing, BusError> {
+        let now = self.bucket.env.monotonic();
+        let st = self.bucket.state.lock();
+        let mut out = KeyListing::default();
+        for (k, slot) in &st.entries {
+            if !k.starts_with(prefix) || Self::live(Some(slot), now).is_none() {
+                continue;
+            }
+            if out.keys.len() >= limit {
+                out.truncated = true;
+                break;
+            }
+            out.keys.push(k.clone());
+        }
+        Ok(out)
     }
 }

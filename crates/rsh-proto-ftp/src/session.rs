@@ -19,7 +19,8 @@ use crate::listing::{self, MlsKind};
 use crate::path::{self, FtpPath, PathShape};
 use crate::persona::{
     AfterAuthInput, Announce, AnonymousPassword, EmptyArgument, EprtParse, ExtraInput, FlushPolicy,
-    FtpPersona, KNOWN_VERBS, ListArgument, MlstPath, OkFail, OverLongLine, format_unix,
+    FtpPersona, KNOWN_VERBS, ListArgument, MlstPath, OkFail, OverLongLine, SiteChmod, SiteCopy,
+    format_unix,
 };
 use crate::reply::Reply;
 use crate::template::RenderContext;
@@ -101,6 +102,8 @@ pub(crate) struct Session {
     pub xtype: XferType,
     pub rest: u64,
     pub rnfr: Option<FtpPath>,
+    /// Source named by `SITE CPFR`.
+    pub cpfr: Option<FtpPath>,
     pub tls: Option<TlsSummary>,
     pub pbsz: bool,
     pub prot_private: bool,
@@ -191,6 +194,7 @@ impl Session {
             xtype: XferType::Ascii,
             rest: 0,
             rnfr: None,
+            cpfr: None,
             pbsz: tls.is_some(),
             tls,
             prot_private,
@@ -567,6 +571,15 @@ impl Session {
             if verb != "RNTO" {
                 self.rnfr = None;
             }
+            if let Some(d) = p.command_delays.get(&verb) {
+                let delay = d.pick(self.env.as_ref());
+                if !delay.is_zero() {
+                    if let Err(e) = self.ctl.flush().await {
+                        break 'cmd Flow::Close(stream_end(e));
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+            }
             if let Some(r) = p.custom_commands.get(&verb) {
                 let x = Extra {
                     arg: parsed.arg.as_deref(),
@@ -739,6 +752,16 @@ impl Session {
                         }
                     };
                 }
+                if sub == "CHMOD"
+                    && let Some(c) = &s.chmod
+                {
+                    return self.site_chmod(rest, c).await;
+                }
+                if (sub == "CPFR" || sub == "CPTO")
+                    && let Some(c) = &s.copy
+                {
+                    return self.site_copy(sub == "CPTO", rest, c).await;
+                }
                 let r = s.commands.get(&sub).unwrap_or(&s.unknown);
                 self.reply(r, &x).await
             }
@@ -788,8 +811,15 @@ impl Session {
                 };
                 let Some(pr) = pr else { return Flow::Continue };
                 let ok = arg.is_some_and(|a| a.eq_ignore_ascii_case(accepted));
-                self.reply(if ok { &pr.accepted } else { &pr.other }, &x)
-                    .await
+                let key = arg.map(|a| String::from_utf8_lossy(a).to_ascii_uppercase());
+                let r = if ok {
+                    &pr.accepted
+                } else {
+                    key.as_ref()
+                        .and_then(|k| pr.values.get(k))
+                        .unwrap_or(&pr.other)
+                };
+                self.reply(r, &x).await
             }
             "REIN" => {
                 self.login = LoginState::None;
@@ -802,6 +832,7 @@ impl Session {
                 self.rest = 0;
                 self.data = DataSetup::None;
                 self.epsv_all = false;
+                self.cpfr = None;
                 self.fixed(c.rein.as_ref(), &x).await
             }
             "ABOR" => {
@@ -1300,7 +1331,7 @@ impl Session {
             FsOp::Mkdir => fs.mkdir(&target, now).await,
             FsOp::Rmdir => fs.remove_dir(&target).await,
             FsOp::Delete => fs.remove_file(&target).await,
-            FsOp::Rename => Err(FsError::Unsupported),
+            FsOp::Rename | FsOp::Chmod | FsOp::Copy => Err(FsError::Unsupported),
         };
         self.emit(FtpEventKind::FsChange {
             op,
@@ -1311,6 +1342,127 @@ impl Session {
         match res {
             Ok(()) => self.reply(&r.ok, &x).await,
             Err(_) => self.reply(&r.fail, &x).await,
+        }
+    }
+
+    /// Resolves a path argument of a SITE sub-command.
+    fn site_path(&mut self, raw: &[u8]) -> Option<FtpPath> {
+        let p = Arc::clone(&self.persona);
+        let r = path::resolve(
+            &self.cwd,
+            &self.root,
+            raw,
+            &p.paths,
+            p.limits.max_path_bytes,
+        );
+        if !r.shapes.is_empty() {
+            self.path_anomaly(&r.shapes, raw);
+        }
+        r.path
+    }
+
+    /// `SITE CHMOD <octal> <path>`.
+    async fn site_chmod(&mut self, rest: Option<&[u8]>, c: &SiteChmod) -> Flow {
+        let a = rest.unwrap_or_default();
+        let (mode_raw, path_raw) = match a.iter().position(|&b| b == b' ') {
+            Some(i) => (
+                a.get(..i).unwrap_or_default(),
+                a.get(i.saturating_add(1)..).unwrap_or_default(),
+            ),
+            None => (a, &[][..]),
+        };
+        let x = Extra {
+            arg: Some(mode_raw),
+            ..Extra::default()
+        };
+        let mode = std::str::from_utf8(mode_raw)
+            .ok()
+            .filter(|m| {
+                !m.is_empty() && m.len() <= 4 && m.bytes().all(|b| (b'0'..=b'7').contains(&b))
+            })
+            .and_then(|m| u32::from_str_radix(m, 8).ok());
+        let Some(mode) = mode.filter(|_| !path_raw.is_empty()) else {
+            return self.reply(&c.bad_argument, &x).await;
+        };
+        let target = self.site_path(path_raw);
+        let fs = self.fs();
+        let (Some(target), Some(fs)) = (target, fs) else {
+            return self.reply(&c.fail, &x).await;
+        };
+        let shown = self.display(&target);
+        let x = Extra {
+            path: Some(&shown),
+            ..x
+        };
+        let res = if !self.can_write(&target, false) || !self.may_reach(fs.as_ref(), &target).await
+        {
+            Err(FsError::PermissionDenied)
+        } else {
+            fs.set_mode(&target, mode).await
+        };
+        self.emit(FtpEventKind::FsChange {
+            op: FsOp::Chmod,
+            path: target.display_lossy(),
+            to: Some(format!("{mode:o}")),
+            error: res.clone().err(),
+        });
+        match res {
+            Ok(()) => self.reply(&c.ok, &x).await,
+            Err(_) => self.reply(&c.fail, &x).await,
+        }
+    }
+
+    /// `SITE CPFR <path>` and `SITE CPTO <path>`: a copy inside the virtual filesystem.
+    async fn site_copy(&mut self, to: bool, rest: Option<&[u8]>, c: &SiteCopy) -> Flow {
+        let Some(raw) = rest else {
+            let r = if to { &c.cpto_fail } else { &c.cpfr_fail };
+            return self.reply(r, &Extra::default()).await;
+        };
+        let target = self.site_path(raw);
+        let fs = self.fs();
+        let (Some(target), Some(fs)) = (target, fs) else {
+            let r = if to { &c.cpto_fail } else { &c.cpfr_fail };
+            return self.reply(r, &Extra::default()).await;
+        };
+        let shown = self.display(&target);
+        if !to {
+            let x = Extra {
+                path: Some(&shown),
+                ..Extra::default()
+            };
+            let ok = self.may_reach(fs.as_ref(), &target).await
+                && fs.stat(&target).await.is_ok_and(|m| !m.is_dir());
+            self.cpfr = ok.then(|| target.clone());
+            return self
+                .reply(if ok { &c.cpfr_ok } else { &c.cpfr_fail }, &x)
+                .await;
+        }
+        let Some(from) = self.cpfr.take() else {
+            return self.reply(&c.cpto_without_cpfr, &Extra::default()).await;
+        };
+        let size = fs.stat(&from).await.map(|m| m.size).unwrap_or(0);
+        let x = Extra {
+            path: Some(&shown),
+            size: Some(size),
+            ..Extra::default()
+        };
+        let res = if !self.can_write(&target, true) {
+            Err(FsError::PermissionDenied)
+        } else if size > c.max_bytes {
+            Err(FsError::NoSpace)
+        } else {
+            let now = self.now_unix();
+            copy_file(fs.as_ref(), &from, &target, size, now).await
+        };
+        self.emit(FtpEventKind::FsChange {
+            op: FsOp::Copy,
+            path: from.display_lossy(),
+            to: Some(target.display_lossy()),
+            error: res.clone().err(),
+        });
+        match res {
+            Ok(()) => self.reply(&c.cpto_ok, &x).await,
+            Err(_) => self.reply(&c.cpto_fail, &x).await,
         }
     }
 
@@ -1476,7 +1628,15 @@ impl Session {
                 let r = t.local8.clone().unwrap_or_else(|| t.unknown.clone());
                 self.reply(&r, &x).await
             }
-            _ => self.reply(&t.unknown, &x).await,
+            w => {
+                let key = w
+                    .iter()
+                    .map(|v| String::from_utf8_lossy(v).into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let r = t.values.get(&key).unwrap_or(&t.unknown);
+                self.reply(r, &x).await
+            }
         }
     }
 
@@ -2098,6 +2258,30 @@ fn canonical(ip: IpAddr) -> IpAddr {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
         v4 => v4,
     }
+}
+
+/// Copies `size` bytes of `from` to `to` in 64 KiB chunks.
+async fn copy_file(
+    fs: &dyn FtpFileSystem,
+    from: &FtpPath,
+    to: &FtpPath,
+    size: u64,
+    now: i64,
+) -> Result<(), FsError> {
+    let mut w = fs
+        .open_write(to, crate::fs::WriteMode::Store, 0, now)
+        .await?;
+    let mut off = 0u64;
+    while off < size {
+        let want = usize::try_from((size - off).min(64 * 1024)).unwrap_or(64 * 1024);
+        let chunk = fs.read(from, off, want).await?;
+        if chunk.is_empty() {
+            break;
+        }
+        off = off.saturating_add(chunk.len() as u64);
+        w.write(&chunk).await?;
+    }
+    w.finish().await
 }
 
 pub(crate) fn peer_matches(a: IpAddr, b: IpAddr) -> bool {

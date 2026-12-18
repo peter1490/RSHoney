@@ -127,6 +127,10 @@ pub enum OptionSlot {
     },
     /// Bytes emitted verbatim (for malformed or unusual layouts).
     Bytes(HexBytes),
+    /// SACK blocks (kind 5) of the out-of-order data held, as many as fit in the options
+    /// area. A layout item containing this slot is emitted only when there are blocks to
+    /// report; in a plain slot list it renders nothing then.
+    SackBlocks,
 }
 
 /// Padding of an options area to a multiple of four bytes.
@@ -163,7 +167,7 @@ pub struct OptionLayout {
 }
 
 /// Values substituted into option slots.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OptionValues {
     /// MSS.
     pub mss: u16,
@@ -171,6 +175,39 @@ pub struct OptionValues {
     pub window_scale: u8,
     /// TSval and TSecr.
     pub timestamp: (u32, u32),
+    /// SACK blocks to report, most important first.
+    pub sack_blocks: SackBlocks,
+}
+
+/// Up to four SACK blocks (left edge, right edge), in the order they are reported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SackBlocks {
+    blocks: [(u32, u32); 4],
+    len: u8,
+}
+
+impl SackBlocks {
+    /// Appends a block; false when four are already held.
+    pub fn push(&mut self, block: (u32, u32)) -> bool {
+        match self.blocks.get_mut(usize::from(self.len)) {
+            Some(slot) => {
+                *slot = block;
+                self.len = self.len.saturating_add(1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The blocks.
+    pub fn as_slice(&self) -> &[(u32, u32)] {
+        self.blocks.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+
+    /// True when there is nothing to report.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 /// A rendered options area and which negotiable options it carries.
@@ -194,7 +231,10 @@ impl OptionLayout {
         let slots = self
             .items
             .iter()
-            .filter(|i| i.when.eval(view))
+            .filter(|i| {
+                i.when.eval(view)
+                    && !(values.sack_blocks.is_empty() && i.emit.contains(&OptionSlot::SackBlocks))
+            })
             .flat_map(|i| i.emit.iter());
         render_slots(slots, self.padding, values)
     }
@@ -253,7 +293,23 @@ fn encode(slot: &OptionSlot, v: &OptionValues) -> Vec<u8> {
             b
         }
         OptionSlot::Bytes(b) => b.0.clone(),
+        OptionSlot::SackBlocks => sack_option(&v.sack_blocks, MAX_OPTIONS_LEN),
     }
+}
+
+/// A SACK option with as many of `blocks` as fit in `room` bytes (nothing when none fits).
+fn sack_option(blocks: &SackBlocks, room: usize) -> Vec<u8> {
+    let fit = room.saturating_sub(2) / 8;
+    let n = blocks.as_slice().len().min(fit);
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut b = vec![opt::SACK, u8::try_from(2 + 8 * n).unwrap_or(34)];
+    for (l, r) in blocks.as_slice().iter().take(n) {
+        b.extend_from_slice(&l.to_be_bytes());
+        b.extend_from_slice(&r.to_be_bytes());
+    }
+    b
 }
 
 /// Renders `slots` in order, stopping before any slot that would overflow 40 bytes.
@@ -264,7 +320,13 @@ pub(crate) fn render_slots<'a>(
 ) -> RenderedOptions {
     let mut out = RenderedOptions::default();
     for slot in slots {
-        let enc = encode(slot, values);
+        let enc = match slot {
+            OptionSlot::SackBlocks => sack_option(
+                &values.sack_blocks,
+                MAX_OPTIONS_LEN.saturating_sub(out.bytes.len()),
+            ),
+            _ => encode(slot, values),
+        };
         if out.bytes.len().saturating_add(enc.len()) > MAX_OPTIONS_LEN {
             break;
         }
@@ -325,6 +387,10 @@ mod tests {
         mss: 1460,
         window_scale: 7,
         timestamp: (1, 2),
+        sack_blocks: SackBlocks {
+            blocks: [(0, 0); 4],
+            len: 0,
+        },
     };
 
     #[test]

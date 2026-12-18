@@ -1,0 +1,24 @@
+# UNVERIFIED — not captured from a reference system
+#
+# FTP service descriptor for the farm's replay of the vsftpd 3.0.5 capture. The engine persona
+# and the file system are the captured ones (rsh-proto-ftp `captured-vsftpd-3.0.5`, read in
+# place); the TLS persona, the certificate and every bound below are the farm's, not observed.
+persona: captured-vsftpd-3.0.5
+tls:
+  tls_persona: illustrative-modern
+  certificate: ftp
+filesystem:
+  seed: captured-vsftpd-3.0.5
+  overlay:
+    max_entries: 256
+    max_bytes: 1048576
+    max_file_bytes: 262144
+  max_actors: 64
+data:
+  any_peer: false
+  wait_ms: 30000
+  max_listeners: 2
+capture:
+  max_upload_bytes: 262144
+  event_queue: 1024
+  max_details_per_command: 16

@@ -27,7 +27,8 @@ use rsh_core::fleet::DesiredState;
 use rsh_core::ports::EventSink;
 use rsh_profile::{MemoryStateStore, StateStore};
 use rsh_recorder::{
-    DirSink, FailurePolicy, ManifestSigner, MemorySink, ObjectSink, Recorder, TrustedKey,
+    DirSink, FailurePolicy, FileCheckpointStore, ManifestSigner, MemorySink, ObjectSink,
+    ObjectSource, Recorder, TrustedKey, recover_chain,
 };
 use rsh_twin::ContainmentProbe;
 use tokio::sync::{Semaphore, mpsc};
@@ -82,6 +83,10 @@ pub struct NodeOptions {
     pub kv: Option<Arc<dyn KvStore>>,
     /// Recorder object sink (instead of `recorder.sink`).
     pub object_sink: Option<Arc<dyn ObjectSink>>,
+    /// Read access to `object_sink`'s objects, for the recorder's chain recovery at start-up
+    /// (`recorder.checkpoint_file`). Without it, an injected sink is recorded without a
+    /// chain checkpoint (each start begins the chains again).
+    pub object_source: Option<Arc<dyn ObjectSource>>,
     /// Uploader behind the spool of `recorder.sink.kind: s3` (instead of the S3 client built
     /// from the configuration; tests use rsh-store's in-memory double).
     pub object_uploader: Option<Arc<dyn ObjectUploader>>,
@@ -109,6 +114,7 @@ impl NodeOptions {
             publisher: None,
             kv: None,
             object_sink: None,
+            object_source: None,
             object_uploader: None,
             frontend: None,
             sources: None,
@@ -387,32 +393,50 @@ impl Node {
 
         // Recording.
         let mut spooling_objects = None;
+        // Read access to the sink's objects, for the chain recovery below; `None` for a
+        // sink that keeps nothing across restarts.
+        let object_source: Option<Arc<dyn ObjectSource>>;
         let object_sink: Arc<dyn ObjectSink> = match options.object_sink.clone() {
-            Some(s) => s,
+            Some(s) => {
+                object_source = options.object_source.clone();
+                s
+            }
             None => match &config.recorder.sink {
-                RecorderSink::Memory => Arc::new(MemorySink::new()),
-                RecorderSink::Dir { path, fsync } => Arc::new(
-                    DirSink::open(path.clone(), *fsync)
-                        .await
-                        .map_err(|e| FarmError::Recorder(e.to_string()))?,
-                ),
+                RecorderSink::Memory => {
+                    object_source = None;
+                    Arc::new(MemorySink::new())
+                }
+                RecorderSink::Dir { path, fsync } => {
+                    let dir = Arc::new(
+                        DirSink::open(path.clone(), *fsync)
+                            .await
+                            .map_err(|e| FarmError::Recorder(e.to_string()))?,
+                    );
+                    object_source = Some(dir.clone());
+                    dir
+                }
                 RecorderSink::S3(s3) => {
-                    let uploader: Arc<dyn ObjectUploader> = match options.object_uploader.clone() {
-                        Some(u) => u,
-                        None => {
-                            let lookup = |k: &str| std::env::var(k).ok();
-                            Arc::new(StoreUploader::new(
-                                s3_store(s3, env.clone(), &lookup)?,
-                                s3.expirable,
-                            ))
-                        }
-                    };
+                    let (uploader, store): (Arc<dyn ObjectUploader>, _) =
+                        match options.object_uploader.clone() {
+                            Some(u) => (u, None),
+                            None => {
+                                let lookup = |k: &str| std::env::var(k).ok();
+                                let store = s3_store(s3, env.clone(), &lookup)?;
+                                (
+                                    Arc::new(StoreUploader::new(store.clone(), s3.expirable)),
+                                    Some(store),
+                                )
+                            }
+                        };
                     let sink = SpoolingObjectSink::open(
                         s3.spool.clone(),
                         uploader,
                         metrics.clone(),
                         env.clone(),
                     )?;
+                    // Objects still waiting in the spool, then the store (an injected
+                    // uploader has no store to read: the spool only).
+                    object_source = Some(sink.object_source(store));
                     spooling_objects = Some(sink.clone());
                     sink
                 }
@@ -432,20 +456,65 @@ impl Node {
         let mut recorder_cfg = config.recorder.config.clone();
         // Replica traffic continues when recording fails; twins are stopped by the gate.
         recorder_cfg.failure_policy = FailurePolicy::ContinueUnrecorded;
-        let recorder = Arc::new(Recorder::new(
-            recorder_cfg,
-            object_sink.clone(),
-            Arc::new(FarmRecorderObserver::new(gate.clone(), metrics.clone())),
-            env.clone(),
-            signer,
-        ));
+        let observer = Arc::new(FarmRecorderObserver::new(gate.clone(), metrics.clone()));
+        let checkpoint_file = config.recorder.checkpoint_file.clone().or_else(|| {
+            config
+                .node
+                .state_dir
+                .as_ref()
+                .map(|d| d.join("recorder-chain.json"))
+        });
+        let recorder = match (checkpoint_file, &object_source) {
+            (Some(file), Some(source)) => {
+                if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent).map_err(|e| FarmError::io(parent, e))?;
+                }
+                let store = Arc::new(FileCheckpointStore::new(file.clone(), true));
+                // A chain that cannot be recovered is not continued blindly: the node does
+                // not start (a fresh chain would reuse sequence numbers, a fork).
+                let (chain, report) = recover_chain(store.as_ref(), source.as_ref())
+                    .await
+                    .map_err(|e| {
+                        FarmError::Recorder(format!(
+                            "manifest chain checkpoint {}: {e}",
+                            file.display()
+                        ))
+                    })?;
+                for h in &report.advanced {
+                    tracing::warn!(decoy = %h.decoy_id, sequence = h.sequence, "manifest chain repaired: a manifest stored before a crash was found");
+                }
+                for h in &report.discarded {
+                    tracing::warn!(decoy = %h.decoy_id, sequence = h.sequence, "manifest chain: a manifest whose storage had begun before a crash is absent");
+                }
+                Arc::new(Recorder::with_checkpoint(
+                    recorder_cfg,
+                    object_sink.clone(),
+                    observer,
+                    env.clone(),
+                    signer,
+                    chain,
+                    store,
+                ))
+            }
+            _ => Arc::new(Recorder::new(
+                recorder_cfg,
+                object_sink.clone(),
+                observer,
+                env.clone(),
+                signer,
+            )),
+        };
         let key = recorder.trusted_key();
         tracing::info!(key_id = %key.key_id, public_key = %key.public_key, "recording manifests are signed with this key");
 
         // State, handlers, twins.
         let state = build_state(&config, &env, options.kv.clone(), memory_bus.as_ref()).await?;
         let handlers: Option<Arc<dyn rsh_profile::HandlerHost>> = if config.http.handlers {
-            match ScriptHandlers::new(rsh_script::HostConfig::default(), env.clone()) {
+            match ScriptHandlers::new(
+                rsh_script::HostConfig::default(),
+                env.clone(),
+                config.http.handler_state.clone(),
+            ) {
                 Ok(h) => Some(Arc::new(h)),
                 Err(e) => {
                     tracing::warn!(error = %e, "WASM handler host unavailable; handler routes miss");
@@ -455,18 +524,49 @@ impl Node {
         } else {
             None
         };
-        let twins = match &config.twins {
-            Some(t) => Some(
-                TwinManager::start(
-                    t.clone(),
-                    config.fakenet.clone(),
-                    env.clone(),
-                    gate.clone(),
-                    object_sink.clone(),
-                    options.twin_probes.clone(),
-                )
-                .await?,
+        let desired = match options.sources {
+            Some(sources) => DesiredStateManager::with_sources(
+                sources,
+                trusted_keys(&config.desired_state)?,
+                config.desired_state.max_document_bytes,
+                config.node.state_dir.as_deref(),
+                env.clone(),
             ),
+            None => DesiredStateManager::new(
+                &config.desired_state,
+                config.node.state_dir.as_deref(),
+                env.clone(),
+            )?,
+        };
+        // The last good desired state, read once: it sizes the twin pool (`twin_pools`)
+        // before the pool starts, and is applied first below.
+        let last_good = match desired.load_last_good() {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, "last good desired state unusable");
+                None
+            }
+        };
+        let twins = match &config.twins {
+            Some(t) => {
+                let mut t = t.clone();
+                if let Some(v) = &last_good {
+                    for note in crate::twin::apply_pool_sizing(&mut t, &v.state.twin_pools) {
+                        tracing::warn!(%note, "twin pool sizing");
+                    }
+                }
+                Some(
+                    TwinManager::start(
+                        t,
+                        config.fakenet.clone(),
+                        env.clone(),
+                        gate.clone(),
+                        object_sink.clone(),
+                        options.twin_probes.clone(),
+                    )
+                    .await?,
+                )
+            }
             None => None,
         };
         let shared = SharedDeps {
@@ -477,11 +577,19 @@ impl Node {
             config: config.clone(),
             metrics: metrics.clone(),
             twins: twins.clone(),
-            honeytokens: Arc::new(NodeHoneytokens::load(
-                &config.honeytokens,
-                config.node.state_dir.as_deref(),
-                env.as_ref(),
-            )?),
+            honeytokens: Arc::new(
+                NodeHoneytokens::load(
+                    &config.honeytokens,
+                    config.node.state_dir.as_deref(),
+                    env.as_ref(),
+                )?
+                .with_platform_minter(
+                    &config.honeytokens,
+                    config.node.state_dir.as_deref(),
+                    env.clone(),
+                )?,
+            ),
+            scope: Arc::new(crate::shared::scope::DecoyScope::new()),
         };
 
         // Catalogue, services, frontend, reconciler.
@@ -502,6 +610,7 @@ impl Node {
                 FrontendKind::Tunnel => {
                     let t = TunnelFrontend::start(&config.frontend, catalog.clone(), env.clone())
                         .await?;
+                    t.publish_events(sink.clone(), config.node.name.clone(), env.clone());
                     tunnel = Some(t.clone());
                     t
                 }
@@ -518,6 +627,11 @@ impl Node {
             sessions.clone(),
             metrics.clone(),
         ));
+        // Twin-first qualification learns from every session's credentials and commands.
+        let sink: Arc<dyn EventSink> = match &twins {
+            Some(t) => Arc::new(crate::twin::ActorFactsSink::new(sink, t.clone())),
+            None => sink,
+        };
         let pipeline = Arc::new(Pipeline::new(
             config.node.name.clone(),
             sink,
@@ -536,20 +650,6 @@ impl Node {
             pipeline.set_data_listeners(hub);
         }
         let safety = Safety::new(&config.safety, gate);
-        let desired = match options.sources {
-            Some(sources) => DesiredStateManager::with_sources(
-                sources,
-                trusted_keys(&config.desired_state)?,
-                config.desired_state.max_document_bytes,
-                config.node.state_dir.as_deref(),
-                env.clone(),
-            ),
-            None => DesiredStateManager::new(
-                &config.desired_state,
-                config.node.state_dir.as_deref(),
-                env.clone(),
-            )?,
-        };
         let inner = Arc::new(Inner {
             budgets: RwLock::new(Budgets::new(&config.limits, None)),
             datagram_slots: Arc::new(Semaphore::new(config.limits.max_datagrams_in_flight.max(1))),
@@ -583,16 +683,8 @@ impl Node {
 
         // Desired state: the last good one first, then the freshest available.
         inner.safety.scan();
-        {
-            let mgr = inner.desired.lock().await;
-            match mgr.load_last_good() {
-                Ok(Some(v)) => {
-                    drop(mgr);
-                    inner.apply(&v).await;
-                }
-                Ok(None) => {}
-                Err(e) => tracing::warn!(error = %e, "last good desired state unusable"),
-            }
+        if let Some(v) = last_good {
+            inner.apply(&v).await;
         }
         if let Err(e) = inner.poll().await {
             tracing::warn!(error = %e, "no fresh desired state at start; serving the last good one");
@@ -661,6 +753,10 @@ impl Inner {
             }
         }
         self.safety.set_desired(node_stopped(state, name));
+        if let Some(t) = &self.twins {
+            // Pool sizes and egress grants before the decoys' twin settings are built.
+            t.set_desired(state).await;
+        }
         if let Some(t) = &self.tunnel {
             // Sensors and stack personas first: the reconciler's endpoints are served on
             // the addresses the sensors carry.

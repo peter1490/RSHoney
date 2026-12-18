@@ -27,6 +27,12 @@
 //! keyring_file = "/run/secrets/rsh-honeytoken-keyring"
 //! kinds_file = "/etc/rsh/honeytoken-kinds.yaml"
 //!
+//! [credentials]                # opens the pipeline's seals (the workers' key file)
+//! keys_file = "/run/secrets/rsh-credential-keys"
+//!
+//! [world]                      # rsh-world content generation and the builder's checker
+//! catalog_file = "/etc/rsh/world-catalog.yaml"
+//!
 //! [signing]                   # the key nodes pin to verify the desired state
 //! key_file = "/run/secrets/rsh-fleet-signing-key"   # Ed25519 seed, 64 hex characters
 //!
@@ -333,6 +339,141 @@ pub struct DeployConfig {
     pub signing: SigningSection,
     /// How honeytoken values are minted.
     pub honeytokens: HoneytokensSection,
+    /// The world builder (`rsh-world`): product catalogue and the operator's policy.
+    pub world: WorldSection,
+    /// Captured credentials: the key file that opens the pipeline's seals.
+    pub credentials: CredentialsSection,
+    /// Session evidence: the recorder keys custody records trust.
+    pub evidence: EvidenceSection,
+    /// The TAXII 2.1 server behind the API's authentication (off without `[taxii.server]`).
+    pub taxii: TaxiiSection,
+}
+
+/// `[taxii]`: `[taxii.server]` is `rsh-publish`'s TAXII configuration (`title`, `api_roots`
+/// with their `collections`, `public_base_url`, page sizes); the server is mounted under
+/// `/taxii2/` behind the API's authentication. `[taxii.write]` bounds writes (`rsh-publish`'s
+/// `TaxiiWriteConfig`; the API's defaults are smaller: 10 000 objects per collection, 64 KiB
+/// per object). `[[taxii.collections]]` names the permission that reads (`read`, default
+/// `data.read`) and the one that writes (`write`, default none) each collection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TaxiiSection {
+    /// Server configuration (absent: TAXII is off).
+    pub server: Option<rsh_publish::taxii::TaxiiConfig>,
+    /// Write limits.
+    pub write: rsh_publish::taxii::TaxiiWriteConfig,
+    /// Per-collection permissions.
+    pub collections: Vec<crate::modules::sharing::taxii::CollectionPermission>,
+}
+
+impl Default for TaxiiSection {
+    fn default() -> Self {
+        Self {
+            server: None,
+            write: rsh_publish::taxii::TaxiiWriteConfig {
+                max_objects_per_request: 1_000,
+                max_object_bytes: 64 * 1024,
+                max_objects_per_collection: 10_000,
+                max_statuses: 1_000,
+                max_status_details: 1_000,
+            },
+            collections: Vec::new(),
+        }
+    }
+}
+
+impl TaxiiSection {
+    /// The mounted server over an in-memory store (`None` without `[taxii.server]`).
+    pub fn mount(
+        &self,
+        max_body_bytes: usize,
+    ) -> Result<Option<crate::modules::sharing::taxii::TaxiiMount>, DeployError> {
+        let Some(server) = &self.server else {
+            return Ok(None);
+        };
+        crate::modules::sharing::taxii::TaxiiMount::new(
+            server.clone(),
+            self.write.clone(),
+            self.collections.clone(),
+            Box::new(rsh_publish::taxii::MemoryStore::new()),
+            max_body_bytes,
+        )
+        .map(Some)
+        .map_err(|e| invalid("taxii", e.0))
+    }
+}
+
+/// Most recorder keys in `[evidence] recorder_keys_file`.
+pub const MAX_RECORDER_KEYS: usize = 1000;
+
+/// `[evidence]`: `recorder_keys_file` (`RSH_API_RECORDER_KEYS_FILE`) lists the farm nodes'
+/// recorder public keys, a YAML (or JSON) list of `key_id` and `public_key` (Ed25519, 64 hex
+/// characters), the keys of each node's `recorder.signing_key_file`. With it, the custody
+/// record of a session (`getSessionCustody`) says whether the manifest was sealed by one of
+/// them (`trusted`, else `untrusted_key`); without it, seals are checked against the key each
+/// manifest names only (`valid_unpinned`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EvidenceSection {
+    /// Recorder keys file.
+    pub recorder_keys_file: Option<PathBuf>,
+}
+
+impl EvidenceSection {
+    /// The trust anchors of custody records (none without `recorder_keys_file`).
+    pub fn trust(&self) -> Result<crate::modules::sessions::evidence::RecorderTrust, DeployError> {
+        let Some(path) = &self.recorder_keys_file else {
+            return Ok(Default::default());
+        };
+        let name = "evidence.recorder_keys_file";
+        let fail = |m: String| invalid(name, format!("{}: {m}", path.display()));
+        let text = read_bounded(path).map_err(&fail)?;
+        let keys: Vec<rsh_recorder::TrustedKey> =
+            serde_yaml_ng::from_str(&text).map_err(|e| fail(e.to_string()))?;
+        if keys.len() > MAX_RECORDER_KEYS {
+            return Err(fail(format!("more than {MAX_RECORDER_KEYS} keys")));
+        }
+        for k in &keys {
+            if k.key_id.trim().is_empty() || k.key_id.len() > 256 {
+                return Err(fail("a key_id is empty or longer than 256 bytes".into()));
+            }
+            let hex_ok =
+                k.public_key.len() == 64 && k.public_key.bytes().all(|b| b.is_ascii_hexdigit());
+            if !hex_ok {
+                return Err(fail(format!(
+                    "the public_key of {} is not 64 hexadecimal characters",
+                    crate::error::clip(&k.key_id, 64)
+                )));
+            }
+        }
+        Ok(crate::modules::sessions::evidence::RecorderTrust { keys })
+    }
+}
+
+/// `[credentials]`: `keys_file` (`RSH_API_CREDENTIAL_KEYS_FILE`) is the workers' credentials
+/// key file (`stages.credentials.keys_file`); with it, `revealCredentialSecret` opens the
+/// record-bound seals the pipeline wrote, after the grant check and the audit record. Without
+/// it, reveals open with the API's own secret box only.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CredentialsSection {
+    /// Key file (YAML: `encryption` and `peppers` lists).
+    pub keys_file: Option<PathBuf>,
+}
+
+/// `[world]`: with `catalog_file` (`RSH_API_WORLD_CATALOG_FILE`, the operator's product
+/// catalogue in `rsh-world`'s YAML form), content jobs are generated, frozen and checked by
+/// `rsh-world` in this process and the builder's checker regenerates the world to check it;
+/// without it, jobs stay queued for an outside builder. `[world.policy]` is the world policy
+/// (reserved suffixes, registered fictional domains, deny lists); RFC 2606 names and empty deny
+/// lists by default.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorldSection {
+    /// Product catalogue (YAML).
+    pub catalog_file: Option<PathBuf>,
+    /// World policy.
+    pub policy: Option<crate::modules::world::ports::WorldPolicy>,
 }
 
 /// `[honeytokens]`: mint with `rsh-honeytoken` over a keyring and kind descriptors, the files
@@ -414,6 +555,9 @@ pub const ENV_VARS: &[&str] = &[
     "RSH_API_SIGNING_KEY_FILE",
     "RSH_API_HONEYTOKEN_KEYRING_FILE",
     "RSH_API_HONEYTOKEN_KINDS_FILE",
+    "RSH_API_CREDENTIAL_KEYS_FILE",
+    "RSH_API_WORLD_CATALOG_FILE",
+    "RSH_API_RECORDER_KEYS_FILE",
     "RSH_CLICKHOUSE_URL",
     "RSH_CLICKHOUSE_DATABASE",
     "RSH_CLICKHOUSE_USER",
@@ -543,6 +687,18 @@ impl DeployConfig {
         if let Some(v) = get("RSH_API_HONEYTOKEN_KINDS_FILE") {
             let v = v.trim();
             self.honeytokens.kinds_file = (!v.is_empty()).then(|| PathBuf::from(v));
+        }
+        if let Some(v) = get("RSH_API_CREDENTIAL_KEYS_FILE") {
+            let v = v.trim();
+            self.credentials.keys_file = (!v.is_empty()).then(|| PathBuf::from(v));
+        }
+        if let Some(v) = get("RSH_API_WORLD_CATALOG_FILE") {
+            let v = v.trim();
+            self.world.catalog_file = (!v.is_empty()).then(|| PathBuf::from(v));
+        }
+        if let Some(v) = get("RSH_API_RECORDER_KEYS_FILE") {
+            let v = v.trim();
+            self.evidence.recorder_keys_file = (!v.is_empty()).then(|| PathBuf::from(v));
         }
         for (k, field) in [
             ("RSH_DATABASE_URL_FILE", 0),
@@ -813,7 +969,30 @@ impl OpenStores {
         let report = rsh_store::state::migrate(&self.config.postgres)
             .await
             .map_err(store)?;
-        done.push(format!("postgres: {report:?}"));
+        // Forward-only: every migration this build knows is applied in order, the intake
+        // tables of 0004 (credential records, enrichment updates, quarantines) included.
+        for m in rsh_store::state::migrations::MIGRATIONS {
+            let state = if report.applied.contains(&m.version) {
+                "applied"
+            } else {
+                "present"
+            };
+            done.push(format!(
+                "postgres: migration {:04} ({}) {state}",
+                m.version, m.name
+            ));
+        }
+        let expected = rsh_store::state::migrations::expected_version();
+        if report.version.version != expected.version {
+            return Err(DeployError::Store(format!(
+                "postgres: schema at version {} after migrating, this build needs {}",
+                report.version.version, expected.version
+            )));
+        }
+        done.push(format!(
+            "postgres: schema version {} ({})",
+            report.version.version, report.version.checksum
+        ));
         let v = self.events.ensure_schema().await.map_err(store)?;
         done.push(format!("clickhouse: schema {v:?}"));
         for (kind, b) in &self.buckets {
@@ -849,6 +1028,10 @@ impl OpenStores {
             env,
             limits,
         )
+        // The workers' keyed documents (same tables): the cluster stage's request queue.
+        .with_actor_state(Arc::new(
+            rsh_store::actor_state::PgActorStateStore::from_state_store(&self.state),
+        ))
     }
 }
 

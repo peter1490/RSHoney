@@ -122,6 +122,25 @@ pub enum PadataDetail {
         /// cksumtype.
         cksumtype: i32,
     },
+    /// PA-FX-FAST (armored request).
+    FastArmored {
+        /// armor-type, when an armor is present.
+        armor_type: Option<i32>,
+        /// The armor ticket (realm, sname, etype, kvno), when it decodes.
+        armor_ticket: Option<String>,
+        armor_ticket_etype: Option<i32>,
+        armor_ticket_kvno: Option<u32>,
+        /// req-checksum type.
+        req_checksum_type: i32,
+        /// enc-fast-req etype and cipher length.
+        enc_fast_req_etype: i32,
+        enc_fast_req_len: usize,
+    },
+    /// PA-PK-AS-REQ or its Windows 2000 form (certificates are in the credential events).
+    PkAsReq {
+        /// Decoded outer layers.
+        summary: Box<crate::msg::fast::PkAsReqSummary>,
+    },
     /// PA-TGS-REQ.
     TgsReq {
         /// Ticket realm.
@@ -215,6 +234,11 @@ pub enum CredentialVerdict {
     Probe,
     /// Verified but the timestamp is outside the skew tolerance.
     Skewed,
+    /// The new password of an authenticated password-change request (not an
+    /// authentication; the password is never applied).
+    PasswordChange,
+    /// A PKINIT certificate: recorded, never verified or accepted.
+    CertificateOffered,
 }
 
 /// One authentication attempt.
@@ -288,6 +312,8 @@ pub struct TicketRecord {
     pub reply_etype: i32,
     /// End time (Unix).
     pub endtime: i64,
+    /// Fingerprint of the ticket's cipher text (matches [`PresentedRecord::issued`]).
+    pub fingerprint: String,
 }
 
 /// Why a presented ticket was refused.
@@ -323,6 +349,8 @@ pub struct PresentedRecord {
     pub kvno: Option<u32>,
     /// Client inside the ticket, when it decrypted.
     pub client: Option<String>,
+    /// The decoy's record of issuing this ticket (session, time), from its ticket store.
+    pub issued: Option<crate::state::IssuedTicket>,
 }
 
 /// An extension or special option.
@@ -382,6 +410,8 @@ pub enum AnomalyKind {
     LengthHighBit,
     /// Stream record or datagram over the size limit.
     Oversize,
+    /// Over-budget datagrams folded into one aggregation window.
+    RateLimitedSummary,
     /// Password-change framing inconsistency.
     KpasswdFraming,
     /// A non-empty buffer when the connection ended.
@@ -434,6 +464,16 @@ pub struct KpasswdRecord {
     pub verified: bool,
     /// Result code sent.
     pub result_code: u16,
+    /// The ticket's client, when it decrypted.
+    pub client: Option<String>,
+    /// The account whose password a set-password request (version 0xFF80) targets.
+    pub target: Option<String>,
+    /// Whether a new password was decrypted (it is in the credential event).
+    pub password_captured: bool,
+    /// Whether the answer was AP-REP and KRB-PRIV (otherwise KRB-ERROR).
+    pub answered_with_priv: bool,
+    /// The decoy's record of issuing the presented ticket.
+    pub issued: Option<crate::state::IssuedTicket>,
 }
 
 /// Why a stream connection ended.

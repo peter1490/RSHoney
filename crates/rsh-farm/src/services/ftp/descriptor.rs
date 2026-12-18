@@ -13,6 +13,9 @@ use serde::Deserialize;
 pub const PERSONA_KIND: &str = "ftp-persona";
 /// Descriptor kind of the file-system manifests (`rsh_vfs::Manifest`).
 pub const MANIFEST_KIND: &str = "vfs-manifest";
+/// Descriptor kind of engine file-system seeds (`rsh_proto_ftp::FsSeed`): a tree captured
+/// from a reference server, with its `readdir` orders, link counts and numeric owners.
+pub const SEED_KIND: &str = "ftp-fs-seed";
 
 /// The FTP service descriptor.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -34,6 +37,12 @@ pub struct FtpDescriptor {
     pub data: DataSpec,
     /// Captured uploads and the event bridge.
     pub capture: CaptureSpec,
+    /// Unix identities (uid, gid, groups) of principals, for personas with
+    /// `unix_permissions`. Optional: without it they are read from the file system's
+    /// `/etc/passwd` and `/etc/group` (a seed's, or a manifest's inline content), as the
+    /// server's own system would.
+    #[serde(default)]
+    pub unix_identities: Option<BTreeMap<String, rsh_proto_ftp::UnixIdentity>>,
 }
 
 pub use crate::shared::tls::TlsRef;
@@ -50,20 +59,42 @@ pub struct SurfaceOverride {
     pub tls: Option<TlsRef>,
 }
 
-/// The file system: an rsh-vfs base tree and its per-actor overlays.
+/// The file system, one of two kinds: an rsh-vfs base tree with per-actor overlays kept in
+/// the node's state store (`manifest` + `config`), or an engine seed captured from a
+/// reference server with per-actor in-memory overlays (`seed` + `overlay` + `max_actors`).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilesystemSpec {
     /// The base tree (descriptor kind `vfs-manifest`, YAML or JSON).
-    pub manifest: String,
-    /// rsh-vfs configuration: identifier, world mode (an overlay per actor, or one shared
-    /// world), quotas (files, bytes, file size, nodes and the error each reports), expiry,
-    /// modes and owners of new entries, host-protection limits.
-    pub config: rsh_vfs::VfsConfig,
+    #[serde(default)]
+    pub manifest: Option<String>,
+    /// rsh-vfs configuration (with `manifest`): identifier, world mode (an overlay per
+    /// actor, or one shared world), quotas (files, bytes, file size, nodes and the error each
+    /// reports), expiry, modes and owners of new entries, host-protection limits.
+    #[serde(default)]
+    pub config: Option<rsh_vfs::VfsConfig>,
     /// Content providers the manifest names: provider name → template (`{{world}}`,
     /// `{{actor}}`, `{{path}}`).
     #[serde(default)]
     pub providers: BTreeMap<String, String>,
+    /// The base tree as an engine seed (descriptor kind `ftp-fs-seed`): `readdir` order,
+    /// link counts, numeric owners and directory sizes as the reference showed them.
+    #[serde(default)]
+    pub seed: Option<String>,
+    /// Bounds of one actor's overlay over the seed (with `seed`).
+    #[serde(default)]
+    pub overlay: Option<rsh_proto_ftp::OverlayLimits>,
+    /// Actors whose overlays are kept at once over the seed (with `seed`); the oldest is
+    /// forgotten beyond.
+    #[serde(default)]
+    pub max_actors: Option<usize>,
+}
+
+impl FilesystemSpec {
+    /// The rsh-vfs configuration, when the file system is a manifest.
+    pub fn vfs_config(&self) -> Option<&rsh_vfs::VfsConfig> {
+        self.manifest.as_ref().and(self.config.as_ref())
+    }
 }
 
 /// Passive data connections (PASV, EPSV), opened through the node's data-listener hook.
@@ -111,8 +142,48 @@ impl FtpDescriptor {
         if self.persona.trim().is_empty() {
             return Err("persona: must name an ftp-persona document".into());
         }
-        if self.filesystem.manifest.trim().is_empty() {
-            return Err("filesystem.manifest: must name a vfs-manifest document".into());
+        let fs = &self.filesystem;
+        match (&fs.manifest, &fs.seed) {
+            (Some(m), None) => {
+                if m.trim().is_empty() {
+                    return Err("filesystem.manifest: must name a vfs-manifest document".into());
+                }
+                if fs.config.is_none() {
+                    return Err("filesystem.config: required with filesystem.manifest".into());
+                }
+                if fs.overlay.is_some() || fs.max_actors.is_some() {
+                    return Err(
+                        "filesystem.overlay and max_actors belong to filesystem.seed".into(),
+                    );
+                }
+            }
+            (None, Some(seed)) => {
+                if seed.trim().is_empty() {
+                    return Err("filesystem.seed: must name an ftp-fs-seed document".into());
+                }
+                if fs.config.is_some() || !fs.providers.is_empty() {
+                    return Err(
+                        "filesystem.config and providers belong to filesystem.manifest".into(),
+                    );
+                }
+                let (Some(o), Some(n)) = (fs.overlay, fs.max_actors) else {
+                    return Err(
+                        "filesystem.overlay and filesystem.max_actors: required with filesystem.seed"
+                            .into(),
+                    );
+                };
+                if n == 0 || o.max_entries == 0 {
+                    return Err(
+                        "filesystem.max_actors and overlay.max_entries must be positive".into(),
+                    );
+                }
+            }
+            _ => {
+                return Err(
+                    "filesystem: name exactly one of manifest (vfs-manifest) and seed (ftp-fs-seed)"
+                        .into(),
+                );
+            }
         }
         if self.data.wait_ms == 0 || self.data.max_listeners == 0 {
             return Err("data: wait_ms and max_listeners must be positive".into());

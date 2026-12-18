@@ -6,6 +6,7 @@
 //! Every byte sent comes from the [`Pop3Persona`].
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rsh_base::{AuthDecision, BoxFuture, CapturedCredential, CapturedSecret, ConnInfo, Env, Io};
@@ -16,7 +17,9 @@ use crate::events::{
     Protocol, StartTlsOutcome, uid_ranges,
 };
 use crate::handler::MailboxHandler;
-use crate::persona::{FlushPolicy, Pop3Persona, Pop3Reply, StartTlsPipelined, ViolationAction};
+use crate::persona::{
+    FlushPolicy, MechanismKind, Pop3Persona, Pop3Reply, StartTlsPipelined, ViolationAction,
+};
 use crate::sasl::{self, SaslHost, SaslOutcome, SaslParams, Step};
 use crate::store::MessageMeta;
 use crate::stream::{EXCERPT, Line, Stream, StreamError};
@@ -114,7 +117,14 @@ struct Session {
     stats: Stats,
     cur: CurCmd,
     pending_end: Option<EndReason>,
+    /// Identity of this session as a maildrop lock holder.
+    lock_holder: u64,
+    /// The maildrop lock is held for `principal`.
+    locked: bool,
 }
+
+/// Lock-holder identities, unique within the process.
+static NEXT_LOCK_HOLDER: AtomicU64 = AtomicU64::new(1);
 
 fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
@@ -196,6 +206,8 @@ impl Session {
             stats: Stats::default(),
             cur: CurCmd::default(),
             pending_end: None,
+            lock_holder: NEXT_LOCK_HOLDER.fetch_add(1, Ordering::Relaxed),
+            locked: false,
         }
     }
 
@@ -208,6 +220,16 @@ impl Session {
             Err(End(r)) => r,
         };
         self.stream.close().await;
+        if self.locked
+            && let Some(principal) = &self.principal
+        {
+            let handler = Arc::clone(&self.handler);
+            handler
+                .mail_store()
+                .unlock_maildrop(principal, self.lock_holder)
+                .await;
+            self.locked = false;
+        }
         let profile = std::mem::take(&mut self.profile);
         self.event(MailboxEventKind::ClientProfile(profile));
         self.event(MailboxEventKind::SessionEnd(reason.clone()));
@@ -957,9 +979,28 @@ impl Session {
         match decision {
             AuthDecision::Accept { principal } => {
                 let handler = Arc::clone(&self.handler);
-                let snap = match handler.mail_store().open(&principal, MAILDROP, true).await {
+                let store = handler.mail_store();
+                if let Some(locked) = &p.maildrop.locked {
+                    if !store.lock_maildrop(&principal, self.lock_holder).await {
+                        self.anomaly(
+                            AnomalyKind::MaildropLocked,
+                            format!("maildrop of {principal:?} is held by another session"),
+                            None,
+                        );
+                        self.state = State::Authorization { user: None };
+                        return self.err(locked, v).await;
+                    }
+                    self.locked = true;
+                }
+                let snap = match store.open(&principal, MAILDROP, true).await {
                     Ok(s) => s,
-                    Err(_) => return self.err(&p.errors.server_failure, v).await,
+                    Err(_) => {
+                        if self.locked {
+                            store.unlock_maildrop(&principal, self.lock_holder).await;
+                            self.locked = false;
+                        }
+                        return self.err(&p.errors.server_failure, v).await;
+                    }
                 };
                 let mut msgs = snap.messages;
                 msgs.sort_by_key(|m| m.uid);
@@ -1147,6 +1188,13 @@ impl Session {
             final_token: p.auth.final_token,
             max_legs: p.limits.auth_legs_max,
             service: SERVICE,
+            scram_random: if matches!(kind, MechanismKind::Scram { .. }) {
+                let mut r = vec![0u8; sasl::SCRAM_RANDOM];
+                self.env.fill_random(&mut r);
+                r
+            } else {
+                Vec::new()
+            },
         };
         let handler = Arc::clone(&self.handler);
         let conn = self.conn.clone();

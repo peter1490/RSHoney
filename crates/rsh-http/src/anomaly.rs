@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::grammar::RequestLinePart;
 use crate::raw::RawBytes;
 
 /// Which part of an exchange the engine was waiting for.
@@ -92,6 +93,16 @@ pub enum Anomaly {
     UnusualVersion { major: u8, minor: u8 },
     /// `PRI * HTTP/2.0`: the HTTP/2 connection preface.
     Http2Preface,
+    /// A version token that is not `HTTP/` DIGIT `.` DIGIT but parses under the policy's
+    /// lenient `parse.version` syntax (`HTTP/1.01`, `http/1.1`).
+    NonCanonicalVersion { raw: RawBytes },
+    /// The policy's request-line grammar rejected the byte at `offset` (in the bytes
+    /// received for the exchange) before the line ended.
+    RequestLineRejected {
+        offset: usize,
+        byte: u8,
+        part: RequestLinePart,
+    },
 
     // --- Header fields --------------------------------------------------------------------
     /// A continuation line (obs-fold) appended to header `header`.
@@ -179,6 +190,9 @@ pub enum Anomaly {
     IncompleteAtTimeout { phase: Phase },
     /// The client closed its sending side before the phase completed.
     IncompleteAtEof { phase: Phase },
+    /// The client had closed its sending side (half close) when the complete request was
+    /// answered (looked for only when `half_close.detect_ms` is set).
+    ClientHalfClosed,
 
     // --- Not HTTP, and data around requests ---------------------------------------------------
     /// Bytes from another protocol where a request should start.

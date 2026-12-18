@@ -85,8 +85,11 @@ pub(crate) enum Stage {
     V1MainKe,
     /// IKEv1 aggressive mode: answered, waiting for HASH_I.
     V1Aggressive,
-    /// IKEv1: waiting for the farm's authorization decision.
+    /// IKEv1: waiting for the farm's authorization decision (on the phase-1 proof, or on the
+    /// XAUTH credentials when [`V1State::xauth`] is set).
     V1AwaitAuth,
+    /// IKEv1: phase 1 complete, XAUTH or mode-config in progress (see [`XauthState`]).
+    V1Xauth,
     /// IKEv2: IKE_SA_INIT answered.
     V2Init,
     /// IKEv2: EAP request sent, waiting for the EAP response.
@@ -128,6 +131,49 @@ pub(crate) struct V1State {
     pub keys: Option<V1Keys>,
     /// Last CBC block of phase 1 (IV chaining).
     pub last_block: Vec<u8>,
+    /// Vendor identifiers of the initiator's first message.
+    pub client_vids: Vec<Vec<u8>>,
+    /// Fragments of a message being reassembled.
+    pub frags: Option<V1Reassembly>,
+    /// Identifier of the next fragmented response.
+    pub next_frag_id: Option<u16>,
+    /// XAUTH and mode-config after phase 1.
+    pub xauth: Option<XauthState>,
+}
+
+/// Reassembly of IKEv1 fragments of one message.
+pub(crate) struct V1Reassembly {
+    pub id: u16,
+    pub parts: BTreeMap<u8, Vec<u8>>,
+    /// Number of the fragment flagged last, once received.
+    pub last: Option<u8>,
+    pub bytes: usize,
+}
+
+/// Where XAUTH and mode-config stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum XauthPhase {
+    /// Request sent, waiting for the user's reply.
+    AwaitReply,
+    /// Reply captured, waiting for the farm's decision.
+    AwaitDecision,
+    /// Status sent, waiting for its acknowledgement.
+    AwaitAck,
+    /// Accepted and acknowledged: waiting for the initiator's mode-config request.
+    AwaitModeConfig,
+    /// Mode-config answered: whatever comes next ends the flow.
+    Done,
+}
+
+/// XAUTH and mode-config state.
+pub(crate) struct XauthState {
+    pub phase: XauthPhase,
+    /// Message identifier of the transaction exchange in progress.
+    pub msg_id: u32,
+    /// Last CBC block of that exchange (IV of its next message).
+    pub iv: Vec<u8>,
+    /// The farm accepted the user's credentials.
+    pub accepted: bool,
 }
 
 /// IKEv2 exchange material.
@@ -170,6 +216,9 @@ pub(crate) struct Sa {
     pub stage: Stage,
     pub last_request: Vec<u8>,
     pub last_response: Option<Vec<u8>>,
+    /// Further datagrams of the last response (fragments, or messages sent together), resent
+    /// with it.
+    pub last_extra: Vec<Vec<u8>>,
     pub retransmits_sent: u32,
     pub retransmit_due: Option<Duration>,
     pub generation: u64,
@@ -177,6 +226,30 @@ pub(crate) struct Sa {
     pub ticket: Option<u64>,
     pub v1: Option<Box<V1State>>,
     pub v2: Option<Box<V2State>>,
+}
+
+impl Sa {
+    /// Records the response that duplicates and retransmissions resend.
+    pub(crate) fn set_last_response(&mut self, wire: Vec<u8>) {
+        self.last_response = Some(wire);
+        self.last_extra.clear();
+    }
+
+    /// Records a response made of several datagrams.
+    pub(crate) fn set_last_responses(&mut self, wires: Vec<Vec<u8>>) {
+        let mut it = wires.into_iter();
+        self.last_response = it.next();
+        self.last_extra = it.collect();
+    }
+
+    /// Every datagram of the last response, in order.
+    pub(crate) fn last_responses(&self) -> Vec<Vec<u8>> {
+        self.last_response
+            .iter()
+            .chain(self.last_extra.iter())
+            .cloned()
+            .collect()
+    }
 }
 
 /// Bounded table of half-open exchanges.
@@ -229,6 +302,10 @@ impl SaTable {
 
     pub(crate) fn set_ticket(&mut self, t: u64, key: SaKey) {
         self.tickets.insert(t, key);
+    }
+
+    pub(crate) fn clear_ticket(&mut self, t: u64) {
+        self.tickets.remove(&t);
     }
 
     pub(crate) fn keys(&self) -> impl Iterator<Item = &SaKey> {

@@ -277,12 +277,17 @@ fn build_stream(
                 ));
             }
             let persona = ctx.catalog.ntlm_persona(name).map_err(|e| e.to_string())?;
-            let f = rsh_proto_ntlm::NtlmFactory::new(
+            let mut f = rsh_proto_ntlm::NtlmFactory::new(
                 persona,
                 b.auth.clone() as Arc<dyn AuthPolicy>,
                 ctx.shared.env.clone(),
             )
             .map_err(|e| format!("NTLM persona {name}: {e}"))?;
+            // NTLMv2 channel bindings of binds over LDAPS or after StartTLS are checked
+            // against the certificate the connection was served.
+            if let Some(bindings) = crate::shared::credentials::tls_bindings(tls.as_deref()) {
+                f = f.with_channel_bindings(bindings);
+            }
             Some(Arc::new(f))
         }
         None if offers_exchange(&b.persona) => {

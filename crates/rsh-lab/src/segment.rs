@@ -1,5 +1,7 @@
 //! Protocol-aware segmentation of a response: HTTP/1.x (status line, each header line, body
-//! lines or chunks) or generic (lines for text, fixed windows or one unit for binary).
+//! lines or chunks), the binary wire protocols of [`crate::wire`] (TLS records and handshake
+//! fields, SSH identification and packets, HTTP/2 frames and HPACK representations), or
+//! generic (lines for text, fixed windows or one unit for binary).
 
 use std::ops::Range;
 
@@ -19,6 +21,34 @@ pub enum Protocol {
     Http,
     Generic,
     Empty,
+    /// TLS records ([`crate::wire`]).
+    Tls,
+    /// SSH identification line and binary packets ([`crate::wire`]).
+    Ssh,
+    /// HTTP/2 frames ([`crate::wire`]).
+    H2,
+}
+
+impl Protocol {
+    /// Whether messages of this protocol have a header unit and named fields.
+    pub fn structured(self) -> bool {
+        matches!(
+            self,
+            Protocol::Http | Protocol::Tls | Protocol::Ssh | Protocol::H2
+        )
+    }
+
+    /// Name for reports.
+    pub fn label(self) -> &'static str {
+        match self {
+            Protocol::Http => "HTTP",
+            Protocol::Generic => "generic",
+            Protocol::Empty => "empty",
+            Protocol::Tls => "TLS",
+            Protocol::Ssh => "SSH",
+            Protocol::H2 => "HTTP/2",
+        }
+    }
 }
 
 /// Facts about a unit used by classification (length-derived values).
@@ -331,6 +361,11 @@ fn body_units(data: &[u8], range: Range<usize>) -> Vec<Unit> {
     generic_units(data, range, &SegmentOptions::default())
 }
 
+/// Body units of a payload: lines for text, one unit for binary.
+pub(crate) fn generic_body_units(data: &[u8], range: Range<usize>) -> Vec<Unit> {
+    body_units(data, range)
+}
+
 /// Chunked body: size lines (with their meta), data lines, data terminators, trailers.
 fn chunked_units(data: &[u8], start: usize) -> (Vec<Unit>, usize, bool) {
     let mut out = Vec::new();
@@ -461,6 +496,15 @@ pub fn segment(data: &[u8], opts: &SegmentOptions) -> Segmented {
         return Segmented {
             protocol: Protocol::Http,
             messages,
+        };
+    }
+    if !opts.force_generic
+        && opts.datagrams.is_none()
+        && let Some(protocol) = crate::wire::detect(data)
+    {
+        return Segmented {
+            protocol,
+            messages: crate::wire::segment(data, protocol),
         };
     }
     let body = match &opts.datagrams {

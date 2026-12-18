@@ -366,6 +366,219 @@ impl std::fmt::Debug for Telemetry {
     }
 }
 
+/// Renders `snapshot` in the Prometheus text exposition format (version 0.0.4), every metric
+/// named `<prefix>_<name>` (`prefix` defaults to `rsh_bus` when empty; characters outside
+/// `[A-Za-z0-9_:]` become `_`). `labels` are added to every sample (values escaped). Serve
+/// the result with content type `text/plain; version=0.0.4`.
+pub fn prometheus_text(snapshot: &HealthSnapshot, prefix: &str, labels: &[(&str, &str)]) -> String {
+    use std::fmt::Write as _;
+    let prefix = metric_name(if prefix.is_empty() { "rsh_bus" } else { prefix });
+    let label_text = label_set(labels, None);
+    let mut out = String::with_capacity(4096);
+    let s = snapshot;
+    let gauges: [(&str, &str, u64); 6] = [
+        (
+            "connected",
+            "Whether the bus is reachable (1) or not (0).",
+            u64::from(s.connected),
+        ),
+        (
+            "queue_depth",
+            "Messages in the memory queue.",
+            s.queue_depth,
+        ),
+        ("queue_bytes", "Bytes in the memory queue.", s.queue_bytes),
+        (
+            "spool_records",
+            "Records in the spool awaiting replay.",
+            s.spool_records,
+        ),
+        (
+            "spool_bytes",
+            "Bytes on disk used by the spool.",
+            s.spool_bytes,
+        ),
+        (
+            "spool_segments",
+            "Segment files in the spool.",
+            s.spool_segments,
+        ),
+    ];
+    for (name, help, v) in gauges {
+        let _ = writeln!(out, "# HELP {prefix}_{name} {help}");
+        let _ = writeln!(out, "# TYPE {prefix}_{name} gauge");
+        let _ = writeln!(out, "{prefix}_{name}{label_text} {v}");
+    }
+    let counters: [(&str, &str, u64); 16] = [
+        (
+            "submitted_total",
+            "Messages accepted from callers.",
+            s.submitted,
+        ),
+        (
+            "published_total",
+            "Messages the bus acknowledged (duplicates included).",
+            s.published,
+        ),
+        (
+            "publish_failures_total",
+            "Failed publish attempts.",
+            s.publish_failures,
+        ),
+        (
+            "duplicates_total",
+            "Acknowledgements flagged as duplicates.",
+            s.duplicates,
+        ),
+        ("spooled_total", "Messages written to the spool.", s.spooled),
+        (
+            "replayed_total",
+            "Spooled messages later delivered to the bus.",
+            s.replayed,
+        ),
+        (
+            "rejected_full_total",
+            "Submissions refused because the queue and spool were full.",
+            s.rejected_full,
+        ),
+        (
+            "dropped_oldest_total",
+            "Spooled messages discarded because the spool was full.",
+            s.dropped_oldest,
+        ),
+        (
+            "dropped_expired_total",
+            "Spooled messages discarded because they were too old.",
+            s.dropped_expired,
+        ),
+        (
+            "dropped_corrupt_total",
+            "Spooled messages lost to corruption.",
+            s.dropped_corrupt,
+        ),
+        (
+            "dropped_rejected_total",
+            "Messages the bus refused permanently.",
+            s.dropped_rejected,
+        ),
+        (
+            "delivered_total",
+            "Messages handed to consumers (redeliveries included).",
+            s.delivered,
+        ),
+        (
+            "redeliveries_total",
+            "Deliveries with a delivery count above one.",
+            s.redeliveries,
+        ),
+        ("acked_total", "Acknowledged deliveries.", s.acked),
+        (
+            "nakked_total",
+            "Negatively acknowledged deliveries.",
+            s.nakked,
+        ),
+        (
+            "dead_lettered_total",
+            "Dead-lettered messages.",
+            s.dead_lettered,
+        ),
+    ];
+    for (name, help, v) in counters {
+        let _ = writeln!(out, "# HELP {prefix}_{name} {help}");
+        let _ = writeln!(out, "# TYPE {prefix}_{name} counter");
+        let _ = writeln!(out, "{prefix}_{name}{label_text} {v}");
+    }
+    let l = &s.publish_latency;
+    let h = format!("{prefix}_publish_latency_seconds");
+    let _ = writeln!(
+        out,
+        "# HELP {h} Publish latency, until the bus acknowledged."
+    );
+    let _ = writeln!(out, "# TYPE {h} histogram");
+    let mut cumulative = 0u64;
+    for (i, bound) in LATENCY_BUCKETS_US.iter().enumerate() {
+        cumulative = cumulative.saturating_add(l.buckets.get(i).copied().unwrap_or(0));
+        let le = micros_as_seconds(*bound);
+        let _ = writeln!(
+            out,
+            "{h}_bucket{} {cumulative}",
+            label_set(labels, Some(&le))
+        );
+    }
+    let total = l.buckets.iter().fold(0u64, |a, b| a.saturating_add(*b));
+    let _ = writeln!(out, "{h}_bucket{} {total}", label_set(labels, Some("+Inf")));
+    let _ = writeln!(out, "{h}_sum{label_text} {}", micros_as_seconds(l.sum_us));
+    let _ = writeln!(out, "{h}_count{label_text} {}", l.count);
+    let m = format!("{prefix}_publish_latency_max_seconds");
+    let _ = writeln!(out, "# HELP {m} Largest publish latency seen.");
+    let _ = writeln!(out, "# TYPE {m} gauge");
+    let _ = writeln!(out, "{m}{label_text} {}", micros_as_seconds(l.max_us));
+    out
+}
+
+fn metric_name(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == ':' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+fn label_set(labels: &[(&str, &str)], le: Option<&str>) -> String {
+    let mut parts: Vec<String> = labels
+        .iter()
+        .filter(|(k, _)| !k.is_empty() && *k != "le")
+        .map(|(k, v)| {
+            format!(
+                "{}=\"{}\"",
+                metric_name(k).replace(':', "_"),
+                escape_label(v)
+            )
+        })
+        .collect();
+    if let Some(le) = le {
+        parts.push(format!("le=\"{le}\""));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{{{}}}", parts.join(","))
+    }
+}
+
+fn escape_label(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn micros_as_seconds(us: u64) -> String {
+    let whole = us / 1_000_000;
+    let frac = us % 1_000_000;
+    if frac == 0 {
+        whole.to_string()
+    } else {
+        let f = format!("{frac:06}");
+        format!("{whole}.{}", f.trim_end_matches('0'))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

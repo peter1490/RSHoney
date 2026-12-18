@@ -25,8 +25,12 @@ let mut agent = SnmpAgent::new(AgentConfig {
 // Drive (now = env.monotonic())
 fn handle_datagram(&mut self, now: Duration, peer: SocketAddr, local: SocketAddr, bytes: &[u8]) -> Vec<Transmit>;
 fn poll_timeout(&mut self) -> Option<Duration>;   // next delayed response, idle source or overlay expiry
-fn handle_timeout(&mut self, now: Duration) -> Vec<Transmit>;
+fn handle_timeout(&mut self, now: Duration) -> Vec<Transmit>;   // also scheduled traps/informs
 fn flush_summaries(&mut self);                     // emit walk summaries at shutdown
+fn set_notification_source(&mut self, local: SocketAddr); // else learned from the first datagram
+fn notification_counters(&self) -> &NotificationCounters;  // traps/informs sent, resent, acked, given up
+fn persona(&self) -> &SnmpPersona;
+fn handle_stream_message(&mut self, now, peer, local, bytes: &[u8]) -> (Vec<Transmit>, Duration);
 pub struct Transmit { pub to: SocketAddr, pub from: SocketAddr, pub payload: Bytes }
 
 // Observe and review
@@ -36,9 +40,16 @@ fn engine_id(&self) -> Option<&[u8]>; fn tracked_sources(&self) -> usize;
 fn overlay_sources(&self) -> usize;   fn pending_responses(&self) -> usize;
 fn amplification_report(&mut self, max: usize) -> Vec<AmplificationWarning>;
 
+// SNMP over TCP (RFC 3430): one connection, framed by BER length, bounded by safety.stream
+pub async fn stream::serve_connection(io: impl rsh_base::Io, conn: ConnInfo,
+    agent: Arc<Mutex<SnmpAgent>>, env: Arc<dyn Env>) -> Result<StreamSummary, StreamError>;
+// StreamSummary { peer, messages, responses, bytes_in, bytes_out, end: StreamEnd, unframed }
+
 // Walk importer
 pub fn import::import_walk(text: &str, source: &str) -> (TreeDescriptor, ImportReport);
+pub fn import::import_walk_with_names(text: &str, source: &str, names: &NameMap) -> (TreeDescriptor, ImportReport);
 pub fn import::render_walk(desc: &TreeDescriptor) -> String;
+let (names, bad_lines) = NameMap::parse(&snmptranslate_tz_output);   // "name" "oid" per line
 ```
 
 Lower layers are public for tools and tests: `ber` (codec), `message` (v1/v2c/v3 framing),
@@ -57,8 +68,9 @@ Lower layers are public for tools and tests: `ber` (codec), `message` (v1/v2c/v3
 | `store` | Compact sorted object store (arena of arcs + pre-encoded values, 20-byte entries): lookups, lexicographic get-next, subtree skipping. Dynamic rules evaluated by the agent. |
 | `view` | VACM-style views (subtree, mask, include/exclude; longest match wins) with skip-ahead over excluded subtrees. |
 | `dynamic` | Clocks, counter series (rate, jitter, monotonic, 32/64-bit wrap), templates over persona facts, DateAndTime. |
-| `agent` | The state machine: rate budgets, decoding, communities, USM, reads, bulk, sets, response fitting, amplification cap, delays, telemetry. |
-| `import` | Importer for numeric walk-tool output (net-snmp `snmpwalk -On`); renderer back to that text. |
+| `agent` | The state machine: rate budgets, decoding, communities, USM, reads, bulk, sets (with RowStatus row creation), response fitting, amplification cap, delays, scheduled notifications, telemetry. |
+| `stream` | SNMP over TCP: BER framing, per-connection bounds, the agent behind a mutex. |
+| `import` | Importer for walk-tool output (numeric, or textual with a `NameMap`); renderer back to numeric text. |
 | `event` | Typed, serde-serialisable events and the observer trait. |
 | `stats` | Standard SNMP/USM statistics counters (served and used in reports) and drop counters. |
 | `limits` | Token bucket, bounded LRU map. |
@@ -83,12 +95,12 @@ range and returns warnings.
 | `decoding` | Tolerance per deviation (`accept`/`reject`): non-minimal length/integer/sub-identifier, zero-length integer/OID, integer overflow, negative unsigned, sub-identifier overflow, NULL with content, trailing and inner trailing bytes; `max_length_octets`, `max_oid_arcs`. |
 | `limits` | `max_message_size` (answers), `max_request_size` (larger requests dropped unread), `max_varbinds`. |
 | `errors` | `too_big` (which varbinds a tooBig carries, v1/v2), `v1_counter64` (`skip`/`send`), `malformed` (`silence`/`gen_err`), `bulk_in_v1`, `bulk` (`max_repetitions_cap`, `max_varbinds`, `stop_when_all_end`, `truncation: varbind/repetition`, `negative: clamp/gen_err/silence`), `missing.infer_from_instances` (noSuchObject vs noSuchInstance), `zero_request_id`. |
-| `writes` | `mode: refuse/overlay`, `writable` subtrees, error codes `{v1, v2}` for `denied`, `refused`, `no_such`, `wrong_type`, `wrong_length`, `overlay_full`. Overlays are per source IP and never touch the shared tree. |
+| `writes` | `mode: refuse/overlay`, `writable` subtrees, error codes `{v1, v2}` for `denied`, `refused`, `no_such`, `wrong_type`, `wrong_length`, `overlay_full`. Overlays are per source IP and never touch the shared tree. `rows` (default empty): creatable tables `{entry, status_column, columns: [{column, value_type, required}], max_index_arcs, inconsistent_value, wrong_value, no_creation}`. RowStatus createAndGo, createAndWait, active, notInService and destroy act on the source's overlay; created rows show in gets and walks of that source only. |
 | `timing` | `response`, `report`, `set` delay distributions (`fixed {us}`, `uniform {min_us,max_us}`, `empirical {samples_us}`), `per_varbind_us`. |
-| `notifications` | `inform: acknowledge/silence`. Traps are recorded, never answered. |
+| `notifications` | `inform: acknowledge/silence`. Traps are recorded, never answered. `send` (default empty): scheduled notifications `{to, version: v1/v2c, community, kind: trap / {inform: {timeout_ms, retries}}, after_secs, every_secs, count, trap_oid, v1: {enterprise, agent_addr, generic, specific}, varbinds: [{oid, raw}], uptime_instance, trap_oid_instance}`. Varbinds without `raw` take their value from the tree, and are left out when the tree has none. `max_outstanding_informs` defaults to 16. |
 | `v3` | `engine_id` (`{literal: {hex}}` or `{derived: {prefix_hex, octets, seed_fact}}` = prefix ‖ SHA-256("rsh-proto-snmp/engine-id" ‖ fact)[..octets]), `engine_boots`, `engine_time_clock`, `max_message_size`, `time_window_secs`, offered `auth_protocols`/`priv_protocols`, `users` (name, auth/privacy `{protocol, key}` with key `{password}`, `{master: {hex}}`, `{localized: {hex}}` or `from_policy`; `min_level`; views), `contexts`, `accept_empty_context_engine_id`, `reports` (report/silence per case; level of notInTimeWindow reports; request id when unreadable), `access_denied`. |
 | `stats_initial` | Starting values of statistics counters (snake_case names). |
-| `safety` | `amplification {max_factor, allowance_bytes, allow_exceed}`, `rate {per_source, global, over_budget: silence/{delay: {max_delay_ms}}}`, `max_sources`, `source_idle_secs`, `max_pending`, `overlay {max_sources, max_entries_per_source, max_value_len, ttl_secs}`, `max_walk_samples`, `max_scan_per_request`, `max_event_oids`. |
+| `safety` | `amplification {max_factor, allowance_bytes, allow_exceed}`, `rate {per_source, global, over_budget: silence/{delay: {max_delay_ms}}}`, `max_sources`, `source_idle_secs`, `max_pending`, `overlay {max_sources, max_entries_per_source, max_value_len, ttl_secs}`, `max_walk_samples`, `max_scan_per_request`, `max_event_oids`, `stream {idle_secs, max_connection_secs, max_messages, max_delay_ms}` (SNMP over TCP). |
 
 The two fixtures `tests/fixtures/illustrative-*.persona.yaml` exercise every section with
 invented values (they are **not** product profiles).
@@ -114,7 +126,10 @@ Dynamic rules: `uptime {clock}`, `series {series, divisor}`, `template {template
 Static values are encoded once with the persona's value encoding; `raw` wins over it.
 
 **Importer**: `import_walk` reads `snmpwalk -On` output (with or without `-Oe`; not `-Ot`,
-which drops the type). It keeps types and flags what text cannot preserve: escaped strings,
+which drops the type). `import_walk_with_names` also reads textual identifiers
+(`SNMPv2-MIB::sysDescr.0`, `ifDescr.1`, `ifDescr[1]`, quoted string indexes) and textual OID values through a
+`NameMap` loaded from `snmptranslate -Tz` output. Each record's identifier and the guesses
+behind it are reported. It keeps types and flags what text cannot preserve: escaped strings,
 unquoted (display-hinted) strings, colon-hex strings, enumeration labels, units, BITS labels,
 Opaque floats, `Wrong Type` annotations, net-snmp's `.0` rendering of a zero-length OID.
 Encoding forms (padding, raw malformed elements) never survive text: supply `raw` from a
@@ -172,14 +187,27 @@ Credentials are `rsh_base::CapturedCredential`:
 * `AuthPolicy` futures are polled once (sans-IO); a policy that is not immediately ready
   rejects with reason `policy_not_ready`.
 * noSuchObject vs noSuchInstance inference from declared objects or sibling instances.
+* RowStatus transitions and their error codes follow RFC 2579 as read; each code comes from
+  the persona. Not checked against a real agent. TCP framing follows RFC 3430 as read. In
+  stream mode the reflection cap is skipped, because TCP cannot be spoofed.
+* Scheduled traps and informs (layout, request ids, retry timing) are built per RFC 3416;
+  no trap receiver has decoded them yet.
+* Textual names resolve through the supplied map; index syntax beyond numeric and quoted
+  strings is not interpreted.
+* None of the capabilities added in the last round (rows, stream, notifications, names) has
+  tests yet.
 
 ## Known gaps
 
-* No row creation (RowStatus) in overlays; sets only replace existing instances.
-* Views with masks fall back to a bounded linear scan (`max_scan_per_request`).
-* No SNMP over TCP, no TSM/DTLS, no proxy forwarding; informs are acknowledged but nothing
-  is ever sent unsolicited.
-* The importer reads numeric output only; textual identifiers are skipped and reported.
+* Tests for rows, masked-view jumps, the stream entry point, scheduled notifications and the
+  name map are still to be written.
+* No TSM/DTLS and no proxy forwarding. Scheduled notifications are v1/v2c only (no v3
+  traps or informs).
+* The importer does not parse MIB files: textual names need a `NameMap`. Textual indexes
+  other than numbers and quoted strings (for example IMPLIED or display-hinted indexes) stay
+  unresolved and are reported.
+* The stream entry point shares one agent behind a mutex; the integration crate owns the
+  listener and the per-connection limits.
 
 ## Tests
 

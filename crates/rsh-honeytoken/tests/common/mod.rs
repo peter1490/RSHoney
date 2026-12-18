@@ -250,11 +250,14 @@ pub fn all_specs() -> Vec<KindSpec> {
             ],
             lifetime_secs: 3600,
             signing_secret: None,
+            rsa_bits: None,
         }),
         KindSpec::PrivateKey(PrivateKeySpec {
             id: "pem-ed25519".into(),
             algorithm: PrivateKeyAlgorithm::Ed25519Pkcs8,
             line_width: None,
+            bits: None,
+            comment: None,
         }),
         single(
             "conn-pg",

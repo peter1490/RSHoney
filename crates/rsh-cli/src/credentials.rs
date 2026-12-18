@@ -2,8 +2,12 @@
 //!
 //! It comes from the environment variable [`ENV_KEY`] or from a file named by `--api-key-file`
 //! or [`ENV_KEY_FILE`]; never from the command line. A key file readable or writable by group
-//! or others is refused. The key is held in memory that is zeroed on drop, its `Debug` form is
-//! redacted, it has no `Display`, and no error message ever contains it.
+//! or others, or owned by another user than the one running `rsh`, is refused. The key is held
+//! in memory that is zeroed on drop, its `Debug` form is redacted, it has no `Display`, and no
+//! error message ever contains it.
+//!
+//! Proxy credentials ([`ProxyCredentials`], `user:password`) follow the same rules: from
+//! [`ENV_PROXY_CREDENTIALS`] or a file named by [`ENV_PROXY_CREDENTIALS_FILE`].
 
 use std::fmt;
 use std::io::Read;
@@ -15,8 +19,14 @@ use zeroize::Zeroizing;
 pub const ENV_KEY: &str = "RSH_API_KEY";
 /// Environment variable naming a key file.
 pub const ENV_KEY_FILE: &str = "RSH_API_KEY_FILE";
+/// Environment variable holding proxy credentials (`user:password`).
+pub const ENV_PROXY_CREDENTIALS: &str = "RSH_PROXY_CREDENTIALS";
+/// Environment variable naming a file of proxy credentials (`user:password`).
+pub const ENV_PROXY_CREDENTIALS_FILE: &str = "RSH_PROXY_CREDENTIALS_FILE";
 /// Longest key accepted, in bytes.
 const MAX_KEY_BYTES: usize = 8192;
+/// Longest proxy credentials accepted, in bytes.
+const MAX_PROXY_CREDENTIALS: usize = 1024;
 
 /// A bearer credential. Never printed.
 pub struct ApiKey(Zeroizing<String>);
@@ -82,6 +92,22 @@ pub enum CredentialError {
         /// Its permission bits.
         mode: u32,
     },
+    /// The key file belongs to another user.
+    #[error("the key file {path} belongs to user {owner}, not to the user running rsh ({euid})")]
+    Owner {
+        /// The file.
+        path: String,
+        /// Owner of the file.
+        owner: u32,
+        /// Effective user of this process.
+        euid: u32,
+    },
+    /// Proxy credentials are not `user:password` of printable ASCII.
+    #[error("the proxy credentials must be `user:password` (printable ASCII, at most 1024 bytes)")]
+    ProxyCredentials,
+    /// Both proxy credential sources are set.
+    #[error("both {ENV_PROXY_CREDENTIALS} and {ENV_PROXY_CREDENTIALS_FILE} are set; use one")]
+    ProxyAmbiguous,
     /// The key file cannot be read.
     #[error("cannot read the key file {path}: {reason}")]
     Unreadable {
@@ -140,12 +166,21 @@ pub fn read_key_file(path: &Path) -> Result<Zeroizing<String>, CredentialError> 
 
 #[cfg(unix)]
 fn check_mode(meta: &std::fs::Metadata, shown: &str) -> Result<(), CredentialError> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let mode = meta.permissions().mode() & 0o7777;
     if mode & 0o077 != 0 {
         return Err(CredentialError::Permissions {
             path: shown.to_owned(),
             mode,
+        });
+    }
+    let owner = meta.uid();
+    let euid = rustix::process::geteuid().as_raw();
+    if owner != euid {
+        return Err(CredentialError::Owner {
+            path: shown.to_owned(),
+            owner,
+            euid,
         });
     }
     Ok(())
@@ -158,6 +193,62 @@ fn check_mode(_meta: &std::fs::Metadata, shown: &str) -> Result<(), CredentialEr
         path: shown.to_owned(),
         reason: format!("key files are supported on Unix only; use {ENV_KEY}"),
     })
+}
+
+/// Credentials for an HTTP proxy. Never printed.
+#[derive(Clone)]
+pub struct ProxyCredentials {
+    user: Zeroizing<String>,
+    password: Zeroizing<String>,
+}
+
+impl fmt::Debug for ProxyCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProxyCredentials(<redacted>)")
+    }
+}
+
+impl ProxyCredentials {
+    /// Checks `user:password`: printable ASCII, a non-empty user, surrounding white space
+    /// trimmed.
+    pub fn parse(raw: &str) -> Result<Self, CredentialError> {
+        let v = raw.trim();
+        if v.len() > MAX_PROXY_CREDENTIALS || !v.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            return Err(CredentialError::ProxyCredentials);
+        }
+        let (user, password) = v.split_once(':').ok_or(CredentialError::ProxyCredentials)?;
+        if user.is_empty() {
+            return Err(CredentialError::ProxyCredentials);
+        }
+        Ok(Self {
+            user: Zeroizing::new(user.to_owned()),
+            password: Zeroizing::new(password.to_owned()),
+        })
+    }
+
+    /// User name and password, for the proxy's `Proxy-Authorization` only.
+    pub(crate) fn parts(&self) -> (&str, &str) {
+        (&self.user, &self.password)
+    }
+}
+
+/// Loads proxy credentials from [`ENV_PROXY_CREDENTIALS`] or the file named by
+/// [`ENV_PROXY_CREDENTIALS_FILE`] (checked like a key file). `None` when neither is set.
+pub fn load_proxy_credentials(
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<ProxyCredentials>, CredentialError> {
+    let file = var(ENV_PROXY_CREDENTIALS_FILE)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let inline = var(ENV_PROXY_CREDENTIALS)
+        .filter(|s| !s.is_empty())
+        .map(Zeroizing::new);
+    match (file, inline) {
+        (Some(_), Some(_)) => Err(CredentialError::ProxyAmbiguous),
+        (Some(path), None) => ProxyCredentials::parse(&read_key_file(&path)?).map(Some),
+        (None, Some(v)) => ProxyCredentials::parse(&v).map(Some),
+        (None, None) => Ok(None),
+    }
 }
 
 #[cfg(test)]

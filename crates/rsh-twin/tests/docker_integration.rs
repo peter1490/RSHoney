@@ -155,6 +155,8 @@ async fn nginx_twin_on_internal_network() {
                 ready_poll_ms: 250,
                 ..DriverTimeouts::default()
             },
+            quotas: Default::default(),
+            replenish_parallelism: 2,
         },
         driver.clone(),
         env.clone(),

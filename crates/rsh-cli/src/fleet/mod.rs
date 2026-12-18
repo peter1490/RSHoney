@@ -15,6 +15,13 @@
 //! filed one at a time, because executing one makes the others stale. A second `apply` finds the
 //! open request and files nothing new. When the API itself answers `approval_required`, `apply`
 //! stops and exits 4 without retrying in any other form.
+//!
+//! Profile versions reach their declared `channel` by promotion (`development` to `canary` to
+//! `fleet`, one step at a time, through the fidelity gate; a refusal stops `apply`), or by a
+//! replace when the channel is `withdrawn`. Campaigns are applied once from their template; their
+//! decoys are then managed as decoys. Honeytokens converge on the members `updateHoneytoken`
+//! changes, are retired rather than deleted by `--prune`, and their minted values are never
+//! printed. Worlds cannot be deleted through the API: `--prune` lists them as kept.
 
 pub mod compare;
 pub mod def;
@@ -31,7 +38,7 @@ use crate::exit::{CliError, Exit};
 use crate::output::OutputFormat;
 use crate::output::sanitize::{sanitize, sanitize_clip};
 use compare::{FieldChange, changed_fields, same};
-use def::{Definition, KINDS, Kind};
+use def::{CHANNELS, Definition, KINDS, Kind, Object, WITHDRAWN};
 
 /// Exposure classes that face the internet (widening to one needs `decoy.exposure`).
 pub const INTERNET_FACING: [&str; 2] = ["external_unattributed", "external_branded"];
@@ -43,8 +50,19 @@ const MAX_EXISTING: usize = 1_000_000;
 /// An object as the API serves it.
 #[derive(Clone, Debug)]
 struct Existing {
+    /// Identifier in the API's paths (the key, except for honeytokens).
+    id: String,
     spec: Map<String, Value>,
     etag: Option<String>,
+}
+
+/// The objects of one kind as the API serves them.
+#[derive(Clone, Debug, Default)]
+struct Snapshot {
+    /// By key.
+    by_key: HashMap<String, Existing>,
+    /// Further objects sharing a key already in `by_key` (honeytoken names are not unique).
+    duplicates: Vec<(String, Existing)>,
 }
 
 /// State of a two-person change in the plan.
@@ -101,12 +119,14 @@ pub enum Step {
         /// Members created with a staged value (two-person changes follow).
         staged: Vec<String>,
     },
-    /// Replace an object.
+    /// Replace an object (update, for honeytokens).
     Replace {
         /// Kind.
         kind: &'static Kind,
         /// Key.
         key: String,
+        /// Identifier in the API's path.
+        id: String,
         /// Entity tag read.
         etag: Option<String>,
         /// Body sent (the API's object with the declared members).
@@ -127,16 +147,45 @@ pub enum Step {
         /// Waits for a two-person change.
         deferred: bool,
     },
+    /// Promote a profile version one channel up.
+    Promote {
+        /// Profile version (`name@version`).
+        key: String,
+        /// Current channel.
+        from: String,
+        /// Next channel.
+        to: String,
+    },
+    /// Instantiate a campaign template.
+    Apply {
+        /// Campaign key (template and personas).
+        key: String,
+        /// Template.
+        template: String,
+        /// `ApplyTemplate` body (`reason` filled from `--reason` when absent).
+        body: Value,
+    },
     /// Delete an object (`--prune`).
     Delete {
         /// Kind.
         kind: &'static Kind,
         /// Key.
         key: String,
+        /// Identifier in the API's path.
+        id: String,
         /// Entity tag read.
         etag: Option<String>,
         /// A deployed decoy is retired first (its current state).
         retire_from: Option<String>,
+    },
+    /// An undeclared object `--prune` leaves in place.
+    Keep {
+        /// Kind.
+        kind: &'static Kind,
+        /// Key.
+        key: String,
+        /// Why.
+        reason: &'static str,
     },
 }
 
@@ -146,6 +195,7 @@ impl Step {
         match self {
             Step::Approval(g) => g.state == GateState::File,
             Step::Lifecycle { deferred, .. } => !deferred,
+            Step::Keep { .. } => false,
             _ => true,
         }
     }
@@ -164,7 +214,12 @@ impl Step {
             Step::Replace {
                 kind, key, changes, ..
             } => format!(
-                "~ replace   {} {key}: {}",
+                "~ {}   {} {key}: {}",
+                if kind.is_honeytoken() {
+                    "update "
+                } else {
+                    "replace"
+                },
                 kind.singular,
                 changes
                     .iter()
@@ -202,6 +257,15 @@ impl Step {
                     ""
                 }
             ),
+            Step::Promote { key, from, to } => {
+                format!("^ promote   profile version {key}: {from} -> {to}")
+            }
+            Step::Apply { template, body, .. } => format!(
+                "+ apply     campaign template {template} ({} persona(s))",
+                body.get("personas")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len)
+            ),
             Step::Delete {
                 kind,
                 key,
@@ -215,6 +279,9 @@ impl Step {
                     None => String::new(),
                 }
             ),
+            Step::Keep { kind, key, reason } => {
+                format!("= keep      {} {key}: {reason}", kind.singular)
+            }
         }
     }
 
@@ -252,6 +319,16 @@ impl Step {
             } => {
                 json!({"action": "lifecycle", "kind": "decoys", "key": key, "from": from, "to": to, "deferred": deferred})
             }
+            Step::Promote { key, from, to } => {
+                json!({"action": "promote", "kind": "profiles", "key": key, "from": from, "to": to})
+            }
+            Step::Apply {
+                key,
+                template,
+                body,
+            } => {
+                json!({"action": "apply", "kind": "campaigns", "key": key, "template": template, "body": body})
+            }
             Step::Delete {
                 kind,
                 key,
@@ -259,6 +336,9 @@ impl Step {
                 ..
             } => {
                 json!({"action": "delete", "kind": kind.name, "key": key, "retire_from": retire_from})
+            }
+            Step::Keep { kind, key, reason } => {
+                json!({"action": "keep", "kind": kind.name, "key": key, "reason": reason})
             }
         }
     }
@@ -286,28 +366,43 @@ impl Plan {
 
     /// Steps that wait on people.
     pub fn waiting(&self) -> impl Iterator<Item = &Step> {
-        self.steps.iter().filter(|s| !s.is_change())
+        self.steps
+            .iter()
+            .filter(|s| !s.is_change() && !matches!(s, Step::Keep { .. }))
+    }
+
+    /// Undeclared objects `--prune` cannot remove.
+    pub fn kept(&self) -> impl Iterator<Item = &Step> {
+        self.steps.iter().filter(|s| matches!(s, Step::Keep { .. }))
     }
 
     fn json(&self) -> Value {
         let changes: Vec<Value> = self.changes().map(Step::json).collect();
         let waiting: Vec<Value> = self.waiting().map(Step::json).collect();
-        json!({"changes": changes, "waiting": waiting})
+        let kept: Vec<Value> = self.kept().map(Step::json).collect();
+        json!({"changes": changes, "waiting": waiting, "kept": kept})
     }
 }
 
 /// Quotes a value for the API's filter language.
 pub fn quote(v: &str) -> String {
-    let mut s = String::with_capacity(v.len() + 2);
-    s.push('"');
-    for c in v.chars() {
-        if c == '"' || c == '\\' {
-            s.push('\\');
-        }
-        s.push(c);
+    crate::filter::quote(v)
+}
+
+/// The filter of the open requests for one decoy and approval kind, checked against the
+/// contract's filter grammar.
+pub fn open_requests_filter(decoy: &str, kind: &str) -> Result<String, CliError> {
+    let q = format!(
+        "object_id:{} kind:{} (status:pending OR status:approved)",
+        quote(decoy),
+        quote(kind)
+    );
+    let summary = crate::filter::check(&q)
+        .map_err(|e| CliError::local(format!("internal filter does not parse: {e}")))?;
+    if summary.fields != ["object_id", "kind", "status", "status"] {
+        return Err(CliError::local("internal filter has unexpected fields"));
     }
-    s.push('"');
-    s
+    Ok(q)
 }
 
 /// Runs `rsh fleet`.
@@ -350,7 +445,7 @@ pub async fn run(ctx: &mut Ctx<'_>, cmd: FleetCmd) -> Result<Exit, CliError> {
     }
 }
 
-async fn read_kind(ctx: &mut Ctx<'_>, kind: &Kind) -> Result<HashMap<String, Existing>, CliError> {
+async fn read_kind(ctx: &mut Ctx<'_>, kind: &Kind) -> Result<Snapshot, CliError> {
     let op = ctx.op(kind.list)?;
     let r = fetch_list(ctx, Call::new(op).query("limit", "500"), true, MAX_EXISTING).await?;
     if r.truncated {
@@ -359,7 +454,10 @@ async fn read_kind(ctx: &mut Ctx<'_>, kind: &Kind) -> Result<HashMap<String, Exi
             kind.name
         )));
     }
-    let mut out = HashMap::new();
+    let mut out = Snapshot::default();
+    // Honeytokens and campaign templates are served flat, keyed by `name`; the rest as
+    // `{id, spec, meta}`.
+    let flat = kind.is_honeytoken() || kind.is_campaign();
     for raw in &r.items {
         let v: Value = serde_json::from_str(raw.get()).map_err(|e| {
             CliError::Network(format!(
@@ -368,6 +466,41 @@ async fn read_kind(ctx: &mut Ctx<'_>, kind: &Kind) -> Result<HashMap<String, Exi
                 sanitize(&e.to_string())
             ))
         })?;
+        if flat {
+            let Some(row) = v.as_object() else {
+                return Err(CliError::Network(format!(
+                    "{} returned a row that is not an object",
+                    kind.list
+                )));
+            };
+            let Some(name) = row.get("name").and_then(Value::as_str) else {
+                return Err(CliError::Network(format!(
+                    "{} returned a row without `name`",
+                    kind.list
+                )));
+            };
+            let id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or(name)
+                .to_owned();
+            let etag = row
+                .get("etag")
+                .and_then(Value::as_str)
+                .filter(|t| t.len() <= 256 && t.bytes().all(|b| b.is_ascii_graphic()))
+                .map(str::to_owned);
+            let e = Existing {
+                id,
+                spec: row.clone(),
+                etag,
+            };
+            if out.by_key.contains_key(name) {
+                out.duplicates.push((name.to_owned(), e));
+            } else {
+                out.by_key.insert(name.to_owned(), e);
+            }
+            continue;
+        }
         let Some(id) = v.get("id").and_then(Value::as_str) else {
             return Err(CliError::Network(format!(
                 "{} returned a row without `id`",
@@ -386,9 +519,121 @@ async fn read_kind(ctx: &mut Ctx<'_>, kind: &Kind) -> Result<HashMap<String, Exi
             .and_then(Value::as_str)
             .filter(|t| t.len() <= 256 && t.bytes().all(|b| b.is_ascii_graphic()))
             .map(str::to_owned);
-        out.insert(id.to_owned(), Existing { spec, etag });
+        out.by_key.insert(
+            id.to_owned(),
+            Existing {
+                id: id.to_owned(),
+                spec,
+                etag,
+            },
+        );
     }
     Ok(out)
+}
+
+/// Personas in use: persona id to (decoy id, its `rsh.campaign` label).
+fn personas_in_use(decoys: &Snapshot) -> HashMap<String, (String, Option<String>)> {
+    let mut out = HashMap::new();
+    for (key, d) in decoys
+        .by_key
+        .iter()
+        .chain(decoys.duplicates.iter().map(|(k, e)| (k, e)))
+    {
+        if let Some(p) = d.spec.get("persona").and_then(Value::as_str) {
+            let label = d
+                .spec
+                .get("labels")
+                .and_then(|l| l.get("rsh.campaign"))
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
+            out.insert(p.to_owned(), (key.clone(), label));
+        }
+    }
+    out
+}
+
+/// What a declared campaign needs: `Some(step)` to apply it, `None` when it is in place.
+fn plan_campaign(
+    o: &Object,
+    templates: &Snapshot,
+    in_use: &HashMap<String, (String, Option<String>)>,
+) -> Result<Option<Step>, String> {
+    let template = o
+        .spec
+        .get("template")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !templates.by_key.contains_key(template) {
+        return Err(format!(
+            "campaign {}: no campaign template `{}` (see `rsh api listCampaignTemplates`)",
+            o.key,
+            sanitize_clip(template, 64)
+        ));
+    }
+    let personas: Vec<&str> = o
+        .spec
+        .get("personas")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let used: Vec<(&str, &(String, Option<String>))> = personas
+        .iter()
+        .filter_map(|p| in_use.get(*p).map(|u| (*p, u)))
+        .collect();
+    if used.is_empty() {
+        let mut body = o.spec.clone();
+        body.remove("template");
+        return Ok(Some(Step::Apply {
+            key: o.key.clone(),
+            template: template.to_owned(),
+            body: Value::Object(body),
+        }));
+    }
+    let campaigns: BTreeSet<Option<&str>> = used.iter().map(|(_, (_, c))| c.as_deref()).collect();
+    if used.len() == personas.len() && campaigns.len() == 1 && campaigns.iter().all(Option::is_some)
+    {
+        return Ok(None);
+    }
+    let shown: Vec<String> = used
+        .iter()
+        .map(|(p, (decoy, _))| format!("{p} on {decoy}"))
+        .collect();
+    Err(format!(
+        "campaign {}: some personas are already used outside one applied campaign ({}); \
+         declare personas no decoy uses, or exactly those of the applied campaign",
+        o.key,
+        shown.join(", ")
+    ))
+}
+
+/// Promotion steps from `from` to `to` (`Err` when `to` is not ahead of `from`).
+fn promotions(key: &str, from: &str, to: &str) -> Result<Vec<Step>, String> {
+    let pos = |c: &str| CHANNELS.iter().position(|x| *x == c);
+    let (Some(a), Some(b)) = (pos(from), pos(to)) else {
+        return Err(format!(
+            "profile version {key}: a {from} version cannot move to {to}"
+        ));
+    };
+    if b < a {
+        return Err(format!(
+            "profile version {key}: a version cannot move back from {from} to {to}; withdraw it \
+             and register a new one"
+        ));
+    }
+    Ok(CHANNELS
+        .get(a..=b)
+        .unwrap_or_default()
+        .windows(2)
+        .filter_map(|w| match w {
+            [f, t] => Some(Step::Promote {
+                key: key.to_owned(),
+                from: (*f).to_owned(),
+                to: (*t).to_owned(),
+            }),
+            _ => None,
+        })
+        .collect())
 }
 
 fn default_egress() -> Value {
@@ -452,11 +697,7 @@ fn decoy_gates(
 /// Finds an open request for the first gate of an existing decoy.
 async fn lookup_gate(ctx: &mut Ctx<'_>, gate: &mut Gate) -> Result<(), CliError> {
     let op = ctx.op("listApprovals")?;
-    let q = format!(
-        "object_id:{} kind:{} (status:pending OR status:approved)",
-        quote(&gate.key),
-        quote(gate.kind)
-    );
+    let q = open_requests_filter(&gate.key, gate.kind)?;
     let call = Call::new(op).query("q", &q).query("limit", "100");
     let r = match fetch_list(ctx, call, true, 1000).await {
         Ok(r) => r,
@@ -506,11 +747,31 @@ async fn lookup_gate(ctx: &mut Ctx<'_>, gate: &mut Gate) -> Result<(), CliError>
 
 /// Builds the plan for a definition against the API's state.
 pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Result<Plan, CliError> {
-    let mut existing: HashMap<&'static str, HashMap<String, Existing>> = HashMap::new();
+    let mut snapshots: HashMap<&'static str, Snapshot> = HashMap::new();
     for (kind, _) in &d.kinds {
         let found = read_kind(ctx, kind).await?;
-        existing.insert(kind.name, found);
+        snapshots.insert(kind.name, found);
     }
+    // Campaigns are recognised by the decoys carrying their personas.
+    let in_use = if d.kinds.iter().any(|(k, _)| k.is_campaign()) {
+        let decoys = match snapshots.get("decoys") {
+            Some(s) => s.clone(),
+            None => {
+                let kind = KINDS
+                    .iter()
+                    .find(|k| k.is_decoy())
+                    .ok_or_else(|| CliError::local("no decoy kind"))?;
+                read_kind(ctx, kind).await?
+            }
+        };
+        personas_in_use(&decoys)
+    } else {
+        HashMap::new()
+    };
+    let existing: HashMap<&'static str, HashMap<String, Existing>> = snapshots
+        .iter()
+        .map(|(k, s)| (*k, s.by_key.clone()))
+        .collect();
     let v = ctx.contract.validator();
     let mut steps: Vec<Step> = Vec::new();
     let mut gate_steps: Vec<Step> = Vec::new();
@@ -523,13 +784,57 @@ pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Resul
             .cloned()
             .unwrap_or(Value::Null);
         let have = existing.get(kind.name).cloned().unwrap_or_default();
+        let duplicated: BTreeSet<&str> = snapshots
+            .get(kind.name)
+            .map(|s| s.duplicates.iter().map(|(k, _)| k.as_str()).collect())
+            .unwrap_or_default();
         for o in objects {
+            if kind.is_campaign() {
+                let templates = snapshots.get(kind.name).cloned().unwrap_or_default();
+                match plan_campaign(o, &templates, &in_use) {
+                    Ok(Some(step)) => steps.push(step),
+                    Ok(None) => {}
+                    Err(p) => problems.push(p),
+                }
+                continue;
+            }
+            if duplicated.contains(o.key.as_str()) {
+                problems.push(format!(
+                    "{} {}: several objects of the API have this {}; rename or retire the extra \
+                     ones first",
+                    kind.singular, o.key, kind.key
+                ));
+                continue;
+            }
             let mut gates: Vec<Gate> = Vec::new();
+            let mut promote: Vec<Step> = Vec::new();
             let current_lifecycle: String;
             match have.get(&o.key) {
                 None => {
                     let mut body = o.spec.clone();
                     let mut staged = Vec::new();
+                    if kind.is_honeytoken() {
+                        // A token that should be retired and does not exist needs nothing.
+                        if body
+                            .remove("state")
+                            .and_then(|s| s.as_str().map(str::to_owned))
+                            == Some("retired".to_owned())
+                        {
+                            continue;
+                        }
+                    }
+                    if kind.is_profile()
+                        && let Some(to) = o.spec.get("channel").and_then(Value::as_str)
+                        && to != WITHDRAWN
+                        && to != CHANNELS[0]
+                    {
+                        body.insert("channel".into(), json!(CHANNELS[0]));
+                        staged.push(format!("channel {}", CHANNELS[0]));
+                        match promotions(&o.key, CHANNELS[0], to) {
+                            Ok(p) => promote = p,
+                            Err(e) => problems.push(e),
+                        }
+                    }
                     if kind.is_decoy() {
                         body.remove("approvals");
                         body.insert("lifecycle".into(), json!("draft"));
@@ -560,6 +865,50 @@ pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Resul
                 }
                 Some(cur) => {
                     let mut skip: Vec<&str> = Vec::new();
+                    let mut extra_changes: Vec<FieldChange> = Vec::new();
+                    if kind.is_honeytoken() {
+                        // Fixed at creation (placements are not served by the list).
+                        skip.extend(["placements", "kind", "descriptor", "expires_at"]);
+                        for field in ["kind", "descriptor", "expires_at"] {
+                            let prop = v.property(&schema, field);
+                            if let Some(want) = o.spec.get(field)
+                                && !same(
+                                    &v,
+                                    prop,
+                                    want,
+                                    cur.spec.get(field).unwrap_or(&Value::Null),
+                                    0,
+                                )
+                            {
+                                problems.push(format!(
+                                    "honeytoken {}: `{field}` is fixed at creation; retire the \
+                                     token and declare a new one",
+                                    o.key
+                                ));
+                            }
+                        }
+                    }
+                    if kind.is_profile() {
+                        skip.push("channel");
+                        let from = cur
+                            .spec
+                            .get("channel")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        match o.spec.get("channel").and_then(Value::as_str) {
+                            Some(to) if to == from => {}
+                            Some(to) if to == WITHDRAWN => extra_changes.push(FieldChange {
+                                field: "channel".to_owned(),
+                                from: cur.spec.get("channel").cloned(),
+                                to: json!(WITHDRAWN),
+                            }),
+                            Some(to) => match promotions(&o.key, from, to) {
+                                Ok(p) => promote = p,
+                                Err(e) => problems.push(e),
+                            },
+                            None => {}
+                        }
+                    }
                     if kind.is_decoy() {
                         gates = decoy_gates(ctx, &o.key, &o.spec, &cur.spec);
                         skip.extend(["lifecycle", "approvals", "egress", "twin_policy"]);
@@ -570,21 +919,44 @@ pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Resul
                             lookup_gate(ctx, first).await?;
                         }
                     }
-                    let changes = changed_fields(&v, &schema, &o.spec, &cur.spec, &skip);
+                    let mut changes = changed_fields(&v, &schema, &o.spec, &cur.spec, &skip);
+                    changes.extend(extra_changes);
                     if !changes.is_empty() {
-                        let mut body = cur.spec.clone();
-                        for (k, val) in &o.spec {
-                            if !skip.contains(&k.as_str()) {
-                                body.insert(k.clone(), val.clone());
+                        let body = if kind.is_honeytoken() {
+                            // `updateHoneytoken` is a patch of the changed members.
+                            changes
+                                .iter()
+                                .map(|c| (c.field.clone(), c.to.clone()))
+                                .collect::<Map<String, Value>>()
+                        } else {
+                            let mut body = cur.spec.clone();
+                            for (k, val) in &o.spec {
+                                if !skip.contains(&k.as_str()) {
+                                    body.insert(k.clone(), val.clone());
+                                }
                             }
+                            for c in &changes {
+                                if c.field == "channel" {
+                                    body.insert("channel".into(), c.to.clone());
+                                }
+                            }
+                            body
+                        };
+                        if kind.replace.is_some() {
+                            steps.push(Step::Replace {
+                                kind,
+                                key: o.key.clone(),
+                                id: cur.id.clone(),
+                                etag: cur.etag.clone(),
+                                body: Value::Object(body),
+                                changes,
+                            });
+                        } else {
+                            problems.push(format!(
+                                "{} {}: the API cannot change it once created",
+                                kind.singular, o.key
+                            ));
                         }
-                        steps.push(Step::Replace {
-                            kind,
-                            key: o.key.clone(),
-                            etag: cur.etag.clone(),
-                            body: Value::Object(body),
-                            changes,
-                        });
                     }
                     current_lifecycle = cur
                         .spec
@@ -594,6 +966,7 @@ pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Resul
                         .to_owned();
                 }
             }
+            steps.append(&mut promote);
             if kind.is_decoy() {
                 let deferred = !gates.is_empty();
                 for g in gates {
@@ -637,19 +1010,52 @@ pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Resul
     steps.extend(lifecycle_steps);
     if prune {
         for kind in KINDS.iter().rev() {
+            // Campaigns are not listed by the API: their decoys are pruned as decoys.
+            if kind.is_campaign() {
+                continue;
+            }
             let Some(objects) = d.objects(kind) else {
                 continue;
             };
             let declared: BTreeSet<&str> = objects.iter().map(|o| o.key.as_str()).collect();
-            let Some(have) = existing.get(kind.name) else {
+            let Some(snapshot) = snapshots.get(kind.name) else {
                 continue;
             };
-            let mut extra: Vec<(&String, &Existing)> = have
+            let mut extra: Vec<(&String, &Existing)> = snapshot
+                .by_key
                 .iter()
+                .chain(snapshot.duplicates.iter().map(|(k, e)| (k, e)))
                 .filter(|(k, _)| !declared.contains(k.as_str()))
                 .collect();
-            extra.sort_by(|a, b| a.0.cmp(b.0));
+            extra.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.id.cmp(&b.1.id)));
             for (key, cur) in extra {
+                if kind.is_honeytoken() {
+                    // Tokens are retired, never deleted: late trips stay attributable.
+                    let state = cur.spec.get("state").and_then(Value::as_str);
+                    if state != Some("retired") {
+                        steps.push(Step::Replace {
+                            kind,
+                            key: key.clone(),
+                            id: cur.id.clone(),
+                            etag: cur.etag.clone(),
+                            body: json!({"state": "retired"}),
+                            changes: vec![FieldChange {
+                                field: "state".to_owned(),
+                                from: cur.spec.get("state").cloned(),
+                                to: json!("retired"),
+                            }],
+                        });
+                    }
+                    continue;
+                }
+                if kind.delete.is_none() {
+                    steps.push(Step::Keep {
+                        kind,
+                        key: key.clone(),
+                        reason: "the API cannot delete it",
+                    });
+                    continue;
+                }
                 let retire_from = if kind.is_decoy() {
                     cur.spec
                         .get("lifecycle")
@@ -662,6 +1068,7 @@ pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Resul
                 steps.push(Step::Delete {
                     kind,
                     key: key.clone(),
+                    id: cur.id.clone(),
                     etag: cur.etag.clone(),
                     retire_from,
                 });
@@ -691,6 +1098,13 @@ fn print_plan(ctx: &mut Ctx<'_>, plan: &Plan) -> Result<(), CliError> {
             ctx.out.line(&sanitize(&format!("  {l}")))?;
         }
     }
+    let kept: Vec<String> = plan.kept().map(Step::line).collect();
+    if !kept.is_empty() {
+        ctx.out.line("Not declared, kept:")?;
+        for l in &kept {
+            ctx.out.line(&sanitize(&format!("  {l}")))?;
+        }
+    }
     Ok(())
 }
 
@@ -699,6 +1113,8 @@ fn etag_of(resp: &Response) -> Option<String> {
         let v: Value = serde_json::from_slice(&resp.body).ok()?;
         v.pointer("/meta/etag")
             .or_else(|| v.pointer("/decoy/meta/etag"))
+            .or_else(|| v.pointer("/version/meta/etag"))
+            .or_else(|| v.get("etag"))
             .and_then(Value::as_str)
             .filter(|t| t.len() <= 256 && t.bytes().all(|b| b.is_ascii_graphic()))
             .map(str::to_owned)
@@ -718,7 +1134,12 @@ fn need_etag(etag: Option<&String>, kind: &Kind, key: &str) -> Result<String, Cl
 /// A two-person change left waiting by `apply`.
 #[derive(Clone, Debug, serde::Serialize)]
 struct Pending {
+    /// Decoy concerned (decoy changes and campaign approvals).
+    #[serde(skip_serializing_if = "String::is_empty")]
     decoy: String,
+    /// Profile version concerned (promotions).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_version: Option<String>,
     approval_kind: String,
     approval_id: Option<String>,
     status: String,
@@ -741,6 +1162,15 @@ async fn apply(
     if files_requests && reason.is_none_or(|r| r.trim().is_empty()) {
         return Err(CliError::usage(
             "this plan files two-person approval requests: pass --reason (1-1000 characters)",
+        ));
+    }
+    let unexplained_campaign = plan.changes().any(|s| {
+        matches!(s, Step::Apply { body, .. } if body.get("reason").and_then(Value::as_str).is_none_or(|r| r.trim().is_empty()))
+    });
+    if unexplained_campaign && reason.is_none_or(|r| r.trim().is_empty()) {
+        return Err(CliError::usage(
+            "this plan applies a campaign template that declares no reason: pass --reason \
+             (1-1000 characters)",
         ));
     }
     let mut done: Vec<Value> = Vec::new();
@@ -794,9 +1224,12 @@ async fn apply(
         ctx.out
             .note("Pending two-person approvals (the changes were not made):");
         for p in &pending {
+            let what = match &p.profile_version {
+                Some(v) => format!("profile version {v}"),
+                None => format!("decoy {}", p.decoy),
+            };
             ctx.out.note(&format!(
-                "  decoy {}: {} {} ({})",
-                p.decoy,
+                "  {what}: {} {} ({})",
                 p.approval_kind,
                 p.approval_id.as_deref().unwrap_or("no request filed"),
                 p.status
@@ -828,23 +1261,32 @@ async fn run_step(
             if let Some(t) = etag_of(&resp) {
                 etags.insert((kind.name.to_owned(), key.clone()), t);
             }
+            if kind.is_honeytoken() && !ctx.out.is_json() {
+                // The response carries the minted value once: it is dropped, never printed.
+                ctx.out.note(&format!(
+                    "honeytoken {} minted; its value is not shown (`rsh api \
+                     revealHoneytokenValue` reveals it, audited)",
+                    sanitize(key)
+                ));
+            }
             Ok(true)
         }
         Step::Replace {
             kind,
             key,
+            id,
             etag,
             body,
             ..
         } => {
-            let op = ctx.op(kind.replace)?;
+            let op_id = kind.replace.ok_or_else(|| {
+                CliError::local(format!("{} objects cannot be changed", kind.singular))
+            })?;
+            let op = ctx.op(op_id)?;
             let tag = need_etag(etag.as_ref(), kind, key)?;
             let resp = send(
                 ctx,
-                &Call::new(op)
-                    .path("id", key)
-                    .if_match(Some(&tag))
-                    .json(body),
+                &Call::new(op).path("id", id).if_match(Some(&tag)).json(body),
             )
             .await?;
             if let Some(t) = etag_of(&resp) {
@@ -863,6 +1305,7 @@ async fn run_step(
                                 v.get("id").and_then(Value::as_str).map(str::to_owned)
                             });
                             pending.push(Pending {
+                                profile_version: None,
                                 decoy: g.key.clone(),
                                 approval_kind: g.kind.to_owned(),
                                 approval_id: id,
@@ -872,6 +1315,7 @@ async fn run_step(
                         }
                         Err(CliError::Api(p)) if p.code == "human_required" => {
                             pending.push(Pending {
+                            profile_version: None,
                             decoy: g.key.clone(),
                             approval_kind: g.kind.to_owned(),
                             approval_id: None,
@@ -888,6 +1332,7 @@ async fn run_step(
                 }
                 GateState::Open { id, status } => {
                     pending.push(Pending {
+                    profile_version: None,
                     decoy: g.key.clone(),
                     approval_kind: g.kind.to_owned(),
                     approval_id: Some(id.clone()),
@@ -901,6 +1346,7 @@ async fn run_step(
                 }
                 GateState::Conflict { id } => {
                     pending.push(Pending {
+                        profile_version: None,
                         decoy: g.key.clone(),
                         approval_kind: g.kind.to_owned(),
                         approval_id: Some(id.clone()),
@@ -937,9 +1383,83 @@ async fn run_step(
             }
             Ok(true)
         }
+        Step::Promote { key, to, .. } => {
+            let profiles = KINDS
+                .iter()
+                .find(|k| k.is_profile())
+                .ok_or_else(|| CliError::local("no profile kind"))?;
+            let tag = match etags.get(&(profiles.name.to_owned(), key.clone())) {
+                Some(t) => t.clone(),
+                None => {
+                    crate::commands::fetch_etag(ctx, "getProfileVersion", &[("id", key)]).await?
+                }
+            };
+            let op = ctx.op("promoteProfileVersion")?;
+            let resp = send(
+                ctx,
+                &Call::new(op)
+                    .path("id", key)
+                    .if_match(Some(&tag))
+                    .json(&json!({"channel": to})),
+            )
+            .await?;
+            if let Some(t) = etag_of(&resp) {
+                etags.insert((profiles.name.to_owned(), key.clone()), t);
+            }
+            let outcome = resp.json().unwrap_or(Value::Null);
+            if outcome.get("status").and_then(Value::as_str) == Some("pending_approval") {
+                pending.push(Pending {
+                    decoy: String::new(),
+                    profile_version: Some(key.clone()),
+                    approval_kind: "gate_override".to_owned(),
+                    approval_id: outcome
+                        .pointer("/gate_override/id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    status: "pending: a second person completes the gate override".to_owned(),
+                });
+            }
+            Ok(true)
+        }
+        Step::Apply { template, body, .. } => {
+            let mut body = body.clone();
+            if let Some(o) = body.as_object_mut()
+                && o.get("reason")
+                    .and_then(Value::as_str)
+                    .is_none_or(|r| r.trim().is_empty())
+            {
+                o.insert("reason".into(), json!(reason));
+            }
+            let op = ctx.op("applyCampaignTemplate")?;
+            let resp = send(ctx, &Call::new(op).path("id", template).json(&body)).await?;
+            let applied = resp.json().unwrap_or(Value::Null);
+            for hint in applied
+                .get("approvals_needed")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .take(1000)
+            {
+                let decoy = hint.get("decoy").and_then(Value::as_str).unwrap_or("");
+                let kind = hint.get("kind").and_then(Value::as_str).unwrap_or("");
+                pending.push(Pending {
+                    decoy: sanitize_clip(decoy, 64),
+                    profile_version: None,
+                    approval_kind: sanitize_clip(kind, 64),
+                    approval_id: None,
+                    status: "not filed: declare the decoy's exposure under `decoys`, or file it \
+                             with `rsh approvals request`"
+                        .to_owned(),
+                });
+            }
+            Ok(true)
+        }
+        Step::Keep { .. } => Ok(false),
         Step::Delete {
             kind,
             key,
+            id,
             etag,
             retire_from,
         } => {
@@ -949,7 +1469,7 @@ async fn run_step(
                 let resp = send(
                     ctx,
                     &Call::new(op)
-                        .path("id", key)
+                        .path("id", id)
                         .if_match(Some(&tag))
                         .json(&json!({"state": "retired"})),
                 )
@@ -961,8 +1481,11 @@ async fn run_step(
                     ))
                 })?;
             }
-            let op = ctx.op(kind.delete)?;
-            send(ctx, &Call::new(op).path("id", key).if_match(Some(&tag))).await?;
+            let op_id = kind.delete.ok_or_else(|| {
+                CliError::local(format!("{} objects cannot be deleted", kind.singular))
+            })?;
+            let op = ctx.op(op_id)?;
+            send(ctx, &Call::new(op).path("id", id).if_match(Some(&tag))).await?;
             Ok(true)
         }
     }

@@ -16,8 +16,14 @@
 //!    see the same world.
 //!
 //! Renames are saved as a removal and a creation; inode numbers are the copy's own.
+//!
+//! Hard links: when the copy can link ([`ShellFs::supports_links`] of the in-memory tree),
+//! the world's hard links are loaded as links of the copy, `ln` makes links in the copy, and
+//! the save recreates the copy's link groups in the world with [`Vfs::link`] (a link that
+//! the session broke is broken in the world too). When the copy cannot link, `ln` without
+//! `-s` stays a miss and linked files are copied and saved as separate files, as before.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -130,6 +136,11 @@ impl World {
         })
     }
 
+    /// Most bytes of file content a session's copy holds.
+    pub fn max_bytes(&self) -> u64 {
+        self.load.max_bytes
+    }
+
     /// Files of the manifest marked as honeytokens.
     pub fn honeytokens(&self) -> Arc<HoneytokenPaths> {
         self.honeytokens.clone()
@@ -223,6 +234,16 @@ impl ShellFs for SharedFs {
     fn symlink(&mut self, target: &str, link: &ShellPath, who: Creator) -> Result<(), FsError> {
         self.0.lock().symlink(target, link, who)
     }
+    /// The copy is always loaded from the actor's rsh-vfs world, which links; links are
+    /// offered when the in-memory copy can hold them too.
+    fn supports_links(&self) -> bool {
+        self.0.lock().supports_links()
+    }
+    /// A link of the copy; [`Workspace::persist`] recreates it in the world with
+    /// [`Vfs::link`].
+    fn link(&mut self, existing: &ShellPath, new: &ShellPath) -> Result<(), FsError> {
+        self.0.lock().link(existing, new)
+    }
 }
 
 /// What was loaded, to compare with at the end.
@@ -236,6 +257,9 @@ struct Indexed {
     target: Option<String>,
     /// Digest of the loaded content (files).
     sha256: Option<[u8; 32]>,
+    /// Files: the world's inode number when the file had other names in the world and was
+    /// loaded as a link of the copy (its link group at load).
+    group: Option<u64>,
 }
 
 /// Counters of a load or a save.
@@ -264,6 +288,9 @@ struct Loaded {
     fs: SharedFs,
     initial: BTreeMap<String, Indexed>,
     partial: BTreeSet<String>,
+    /// The copy holds hard links: the save compares link groups (otherwise each name is a
+    /// file of its own, as the copy shows it).
+    links: bool,
 }
 
 /// One connection's view of the actor's world: loaded on first use, saved at the end.
@@ -313,6 +340,14 @@ impl Workspace {
     pub async fn fs(&self) -> Result<SharedFs, String> {
         let loaded = self.loaded.get_or_init(|| Box::pin(self.load())).await;
         loaded.as_ref().map(|l| l.fs.clone()).map_err(Clone::clone)
+    }
+
+    /// The copy when it is already loaded (synchronous callers: the SFTP/SCP upload sink).
+    pub fn loaded(&self) -> Option<SharedFs> {
+        match self.loaded.get() {
+            Some(Ok(l)) => Some(l.fs.clone()),
+            _ => None,
+        }
     }
 
     /// What the load did (after [`Workspace::fs`]).
@@ -365,8 +400,13 @@ impl Workspace {
                 mtime: root_stat.meta.mtime.unix_secs(),
                 target: None,
                 sha256: None,
+                group: None,
             },
         );
+        let links = mem.supports_links();
+        // First name loaded of each world inode with several names: (copy path, world
+        // path). Bounded by the copy's node bound.
+        let mut first_names: HashMap<u64, (ShellPath, String)> = HashMap::new();
         let mut budget = limits.max_bytes;
         let mut queue = std::collections::VecDeque::from([("/".to_owned(), rp)]);
         'walk: while let Some((dir, dpath)) = queue.pop_front() {
@@ -406,6 +446,23 @@ impl Workspace {
                         mem.symlink(&target, &path, who)
                     }
                     FileType::File => {
+                        let linked = st.nlink > 1 && links;
+                        // Another name of a file already loaded: a link of the copy.
+                        if linked
+                            && let Some((first, first_full)) = first_names.get(&st.meta.inode)
+                            && mem.link(first, &path).is_ok()
+                        {
+                            let sha256 = initial.get(first_full).and_then(|ix| ix.sha256);
+                            if partial.contains(first_full) {
+                                partial.insert(full.clone());
+                            }
+                            let mut ix = index_of_stat(st);
+                            ix.sha256 = sha256;
+                            ix.group = Some(st.meta.inode);
+                            initial.insert(full.clone(), ix);
+                            report.entries = report.entries.saturating_add(1);
+                            continue;
+                        }
                         let want = st.size.min(budget);
                         let data = read_all(vfs, actor, &full, want).await;
                         match data {
@@ -419,6 +476,11 @@ impl Workspace {
                                 if r.is_ok() {
                                     let mut ix = index_of_stat(st);
                                     ix.sha256 = Some(digest(&data));
+                                    if linked && !first_names.contains_key(&st.meta.inode) {
+                                        first_names
+                                            .insert(st.meta.inode, (path.clone(), full.clone()));
+                                        ix.group = Some(st.meta.inode);
+                                    }
                                     initial.insert(full.clone(), ix);
                                 }
                                 r
@@ -461,6 +523,7 @@ impl Workspace {
             fs: SharedFs(Arc::new(Mutex::new(mem))),
             initial,
             partial,
+            links,
         })
     }
 
@@ -506,6 +569,9 @@ impl Workspace {
             }
         }
         // Creations and changes, parents first.
+        let links = LinkGroups::new(loaded, &current);
+        // Names whose save failed: never the target of a link made below.
+        let mut failed: BTreeSet<&str> = BTreeSet::new();
         let mut touched_dirs: BTreeSet<String> = BTreeSet::new();
         for (path, now) in &current {
             if is_special(now.meta.kind) {
@@ -514,40 +580,77 @@ impl Workspace {
             let old = loaded.initial.get(path).filter(|o| o.kind == now.meta.kind);
             let mut changed = false;
             if path != "/" {
-                let r = match (now.meta.kind, old) {
-                    (FileKind::Dir, None) => {
-                        changed = true;
-                        vfs.mkdir(actor, &cwd, path, Some(Mode(now.meta.mode & 0o7777)))
-                            .await
-                    }
-                    (FileKind::Symlink, o) if o.is_none_or(|o| o.target != now.meta.target) => {
+                let plan = match now.meta.kind {
+                    FileKind::File => match links.plan(path, old.is_some()) {
+                        LinkPlan::LinkTo(anchor)
+                            if failed.contains(anchor)
+                                || vfs.stat(actor, &cwd, anchor, false).await.is_err() =>
+                        {
+                            // The world has no file to link to: saved by content, as when
+                            // the copy cannot link.
+                            LinkPlan::Content
+                        }
+                        p => p,
+                    },
+                    _ => LinkPlan::Content,
+                };
+                let r = match (now.meta.kind, old, plan) {
+                    (FileKind::File, _, LinkPlan::SharedWithAnchor) => Ok(()),
+                    (FileKind::File, o, LinkPlan::LinkTo(anchor)) => {
                         changed = true;
                         if o.is_some() {
                             let _ = vfs.unlink(actor, &cwd, path).await;
                         }
-                        let target = now.meta.target.clone().unwrap_or_default();
-                        vfs.symlink(actor, &cwd, &target, path).await
+                        vfs.link(actor, &cwd, anchor, path).await
                     }
-                    (FileKind::File, o) => {
-                        let same = o.is_some_and(|o| o.sha256 == now.sha256);
-                        let keep_partial = loaded.partial.contains(path)
-                            && now.truncated
-                            && o.is_some_and(|o| o.sha256 == now.sha256);
-                        if same || keep_partial {
-                            Ok(())
-                        } else if now.truncated {
-                            Err(rsh_vfs::VfsError::FileTooLarge)
-                        } else {
-                            changed = true;
-                            vfs.write_file(actor, &cwd, path, &now.data)
-                                .await
-                                .map(|_| ())
+                    (FileKind::File, _, LinkPlan::Fresh) if now.truncated => {
+                        Err(rsh_vfs::VfsError::FileTooLarge)
+                    }
+                    (FileKind::File, o, LinkPlan::Fresh) => {
+                        changed = true;
+                        if o.is_some() {
+                            let _ = vfs.unlink(actor, &cwd, path).await;
                         }
+                        vfs.write_file(actor, &cwd, path, &now.data)
+                            .await
+                            .map(|_| ())
                     }
-                    _ => Ok(()),
+                    (kind, old, _) => match (kind, old) {
+                        (FileKind::Dir, None) => {
+                            changed = true;
+                            vfs.mkdir(actor, &cwd, path, Some(Mode(now.meta.mode & 0o7777)))
+                                .await
+                        }
+                        (FileKind::Symlink, o) if o.is_none_or(|o| o.target != now.meta.target) => {
+                            changed = true;
+                            if o.is_some() {
+                                let _ = vfs.unlink(actor, &cwd, path).await;
+                            }
+                            let target = now.meta.target.clone().unwrap_or_default();
+                            vfs.symlink(actor, &cwd, &target, path).await
+                        }
+                        (FileKind::File, o) => {
+                            let same = o.is_some_and(|o| o.sha256 == now.sha256);
+                            let keep_partial = loaded.partial.contains(path)
+                                && now.truncated
+                                && o.is_some_and(|o| o.sha256 == now.sha256);
+                            if same || keep_partial {
+                                Ok(())
+                            } else if now.truncated {
+                                Err(rsh_vfs::VfsError::FileTooLarge)
+                            } else {
+                                changed = true;
+                                vfs.write_file(actor, &cwd, path, &now.data)
+                                    .await
+                                    .map(|_| ())
+                            }
+                        }
+                        _ => Ok(()),
+                    },
                 };
                 if let Err(e) = r {
                     report.fail(format!("save {path}: {e}"));
+                    failed.insert(path.as_str());
                     continue;
                 }
             }
@@ -647,6 +750,7 @@ fn index_of(meta: &FileMeta, sha256: Option<[u8; 32]>) -> Indexed {
         mtime: meta.mtime,
         target: meta.target.clone(),
         sha256,
+        group: None,
     }
 }
 
@@ -663,6 +767,137 @@ fn index_of_stat(st: &rsh_vfs::Stat) -> Indexed {
         mtime: st.meta.mtime.unix_secs(),
         target: st.symlink_target.clone(),
         sha256: None,
+        group: None,
+    }
+}
+
+/// How the save treats one file of the copy with respect to hard links.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkPlan<'a> {
+    /// Saved by its content, as any file: no link is involved, or the file's world inode is
+    /// still the right one.
+    Content,
+    /// Another name of the world inode its group's anchor keeps: the content is saved
+    /// through the anchor.
+    SharedWithAnchor,
+    /// Made a link of the anchor of its group in the copy (a name the world already links,
+    /// else the first name in path order), replacing what the world has under this name.
+    LinkTo(&'a str),
+    /// Separated from the world names it no longer shares its content with: removed, then
+    /// written as a file of its own.
+    Fresh,
+}
+
+/// Hard-link groups of the copy at the end of the session and of the world at load. Empty
+/// when the copy cannot link (each name is then saved as a file of its own).
+struct LinkGroups<'a> {
+    enabled: bool,
+    /// Copy inode → names of a file with several names.
+    now: BTreeMap<u64, BTreeSet<&'a str>>,
+    now_of: HashMap<&'a str, u64>,
+    /// World inode → names loaded as links of the copy that are still files of the copy.
+    then: BTreeMap<u64, BTreeSet<&'a str>>,
+    then_of: HashMap<&'a str, u64>,
+}
+
+impl<'a> LinkGroups<'a> {
+    fn new(loaded: &'a Loaded, current: &'a BTreeMap<String, Current>) -> Self {
+        let mut g = Self {
+            enabled: loaded.links,
+            now: BTreeMap::new(),
+            now_of: HashMap::new(),
+            then: BTreeMap::new(),
+            then_of: HashMap::new(),
+        };
+        if !g.enabled {
+            return g;
+        }
+        for (p, c) in current {
+            if c.meta.kind == FileKind::File && c.meta.nlink > 1 {
+                g.now.entry(c.meta.inode).or_default().insert(p.as_str());
+            }
+        }
+        g.now.retain(|_, names| names.len() > 1);
+        for (inode, names) in &g.now {
+            for n in names {
+                g.now_of.insert(*n, *inode);
+            }
+        }
+        for (p, ix) in &loaded.initial {
+            let Some(group) = ix.group else {
+                continue;
+            };
+            if ix.kind == FileKind::File
+                && current
+                    .get(p)
+                    .is_some_and(|c| c.meta.kind == FileKind::File)
+            {
+                g.then.entry(group).or_default().insert(p.as_str());
+            }
+        }
+        for (inode, names) in &g.then {
+            for n in names {
+                g.then_of.insert(*n, *inode);
+            }
+        }
+        g
+    }
+
+    /// Whether `path` was loaded as a link and still has every world name it had.
+    fn kept(&self, path: &str) -> bool {
+        self.then_of.contains_key(path) && !self.broken(path)
+    }
+
+    /// Whether `path` still shares its world inode with a name that is no longer one of its
+    /// names in the copy.
+    fn broken(&self, path: &str) -> bool {
+        let Some(then) = self.then_of.get(path).and_then(|i| self.then.get(i)) else {
+            return false;
+        };
+        let now = self.now_of.get(path).and_then(|i| self.now.get(i));
+        then.iter()
+            .any(|m| *m != path && !now.is_some_and(|n| n.contains(m)))
+    }
+
+    /// The plan of the file `path`; `loaded`: the world had a file under this name at load.
+    fn plan(&self, path: &str, loaded: bool) -> LinkPlan<'a> {
+        if !self.enabled {
+            return LinkPlan::Content;
+        }
+        let own = || {
+            if loaded && self.broken(path) {
+                LinkPlan::Fresh
+            } else {
+                LinkPlan::Content
+            }
+        };
+        let Some(names) = self.now_of.get(path).and_then(|i| self.now.get(i)) else {
+            return own();
+        };
+        // The anchor: a name whose world inode is still right (it exists in the world
+        // whatever the save order), else the first name, saved before the others.
+        let Some(anchor) = names
+            .iter()
+            .copied()
+            .find(|n| self.kept(n))
+            .or_else(|| names.iter().next().copied())
+        else {
+            return own();
+        };
+        if anchor == path {
+            return own();
+        }
+        let then = self.then_of.get(path);
+        let shares = loaded
+            && self.kept(anchor)
+            && self.kept(path)
+            && then.is_some()
+            && then == self.then_of.get(anchor);
+        if shares {
+            LinkPlan::SharedWithAnchor
+        } else {
+            LinkPlan::LinkTo(anchor)
+        }
     }
 }
 

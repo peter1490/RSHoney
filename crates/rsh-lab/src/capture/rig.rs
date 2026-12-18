@@ -17,12 +17,12 @@ use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::time::Instant;
 
 use crate::capture::model::{
-    BlobRef, ChunkEvent, Dir, Endpoint, ExpansionRecord, Outcome, OutcomeKind, Party, ProbeRun,
-    RUN_RECORD_VERSION, RecvEnd, StepRecord, Timing, TlsClientProfile, TlsRecord,
+    BlobRef, ChunkEvent, Dir, Endpoint, ExpansionRecord, ExtractionRecord, Outcome, OutcomeKind,
+    Party, ProbeRun, RUN_RECORD_VERSION, RecvEnd, StepRecord, Timing, TlsClientProfile, TlsRecord,
 };
 use crate::capture::tls::{TapIo, WireLog, client_config, server_name, version_name};
 use crate::corpus::{CloseMode, Probe, RecvSpec, Step, TransportKind, Until};
-use crate::placeholder::ExpandCtx;
+use crate::placeholder::{ExpandCtx, Expansion, Piece, V2Ctx, flatten, region_lengths};
 use crate::target::TargetDef;
 
 /// Rig settings that apply to every probe of a capture.
@@ -169,6 +169,15 @@ struct Exec<'a> {
     last_recv_end: Option<RecvEnd>,
     named: HashMap<String, String>,
     buf: Vec<u8>,
+    /// Variables extracted so far (corpus format 2).
+    vars: HashMap<String, Vec<u8>>,
+    extractions: Vec<ExtractionRecord>,
+    /// Pieces of every format-2 send step expanded so far, by step (region lengths).
+    pieces: std::collections::BTreeMap<usize, Vec<Piece>>,
+    /// Format-2 send steps expanded ahead of time (to close a region), by step.
+    pre: HashMap<usize, (Vec<u8>, Vec<Expansion>)>,
+    /// The client has half-closed (`shutdown`).
+    half_closed: bool,
 }
 
 fn is_reset(e: &io::Error) -> bool {
@@ -419,6 +428,68 @@ impl Exec<'_> {
         rec.response_us = self.response_time(start, end_off);
         self.last_recv_end = Some(end);
         self.steps.push(rec);
+        for x in &spec.extract {
+            let Ok(re) = x.compile() else { continue };
+            let data = self.rx.get(start..end_off).unwrap_or(&[]);
+            if let Some((pos, value)) = x.apply(&re, data) {
+                self.extractions.push(ExtractionRecord {
+                    var: x.var.clone(),
+                    step: index,
+                    off: u64::try_from(start.saturating_add(pos)).unwrap_or(u64::MAX),
+                    len: u64::try_from(value.len()).unwrap_or(u64::MAX),
+                });
+                self.vars.insert(x.var.clone(), value);
+            }
+        }
+    }
+
+    /// Half-closes the sending side; the connection stays readable.
+    async fn shutdown(&mut self, index: usize) {
+        let t0 = self.now_us();
+        let mut rec = self.step_record(index, "shutdown", t0);
+        if self.udp || matches!(self.conn, Conn::Gone) {
+            rec.error = Some("shutdown needs an open TCP connection".into());
+        } else {
+            let timeout = Duration::from_millis(self.cfg.connect_timeout_ms.max(1000));
+            match tokio::time::timeout(timeout, self.conn.shutdown()).await {
+                Ok(Ok(())) => self.half_closed = true,
+                Ok(Err(e)) => rec.error = Some(e.to_string()),
+                Err(_) => rec.error = Some("shutdown timeout".into()),
+            }
+        }
+        rec.t_end_us = self.now_us();
+        self.steps.push(rec);
+    }
+
+    /// Sends a send step that was expanded ahead of time, or records why it cannot be sent.
+    async fn send_expanded(
+        &mut self,
+        index: usize,
+        expanded: Result<(Vec<u8>, Vec<Expansion>), String>,
+    ) {
+        match expanded {
+            Ok((bytes, exps)) => {
+                let base = self.tx.len();
+                for e in exps {
+                    self.expansions.push(ExpansionRecord {
+                        expr: e.expr,
+                        value: e.value,
+                        step: index,
+                        off: u64::try_from(base.saturating_add(e.off)).unwrap_or(u64::MAX),
+                        len: u64::try_from(e.len).unwrap_or(u64::MAX),
+                    });
+                }
+                self.send(index, bytes).await;
+            }
+            Err(e) => {
+                let t0 = self.now_us();
+                let mut rec = self.step_record(index, "send", t0);
+                let at = u64::try_from(self.tx.len()).unwrap_or(u64::MAX);
+                rec.tx = Some([at, at]);
+                rec.error = Some(e);
+                self.steps.push(rec);
+            }
+        }
     }
 
     /// Time from the last write before the first byte of `[start, end)` to that byte.
@@ -552,10 +623,12 @@ impl Exec<'_> {
                 }
                 if !self.udp && !matches!(self.conn, Conn::Gone) {
                     let timeout = Duration::from_millis(self.cfg.connect_timeout_ms.max(1000));
-                    match tokio::time::timeout(timeout, self.conn.shutdown()).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => rec.error = Some(e.to_string()),
-                        Err(_) => rec.error = Some("shutdown timeout".into()),
+                    if !self.half_closed {
+                        match tokio::time::timeout(timeout, self.conn.shutdown()).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => rec.error = Some(e.to_string()),
+                            Err(_) => rec.error = Some("shutdown timeout".into()),
+                        }
                     }
                     let deadline = Instant::now() + Duration::from_millis(linger_ms);
                     while !self.server_closed() {
@@ -691,6 +764,11 @@ pub async fn run_probe(
         last_recv_end: None,
         named: HashMap::new(),
         buf: Vec::new(),
+        vars: HashMap::new(),
+        extractions: Vec::new(),
+        pieces: std::collections::BTreeMap::new(),
+        pre: HashMap::new(),
+        half_closed: false,
     };
     let mut timing = Timing::default();
     let mut addr_used = None;
@@ -734,6 +812,27 @@ pub async fn run_probe(
         let client_port = client.map(|c| c.port()).unwrap_or(0);
         for (i, step) in probe.steps.iter().enumerate() {
             match step {
+                Step::Send(_) if ex.pre.contains_key(&i) => {
+                    let pre = ex.pre.remove(&i).ok_or_else(String::new);
+                    ex.send_expanded(i, pre).await;
+                }
+                Step::Send(t) if t.min_format() > 1 => {
+                    let expanded = expand_v2(
+                        &mut ex,
+                        probe,
+                        i,
+                        &target.facts,
+                        &ExpandValues {
+                            target_host: &vhost,
+                            target_addr: &target_addr,
+                            target_port: port,
+                            client_addr: &client_ip,
+                            client_port,
+                        },
+                        env.as_ref(),
+                    );
+                    ex.send_expanded(i, expanded).await;
+                }
                 Step::Send(t) => {
                     let mut named = std::mem::take(&mut ex.named);
                     let (bytes, exps) = {
@@ -766,6 +865,7 @@ pub async fn run_probe(
                 Step::SleepMs(ms) => ex.sleep(i, *ms).await,
                 Step::StartTls { sni: s } => ex.starttls(i, s.as_deref(), sni.as_deref()).await,
                 Step::Close(c) => ex.close(i, c.mode, c.linger_ms).await,
+                Step::Shutdown => ex.shutdown(i).await,
             }
         }
     }
@@ -801,6 +901,7 @@ pub async fn run_probe(
         rx: BlobRef::default(),
         events: ex.events,
         expansions: ex.expansions,
+        extractions: ex.extractions,
         tls: ex.tls,
         wire: None,
         outcome,
@@ -813,6 +914,74 @@ pub async fn run_probe(
         certs: ex.certs,
         wire,
     }
+}
+
+/// Format-1 placeholder values of one run.
+struct ExpandValues<'a> {
+    target_host: &'a str,
+    target_addr: &'a str,
+    target_port: u16,
+    client_addr: &'a str,
+    client_port: u16,
+}
+
+/// Expands format-2 send step `i` and the later send steps that close the regions its
+/// computed lengths measure (those are kept for when they are sent). Returns step `i`'s bytes.
+fn expand_v2(
+    ex: &mut Exec<'_>,
+    probe: &Probe,
+    i: usize,
+    facts: &std::collections::BTreeMap<String, Vec<String>>,
+    vals: &ExpandValues<'_>,
+    env: &dyn Env,
+) -> Result<(Vec<u8>, Vec<Expansion>), String> {
+    let group = crate::corpus::expansion_group(&probe.steps, i);
+    let mut named = std::mem::take(&mut ex.named);
+    let mut res: Result<(), String> = Ok(());
+    for &j in &group {
+        let Some(Step::Send(t)) = probe.steps.get(j) else {
+            continue;
+        };
+        let mut ctx = ExpandCtx {
+            target_host: vals.target_host,
+            target_addr: vals.target_addr,
+            target_port: vals.target_port,
+            client_addr: vals.client_addr,
+            client_port: vals.client_port,
+            env,
+            named: &mut named,
+        };
+        let v2 = V2Ctx {
+            facts,
+            vars: &ex.vars,
+        };
+        match t.pieces(&mut ctx, &v2) {
+            Ok(p) => {
+                ex.pieces.insert(j, p);
+            }
+            Err(e) => {
+                res = Err(e);
+                break;
+            }
+        }
+    }
+    ex.named = named;
+    res?;
+    let all: Vec<&[Piece]> = ex.pieces.values().map(Vec::as_slice).collect();
+    let regions = region_lengths(&all)?;
+    let mut mine = None;
+    for &j in &group {
+        let Some(pieces) = ex.pieces.get(&j) else {
+            continue;
+        };
+        let flat = flatten(pieces, &regions)?;
+        if j == i {
+            mine = Some(flat);
+        } else {
+            ex.pre.insert(j, flat);
+        }
+    }
+    mine.ok_or_else(|| format!("step {i} is not a send step"))
 }
 
 /// Opens the connection; returns the local address.

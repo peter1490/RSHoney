@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use body::{
-    AuthV2, CertLike, CpAttribute, CpPayload, Delete, EapMessage, Fragment, IdV1, IdV2, KeV2,
-    Notify, TrafficSelector, TsPayload,
+    AttrV1, AuthV2, CertLike, CpAttribute, CpPayload, Delete, EapMessage, Fragment, FragmentV1,
+    IdV1, IdV2, KeV2, Notify, TrafficSelector, TsPayload,
 };
 pub(crate) use reader::Reader;
 pub use sa::{
@@ -49,6 +49,8 @@ pub mod pt {
     pub const V1_NATOA: u8 = 21;
     pub const V1_NATD_DRAFT: u8 = 130;
     pub const V1_NATOA_DRAFT: u8 = 131;
+    /// IKEv1 fragment (the fragmentation vendor extension).
+    pub const V1_FRAG: u8 = 132;
     // IKEv2 (RFC 7296 §3.2, RFC 7383)
     pub const V2_SA: u8 = 33;
     pub const V2_KE: u8 = 34;
@@ -245,6 +247,10 @@ pub enum Body {
     },
     /// IKEv2 encrypted fragment.
     Skf(Fragment),
+    /// IKEv1 fragment.
+    FragV1(FragmentV1),
+    /// IKEv1 attribute payload (XAUTH, mode-config).
+    AttrV1(AttrV1),
     /// Unknown type, or a body that did not parse completely: kept as is.
     Raw {
         #[serde(with = "hex_bytes")]
@@ -322,6 +328,8 @@ impl Body {
             Body::Cp(cp) => cp.encode(w)?,
             Body::Eap(e) => e.encode(w)?,
             Body::Skf(f) => f.encode(w),
+            Body::FragV1(f) => f.encode(w),
+            Body::AttrV1(a) => a.encode(w)?,
         }
         Ok(())
     }
@@ -349,6 +357,8 @@ impl Body {
                 pt::V1_D => Delete::parse(bytes, true, limits).map(Body::Delete),
                 pt::V1_VID => Some(Body::VendorId { data: data() }),
                 pt::V1_NATD | pt::V1_NATD_DRAFT => Some(Body::NatD { data: data() }),
+                pt::V1_ATTR => AttrV1::parse(bytes, limits).map(Body::AttrV1),
+                pt::V1_FRAG => FragmentV1::parse(bytes).map(Body::FragV1),
                 _ => None,
             },
             IkeVersion::V2 => match ptype {
@@ -391,6 +401,8 @@ pub fn is_known_payload_type(version: IkeVersion, ptype: u8) -> bool {
                 | pt::V1_VID
                 | pt::V1_NATD
                 | pt::V1_NATD_DRAFT
+                | pt::V1_ATTR
+                | pt::V1_FRAG
         ),
         IkeVersion::V2 => matches!(ptype, pt::V2_SA..=pt::V2_EAP | pt::V2_SKF),
     }

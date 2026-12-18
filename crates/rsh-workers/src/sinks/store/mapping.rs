@@ -256,6 +256,12 @@ pub enum Projection {
     Finding(Box<rsh_store::state::FindingRow>),
     /// `source_links` (pipeline table; the writer stamps the time).
     SourceLink(Box<crate::records::LinkRecord>),
+    /// `credential_records` (intake table).
+    Credential(Box<rsh_store::state::CredentialRow>),
+    /// `enrichment_updates` (intake table).
+    Enrichment(Box<rsh_store::state::EnrichmentRow>),
+    /// `quarantines` (intake table).
+    Quarantine(Box<rsh_store::state::QuarantineRow>),
 }
 
 impl Projection {
@@ -273,6 +279,9 @@ impl Projection {
             Projection::Visit(_) => "visits",
             Projection::Finding(_) => "findings",
             Projection::SourceLink(_) => "source_links",
+            Projection::Credential(_) => "credential_records",
+            Projection::Enrichment(_) => "enrichment_updates",
+            Projection::Quarantine(_) => "quarantines",
         }
     }
 }
@@ -345,6 +354,18 @@ pub fn projections(d: &Derived) -> Vec<Projection> {
             .into_iter()
             .collect(),
         DerivedRecord::Link(l) => vec![Projection::SourceLink(Box::new(l.clone()))],
+        DerivedRecord::Credential(c) => super::rows::credential_row(c, &d.key)
+            .map(|r| Projection::Credential(Box::new(r)))
+            .into_iter()
+            .collect(),
+        DerivedRecord::EnrichmentUpdate(e) => super::rows::enrichment_row(e, &d.key)
+            .map(|r| Projection::Enrichment(Box::new(r)))
+            .into_iter()
+            .collect(),
+        DerivedRecord::Quarantine(q) => super::rows::quarantine_row(q, &d.key)
+            .map(|r| Projection::Quarantine(Box::new(r)))
+            .into_iter()
+            .collect(),
         DerivedRecord::Session(s) => {
             let sm = &s.summary;
             let source_ip = sm.source.ip.as_deref().and_then(host_net);
@@ -379,7 +400,8 @@ pub fn projections(d: &Derived) -> Vec<Projection> {
 }
 
 fn alert(a: &crate::records::AlertRecord) -> Option<AlertSpec> {
-    if a.action == AlertAction::Notice {
+    // Notices and digests are about the alerting itself: documents only.
+    if matches!(a.action, AlertAction::Notice | AlertAction::Digest) {
         return None;
     }
     let alert_id = a.alert_id.as_deref().and_then(ident)?;
@@ -474,6 +496,10 @@ fn malware(f: &FindingRecord) -> Option<ObjectSpec> {
     })
 }
 
+/// Prefix of the actor-row tag carrying the cluster engine's revision of the actor. A row
+/// carries at most one (the highest seen).
+pub const CLUSTER_REVISION_TAG: &str = "cluster_revision:";
+
 /// Address prefix of cluster source identifiers.
 const SOURCE_PREFIX: &str = "source:";
 /// Session prefix of cluster source identifiers.
@@ -496,8 +522,18 @@ fn cluster(f: &FindingRecord, key: &str) -> Vec<Projection> {
             })
             .unwrap_or_default()
     };
-    let actor =
-        |cluster: String, tags: Vec<String>| Projection::Actor(ActorSpec { cluster, at, tags });
+    // The engine's revision of each actor named (`actor_revisions`, added by the cluster
+    // stage): tagged `cluster_revision:<n>` on the actor row (the API's expected revision).
+    let revisions = d.get("actor_revisions").and_then(Value::as_object);
+    let actor = |cluster: String, mut tags: Vec<String>| {
+        if let Some(n) = revisions
+            .and_then(|r| r.get(&cluster))
+            .and_then(Value::as_u64)
+        {
+            tags.push(format!("{CLUSTER_REVISION_TAG}{n}"));
+        }
+        Projection::Actor(ActorSpec { cluster, at, tags })
+    };
     let link = |actor: &str, target_kind: &'static str, target: String, relation: &str| {
         Projection::ActorLink(LinkSpec {
             actor: actor.to_owned(),

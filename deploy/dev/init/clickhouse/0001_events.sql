@@ -4,7 +4,7 @@
 -- RSHoney events store: the events table (rsh-core flat projection plus store columns),
 -- roll-up tables and their materialised views. Idempotent: safe to re-apply
 -- (`just dev-migrate`). Retention (docs/06 §8) as TTL clauses with the default periods.
--- Schema version 1, checksum 9d12444a36502fb26969a76bb6ce5cb76abb5e75c340149f155c0e94750b42e8
+-- Schema version 1, checksum 7992b43041f0854596d451dda472e356f033b3d18146c768af40a54a6b27492d
 
 -- schema_version.table
 CREATE TABLE IF NOT EXISTS `rsh_schema_version`
@@ -791,5 +791,31 @@ SETTINGS index_granularity = 8192, non_replicated_deduplication_window = 1000;
 CREATE MATERIALIZED VIEW IF NOT EXISTS `events_vuln_daily_mv` TO `events_vuln_daily` AS
 SELECT toDate(`timestamp`) AS `bucket`, `__aj` AS `vuln`, ifNull(toString(`rshoney_decoy_profile`), '') AS `rshoney_decoy_profile`, ifNull(toString(`rshoney_attribution_stage`), '') AS `rshoney_attribution_stage`, count() AS `events`, uniqState(`source_ip`) AS `sources`, uniqState(`rshoney_session_id`) AS `sessions`, min(`timestamp`) AS `first_seen`, max(`timestamp`) AS `last_seen` FROM `events` ARRAY JOIN `rshoney_attribution_vuln` AS `__aj` GROUP BY `bucket`, `vuln`, `rshoney_decoy_profile`, `rshoney_attribution_stage`;
 
+-- rollup.session_daily.table
+CREATE TABLE IF NOT EXISTS `events_session_daily`
+(
+    `bucket` Date,
+    `rshoney_session_id` String,
+    `rshoney_decoy_id` String,
+    `source_ip` IPv6,
+    `events` SimpleAggregateFunction(sum, UInt64),
+    `credential_attempts` SimpleAggregateFunction(sum, UInt64),
+    `commands` SimpleAggregateFunction(sum, UInt64),
+    `files` SimpleAggregateFunction(sum, UInt64),
+    `exploit_events` SimpleAggregateFunction(sum, UInt64),
+    `max_novelty` SimpleAggregateFunction(max, Nullable(Float64)),
+    `first_seen` SimpleAggregateFunction(min, DateTime64(9, 'UTC')),
+    `last_seen` SimpleAggregateFunction(max, DateTime64(9, 'UTC'))
+)
+ENGINE = AggregatingMergeTree
+PARTITION BY toYYYYMM(`bucket`)
+ORDER BY (`bucket`, `rshoney_session_id`, `rshoney_decoy_id`, `source_ip`)
+TTL `bucket` + INTERVAL 395 DAY DELETE
+SETTINGS index_granularity = 8192, non_replicated_deduplication_window = 1000;
+
+-- rollup.session_daily.mv
+CREATE MATERIALIZED VIEW IF NOT EXISTS `events_session_daily_mv` TO `events_session_daily` AS
+SELECT toDate(`timestamp`) AS `bucket`, ifNull(toString(`rshoney_session_id`), '') AS `rshoney_session_id`, ifNull(toString(`rshoney_decoy_id`), '') AS `rshoney_decoy_id`, ifNull(`source_ip`, toIPv6('::')) AS `source_ip`, count() AS `events`, countIf(`event_dataset` = 'rshoney.credential') AS `credential_attempts`, countIf(`event_dataset` = 'rshoney.command') AS `commands`, countIf(`event_dataset` = 'rshoney.file') AS `files`, countIf(notEmpty(`rshoney_attribution_vuln`)) AS `exploit_events`, max(`rshoney_novelty`) AS `max_novelty`, min(`timestamp`) AS `first_seen`, max(`timestamp`) AS `last_seen` FROM `events` WHERE isNotNull(`rshoney_session_id`) GROUP BY `bucket`, `rshoney_session_id`, `rshoney_decoy_id`, `source_ip`;
+
 -- schema_version.record
-INSERT INTO `rsh_schema_version` (`component`, `version`, `checksum`) VALUES ('events', 1, '9d12444a36502fb26969a76bb6ce5cb76abb5e75c340149f155c0e94750b42e8');
+INSERT INTO `rsh_schema_version` (`component`, `version`, `checksum`) VALUES ('events', 1, '7992b43041f0854596d451dda472e356f033b3d18146c768af40a54a6b27492d');

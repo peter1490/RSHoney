@@ -6,14 +6,17 @@ use std::borrow::Cow;
 use super::parser::{Section, SectionText};
 use super::wire::{self, StringStyle};
 use crate::mime::{self, Address, Part};
-use crate::persona::{BodyCase, FieldCase};
+use crate::persona::{BodyCase, FieldCase, Rfc2231Mode};
 
 /// Layout choices of one persona.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct FetchStyle {
     pub case: BodyCase,
     pub field_case: FieldCase,
     pub strings: StringStyle,
+    pub rfc2231: Rfc2231Mode,
+    /// Host of an ENVELOPE address without a domain.
+    pub missing_host: String,
 }
 
 fn cased(s: &str, c: BodyCase) -> String {
@@ -29,7 +32,7 @@ fn header_value(raw: &[u8], part: &Part, name: &str) -> Option<Vec<u8>> {
     part.field(raw, name).map(mime::unfold)
 }
 
-fn address_list(out: &mut Vec<u8>, value: Option<&[u8]>, st: StringStyle) {
+fn address_list(out: &mut Vec<u8>, value: Option<&[u8]>, st: StringStyle, missing_host: &[u8]) {
     let list = value.map(mime::parse_addresses).unwrap_or_default();
     if list.is_empty() {
         out.extend_from_slice(b"NIL");
@@ -51,8 +54,8 @@ fn address_list(out: &mut Vec<u8>, value: Option<&[u8]>, st: StringStyle) {
                 out.push(b' ');
                 wire::string(out, local, st);
                 out.push(b' ');
-                // A NIL host would read as group syntax; an empty string keeps the address.
-                wire::string(out, domain.as_deref().unwrap_or(b""), st);
+                // A NIL host would read as group syntax; a string keeps the address.
+                wire::string(out, domain.as_deref().unwrap_or(missing_host), st);
             }
             Address::GroupStart(name) => {
                 out.extend_from_slice(b"NIL NIL ");
@@ -67,7 +70,13 @@ fn address_list(out: &mut Vec<u8>, value: Option<&[u8]>, st: StringStyle) {
 }
 
 /// The ENVELOPE structure of the message entity `part`.
-pub(crate) fn envelope(out: &mut Vec<u8>, raw: &[u8], part: &Part, st: StringStyle) {
+pub(crate) fn envelope(
+    out: &mut Vec<u8>,
+    raw: &[u8],
+    part: &Part,
+    st: StringStyle,
+    missing_host: &[u8],
+) {
     let date = header_value(raw, part, "Date");
     let subject = header_value(raw, part, "Subject");
     let from = header_value(raw, part, "From");
@@ -84,7 +93,7 @@ pub(crate) fn envelope(out: &mut Vec<u8>, raw: &[u8], part: &Part, st: StringSty
     wire::nstring(out, subject.as_deref(), st);
     for a in [&from, &sender, &reply_to, &to, &cc, &bcc] {
         out.push(b' ');
-        address_list(out, a.as_deref(), st);
+        address_list(out, a.as_deref(), st, missing_host);
     }
     out.push(b' ');
     wire::nstring(out, in_reply_to.as_deref(), st);
@@ -94,6 +103,14 @@ pub(crate) fn envelope(out: &mut Vec<u8>, raw: &[u8], part: &Part, st: StringSty
 }
 
 fn params(out: &mut Vec<u8>, p: &[(String, String)], st: &FetchStyle) {
+    let joined;
+    let p = match st.rfc2231 {
+        Rfc2231Mode::Raw => p,
+        mode => {
+            joined = mime::rfc2231(p, mode == Rfc2231Mode::Decode);
+            &joined[..]
+        }
+    };
     if p.is_empty() {
         out.extend_from_slice(b"NIL");
         return;
@@ -237,7 +254,7 @@ pub(crate) fn body_structure(
         && let Some(m) = &part.message
     {
         out.push(b' ');
-        envelope(out, raw, m, st.strings);
+        envelope(out, raw, m, st.strings, st.missing_host.as_bytes());
         out.push(b' ');
         body_structure(out, raw, m, extended, st);
         out.extend_from_slice(format!(" {}", line_count(body)).as_bytes());
@@ -337,6 +354,38 @@ pub(crate) fn section_bytes<'r>(raw: &'r [u8], top: &Part, s: &Section) -> Optio
     })
 }
 
+/// The content of a BINARY section (RFC 3516): `None` when the part does not exist,
+/// `Some(None)` when its transfer encoding is not one the engine removes. An empty path is
+/// the whole message as stored.
+pub(crate) fn binary_bytes<'r>(
+    raw: &'r [u8],
+    top: &Part,
+    path: &[u32],
+) -> Option<Option<Cow<'r, [u8]>>> {
+    if path.is_empty() {
+        return Some(Some(Cow::Borrowed(raw)));
+    }
+    let p = resolve(top, path)?;
+    let body = raw.get(p.body.clone()).unwrap_or(&[]);
+    let cte = p
+        .field(raw, "Content-Transfer-Encoding")
+        .map(|v| {
+            let v = crate::mime::unfold(v);
+            String::from_utf8_lossy(&v).trim().to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    Some(match cte.as_str() {
+        "" | "7bit" | "8bit" | "binary" => Some(Cow::Borrowed(body)),
+        "base64" if !p.ctype.is_multipart() && !p.ctype.is_message() => {
+            Some(Cow::Owned(crate::mime::decode_base64(body)))
+        }
+        "quoted-printable" if !p.ctype.is_multipart() && !p.ctype.is_message() => {
+            Some(Cow::Owned(crate::mime::decode_qp(body)))
+        }
+        _ => None,
+    })
+}
+
 /// The section as echoed in the response (`1.HEADER.FIELDS (FROM)`).
 pub(crate) fn section_name(out: &mut Vec<u8>, s: &Section, st: &FetchStyle) {
     let mut first = true;
@@ -394,6 +443,8 @@ mod tests {
                 max_quoted: 1024,
                 allow_8bit: false,
             },
+            rfc2231: Rfc2231Mode::Raw,
+            missing_host: String::new(),
         }
     }
 
@@ -487,7 +538,7 @@ mod tests {
         let raw = b"Date: Mon, 2 Mar 2026 10:00:00 +0100\r\nSubject: =?utf-8?Q?r=C3=A9sum=C3=A9?=\r\nFrom: \"Doe, Jane\" <jane@corp.test>\r\nTo: undisclosed-recipients:;\r\nMessage-ID: <1@corp.test>\r\n\r\nx";
         let top = mime::parse(raw, LIM);
         let mut out = Vec::new();
-        envelope(&mut out, raw, &top, style(BodyCase::Upper).strings);
+        envelope(&mut out, raw, &top, style(BodyCase::Upper).strings, b"");
         assert_eq!(
             String::from_utf8_lossy(&out),
             "(\"Mon, 2 Mar 2026 10:00:00 +0100\" \"=?utf-8?Q?r=C3=A9sum=C3=A9?=\" ((\"Doe, Jane\" NIL \"jane\" \"corp.test\")) ((\"Doe, Jane\" NIL \"jane\" \"corp.test\")) ((\"Doe, Jane\" NIL \"jane\" \"corp.test\")) ((NIL NIL \"undisclosed-recipients\" NIL)(NIL NIL NIL NIL)) NIL NIL NIL \"<1@corp.test>\")"

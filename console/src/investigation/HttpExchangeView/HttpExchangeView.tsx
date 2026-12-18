@@ -1,7 +1,13 @@
 import { Binary } from 'lucide-react';
-import { useId, useMemo, useState, type ReactNode } from 'react';
-import { Badge, Button, ButtonGroup, IconButton } from '@/components';
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
+import { Badge, Button, ButtonGroup, IconButton, Skeleton } from '@/components';
 import { decodeUtf8, formatBytes, looksBinary } from '@/lib/bytes';
+import {
+  decompressBody,
+  MAX_DECOMPRESSED_BYTES,
+  parseContentEncoding,
+  type Decompressed,
+} from '@/lib/decompress';
 import {
   decodeChunked,
   headerValue,
@@ -54,30 +60,31 @@ function decodeBody(raw: Uint8Array, msg: ParsedHttpMessage): DecodedBody {
   return { bytes: body, chunked: 'no', contentType, encoding };
 }
 
-function BodyView({
-  body,
+/** A body as content: JSON tree, text, or bytes when it is binary or too large to decode. */
+function BodyContent({
+  bytes,
+  contentType,
   label,
   onShowBytes,
 }: {
-  body: DecodedBody;
+  bytes: Uint8Array;
+  contentType: string;
   label: string;
   onShowBytes: () => void;
 }) {
-  const { bytes, contentType, encoding } = body;
-  const compressed = encoding !== undefined && encoding.toLowerCase() !== 'identity';
   const parsedJson = useMemo(() => {
-    if (compressed || bytes.length === 0 || bytes.length > MAX_DECODE_BYTES) return undefined;
+    if (bytes.length === 0 || bytes.length > MAX_DECODE_BYTES) return undefined;
     if (!contentType.includes('json')) return undefined;
     try {
       return { value: JSON.parse(decodeUtf8(bytes)) as unknown };
     } catch {
       return undefined;
     }
-  }, [bytes, contentType, compressed]);
+  }, [bytes, contentType]);
 
   if (bytes.length === 0) return <p className={styles.note}>No body.</p>;
   if (parsedJson) return <JsonTree value={parsedJson.value} label={`${label} (JSON)`} />;
-  if (compressed || looksBinary(bytes) || bytes.length > MAX_DECODE_BYTES) {
+  if (looksBinary(bytes) || bytes.length > MAX_DECODE_BYTES) {
     return <RawBytesViewer bytes={bytes} label={label} height={280} />;
   }
   const text = decodeUtf8(bytes.subarray(0, MAX_TEXT_CHARS * 4));
@@ -94,6 +101,125 @@ function BodyView({
             Open all bytes
           </Button>
         </p>
+      )}
+    </>
+  );
+}
+
+type Decoding =
+  | { status: 'identity' }
+  | { status: 'unsupported'; reason: string }
+  | { status: 'pending' }
+  | { status: 'failed'; reason: string }
+  | { status: 'done'; value: Decompressed };
+
+/**
+ * The body with its content codings undone (gzip, deflate, brotli where the browser has it),
+ * bounded at `MAX_DECOMPRESSED_BYTES`. Decoding runs off the render, once per body.
+ */
+function useContentDecoding(bytes: Uint8Array, encoding: string | undefined): Decoding {
+  const codings = useMemo(() => parseContentEncoding(encoding), [encoding]);
+  const [state, setState] = useState<{ input: Uint8Array; codings: string; result: Decoding }>();
+  const key = codings ? codings.join(',') : '';
+  useEffect(() => {
+    if (!codings || codings.length === 0) return;
+    let live = true;
+    void decompressBody(bytes, codings, MAX_DECOMPRESSED_BYTES).then((r) => {
+      if (!live) return;
+      setState({
+        input: bytes,
+        codings: key,
+        result: r.ok ? { status: 'done', value: r.value } : { status: 'failed', reason: r.reason },
+      });
+    });
+    return () => {
+      live = false;
+    };
+  }, [bytes, codings, key]);
+  if (codings === null)
+    return { status: 'unsupported', reason: `The coding “${encoding ?? ''}” is not known here.` };
+  if (codings.length === 0) return { status: 'identity' };
+  if (state && state.input === bytes && state.codings === key) return state.result;
+  return { status: 'pending' };
+}
+
+function BodyView({
+  body,
+  label,
+  onShowBytes,
+}: {
+  body: DecodedBody;
+  label: string;
+  onShowBytes: () => void;
+}) {
+  const { bytes, contentType, encoding } = body;
+  const decoding = useContentDecoding(bytes, encoding);
+  const [mode, setMode] = useState<'content' | 'decoded-bytes' | 'compressed'>('content');
+
+  if (decoding.status === 'identity')
+    return (
+      <BodyContent
+        bytes={bytes}
+        contentType={contentType}
+        label={label}
+        onShowBytes={onShowBytes}
+      />
+    );
+  if (decoding.status === 'pending')
+    return (
+      <div aria-busy="true">
+        <p className={styles.note} role="status">
+          Decompressing the {encoding} body…
+        </p>
+        <Skeleton height={120} block />
+      </div>
+    );
+  if (decoding.status !== 'done' || decoding.value.bytes.length === 0) {
+    const reason =
+      decoding.status === 'done'
+        ? `The ${encoding} stream is corrupt or cut short; nothing could be decoded.`
+        : decoding.reason;
+    return (
+      <>
+        <p className={styles.note} role="note">
+          {reason} Showing the captured bytes.
+        </p>
+        <RawBytesViewer bytes={bytes} label={`${label}, as captured`} height={280} />
+      </>
+    );
+  }
+  const d = decoding.value;
+  return (
+    <>
+      <div className={styles.decodeNote} role="note">
+        <span>
+          Decoded from {d.codings.join(' then ')}: {formatBytes(bytes.length)} captured,{' '}
+          {formatBytes(d.bytes.length)} decoded
+          {d.outcome === 'truncated'
+            ? ` (stopped at ${formatBytes(MAX_DECOMPRESSED_BYTES)}: the rest is not shown).`
+            : d.outcome === 'corrupt'
+              ? ' before the stream broke off (corrupt, or cut at the capture limit).'
+              : '.'}
+        </span>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => setMode(mode === 'compressed' ? 'content' : 'compressed')}
+        >
+          {mode === 'compressed' ? 'Show the decoded body' : 'Show the compressed bytes'}
+        </Button>
+      </div>
+      {mode === 'compressed' ? (
+        <RawBytesViewer bytes={bytes} label={`${label}, compressed`} height={280} />
+      ) : mode === 'decoded-bytes' ? (
+        <RawBytesViewer bytes={d.bytes} label={`${label}, decoded bytes`} height={280} />
+      ) : (
+        <BodyContent
+          bytes={d.bytes}
+          contentType={contentType}
+          label={`${label}, decoded`}
+          onShowBytes={() => setMode('decoded-bytes')}
+        />
       )}
     </>
   );
@@ -223,7 +349,10 @@ export function HttpMessageView({ bytes, title, view, onViewChange, meta }: Http
               </Badge>
             )}
             {body.encoding && body.encoding.toLowerCase() !== 'identity' && (
-              <Badge tone="info" title="Compressed bodies are shown as captured bytes">
+              <Badge
+                tone="info"
+                title="Content-Encoding: the body is decoded for reading; the captured bytes stay one click away"
+              >
                 {body.encoding}
               </Badge>
             )}

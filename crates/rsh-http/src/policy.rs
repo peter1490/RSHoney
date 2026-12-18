@@ -7,9 +7,31 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::plan::ResponsePlan;
+use crate::grammar::RequestLineRules;
+use crate::head::HttpVersion;
+use crate::plan::{After, Interim, ResponsePlan};
+use crate::raw::RawBytes;
 
-/// Size limits. Line limits count the line terminator.
+/// When a line limit is enforced on a line whose terminator has not arrived yet.
+///
+/// A complete line is always measured once its terminator arrives. The variants differ in
+/// how early a line that is still arriving is cut off, which decides how many bytes a client
+/// can send before the product answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineCutoff {
+    /// As soon as the bytes received for the line are more than the limit.
+    #[default]
+    Exceeded,
+    /// As soon as the bytes received prove the line will exceed the limit: with
+    /// `count_terminator`, when they reach the limit without a line feed (the terminator
+    /// still has to come).
+    Certain,
+    /// Only when the line ends (an unterminated line is bounded by `max_head`).
+    LineEnd,
+}
+
+/// Size limits. Line limits count the line terminator unless `count_terminator` is false.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
@@ -33,6 +55,11 @@ pub struct Limits {
     pub max_anomalies: usize,
     /// Most bytes asked of the stream per read.
     pub read_chunk: usize,
+    /// Whether `max_request_line` and `max_header_line` count the line terminator (CRLF or
+    /// LF). When false they bound the line content only.
+    pub count_terminator: bool,
+    /// How early a line that is still arriving is cut off by its limit.
+    pub line_cutoff: LineCutoff,
 }
 
 impl Default for Limits {
@@ -48,8 +75,40 @@ impl Default for Limits {
             max_trailers: 16 * 1024,
             max_anomalies: 64,
             read_chunk: 8 * 1024,
+            count_terminator: true,
+            line_cutoff: LineCutoff::Exceeded,
         }
     }
+}
+
+/// What the engine does when a head size limit is broken.
+// Configuration, built once per policy.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OnLimit {
+    /// Ask the handler: it receives the bytes received so far as an
+    /// [`crate::Unparseable`] with the limit anomaly first.
+    #[default]
+    Delegate,
+    /// Send nothing and close (FIN).
+    Close,
+    /// Execute this plan (its `after` applies; the request's framing is lost).
+    Plan { plan: ResponsePlan },
+}
+
+/// The answer to each head size limit, as the product gives it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitResponses {
+    /// `limits.max_request_line`.
+    pub request_line: OnLimit,
+    /// `limits.max_header_line`.
+    pub header_line: OnLimit,
+    /// `limits.max_headers`.
+    pub headers: OnLimit,
+    /// `limits.max_head`.
+    pub head: OnLimit,
 }
 
 /// What the engine does when a timeout fires.
@@ -87,6 +146,48 @@ impl TimeoutRule {
     }
 }
 
+/// A minimum data rate that extends a timeout (the `MinRate` model): every `bytes_per_sec`
+/// bytes received during the phase add one second to the phase's `after_ms`, up to `max_ms`
+/// in total. A client sending at least that rate is never cut off before `max_ms`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MinRate {
+    pub bytes_per_sec: u64,
+    /// Longest the phase may last however fast the client sends; `None`: no cap.
+    #[serde(default)]
+    pub max_ms: Option<u64>,
+}
+
+impl MinRate {
+    /// The phase timeout in milliseconds once `bytes` were received during the phase.
+    pub fn extended_ms(&self, after_ms: u64, bytes: u64) -> u64 {
+        let ext = bytes
+            .saturating_mul(1000)
+            .checked_div(self.bytes_per_sec)
+            .unwrap_or(0);
+        let total = after_ms.saturating_add(ext);
+        match self.max_ms {
+            Some(max) => total.min(max.max(after_ms)),
+            None => total,
+        }
+    }
+}
+
+/// When the header timeout starts counting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeaderTimerStart {
+    /// At the first byte of each request.
+    #[default]
+    FirstByte,
+    /// At connection accept for the first request (the wait for its first byte counts), at
+    /// the first byte for later requests.
+    Accept,
+    /// When the engine starts waiting for each request: connection accept for the first,
+    /// the end of the previous response for later ones.
+    WaitStart,
+}
+
 /// Timeouts. `None` means no timeout for that phase (the connection is still bounded by
 /// `max_connection_ms`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,7 +197,7 @@ pub struct Timeouts {
     pub initial_idle: Option<TimeoutRule>,
     /// From the end of a response to the first byte of the next request.
     pub keepalive_idle: Option<TimeoutRule>,
-    /// From the first byte of a request to the end of its head.
+    /// From the first byte of a request (see `header_start`) to the end of its head.
     pub header: Option<TimeoutRule>,
     /// From the end of the head to the end of the body.
     pub body: Option<TimeoutRule>,
@@ -104,6 +205,14 @@ pub struct Timeouts {
     pub send_ms: u64,
     /// Hard cap on the connection's lifetime, take-over included.
     pub max_connection_ms: u64,
+    /// When the header timeout starts. When it starts before the first byte and fires while
+    /// the engine still waits for that byte, it is a header timeout (the idle timeout still
+    /// applies when it is shorter).
+    pub header_start: HeaderTimerStart,
+    /// Extends the header timeout with the bytes of the head received so far.
+    pub header_min_rate: Option<MinRate>,
+    /// Extends the body timeout with the body bytes received so far.
+    pub body_min_rate: Option<MinRate>,
 }
 
 impl Default for Timeouts {
@@ -115,6 +224,9 @@ impl Default for Timeouts {
             body: Some(TimeoutRule::close_after(60_000)),
             send_ms: 60_000,
             max_connection_ms: 600_000,
+            header_start: HeaderTimerStart::FirstByte,
+            header_min_rate: None,
+            body_min_rate: None,
         }
     }
 }
@@ -132,6 +244,32 @@ pub enum FramingPrecedence {
     Invalid,
 }
 
+/// Which version tokens a product reads as a version number. The raw token is always in
+/// [`crate::RequestHead::version`] and [`crate::RequestHead::version_token`]; this decides
+/// [`crate::RequestHead::parsed_version`] and whether the token is reported as
+/// [`crate::Anomaly::BadVersion`] or [`crate::Anomaly::NonCanonicalVersion`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VersionSyntax {
+    /// Accept the protocol name `HTTP` in any letter case.
+    pub case_insensitive_name: bool,
+    /// Most digits in the major and in the minor number (1: `HTTP/` DIGIT `.` DIGIT only).
+    /// Numbers above 255 never parse.
+    pub max_digits: u8,
+    /// With `max_digits` above 1, accept leading zeros (`HTTP/01.1`, `HTTP/1.01`).
+    pub leading_zeros: bool,
+}
+
+impl Default for VersionSyntax {
+    fn default() -> Self {
+        Self {
+            case_insensitive_name: false,
+            max_digits: 1,
+            leading_zeros: true,
+        }
+    }
+}
+
 /// Parsing choices that differ between products.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -140,6 +278,8 @@ pub struct ParsePolicy {
     /// When false, the engine keeps reading header lines until an empty line.
     pub http09_simple_request: bool,
     pub framing_precedence: FramingPrecedence,
+    /// Which version tokens parse as a version.
+    pub version: VersionSyntax,
 }
 
 impl Default for ParsePolicy {
@@ -147,6 +287,7 @@ impl Default for ParsePolicy {
         Self {
             http09_simple_request: true,
             framing_precedence: FramingPrecedence::TransferEncoding,
+            version: VersionSyntax::default(),
         }
     }
 }
@@ -173,6 +314,11 @@ pub struct NonHttpPolicy {
     /// Hand the bytes to the handler as soon as the method contains a byte that cannot be in
     /// a method (some servers answer at the first invalid byte, others at the end of line).
     pub cutoff_on_invalid_method_byte: bool,
+    /// The product's request-line grammar, checked byte by byte as the line arrives: the
+    /// first byte it rejects hands the bytes received so far to the handler at once, as an
+    /// [`crate::Unparseable`] with [`crate::Anomaly::RequestLineRejected`] first. `None`: no
+    /// early rejection.
+    pub request_line_rules: Option<RequestLineRules>,
 }
 
 /// What to do with bytes already received after a request.
@@ -230,6 +376,119 @@ pub struct EofPolicy {
     pub incomplete_body: OnEof,
 }
 
+/// What the engine does with a complete request when the client has already closed its
+/// sending side (half close).
+// Configuration, built once per policy.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OnHalfClose {
+    /// Ask the handler as usual ([`crate::ExchangeInput::peer_closed`] is set).
+    #[default]
+    Answer,
+    /// Send nothing and close.
+    Close,
+    /// Execute this plan instead of asking the handler.
+    Plan { plan: ResponsePlan },
+}
+
+/// Detection of a client half close before a request is answered.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HalfClosePolicy {
+    /// Look for the client's end of stream after each complete request, before answering:
+    /// `None` never (it is noticed when the next request is read), `Some(0)` only what has
+    /// already arrived, `Some(ms)` waiting up to `ms` (data arriving ends the wait).
+    pub detect_ms: Option<u64>,
+    /// The answer to a request whose client has half-closed.
+    pub on_request: OnHalfClose,
+}
+
+/// Interim responses the engine writes on the product's behalf.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InterimPolicy {
+    /// Written before the body is read when the request carries `Expect: 100-continue` and
+    /// the handler's `before_body` returns `Read` without interim responses of its own
+    /// (the default). Empty: the engine writes none.
+    pub expect_continue: Vec<Interim>,
+    /// Only when the request's framing declares a body.
+    pub only_with_body: bool,
+    /// Only for requests of at least this version (`None`: any, unparsed versions included;
+    /// `Some`: requests without a parsed version get none).
+    pub min_version: Option<HttpVersion>,
+}
+
+/// One change to the head of a response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HeaderEdit {
+    /// Set the value of every field named `name` (ASCII case-insensitive), keeping each
+    /// line's name casing, separator and terminator; add `name: value` before the empty line
+    /// when there is none.
+    Set { name: RawBytes, value: RawBytes },
+    /// Remove every field named `name`.
+    Remove { name: RawBytes },
+    /// Add `name: value` before the empty line.
+    Add { name: RawBytes, value: RawBytes },
+}
+
+/// How the last exchange `max_requests` allows differs from the others.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LastRequestPolicy {
+    /// Edits applied to the final response head of that exchange (interim responses are
+    /// left alone). A `Message` payload is edited field by field; raw bytes are edited in
+    /// their head (status line to the first empty line).
+    pub edits: Vec<HeaderEdit>,
+    /// Replaces a `keep_alive` plan's end on that exchange. `None`: close (FIN), reported as
+    /// `max_requests`.
+    pub after: Option<After>,
+}
+
+/// When an `after: close` plan lingers (reads and discards before closing).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LingerOnClose {
+    /// Never: close at once.
+    #[default]
+    Never,
+    /// When client bytes remain unread: leftover input, or a body that was not read.
+    WhenUnread,
+    /// Always.
+    Always,
+}
+
+/// Lingering-close details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LingerPolicy {
+    /// Whether `after: close` lingers.
+    pub on_close: LingerOnClose,
+    /// Longest lingering after an `after: close` plan (`half_close` plans use their own
+    /// `linger_ms`).
+    pub close_linger_ms: u64,
+    /// Stop lingering when no byte arrives for this long (both `close` and `half_close`).
+    pub read_timeout_ms: Option<u64>,
+    /// Stop lingering once this many bytes were discarded (both `close` and `half_close`).
+    pub max_bytes: Option<u64>,
+    /// For `after: close`: send FIN before lingering (`true`) or only once lingering ends
+    /// (`false`). `half_close` always sends FIN first.
+    pub shutdown_first: bool,
+}
+
+impl Default for LingerPolicy {
+    fn default() -> Self {
+        Self {
+            on_close: LingerOnClose::Never,
+            close_linger_ms: 0,
+            read_timeout_ms: None,
+            max_bytes: None,
+            shutdown_first: true,
+        }
+    }
+}
+
 /// Connection-level behaviour of a product.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -243,6 +502,16 @@ pub struct ConnPolicy {
     /// Most exchanges per connection; the engine closes after the last one and tells the
     /// handler which one is last ([`crate::ExchangeInput::last_allowed`]).
     pub max_requests: Option<u64>,
+    /// The answer to each head size limit.
+    pub on_limit: LimitResponses,
+    /// Interim responses the engine writes itself.
+    pub interim: InterimPolicy,
+    /// How the last exchange `max_requests` allows is answered and ended.
+    pub last_request: LastRequestPolicy,
+    /// Client half-close detection before answering.
+    pub half_close: HalfClosePolicy,
+    /// Lingering-close details.
+    pub linger: LingerPolicy,
 }
 
 /// A policy the engine cannot run.
@@ -256,6 +525,10 @@ pub enum PolicyError {
     ZeroTimeout(&'static str),
     #[error("max_requests must be greater than zero")]
     ZeroMaxRequests,
+    #[error("timeouts.{0}.bytes_per_sec must be greater than zero")]
+    ZeroRate(&'static str),
+    #[error("parse.version.max_digits must be between 1 and 9")]
+    VersionDigits,
 }
 
 impl ConnPolicy {
@@ -284,6 +557,17 @@ impl ConnPolicy {
         }
         if self.max_requests == Some(0) {
             return Err(PolicyError::ZeroMaxRequests);
+        }
+        for (name, rate) in [
+            ("header_min_rate", self.timeouts.header_min_rate),
+            ("body_min_rate", self.timeouts.body_min_rate),
+        ] {
+            if rate.is_some_and(|r| r.bytes_per_sec == 0) {
+                return Err(PolicyError::ZeroRate(name));
+            }
+        }
+        if !(1..=9).contains(&self.parse.version.max_digits) {
+            return Err(PolicyError::VersionDigits);
         }
         Ok(())
     }

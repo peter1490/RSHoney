@@ -1,6 +1,7 @@
 //! The per-connection engine: one [`Session`] drives one client from the identification
 //! exchange to the end of the connection.
 
+mod activity;
 mod auth;
 mod channels;
 mod kexflow;
@@ -18,7 +19,10 @@ use tokio::time::{Duration, Instant};
 
 use crate::backend::{ExitStatus, Output};
 use crate::events::{AnomalyKind, EndReason, SshEvent};
-use crate::persona::{IdentificationTiming, KexInitTiming, Reaction, SshPersona};
+use crate::persona::{
+    ClientLinePolicy, DelayRange, DelayShape, IdentificationTiming, IdleDelay, KexInitTiming,
+    Reaction, SshPersona, wildcard_match,
+};
 use crate::transport::{DecodeError, Decoder, Encoder, Packet};
 use crate::wire::{Reader, Writer};
 use crate::{SshHandler, SshSummary};
@@ -87,6 +91,7 @@ pub(crate) struct AuthState {
     /// `(username, principal)` once authenticated.
     pub authenticated: Option<(String, String)>,
     pub last_user: Option<String>,
+    pub last_service: Option<String>,
 }
 
 /// Keep-alive bookkeeping.
@@ -113,6 +118,20 @@ pub(crate) struct Session {
     pub(crate) server_id: Vec<u8>,
     pub(crate) client_id: Vec<u8>,
     current_seq: u32,
+    /// Message number of the packet being handled.
+    current_msg: u8,
+    /// Channel number named by the packet being handled.
+    pub(crate) current_channel: Option<u32>,
+    /// Host-key algorithms of the client's first KEXINIT.
+    pub(crate) client_host_key_algorithms: Vec<String>,
+    /// Client software version (identification text after `SSH-x.y-`).
+    pub(crate) client_software: String,
+    /// Extension names from the client's EXT_INFO.
+    pub(crate) client_extensions: Vec<String>,
+    /// `(address, port)` of remote forwards granted on this connection.
+    pub(crate) forwards: Vec<(String, u32)>,
+    /// Remote forwards granted with a supply of connections from the caller.
+    pub(crate) listeners: Vec<channels::RemoteListener>,
     // Key exchange.
     pub(crate) kex: KexState,
     pub(crate) our_kexinit: Option<Vec<u8>>,
@@ -143,6 +162,11 @@ pub(crate) struct Session {
     // Timers.
     started: Instant,
     last_rx: Instant,
+    /// Persona-wide clock of the last connection start or first KEXINIT (only when the
+    /// persona has idle-dependent delays).
+    activity: Option<Arc<activity::Activity>>,
+    /// Idle time of the server before the connection arrived (`None`: never active).
+    idle_at_start: Option<Duration>,
     grace_disarmed: bool,
     keepalive: KeepAliveState,
     pub(crate) summary: SshSummary,
@@ -157,6 +181,10 @@ impl Session {
         env: Arc<dyn Env>,
     ) -> Self {
         let now = Instant::now();
+        let id = &persona.identification;
+        let activity = (id.delay_after_idle.is_some() || id.kexinit_delay_after_idle.is_some())
+            .then(|| activity::Activity::for_persona(&persona));
+        let idle_at_start = activity.as_ref().and_then(|a| a.touch(now));
         let (out_tx, out_rx) = mpsc::channel(64);
         let dec = Decoder::new(persona.packet.max_incoming_packet_length);
         let enc = Encoder::new(
@@ -177,6 +205,13 @@ impl Session {
             server_id: Vec::new(),
             client_id: Vec::new(),
             current_seq: 0,
+            current_msg: 0,
+            current_channel: None,
+            client_host_key_algorithms: Vec::new(),
+            client_software: String::new(),
+            client_extensions: Vec::new(),
+            forwards: Vec::new(),
+            listeners: Vec::new(),
             kex: KexState::Idle,
             our_kexinit: None,
             session_id: None,
@@ -202,6 +237,8 @@ impl Session {
             notify: Arc::new(Notify::new()),
             started: now,
             last_rx: now,
+            activity,
+            idle_at_start,
             grace_disarmed: false,
             keepalive: KeepAliveState::default(),
             summary: SshSummary::default(),
@@ -315,15 +352,90 @@ impl Session {
         self.out.extend_from_slice(&bytes);
     }
 
-    /// Expands placeholders in a persona text.
+    /// Expands placeholders in a persona text, in one pass (values are never re-expanded).
     pub(crate) fn render(&self, text: &str, detail: &str) -> String {
-        let user = self.auth.last_user.clone().unwrap_or_default();
-        text.replace("{user}", &user)
-            .replace("{peer_ip}", &self.conn.peer.ip().to_string())
-            .replace("{peer_port}", &self.conn.peer.port().to_string())
-            .replace("{local_ip}", &self.conn.local.ip().to_string())
-            .replace("{local_port}", &self.conn.local.port().to_string())
-            .replace("{detail}", detail)
+        let lossy = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let value = |name: &str| -> Option<String> {
+            Some(match name {
+                "user" => self.auth.last_user.clone().unwrap_or_default(),
+                "service" => self.auth.last_service.clone().unwrap_or_default(),
+                "old_user" => self.auth.first.as_ref().map(|(u, _)| lossy(u))?,
+                "old_service" => self.auth.first.as_ref().map(|(_, s)| lossy(s))?,
+                "peer_ip" => self.conn.peer.ip().to_string(),
+                "peer_port" => self.conn.peer.port().to_string(),
+                "local_ip" => self.conn.local.ip().to_string(),
+                "local_port" => self.conn.local.port().to_string(),
+                "detail" => detail.to_owned(),
+                "msg_type" => self.current_msg.to_string(),
+                "seqnr" => self.current_seq.to_string(),
+                "channel_id" => self.current_channel.map(|c| c.to_string())?,
+                _ => return None,
+            })
+        };
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(open) = rest.find('{') {
+            let (head, tail) = rest.split_at(open);
+            out.push_str(head);
+            let name_end = tail.find('}');
+            match name_end.and_then(|e| tail.get(1..e).map(|n| (e, n))) {
+                Some((e, name)) if value(name).is_some() => {
+                    out.push_str(&value(name).unwrap_or_default());
+                    rest = tail.get(e.saturating_add(1)..).unwrap_or("");
+                }
+                _ => {
+                    out.push('{');
+                    rest = tail.get(1..).unwrap_or("");
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// A delay drawn from `range` (microsecond resolution).
+    /// `usual`, or the idle delay when the server had been idle for `idle` (`None`: never
+    /// active) — certainly from `to_ms`, with a linearly rising probability from `from_ms`.
+    fn after_idle(
+        &self,
+        usual: DelayRange,
+        idle_delay: Option<IdleDelay>,
+        idle: Option<Duration>,
+    ) -> DelayRange {
+        let Some(d) = idle_delay else {
+            return usual;
+        };
+        let Some(idle) = idle else {
+            return d.delay;
+        };
+        let idle_us = u64::try_from(idle.as_micros()).unwrap_or(u64::MAX);
+        let from = d.from_ms.saturating_mul(1000);
+        let to = d.to_ms.saturating_mul(1000);
+        if idle_us < from {
+            return usual;
+        }
+        if idle_us >= to {
+            return d.delay;
+        }
+        // from <= idle < to: idle wins with probability (idle - from) / (to - from).
+        let draw = crate::rng::uniform(self.env.as_ref(), from, to.saturating_sub(1));
+        if draw < idle_us { d.delay } else { usual }
+    }
+
+    pub(crate) fn pick_duration(&self, range: DelayRange) -> Duration {
+        let lo = range.min_ms.saturating_mul(1000);
+        let hi = range.max_ms.saturating_mul(1000).max(lo);
+        let env = self.env.as_ref();
+        let us = match range.shape {
+            DelayShape::Uniform => crate::rng::uniform(env, lo, hi),
+            DelayShape::MeanOfThree => {
+                let a = u128::from(crate::rng::uniform(env, lo, hi));
+                let b = u128::from(crate::rng::uniform(env, lo, hi));
+                let c = u128::from(crate::rng::uniform(env, lo, hi));
+                u64::try_from((a + b + c) / 3).unwrap_or(hi)
+            }
+        };
+        Duration::from_micros(us)
     }
 
     /// Records an anomaly and applies the persona's reaction.
@@ -403,6 +515,9 @@ impl Session {
         let timing = self.persona.identification.timing;
         let kexinit_timing = self.persona.identification.kexinit_timing;
         if timing == IdentificationTiming::Immediately {
+            let id = &self.persona.identification;
+            let range = self.after_idle(id.delay, id.delay_after_idle, self.idle_at_start);
+            pause(self.pick_duration(range)).await;
             self.queue_identification();
             if kexinit_timing == KexInitTiming::WithIdentification {
                 self.send_kexinit()?;
@@ -416,8 +531,26 @@ impl Session {
             .identification_ms
             .or(self.persona.timeouts.login_grace_ms)
             .and_then(|ms| after(self.started, ms));
+        let policy = self.persona.identification.client_line.clone();
         let mut pre_lines: Vec<Vec<u8>> = Vec::new();
         loop {
+            if let Some((too_long, detail)) = line_problem(&self.inbuf, &policy) {
+                let (kind, pick): (
+                    AnomalyKind,
+                    fn(&crate::persona::ViolationPolicy) -> &Reaction,
+                ) = if too_long {
+                    (AnomalyKind::IdentificationTooLong, |v| {
+                        &v.identification_too_long
+                    })
+                } else {
+                    (AnomalyKind::BadIdentification, |v| &v.bad_identification)
+                };
+                return self.violation(kind, pick, detail).await.and(Err(Stop(
+                    EndReason::ServerClosed {
+                        reason: "bad identification".into(),
+                    },
+                )));
+            }
             let newline = self.inbuf.iter().take(limit).position(|b| *b == b'\n');
             let Some(pos) = newline else {
                 if self.inbuf.len() >= limit {
@@ -459,22 +592,49 @@ impl Session {
                     })));
             }
             let lossy = String::from_utf8_lossy(&text).into_owned();
-            let (proto, software, comments) = split_identification(&lossy);
+            let (mut proto, software, comments) = split_identification(&lossy);
+            self.client_software = lossy
+                .strip_prefix("SSH-")
+                .and_then(|r| r.split_once('-'))
+                .map(|(_, s)| s.to_owned())
+                .unwrap_or_default();
             self.emit(SshEvent::ClientIdentification {
                 raw: text.clone(),
                 text: lossy.clone(),
                 proto_version: proto.clone(),
-                software_version: software,
+                software_version: software.clone(),
                 comments,
                 pre_lines,
                 crlf,
             });
             self.summary.client_identification = Some(lossy.clone());
+            let parsed = if policy.numeric_version {
+                parse_numeric_identification(&text).map(|(major, minor)| format!("{major}.{minor}"))
+            } else {
+                Some(proto.clone())
+            };
+            let malformed = parsed.is_none() || (policy.require_software && software.is_empty());
+            if malformed {
+                return self
+                    .violation(
+                        AnomalyKind::BadIdentification,
+                        |v| &v.bad_identification,
+                        lossy,
+                    )
+                    .await
+                    .and(Err(Stop(EndReason::ServerClosed {
+                        reason: "bad identification".into(),
+                    })));
+            }
+            if let Some(p) = parsed {
+                proto = p;
+            }
             if !self
                 .persona
                 .identification
                 .accepted_client_versions
-                .contains(&proto)
+                .iter()
+                .any(|v| wildcard_match(v, &proto))
             {
                 return self
                     .violation(
@@ -497,6 +657,14 @@ impl Session {
             }
         }
         if kexinit_timing == KexInitTiming::AfterClientIdentification {
+            let idle = self.activity.as_ref().and_then(|a| a.touch(Instant::now()));
+            let id = &self.persona.identification;
+            let range = self.after_idle(id.kexinit_delay, id.kexinit_delay_after_idle, idle);
+            let wait = self.pick_duration(range);
+            if !wait.is_zero() {
+                self.flush().await?;
+                pause(wait).await;
+            }
             self.send_kexinit()?;
         }
         self.flush().await
@@ -590,6 +758,7 @@ impl Session {
                 Output(Option<Output>),
                 Consumed,
                 Backend(Option<(u32, Option<ExitStatus>)>),
+                Forwarded(usize, Option<crate::forward::ForwardedConnection>),
                 Timer,
             }
             let sleep = async {
@@ -603,6 +772,8 @@ impl Session {
                 o = self.out_rx.recv(), if can_output => Ev::Output(o),
                 _ = self.notify.notified() => Ev::Consumed,
                 b = self.backends.next(), if !self.backends.is_empty() => Ev::Backend(b),
+                (i, c) = channels::next_forwarded(&mut self.listeners),
+                    if !self.listeners.is_empty() && can_output => Ev::Forwarded(i, c),
                 _ = sleep => Ev::Timer,
             };
             match ev {
@@ -618,6 +789,12 @@ impl Session {
                 Ev::Consumed => self.send_window_adjusts()?,
                 Ev::Backend(Some((channel, status))) => self.backend_finished(channel, status)?,
                 Ev::Backend(None) => {}
+                Ev::Forwarded(i, Some(c)) => self.open_forwarded(i, c)?,
+                Ev::Forwarded(i, None) => {
+                    if i < self.listeners.len() {
+                        self.listeners.remove(i);
+                    }
+                }
                 Ev::Timer => self.on_timer().await?,
             }
         }
@@ -657,6 +834,14 @@ impl Session {
                             "decompression".into(),
                         ),
                     };
+                    let read_on = match kind {
+                        AnomalyKind::MacError => self.persona.violations.read_on_mac_error,
+                        AnomalyKind::BadPacketLength => self.persona.violations.read_on_bad_length,
+                        _ => None,
+                    };
+                    if let Some(ro) = read_on {
+                        self.read_on(ro).await;
+                    }
                     self.violation(kind, pick, detail).await?;
                     // The stream cannot be resynchronised after a framing error.
                     return Err(Stop(EndReason::ServerClosed {
@@ -664,6 +849,33 @@ impl Session {
                     }));
                 }
             }
+        }
+    }
+
+    /// Reads and discards client bytes until `ro.bytes` have arrived since the start of the
+    /// offending packet (what is buffered counts), the client closes, or `ro.max_ms` passes.
+    async fn read_on(&mut self, ro: crate::persona::ReadOn) {
+        let mut seen = u64::try_from(self.inbuf.len()).unwrap_or(u64::MAX);
+        self.inbuf.clear();
+        let deadline = after(Instant::now(), ro.max_ms);
+        while seen < ro.bytes {
+            self.inbuf.reserve(16_384);
+            let read = self.io.read_buf(&mut self.inbuf);
+            let n = match deadline {
+                Some(d) => match tokio::time::timeout_at(d, read).await {
+                    Ok(Ok(n)) => n,
+                    _ => break,
+                },
+                None => match read.await {
+                    Ok(n) => n,
+                    Err(_) => break,
+                },
+            };
+            if n == 0 {
+                break;
+            }
+            seen = seen.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+            self.inbuf.clear();
         }
     }
 
@@ -679,11 +891,38 @@ impl Session {
                 )
                 .await;
         };
+        self.current_msg = m;
+        if m != msg::DISCONNECT
+            && let KexState::Negotiated(ctx) = &mut self.kex
+            && ctx.take_ignore_next()
+        {
+            // The client's wrong guess (RFC 4253 §7), whatever its message number.
+            return Ok(());
+        }
         let is_kex_msg = m == msg::KEXINIT || m == msg::NEWKEYS || (30..=49).contains(&m);
         if !self.seen_first_kexinit && m != msg::KEXINIT {
             self.packets_before_kexinit = self.packets_before_kexinit.saturating_add(1);
         }
-        if self.strict && !self.first_kex_done && !is_kex_msg && m != msg::DISCONNECT {
+        let strict_initial = self.strict && !self.first_kex_done;
+        if let Some(ping) = self.persona.transport.ping.clone()
+            && (m == ping.request || m == ping.reply)
+            && !strict_initial
+        {
+            return self.on_ping(&ping, &payload).await;
+        }
+        if !self.first_kex_done
+            && !(1..=49).contains(&m)
+            && let Some(reaction) = self.persona.violations.non_transport_before_kex.clone()
+        {
+            return self
+                .react(
+                    AnomalyKind::UnexpectedMessage,
+                    reaction,
+                    format!("message {m} before key exchange"),
+                )
+                .await;
+        }
+        if strict_initial && !is_kex_msg && m != msg::DISCONNECT {
             return self
                 .violation(
                     AnomalyKind::StrictKex,
@@ -769,7 +1008,7 @@ impl Session {
         }
     }
 
-    fn on_client_ext_info(&self, payload: &[u8]) {
+    fn on_client_ext_info(&mut self, payload: &[u8]) {
         let mut r = Reader::new(payload);
         let _ = r.u8();
         let count = r.u32().unwrap_or(0);
@@ -780,7 +1019,34 @@ impl Session {
             };
             extensions.push((n, v));
         }
+        self.client_extensions = extensions.iter().map(|(n, _)| n.clone()).collect();
         self.emit(SshEvent::ClientExtInfo { extensions });
+    }
+
+    /// `ping@openssh.com`: PONG echoes the PING's string when the persona allows it now.
+    async fn on_ping(&mut self, ping: &crate::persona::PingPolicy, payload: &[u8]) -> Flow {
+        if payload.first() != Some(&ping.request) {
+            return Ok(()); // A PONG from the client.
+        }
+        let mut r = Reader::new(payload);
+        let _ = r.u8();
+        let Ok(data) = r.string() else {
+            return self
+                .violation(
+                    AnomalyKind::MalformedMessage,
+                    |v| &v.malformed_message,
+                    "PING",
+                )
+                .await;
+        };
+        let in_kex = !matches!(self.kex, KexState::Idle) || self.out_kex_active;
+        let authenticated = self.auth.authenticated.is_some();
+        if (authenticated || ping.before_auth) && (!in_kex || ping.during_kex) {
+            let mut w = Writer::message(ping.reply);
+            w.string(data);
+            self.send(w.into_vec())?;
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------------------
@@ -886,6 +1152,104 @@ fn after(base: Instant, ms: u64) -> Option<Instant> {
     base.checked_add(Duration::from_millis(ms))
 }
 
+/// How long before a deadline [`pause`] stops trusting the timer and finishes by yielding.
+const TIMER_LEAD: Duration = Duration::from_millis(2);
+
+/// Sleeps for `d` (a free function so that no borrow of the session spans the await).
+///
+/// The tokio timer rounds deadlines up to the next millisecond and the driver wakes late, so
+/// a plain sleep of a few milliseconds lands 1–3 ms after the deadline: enough to separate the
+/// engine from the product it imitates. The timer is used up to [`TIMER_LEAD`] before the
+/// deadline; the rest is spent yielding to other tasks until the real clock reaches it (at most
+/// `TIMER_LEAD` of busy time per call). Under paused test time the final sleep advances the
+/// virtual clock to the exact deadline.
+pub(crate) async fn pause(d: Duration) {
+    if d.is_zero() {
+        return;
+    }
+    let Some(deadline) = Instant::now().checked_add(d) else {
+        tokio::time::sleep(d).await;
+        return;
+    };
+    if let Some(early) = deadline.checked_sub(TIMER_LEAD).filter(|_| d > TIMER_LEAD) {
+        tokio::time::sleep_until(early).await;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let now = std::time::Instant::now();
+    let until = now.checked_add(remaining).unwrap_or(now);
+    while std::time::Instant::now() < until {
+        tokio::task::yield_now().await;
+    }
+    if Instant::now() < deadline {
+        tokio::time::sleep_until(deadline).await;
+    }
+}
+
+/// Checks what has arrived of the current client line against `policy`, byte by byte as a
+/// reader that consumes one byte at a time would: `Some((too_long, detail))` at the first
+/// problem.
+fn line_problem(buf: &[u8], policy: &ClientLinePolicy) -> Option<(bool, String)> {
+    let mut content = 0usize;
+    let mut bytes = buf.iter().enumerate().peekable();
+    while let Some((i, &b)) = bytes.next() {
+        match b {
+            b'\n' => return None,
+            b'\r' => match bytes.peek() {
+                Some((_, b'\n')) | None => {}
+                Some(_) if policy.reject_bare_cr => {
+                    return Some((false, format!("CR not followed by LF at byte {i}")));
+                }
+                Some(_) => content = content.saturating_add(1),
+            },
+            0 if policy.reject_nul => return Some((false, format!("NUL at byte {i}"))),
+            _ => content = content.saturating_add(1),
+        }
+        if policy.max_content_length.is_some_and(|max| content > max) {
+            return Some((true, format!("line longer than {content} bytes")));
+        }
+    }
+    None
+}
+
+/// `sscanf(line, "SSH-%d.%d-%[^\n]")`: protocol major and minor when the line parses.
+fn parse_numeric_identification(line: &[u8]) -> Option<(i64, i64)> {
+    fn int(b: &[u8], i: &mut usize) -> Option<i64> {
+        while b
+            .get(*i)
+            .is_some_and(|c| matches!(c, b' ' | b'\t' | 0x0b | 0x0c | b'\r'))
+        {
+            *i = i.saturating_add(1);
+        }
+        let negative = match b.get(*i) {
+            Some(b'-') => {
+                *i = i.saturating_add(1);
+                true
+            }
+            Some(b'+') => {
+                *i = i.saturating_add(1);
+                false
+            }
+            _ => false,
+        };
+        let start = *i;
+        let mut v: i64 = 0;
+        while let Some(d) = b.get(*i).filter(|c| c.is_ascii_digit()) {
+            v = v.saturating_mul(10).saturating_add(i64::from(d - b'0'));
+            *i = i.saturating_add(1);
+        }
+        (*i > start).then_some(if negative { v.saturating_neg() } else { v })
+    }
+    let rest = line.strip_prefix(b"SSH-")?;
+    let mut i = 0usize;
+    let major = int(rest, &mut i)?;
+    (rest.get(i) == Some(&b'.')).then_some(())?;
+    i = i.saturating_add(1);
+    let minor = int(rest, &mut i)?;
+    (rest.get(i) == Some(&b'-')).then_some(())?;
+    let software = rest.get(i.saturating_add(1)..)?;
+    (!software.is_empty() && software.first() != Some(&b'\n')).then_some((major, minor))
+}
+
 /// Splits `SSH-proto-software comments`.
 fn split_identification(line: &str) -> (String, String, Option<String>) {
     let rest = line.strip_prefix("SSH-").unwrap_or(line);
@@ -917,6 +1281,45 @@ mod tests {
         assert_eq!(
             split_identification("SSH-"),
             (String::new(), String::new(), None)
+        );
+    }
+
+    #[test]
+    fn numeric_identification() {
+        let p = |s: &str| parse_numeric_identification(s.as_bytes());
+        assert_eq!(p("SSH-2.0-OpenSSH_10.0"), Some((2, 0)));
+        assert_eq!(p("SSH-1.99-x y"), Some((1, 99)));
+        assert_eq!(p("SSH- +2.5-x"), Some((2, 5)));
+        assert_eq!(p("SSH-02.0-x"), Some((2, 0)));
+        assert_eq!(p("SSH-2.0-"), None);
+        assert_eq!(p("SSH-2.0"), None);
+        assert_eq!(p("SSH-2-x"), None);
+        assert_eq!(p("SSH-a.b-x"), None);
+        assert_eq!(p("SSH-"), None);
+        assert_eq!(p("SSH-99999999999999999999999.0-x"), Some((i64::MAX, 0)));
+    }
+
+    #[test]
+    fn line_problems() {
+        let strict = ClientLinePolicy {
+            reject_nul: true,
+            reject_bare_cr: true,
+            numeric_version: true,
+            require_software: true,
+            max_content_length: Some(8),
+        };
+        assert_eq!(line_problem(b"SSH-2.0\r\n", &strict), None);
+        assert_eq!(line_problem(b"SSH-2.0\r", &strict), None);
+        assert!(matches!(line_problem(b"SSH\0", &strict), Some((false, _))));
+        assert!(matches!(line_problem(b"SSH\rX", &strict), Some((false, _))));
+        assert!(matches!(
+            line_problem(b"123456789", &strict),
+            Some((true, _))
+        ));
+        assert_eq!(line_problem(b"12345678\r\n", &strict), None);
+        assert_eq!(
+            line_problem(b"SSH\0\rX", &ClientLinePolicy::default()),
+            None
         );
     }
 }

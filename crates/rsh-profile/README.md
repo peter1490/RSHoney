@@ -23,7 +23,8 @@ bundle.surfaces(); bundle.connection_policy(); bundle.packs(); bundle.warnings()
 let deps = RuntimeDeps::new(env, store)            // Arc<dyn Env>, Arc<dyn StateStore>
     .with_auth(auth)                               // Arc<dyn rsh_base::AuthPolicy> (default RejectAll)
     .with_honeytokens(tokens)                      // Arc<dyn HoneytokenSource>
-    .with_handlers(host);                          // Arc<dyn HandlerHost>
+    .with_handlers(host)                           // Arc<dyn HandlerHost>
+    .with_token_exchange(factory);                 // Arc<dyn rsh_base::TokenExchangeFactory> (NTLM, Negotiate)
 let rt = Runtime::new(bundle, DecoyConfig { decoy_id, facts, enabled_packs, state_ttls }, deps)?;
 
 // Answer.
@@ -35,6 +36,22 @@ match outcome {
 // A head whose body is not read yet (engine `before_body` hook): `Some` when the selected
 // route has `before_body` (FORMAT.md §7.7); then the body is drained or ignored.
 let early: Option<EarlyAnswer> = rt.respond_before_body(&head_view, &ctx).await;  // { plan, body: BodyFate }
+// Same, with the head's credentials (Basic, token exchanges, Digest) seen by selection:
+match rt.check_head(&head_view, &ctx).await {
+    HeadOutcome::Answer(early) => { /* send early.plan, then early.body */ }
+    HeadOutcome::Continue(head) => {
+        head.interim();                            // &[InterimResponse]: write now (100 Continue)
+        /* read the body */ rt.respond_after_head(&full_view, &ctx, head).await;
+    }
+}
+plan.interim;                                      // Vec<InterimResponse> before plan.message (§7.8)
+plan.delay_after_interim();                        // pause left after the interim pauses
+// Verdicts the engine reached itself (its own NTLM / Negotiate exchange), FORMAT.md §7.5:
+let extras = RequestExtras::new().with_verdict("ntlm", AuthVerdict::Decided { credential, decision });
+rt.respond_with_extras(&view, &ctx, &extras).await;     // also check_head_with_extras,
+                                                        // respond_after_head_with_extras, respond_before_body_with_extras
+rt.end_session(&conn.session_id);                  // connection closed: drop its token exchanges
+let view = HttpRequestView::from_h2(&fields, body, body_len);  // HTTP/2 pseudo-headers mapped
 rt.render_text("ssh_banner", &TextRequest { conn, actor, inputs }).await?;   // banners
 rt.seeded_files("pack-id", Some(&conn), Some(actor)).await?;                 // VFS content
 
@@ -100,23 +117,47 @@ lossless JSON round trip). After editing the fixture, regenerate its manifest wi
 
 ## Known gaps
 
-- **State races**: `StateStore` offers `get`/`put`/`put_if_absent`/`increment` but no
-  compare-and-swap; two concurrent requests of the same actor can lose a flow update (last
-  writer wins). Counters and stable values are atomic.
-- **Handlers** receive flows read-only: a handler answer cannot emit flow events or
-  honeytokens. Handler responses carry no latency class (the route's class applies).
-- **HTTP authentication schemes** beyond extracted fields (NTLM/Negotiate over HTTP via
-  `rsh_base::TokenExchangeFactory`, Digest) are not implemented; they need a multi-leg
-  extractor.
-- **Content codings**: templated bodies are not compressed; a gzip answer must be a blob.
-- **HTTP/2**: the request view is HTTP/1-shaped; an h2 engine has to map pseudo-headers.
-- **Timing**: one target delay per answer; no per-chunk pacing or first-byte/last-byte split.
 - **Exact keys** include the raw target; virtual hosts are expressed with `when` conditions.
-  `exact_rendered` keys render their target from persona facts once per decoy (absolute-form
-  and authority-form targets naming the decoy's own host).
-- **Answers before the body** (`before_body`) are selected on the head alone: `body`
-  conditions see an empty body and `auth` conditions see no credential. A product whose early
-  answer depends on the body or on credentials cannot be expressed. The farm's HTTP/1 adapter
-  does not call `respond_before_body` yet: there, a `before_body` route answers after the body.
-- Seeded content and texts are rendered on every call (no cache).
+  `exact_rendered` targets read persona facts and the connection's local address only.
+- **Answers before the body**: `respond_before_body` selects on the head with no credential;
+  `check_head` / `respond_after_head` also see the credentials of the head. A product whose
+  early answer depends on the body cannot be expressed. The farm and the lab call
+  `respond_before_body` only.
+- **Digest**: nonces are stateless; `nonce_count` tracking is opt-in, in memory per `Runtime`
+  (not shared between nodes, lost on restart), bounded by `max_nonces` with oldest-first
+  eviction (an evicted nonce is accepted again from any count). Without it a captured response
+  replays within `lifetime_secs`. A count is used when presented, whether or not the password
+  verifies (assumed; real servers differ). `auth-int` needs the whole body in the request
+  view; `userhash` is refused. `auth: { failure: stale }` tells a stale nonce apart; the
+  `stale=true` challenge is still written by the profile.
+- **External verdicts** (`RequestExtras`): the farm still uses its improvised path
+  (`ProfileAuth` wrapping the policy, `services/http/verdict.rs`); moving it to
+  `respond_with_extras` / `check_head_with_extras` and `scheme: { external: {} }` extractors is
+  the farm's change. A verdict is trusted as given (its credential fields are the engine's).
+- **Interim responses** (`interim/*.yaml`): the farm (`services/http/plan.rs`) and the lab
+  (`replica.rs`) do not map `ResponsePlan::interim` / `HeadCheck::interim()` to the engine's
+  interim writes yet (the lab's `wire_bytes()` includes them, without their pauses). Both call
+  `respond_before_body`, which cannot carry `before: body` entries: those come in the final
+  plan until they call `check_head`. Interim responses are HTTP/1 only (no h2 mapping).
+- **Token exchanges** in progress live in the `Runtime` (per process): a connection served by
+  two nodes starts over. Callers should call `Runtime::end_session` when a connection closes.
+- **Handler effects** reach the runtime only through `HandlerHost::call_with_effects`; the
+  farm's adapter implements `call` only (no events, honeytokens, latency class or mutations
+  yet) and keeps its own handler state. After a flow conflict the handler is not called again:
+  its answer reflects the flows of the first attempt.
+- **Timing**: `Annotations::timing` reports the per-chunk and last-byte split; pacing the
+  chunks on the wire is the engine's job.
+- **Compare-and-swap**: the trait's default body is not atomic; `MemoryStateStore` overrides
+  it, a shared store (the farm's `KvStateStore`) must too for flow updates to be race-free.
+- **Request counts** cost one store increment per counted scope and request, and exist only
+  while some condition or `request_count(…)` template reads them. Keep-Alive countdowns from
+  `request_count(…)` are as exact as the session scope is: one connection per session for
+  HTTP/1 is the engine's convention.
+- **Random forms** `one_of`, `chars_range`, `bytes` draw from `Env` with a modulo reduction
+  (a bias below 2⁻⁵² for the ranges allowed), as the older forms do.
+- **Layer wraps** rewrite headers of HTTP answers only (not raw answers, status or body).
+- **HTTP/2**: `HttpRequestView::from_h2` maps a decoded field list; there is no h2 engine
+  here and no condition on h2 frames or settings.
+- The render cache covers texts and seeded content of a `Runtime`; `TextTemplates` renders on
+  every call.
 - Signature algorithms are delegated to the caller's `SignatureVerifier`.

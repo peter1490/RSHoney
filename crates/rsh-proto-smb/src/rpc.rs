@@ -5,8 +5,10 @@ use std::collections::VecDeque;
 
 use uuid::Uuid;
 
-use crate::persona::{PipePersona, PipeService, RpcInterface, SmbPersona};
+use crate::persona::{PipePersona, PipeService, RpcCall, RpcInterface, SharePersona, SmbPersona};
 use crate::wire::{Put, Reader, from_utf16le_z, le_u16, utf16_len, utf16le_z};
+
+mod directory;
 
 /// NDR transfer syntax 8a885d04-1ceb-11c9-9fe8-08002b104860 v2.
 const NDR32: [u8; 16] = [
@@ -55,7 +57,47 @@ pub(crate) struct RpcCaller<'a> {
     pub(crate) persona: &'a SmbPersona,
     /// Allocates an association group id.
     pub(crate) assoc_group: &'a mut dyn FnMut() -> u32,
+    /// Fills a buffer with random bytes (fresh context handles).
+    pub(crate) random: &'a mut dyn FnMut(&mut [u8]),
+    /// The caller's home share, listed by `NetrShareEnum`.
+    pub(crate) home: Option<SharePersona>,
+    /// Trees connected on the caller's connection, per share name (`current_uses`).
+    pub(crate) share_uses: Vec<(String, u32)>,
+    /// Kind of the session the pipe was opened on.
+    pub(crate) kind: crate::events::SessionKind,
 }
+
+impl RpcCaller<'_> {
+    fn uses_of(&self, share: &str) -> u32 {
+        self.share_uses
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(share))
+            .map(|(_, c)| *c)
+            .sum()
+    }
+
+    fn uses_total(&self) -> u32 {
+        self.share_uses.iter().map(|(_, c)| *c).sum()
+    }
+
+    /// An NDR writer for a response to a request that carried `request_ptrs` non-NULL
+    /// pointers.
+    fn ndr_out(&self, request_ptrs: u32) -> NdrOut {
+        let rp = &self.persona.rpc;
+        let base = if rp.referents_follow_request {
+            rp.referent_base
+                .wrapping_add(rp.referent_step.wrapping_mul(request_ptrs))
+        } else {
+            rp.referent_base
+        };
+        NdrOut::new(base, rp.referent_step)
+    }
+}
+
+/// Most context handles a transcript pipe remembers; the oldest are forgotten first.
+const MAX_HANDLES: usize = 1024;
+/// Size of an RPC context handle.
+const HANDLE_LEN: usize = 20;
 
 #[derive(Clone, Debug)]
 struct Context {
@@ -83,6 +125,10 @@ pub(crate) struct RpcPipe {
     /// Pipe messages waiting to be read, front first.
     output: VecDeque<Vec<u8>>,
     output_bytes: usize,
+    /// Transcript pipes: handles handed out, with the recorded handle each stands for.
+    handles: VecDeque<([u8; HANDLE_LEN], [u8; HANDLE_LEN])>,
+    /// `lsarpc` and `samr` pipes: handles handed out, with what each stands for.
+    dir_handles: VecDeque<([u8; HANDLE_LEN], directory::DirHandle)>,
 }
 
 fn iface_string(uuid: &Uuid, major: u16, minor: u16) -> String {
@@ -123,6 +169,8 @@ impl RpcPipe {
             pending: None,
             output: VecDeque::new(),
             output_bytes: 0,
+            handles: VecDeque::new(),
+            dir_handles: VecDeque::new(),
         }
     }
 
@@ -140,6 +188,11 @@ impl RpcPipe {
             self.output_bytes = self.output_bytes.saturating_sub(head.len());
             Some((head, true))
         }
+    }
+
+    /// Bytes waiting to be read, over every message.
+    pub(crate) fn pending_bytes(&self) -> usize {
+        self.output_bytes
     }
 
     fn push_out(&mut self, pdu: Vec<u8>, limit: usize) {
@@ -428,6 +481,16 @@ impl RpcPipe {
                 status: rp.fault_unimplemented,
                 operation: None,
             },
+            PipeService::Lsarpc => self.directory(false, p.opnum, &p.stub, caller),
+            PipeService::Samr => self.directory(true, p.opnum, &p.stub, caller),
+            PipeService::Transcript => {
+                let index = pipe
+                    .interfaces
+                    .iter()
+                    .position(|i| *i == ctx.iface)
+                    .unwrap_or(0);
+                self.transcript(pipe, index, p.opnum, &p.stub, caller)
+            }
         };
         match outcome {
             Outcome::Reply {
@@ -458,6 +521,121 @@ impl RpcPipe {
                 let f = fault(call_id, p.ctx_id, status, rp.fault_flags);
                 self.push_out(f, limit);
             }
+        }
+    }
+}
+
+impl RpcPipe {
+    /// The recorded handle a request handle stands for (itself when it was not handed out).
+    fn recorded_handle(&self, h: &[u8]) -> Vec<u8> {
+        self.handles
+            .iter()
+            .find(|(fresh, _)| fresh[..] == *h)
+            .map_or_else(|| h.to_vec(), |(_, rec)| rec.to_vec())
+    }
+
+    /// The request with every handle at `offsets` replaced by the recorded one it stands for.
+    fn translated(&self, stub: &[u8], offsets: &[usize]) -> Option<Vec<u8>> {
+        let mut out = stub.to_vec();
+        for &o in offsets {
+            let end = o.checked_add(HANDLE_LEN)?;
+            let rec = self.recorded_handle(stub.get(o..end)?);
+            out.get_mut(o..end)?.copy_from_slice(&rec);
+        }
+        Some(out)
+    }
+
+    /// Answers a call from the pipe's recorded transcript.
+    fn transcript(
+        &mut self,
+        pipe: &PipePersona,
+        interface: usize,
+        opnum: u16,
+        stub: &[u8],
+        caller: &mut RpcCaller<'_>,
+    ) -> Outcome {
+        let rp = &caller.persona.rpc;
+        let calls: &[RpcCall] = match &pipe.transcript_of {
+            Some(name) => caller
+                .persona
+                .pipe(name)
+                .map_or(&[][..], |(_, p)| &p.transcript[..]),
+            None => &pipe.transcript,
+        };
+        let same_op: Vec<&RpcCall> = calls
+            .iter()
+            .filter(|c| c.opnum == opnum && c.interface == interface)
+            .collect();
+        if same_op.is_empty() {
+            return Outcome::Fault {
+                status: rp.fault_op_range,
+                operation: None,
+            };
+        }
+        let exact = same_op.iter().find(|c| {
+            self.translated(stub, &c.request_handles)
+                .is_some_and(|t| t == c.request.0)
+        });
+        let by_handle = || {
+            same_op.iter().find(|c| {
+                !c.request_handles.is_empty()
+                    && c.request_handles.iter().all(|&o| {
+                        let (Some(got), Some(rec)) = (
+                            stub.get(o..o.saturating_add(HANDLE_LEN)),
+                            c.request.0.get(o..o.saturating_add(HANDLE_LEN)),
+                        ) else {
+                            return false;
+                        };
+                        self.recorded_handle(got) == rec
+                    })
+            })
+        };
+        let chosen = exact
+            .or_else(by_handle)
+            .or_else(|| same_op.iter().find(|c| c.default));
+        let Some(call) = chosen.copied() else {
+            return Outcome::Fault {
+                status: rp.fault_unimplemented,
+                operation: None,
+            };
+        };
+        if let Some(status) = call.fault {
+            return Outcome::Fault {
+                status,
+                operation: Some("recorded"),
+            };
+        }
+        let mut out = call.response.0.clone();
+        for &o in &call.response_handles {
+            let Some(rec) = out.get(o..o.saturating_add(HANDLE_LEN)) else {
+                continue;
+            };
+            let mut recorded = [0u8; HANDLE_LEN];
+            recorded.copy_from_slice(rec);
+            if recorded.iter().all(|b| *b == 0) {
+                continue;
+            }
+            let mut fresh = recorded;
+            (caller.random)(&mut fresh[4..]);
+            if let Some(dst) = out.get_mut(o..o.saturating_add(HANDLE_LEN)) {
+                dst.copy_from_slice(&fresh);
+            }
+            if self.handles.len() >= MAX_HANDLES {
+                self.handles.pop_front();
+            }
+            self.handles.push_back((fresh, recorded));
+        }
+        let werror = out
+            .len()
+            .checked_sub(4)
+            .and_then(|i| out.get(i..))
+            .and_then(|t| t.try_into().ok())
+            .map_or(0, u32::from_le_bytes);
+        Outcome::Reply {
+            stub: out,
+            operation: "recorded",
+            detail: format!("stub {} bytes", stub.len()),
+            werror,
         }
     }
 }
@@ -527,11 +705,24 @@ enum Outcome {
 
 struct NdrIn<'a> {
     r: Reader<'a>,
+    /// Non-NULL pointers read so far.
+    ptrs: u32,
 }
 
 impl<'a> NdrIn<'a> {
     fn new(b: &'a [u8]) -> Self {
-        Self { r: Reader::new(b) }
+        Self {
+            r: Reader::new(b),
+            ptrs: 0,
+        }
+    }
+    /// A unique or full pointer's referent id (counted when non-NULL).
+    fn ptr(&mut self) -> Option<u32> {
+        let v = self.u32()?;
+        if v != 0 {
+            self.ptrs = self.ptrs.saturating_add(1);
+        }
+        Some(v)
     }
     fn u32(&mut self) -> Option<u32> {
         self.r.align(4)?;
@@ -550,7 +741,7 @@ impl<'a> NdrIn<'a> {
     }
     /// `[unique, string] wchar_t*`.
     fn unique_wstr(&mut self) -> Option<Option<String>> {
-        if self.u32()? == 0 {
+        if self.ptr()? == 0 {
             Some(None)
         } else {
             self.wstr().map(Some)
@@ -613,20 +804,20 @@ fn srvsvc(opnum: u16, stub: &[u8], caller: &RpcCaller<'_>) -> Outcome {
                 let server = n.unique_wstr()?;
                 let level = n.u32()?;
                 let _switch = n.u32()?;
-                let container = n.u32()?;
+                let container = n.ptr()?;
                 if container != 0 {
                     let _entries = n.u32()?;
-                    let _buf = n.u32()?;
+                    let _buf = n.ptr()?;
                 }
                 let _pref_max = n.u32()?;
-                let resume = n.u32()?;
+                let resume = n.ptr()?;
                 let resume_value = if resume != 0 { Some(n.u32()?) } else { None };
                 Some((server, level, resume_value))
             })();
             let Some((server, level, resume)) = parsed else {
                 return bad("NetrShareEnum");
             };
-            let (stub, werror) = share_enum(caller, level, resume.is_some());
+            let (stub, werror) = share_enum(caller, level, resume.is_some(), n.ptrs);
             Outcome::Reply {
                 stub,
                 operation: "NetrShareEnum",
@@ -645,7 +836,7 @@ fn srvsvc(opnum: u16, stub: &[u8], caller: &RpcCaller<'_>) -> Outcome {
             let Some((server, share, level)) = parsed else {
                 return bad("NetrShareGetInfo");
             };
-            let (stub, werror) = share_get_info(caller, &share, level);
+            let (stub, werror) = share_get_info(caller, &share, level, n.ptrs);
             Outcome::Reply {
                 stub,
                 operation: "NetrShareGetInfo",
@@ -662,7 +853,7 @@ fn srvsvc(opnum: u16, stub: &[u8], caller: &RpcCaller<'_>) -> Outcome {
             let Some((server, level)) = parsed else {
                 return bad("NetrServerGetInfo");
             };
-            let (stub, werror) = server_get_info(caller, level);
+            let (stub, werror) = server_get_info(caller, level, n.ptrs);
             Outcome::Reply {
                 stub,
                 operation: "NetrServerGetInfo",
@@ -681,18 +872,26 @@ fn srvsvc(opnum: u16, stub: &[u8], caller: &RpcCaller<'_>) -> Outcome {
     }
 }
 
-fn share_enum(caller: &RpcCaller<'_>, level: u32, has_resume: bool) -> (Vec<u8>, u32) {
+fn share_enum(
+    caller: &RpcCaller<'_>,
+    level: u32,
+    has_resume: bool,
+    request_ptrs: u32,
+) -> (Vec<u8>, u32) {
     let p = caller.persona;
     let rp = &p.rpc;
-    let mut o = NdrOut::new(rp.referent_base, rp.referent_step);
+    let mut o = caller.ndr_out(request_ptrs);
     let werror = if admin_denied(caller, level) {
         rp.werr_access_denied
-    } else if level == 0 || level == 1 {
+    } else if level == 0 || level == 1 || (level == 2 && rp.share_level_2) {
         0
     } else {
         rp.werr_invalid_level
     };
-    let shares: Vec<_> = p.shares.iter().filter(|s| s.listed).collect();
+    let mut shares: Vec<&SharePersona> = p.shares.iter().filter(|s| s.listed).collect();
+    if let (Some(h), Some(hp)) = (&caller.home, &p.homes) {
+        shares.insert(hp.list_position.min(shares.len()), h);
+    }
     o.u32(level);
     o.u32(level);
     let total = if werror == 0 {
@@ -703,15 +902,26 @@ fn share_enum(caller: &RpcCaller<'_>, level: u32, has_resume: bool) -> (Vec<u8>,
         o.u32(count);
         for s in &shares {
             o.ptr();
-            if level == 1 {
+            if level >= 1 {
                 o.u32(s.srvsvc_type);
+                o.ptr();
+            }
+            if level == 2 {
+                o.u32(0);
+                o.u32(u32::MAX);
+                o.u32(caller.uses_of(&s.name));
+                o.ptr();
                 o.ptr();
             }
         }
         for s in &shares {
             o.wstr(&s.name);
-            if level == 1 {
+            if level >= 1 {
                 o.wstr(&s.remark);
+            }
+            if level == 2 {
+                o.wstr(&s.path);
+                o.wstr("");
             }
         }
         count
@@ -730,15 +940,25 @@ fn share_enum(caller: &RpcCaller<'_>, level: u32, has_resume: bool) -> (Vec<u8>,
     (o.b, werror)
 }
 
-fn share_get_info(caller: &RpcCaller<'_>, name: &str, level: u32) -> (Vec<u8>, u32) {
+fn share_get_info(
+    caller: &RpcCaller<'_>,
+    name: &str,
+    level: u32,
+    request_ptrs: u32,
+) -> (Vec<u8>, u32) {
     let p = caller.persona;
     let rp = &p.rpc;
-    let mut o = NdrOut::new(rp.referent_base, rp.referent_step);
-    let share = p.share(name).map(|(_, s)| s);
+    let mut o = caller.ndr_out(request_ptrs);
+    let home = caller
+        .home
+        .as_ref()
+        .filter(|h| h.name.eq_ignore_ascii_case(name));
+    let share = p.share(name).map(|(_, s)| s).or(home);
     let werror = match share {
         None => rp.werr_net_name_not_found,
         Some(_) if admin_denied(caller, level) => rp.werr_access_denied,
         Some(_) if matches!(level, 0 | 1 | 1005) => 0,
+        Some(_) if matches!(level, 2 | 502) && rp.share_level_2 => 0,
         Some(_) => rp.werr_invalid_level,
     };
     o.u32(level);
@@ -757,6 +977,39 @@ fn share_get_info(caller: &RpcCaller<'_>, name: &str, level: u32) -> (Vec<u8>, u
                     o.wstr(&s.name);
                     o.wstr(&s.remark);
                 }
+                2 | 502 => {
+                    let uses = if rp.get_info_uses_all_trees {
+                        caller.uses_total()
+                    } else {
+                        caller.uses_of(&s.name)
+                    };
+                    let sd = &s.share_security_descriptor.0;
+                    o.ptr();
+                    o.u32(s.srvsvc_type);
+                    o.ptr();
+                    o.u32(0);
+                    o.u32(u32::MAX);
+                    o.u32(uses);
+                    o.ptr();
+                    o.ptr();
+                    if level == 502 {
+                        let sd_len = u32::try_from(sd.len()).unwrap_or(0);
+                        o.u32(sd_len);
+                        if sd.is_empty() {
+                            o.u32(0);
+                        } else {
+                            o.ptr();
+                        }
+                    }
+                    o.wstr(&s.name);
+                    o.wstr(&s.remark);
+                    o.wstr(&s.path);
+                    o.wstr("");
+                    if level == 502 && !sd.is_empty() {
+                        o.u32(u32::try_from(sd.len()).unwrap_or(0));
+                        o.b.put_slice(sd);
+                    }
+                }
                 _ => o.u32(s.shi1005_flags),
             }
         }
@@ -766,11 +1019,11 @@ fn share_get_info(caller: &RpcCaller<'_>, name: &str, level: u32) -> (Vec<u8>, u
     (o.b, werror)
 }
 
-fn server_get_info(caller: &RpcCaller<'_>, level: u32) -> (Vec<u8>, u32) {
+fn server_get_info(caller: &RpcCaller<'_>, level: u32, request_ptrs: u32) -> (Vec<u8>, u32) {
     let p = caller.persona;
     let id = &p.identity;
     let rp = &p.rpc;
-    let mut o = NdrOut::new(rp.referent_base, rp.referent_step);
+    let mut o = caller.ndr_out(request_ptrs);
     let werror = if admin_denied(caller, level) {
         rp.werr_access_denied
     } else if level == 100 || level == 101 {
@@ -824,7 +1077,7 @@ fn wkssvc(opnum: u16, stub: &[u8], caller: &RpcCaller<'_>) -> Outcome {
             } else {
                 rp.werr_invalid_level
             };
-            let mut o = NdrOut::new(rp.referent_base, rp.referent_step);
+            let mut o = caller.ndr_out(n.ptrs);
             o.u32(level);
             if werror == 0 {
                 o.ptr();
@@ -1003,9 +1256,14 @@ pub(crate) mod tests {
             next += 1;
             next
         };
+        let mut rnd = |b: &mut [u8]| b.fill(7);
         let mut caller = RpcCaller {
             persona: &persona,
             assoc_group: &mut alloc,
+            random: &mut rnd,
+            home: None,
+            share_uses: Vec::new(),
+            kind: crate::events::SessionKind::Authenticated,
         };
         let mut pipe = RpcPipe::new(index);
         let notes = pipe.write(&pipe_p, &bind_pdu(&pipe_p.interfaces[0], 1), &mut caller);
@@ -1075,9 +1333,14 @@ pub(crate) mod tests {
         let persona = fixture();
         let pipe_p = persona.pipes[0].clone();
         let mut alloc = || 1u32;
+        let mut rnd = |b: &mut [u8]| b.fill(7);
         let mut caller = RpcCaller {
             persona: &persona,
             assoc_group: &mut alloc,
+            random: &mut rnd,
+            home: None,
+            share_uses: Vec::new(),
+            kind: crate::events::SessionKind::Authenticated,
         };
         let mut pipe = RpcPipe::new(0);
         let notes = pipe.write(

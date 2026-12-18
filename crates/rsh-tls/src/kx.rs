@@ -1,17 +1,74 @@
-//! Ephemeral (EC)DH key exchange: X25519, P-256 and P-384.
+//! Key exchange: ephemeral ECDH (X25519, P-256, P-384), finite-field Diffie–Hellman (the RFC
+//! 7919 groups and explicit TLS ≤ 1.2 parameters) and the ML-KEM hybrid groups of TLS 1.3
+//! (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`).
+//!
+//! Group facts here (share layouts, lengths, primes) are registry and specification
+//! constants. Which group a server picks, and when, is decided by the persona.
 
+use crypto_bigint::modular::{BoxedMontyForm, BoxedMontyParams};
+use crypto_bigint::{BoxedUint, Odd};
 use rsh_base::Env;
 
-/// Wire values of the groups implemented here.
-pub(crate) const IMPLEMENTED_GROUPS: &[u16] = &[GROUP_X25519, GROUP_P256, GROUP_P384];
+use crate::ffdhe;
 
 pub(crate) const GROUP_P256: u16 = 23;
 pub(crate) const GROUP_P384: u16 = 24;
 pub(crate) const GROUP_X25519: u16 = 29;
+pub(crate) const GROUP_FFDHE2048: u16 = 256;
+pub(crate) const GROUP_FFDHE3072: u16 = 257;
+pub(crate) const GROUP_FFDHE4096: u16 = 258;
+pub(crate) const GROUP_FFDHE6144: u16 = 259;
+pub(crate) const GROUP_FFDHE8192: u16 = 260;
+pub(crate) const GROUP_SECP256R1_MLKEM768: u16 = 0x11eb;
+pub(crate) const GROUP_X25519_MLKEM768: u16 = 0x11ec;
+pub(crate) const GROUP_SECP384R1_MLKEM1024: u16 = 0x11ed;
 
-/// True if this engine can perform key exchange on `group`.
+/// Elliptic-curve groups: TLS ≤ 1.2 ECDHE and TLS 1.3.
+pub(crate) const EC_GROUPS: &[u16] = &[GROUP_X25519, GROUP_P256, GROUP_P384];
+
+/// RFC 7919 groups: TLS ≤ 1.2 DHE (when negotiated) and TLS 1.3.
+pub(crate) const FFDHE_GROUPS: &[u16] = &[
+    GROUP_FFDHE2048,
+    GROUP_FFDHE3072,
+    GROUP_FFDHE4096,
+    GROUP_FFDHE6144,
+    GROUP_FFDHE8192,
+];
+
+/// Every group this engine can perform key exchange on, in documentation order.
+pub(crate) const IMPLEMENTED_GROUPS: &[u16] = &[
+    GROUP_X25519,
+    GROUP_P256,
+    GROUP_P384,
+    GROUP_X25519_MLKEM768,
+    GROUP_SECP256R1_MLKEM768,
+    GROUP_SECP384R1_MLKEM1024,
+    GROUP_FFDHE2048,
+    GROUP_FFDHE3072,
+    GROUP_FFDHE4096,
+    GROUP_FFDHE6144,
+    GROUP_FFDHE8192,
+];
+
+/// True if this engine can perform key exchange on `group` in some protocol version.
 pub(crate) fn is_implemented(group: u16) -> bool {
     IMPLEMENTED_GROUPS.contains(&group)
+}
+
+/// True for the groups a TLS ≤ 1.2 ECDHE suite can use.
+pub(crate) fn is_ec(group: u16) -> bool {
+    EC_GROUPS.contains(&group)
+}
+
+/// True for an RFC 7919 group this engine implements.
+pub(crate) fn is_ffdhe(group: u16) -> bool {
+    FFDHE_GROUPS.contains(&group)
+}
+
+/// True for the code points RFC 7919 §5 reserves for finite-field groups (256–511), whether
+/// or not this engine implements them.
+pub(crate) fn in_ffdhe_range(group: u16) -> bool {
+    (256..=511).contains(&group)
 }
 
 /// Failure of a key exchange with the peer's share.
@@ -24,7 +81,7 @@ enum Secret {
     P384(p384::SecretKey),
 }
 
-/// One ephemeral key pair.
+/// One ephemeral elliptic-curve key pair (the server sends its share first in TLS ≤ 1.2).
 pub(crate) struct Ephemeral {
     pub group: u16,
     secret: Secret,
@@ -41,7 +98,7 @@ impl std::fmt::Debug for Ephemeral {
 }
 
 impl Ephemeral {
-    /// Generates a key pair on `group`, or `None` if the group is not implemented.
+    /// Generates a key pair on an elliptic-curve `group`, or `None` for any other group.
     pub(crate) fn generate(group: u16, env: &dyn Env) -> Option<Self> {
         match group {
             GROUP_X25519 => {
@@ -109,6 +166,325 @@ impl Ephemeral {
     }
 }
 
+/// Largest finite-field prime accepted, in bits (also the largest RFC 7919 group).
+pub(crate) const MAX_DH_BITS: usize = 8192;
+/// Smallest explicit finite-field prime accepted, in bits.
+pub(crate) const MIN_DH_BITS: usize = 512;
+
+/// Finite-field Diffie–Hellman parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DhParams {
+    /// Prime, big-endian, without leading zero bytes.
+    pub p: Vec<u8>,
+    /// Generator, big-endian, without leading zero bytes.
+    pub g: Vec<u8>,
+    /// The RFC 7919 group these parameters are, when they are one.
+    pub group: Option<u16>,
+}
+
+fn strip_zeros(b: &[u8]) -> &[u8] {
+    let skip = b.iter().take_while(|x| **x == 0).count();
+    b.get(skip..).unwrap_or(&[])
+}
+
+impl DhParams {
+    /// The parameters of an RFC 7919 group.
+    pub(crate) fn named(group: u16) -> Option<Self> {
+        let hex_p = match group {
+            GROUP_FFDHE2048 => ffdhe::FFDHE2048_P,
+            GROUP_FFDHE3072 => ffdhe::FFDHE3072_P,
+            GROUP_FFDHE4096 => ffdhe::FFDHE4096_P,
+            GROUP_FFDHE6144 => ffdhe::FFDHE6144_P,
+            GROUP_FFDHE8192 => ffdhe::FFDHE8192_P,
+            _ => return None,
+        };
+        let p = hex::decode(hex_p).ok()?;
+        Some(Self {
+            p,
+            g: vec![2],
+            group: Some(group),
+        })
+    }
+
+    /// Explicit parameters, checked for shape: an odd prime candidate of
+    /// [`MIN_DH_BITS`]..=[`MAX_DH_BITS`] bits and a generator in `2..p-1`. Primality is the
+    /// persona author's responsibility (the values come from a reference capture).
+    pub(crate) fn explicit(p: &[u8], g: &[u8]) -> Result<Self, &'static str> {
+        let p = strip_zeros(p).to_vec();
+        let g = strip_zeros(g).to_vec();
+        let bits = bit_len(&p);
+        if !(MIN_DH_BITS..=MAX_DH_BITS).contains(&bits) {
+            return Err("prime must have 512 to 8192 bits");
+        }
+        if p.last().is_none_or(|b| b & 1 == 0) {
+            return Err("prime must be odd");
+        }
+        let params = Self { p, g, group: None };
+        let precision = params.precision();
+        let gv =
+            BoxedUint::from_be_slice(&params.g, precision).map_err(|_| "generator too long")?;
+        let pv = BoxedUint::from_be_slice(&params.p, precision).map_err(|_| "prime too long")?;
+        let one = BoxedUint::from_be_slice(&[1], precision).map_err(|_| "precision")?;
+        if gv <= one || gv >= pv.wrapping_sub(&one) {
+            return Err("generator must be within 2..p-1");
+        }
+        Ok(params)
+    }
+
+    /// Length of the prime in bytes.
+    pub(crate) fn p_len(&self) -> usize {
+        self.p.len()
+    }
+
+    /// Length of the prime in bits.
+    pub(crate) fn bits(&self) -> usize {
+        bit_len(&self.p)
+    }
+
+    fn precision(&self) -> u32 {
+        let bits = self
+            .p
+            .len()
+            .saturating_mul(8)
+            .div_ceil(64)
+            .saturating_mul(64);
+        u32::try_from(bits.max(64)).unwrap_or(u32::MAX)
+    }
+
+    /// Default private-exponent length: at least twice the strength estimate RFC 7919 §5.2
+    /// gives for a group of this size. Not observable on the wire (only in timing).
+    pub(crate) fn default_exponent_bits(&self) -> usize {
+        match self.bits() {
+            0..=2048 => 225,
+            2049..=3072 => 275,
+            3073..=4096 => 325,
+            4097..=6144 => 375,
+            _ => 400,
+        }
+    }
+
+    /// `base^exp mod p`, big-endian, left-padded to the length of `p`.
+    fn pow(&self, base: &[u8], exp: &[u8]) -> Result<Vec<u8>, KxError> {
+        let precision = self.precision();
+        let p = BoxedUint::from_be_slice(&self.p, precision).map_err(|_| KxError)?;
+        let odd = Odd::new(p).into_option().ok_or(KxError)?;
+        let params = BoxedMontyParams::new_vartime(odd);
+        let b = BoxedUint::from_be_slice(base, precision).map_err(|_| KxError)?;
+        let exp_bits = u32::try_from(exp.len().saturating_mul(8).div_ceil(64).saturating_mul(64))
+            .map_err(|_| KxError)?
+            .max(64);
+        let x = BoxedUint::from_be_slice(exp, exp_bits).map_err(|_| KxError)?;
+        let out = BoxedMontyForm::new(b, &params).pow(&x).retrieve();
+        let bytes = out.to_be_bytes();
+        let skip = bytes.len().saturating_sub(self.p_len());
+        let tail = bytes.get(skip..).ok_or(KxError)?;
+        let mut padded = vec![0u8; self.p_len().saturating_sub(tail.len())];
+        padded.extend_from_slice(tail);
+        Ok(padded)
+    }
+
+    /// Checks a peer public value `1 < y < p-1` (RFC 7919 §5.1). `y` may carry leading zeros.
+    fn check_public(&self, y: &[u8]) -> Result<(), KxError> {
+        let y = strip_zeros(y);
+        if y.len() > self.p_len() {
+            return Err(KxError);
+        }
+        let precision = self.precision();
+        let yv = BoxedUint::from_be_slice(y, precision).map_err(|_| KxError)?;
+        let pv = BoxedUint::from_be_slice(&self.p, precision).map_err(|_| KxError)?;
+        let one = BoxedUint::from_be_slice(&[1], precision).map_err(|_| KxError)?;
+        if yv <= one || yv >= pv.wrapping_sub(&one) {
+            return Err(KxError);
+        }
+        Ok(())
+    }
+}
+
+fn bit_len(be: &[u8]) -> usize {
+    let be = strip_zeros(be);
+    let Some(top) = be.first() else {
+        return 0;
+    };
+    let top_bits = 8usize.saturating_sub(usize::try_from(top.leading_zeros()).unwrap_or(8));
+    be.len()
+        .saturating_sub(1)
+        .saturating_mul(8)
+        .saturating_add(top_bits)
+}
+
+/// An ephemeral finite-field key pair.
+pub(crate) struct DhKey {
+    pub params: DhParams,
+    x: Vec<u8>,
+    /// `g^x mod p`, left-padded to the length of `p`.
+    pub public: Vec<u8>,
+}
+
+impl std::fmt::Debug for DhKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DhKey")
+            .field("bits", &self.params.bits())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DhKey {
+    /// Generates a private exponent of exactly `exponent_bits` bits (capped below the size of
+    /// `p`; 0 selects [`DhParams::default_exponent_bits`]) and the public value.
+    pub(crate) fn generate(
+        params: DhParams,
+        exponent_bits: usize,
+        env: &dyn Env,
+    ) -> Result<Self, KxError> {
+        let wanted = if exponent_bits == 0 {
+            params.default_exponent_bits()
+        } else {
+            exponent_bits
+        };
+        let bits = wanted.clamp(2, params.bits().saturating_sub(1).max(2));
+        let len = bits.div_ceil(8);
+        let mut x = vec![0u8; len];
+        env.fill_random(&mut x);
+        let excess = len.saturating_mul(8).saturating_sub(bits);
+        if let Some(first) = x.first_mut() {
+            *first &= 0xffu8
+                .checked_shr(u32::try_from(excess).unwrap_or(8))
+                .unwrap_or(0);
+            // Top bit set: the exponent has exactly `bits` bits and is at least 2.
+            let top = 7u32.saturating_sub(u32::try_from(excess).unwrap_or(7));
+            *first |= 1u8.checked_shl(top).unwrap_or(0);
+        }
+        let public = params.pow(&params.g, &x)?;
+        Ok(Self { params, x, public })
+    }
+
+    /// The shared secret `y^x mod p` with the peer's public value, left-padded to the length
+    /// of `p` (TLS 1.3, RFC 8446 §7.4.1). TLS ≤ 1.2 strips the leading zeros itself.
+    pub(crate) fn agree(&self, peer: &[u8]) -> Result<Vec<u8>, KxError> {
+        self.params.check_public(peer)?;
+        let z = self.params.pow(strip_zeros(peer), &self.x)?;
+        if z.iter().all(|b| *b == 0) {
+            return Err(KxError);
+        }
+        Ok(z)
+    }
+}
+
+/// The TLS ≤ 1.2 premaster secret from a finite-field shared secret: leading zero bytes are
+/// stripped (RFC 5246 §8.1.2).
+pub(crate) fn strip_premaster(z: &[u8]) -> Vec<u8> {
+    strip_zeros(z).to_vec()
+}
+
+/// A finite-field public value as sent in a TLS ≤ 1.2 `ServerKeyExchange`: padded to the
+/// length of `p`, or minimal (at least one byte).
+pub(crate) fn dh_public_encoding(public: &[u8], padded: bool) -> Vec<u8> {
+    if padded {
+        return public.to_vec();
+    }
+    let s = strip_zeros(public);
+    if s.is_empty() { vec![0] } else { s.to_vec() }
+}
+
+const X25519_LEN: usize = 32;
+const P256_LEN: usize = 65;
+const P384_LEN: usize = 97;
+const MLKEM768_EK_LEN: usize = 1184;
+const MLKEM1024_EK_LEN: usize = 1568;
+
+/// Server side of a TLS 1.3 key exchange: from the client's `key_share` for `group`, the
+/// server's share and the shared secret. `ffdhe_exponent_bits` applies to finite-field groups
+/// (0: default).
+///
+/// Hybrid layouts (draft-ietf-tls-ecdhe-mlkem): `X25519MLKEM768` puts the ML-KEM part first
+/// in both shares and in the secret; `SecP256r1MLKEM768` and `SecP384r1MLKEM1024` put the
+/// ECDH part first.
+pub(crate) fn respond13(
+    group: u16,
+    peer: &[u8],
+    ffdhe_exponent_bits: usize,
+    env: &dyn Env,
+) -> Result<(Vec<u8>, Vec<u8>), KxError> {
+    match group {
+        GROUP_X25519 | GROUP_P256 | GROUP_P384 => {
+            let eph = Ephemeral::generate(group, env).ok_or(KxError)?;
+            let shared = eph.agree(peer)?;
+            Ok((eph.public, shared))
+        }
+        GROUP_FFDHE2048 | GROUP_FFDHE3072 | GROUP_FFDHE4096 | GROUP_FFDHE6144 | GROUP_FFDHE8192 => {
+            let params = DhParams::named(group).ok_or(KxError)?;
+            if peer.len() != params.p_len() {
+                return Err(KxError);
+            }
+            let key = DhKey::generate(params, ffdhe_exponent_bits, env)?;
+            let shared = key.agree(peer)?;
+            Ok((key.public, shared))
+        }
+        GROUP_X25519_MLKEM768 => {
+            if peer.len() != MLKEM768_EK_LEN.saturating_add(X25519_LEN) {
+                return Err(KxError);
+            }
+            let (ek, classical) = peer.split_at(MLKEM768_EK_LEN);
+            let (ct, k) = mlkem768_encapsulate(ek, env)?;
+            let eph = Ephemeral::generate(GROUP_X25519, env).ok_or(KxError)?;
+            let ecdh = eph.agree(classical)?;
+            let mut public = ct;
+            public.extend_from_slice(&eph.public);
+            let mut shared = k;
+            shared.extend_from_slice(&ecdh);
+            Ok((public, shared))
+        }
+        GROUP_SECP256R1_MLKEM768 => {
+            if peer.len() != P256_LEN.saturating_add(MLKEM768_EK_LEN) {
+                return Err(KxError);
+            }
+            let (classical, ek) = peer.split_at(P256_LEN);
+            let eph = Ephemeral::generate(GROUP_P256, env).ok_or(KxError)?;
+            let ecdh = eph.agree(classical)?;
+            let (ct, k) = mlkem768_encapsulate(ek, env)?;
+            let mut public = eph.public;
+            public.extend_from_slice(&ct);
+            let mut shared = ecdh;
+            shared.extend_from_slice(&k);
+            Ok((public, shared))
+        }
+        GROUP_SECP384R1_MLKEM1024 => {
+            if peer.len() != P384_LEN.saturating_add(MLKEM1024_EK_LEN) {
+                return Err(KxError);
+            }
+            let (classical, ek) = peer.split_at(P384_LEN);
+            let eph = Ephemeral::generate(GROUP_P384, env).ok_or(KxError)?;
+            let ecdh = eph.agree(classical)?;
+            let (ct, k) = mlkem1024_encapsulate(ek, env)?;
+            let mut public = eph.public;
+            public.extend_from_slice(&ct);
+            let mut shared = ecdh;
+            shared.extend_from_slice(&k);
+            Ok((public, shared))
+        }
+        _ => Err(KxError),
+    }
+}
+
+/// ML-KEM-768 encapsulation against the client's key: (ciphertext, shared key). The key is
+/// rejected unless it passes FIPS 203's encapsulation-key check.
+fn mlkem768_encapsulate(ek: &[u8], env: &dyn Env) -> Result<(Vec<u8>, Vec<u8>), KxError> {
+    use ml_kem::Encapsulate;
+    let key = ml_kem::array::Array::try_from(ek).map_err(|_| KxError)?;
+    let ek = ml_kem::EncapsulationKey768::new(&key).map_err(|_| KxError)?;
+    let (ct, k) = ek.encapsulate_with_rng(&mut crate::crypto::EnvRng(env));
+    Ok((ct.as_slice().to_vec(), k.as_slice().to_vec()))
+}
+
+/// ML-KEM-1024 encapsulation against the client's key.
+fn mlkem1024_encapsulate(ek: &[u8], env: &dyn Env) -> Result<(Vec<u8>, Vec<u8>), KxError> {
+    use ml_kem::Encapsulate;
+    let key = ml_kem::array::Array::try_from(ek).map_err(|_| KxError)?;
+    let ek = ml_kem::EncapsulationKey1024::new(&key).map_err(|_| KxError)?;
+    let (ct, k) = ek.encapsulate_with_rng(&mut crate::crypto::EnvRng(env));
+    Ok((ct.as_slice().to_vec(), k.as_slice().to_vec()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,7 +492,7 @@ mod tests {
     #[test]
     fn every_group_agrees_with_itself() {
         let env = rsh_base::TestEnv::default();
-        for g in IMPLEMENTED_GROUPS {
+        for g in EC_GROUPS {
             let a = Ephemeral::generate(*g, &env).expect("implemented");
             let b = Ephemeral::generate(*g, &env).expect("implemented");
             let s1 = a.agree(&b.public).expect("valid point");

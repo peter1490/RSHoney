@@ -12,11 +12,12 @@
 //! [`Stack::new`].
 
 pub mod conn;
+mod frag;
 mod reasm;
 mod reply;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,22 +26,24 @@ use rsh_base::{Env, Transport};
 
 pub use conn::{ConnError, ConnStatus, TcpState};
 
-use conn::{Conn, Ctx, Outcome, SegIn, seq_gt};
-use reply::{ClassIp, ReqMeta};
+use conn::{Conn, ConnInit, Ctx, Outcome, SegIn, seq_gt};
+use frag::{FirstFrag, FragKey, Fragment, Fragments};
+use reply::{ClassIp, ClassIp6, ReqMeta};
 
 use crate::events::{
     Anomaly, AnomalyKind, ClientSyn, ClosedSummary, ConnId, ConnSummary, IcmpSeen, IpSeen,
     LimitKind, LimitReached, NetEvent, TcpProbeSeen, UdpSeen,
 };
-use crate::generators::{IpIdGen, IsnGen, RateLimiter, Rng, TsClock};
-use crate::limits::StackLimits;
+use crate::generators::{IpIdGen, IsnGen, RateLimiter, Rng, TsClock, ip_bytes, keyed_hash};
+use crate::limits::{ExtendedLimits, StackLimits};
 use crate::persona::{
-    HexBytes, MalformedPolicy, NetPersona, PersonaError, ProbeClass, ProbeReply, ReplyClass,
-    SynView, TcpReply, UdpClosedReply,
+    CookieWhen, FragmentSpec, HexBytes, MalformedPolicy, NetPersona, OptionValues, PersonaError,
+    ProbeClass, ProbeReply, ReplyClass, SackBlocks, SynCookieSpec, SynDataPolicy, SynView,
+    TcpReply, TsEcrRule, TsOffset, UdpClosedReply,
 };
 use crate::surface::{FilteredReply, HostConfig, PortState, Surface};
 use crate::wire::tcp::{self, ParsedOptions, TcpFlags, TcpSegment};
-use crate::wire::{icmp, ipv4, ipv6, udp};
+use crate::wire::{icmp, icmp6, ipv4, ipv6, udp};
 
 /// Everything a call produced.
 #[derive(Debug, Default)]
@@ -111,9 +114,12 @@ pub enum StackError {
     /// The same address appears twice.
     #[error("address {0} configured twice")]
     DuplicateHost(IpAddr),
-    /// IPv6 decoy addresses are not served yet.
-    #[error("IPv6 address {0}: IPv6 is not served yet")]
+    /// An IPv6 decoy address whose persona has no `ipv6` section.
+    #[error("IPv6 address {0}: the persona has no IPv6 behaviour")]
     Ipv6NotSupported(IpAddr),
+    /// The address is not served by this stack.
+    #[error("address {0} is not served by this stack")]
+    UnknownHost(IpAddr),
 }
 
 pub(crate) struct Host {
@@ -123,38 +129,84 @@ pub(crate) struct Host {
     pub gens: Vec<IpIdGen>,
     pub gen_index: HashMap<String, usize>,
     pub class_ip: Vec<ClassIp>,
+    pub class_ip6: Vec<ClassIp6>,
     pub isn: IsnGen,
     pub ts: TsClock,
+    pub uptime_at_origin: Duration,
     pub echo_rl: Option<RateLimiter>,
     pub unreach_rl: Option<RateLimiter>,
+    pub echo6_rl: Option<RateLimiter>,
+    pub err6_rl: Option<RateLimiter>,
+    /// Key of SYN-cookie hashes.
+    pub cookie_key: (u64, u64),
+    /// Key of per-flow IPv6 flow labels.
+    pub flow_key: (u64, u64),
+}
+
+fn class_ip_table(p: &NetPersona, gen_index: &HashMap<String, usize>) -> Vec<ClassIp> {
+    let default_gen = gen_index.get(&p.ip.ip_id).copied().unwrap_or(0);
+    ReplyClass::ALL
+        .iter()
+        .map(|class| {
+            let o = p.ip.per_class.get(class);
+            ClassIp {
+                ttl: o.and_then(|o| o.ttl).unwrap_or(p.ip.ttl),
+                df: o.and_then(|o| o.df).unwrap_or(p.ip.df),
+                tos: o.and_then(|o| o.tos).unwrap_or(p.ip.tos),
+                id_gen: o
+                    .and_then(|o| o.ip_id.as_ref())
+                    .and_then(|n| gen_index.get(n).copied())
+                    .unwrap_or(default_gen),
+            }
+        })
+        .collect()
+}
+
+fn class_ip6_table(p: &NetPersona) -> Vec<ClassIp6> {
+    let Some(v6) = p.ipv6.as_ref() else {
+        return Vec::new();
+    };
+    ReplyClass::ALL
+        .iter()
+        .map(|class| {
+            let o = v6.per_class.get(class);
+            ClassIp6 {
+                hop_limit: o.and_then(|o| o.hop_limit).unwrap_or(v6.hop_limit),
+                tclass: o.and_then(|o| o.traffic_class).unwrap_or(v6.traffic_class),
+                flow: o.and_then(|o| o.flow_label).unwrap_or(v6.flow_label),
+            }
+        })
+        .collect()
+}
+
+fn limiter(
+    spec: Option<crate::persona::RateLimit>,
+    old: Option<RateLimiter>,
+    limits: &StackLimits,
+    rng: &mut Rng,
+) -> Option<RateLimiter> {
+    match (spec, old) {
+        (Some(s), Some(o)) if o.spec() == s => Some(o),
+        (Some(s), _) => Some(RateLimiter::new(s, limits.rate_limit_buckets, rng)),
+        (None, _) => None,
+    }
 }
 
 impl Host {
     fn new(cfg: &HostConfig, limits: &StackLimits, rng: &mut Rng) -> Result<Host, StackError> {
         let p = &cfg.persona;
         p.validate()?;
+        if cfg.address.is_ipv6() && p.ipv6.is_none() {
+            return Err(StackError::Ipv6NotSupported(cfg.address));
+        }
         let mut gens = Vec::new();
         let mut gen_index = HashMap::new();
         for (name, mode) in &p.ip.ip_id_generators {
             gen_index.insert(name.clone(), gens.len());
             gens.push(IpIdGen::new(mode, rng));
         }
-        let default_gen = gen_index.get(&p.ip.ip_id).copied().unwrap_or(0);
-        let class_ip = ReplyClass::ALL
-            .iter()
-            .map(|class| {
-                let o = p.ip.per_class.get(class);
-                ClassIp {
-                    ttl: o.and_then(|o| o.ttl).unwrap_or(p.ip.ttl),
-                    df: o.and_then(|o| o.df).unwrap_or(p.ip.df),
-                    tos: o.and_then(|o| o.tos).unwrap_or(p.ip.tos),
-                    id_gen: o
-                        .and_then(|o| o.ip_id.as_ref())
-                        .and_then(|n| gen_index.get(n).copied())
-                        .unwrap_or(default_gen),
-                }
-            })
-            .collect();
+        let class_ip = class_ip_table(p, &gen_index);
+        let v6 = p.ipv6.as_ref();
         Ok(Host {
             addr: cfg.address,
             persona: p.clone(),
@@ -162,19 +214,88 @@ impl Host {
             gens,
             gen_index,
             class_ip,
+            class_ip6: class_ip6_table(p),
             isn: IsnGen::new(&p.tcp.isn, rng),
             ts: TsClock::new(&p.tcp.timestamps, cfg.uptime_at_origin, rng),
-            echo_rl: p
-                .icmp
-                .echo
-                .rate_limit
-                .map(|r| RateLimiter::new(r, limits.rate_limit_buckets, rng)),
-            unreach_rl: p
-                .icmp
-                .unreachable
-                .rate_limit
-                .map(|r| RateLimiter::new(r, limits.rate_limit_buckets, rng)),
+            uptime_at_origin: cfg.uptime_at_origin,
+            echo_rl: limiter(p.icmp.echo.rate_limit, None, limits, rng),
+            unreach_rl: limiter(p.icmp.unreachable.rate_limit, None, limits, rng),
+            echo6_rl: limiter(v6.and_then(|v| v.echo.rate_limit), None, limits, rng),
+            err6_rl: limiter(v6.and_then(|v| v.errors.rate_limit), None, limits, rng),
+            cookie_key: rng.key(),
+            flow_key: rng.key(),
         })
+    }
+
+    /// Switches to `p`, keeping the state of every generator whose specification did not
+    /// change (IP ID counters, ISN counter, timestamp clock, rate limiters).
+    fn set_persona(
+        &mut self,
+        p: Arc<NetPersona>,
+        limits: &StackLimits,
+        rng: &mut Rng,
+    ) -> Result<(), StackError> {
+        p.validate()?;
+        if self.addr.is_ipv6() && p.ipv6.is_none() {
+            return Err(StackError::Ipv6NotSupported(self.addr));
+        }
+        if p.ip.ip_id_generators != self.persona.ip.ip_id_generators {
+            let mut gens = Vec::new();
+            let mut gen_index = HashMap::new();
+            for (name, mode) in &p.ip.ip_id_generators {
+                gen_index.insert(name.clone(), gens.len());
+                gens.push(IpIdGen::new(mode, rng));
+            }
+            self.gens = gens;
+            self.gen_index = gen_index;
+        }
+        self.class_ip = class_ip_table(&p, &self.gen_index);
+        self.class_ip6 = class_ip6_table(&p);
+        if self.isn.spec() != &p.tcp.isn {
+            self.isn = IsnGen::new(&p.tcp.isn, rng);
+        }
+        if !self.ts.same_spec(&p.tcp.timestamps) {
+            self.ts = TsClock::new(&p.tcp.timestamps, self.uptime_at_origin, rng);
+        }
+        let v6 = p.ipv6.as_ref();
+        self.echo_rl = limiter(p.icmp.echo.rate_limit, self.echo_rl.take(), limits, rng);
+        self.unreach_rl = limiter(
+            p.icmp.unreachable.rate_limit,
+            self.unreach_rl.take(),
+            limits,
+            rng,
+        );
+        self.echo6_rl = limiter(
+            v6.and_then(|v| v.echo.rate_limit),
+            self.echo6_rl.take(),
+            limits,
+            rng,
+        );
+        self.err6_rl = limiter(
+            v6.and_then(|v| v.errors.rate_limit),
+            self.err6_rl.take(),
+            limits,
+            rng,
+        );
+        self.persona = p;
+        Ok(())
+    }
+
+    /// MSS this host advertises (the IPv6 value on an IPv6 address, when the persona has one).
+    pub(crate) fn own_mss(&self) -> u16 {
+        let p = &self.persona;
+        match (self.addr, p.ipv6.as_ref().and_then(|v| v.mss)) {
+            (IpAddr::V6(_), Some(m)) => m,
+            _ => p.tcp.syn_ack.mss.value,
+        }
+    }
+
+    /// Fragment reassembly of the host's address family, if the persona enables it.
+    fn fragments(&self) -> Option<FragmentSpec> {
+        match self.addr {
+            IpAddr::V4(_) => self.persona.ip.fragments,
+            IpAddr::V6(_) => self.persona.ipv6.as_ref().and_then(|v| v.fragments),
+        }
     }
 }
 
@@ -209,21 +330,25 @@ struct IpMeta<'a> {
     df: bool,
     id: u16,
     total_length: u16,
+    /// IPv4 options or IPv6 extension headers.
     options: &'a [u8],
     raw_header: &'a [u8],
     packet: &'a [u8],
+    version: u8,
+    flow: u32,
 }
 
 impl IpMeta<'_> {
     fn seen(&self) -> IpSeen {
         IpSeen {
-            version: 4,
+            version: self.version,
             ttl: self.ttl,
             tos: self.tos,
             df: self.df,
             id: self.id,
             total_length: self.total_length,
             options: HexBytes(self.options.to_vec()),
+            flow_label: self.flow,
         }
     }
 
@@ -232,7 +357,31 @@ impl IpMeta<'_> {
             df: self.df,
             tos: self.tos,
             id: Some(self.id),
+            flow: self.flow,
         }
+    }
+}
+
+/// An ICMP error the stack sends, independent of the address family.
+#[derive(Clone, Copy, Debug)]
+enum IcmpErr {
+    /// Destination unreachable with this ICMPv4 code (mapped for IPv6).
+    Unreachable(u8),
+    /// Port unreachable.
+    Port,
+    /// Protocol unreachable (IPv4) or unrecognised next header (IPv6, pointing at the byte).
+    Protocol { pointer: u32 },
+    /// Fragment reassembly time exceeded.
+    Reassembly,
+}
+
+/// ICMPv6 destination-unreachable code for a filter's ICMPv4 code (RFC 4443 §3.1 meanings).
+fn v6_unreach_code(v4: u8) -> u8 {
+    match v4 {
+        0 => icmp6::unreach::NO_ROUTE,
+        1 => icmp6::unreach::ADDRESS,
+        3 => icmp6::unreach::PORT,
+        _ => icmp6::unreach::ADMIN_PROHIBITED,
     }
 }
 
@@ -240,6 +389,11 @@ impl IpMeta<'_> {
 pub struct Stack {
     hosts: HashMap<IpAddr, Host>,
     limits: StackLimits,
+    ext: ExtendedLimits,
+    frags: Fragments,
+    /// Client SYNs of SYN-cookie handshakes in flight, oldest first.
+    cookie_syns: HashMap<(SocketAddr, SocketAddr), Arc<ClientSyn>>,
+    cookie_order: VecDeque<(SocketAddr, SocketAddr)>,
     rng: Rng,
     wall_at_origin: SystemTime,
     conns: HashMap<ConnId, Conn>,
@@ -258,15 +412,22 @@ pub struct Stack {
 }
 
 impl Stack {
-    /// Builds a stack. Every persona is validated.
+    /// Builds a stack with the default [`ExtendedLimits`]. Every persona is validated; an
+    /// IPv6 address needs a persona with an `ipv6` section.
     pub fn new(config: StackConfig, env: Arc<dyn Env>) -> Result<Stack, StackError> {
+        Stack::new_extended(config, ExtendedLimits::default(), env)
+    }
+
+    /// Builds a stack with explicit [`ExtendedLimits`].
+    pub fn new_extended(
+        config: StackConfig,
+        extended: ExtendedLimits,
+        env: Arc<dyn Env>,
+    ) -> Result<Stack, StackError> {
         let wall_at_origin = env.now().checked_sub(env.monotonic()).unwrap_or(UNIX_EPOCH);
         let mut rng = Rng::new(env);
         let mut hosts = HashMap::new();
         for h in &config.hosts {
-            if h.address.is_ipv6() {
-                return Err(StackError::Ipv6NotSupported(h.address));
-            }
             if hosts.contains_key(&h.address) {
                 return Err(StackError::DuplicateHost(h.address));
             }
@@ -284,6 +445,10 @@ impl Stack {
         Ok(Stack {
             hosts,
             limits: config.limits,
+            ext: extended,
+            frags: Fragments::default(),
+            cookie_syns: HashMap::new(),
+            cookie_order: VecDeque::new(),
             rng,
             wall_at_origin,
             conns: HashMap::new(),
@@ -355,7 +520,100 @@ impl Stack {
         if !self.pending.is_empty() {
             return Some(self.last_now);
         }
-        self.timers.first().map(|(d, _)| *d)
+        let conn = self.timers.first().map(|(d, _)| *d);
+        match (conn, self.frags.next_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Port surface of `addr`.
+    pub fn surface(&self, addr: IpAddr) -> Option<&Surface> {
+        self.hosts.get(&addr).map(|h| &h.surface)
+    }
+
+    /// The persona a connection runs with (the host's persona when it opened).
+    pub fn conn_persona(&self, id: ConnId) -> Option<&Arc<NetPersona>> {
+        self.conns.get(&id).map(|c| &c.persona)
+    }
+
+    /// Datagrams being reassembled from fragments.
+    pub fn fragment_queue_count(&self) -> usize {
+        self.frags.len()
+    }
+
+    /// The extended limits in force.
+    pub fn extended_limits(&self) -> &ExtendedLimits {
+        &self.ext
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Live changes
+    // -----------------------------------------------------------------------------------------
+
+    /// Replaces the port surface of `addr` at once. Connections in progress (established,
+    /// half-open, waiting in an accept queue, closing) are kept; only new segments, SYNs and
+    /// datagrams see the new port states.
+    pub fn set_surface(&mut self, addr: IpAddr, surface: Surface) -> Result<(), StackError> {
+        let h = self
+            .hosts
+            .get_mut(&addr)
+            .ok_or(StackError::UnknownHost(addr))?;
+        h.surface = surface;
+        Ok(())
+    }
+
+    /// Replaces the persona of `addr` (validated first). Connections keep the persona they
+    /// opened with; replies and new connections use the new one. Generators whose
+    /// specification is unchanged keep their state, so IP ID sequences, ISN counters and the
+    /// timestamp clock (the inferred uptime) continue.
+    pub fn set_persona(
+        &mut self,
+        addr: IpAddr,
+        persona: Arc<NetPersona>,
+    ) -> Result<(), StackError> {
+        let h = self
+            .hosts
+            .get_mut(&addr)
+            .ok_or(StackError::UnknownHost(addr))?;
+        h.set_persona(persona, &self.limits, &mut self.rng)
+    }
+
+    /// Starts serving another address.
+    pub fn add_host(&mut self, host: HostConfig) -> Result<(), StackError> {
+        if self.hosts.contains_key(&host.address) {
+            return Err(StackError::DuplicateHost(host.address));
+        }
+        let h = Host::new(&host, &self.limits, &mut self.rng)?;
+        self.hosts.insert(host.address, h);
+        Ok(())
+    }
+
+    /// Stops serving `addr`. Its connections are dropped without a packet (as if the address
+    /// had gone away) and reported closed (`evicted`). Returns false when it was not served.
+    pub fn remove_host(&mut self, addr: IpAddr) -> bool {
+        if !self.hosts.contains_key(&addr) {
+            return false;
+        }
+        let ids: Vec<ConnId> = self
+            .conns
+            .iter()
+            .filter(|(_, c)| c.local.ip() == addr)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.remove_conn(id);
+        }
+        self.listeners.retain(|l, _| l.ip() != addr);
+        self.cookie_syns.retain(|(l, _), _| l.ip() != addr);
+        self.cookie_order.retain(|(l, _)| l.ip() != addr);
+        self.hosts.remove(&addr);
+        true
+    }
+
+    /// Replaces the extended limits (they apply to what arrives next).
+    pub fn set_extended_limits(&mut self, extended: ExtendedLimits) {
+        self.ext = extended;
     }
 
     // -----------------------------------------------------------------------------------------
@@ -374,6 +632,7 @@ impl Stack {
     pub fn poll(&mut self, now: Duration) -> Actions {
         self.advance(now);
         self.run_pending(now);
+        self.expire_fragments(now);
         let due: Vec<ConnId> = self
             .timers
             .iter()
@@ -433,16 +692,13 @@ impl Stack {
     fn dispatch(&mut self, now: Duration, buf: &[u8]) {
         let version = buf.first().map(|b| b >> 4).unwrap_or(0);
         if version == 6 {
-            match ipv6::parse(buf) {
-                Ok(p) => self.anomaly(
-                    Some(IpAddr::V6(p.src)),
-                    Some(IpAddr::V6(p.dst)),
-                    AnomalyKind::Ipv6Unsupported,
-                ),
-                Err(e) => self.anomaly(None, None, AnomalyKind::Malformed(e)),
-            }
-            return;
+            self.dispatch_v6(now, buf, 0);
+        } else {
+            self.dispatch_v4(now, buf, 0);
         }
+    }
+
+    fn dispatch_v4(&mut self, now: Duration, buf: &[u8], depth: u8) {
         let p = match ipv4::parse(buf) {
             Ok(p) => p,
             Err(e) => {
@@ -466,6 +722,54 @@ impl Stack {
         }
         if p.header.is_fragment() {
             self.anomaly(Some(src), Some(dst), AnomalyKind::Fragment);
+            let spec = self.hosts.get(&dst).and_then(Host::fragments);
+            if let Some(spec) = spec
+                && depth == 0
+            {
+                let total = usize::from(p.header.total_length);
+                let packet = buf.get(..total).unwrap_or(buf);
+                let offset = u64::from(p.header.frag_offset) * 8;
+                let first = (offset == 0).then(|| FirstFrag {
+                    packet: packet.to_vec(),
+                    prefix: p.raw_header.to_vec(),
+                    nh_index: 0,
+                    next_header: p.header.protocol,
+                });
+                let key = FragKey {
+                    src,
+                    dst,
+                    id: u32::from(p.header.id),
+                    proto: p.header.protocol,
+                };
+                let max_payload = 65_535u64.saturating_sub(ipv4::MIN_HEADER_LEN as u64);
+                let frag = Fragment {
+                    offset,
+                    more: p.header.mf(),
+                    data: p.payload,
+                    first,
+                    max_payload,
+                };
+                if let Some((first, data)) = self.add_fragment(now, key, &spec, frag) {
+                    let mut whole = first.prefix;
+                    let len = whole.len().saturating_add(data.len());
+                    let Ok(len16) = u16::try_from(len) else {
+                        self.anomaly(Some(src), Some(dst), AnomalyKind::FragmentInvalid);
+                        return;
+                    };
+                    if whole.len() >= ipv4::MIN_HEADER_LEN {
+                        whole[2..4].copy_from_slice(&len16.to_be_bytes());
+                        // Keep DF and the reserved bit; clear MF and the offset.
+                        whole[6] &= 0xc0;
+                        whole[7] = 0;
+                        whole[10] = 0;
+                        whole[11] = 0;
+                        let ck = crate::wire::checksum::checksum(&whole).to_be_bytes();
+                        whole[10..12].copy_from_slice(&ck);
+                    }
+                    whole.extend_from_slice(&data);
+                    self.dispatch_v4(now, &whole, depth.saturating_add(1));
+                }
+            }
             return;
         }
         if !p.options.is_empty() {
@@ -489,6 +793,8 @@ impl Stack {
             options: p.options,
             raw_header: p.raw_header,
             packet: buf.get(..total).unwrap_or(buf),
+            version: 4,
+            flow: 0,
         };
         match p.header.protocol {
             ipv4::proto::TCP => self.on_tcp(now, &ipm, p.payload),
@@ -500,19 +806,270 @@ impl Stack {
                     .hosts
                     .get(&dst)
                     .is_some_and(|h| h.persona.icmp.protocol_unreachable);
-                if respond && let Some(h) = self.hosts.get_mut(&dst) {
-                    reply::icmp_unreachable(
-                        h,
-                        &mut self.rng,
-                        &mut self.out,
-                        now,
-                        2,
-                        src,
-                        ipm.packet,
-                        ipm.req(),
-                    );
+                if respond {
+                    self.icmp_error(now, &ipm, IcmpErr::Protocol { pointer: 9 });
                 }
             }
+        }
+    }
+
+    fn dispatch_v6(&mut self, now: Duration, buf: &[u8], depth: u8) {
+        let p = match ipv6::parse(buf) {
+            Ok(p) => p,
+            Err(e) => {
+                self.anomaly(None, None, AnomalyKind::Malformed(e));
+                return;
+            }
+        };
+        let src = IpAddr::V6(p.src);
+        let dst = IpAddr::V6(p.dst);
+        if !self.hosts.keys().any(IpAddr::is_ipv6) {
+            self.anomaly(Some(src), Some(dst), AnomalyKind::Ipv6Unsupported);
+            return;
+        }
+        let chain = match ipv6::walk(&p, self.ext.max_ipv6_extension_headers) {
+            Ok(c) => c,
+            Err(e) => {
+                self.anomaly(Some(src), Some(dst), AnomalyKind::Malformed(e));
+                return;
+            }
+        };
+        let multicast_ns = p.dst.is_multicast()
+            && chain.protocol == ipv6::next::ICMPV6
+            && chain.fragment.is_none()
+            && chain.payload.first() == Some(&icmp6::kind::NEIGHBOR_SOLICITATION);
+        let host_addr = if self.hosts.contains_key(&dst) {
+            dst
+        } else if multicast_ns
+            && let Some(t) = chain
+                .payload
+                .get(8..24)
+                .and_then(|b| <[u8; 16]>::try_from(b).ok())
+                .map(Ipv6Addr::from)
+            && self.hosts.contains_key(&IpAddr::V6(t))
+            && ipv6::solicited_node(t) == p.dst
+        {
+            IpAddr::V6(t)
+        } else {
+            self.anomaly(Some(src), Some(dst), AnomalyKind::UnknownDestination);
+            return;
+        };
+        let dad_probe = p.src.is_unspecified() && multicast_ns;
+        if (martian6(p.src) && !dad_probe) || src == host_addr {
+            self.anomaly(Some(src), Some(dst), AnomalyKind::MartianSource);
+            return;
+        }
+        if !p.trailing.is_empty() {
+            self.anomaly(Some(src), Some(dst), AnomalyKind::TrailingBytes);
+        }
+        if !chain.kinds.is_empty() {
+            self.anomaly(Some(src), Some(dst), AnomalyKind::Ipv6Extensions);
+        }
+        if chain.routing_segments_left.is_some_and(|n| n != 0) {
+            self.anomaly(Some(src), Some(dst), AnomalyKind::Ipv6Routing);
+            return;
+        }
+        if let Some(f) = chain.fragment
+            && !f.atomic()
+        {
+            self.anomaly(Some(src), Some(dst), AnomalyKind::Fragment);
+            let spec = self.hosts.get(&host_addr).and_then(Host::fragments);
+            if let Some(spec) = spec
+                && depth == 0
+            {
+                let offset = u64::from(f.offset) * 8;
+                let first = (offset == 0).then(|| FirstFrag {
+                    packet: p.packet.to_vec(),
+                    prefix: p.packet.get(..f.header_at).unwrap_or(&[]).to_vec(),
+                    nh_index: f.nh_index,
+                    next_header: f.next_header,
+                });
+                let key = FragKey {
+                    src,
+                    dst,
+                    id: f.id,
+                    proto: 0,
+                };
+                let frag = Fragment {
+                    offset,
+                    more: f.more,
+                    data: chain.payload,
+                    first,
+                    max_payload: 65_535 - 8,
+                };
+                if let Some((first, data)) = self.add_fragment(now, key, &spec, frag) {
+                    let mut whole = first.prefix;
+                    let payload_len = whole
+                        .len()
+                        .saturating_sub(ipv6::HEADER_LEN)
+                        .saturating_add(data.len());
+                    let Ok(len16) = u16::try_from(payload_len) else {
+                        self.anomaly(Some(src), Some(dst), AnomalyKind::FragmentInvalid);
+                        return;
+                    };
+                    if let Some(b) = whole.get_mut(first.nh_index) {
+                        *b = first.next_header;
+                    }
+                    if let Some(l) = whole.get_mut(4..6) {
+                        l.copy_from_slice(&len16.to_be_bytes());
+                    }
+                    whole.extend_from_slice(&data);
+                    self.dispatch_v6(now, &whole, depth.saturating_add(1));
+                }
+            }
+            return;
+        }
+        let ipm = IpMeta {
+            src,
+            dst: host_addr,
+            ttl: p.hop_limit,
+            tos: p.traffic_class,
+            df: false,
+            id: chain.fragment.map_or(0, |f| (f.id & 0xffff) as u16),
+            total_length: u16::try_from(p.packet.len()).unwrap_or(u16::MAX),
+            options: chain.extensions,
+            raw_header: p.packet.get(..chain.payload_at).unwrap_or(&[]),
+            packet: p.packet,
+            version: 6,
+            flow: p.flow_label,
+        };
+        match chain.protocol {
+            ipv6::next::TCP => self.on_tcp(now, &ipm, chain.payload),
+            ipv6::next::UDP => self.on_udp(now, &ipm, chain.payload),
+            ipv6::next::ICMPV6 => self.on_icmp6(now, &ipm, p.dst, p.hop_limit, chain.payload),
+            ipv6::next::NO_NEXT => {}
+            other => {
+                self.anomaly(Some(src), Some(dst), AnomalyKind::UnknownProtocol(other));
+                let respond = self.hosts.get(&host_addr).is_some_and(|h| {
+                    h.persona
+                        .ipv6
+                        .as_ref()
+                        .is_some_and(|v| v.unknown_next_header)
+                });
+                if respond && !p.dst.is_multicast() {
+                    let pointer = u32::try_from(chain.next_header_index).unwrap_or(6);
+                    self.icmp_error(now, &ipm, IcmpErr::Protocol { pointer });
+                }
+            }
+        }
+    }
+
+    /// Adds a fragment to its datagram; returns the datagram's first fragment and payload once
+    /// complete. Reports overlaps, drops and limits.
+    fn add_fragment(
+        &mut self,
+        now: Duration,
+        key: FragKey,
+        spec: &FragmentSpec,
+        frag: Fragment<'_>,
+    ) -> Option<(FirstFrag, Vec<u8>)> {
+        let r = self.frags.add(now, key, spec, &self.ext, frag);
+        let (peer, local) = (Some(key.src), Some(key.dst));
+        if r.overlapped {
+            self.anomaly(peer, local, AnomalyKind::FragmentOverlap);
+        }
+        if r.conflict {
+            self.anomaly(peer, local, AnomalyKind::FragmentConflict);
+        }
+        if let Some(k) = r.dropped
+            && k != AnomalyKind::FragmentOverlap
+        {
+            self.anomaly(peer, local, k);
+        }
+        if r.limited {
+            self.limit(LimitKind::Reassembly, peer);
+        }
+        r.complete
+    }
+
+    /// Gives up on fragmented datagrams past their deadline, answering with time exceeded
+    /// where the persona says so.
+    fn expire_fragments(&mut self, now: Duration) {
+        for e in self.frags.expire(now) {
+            self.anomaly(
+                Some(e.key.src),
+                Some(e.key.dst),
+                AnomalyKind::FragmentTimeout,
+            );
+            let Some(first) = e.first else {
+                continue;
+            };
+            if !e.time_exceeded || !self.hosts.contains_key(&e.key.dst) {
+                continue;
+            }
+            let (ttl, tos, df, id, flow) =
+                match (ipv4::parse(&first.packet), ipv6::parse(&first.packet)) {
+                    (Ok(p), _) => (p.header.ttl, p.header.tos, p.header.df(), p.header.id, 0),
+                    (_, Ok(p)) => (p.hop_limit, p.traffic_class, false, 0, p.flow_label),
+                    _ => continue,
+                };
+            let ipm = IpMeta {
+                src: e.key.src,
+                dst: e.key.dst,
+                ttl,
+                tos,
+                df,
+                id,
+                total_length: u16::try_from(first.packet.len()).unwrap_or(u16::MAX),
+                options: &[],
+                raw_header: &[],
+                packet: &first.packet,
+                version: if e.key.dst.is_ipv6() { 6 } else { 4 },
+                flow,
+            };
+            self.icmp_error(now, &ipm, IcmpErr::Reassembly);
+        }
+    }
+
+    /// Sends an ICMP error about the packet of `ipm` in the destination host's address family.
+    fn icmp_error(&mut self, now: Duration, ipm: &IpMeta<'_>, err: IcmpErr) -> bool {
+        let Some(h) = self.hosts.get_mut(&ipm.dst) else {
+            return false;
+        };
+        let req = ipm.req();
+        if ipm.dst.is_ipv4() {
+            let (kind, code) = match err {
+                IcmpErr::Unreachable(c) => (icmp::kind::DEST_UNREACHABLE, c),
+                IcmpErr::Port => (icmp::kind::DEST_UNREACHABLE, icmp::unreach::PORT),
+                IcmpErr::Protocol { .. } => (icmp::kind::DEST_UNREACHABLE, 2),
+                IcmpErr::Reassembly => (icmp::kind::TIME_EXCEEDED, 1),
+            };
+            reply::icmp_error(
+                h,
+                &mut self.rng,
+                &mut self.out,
+                now,
+                kind,
+                code,
+                ipm.src,
+                ipm.packet,
+                req,
+            )
+        } else {
+            let (kind, code, rest) = match err {
+                IcmpErr::Unreachable(c) => {
+                    (icmp6::kind::DEST_UNREACHABLE, v6_unreach_code(c), None)
+                }
+                IcmpErr::Port => (icmp6::kind::DEST_UNREACHABLE, icmp6::unreach::PORT, None),
+                IcmpErr::Protocol { pointer } => (
+                    icmp6::kind::PARAMETER_PROBLEM,
+                    1,
+                    Some(pointer.to_be_bytes()),
+                ),
+                IcmpErr::Reassembly => (icmp6::kind::TIME_EXCEEDED, 1, None),
+            };
+            reply::icmp6_error(
+                h,
+                &mut self.rng,
+                &mut self.out,
+                now,
+                kind,
+                code,
+                rest,
+                ipm.src,
+                ipm.packet,
+                req,
+            )
         }
     }
 
@@ -567,6 +1124,13 @@ impl Stack {
                 self.on_conn_segment(now, id, ipm, &seg, &opts);
                 return;
             }
+        }
+        if port_state == PortState::Open
+            && class == ProbeClass::Ack
+            && !seg.header.flags.any(TcpFlags::SYN | TcpFlags::RST)
+            && self.cookie_ack(now, ipm, &seg, &opts)
+        {
+            return;
         }
         match port_state {
             PortState::Filtered => {
@@ -636,21 +1200,14 @@ impl Stack {
     }
 
     fn filtered_reply(&mut self, now: Duration, ipm: &IpMeta<'_>) -> bool {
-        let Some(h) = self.hosts.get_mut(&ipm.dst) else {
+        let Some(h) = self.hosts.get(&ipm.dst) else {
             return false;
         };
         match h.surface.filtered_reply {
             FilteredReply::Silent => false,
-            FilteredReply::Unreachable(code) => reply::icmp_unreachable(
-                h,
-                &mut self.rng,
-                &mut self.out,
-                now,
-                code,
-                ipm.src,
-                ipm.packet,
-                ipm.req(),
-            ),
+            FilteredReply::Unreachable(code) => {
+                self.icmp_error(now, ipm, IcmpErr::Unreachable(code))
+            }
         }
     }
 
@@ -734,24 +1291,9 @@ impl Stack {
                 }
             }
         }
-        let listener = self.listeners.entry(local).or_default();
-        if listener.half_open + listener.queue.len() >= usize::from(persona.tcp.backlog) {
-            self.limit(LimitKind::Backlog, Some(remote.ip()));
-            if let ProbeReply::Reply(r) = &persona.tcp.on_backlog_full {
-                self.stateless(now, ReplyClass::OpenPortReset, r, ipm, seg, opts);
-            }
-            return;
+        if !seg.payload.is_empty() {
+            self.anomaly(Some(ipm.src), Some(ipm.dst), AnomalyKind::SynData);
         }
-        if !self.admit(remote.ip(), true) {
-            return;
-        }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        let Some(h) = self.hosts.get_mut(&ipm.dst) else {
-            return;
-        };
-        let iss = h.isn.next(&mut self.rng, now, local, remote);
-        let ts_offset = h.ts.offset(&mut self.rng, local.ip(), remote.ip());
         let view = SynView {
             mss: opts.mss,
             window_scale: opts.window_scale,
@@ -759,6 +1301,40 @@ impl Stack {
             timestamp: opts.timestamp.is_some(),
             ecn_setup: seg.header.flags.has(TcpFlags::ECE | TcpFlags::CWR),
         };
+        let cookies = persona.tcp.syn_cookies.as_ref();
+        if cookies.is_some_and(|c| c.when == CookieWhen::Always) {
+            self.cookie_syn_ack(now, ipm, seg, opts, view, client_syn);
+            return;
+        }
+        let listener = self.listeners.entry(local).or_default();
+        if listener.half_open + listener.queue.len() >= usize::from(persona.tcp.backlog) {
+            self.limit(LimitKind::Backlog, Some(remote.ip()));
+            if cookies.is_some() {
+                self.cookie_syn_ack(now, ipm, seg, opts, view, client_syn);
+                return;
+            }
+            if let ProbeReply::Reply(r) = &persona.tcp.on_backlog_full {
+                self.stateless(now, ReplyClass::OpenPortReset, r, ipm, seg, opts);
+            }
+            return;
+        }
+        if let Err(kind) = self.admit(remote.ip(), true) {
+            self.limit(kind, Some(remote.ip()));
+            if cookies.is_some()
+                && matches!(kind, LimitKind::HalfOpen | LimitKind::HalfOpenPerSource)
+            {
+                self.cookie_syn_ack(now, ipm, seg, opts, view, client_syn);
+            }
+            return;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let headroom = self.limits.max_buffered_bytes.saturating_sub(self.buffered);
+        let Some(h) = self.hosts.get_mut(&ipm.dst) else {
+            return;
+        };
+        let iss = h.isn.next(&mut self.rng, now, local, remote);
+        let ts_offset = h.ts.offset(&mut self.rng, local.ip(), remote.ip());
         let segin = SegIn {
             seq: seg.header.seq,
             ack: seg.header.ack,
@@ -773,10 +1349,26 @@ impl Stack {
             ts_base: h.ts.value(now, 0),
             persona: &persona,
             max_reasm_segs: self.limits.max_reassembly_segments,
-            headroom: 0,
+            max_sack_ranges: self.ext.max_sack_ranges,
+            headroom: if persona.tcp.syn_data == SynDataPolicy::Discard {
+                0
+            } else {
+                headroom
+            },
             out: Vec::new(),
+            anomalies: Vec::new(),
         };
-        let mut conn = Conn::passive(id, local, remote, iss, &segin, view, ts_offset, &mut ctx);
+        let init = ConnInit {
+            id,
+            local,
+            remote,
+            iss,
+            ts_offset,
+            persona: persona.clone(),
+            ts_clock: h.ts.clone(),
+            own_mss: h.own_mss(),
+        };
+        let mut conn = Conn::passive(init, &segin, view, &mut ctx);
         conn.client_syn = client_syn;
         let segs = std::mem::take(&mut ctx.out);
         for s in &segs {
@@ -791,6 +1383,7 @@ impl Stack {
                 None,
             );
         }
+        self.buffered = self.buffered.saturating_add(conn.buffered());
         self.conns.insert(id, conn);
         self.by_tuple.insert((local, remote), id);
         self.half_open += 1;
@@ -803,26 +1396,324 @@ impl Stack {
         self.reschedule(id);
     }
 
-    /// Checks global and per-source limits for a new connection; recycles TIME-WAIT if needed.
-    fn admit(&mut self, peer: IpAddr, half_open: bool) -> bool {
-        if self.conns.len() >= self.limits.max_connections && !self.recycle_time_wait() {
-            self.limit(LimitKind::Connections, Some(peer));
+    // -----------------------------------------------------------------------------------------
+    // SYN cookies
+    // -----------------------------------------------------------------------------------------
+
+    fn cookie_counter(now: Duration, spec: &SynCookieSpec) -> u64 {
+        let ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
+        ms / u64::from(spec.period_ms.max(1))
+    }
+
+    fn cookie_value(
+        key: (u64, u64),
+        spec: &SynCookieSpec,
+        local: SocketAddr,
+        remote: SocketAddr,
+        peer_isn: u32,
+        counter: u64,
+        mss_idx: u32,
+    ) -> u32 {
+        let cb = u32::from(spec.counter_bits.clamp(1, 8));
+        let mb = u32::from(spec.mss_bits.min(4));
+        let hb = 32 - cb - mb;
+        let h = keyed_hash(
+            key,
+            &[
+                &ip_bytes(local.ip()),
+                &local.port().to_be_bytes(),
+                &ip_bytes(remote.ip()),
+                &remote.port().to_be_bytes(),
+                &counter.to_be_bytes(),
+            ],
+        );
+        let hmask = (1u32 << hb) - 1;
+        let low = ((h & 0xffff_ffff) as u32).wrapping_add(peer_isn) & hmask;
+        let cmask = (1u32 << cb) - 1;
+        let c = ((counter & u64::from(cmask)) as u32) << (32 - cb);
+        let m = if mb == 0 {
+            0
+        } else {
+            (mss_idx & ((1u32 << mb) - 1)) << hb
+        };
+        c | m | low
+    }
+
+    /// Timestamp offset of a cookie connection: recomputable from the tuple alone.
+    fn cookie_ts_offset(&mut self, h_addr: IpAddr, local: SocketAddr, remote: SocketAddr) -> u32 {
+        let Some(h) = self.hosts.get(&h_addr) else {
+            return 0;
+        };
+        if h.persona.tcp.timestamps.offset == TsOffset::RandomPerConnection {
+            let v = keyed_hash(
+                h.cookie_key,
+                &[
+                    b"ts",
+                    &ip_bytes(local.ip()),
+                    &local.port().to_be_bytes(),
+                    &ip_bytes(remote.ip()),
+                    &remote.port().to_be_bytes(),
+                ],
+            );
+            (v & 0xffff_ffff) as u32
+        } else {
+            h.ts.offset(&mut self.rng, local.ip(), remote.ip())
+        }
+    }
+
+    /// Answers a SYN with a stateless SYN-ACK whose sequence number is a cookie.
+    fn cookie_syn_ack(
+        &mut self,
+        now: Duration,
+        ipm: &IpMeta<'_>,
+        seg: &TcpSegment<'_>,
+        opts: &ParsedOptions,
+        view: SynView,
+        client_syn: Option<Arc<ClientSyn>>,
+    ) {
+        let local = SocketAddr::new(ipm.dst, seg.header.dst_port);
+        let remote = SocketAddr::new(ipm.src, seg.header.src_port);
+        let ts_offset = self.cookie_ts_offset(ipm.dst, local, remote);
+        let Some(h) = self.hosts.get_mut(&ipm.dst) else {
+            return;
+        };
+        let persona = h.persona.clone();
+        let Some(spec) = persona.tcp.syn_cookies.as_ref() else {
+            return;
+        };
+        let sa = &persona.tcp.syn_ack;
+        let v = &persona.tcp.syn_validation;
+        let own = h.own_mss();
+        let peer_mss = view.mss.unwrap_or(v.default_peer_mss).max(v.min_peer_mss);
+        let idx = spec
+            .mss_table
+            .iter()
+            .rposition(|m| *m <= peer_mss)
+            .unwrap_or(0);
+        let counter = Self::cookie_counter(now, spec);
+        let iss = Self::cookie_value(
+            h.cookie_key,
+            spec,
+            local,
+            remote,
+            seg.header.seq,
+            counter,
+            u32::try_from(idx).unwrap_or(0),
+        );
+        let layout = spec.syn_ack_options.as_ref().unwrap_or(&sa.options);
+        let tsecr = match sa.tsecr {
+            TsEcrRule::Echo => opts.timestamp.map(|t| t.0).unwrap_or(0),
+            TsEcrRule::Zero => 0,
+        };
+        let mut tsval = h.ts.value(now, ts_offset);
+        if spec.options_in_timestamp && view.timestamp {
+            let ws = u32::from(view.window_scale.map_or(0x0f, |w| w.min(14)));
+            let bits =
+                ws | (u32::from(view.sack_permitted) << 4) | (u32::from(view.ecn_setup) << 5);
+            let base = tsval;
+            tsval = (base & !0x3f) | bits;
+            if conn::seq_gt(tsval, base) {
+                tsval = tsval.wrapping_sub(64);
+            }
+        }
+        let mss = if sa.mss.clamp_to_peer {
+            view.mss.map_or(own, |m| m.min(own))
+        } else {
+            own
+        };
+        let values = OptionValues {
+            mss,
+            window_scale: sa.window_scale,
+            timestamp: (tsval, tsecr),
+            sack_blocks: SackBlocks::default(),
+        };
+        let rendered = layout.render(&view, &values);
+        let mut flags = TcpFlags::SYN | TcpFlags::ACK;
+        if view.ecn_setup {
+            flags |= sa.ecn.setup_reply.0;
+        }
+        let out = conn::SegOut {
+            seq: iss,
+            ack: seg.header.seq.wrapping_add(1),
+            flags: TcpFlags(flags),
+            window: conn::eval_window(&sa.window, &view, own, peer_mss),
+            x2: sa.quirks.x2,
+            urgent: conn::urgent_value(sa.quirks.urgent, seg.header.urgent),
+            options: rendered.bytes,
+            payload: Vec::new(),
+            class: ReplyClass::SynAck,
+            ect: false,
+        };
+        reply::send_tcp(
+            h,
+            &mut self.rng,
+            &mut self.out,
+            local,
+            remote,
+            &out,
+            None,
+            None,
+        );
+        if let Some(cs) = client_syn {
+            let key = (local, remote);
+            if self.cookie_syns.insert(key, cs).is_none() {
+                self.cookie_order.push_back(key);
+            }
+            while self.cookie_syns.len() > self.ext.max_cookie_syns {
+                match self.cookie_order.pop_front() {
+                    Some(k) => {
+                        self.cookie_syns.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    /// Completes a SYN-cookie handshake when `seg` (an ACK matching no connection on an open
+    /// port) acknowledges a valid cookie. Returns true when the segment was consumed.
+    fn cookie_ack(
+        &mut self,
+        now: Duration,
+        ipm: &IpMeta<'_>,
+        seg: &TcpSegment<'_>,
+        opts: &ParsedOptions,
+    ) -> bool {
+        let local = SocketAddr::new(ipm.dst, seg.header.dst_port);
+        let remote = SocketAddr::new(ipm.src, seg.header.src_port);
+        let Some(h) = self.hosts.get(&ipm.dst) else {
+            return false;
+        };
+        let persona = h.persona.clone();
+        let Some(spec) = persona.tcp.syn_cookies.as_ref() else {
+            return false;
+        };
+        let cookie = seg.header.ack.wrapping_sub(1);
+        let peer_isn = seg.header.seq.wrapping_sub(1);
+        let cb = u32::from(spec.counter_bits.clamp(1, 8));
+        let mb = u32::from(spec.mss_bits.min(4));
+        let hb = 32 - cb - mb;
+        let cmask = (1u32 << cb) - 1;
+        let current = Self::cookie_counter(now, spec);
+        let age = ((current as u32) & cmask).wrapping_sub(cookie >> (32 - cb)) & cmask;
+        if age >= u32::from(spec.valid_periods) {
             return false;
         }
-        if half_open && self.half_open >= self.limits.max_half_open {
-            self.limit(LimitKind::HalfOpen, Some(peer));
+        let counter = current.saturating_sub(u64::from(age));
+        let idx = if mb == 0 {
+            0
+        } else {
+            (cookie >> hb) & ((1u32 << mb) - 1)
+        };
+        let Some(&mss) = spec
+            .mss_table
+            .get(usize::try_from(idx).unwrap_or(usize::MAX))
+        else {
             return false;
+        };
+        if Self::cookie_value(h.cookie_key, spec, local, remote, peer_isn, counter, idx) != cookie {
+            return false;
+        }
+        let listener_full = self
+            .listeners
+            .get(&local)
+            .is_some_and(|l| l.queue.len() >= usize::from(persona.tcp.backlog));
+        if listener_full {
+            self.limit(LimitKind::Backlog, Some(remote.ip()));
+            return true;
+        }
+        if let Err(kind) = self.admit(remote.ip(), false) {
+            self.limit(kind, Some(remote.ip()));
+            return true;
+        }
+        let (ws, sack, ecn) = match opts.timestamp {
+            Some((_, tsecr)) if spec.options_in_timestamp => {
+                let w = tsecr & 0x0f;
+                (
+                    (w != 0x0f).then_some(u8::try_from(w).unwrap_or(0)),
+                    tsecr & 0x10 != 0,
+                    tsecr & 0x20 != 0,
+                )
+            }
+            _ => (None, false, false),
+        };
+        let view = SynView {
+            mss: Some(mss),
+            window_scale: ws,
+            sack_permitted: sack,
+            timestamp: opts.timestamp.is_some(),
+            ecn_setup: ecn,
+        };
+        let ts_offset = self.cookie_ts_offset(ipm.dst, local, remote);
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let Some(h) = self.hosts.get(&ipm.dst) else {
+            return true;
+        };
+        let layout = spec
+            .syn_ack_options
+            .clone()
+            .unwrap_or_else(|| persona.tcp.syn_ack.options.clone());
+        let segin = SegIn {
+            seq: seg.header.seq,
+            ack: seg.header.ack,
+            flags: seg.header.flags,
+            window: seg.header.window,
+            urgent: seg.header.urgent,
+            opts,
+            payload: seg.payload,
+        };
+        let mut ctx = Ctx {
+            now,
+            ts_base: h.ts.value(now, 0),
+            persona: &persona,
+            max_reasm_segs: self.limits.max_reassembly_segments,
+            max_sack_ranges: self.ext.max_sack_ranges,
+            headroom: 0,
+            out: Vec::new(),
+            anomalies: Vec::new(),
+        };
+        let init = ConnInit {
+            id,
+            local,
+            remote,
+            iss: cookie,
+            ts_offset,
+            persona: persona.clone(),
+            ts_clock: h.ts.clone(),
+            own_mss: h.own_mss(),
+        };
+        let mut conn = Conn::from_cookie(init, &segin, view, &layout, &mut ctx);
+        conn.client_syn = self.cookie_syns.remove(&(local, remote));
+        self.cookie_order.retain(|k| *k != (local, remote));
+        self.conns.insert(id, conn);
+        self.by_tuple.insert((local, remote), id);
+        self.sources.entry(remote.ip()).or_default().conns += 1;
+        self.listeners.entry(local).or_default();
+        self.after_conn(id, false);
+        // The ACK may carry data or a FIN.
+        if !seg.payload.is_empty() || seg.header.flags.any(TcpFlags::FIN) {
+            self.with_conn(id, now, |c, ctx| c.on_segment(ctx, &segin));
+        }
+        true
+    }
+
+    /// Checks global and per-source limits for a new connection; recycles TIME-WAIT if needed.
+    fn admit(&mut self, peer: IpAddr, half_open: bool) -> Result<(), LimitKind> {
+        if self.conns.len() >= self.limits.max_connections && !self.recycle_time_wait() {
+            return Err(LimitKind::Connections);
+        }
+        if half_open && self.half_open >= self.limits.max_half_open {
+            return Err(LimitKind::HalfOpen);
         }
         let s = self.sources.get(&peer);
         if half_open && s.is_some_and(|s| s.half_open >= self.limits.max_half_open_per_source) {
-            self.limit(LimitKind::HalfOpenPerSource, Some(peer));
-            return false;
+            return Err(LimitKind::HalfOpenPerSource);
         }
         if s.is_some_and(|s| s.conns >= self.limits.max_connections_per_source) {
-            self.limit(LimitKind::ConnectionsPerSource, Some(peer));
-            return false;
+            return Err(LimitKind::ConnectionsPerSource);
         }
-        true
+        Ok(())
     }
 
     fn recycle_time_wait(&mut self) -> bool {
@@ -848,19 +1739,28 @@ impl Stack {
     ) -> Option<R> {
         let conn = self.conns.get_mut(&id)?;
         let host = self.hosts.get_mut(&conn.local.ip())?;
-        let persona = host.persona.clone();
+        let persona = conn.persona.clone();
         let before = conn.buffered();
         let was_half_open = conn.is_half_open();
         let mut ctx = Ctx {
             now,
-            ts_base: host.ts.value(now, 0),
+            ts_base: conn.ts_clock.value(now, 0),
             persona: &persona,
             max_reasm_segs: self.limits.max_reassembly_segments,
+            max_sack_ranges: self.ext.max_sack_ranges,
             headroom: self.limits.max_buffered_bytes.saturating_sub(self.buffered),
             out: Vec::new(),
+            anomalies: Vec::new(),
         };
         let r = f(conn, &mut ctx);
         let segs = std::mem::take(&mut ctx.out);
+        for kind in std::mem::take(&mut ctx.anomalies) {
+            self.out.event(NetEvent::Anomaly(Anomaly {
+                peer: Some(conn.remote.ip()),
+                local: Some(conn.local.ip()),
+                kind,
+            }));
+        }
         let after = conn.buffered();
         self.buffered = self.buffered.saturating_sub(before).saturating_add(after);
         let (local, remote) = (conn.local, conn.remote);
@@ -1045,10 +1945,11 @@ impl Stack {
         }
         let local = SocketAddr::new(ipm.dst, d.dst_port);
         let remote = SocketAddr::new(ipm.src, d.src_port);
-        let Some(h) = self.hosts.get_mut(&ipm.dst) else {
+        let Some(h) = self.hosts.get(&ipm.dst) else {
             return;
         };
         let state = h.surface.udp.state(d.dst_port);
+        let closed_reply = h.persona.udp.closed_port;
         let replied = match state {
             PortState::Open => {
                 self.out.app.push(AppEvent::Datagram(Datagram {
@@ -1058,17 +1959,8 @@ impl Stack {
                 }));
                 false
             }
-            PortState::Closed => match h.persona.udp.closed_port {
-                UdpClosedReply::PortUnreachable => reply::icmp_unreachable(
-                    h,
-                    &mut self.rng,
-                    &mut self.out,
-                    now,
-                    icmp::unreach::PORT,
-                    ipm.src,
-                    ipm.packet,
-                    ipm.req(),
-                ),
+            PortState::Closed => match closed_reply {
+                UdpClosedReply::PortUnreachable => self.icmp_error(now, ipm, IcmpErr::Port),
                 UdpClosedReply::Silent => false,
             },
             PortState::Filtered => self.filtered_reply(now, ipm),
@@ -1150,6 +2042,105 @@ impl Stack {
         }));
     }
 
+    /// ICMPv6 addressed to a served host (`dst_raw` is the packet's own destination, which is
+    /// the solicited-node group for a multicast neighbour solicitation).
+    fn on_icmp6(
+        &mut self,
+        now: Duration,
+        ipm: &IpMeta<'_>,
+        dst_raw: Ipv6Addr,
+        hop_limit: u8,
+        l4: &[u8],
+    ) {
+        let m = match icmp::parse(l4) {
+            Ok(m) => m,
+            Err(e) => {
+                self.anomaly(Some(ipm.src), Some(ipm.dst), AnomalyKind::Malformed(e));
+                return;
+            }
+        };
+        let IpAddr::V6(src6) = ipm.src else {
+            return;
+        };
+        if !icmp6::checksum_ok(src6, dst_raw, l4) {
+            self.anomaly(Some(ipm.src), Some(ipm.dst), AnomalyKind::BadIcmpChecksum);
+            return;
+        }
+        let Some(h) = self.hosts.get_mut(&ipm.dst) else {
+            return;
+        };
+        let persona = h.persona.clone();
+        let Some(v6) = persona.ipv6.as_ref() else {
+            return;
+        };
+        let replied = match m.kind {
+            icmp6::kind::ECHO_REQUEST if h.surface.icmp_echo && !dst_raw.is_multicast() => {
+                reply::icmp6_echo_reply(
+                    h,
+                    &mut self.rng,
+                    &mut self.out,
+                    now,
+                    ipm.src,
+                    &m,
+                    ipm.req(),
+                )
+            }
+            icmp6::kind::NEIGHBOR_SOLICITATION => {
+                // Validity checks of RFC 4861 §7.1.1.
+                let ns = icmp6::parse_solicitation(m.data);
+                let dad = src6.is_unspecified();
+                let valid = match &ns {
+                    Some(ns) => {
+                        hop_limit == 255
+                            && m.code == 0
+                            && !ns.malformed_options
+                            && !ns.target.is_multicast()
+                            && IpAddr::V6(ns.target) == ipm.dst
+                            && (!dad
+                                || (ns.source_lla.is_none()
+                                    && dst_raw == ipv6::solicited_node(ns.target)))
+                    }
+                    None => false,
+                };
+                match (ns, &v6.neighbor) {
+                    (Some(ns), Some(spec)) if valid && (!dad || spec.answer_dad) => {
+                        reply::neighbor_advert(
+                            h,
+                            &mut self.rng,
+                            &mut self.out,
+                            spec,
+                            src6,
+                            &ns,
+                            ipm.req(),
+                        );
+                        true
+                    }
+                    (_, _) if !valid => {
+                        self.anomaly(
+                            Some(ipm.src),
+                            Some(ipm.dst),
+                            AnomalyKind::BadNeighborSolicitation,
+                        );
+                        false
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        self.out.event(NetEvent::Icmp(IcmpSeen {
+            peer: ipm.src,
+            local: ipm.dst,
+            kind: m.kind,
+            code: m.code,
+            ident: m.ident(),
+            sequence: m.sequence(),
+            payload_len: m.data.len(),
+            replied,
+            ip: ipm.seen(),
+        }));
+    }
+
     fn wall_ms(&self, now: Duration) -> u32 {
         let wall = self.wall_at_origin + now;
         let ms = wall
@@ -1210,13 +2201,14 @@ impl Stack {
         remote: SocketAddr,
     ) -> Result<ConnId, ConnError> {
         self.advance(now);
-        if !self.hosts.contains_key(&local.ip()) || local.is_ipv6() || remote.is_ipv6() {
+        if !self.hosts.contains_key(&local.ip()) || local.is_ipv6() != remote.is_ipv6() {
             return Err(ConnError::AddrUnavailable);
         }
         if self.by_tuple.contains_key(&(local, remote)) {
             return Err(ConnError::AddrUnavailable);
         }
-        if !self.admit(remote.ip(), false) {
+        if let Err(kind) = self.admit(remote.ip(), false) {
+            self.limit(kind, Some(remote.ip()));
             return Err(ConnError::Limit);
         }
         let id = self.next_id;
@@ -1233,10 +2225,22 @@ impl Stack {
             ts_base: h.ts.value(now, 0),
             persona: &persona,
             max_reasm_segs: self.limits.max_reassembly_segments,
+            max_sack_ranges: self.ext.max_sack_ranges,
             headroom: 0,
             out: Vec::new(),
+            anomalies: Vec::new(),
         };
-        let conn = Conn::active(id, local, remote, iss, ts_offset, &mut ctx);
+        let init = ConnInit {
+            id,
+            local,
+            remote,
+            iss,
+            ts_offset,
+            persona: persona.clone(),
+            ts_clock: h.ts.clone(),
+            own_mss: h.own_mss(),
+        };
+        let conn = Conn::active(init, &mut ctx);
         for s in &ctx.out {
             reply::send_tcp(
                 h,
@@ -1319,6 +2323,33 @@ impl Stack {
         });
     }
 
+    /// Turns Nagle's algorithm off (`true`) or back to the persona's setting (`false`) for one
+    /// connection, like `TCP_NODELAY`.
+    pub fn set_nodelay(&mut self, id: ConnId, nodelay: bool) -> Result<(), ConnError> {
+        let c = self.conns.get_mut(&id).ok_or(ConnError::NotFound)?;
+        c.set_nodelay(nodelay);
+        self.mark_pending(id);
+        Ok(())
+    }
+
+    /// Queues `data` as urgent data (`MSG_OOB`): the urgent pointer marks its last byte per
+    /// the persona's urgent convention. Returns how much was accepted.
+    pub fn send_urgent(&mut self, id: ConnId, data: &[u8]) -> Result<usize, ConnError> {
+        let headroom = self.limits.max_buffered_bytes.saturating_sub(self.buffered);
+        let c = self.conns.get_mut(&id).ok_or(ConnError::NotFound)?;
+        let n = c.app_send_urgent(data, headroom)?;
+        self.buffered = self.buffered.saturating_add(n);
+        self.mark_pending(id);
+        Ok(n)
+    }
+
+    /// Takes the urgent byte held out of band, when the persona keeps urgent data out of band
+    /// and one has arrived.
+    pub fn recv_urgent(&mut self, id: ConnId) -> Result<Option<u8>, ConnError> {
+        let c = self.conns.get_mut(&id).ok_or(ConnError::NotFound)?;
+        Ok(c.app_recv_urgent())
+    }
+
     /// Sends a UDP datagram from `local` (a decoy address and port) to `remote`.
     pub fn send_udp(
         &mut self,
@@ -1330,7 +2361,7 @@ impl Stack {
             .hosts
             .get_mut(&local.ip())
             .ok_or(ConnError::AddrUnavailable)?;
-        if remote.is_ipv6() {
+        if remote.is_ipv6() != local.is_ipv6() {
             return Err(ConnError::AddrUnavailable);
         }
         reply::send_udp(h, &mut self.rng, &mut self.out, local, remote, payload);
@@ -1346,6 +2377,10 @@ impl Stack {
 
 fn martian(a: Ipv4Addr) -> bool {
     a.is_unspecified() || a.is_multicast() || a.is_broadcast() || a.is_loopback()
+}
+
+fn martian6(a: Ipv6Addr) -> bool {
+    a.is_unspecified() || a.is_multicast() || a.is_loopback() || a.to_ipv4_mapped().is_some()
 }
 
 fn client_syn_of(

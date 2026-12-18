@@ -355,6 +355,25 @@ pub enum TelnetEventKind {
         /// Why.
         reason: EndReason,
     },
+    /// A `START_TLS` handshake ran.
+    StartTls {
+        /// Whether it completed.
+        ok: bool,
+        /// Negotiated parameters.
+        tls: Option<rsh_base::TlsSummary>,
+        /// Why it failed.
+        error: Option<String>,
+        /// Stage it happened in.
+        stage: Stage,
+    },
+    /// A subnegotiation the engine answered (`charset`, `linemode`, `subneg_replies`).
+    SubnegAnswered {
+        /// Option.
+        option: TelnetOption,
+        /// The payload sent (unescaped).
+        #[serde(with = "hex_bytes")]
+        payload: Vec<u8>,
+    },
 }
 
 /// One negotiation received from the client, in order.

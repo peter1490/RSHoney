@@ -88,6 +88,11 @@ pub struct PathRules {
     /// Windows: generate and accept 8.3 short names.
     #[serde(default)]
     pub short_names: bool,
+    /// Windows: accept named alternate data streams (`name:stream` and
+    /// `name:stream:$DATA`) on the last component of a path. Off: such names are refused
+    /// with [`VfsError::InvalidName`].
+    #[serde(default)]
+    pub alternate_streams: bool,
     /// Link count reported for directories.
     pub dir_link_count: DirLinkCount,
     /// Allocation unit used to report block counts.
@@ -169,6 +174,9 @@ pub(crate) struct Parsed {
     pub trailing_sep: bool,
     /// The last syntactic component was `.` or `..`.
     pub last_is_dot: bool,
+    /// Named alternate data stream of the last component (Windows, when the rules accept
+    /// them), as written.
+    pub stream: Option<String>,
 }
 
 const WIN_FORBIDDEN: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
@@ -299,13 +307,24 @@ impl PathRules {
         let mut comps = Vec::new();
         let mut last_is_dot = false;
         let mut trailing_sep = false;
+        let mut stream: Option<String> = None;
         for raw in rest.split(|c| self.is_sep(c)) {
             if raw.is_empty() {
                 trailing_sep = true;
                 continue;
             }
             trailing_sep = false;
-            let comp = self.parse_component(raw, anomalies)?;
+            // A stream names part of the last component only.
+            if stream.is_some() {
+                anomalies.insert(AnomalyKind::StreamSyntax);
+                return Err(VfsError::InvalidName);
+            }
+            let (comp, s) = self.parse_component_stream(raw, anomalies)?;
+            if s.is_some() && !matches!(comp, Comp::Name(_)) {
+                anomalies.insert(AnomalyKind::StreamSyntax);
+                return Err(VfsError::InvalidName);
+            }
+            stream = s;
             last_is_dot = matches!(comp, Comp::Cur | Comp::Parent);
             if comp == Comp::Parent && self.dotdot == DotDot::Reject {
                 anomalies.insert(AnomalyKind::DotDot);
@@ -320,11 +339,16 @@ impl PathRules {
         if comps.is_empty() {
             trailing_sep = false;
         }
+        if stream.is_some() && trailing_sep {
+            anomalies.insert(AnomalyKind::StreamSyntax);
+            return Err(VfsError::InvalidName);
+        }
         Ok(Parsed {
             anchor,
             comps,
             trailing_sep,
             last_is_dot,
+            stream,
         })
     }
 
@@ -375,6 +399,53 @@ impl PathRules {
         } else {
             Ok((Anchor::Relative, s))
         }
+    }
+
+    /// One component with its named stream, when the rules accept streams.
+    fn parse_component_stream(
+        &self,
+        raw: &str,
+        anomalies: &mut BTreeSet<AnomalyKind>,
+    ) -> Result<(Comp, Option<String>), VfsError> {
+        if self.flavor != Flavor::Windows || !self.alternate_streams || !raw.contains(':') {
+            return Ok((self.parse_component(raw, anomalies)?, None));
+        }
+        // `name::$DATA` is the default stream: handled (or refused) as before.
+        if self.strip_default_stream
+            && let Some(split) = raw.len().checked_sub(DEFAULT_STREAM.len())
+            && raw
+                .get(split..)
+                .is_some_and(|t| t.eq_ignore_ascii_case(DEFAULT_STREAM))
+            && raw.get(..split).is_some_and(|h| !h.contains(':'))
+        {
+            return Ok((self.parse_component(raw, anomalies)?, None));
+        }
+        let mut parts = raw.splitn(3, ':');
+        let name = parts.next().unwrap_or_default();
+        let stream = parts.next().unwrap_or_default();
+        let kind = parts.next();
+        let bad = |anomalies: &mut BTreeSet<AnomalyKind>| {
+            anomalies.insert(AnomalyKind::StreamSyntax);
+            Err(VfsError::InvalidName)
+        };
+        if let Some(k) = kind
+            && !k.eq_ignore_ascii_case("$DATA")
+        {
+            return bad(anomalies);
+        }
+        if name.is_empty() || stream.is_empty() {
+            return bad(anomalies);
+        }
+        if stream
+            .chars()
+            .any(|c| c == '\0' || c == '/' || c == '\\' || c == ':' || (c as u32) < 0x20)
+        {
+            return bad(anomalies);
+        }
+        self.check_len(stream, anomalies)?;
+        anomalies.insert(AnomalyKind::AlternateStream);
+        let comp = self.parse_component(name, anomalies)?;
+        Ok((comp, Some(stream.to_owned())))
     }
 
     fn parse_component(
@@ -573,6 +644,7 @@ pub(crate) mod tests {
             strip_trailing_dots_spaces: false,
             strip_default_stream: false,
             short_names: false,
+            alternate_streams: false,
             dir_link_count: DirLinkCount::SubdirsPlusTwo,
             block_size: 4096,
         }
@@ -595,6 +667,7 @@ pub(crate) mod tests {
             strip_trailing_dots_spaces: true,
             strip_default_stream: true,
             short_names: true,
+            alternate_streams: false,
             dir_link_count: DirLinkCount::One,
             block_size: 4096,
         }

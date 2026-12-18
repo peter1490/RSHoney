@@ -10,10 +10,11 @@ use rsh_base::Env;
 use rsh_handler_sdk::abi::{self, DeterministicInputs, HandlerResult, Invocation};
 use serde::{Deserialize, Serialize};
 use wasmtime::{
-    Config, Engine, InstancePre, Linker, Module, ResourceLimiter, Store, Trap, WasmBacktraceDetails,
+    Cache, CacheConfig, Config, Engine, InstanceAllocationStrategy, InstancePre, Linker, Module,
+    PoolingAllocationConfig, ResourceLimiter, Store, Trap, WasmBacktraceDetails,
 };
 
-use crate::config::HostConfig;
+use crate::config::{CallLimits, HostConfig, ModuleLimits};
 use crate::error::{LoadError, ScriptError};
 use crate::metrics::{CallOutcome, HandlerMetrics, Metrics};
 use crate::module::{self, ModuleInfo, ModuleSet, ModuleSource};
@@ -43,11 +44,25 @@ pub struct ScriptHost {
     config: HostConfig,
     trust: TrustStore,
     env: Arc<dyn Env>,
-    deadline_ticks: u64,
     active: RwLock<Arc<HashMap<String, Arc<LoadedModule>>>>,
     cache: Mutex<HashMap<[u8; 32], Module>>,
+    /// Serialises `install`, `upsert` and `remove`, so concurrent changes of the module set
+    /// apply one after the other and none is lost.
+    admin: Mutex<()>,
     metrics: Metrics,
+    /// Memory of a pool slot, when instances come from a pool: no limit may exceed it.
+    pool_memory: Option<u64>,
     _ticker: EpochTicker,
+}
+
+/// The limits of one call, after [`HostConfig::handler_limits`].
+#[derive(Clone, Copy, Debug)]
+struct Effective {
+    fuel: u64,
+    deadline_ticks: u64,
+    max_memory: usize,
+    max_output: usize,
+    max_delay_ms: u32,
 }
 
 impl std::fmt::Debug for ScriptHost {
@@ -64,6 +79,8 @@ struct LoadedModule {
     digest: [u8; 32],
     pre: InstancePre<CallState>,
     handlers: HashSet<String>,
+    /// Limits given with this version of the module ([`ScriptHost::upsert_with_limits`]).
+    limits: Option<ModuleLimits>,
 }
 
 /// Per-call store data: the resource limiter and what it refused.
@@ -161,7 +178,7 @@ impl Drop for EpochTicker {
     }
 }
 
-fn engine_config(cfg: &HostConfig) -> Config {
+fn engine_config(cfg: &HostConfig) -> Result<Config, LoadError> {
     let mut c = Config::new();
     // CPU bound (deterministic) and wall-clock bound (backstop).
     c.consume_fuel(true);
@@ -179,7 +196,84 @@ fn engine_config(cfg: &HostConfig) -> Config {
     c.wasm_stack_switching(false);
     c.wasm_backtrace_details(WasmBacktraceDetails::Disable);
     c.max_wasm_stack(usize::try_from(cfg.max_wasm_stack_bytes).unwrap_or(512 * 1024));
-    c
+    if let Some(dir) = &cfg.cache_dir {
+        let mut cache = CacheConfig::new();
+        cache
+            .with_directory(dir.clone())
+            .with_files_total_size_soft_limit(cfg.cache_max_bytes);
+        let cache = Cache::new(cache).map_err(|e| LoadError::Config {
+            message: format!("compilation cache {}: {e}", dir.display()),
+        })?;
+        c.cache(Some(cache));
+    }
+    if let Some(p) = &cfg.pooling {
+        if p.max_instances == 0 {
+            return Err(LoadError::Config {
+                message: "pooling.max_instances must be positive".into(),
+            });
+        }
+        let max_memory = pool_memory(cfg);
+        let mut pool = PoolingAllocationConfig::new();
+        pool.total_core_instances(p.max_instances)
+            .total_memories(p.max_instances)
+            .total_tables(p.max_instances.saturating_mul(4))
+            .max_memories_per_module(1)
+            .max_tables_per_module(4)
+            .max_memory_size(to_usize(max_memory))
+            .table_elements(to_usize(u64::from(cfg.max_table_elements)))
+            .max_unused_warm_slots(p.max_unused_warm_slots.min(p.max_instances));
+        c.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+    }
+    Ok(c)
+}
+
+/// Memory of a pool slot: the largest memory limit of the configuration.
+fn pool_memory(cfg: &HostConfig) -> u64 {
+    cfg.handler_limits
+        .values()
+        .filter_map(|l| l.max_memory_bytes)
+        .fold(cfg.max_memory_bytes, u64::max)
+}
+
+/// Checks one set of call limits (`what` names it in errors).
+fn check_call_limits(what: &str, l: &CallLimits, pool: Option<u64>) -> Result<(), LoadError> {
+    if l.fuel_per_call == Some(0) || l.timeout_ms == Some(0) {
+        return Err(LoadError::Config {
+            message: format!("{what}: fuel_per_call and timeout_ms must be positive"),
+        });
+    }
+    if let (Some(pool), Some(m)) = (pool, l.max_memory_bytes)
+        && m > pool
+    {
+        return Err(LoadError::Config {
+            message: format!(
+                "{what}: max_memory_bytes {m} exceeds the pool's {pool} bytes per instance"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Checks the overrides of [`HostConfig::handler_limits`].
+fn check_limits(cfg: &HostConfig) -> Result<(), LoadError> {
+    for (key, l) in &cfg.handler_limits {
+        let parts: Vec<&str> = key.split('/').collect();
+        if key.is_empty() || parts.len() > 2 || parts.iter().any(|p| p.is_empty()) {
+            return Err(LoadError::Config {
+                message: format!(
+                    "handler_limits key {key:?}: expected <module> or <module>/<handler>"
+                ),
+            });
+        }
+        if l.fuel_per_call == Some(0) || l.timeout_ms == Some(0) {
+            return Err(LoadError::Config {
+                message: format!(
+                    "handler_limits.{key}: fuel_per_call and timeout_ms must be positive"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn to_usize(v: u64) -> usize {
@@ -194,27 +288,63 @@ impl ScriptHost {
                 message: "timeout_ms, epoch_tick_ms and fuel_per_call must be positive".into(),
             });
         }
+        check_limits(&config)?;
         let trust = TrustStore::from_policy(&config.signatures)?;
-        let engine = Engine::new(&engine_config(&config)).map_err(|e| LoadError::Config {
+        let engine = Engine::new(&engine_config(&config)?).map_err(|e| LoadError::Config {
             message: format!("wasmtime engine: {e}"),
         })?;
         let ticker = EpochTicker::start(&engine, Duration::from_millis(config.epoch_tick_ms))?;
-        // One extra tick: the current epoch may be about to end when a call starts.
-        let deadline_ticks = config
-            .timeout_ms
-            .div_ceil(config.epoch_tick_ms)
-            .saturating_add(1);
         Ok(Self {
             engine,
-            config,
             trust,
             env,
-            deadline_ticks,
             active: RwLock::new(Arc::new(HashMap::new())),
             cache: Mutex::new(HashMap::new()),
+            admin: Mutex::new(()),
             metrics: Metrics::default(),
+            pool_memory: config.pooling.as_ref().map(|_| pool_memory(&config)),
+            config,
             _ticker: ticker,
         })
+    }
+
+    /// The limits of a call of `handler` in `module` (`None`: the module's description),
+    /// with the limits given with the module, if any.
+    fn limits_for(
+        &self,
+        module: &str,
+        handler: Option<&str>,
+        given: Option<&ModuleLimits>,
+    ) -> Effective {
+        let cfg = &self.config;
+        let given_handler = given.and_then(|g| handler.and_then(|h| g.handlers.get(h)));
+        let given_module = given.map(|g| &g.module);
+        let specific = handler.and_then(|h| cfg.handler_limits.get(&format!("{module}/{h}")));
+        let general = cfg.handler_limits.get(module);
+        let pick = |f: fn(&CallLimits) -> Option<u64>, default: u64| {
+            given_handler
+                .and_then(f)
+                .or_else(|| given_module.and_then(f))
+                .or_else(|| specific.and_then(f))
+                .or_else(|| general.and_then(f))
+                .unwrap_or(default)
+        };
+        let timeout_ms = pick(|l| l.timeout_ms, cfg.timeout_ms);
+        Effective {
+            fuel: pick(|l| l.fuel_per_call, cfg.fuel_per_call),
+            // One extra tick: the current epoch may be about to end when a call starts.
+            deadline_ticks: timeout_ms.div_ceil(cfg.epoch_tick_ms).saturating_add(1),
+            max_memory: to_usize(pick(|l| l.max_memory_bytes, cfg.max_memory_bytes)),
+            max_output: to_usize(pick(
+                |l| l.max_output_bytes.map(u64::from),
+                u64::from(cfg.max_output_bytes),
+            )),
+            max_delay_ms: u32::try_from(pick(
+                |l| l.max_delay_ms.map(u64::from),
+                u64::from(cfg.max_delay_ms),
+            ))
+            .unwrap_or(u32::MAX),
+        }
     }
 
     /// The configuration in force.
@@ -226,6 +356,7 @@ impl ScriptHost {
     /// checked and described first; on any error the previous set stays active. Calls in
     /// flight finish on the modules they started with.
     pub fn install(&self, set: ModuleSet) -> Result<Vec<ModuleInfo>, LoadError> {
+        let _admin = self.admin.lock();
         let mut seen = HashSet::new();
         for m in &set.modules {
             if !seen.insert(m.id.as_str()) {
@@ -236,7 +367,7 @@ impl ScriptHost {
         }
         let mut loaded = HashMap::with_capacity(set.modules.len());
         for source in set.modules {
-            let module = self.load(source)?;
+            let module = self.load(source, None)?;
             loaded.insert(module.info.id.clone(), Arc::new(module));
         }
         let mut infos: Vec<ModuleInfo> = loaded.values().map(|m| m.info.clone()).collect();
@@ -247,9 +378,54 @@ impl ScriptHost {
         Ok(infos)
     }
 
-    /// Adds a module to the active set, or replaces the module with the same id.
+    /// Adds a module to the active set, or replaces the module with the same id. The new
+    /// version's limits are those of [`HostConfig::handler_limits`]; limits given with the
+    /// version it replaces ([`ScriptHost::upsert_with_limits`]) are dropped.
     pub fn upsert(&self, source: ModuleSource) -> Result<ModuleInfo, LoadError> {
-        let module = Arc::new(self.load(source)?);
+        self.upsert_inner(source, None)
+    }
+
+    /// [`ScriptHost::upsert`] with limits for this version of the module ([`ModuleLimits`]):
+    /// they apply to its description at load and to every call until the module is replaced
+    /// or removed. Refused (the previous version stays active) when a limit is zero
+    /// (`fuel_per_call`, `timeout_ms`), exceeds the pool's memory per instance, or names a
+    /// handler the module does not declare.
+    pub fn upsert_with_limits(
+        &self,
+        source: ModuleSource,
+        limits: ModuleLimits,
+    ) -> Result<ModuleInfo, LoadError> {
+        let what = format!("limits of module {:?}", source.id);
+        check_call_limits(&what, &limits.module, self.pool_memory)?;
+        for (h, l) in &limits.handlers {
+            check_call_limits(&format!("{what}, handler {h:?}"), l, self.pool_memory)?;
+        }
+        self.upsert_inner(source, Some(limits))
+    }
+
+    /// The limits given with an active module ([`ScriptHost::upsert_with_limits`]), if any.
+    pub fn module_limits(&self, id: &str) -> Option<ModuleLimits> {
+        self.active.read().get(id).and_then(|m| m.limits.clone())
+    }
+
+    fn upsert_inner(
+        &self,
+        source: ModuleSource,
+        limits: Option<ModuleLimits>,
+    ) -> Result<ModuleInfo, LoadError> {
+        let _admin = self.admin.lock();
+        let module = self.load(source, limits)?;
+        if let Some(l) = &module.limits
+            && let Some(unknown) = l.handlers.keys().find(|h| !module.handlers.contains(*h))
+        {
+            return Err(LoadError::Config {
+                message: format!(
+                    "limits of module {:?}: no handler {unknown:?} in its manifest",
+                    module.info.id
+                ),
+            });
+        }
+        let module = Arc::new(module);
         let info = module.info.clone();
         {
             let mut active = self.active.write();
@@ -263,6 +439,7 @@ impl ScriptHost {
 
     /// Removes a module from the active set. Returns whether it was there.
     pub fn remove(&self, id: &str) -> bool {
+        let _admin = self.admin.lock();
         let removed = {
             let mut active = self.active.write();
             if !active.contains_key(id) {
@@ -355,6 +532,11 @@ impl ScriptHost {
             });
         }
 
+        let limits = self.limits_for(
+            &handler.module,
+            Some(&handler.handler),
+            module.limits.as_ref(),
+        );
         let started = self.env.monotonic();
         let (output, fuel) = match abi::encode_call_parts(&handler.handler, invocation) {
             Err(e) => (
@@ -370,13 +552,13 @@ impl ScriptHost {
                 }),
                 0,
             ),
-            Ok(input) => self.run_guest(&module.pre, GuestOp::Invoke(&input)),
+            Ok(input) => self.run_guest(&module.pre, GuestOp::Invoke(&input), limits),
         };
         let outcome = output.as_ref().map_err(Clone::clone).and_then(|bytes| {
             let result = abi::decode_result(bytes).map_err(|e| ScriptError::MalformedOutput {
                 message: e.to_string(),
             })?;
-            self.check_result(result)
+            self.check_result(result, limits)
         });
         let elapsed = self.env.monotonic().saturating_sub(started);
 
@@ -405,7 +587,11 @@ impl ScriptHost {
     }
 
     /// Applies host policy to a decoded result.
-    fn check_result(&self, result: HandlerResult) -> Result<HandlerOutcome, ScriptError> {
+    fn check_result(
+        &self,
+        result: HandlerResult,
+        limits: Effective,
+    ) -> Result<HandlerOutcome, ScriptError> {
         match result {
             HandlerResult::Miss => Ok(HandlerOutcome::Miss),
             HandlerResult::Fail { reason } => Err(ScriptError::HandlerFailed {
@@ -413,12 +599,12 @@ impl ScriptHost {
             }),
             HandlerResult::Respond(reply) => {
                 if let Some(plan) = &reply.response
-                    && plan.delay_ms > self.config.max_delay_ms
+                    && plan.delay_ms > limits.max_delay_ms
                 {
                     return Err(ScriptError::InvalidOutput {
                         message: format!(
                             "delay {} ms exceeds the limit of {} ms",
-                            plan.delay_ms, self.config.max_delay_ms
+                            plan.delay_ms, limits.max_delay_ms
                         ),
                     });
                 }
@@ -428,7 +614,11 @@ impl ScriptHost {
     }
 
     /// Verifies, compiles, checks and describes one module.
-    fn load(&self, source: ModuleSource) -> Result<LoadedModule, LoadError> {
+    fn load(
+        &self,
+        source: ModuleSource,
+        limits: Option<ModuleLimits>,
+    ) -> Result<LoadedModule, LoadError> {
         let ModuleSource {
             id,
             wasm,
@@ -462,7 +652,11 @@ impl ScriptHost {
                 message: e.to_string(),
             })?;
 
-        let (described, _fuel) = self.run_guest(&pre, GuestOp::Describe);
+        let (described, _fuel) = self.run_guest(
+            &pre,
+            GuestOp::Describe,
+            self.limits_for(&id, None, limits.as_ref()),
+        );
         let manifest = described
             .and_then(|bytes| {
                 abi::decode_manifest(&bytes).map_err(|e| ScriptError::MalformedOutput {
@@ -490,6 +684,7 @@ impl ScriptHost {
             digest,
             pre,
             handlers: manifest.handlers.into_iter().collect(),
+            limits,
         })
     }
 
@@ -513,13 +708,14 @@ impl ScriptHost {
         &self,
         pre: &InstancePre<CallState>,
         op: GuestOp<'_>,
+        limits: Effective,
     ) -> (Result<Vec<u8>, ScriptError>, u64) {
-        let fuel = self.config.fuel_per_call;
+        let fuel = limits.fuel;
         let mut store = Store::new(
             &self.engine,
             CallState {
                 limiter: CallLimiter {
-                    max_memory: to_usize(self.config.max_memory_bytes),
+                    max_memory: limits.max_memory,
                     max_table_elements: to_usize(u64::from(self.config.max_table_elements)),
                     hit: false,
                 },
@@ -534,10 +730,10 @@ impl ScriptHost {
                 0,
             );
         }
-        store.set_epoch_deadline(self.deadline_ticks);
+        store.set_epoch_deadline(limits.deadline_ticks);
         store.epoch_deadline_trap();
 
-        let result = self.run_in_store(&mut store, pre, op);
+        let result = self.run_in_store(&mut store, pre, op, limits.max_output);
         let consumed = fuel.saturating_sub(store.get_fuel().unwrap_or(0));
         (result, consumed)
     }
@@ -547,6 +743,7 @@ impl ScriptHost {
         store: &mut Store<CallState>,
         pre: &InstancePre<CallState>,
         op: GuestOp<'_>,
+        max_output: usize,
     ) -> Result<Vec<u8>, ScriptError> {
         let instance = pre
             .instantiate(&mut *store)
@@ -589,7 +786,7 @@ impl ScriptHost {
 
         let (ptr, len) = abi::unpack_ptr_len(packed);
         let len = len as usize;
-        let max = to_usize(u64::from(self.config.max_output_bytes));
+        let max = max_output;
         if len > max {
             return Err(ScriptError::OutputTooLarge { len, max });
         }

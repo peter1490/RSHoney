@@ -273,6 +273,12 @@ pub struct Pop3Maildrop {
     pub dele_ok: Pop3Reply,
     /// RETR and TOP mark the message `\Seen` in the store.
     pub retr_marks_seen: bool,
+    /// Error after a successful authentication when another session holds the maildrop
+    /// (`{user}`; RFC 2449 `[IN-USE]`). The maildrop is locked through the store
+    /// ([`crate::MailStore::lock_maildrop`]) for the whole transaction. Absent: sessions do
+    /// not lock.
+    #[serde(default)]
+    pub locked: Option<Pop3Reply>,
 }
 
 /// Responses of commands with a single outcome.
@@ -448,6 +454,9 @@ impl Pop3Persona {
         }
         if let Some(r) = &a.too_many_failures {
             f("auth.too_many_failures", r);
+        }
+        if let Some(r) = &self.maildrop.locked {
+            f("maildrop.locked", r);
         }
         if let StartTlsPipelined::Reject { reply } = &self.stls.pipelined_input {
             f("stls.pipelined_input.reply", reply);

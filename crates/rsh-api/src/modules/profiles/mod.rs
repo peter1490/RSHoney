@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 
 use crate::app::{ApiJson, ApiPath, ApiQuery, Ctx, ListReq, Registrar, tagged};
 use crate::audit::{AuditEvent, digest_of};
+use crate::authz::approvals::{ApprovalExecutor, ApprovalKind, ApprovalRequest, Prepared};
 use crate::authz::{Access, Permission};
 use crate::contract::{ModuleInfo, ModuleStatus, Op};
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
@@ -76,6 +77,7 @@ pub fn register(r: &mut Registrar) {
     r.repository::<CorpusSet>("corpus_set", 10_000);
     r.repository::<Miss>("miss", 100_000);
     r.repository::<GateOverride>("gate_override", 10_000);
+    r.approval_executor(ApprovalKind::ProfileGateOverride, Arc::new(GateOverrideExecutor));
 
     r.add(
         Op::get("/api/v1/profiles", "listProfiles", READ)
@@ -907,6 +909,17 @@ async fn promote_now(
     to: ReleaseChannel,
     executed: Option<GateOverride>,
 ) -> Result<Response, ApiError> {
+    let out = promote_record(ctx, key, cur, to, executed).await?;
+    Ok(tagged(StatusCode::OK, &out.version.meta.etag.clone(), &out))
+}
+
+async fn promote_record(
+    ctx: &Ctx,
+    key: &str,
+    cur: &Versioned<Stored<ProfileVersion>>,
+    to: ReleaseChannel,
+    executed: Option<GateOverride>,
+) -> Result<PromotionOutcome, ApiError> {
     let from = cur.value.spec.channel;
     let mut next = cur.value.clone();
     next.spec.channel = to;
@@ -963,7 +976,7 @@ async fn promote_now(
         gate_override: executed,
         version,
     };
-    Ok(tagged(StatusCode::OK, &out.version.meta.etag.clone(), &out))
+    Ok(out)
 }
 
 async fn request_override(
@@ -1009,11 +1022,27 @@ async fn request_override(
                 .approval(p.id));
         }
     }
-    let expires_at = now
-        .checked_add(ctx.config().approval_ttl)
-        .ok_or_else(ApiError::internal)?;
+    // The request is a platform approval (`profile.gate_override`, in `/api/v1/approvals`)
+    // bound to the version's revision; the override record shares its identifier.
+    let approval = ctx
+        .state
+        .approvals()
+        .request(
+            ctx,
+            ApprovalKind::ProfileGateOverride,
+            key,
+            &json!({
+                "from": cur.value.spec.channel.as_str(),
+                "to": to.as_str(),
+                "blockers_sha256": blockers_digest(&blockers).to_hex(),
+            }),
+            reason,
+            None,
+        )
+        .await?;
+    let expires_at = approval.value.expires_at;
     let ov = GateOverride {
-        id: ApprovalId::generate(ctx.env()),
+        id: approval.value.id,
         version: version.clone(),
         from: cur.value.spec.channel,
         to,
@@ -1119,6 +1148,25 @@ async fn execute_override(
             "at most 500 characters",
         ));
     }
+    let approvals = ctx.state.approvals().clone();
+    if approvals.repo().get(&id.to_string()).await?.is_some() {
+        // Decided and executed through the platform approval ([`GateOverrideExecutor`]).
+        approvals
+            .decide(ctx, id, true, comment.map(str::to_owned))
+            .await?;
+        approvals.execute(ctx, id).await?;
+        let v = load::<ProfileVersion>(ctx, key).await?;
+        let done = repo.get(&id.to_string()).await?.map(|r| r.value);
+        let out = PromotionOutcome {
+            status: PromotionStatus::Promoted,
+            from: ov.from,
+            to,
+            blockers: ov.blockers.clone(),
+            gate_override: done,
+            version: View::of(ProfileVersion::KIND, key, &v),
+        };
+        return Ok(tagged(StatusCode::OK, &out.version.meta.etag.clone(), &out));
+    }
     let mut claimed = ov.clone();
     claimed.status = OverrideStatus::Executed;
     claimed.approved_by = Some(ctx.principal().id.clone());
@@ -1144,6 +1192,122 @@ async fn execute_override(
         })?
         .value;
     promote_now(ctx, key, cur, to, Some(claimed)).await
+}
+
+/// Executes approved `profile.gate_override` approvals: the override record sharing the
+/// approval's identifier is claimed and the version promoted, once, while the version, its gate
+/// and its signature are as they were when the override was requested.
+pub struct GateOverrideExecutor;
+
+impl ApprovalExecutor for GateOverrideExecutor {
+    fn prepare<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        object_id: &'a str,
+        change: &'a serde_json::Value,
+    ) -> rsh_base::BoxFuture<'a, Result<Prepared, ApiError>> {
+        Box::pin(async move {
+            let cur = load::<ProfileVersion>(ctx, object_id).await?;
+            let to: ReleaseChannel = change
+                .get("to")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|t| t.parse().ok())
+                .ok_or_else(|| ApiError::invalid_field("change.to", "a release channel"))?;
+            check_transition(cur.value.spec.channel, to)?;
+            let digest = change
+                .get("blockers_sha256")
+                .and_then(serde_json::Value::as_str)
+                .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| ApiError::invalid_field("change.blockers_sha256", "a digest"))?;
+            Ok(Prepared {
+                object_revision: cur.revision,
+                change: json!({
+                    "from": cur.value.spec.channel.as_str(),
+                    "to": to.as_str(),
+                    "blockers_sha256": digest.to_ascii_lowercase(),
+                }),
+                summary: format!(
+                    "promote {} from {} to {} past its fidelity gate",
+                    crate::error::clip(object_id, 200),
+                    cur.value.spec.channel.as_str(),
+                    to.as_str()
+                ),
+            })
+        })
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        request: &'a ApprovalRequest,
+    ) -> rsh_base::BoxFuture<'a, Result<serde_json::Value, ApiError>> {
+        Box::pin(async move {
+            let id = request.id;
+            let stale = |m: &str| {
+                ApiError::new(ErrorCode::ApprovalStale)
+                    .detail(m.to_owned())
+                    .approval(id)
+            };
+            let key = request.object_id.as_str();
+            let cur = load::<ProfileVersion>(ctx, key).await?;
+            if cur.revision != request.object_revision {
+                return Err(stale("the version changed after the request; request a new override"));
+            }
+            let repo = overrides(ctx)?;
+            let Some(req) = repo.get(&id.to_string()).await? else {
+                return Err(stale("the override record is missing"));
+            };
+            let ov = &req.value;
+            if ov.status != OverrideStatus::Pending
+                || ov.version != cur.value.spec.profile
+                || cur.value.spec.channel != ov.from
+            {
+                return Err(stale("the override is no longer pending for this version"));
+            }
+            let bundle = registry(ctx)?.get(&cur.value.spec.profile).await?;
+            let b = blockers(&cur.value.spec, bundle.as_ref());
+            if !b.hard.is_empty() {
+                return Err(ApiError::new(ErrorCode::PolicyViolation)
+                    .detail("this version cannot be promoted, even with a gate override")
+                    .fields(blocker_problems(&b.hard)));
+            }
+            if blockers_digest(&b.soft) != ov.blockers_sha256 {
+                return Err(stale(
+                    "the gate or the signature changed after the request; request a new override",
+                ));
+            }
+            let mut claimed = ov.clone();
+            claimed.status = OverrideStatus::Executed;
+            claimed.approved_by = request.decided_by.clone();
+            claimed.approved_at = request.decided_at;
+            claimed.comment = request
+                .decision_comment
+                .as_deref()
+                .map(|c| crate::error::clip(c, 500));
+            ctx.audit_write(
+                AuditEvent::object("gate_override", id)
+                    .before(ov)
+                    .after(&claimed)
+                    .approval(id)
+                    .action("profiles.version.override_execute")
+                    .detail(json!({"version": key, "requested_by": ov.requested_by})),
+            )
+            .await?;
+            let claimed = repo
+                .update(&id.to_string(), req.revision, claimed)
+                .await
+                .map_err(|e| match e {
+                    StoreError::Conflict { .. } => {
+                        ApiError::new(ErrorCode::ApprovalNotPending).approval(id)
+                    }
+                    e => e.into(),
+                })?
+                .value;
+            let to = claimed.to;
+            let out = promote_record(ctx, key, &cur, to, Some(claimed)).await?;
+            Ok(serde_json::to_value(&out).unwrap_or_default())
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

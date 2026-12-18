@@ -116,6 +116,15 @@ pub fn fill(ev: &mut Event, fps: &[Fingerprint]) {
                     h.ja4h = Some(f.value.clone());
                 }
             }
+            // JA4+ kinds without a schema field go to the section's unknown keys, under the
+            // kind's name (`rshoney.ssh.ja4ssh`), when the section exists.
+            FingerprintKind::Ja4ssh => {
+                if let Some(s) = ev.rshoney.ssh.as_mut() {
+                    s.extra
+                        .entry(f.kind.as_str().to_owned())
+                        .or_insert_with(|| serde_json::Value::String(f.value.clone()));
+                }
+            }
             _ => {}
         }
     }

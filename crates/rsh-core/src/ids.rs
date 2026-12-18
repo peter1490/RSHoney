@@ -141,15 +141,16 @@ pub type CaseId = Id<kind::Case>;
 impl<K: IdKind> Id<K> {
     /// A new identifier stamped with `env`'s wall clock and filled with `env`'s randomness.
     pub fn generate(env: &dyn Env) -> Self {
-        let millis = env
-            .now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0)
-            & 0xFFFF_FFFF_FFFF;
+        let millis = env_millis(env);
         let random: [u8; 10] = random_array(env);
         let uuid = uuid::Builder::from_unix_timestamp_millis(millis, &random).into_uuid();
         Self::from_value(uuid.as_u128())
+    }
+
+    /// A new identifier from `generator`: ordered after every identifier the generator issued
+    /// before, even within one millisecond or when the clock steps back. See [`IdGenerator`].
+    pub fn generate_with(generator: &IdGenerator, env: &dyn Env) -> Self {
+        generator.generate(env)
     }
 
     /// Wraps an existing UUID, which must be a version-7 RFC 4122 UUID.
@@ -190,6 +191,108 @@ impl<K: IdKind> Id<K> {
     /// representations of the same object.
     pub fn cast<L: IdKind>(self) -> Id<L> {
         Id::from_value(self.value)
+    }
+}
+
+/// Mask of the 48-bit millisecond timestamp of a UUIDv7.
+const MILLIS_MASK: u64 = 0xFFFF_FFFF_FFFF;
+/// Mask of the 74 random bits of a UUIDv7 (12 of `rand_a`, 62 of `rand_b`).
+const RANDOM_MASK: u128 = (1u128 << 74) - 1;
+
+/// Milliseconds since the Unix epoch of `env`'s wall clock, in the 48 bits a UUIDv7 holds.
+fn env_millis(env: &dyn Env) -> u64 {
+    env.now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+        & MILLIS_MASK
+}
+
+/// Assembles a UUIDv7 from its timestamp and 74 random bits.
+fn v7_from_parts(millis: u64, random74: u128) -> u128 {
+    let random = random74 & RANDOM_MASK;
+    let rand_a = (random >> 62) & 0xFFF;
+    let rand_b = random & ((1u128 << 62) - 1);
+    (u128::from(millis & MILLIS_MASK) << 80)
+        | (0x7u128 << 76)
+        | (rand_a << 64)
+        | (0b10u128 << 62)
+        | rand_b
+}
+
+#[derive(Debug, Default)]
+struct GeneratorState {
+    /// Timestamp of the last identifier issued.
+    millis: u64,
+    /// Its 74 random bits.
+    random: u128,
+    /// Whether anything was issued yet.
+    started: bool,
+}
+
+/// Issues identifiers that are strictly ordered, including several within one millisecond
+/// (RFC 9562 §6.2, method 2: monotonic random).
+///
+/// The first identifier of a new millisecond gets fresh randomness from [`Env`]. Each later one
+/// in the same millisecond (or after the clock stepped back) keeps the last timestamp and adds
+/// a random increment of 1 to 2³² to the 74 random bits, so the sequence stays ordered and the
+/// next value is not guessable from the previous one. When the random bits would overflow, the
+/// timestamp moves one millisecond ahead of the clock (bounded drift, never a duplicate).
+///
+/// One generator orders the identifiers it issues, across every kind. Share it (it is `Sync`)
+/// between the tasks whose identifiers must sort in issue order; identifiers from different
+/// generators are ordered only to the millisecond. Plain [`Id::generate`] does not use a
+/// generator and keeps a random order within a millisecond.
+#[derive(Debug, Default)]
+pub struct IdGenerator {
+    state: parking_lot::Mutex<GeneratorState>,
+}
+
+impl IdGenerator {
+    /// A generator that has issued nothing yet.
+    pub const fn new() -> Self {
+        Self {
+            state: parking_lot::Mutex::new(GeneratorState {
+                millis: 0,
+                random: 0,
+                started: false,
+            }),
+        }
+    }
+
+    /// The next identifier: later than every identifier this generator issued before.
+    pub fn generate<K: IdKind>(&self, env: &dyn Env) -> Id<K> {
+        let now = env_millis(env);
+        let mut s = self.state.lock();
+        if !s.started || now > s.millis {
+            let bytes: [u8; 10] = random_array(env);
+            let mut random: u128 = 0;
+            for b in bytes {
+                random = (random << 8) | u128::from(b);
+            }
+            // 80 random bits drawn, 74 kept; clear the top bit so a burst in this millisecond
+            // has 2^73 values of headroom before it must borrow the next millisecond.
+            s.random = random & (RANDOM_MASK >> 1);
+            s.millis = now;
+            s.started = true;
+        } else {
+            let step: [u8; 4] = random_array(env);
+            let increment = u128::from(u32::from_be_bytes(step)) + 1;
+            match s
+                .random
+                .checked_add(increment)
+                .filter(|r| *r <= RANDOM_MASK)
+            {
+                Some(r) => s.random = r,
+                None => {
+                    // Exhausted this millisecond: borrow the next one (saturating at the
+                    // largest timestamp a UUIDv7 can hold, where order can no longer advance).
+                    s.millis = (s.millis + 1).min(MILLIS_MASK);
+                    s.random = 0;
+                }
+            }
+        }
+        Id::from_value(v7_from_parts(s.millis, s.random))
     }
 }
 

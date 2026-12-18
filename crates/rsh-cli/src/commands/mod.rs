@@ -3,6 +3,9 @@
 
 pub mod api;
 pub mod curated;
+pub mod evidence;
+pub mod manage;
+pub mod workflows;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -36,6 +39,21 @@ pub async fn dispatch(ctx: &mut Ctx<'_>, cmd: Command) -> Result<Exit, CliError>
         Command::Approvals(c) => curated::approvals(ctx, c).await,
         Command::Feeds(c) => curated::feeds(ctx, c).await,
         Command::Exploits(c) => curated::exploits(ctx, c).await,
+        Command::Cases(c) => workflows::cases(ctx, c).await,
+        Command::Credentials(c) => workflows::credentials(ctx, c).await,
+        Command::Honeytokens(c) => workflows::honeytokens(ctx, c).await,
+        Command::Profiles(c) => workflows::profiles(ctx, c).await,
+        Command::Campaigns(c) => workflows::campaigns(ctx, c).await,
+        Command::Misses(c) => workflows::misses(ctx, c).await,
+        Command::Artifacts(c) => workflows::artifacts(ctx, c).await,
+        Command::Novelty(c) => workflows::novelty(ctx, c).await,
+        Command::Disclosures(c) => workflows::disclosures(ctx, c).await,
+        Command::Hunt(a) => evidence::hunt(ctx, a).await,
+        Command::Actors(c) => evidence::actors(ctx, c).await,
+        Command::Routes(c) => manage::routes(ctx, c).await,
+        Command::Maintenance(c) => manage::maintenance(ctx, c).await,
+        Command::Reports(c) => manage::reports(ctx, c).await,
+        Command::Admin(c) => manage::admin(ctx, c).await,
     }
 }
 
@@ -145,6 +163,13 @@ impl Call {
                     problems.push(format!("{what} parameter `{}` given twice", p.name));
                 }
                 seen.push(p.name.as_str());
+                if loc == ParamIn::Query && p.name == "q" {
+                    // The filter language is checked here, so a malformed filter costs no
+                    // request.
+                    if let Err(e) = crate::filter::check(val) {
+                        problems.push(format!("query parameter `q`: {e}"));
+                    }
+                }
                 let value = coerce(&v, &p.schema, val);
                 for e in v.validate(&p.schema, &value) {
                     problems.push(format!("{what} parameter `{}`: {}", p.name, sanitize(&e)));

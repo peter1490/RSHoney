@@ -98,6 +98,13 @@ pub struct TunnelLimits {
     /// `address_not_owned` events: at most one per sensor per this interval (all drops are
     /// counted).
     pub not_owned_event_interval_ms: u64,
+    /// Client SYNs kept until their connection is handed to the node (the raw material of a
+    /// TCP fingerprint, attached to the session's connection-open event); the oldest is
+    /// forgotten first (a SYN flood never completes).
+    pub client_syns_kept: usize,
+    /// Tunnel events queued for the bus (beyond: not published, counted in
+    /// `rsh_farm_tunnel_events_unpublished`).
+    pub bus_queue: usize,
 }
 
 impl Default for TunnelLimits {
@@ -116,6 +123,8 @@ impl Default for TunnelLimits {
             stack_queue: 1024,
             events_kept: 1024,
             not_owned_event_interval_ms: 10_000,
+            client_syns_kept: 4096,
+            bus_queue: 1024,
         }
     }
 }

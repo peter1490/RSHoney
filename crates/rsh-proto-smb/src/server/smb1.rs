@@ -1,17 +1,31 @@
 //! NetBIOS session requests and SMB1: the multi-protocol negotiate upgrade to SMB2, refusal, or
 //! a legacy `NT LM 0.12` negotiate and session setup that exposes the native OS strings.
 
+mod files;
+
+use std::sync::Arc;
+
 use rsh_base::{AuthDecision, Mechanism, TokenExchange, TokenStep};
 
 use super::{Conn, FrameOutcome, Negotiated};
-use crate::events::{AnomalyKind, AuthOutcome, EndReason, SessionSummary, SmbEvent};
-use crate::persona::{DIALECT_WILDCARD, NetbiosSessionPolicy, Smb1Fallback, Smb1Legacy};
+use crate::events::{
+    AnomalyKind, AuthOutcome, EndReason, SessionKind, SessionPrincipal, SessionSummary, SmbEvent,
+};
+use crate::fs::SmbFilesystem;
+use crate::persona::{
+    DIALECT_WILDCARD, NetbiosSessionPolicy, ShareKind, Smb1Fallback, Smb1Legacy, Smb1TreePersona,
+};
 use crate::smb2::{self, Header, cmd, flags};
 use crate::wire::{Put, Reader, le_u16, utf16le_z};
 
 const SMB1_NEGOTIATE: u8 = 0x72;
 const SMB1_SESSION_SETUP_ANDX: u8 = 0x73;
 const SMB1_LOGOFF_ANDX: u8 = 0x74;
+const SMB1_ECHO: u8 = 0x2B;
+const SMB1_TREE_DISCONNECT: u8 = 0x71;
+const SMB1_TREE_CONNECT_ANDX: u8 = 0x75;
+/// `TREE_CONNECT_ANDX_EXTENDED_RESPONSE`.
+const TREE_EXTENDED_RESPONSE: u16 = 0x0008;
 /// `SMB_FLAGS2_UNICODE`.
 const FLAGS2_UNICODE: u16 = 0x8000;
 
@@ -22,6 +36,31 @@ pub(crate) struct LegacyState {
     mechanism: &'static str,
     legs: u32,
     unicode: bool,
+    /// The session set up on `persona.uid`, once one succeeded.
+    session: Option<SessionPrincipal>,
+    /// Trees connected on it.
+    trees: Vec<LegacyTree>,
+    /// Trees connected so far (index into the persona's `TID` scheme).
+    tree_count: u64,
+    /// Opens: `FID` and the connection's open (volatile id).
+    fids: Vec<(u16, u64)>,
+    /// `FID`s handed out so far (index into the persona's scheme).
+    fid_count: u64,
+    /// Searches left open by `TRANS2_FIND_FIRST2`.
+    searches: Vec<files::Search>,
+    /// `SID`s handed out so far.
+    sid_count: u64,
+}
+
+/// A tree connected by `TREE_CONNECT_ANDX`.
+struct LegacyTree {
+    tid: u16,
+    share: String,
+    share_index: usize,
+    kind: ShareKind,
+    maximal: u32,
+    /// The share's filesystem, looked up only when the persona serves SMB1 files.
+    fs: Option<Arc<dyn SmbFilesystem>>,
 }
 
 /// Decodes a NetBIOS first-level encoded name (34 bytes: length, 32 half-bytes, terminator).
@@ -126,7 +165,7 @@ impl Conn {
             return FrameOutcome::close("SMB1 after SMB2");
         }
         if self.smb1_legacy.is_some() {
-            return self.legacy_command(p, command);
+            return self.legacy_command(p, command).await;
         }
         if command != SMB1_NEGOTIATE || p.len() < 35 {
             self.anomaly(
@@ -155,6 +194,21 @@ impl Conn {
                     let mut o = FrameOutcome::close("SMB1 refused");
                     o.frames.push((0, m));
                     ("error", o)
+                }
+                Smb1Fallback::NoDialect {
+                    flags,
+                    flags2,
+                    flags2_echo_mask,
+                } => {
+                    let echoed = le_u16(p, 10).unwrap_or(0) & flags2_echo_mask;
+                    let uid = le_u16(p, 28).unwrap_or(0);
+                    let mut m = smb1_header(p, SMB1_NEGOTIATE, 0, flags, flags2 | echoed, uid);
+                    m.put_u8(1);
+                    m.put_u16(0xFFFF);
+                    m.put_u16(0);
+                    let mut o = FrameOutcome::close("no SMB1 dialect acceptable");
+                    o.frames.push((0, m));
+                    ("no_dialect", o)
                 }
                 Smb1Fallback::Legacy(l) => ("legacy", self.legacy_negotiate(p, &dialects, l)),
             }
@@ -191,6 +245,9 @@ impl Conn {
         let mut m = Vec::new();
         h.encode(&mut m);
         m.extend_from_slice(&body);
+        // The SMB1 negotiate counted as MessageId 0.
+        self.seq_low = 1;
+        self.seq_high = 1 + u64::from(self.persona.credits.negotiate_grant);
         if dialect == DIALECT_WILDCARD {
             self.smb1_upgraded = true;
         } else {
@@ -203,6 +260,7 @@ impl Conn {
                 client_security_mode: 0,
                 client_capabilities: 0,
                 signing_algo: None,
+                cipher: None,
             });
         }
         FrameOutcome {
@@ -251,6 +309,13 @@ impl Conn {
             exchange: None,
             mechanism: "spnego",
             legs: 0,
+            session: None,
+            trees: Vec::new(),
+            tree_count: 0,
+            fids: Vec::new(),
+            fid_count: 0,
+            searches: Vec::new(),
+            sid_count: 0,
         });
         FrameOutcome {
             frames: vec![(0, m)],
@@ -258,14 +323,29 @@ impl Conn {
         }
     }
 
-    fn legacy_command(&mut self, p: &[u8], command: u8) -> FrameOutcome {
+    async fn legacy_command(&mut self, p: &[u8], command: u8) -> FrameOutcome {
         let Some(state) = self.smb1_legacy.as_ref() else {
             return FrameOutcome::close("no SMB1 state");
         };
         let l = state.persona.clone();
+        if l.tree.is_some()
+            && let Some(f) = l.files.clone()
+            && let Some(out) = self.legacy_file_command(p, command, &l, &f).await
+        {
+            return out;
+        }
         match command {
             SMB1_SESSION_SETUP_ANDX => self.legacy_session_setup(p, &l),
+            SMB1_ECHO if l.echo_max_count > 0 => self.legacy_echo(p, &l),
+            SMB1_TREE_CONNECT_ANDX if l.tree.is_some() => self.legacy_tree_connect(p, &l),
+            SMB1_TREE_DISCONNECT if l.tree.is_some() => self.legacy_tree_disconnect(p, &l),
             SMB1_LOGOFF_ANDX => {
+                self.legacy_close_all(None);
+                self.sessions.remove(&u64::from(l.uid));
+                if let Some(s) = self.smb1_legacy.as_mut() {
+                    s.session = None;
+                    s.trees.clear();
+                }
                 let mut m = smb1_header(p, SMB1_LOGOFF_ANDX, 0, l.flags, l.flags2, l.uid);
                 m.put_u8(2);
                 m.put_u8(0xFF);
@@ -284,7 +364,12 @@ impl Conn {
                     format!("SMB1 command {other:#04x} not served"),
                     p,
                 );
-                let mut m = smb1_header(p, other, l.unsupported_status, l.flags, l.flags2, l.uid);
+                let status = l
+                    .command_statuses
+                    .iter()
+                    .find(|c| c.command == other)
+                    .map_or(l.unsupported_status, |c| c.status);
+                let mut m = smb1_header(p, other, status, l.flags, l.flags2, l.uid);
                 m.put_u8(0);
                 m.put_u16(0);
                 FrameOutcome {
@@ -293,6 +378,262 @@ impl Conn {
                 }
             }
         }
+    }
+
+    /// `ECHO`: one response per `EchoCount`, up to `echo_max_count`, each carrying the data.
+    fn legacy_echo(&mut self, p: &[u8], l: &Smb1Legacy) -> FrameOutcome {
+        let mut r = Reader::new(p);
+        let parsed = (|| {
+            r.skip(32)?;
+            if r.u8()? != 1 {
+                return None;
+            }
+            let count = r.u16()?;
+            let bc = usize::from(r.u16()?);
+            Some((count, r.take(bc)?))
+        })();
+        let Some((count, data)) = parsed else {
+            self.anomaly(AnomalyKind::MalformedRequest, None, "SMB1 echo", p);
+            return single(error_reply(
+                p,
+                SMB1_ECHO,
+                self.persona.status.invalid_parameter,
+                l,
+            ));
+        };
+        let uid = le_u16(p, 28).unwrap_or(0);
+        let len = u16::try_from(data.len()).unwrap_or(0);
+        let frames = (1..=count.min(l.echo_max_count))
+            .map(|seq| {
+                let mut m = smb1_header(p, SMB1_ECHO, 0, l.flags, l.flags2, uid);
+                m.put_u8(1);
+                m.put_u16(seq);
+                m.put_u16(len);
+                m.put_slice(data);
+                (0u8, m)
+            })
+            .collect();
+        FrameOutcome {
+            frames,
+            close: None,
+        }
+    }
+
+    /// The session a request's `UID` names, or the persona's status for an unknown one.
+    fn legacy_session(
+        &self,
+        p: &[u8],
+        l: &Smb1Legacy,
+        t: &Smb1TreePersona,
+    ) -> Result<SessionPrincipal, u32> {
+        let uid = le_u16(p, 28).unwrap_or(0);
+        self.smb1_legacy
+            .as_ref()
+            .and_then(|s| s.session.clone())
+            .filter(|_| uid == l.uid)
+            .ok_or(t.bad_uid_status)
+    }
+
+    /// `TREE_CONNECT_ANDX` against the persona's shares, with the SMB2 access rules. A chained
+    /// command is not executed.
+    fn legacy_tree_connect(&mut self, p: &[u8], l: &Smb1Legacy) -> FrameOutcome {
+        let Some(t) = l.tree.clone() else {
+            return single(error_reply(
+                p,
+                SMB1_TREE_CONNECT_ANDX,
+                l.unsupported_status,
+                l,
+            ));
+        };
+        let st = self.persona.status;
+        let req_unicode = le_u16(p, 10).unwrap_or(0) & FLAGS2_UNICODE != 0;
+        let mut r = Reader::new(p);
+        let parsed = (|| {
+            r.skip(32)?;
+            if r.u8()? != 4 {
+                return None;
+            }
+            r.skip(4)?;
+            let flags = r.u16()?;
+            let pw_len = usize::from(r.u16()?);
+            let _bc = r.u16()?;
+            r.skip(pw_len)?;
+            let path = if req_unicode {
+                if r.pos() % 2 == 1 {
+                    r.skip(1)?;
+                }
+                let mut units = Vec::new();
+                loop {
+                    let u = r.u16()?;
+                    if u == 0 || units.len() >= 1024 {
+                        break;
+                    }
+                    units.push(u);
+                }
+                String::from_utf16_lossy(&units)
+            } else {
+                let mut bytes = Vec::new();
+                loop {
+                    let b = r.u8()?;
+                    if b == 0 || bytes.len() >= 1024 {
+                        break;
+                    }
+                    bytes.push(b);
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            Some((flags, path))
+        })();
+        let Some((tflags, path)) = parsed else {
+            self.anomaly(AnomalyKind::MalformedRequest, None, "SMB1 tree connect", p);
+            return single(error_reply(
+                p,
+                SMB1_TREE_CONNECT_ANDX,
+                st.invalid_parameter,
+                l,
+            ));
+        };
+        let uid = le_u16(p, 28).unwrap_or(0);
+        let (server, share) = path.trim_start_matches('\\').split_once('\\').map_or_else(
+            || (path.clone(), String::new()),
+            |(a, b)| (a.to_owned(), b.to_owned()),
+        );
+        let decided = (|| {
+            let principal = self.legacy_session(p, l, &t)?;
+            if !self.server_name_ok(&server) {
+                return Err(st.bad_network_name);
+            }
+            let home = self.home_share(&principal);
+            let (index, sp) = match self.persona.share(&share) {
+                Some((i, sp)) => (i, sp.clone()),
+                None => (
+                    self.persona.shares.len(),
+                    home.filter(|h| h.name.eq_ignore_ascii_case(&share))
+                        .ok_or(st.bad_network_name)?,
+                ),
+            };
+            let access = match principal.kind {
+                SessionKind::Anonymous => sp.access.anonymous,
+                SessionKind::Guest => sp.access.guest,
+                SessionKind::Authenticated => sp.access.authenticated,
+            };
+            let maximal = access.ok_or(st.access_denied)?;
+            if principal.kind == SessionKind::Authenticated
+                && let Some(users) = &sp.valid_users
+            {
+                let user = principal.username.as_deref().unwrap_or("");
+                if !users.iter().any(|u| u.eq_ignore_ascii_case(user)) {
+                    return Err(st.access_denied);
+                }
+            }
+            let trees = self.smb1_legacy.as_ref().map_or(0, |s| s.trees.len());
+            if trees >= self.persona.limits.max_trees as usize {
+                return Err(st.insufficient_resources);
+            }
+            // The filesystem is asked for only when SMB1 files are served.
+            let fs = if l.files.is_some() && sp.kind != ShareKind::Pipe {
+                self.handler.filesystem(&sp.name, &principal)
+            } else {
+                None
+            };
+            Ok((index, sp, maximal, fs))
+        })();
+        let (status, reply) = match decided {
+            Err(status) => (status, error_reply(p, SMB1_TREE_CONNECT_ANDX, status, l)),
+            Ok((share_index, sp, maximal, fs)) => {
+                let random = self.random_u64();
+                let resp_unicode =
+                    req_unicode && self.smb1_legacy.as_ref().is_some_and(|s| s.unicode);
+                let Some(state) = self.smb1_legacy.as_mut() else {
+                    return FrameOutcome::close("no SMB1 state");
+                };
+                let tid = (t.tid.nth(state.tree_count, random) & 0xFFFF) as u16;
+                state.tree_count = state.tree_count.saturating_add(1);
+                state.trees.push(LegacyTree {
+                    tid,
+                    share: sp.name.clone(),
+                    share_index,
+                    kind: sp.kind,
+                    maximal,
+                    fs,
+                });
+                let (service, nfs) = match sp.kind {
+                    ShareKind::Disk => (&t.disk_service, t.native_file_system.as_str()),
+                    ShareKind::Pipe => (&t.ipc_service, ""),
+                    ShareKind::Print => (&t.print_service, ""),
+                };
+                let ext = t.extended_response && tflags & TREE_EXTENDED_RESPONSE != 0;
+                let mut m = smb1_header(p, SMB1_TREE_CONNECT_ANDX, 0, l.flags, l.flags2, l.uid);
+                crate::wire::patch(&mut m, 24, &tid.to_le_bytes());
+                m.put_u8(if ext { 7 } else { 3 });
+                m.put_u8(0xFF);
+                m.put_u8(0);
+                let andx_pos = m.len();
+                m.put_u16(0);
+                m.put_u16(t.optional_support);
+                if ext {
+                    m.put_u32(maximal);
+                    m.put_u32(sp.access.guest.unwrap_or(0));
+                }
+                let bc_pos = m.len();
+                m.put_u16(0);
+                let start = m.len();
+                m.put_slice(service.as_bytes());
+                m.put_u8(0);
+                if resp_unicode {
+                    if t.align_native_file_system {
+                        m.pad_to(2);
+                    }
+                    m.put_slice(&utf16le_z(nfs));
+                } else {
+                    m.put_slice(nfs.as_bytes());
+                    m.put_u8(0);
+                }
+                let bc = u16::try_from(m.len().saturating_sub(start)).unwrap_or(0);
+                crate::wire::patch(&mut m, bc_pos, &bc.to_le_bytes());
+                let total = u16::try_from(m.len()).unwrap_or(0);
+                crate::wire::patch(&mut m, andx_pos, &total.to_le_bytes());
+                (0, m)
+            }
+        };
+        self.emit(SmbEvent::TreeConnect {
+            session_id: u64::from(uid),
+            path,
+            server,
+            share,
+            accepted: status == 0,
+            status,
+        });
+        single(reply)
+    }
+
+    /// `TREE_DISCONNECT` of a tree connected by `TREE_CONNECT_ANDX`.
+    fn legacy_tree_disconnect(&mut self, p: &[u8], l: &Smb1Legacy) -> FrameOutcome {
+        let Some(t) = l.tree.clone() else {
+            return single(error_reply(
+                p,
+                SMB1_TREE_DISCONNECT,
+                l.unsupported_status,
+                l,
+            ));
+        };
+        if let Err(status) = self.legacy_session(p, l, &t) {
+            return single(error_reply(p, SMB1_TREE_DISCONNECT, status, l));
+        }
+        let tid = le_u16(p, 24).unwrap_or(0);
+        let removed = self.smb1_legacy.as_mut().and_then(|s| {
+            let i = s.trees.iter().position(|t| t.tid == tid)?;
+            Some(s.trees.remove(i).share)
+        });
+        let Some(share) = removed else {
+            return single(error_reply(p, SMB1_TREE_DISCONNECT, t.bad_tid_status, l));
+        };
+        self.legacy_close_all(Some(tid));
+        self.emit(SmbEvent::TreeDisconnect {
+            session_id: u64::from(l.uid),
+            share,
+        });
+        single(error_reply(p, SMB1_TREE_DISCONNECT, 0, l))
     }
 
     fn legacy_session_setup(&mut self, p: &[u8], l: &Smb1Legacy) -> FrameOutcome {
@@ -392,6 +733,31 @@ impl Conn {
                     AuthDecision::Reject => AuthOutcome::Rejected,
                 };
                 let accept_token = s.accept_token.0.clone();
+                let principal = SessionPrincipal {
+                    kind: match outcome {
+                        AuthOutcome::Authenticated => SessionKind::Authenticated,
+                        AuthOutcome::Guest => SessionKind::Guest,
+                        _ => SessionKind::Anonymous,
+                    },
+                    principal: match &decision {
+                        AuthDecision::Accept { principal } => Some(principal.clone()),
+                        AuthDecision::Reject => None,
+                    },
+                    username: credential.username.clone(),
+                    domain: credential.domain.clone(),
+                };
+                if outcome != AuthOutcome::Rejected {
+                    self.legacy_close_all(None);
+                    if l.files.is_some() {
+                        self.legacy_register_session(l.uid, &principal);
+                    }
+                }
+                if outcome != AuthOutcome::Rejected
+                    && let Some(state) = self.smb1_legacy.as_mut()
+                {
+                    state.session = Some(principal);
+                    state.trees.clear();
+                }
                 self.summary.sessions.push(SessionSummary {
                     session_id: u64::from(l.uid),
                     outcome,
@@ -472,6 +838,22 @@ impl Conn {
             frames: vec![(0, m)],
             close: None,
         }
+    }
+}
+
+/// A response to `req` with `status` and no words or bytes.
+fn error_reply(req: &[u8], command: u8, status: u32, l: &Smb1Legacy) -> Vec<u8> {
+    let uid = le_u16(req, 28).unwrap_or(0);
+    let mut m = smb1_header(req, command, status, l.flags, l.flags2, uid);
+    m.put_u8(0);
+    m.put_u16(0);
+    m
+}
+
+fn single(m: Vec<u8>) -> FrameOutcome {
+    FrameOutcome {
+        frames: vec![(0, m)],
+        close: None,
     }
 }
 

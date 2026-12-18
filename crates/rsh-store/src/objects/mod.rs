@@ -74,6 +74,22 @@ pub struct ObjectInfo {
     pub last_modified: Option<Timestamp>,
 }
 
+/// One stored version of an object (S3 versioning), or a delete marker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ObjectVersion {
+    /// Backend version identifier (`None` when the backend keeps no versions; S3 reports
+    /// `"null"` for objects written before versioning was enabled).
+    pub version_id: Option<String>,
+    /// Size, bytes (0 for a delete marker).
+    pub size: u64,
+    /// When the backend wrote it, when known.
+    pub last_modified: Option<Timestamp>,
+    /// The current version.
+    pub is_latest: bool,
+    /// A delete marker rather than data.
+    pub delete_marker: bool,
+}
+
 /// Options of a write.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PutOptions {
@@ -147,7 +163,43 @@ pub trait ObjectStoreExt: ObjectStore {
 
     /// Reachability of the backend and existence of the bucket.
     fn health(&self) -> BoxFuture<'_, HealthReport>;
+
+    /// Every stored version of an object, newest first, delete markers included (at most
+    /// [`MAX_VERSIONS`]). A backend without versioning reports the current object as its only
+    /// version.
+    fn versions<'a>(
+        &'a self,
+        sha256: &'a Sha256Digest,
+    ) -> BoxFuture<'a, StoreResult<Vec<ObjectVersion>>> {
+        Box::pin(async move {
+            Ok(self
+                .head(sha256)
+                .await?
+                .map(|i| {
+                    vec![ObjectVersion {
+                        version_id: None,
+                        size: i.size,
+                        last_modified: i.last_modified,
+                        is_latest: true,
+                        delete_marker: false,
+                    }]
+                })
+                .unwrap_or_default())
+        })
+    }
+
+    /// Removes an object for good: every stored version and delete marker (a plain delete in
+    /// a versioned bucket only adds a delete marker). Returns how many versions were removed.
+    /// Fails with [`StoreError::Forbidden`] while a legal hold is set, and when an object-lock
+    /// retention protects a version (never bypassed); versions removed before that stay
+    /// removed.
+    fn purge_versions<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(async move { Ok(u64::from(self.delete(sha256).await?)) })
+    }
 }
+
+/// Most versions of one object listed or purged in one call.
+pub const MAX_VERSIONS: usize = 10_000;
 
 /// Wraps `inner` so that it fails with [`StoreError::Integrity`] at the end when the bytes do
 /// not hash to `expected` (or their count differs from `expected_len`), and with

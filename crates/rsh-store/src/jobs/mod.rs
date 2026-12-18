@@ -4,10 +4,10 @@
 //!
 //! | Job | What |
 //! |---|---|
-//! | [`Jobs::expire_credentials`] | deletes `rshoney.credential` events and per-secret roll-ups older than `credentials_days`; user-name aggregates stay |
+//! | [`Jobs::expire_credentials`] | deletes `rshoney.credential` events, per-secret roll-ups and `credential_records` rows older than `credentials_days`; user-name aggregates stay |
 //! | [`Jobs::downsample`] | rebuilds roll-ups of settled days, deletes raw events past `events_total_days` (and internal-decoy events past `internal_events_days`), prunes roll-ups past their retention |
 //! | [`Jobs::expire_captures`] | deletes captures older than `captures_days` unless flagged, on legal hold, linked to a case or above low severity |
-//! | [`Jobs::erase_source`] | executes an [`ErasureRequest`]: events, source roll-ups, objects and honeytoken trips of an address block, except case evidence under legal hold |
+//! | [`Jobs::erase_source`] | executes an [`ErasureRequest`]: events, source roll-ups, objects, honeytoken trips, the pipeline and intake rows (sessions, visits, findings, source links, cluster memberships, credential records, enrichment updates) of an address block, except case evidence under legal hold; rewrites alert rows, alert details and their history snapshots so they no longer name an erased address |
 //! | [`Jobs::set_case_legal_hold`] | sets or releases a case's legal hold and propagates it to the objects it references (state flag and S3 object lock) |
 //!
 //! Time comes from the state store's clock ([`StateStore::now`]).
@@ -36,8 +36,13 @@ use crate::state::model::{
 };
 use crate::state::value::SqlField;
 use crate::state::{
-    AuditInput, ChangeSet, Cond, Entity, ListQuery, Op, SqlValue, StateStore, StateStoreExt,
+    AuditInput, ChangeSet, Cond, CredentialRow, EnrichmentRow, Entity, FindingRow, ListQuery, Op,
+    SessionRow, SqlValue, StateStore, StateStoreExt, VisitRow,
 };
+
+mod erasure;
+
+pub use erasure::{ERASED, in_network, names_network, redact_addresses, redact_json};
 
 /// Most records one job run lists from a table (bounds memory and run time; a later run
 /// continues).
@@ -94,6 +99,10 @@ pub struct CredentialExpiryReport {
     pub cutoff: Timestamp,
     /// Events deleted by this run.
     pub events_deleted: u64,
+    /// `credential_records` rows deleted by this run.
+    pub records_deleted: u64,
+    /// The per-run limit stopped the row deletion; run it again.
+    pub more: bool,
 }
 
 /// A pruned roll-up.
@@ -164,9 +173,45 @@ pub struct ErasureReport {
     pub held_event_ids: u64,
     /// Held sessions exempted.
     pub held_sessions: u64,
-    /// Held case items pointing at content-keyed events (`h:…`), which an erasure cannot
-    /// exempt by id; such events are kept only if their session is held.
+    /// Kept for compatibility, always 0: held case items pointing at content-keyed events
+    /// (`h:…`) are now exempted by their store key (see `held_content_keys`).
     pub held_unexemptable: u64,
+    /// Held case items pointing at content-keyed events (`h:…`), exempted by store key.
+    pub held_content_keys: u64,
+    /// Whether the source roll-up rows of the whole network were deleted by address range
+    /// (also addresses that appear only in roll-ups); `false` when the event store offers
+    /// only deletion by value and the network is too large to enumerate.
+    pub rollup_network: bool,
+    /// `sessions` rows deleted.
+    pub sessions_deleted: u64,
+    /// `sessions` rows kept as held case evidence.
+    pub sessions_held: u64,
+    /// `visits` rows deleted.
+    pub visits_deleted: u64,
+    /// `visits` rows kept (one of their sessions is held).
+    pub visits_held: u64,
+    /// `findings` rows deleted.
+    pub findings_deleted: u64,
+    /// `findings` rows kept (their session is held).
+    pub findings_held: u64,
+    /// `source_links` rows deleted.
+    pub source_links_deleted: u64,
+    /// Cluster memberships (`actor_links` of target kind `source`) deleted.
+    pub actor_links_deleted: u64,
+    /// `credential_records` rows deleted.
+    pub credential_records_deleted: u64,
+    /// `credential_records` rows kept (their session is held).
+    pub credential_records_held: u64,
+    /// `enrichment_updates` rows deleted.
+    pub enrichment_updates_deleted: u64,
+    /// `alerts` rows rewritten (address cleared, address tokens replaced in text).
+    pub alerts_rewritten: u64,
+    /// `alert_details` rows rewritten.
+    pub alert_details_rewritten: u64,
+    /// History snapshots rewritten (alerts and alert details).
+    pub history_rewritten: u64,
+    /// The per-run limit stopped one of the table passes; run the request again.
+    pub more: bool,
 }
 
 /// Report of [`Jobs::set_case_legal_hold`].
@@ -190,9 +235,9 @@ pub struct LegalHoldReport {
 #[derive(Debug, Default)]
 struct Held {
     event_ids: BTreeSet<String>,
+    content_keys: BTreeSet<String>,
     sessions: BTreeSet<String>,
     shas: BTreeSet<String>,
-    unexemptable: u64,
 }
 
 fn days(n: u32) -> Duration {
@@ -266,9 +311,21 @@ impl Jobs<'_> {
         self.events
             .delete_rollup_rows(Rollup::CredentialDaily, Some(cutoff), None)
             .await?;
+        let mut ignored = erasure::Known::default();
+        let rows = self
+            .erase_rows::<CredentialRow>(
+                vec![Cond::Lt("observed_at".into(), SqlValue::Timestamp(cutoff))],
+                ("expire", "EventStore", "credentials"),
+                &|_| false,
+                &|_| None,
+                &mut ignored,
+            )
+            .await?;
         let report = CredentialExpiryReport {
             cutoff,
             events_deleted,
+            records_deleted: rows.deleted,
+            more: rows.more,
         };
         self.audit(
             "retention.credentials",
@@ -485,7 +542,9 @@ impl Jobs<'_> {
                     held.shas.insert(s.clone());
                 }
                 match i.item_kind {
-                    CaseItemKind::Event if i.item_ref.starts_with("h:") => held.unexemptable += 1,
+                    CaseItemKind::Event if i.item_ref.starts_with("h:") => {
+                        held.content_keys.insert(i.item_ref);
+                    }
                     CaseItemKind::Event => {
                         held.event_ids.insert(i.item_ref);
                     }
@@ -502,9 +561,11 @@ impl Jobs<'_> {
         Ok(held)
     }
 
-    /// Executes an erasure request: deletes the events, source roll-up rows, objects and
-    /// honeytoken trips of the request's network, except evidence of cases under legal hold;
-    /// stores the report in the request and marks it completed.
+    /// Executes an erasure request: deletes the events, source roll-up rows, objects,
+    /// honeytoken trips and pipeline rows of the request's network, except evidence of cases
+    /// under legal hold; rewrites the alert rows, alert details and history snapshots that
+    /// name an erased address; stores the report in the request and marks it completed (or
+    /// leaves it running when a per-run limit stopped a pass: run it again).
     pub async fn erase_source(
         &self,
         request: Id<kind::ErasureRequest>,
@@ -518,13 +579,14 @@ impl Jobs<'_> {
                 id: request.to_string(),
             })?;
         let subject: IpNet = req.record.subject.trunc();
+        let request_id = request.to_string();
         let now = self.state.now();
         let held = self.held().await?;
         let mut report = ErasureReport {
             subject: subject.to_string(),
             held_event_ids: held.event_ids.len() as u64,
             held_sessions: held.sessions.len() as u64,
-            held_unexemptable: held.unexemptable,
+            held_content_keys: held.content_keys.len() as u64,
             ..ErasureReport::default()
         };
         let cidr = Filter::Cidr {
@@ -532,10 +594,11 @@ impl Jobs<'_> {
             value: subject.to_string(),
         };
 
-        // Addresses for the roll-up deletion, collected before the events go.
-        let mut addresses = BTreeSet::new();
+        // Addresses of the network, collected before the events go: the roll-up deletion by
+        // value and the probes of text columns use them.
+        let mut known = erasure::Known::default();
         if subject.prefix_len() == subject.max_prefix_len() {
-            addresses.insert(subject.addr().to_string());
+            known.add(subject.addr(), MAX_ERASURE_ADDRESSES as usize);
         }
         let window = TimeRange::new(
             before(now, days(399)),
@@ -555,18 +618,27 @@ impl Jobs<'_> {
         if let AggregateResult::Terms(terms) = top {
             report.addresses_truncated = terms.len() >= MAX_ERASURE_ADDRESSES as usize;
             for t in terms {
-                if let FlatValue::String(a) = t.key {
-                    addresses.insert(a);
+                if let FlatValue::String(a) = t.key
+                    && let Ok(ip) = a.parse::<std::net::IpAddr>()
+                {
+                    known.add(ip, MAX_ERASURE_ADDRESSES as usize);
                 }
             }
         }
 
-        // Events, sparing held evidence.
+        // Events, sparing held evidence (by event id, by store key for events without one,
+        // and by session).
         let mut filters = vec![cidr];
         if !held.event_ids.is_empty() {
             filters.push(Filter::negate(Filter::is_in(
                 "event_id",
                 held.event_ids.iter().map(String::as_str),
+            )));
+        }
+        if !held.content_keys.is_empty() {
+            filters.push(Filter::negate(Filter::is_in(
+                crate::events::columns::KEY_COLUMN,
+                held.content_keys.iter().map(String::as_str),
             )));
         }
         if !held.sessions.is_empty() {
@@ -589,20 +661,34 @@ impl Jobs<'_> {
             })
             .await?;
 
-        // Source roll-ups.
-        let addresses: Vec<String> = addresses.into_iter().collect();
-        for chunk in addresses.chunks(500) {
-            self.events
-                .delete_rollup_rows(
-                    Rollup::SourceDaily,
-                    None,
-                    Some(&DimFilter {
-                        dim: "source_ip".into(),
-                        values: chunk.to_vec(),
-                    }),
-                )
-                .await?;
+        // Source roll-ups (per address and per session): the whole network by range where the
+        // store can, else by value.
+        let addresses: Vec<String> = known.addresses.iter().cloned().collect();
+        let mut by_network = true;
+        for rollup in Rollup::BY_SOURCE {
+            match self
+                .events
+                .delete_rollup_network(rollup, "source_ip", subject)
+                .await
+            {
+                Ok(()) => continue,
+                Err(e) if e.is_retryable() => return Err(e),
+                Err(_) => by_network = false,
+            }
+            for chunk in addresses.chunks(500) {
+                self.events
+                    .delete_rollup_rows(
+                        rollup,
+                        None,
+                        Some(&DimFilter {
+                            dim: "source_ip".into(),
+                            values: chunk.to_vec(),
+                        }),
+                    )
+                    .await?;
+            }
         }
+        report.rollup_network = by_network;
         report.rollup_addresses = addresses.len() as u64;
 
         // Objects.
@@ -613,6 +699,9 @@ impl Jobs<'_> {
             .await?;
         for v in records {
             let r = &v.record;
+            if let Some(ip) = erasure::host_of_net(r.source_ip) {
+                known.add(ip, MAX_ERASURE_ADDRESSES as usize);
+            }
             let session_held = r
                 .session_id
                 .as_ref()
@@ -624,7 +713,8 @@ impl Jobs<'_> {
             if let (Ok(sha), Some(store)) =
                 (Sha256Digest::parse(&r.sha256), self.objects.get(r.kind))
             {
-                match store.delete(&sha).await {
+                // Every version: in a versioned bucket a plain delete only adds a marker.
+                match store.purge_versions(&sha).await {
                     Ok(_) => {}
                     Err(StoreError::Forbidden(_)) => {
                         report.objects_held += 1;
@@ -636,7 +726,7 @@ impl Jobs<'_> {
             self.purge::<ObjectRecord>(
                 r.id,
                 "objects.erase",
-                serde_json::json!({ "erasure": request.to_string(), "sha256": r.sha256 }),
+                serde_json::json!({ "erasure": request_id, "sha256": r.sha256 }),
             )
             .await?;
             report.objects_deleted += 1;
@@ -648,30 +738,110 @@ impl Jobs<'_> {
             .list_all::<TokenTrip>(within.clone(), MAX_RECORDS_PER_RUN)
             .await?;
         for t in trips {
+            if let Some(ip) = erasure::host_of_net(t.record.source_ip) {
+                known.add(ip, MAX_ERASURE_ADDRESSES as usize);
+            }
             self.purge::<TokenTrip>(
                 t.record.id,
                 "honeytoken_trips.erase",
-                serde_json::json!({ "erasure": request.to_string() }),
+                serde_json::json!({ "erasure": request_id }),
             )
             .await?;
             report.token_trips_deleted += 1;
         }
+
+        // Pipeline and intake tables.
+        let audit = ("erase", "ErasureRequest", request_id.as_str());
+        let session_held = |s: Option<&str>| s.is_some_and(|s| held.sessions.contains(s));
+        let r = self
+            .erase_rows::<SessionRow>(
+                within.clone(),
+                audit,
+                &|s: &SessionRow| held.sessions.contains(&s.id.to_string()),
+                &|s: &SessionRow| s.source_ip,
+                &mut known,
+            )
+            .await?;
+        (report.sessions_deleted, report.sessions_held) = (r.deleted, r.kept);
+        report.more |= r.more;
+        let r = self
+            .erase_rows::<VisitRow>(
+                within.clone(),
+                audit,
+                &|v: &VisitRow| v.sessions.iter().any(|s| held.sessions.contains(s)),
+                &|v: &VisitRow| v.source_ip,
+                &mut known,
+            )
+            .await?;
+        (report.visits_deleted, report.visits_held) = (r.deleted, r.kept);
+        report.more |= r.more;
+        let r = self
+            .erase_rows::<FindingRow>(
+                within.clone(),
+                audit,
+                &|f: &FindingRow| session_held(f.session_id.as_deref()),
+                &|f: &FindingRow| f.source_ip,
+                &mut known,
+            )
+            .await?;
+        (report.findings_deleted, report.findings_held) = (r.deleted, r.kept);
+        report.more |= r.more;
+        let r = self
+            .erase_rows::<CredentialRow>(
+                within.clone(),
+                audit,
+                &|c: &CredentialRow| session_held(c.session_id.as_deref()),
+                &|c: &CredentialRow| c.source_ip,
+                &mut known,
+            )
+            .await?;
+        (
+            report.credential_records_deleted,
+            report.credential_records_held,
+        ) = (r.deleted, r.kept);
+        report.more |= r.more;
+        let r = self
+            .erase_rows::<EnrichmentRow>(
+                within.clone(),
+                audit,
+                &|_| false,
+                &|e: &EnrichmentRow| e.source_ip,
+                &mut known,
+            )
+            .await?;
+        report.enrichment_updates_deleted = r.deleted;
+        report.more |= r.more;
+        let r = self
+            .erase_source_links(&subject, &known, &request_id)
+            .await?;
+        report.source_links_deleted = r.deleted;
+        report.more |= r.more;
+        let r = self
+            .erase_actor_links(&subject, &known, &request_id)
+            .await?;
+        report.actor_links_deleted = r.deleted;
+        report.more |= r.more;
+
+        // Alerts: counted, then rewritten with their history.
         report.alerts_referencing = self.state.count_rows(Alert::TABLE, &within, false).await?;
+        let (alerts, alert_details) = self.rewrite_alerts(&subject, &known, &request_id).await?;
+        report.alerts_rewritten = alerts.rows;
+        report.alert_details_rewritten = alert_details.rows;
+        report.history_rewritten = alerts.history.saturating_add(alert_details.history);
+        report.more |= alerts.more || alert_details.more;
+        report.addresses_truncated |= known.truncated;
 
         let mut done = req.record.clone();
-        done.status = ErasureStatus::Completed;
         done.report = details(&report);
-        done.completed_at = Some(now);
+        if !report.more {
+            done.status = ErasureStatus::Completed;
+            done.completed_at = Some(now);
+        }
         self.state
             .update(self.actor, &done, req.meta.revision)
             .await?;
-        self.audit(
-            "erasure.execute",
-            "ErasureRequest",
-            &request.to_string(),
-            &report,
-        )
-        .await?;
+        self.audit("erasure.execute", "ErasureRequest", &request_id, &report)
+            .await?;
         Ok(report)
     }
 

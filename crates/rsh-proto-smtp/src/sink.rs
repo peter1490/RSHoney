@@ -50,6 +50,40 @@ pub struct Envelope {
     pub declared_size: Option<u64>,
     /// DATA or BDAT.
     pub transfer: Transfer,
+    /// RCPT parameters, in the order of `rcpt_to` (empty lists for recipients without any).
+    #[serde(default)]
+    pub rcpt_params: Vec<Vec<MailParam>>,
+    /// DSN request (RFC 3461), when MAIL or RCPT carried DSN parameters.
+    #[serde(default)]
+    pub dsn: Option<DsnRequest>,
+    /// Attributes claimed through an accepted XCLIENT.
+    #[serde(default)]
+    pub xclient: Vec<MailParam>,
+    /// Attributes claimed through an accepted XFORWARD.
+    #[serde(default)]
+    pub xforward: Vec<MailParam>,
+}
+
+/// DSN parameters of one transaction, xtext-decoded (RFC 3461).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DsnRequest {
+    /// `RET` (`FULL` or `HDRS`), upper case.
+    pub ret: Option<String>,
+    /// `ENVID`.
+    pub envid: Option<String>,
+    /// Per accepted recipient.
+    pub recipients: Vec<RecipientDsn>,
+}
+
+/// DSN parameters of one recipient.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipientDsn {
+    /// The forward path.
+    pub address: String,
+    /// `NOTIFY` values, upper case (`NEVER`, or `SUCCESS`, `FAILURE`, `DELAY`).
+    pub notify: Vec<String>,
+    /// `ORCPT` (`addr-type;address`).
+    pub orcpt: Option<String>,
 }
 
 /// How a message transfer ended, handed to [`MessageWriter::finish`].

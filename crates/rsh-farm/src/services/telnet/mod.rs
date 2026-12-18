@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use rsh_base::{AuthPolicy, BoxFuture, ConnInfo, Transport};
+use rsh_base::{AuthPolicy, BoxFuture, ConnInfo, TlsUpgrader, Transport};
 use rsh_clishell::event::TermSize;
 use rsh_proto_telnet::{
     BackendContext, BackendExit, BackendInput, BackendIo, EndReason, InputMode, SessionBackend,
@@ -26,6 +26,7 @@ use super::ssh::telemetry::{Note, Pump, PumpConfig, Telemetry};
 use super::ssh::{account_warnings, load_descriptor};
 use crate::services::{BoxedIo, DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
+use crate::shared::tls::{ServiceTls, StartTls};
 
 /// Descriptor kind of the service descriptor (`telnet/<profile name>`).
 pub const KIND: &str = "telnet";
@@ -65,6 +66,8 @@ pub struct TelnetInstance {
     auth: Arc<HoneyAuth>,
     capture: CaptureSpec,
     grace: Duration,
+    /// The TLS `START_TLS` upgrades to (the surface's `tls` block, else the descriptor's).
+    tls: Option<Arc<ServiceTls>>,
     warnings: Vec<String>,
 }
 
@@ -102,6 +105,21 @@ impl TelnetInstance {
             );
         }
         warnings.extend(cmd.warnings().iter().cloned());
+        if !desc.forwarding.is_persona_only() {
+            warnings.push("forwarding is ignored by the telnet service".into());
+        }
+        let tls = crate::shared::tls::resolve_tls(ctx, desc.tls.as_ref(), &mut warnings)?;
+        match (&persona.negotiation.start_tls, &tls) {
+            (Some(_), None) => warnings.push(
+                "the persona negotiates START_TLS but neither the surface nor the descriptor \
+                 names tls: its subnegotiations are recorded only"
+                    .into(),
+            ),
+            (None, Some(_)) => {
+                warnings.push("the persona never negotiates START_TLS: tls is unused".into());
+            }
+            _ => {}
+        }
         Ok(Self {
             profile: ctx.binding.profile.to_string(),
             persona: Arc::new(persona),
@@ -109,6 +127,7 @@ impl TelnetInstance {
             auth: Arc::new(ctx.auth.clone()),
             capture: desc.capture.clone(),
             grace: Duration::from_millis(desc.cancel_grace_ms),
+            tls,
             warnings,
         })
     }
@@ -143,6 +162,11 @@ impl TelnetInstance {
             },
             telemetry: telemetry.clone(),
             shutdown: shutdown.clone(),
+            tls: self
+                .tls
+                .as_ref()
+                .filter(|_| self.persona.negotiation.start_tls.is_some())
+                .map(|t| StartTls::new(t.clone(), ctx.clone(), Arc::new(telemetry.clone()))),
         });
         let driver = async {
             let mut engine = Box::pin(rsh_proto_telnet::serve_connection(
@@ -221,6 +245,8 @@ struct Handler {
     backend: Backend,
     telemetry: Telemetry,
     shutdown: CancellationToken,
+    /// `START_TLS` through the farm's TLS persona, with handshake capture.
+    tls: Option<StartTls>,
 }
 
 impl TelnetHandler for Handler {
@@ -251,6 +277,10 @@ impl TelnetHandler for Handler {
 
     fn shutdown_signal(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.shutdown.cancelled())
+    }
+
+    fn tls_upgrader(&self) -> Option<&dyn TlsUpgrader> {
+        self.tls.as_ref().map(|t| t as &dyn TlsUpgrader)
     }
 }
 

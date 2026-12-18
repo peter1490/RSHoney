@@ -33,4 +33,14 @@ export interface AuthAdapter {
   signOut(): Promise<void>;
   /** Drops the held sign-in after the API answered 401 (expired or revoked). */
   expire(): void;
+  /**
+   * Whether a silent sign-in is worth trying when nothing is held (after a reload, or after the
+   * API refused an expired token): the provider may still hold a session. Optional.
+   */
+  canRestore?(): boolean;
+  /**
+   * Signs in again without any interaction (no window, no prompt), from the provider's own
+   * session. Resolves true when a sign-in is held afterwards; never throws.
+   */
+  restore?(): Promise<boolean>;
 }

@@ -16,6 +16,14 @@ maintenance windows) and the detection-content factory (W7: rule drafts, tests, 
 | `/alerting/drafts?q=&new=1&from=<ses>`  | Rule drafts; `from=<session>` opens "Draft a detection rule" from that session (conditions derived by the API when none are given), or from a payload cluster of sessions.                                                                                                                                                                                            |
 | `/alerting/drafts/:id`                  | One draft: the rendered rule (copy), conditions, source and cluster, last test (true and false positives, samples), export receipt. Edit (If-Match), Test (202 job), Export (only a passing current definition; confirmation: it leaves RSHoney), Delete (confirmation).                                                                                              |
 
+Routes carry an optional rate limit (`rate_limit`: at most so many per window, then digested or
+dropped, a severity exempt) and digest (`digest`: release after, a severity sent at once, items
+per digest); windows an optional severity cap (`max_severity`, "Held back") and calendar
+recurrence (`calendar`: local start, duration, weekdays, occurrence in the month, days, months,
+UTC offset; with a calendar, "Repeat every" and "Until" are cleared). Both are in the forms
+(`schedule.tsx`; existing values kept on edit, field errors at the field, e.g. `rate_limit.per`)
+and as list columns ("Rate limit", "Digest", "Repeats", "Held back").
+
 Links (`src/app/paths.ts`): `paths.alerting`, `alertsQuery(q)`, `alert(id)`, `alertRules`,
 `alertRule(id)`, `newAlertRule`, `alertRouting(tab?)`, `ruleDrafts`, `ruleDraft(id)`,
 `ruleDraftFromSession(sessionId)`, `case(id)`, `casesWithItem('alert', id)` (the cases module's
@@ -56,5 +64,7 @@ another module's).
 - The suppression lifetime (90 days), back-test window (31 days) and webhook limits are API
   configuration, not in the contract; the forms repeat them as hints.
 - No alert history or comments: the contract has none beyond the close comment.
+- Durations (`1h`, `15m`) and calendar ranges are checked by the API, not by the form (only whole
+  numbers are checked locally); the mock does not apply rate limits, digests or calendars.
 - `ConfirmDialog`, `GatedButton` and `LoadMore` moved to `src/components/`. `JobStatus` stays: it
   reads detection jobs (`getDetectionJob`) and shows their detection-specific outcomes.

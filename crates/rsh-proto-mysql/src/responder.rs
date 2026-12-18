@@ -37,6 +37,9 @@ pub struct SessionState {
     pub variables: BTreeMap<String, (String, String)>,
     /// User variables (`@x`), lower-case name → value.
     pub user_variables: BTreeMap<String, String>,
+    /// Kind of each user variable's value, when the statement that set it showed it.
+    #[serde(default)]
+    pub user_variable_kinds: BTreeMap<String, UserValueKind>,
     /// Autocommit.
     pub autocommit: bool,
     /// A transaction is open.
@@ -157,6 +160,13 @@ pub enum Effect {
         /// Value.
         value: String,
     },
+    /// Kind of the value just given to a user variable (follows `SetUserVariable`).
+    UserVariableKind {
+        /// Name without `@`.
+        name: String,
+        /// Kind.
+        kind: UserValueKind,
+    },
     /// Open a transaction.
     Begin,
     /// Commit.
@@ -165,6 +175,23 @@ pub enum Effect {
     Rollback,
     /// Empty the handler's `caching_sha2_password` authentication cache.
     FlushAuthCache,
+}
+
+/// Kind of a user variable's value, as the literal that set it shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserValueKind {
+    /// A string, or an expression the engine does not evaluate.
+    #[default]
+    String,
+    /// An integer literal (or `TRUE`/`FALSE`).
+    Integer,
+    /// A literal with a decimal point.
+    Decimal,
+    /// A literal with an exponent.
+    Real,
+    /// `NULL`.
+    Null,
 }
 
 /// An error to send.
@@ -222,6 +249,14 @@ pub struct StatementResult {
 }
 
 impl StatementResult {
+    /// A result set the engine builds itself.
+    pub(crate) fn with_rows(source: &str, columns: Vec<ColumnDef>, rows: Vec<Vec<Cell>>) -> Self {
+        let mut r = Self::new(source);
+        r.columns = Some(columns);
+        r.rows = rows;
+        r
+    }
+
     fn new(source: &str) -> Self {
         Self {
             source: source.to_owned(),
@@ -342,6 +377,43 @@ pub struct SessionRules {
     /// `SHOW [SESSION] VARIABLES [LIKE 'p']` answered from session variables.
     #[serde(default)]
     pub show_variables: Option<ShowVariables>,
+    /// `SELECT @a, @b` answered from the session's user variables.
+    #[serde(default)]
+    pub select_user_variables: Option<SelectUserVariables>,
+}
+
+/// Column layout for `SELECT @x`: one template per value kind (the name is the expression
+/// as written); a kind without its own template uses `string`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectUserVariables {
+    /// A string value (and any kind without a template).
+    pub string: ColumnSpec,
+    /// An integer value.
+    #[serde(default)]
+    pub integer: Option<ColumnSpec>,
+    /// A decimal value.
+    #[serde(default)]
+    pub decimal: Option<ColumnSpec>,
+    /// A floating-point value.
+    #[serde(default)]
+    pub real: Option<ColumnSpec>,
+    /// A variable never set, or set to `NULL` (the cell is NULL).
+    #[serde(default)]
+    pub null: Option<ColumnSpec>,
+}
+
+impl SelectUserVariables {
+    fn column(&self, kind: UserValueKind) -> &ColumnSpec {
+        let c = match kind {
+            UserValueKind::String => None,
+            UserValueKind::Integer => self.integer.as_ref(),
+            UserValueKind::Decimal => self.decimal.as_ref(),
+            UserValueKind::Real => self.real.as_ref(),
+            UserValueKind::Null => self.null.as_ref(),
+        };
+        c.unwrap_or(&self.string)
+    }
 }
 
 fn yes() -> bool {
@@ -356,6 +428,7 @@ impl Default for SessionRules {
             use_database: true,
             select_variables: None,
             show_variables: None,
+            select_user_variables: None,
         }
     }
 }
@@ -501,6 +574,12 @@ pub struct ColumnSpec {
     /// Decimals.
     #[serde(default)]
     pub decimals: u8,
+    /// MariaDB extended metadata type name, sent when `extended_metadata` is negotiated.
+    #[serde(default)]
+    pub extended_type: Option<String>,
+    /// MariaDB extended metadata format, sent when `extended_metadata` is negotiated.
+    #[serde(default)]
+    pub extended_format: Option<String>,
 }
 
 fn def() -> String {
@@ -735,6 +814,20 @@ impl Exchanges {
             check_column(&sv.name_column, "session.show_variables.name_column")?;
             check_column(&sv.value_column, "session.show_variables.value_column")?;
         }
+        if let Some(su) = &self.session.select_user_variables {
+            let p = "session.select_user_variables";
+            check_column(&su.string, &format!("{p}.string"))?;
+            for (n, c) in [
+                ("integer", &su.integer),
+                ("decimal", &su.decimal),
+                ("real", &su.real),
+                ("null", &su.null),
+            ] {
+                if let Some(c) = c {
+                    check_column(c, &format!("{p}.{n}"))?;
+                }
+            }
+        }
         let index = MatchIndex::build(self.exchanges.iter().map(|x| &x.rule), &Dialect::MYSQL)
             .map_err(|(i, e)| derr(format!("exchanges[{i}].match"), e))?;
         Ok(RecordedResponder {
@@ -838,6 +931,8 @@ fn column_def(c: &ColumnSpec, s: &Subst<'_>, name_override: Option<&str>) -> Col
         type_code: types::by_name(&c.type_name).unwrap_or(types::VAR_STRING),
         flags: c.flags,
         decimals: c.decimals,
+        extended_type: c.extended_type.clone(),
+        extended_format: c.extended_format.clone(),
     }
 }
 
@@ -922,6 +1017,30 @@ fn like(pattern: &str, text: &str) -> bool {
 }
 
 /// Value text of a `SET` right-hand side.
+/// Kind of the value a `SET @x = …` right-hand side gives (a leading sign is ignored).
+fn value_kind(toks: &[Token]) -> UserValueKind {
+    let toks = match toks {
+        [s, rest @ ..] if s.kind == TokenKind::Operator && (s.value == "-" || s.value == "+") => {
+            rest
+        }
+        _ => toks,
+    };
+    match toks {
+        [t] if t.kind == TokenKind::Number => {
+            if t.value.contains(['e', 'E']) {
+                UserValueKind::Real
+            } else if t.value.contains('.') {
+                UserValueKind::Decimal
+            } else {
+                UserValueKind::Integer
+            }
+        }
+        [t] if t.ident_eq("null") => UserValueKind::Null,
+        [t] if t.ident_eq("true") || t.ident_eq("false") => UserValueKind::Integer,
+        _ => UserValueKind::String,
+    }
+}
+
 fn set_value(st: &Statement, toks: &[Token]) -> String {
     match toks {
         [t] if matches!(t.kind, TokenKind::String | TokenKind::QuotedIdent) => t.value.clone(),
@@ -1087,6 +1206,12 @@ impl RecordedResponder {
         if rules.set && first.ident_eq("set") {
             return self.set_statement(st, toks.get(1..).unwrap_or_default());
         }
+        if let Some(su) = &rules.select_user_variables
+            && first.ident_eq("select")
+            && let Some(r) = self.select_user_variables(req, su, toks)
+        {
+            return Some(r);
+        }
         if let Some(sv) = &rules.select_variables
             && first.ident_eq("select")
         {
@@ -1176,9 +1301,14 @@ impl RecordedResponder {
             };
             match lhs {
                 [v] if v.kind == TokenKind::Variable && !v.value.starts_with("@@") => {
+                    let name = v.value.trim_start_matches('@').to_owned();
                     r.effects.push(Effect::SetUserVariable {
-                        name: v.value.trim_start_matches('@').to_owned(),
+                        name: name.clone(),
                         value,
+                    });
+                    r.effects.push(Effect::UserVariableKind {
+                        name,
+                        kind: value_kind(rhs),
                     });
                 }
                 [v] if v.kind == TokenKind::Variable => {
@@ -1292,6 +1422,66 @@ impl RecordedResponder {
                     row.push(Cell::Value(v.as_bytes().to_vec()));
                 }
             }
+        }
+        r.columns = Some(cols);
+        r.rows.push(row);
+        Some(r)
+    }
+
+    /// `SELECT @a [AS x], @b …` from the session's user variables; `None` unless every
+    /// item is a user variable.
+    fn select_user_variables(
+        &self,
+        req: &QueryRequest<'_>,
+        spec: &SelectUserVariables,
+        toks: &[Token],
+    ) -> Option<StatementResult> {
+        let st = req.statement;
+        let body = toks.get(1..)?;
+        let user = |v: &Token| v.kind == TokenKind::Variable && !v.value.starts_with("@@");
+        let mut names = Vec::new();
+        for part in split_commas(body) {
+            match part {
+                [v] if user(v) => names.push((st.text_of(v).to_owned(), v.value.clone())),
+                [v, kw, a] if user(v) && kw.ident_eq("as") => {
+                    let alias = match a.kind {
+                        TokenKind::Word => st.text_of(a).to_owned(),
+                        TokenKind::QuotedIdent | TokenKind::String => a.value.clone(),
+                        _ => return None,
+                    };
+                    names.push((alias, v.value.clone()));
+                }
+                _ => return None,
+            }
+        }
+        if names.is_empty() {
+            return None;
+        }
+        let s = Subst {
+            req,
+            captures: &[],
+            rows: 1,
+        };
+        let mut r = StatementResult::new("session:select_user_variables");
+        let mut cols = Vec::new();
+        let mut row = Vec::new();
+        for (written, lower) in names {
+            let key = lower.trim_start_matches('@').to_ascii_lowercase();
+            let value = req.session.user_variables.get(&key);
+            let kind = match value {
+                None => UserValueKind::Null,
+                Some(_) => req
+                    .session
+                    .user_variable_kinds
+                    .get(&key)
+                    .copied()
+                    .unwrap_or_default(),
+            };
+            cols.push(column_def(spec.column(kind), &s, Some(&written)));
+            row.push(match (kind, value) {
+                (UserValueKind::Null, _) | (_, None) => Cell::Null,
+                (_, Some(v)) => Cell::Value(v.as_bytes().to_vec()),
+            });
         }
         r.columns = Some(cols);
         r.rows.push(row);

@@ -67,8 +67,8 @@ pub use config::{
 };
 pub use constraints::{AnalystAction, AnalystOp, Effect, OpError, OpRecord, UndoInfo};
 pub use engine::{
-    Clusterer, Command, CommandError, Counters, IngestError, IngestReport, MaintainReport,
-    OpOutcome, RestoreError, SNAPSHOT_FORMAT, SettleReport, Snapshot, Stats,
+    Clusterer, Command, CommandError, Counters, ExpireReport, IngestError, IngestReport,
+    MaintainReport, OpOutcome, RestoreError, SNAPSHOT_FORMAT, SettleReport, Snapshot, Stats,
 };
 pub use events::{Cause, Change, ChangeEvent};
 pub use evidence::{

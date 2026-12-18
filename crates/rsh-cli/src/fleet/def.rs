@@ -2,11 +2,15 @@
 //!
 //! ```yaml
 //! version: 1
-//! sensors:    [ <Sensor>, … ]        # key: id
-//! farm_nodes: [ <FarmNode>, … ]      # key: name
-//! twin_pools: [ <TwinPoolSpec>, … ]  # key: name
-//! personas:   [ <Persona>, … ]       # key: id (required here)
-//! decoys:     [ <Decoy>, … ]         # key: id; no `approvals`; `lifecycle` is the target state
+//! sensors:     [ <Sensor>, … ]          # key: id
+//! farm_nodes:  [ <FarmNode>, … ]        # key: name
+//! twin_pools:  [ <TwinPoolSpec>, … ]    # key: name
+//! profiles:    [ <ProfileVersion>, … ]  # key: profile (`name@version`); `channel` is the target
+//! worlds:      [ <WorldDefinition>, … ] # key: id (required here)
+//! personas:    [ <Persona>, … ]         # key: id (required here)
+//! decoys:      [ <Decoy>, … ]           # key: id; no `approvals`; `lifecycle` is the target state
+//! campaigns:   [ <ApplyTemplate> + template, … ] # key: template and personas
+//! honeytokens: [ <NewHoneytoken> + state, … ]    # key: name
 //! ```
 //!
 //! Each object is the API's own schema (`components.schemas` of the contract), so the format
@@ -44,10 +48,11 @@ pub struct Kind {
     pub list: &'static str,
     /// Create operation.
     pub create: &'static str,
-    /// Replace operation (`If-Match`).
-    pub replace: &'static str,
-    /// Delete operation (`If-Match`).
-    pub delete: &'static str,
+    /// Replace (or, for honeytokens, update) operation (`If-Match`); `None`: objects are never
+    /// changed once created.
+    pub replace: Option<&'static str>,
+    /// Delete operation (`If-Match`); `None`: the API cannot delete this kind.
+    pub delete: Option<&'static str>,
     /// Identifier prefix (`rsh fleet new-id`).
     pub id_prefix: Option<&'static str>,
 }
@@ -57,10 +62,46 @@ impl Kind {
     pub fn is_decoy(&self) -> bool {
         self.name == "decoys"
     }
+
+    /// Whether this is the profile-version kind (`channel` is a target state).
+    pub fn is_profile(&self) -> bool {
+        self.name == "profiles"
+    }
+
+    /// Whether this is the campaign kind (instances of campaign templates).
+    pub fn is_campaign(&self) -> bool {
+        self.name == "campaigns"
+    }
+
+    /// Whether this is the honeytoken kind (rows served flat, changed by `PATCH`).
+    pub fn is_honeytoken(&self) -> bool {
+        self.name == "honeytokens"
+    }
+
+    /// The operations this kind uses.
+    pub fn operations(&self) -> impl Iterator<Item = &'static str> {
+        [
+            Some(self.list),
+            Some(self.create),
+            self.replace,
+            self.delete,
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
+/// Members of a honeytoken that `updateHoneytoken` changes.
+pub const TOKEN_MUTABLE: [&str; 5] = ["name", "description", "campaign", "tags", "state"];
+/// Honeytoken states a definition may ask for.
+pub const TOKEN_STATES: [&str; 2] = ["active", "retired"];
+/// Release channels in promotion order.
+pub const CHANNELS: [&str; 3] = ["development", "canary", "fleet"];
+/// Release channel of a withdrawn profile version.
+pub const WITHDRAWN: &str = "withdrawn";
+
 /// The kinds, in creation order (deletion runs in reverse).
-pub static KINDS: [Kind; 5] = [
+pub static KINDS: [Kind; 9] = [
     Kind {
         name: "sensors",
         singular: "sensor",
@@ -68,8 +109,8 @@ pub static KINDS: [Kind; 5] = [
         key: "id",
         list: "listSensors",
         create: "createSensor",
-        replace: "replaceSensor",
-        delete: "deleteSensor",
+        replace: Some("replaceSensor"),
+        delete: Some("deleteSensor"),
         id_prefix: Some("sns"),
     },
     Kind {
@@ -79,8 +120,8 @@ pub static KINDS: [Kind; 5] = [
         key: "name",
         list: "listFarmNodes",
         create: "createFarmNode",
-        replace: "replaceFarmNode",
-        delete: "deleteFarmNode",
+        replace: Some("replaceFarmNode"),
+        delete: Some("deleteFarmNode"),
         id_prefix: None,
     },
     Kind {
@@ -90,9 +131,31 @@ pub static KINDS: [Kind; 5] = [
         key: "name",
         list: "listTwinPools",
         create: "createTwinPool",
-        replace: "replaceTwinPool",
-        delete: "deleteTwinPool",
+        replace: Some("replaceTwinPool"),
+        delete: Some("deleteTwinPool"),
         id_prefix: None,
+    },
+    Kind {
+        name: "profiles",
+        singular: "profile version",
+        schema: "ProfileVersion",
+        key: "profile",
+        list: "listProfileVersions",
+        create: "registerProfileVersion",
+        replace: Some("replaceProfileVersion"),
+        delete: Some("deleteProfileVersion"),
+        id_prefix: None,
+    },
+    Kind {
+        name: "worlds",
+        singular: "world",
+        schema: "WorldDefinition",
+        key: "id",
+        list: "listWorlds",
+        create: "createWorld",
+        replace: Some("replaceWorld"),
+        delete: None,
+        id_prefix: Some("wrl"),
     },
     Kind {
         name: "personas",
@@ -101,8 +164,8 @@ pub static KINDS: [Kind; 5] = [
         key: "id",
         list: "listPersonas",
         create: "createPersona",
-        replace: "replacePersona",
-        delete: "deletePersona",
+        replace: Some("replacePersona"),
+        delete: Some("deletePersona"),
         id_prefix: Some("prs"),
     },
     Kind {
@@ -112,11 +175,45 @@ pub static KINDS: [Kind; 5] = [
         key: "id",
         list: "listDecoys",
         create: "createDecoy",
-        replace: "replaceDecoy",
-        delete: "deleteDecoy",
+        replace: Some("replaceDecoy"),
+        delete: Some("deleteDecoy"),
         id_prefix: Some("dcy"),
     },
+    Kind {
+        name: "campaigns",
+        singular: "campaign",
+        schema: "ApplyTemplate",
+        key: "template",
+        list: "listCampaignTemplates",
+        create: "applyCampaignTemplate",
+        replace: None,
+        delete: None,
+        id_prefix: None,
+    },
+    Kind {
+        name: "honeytokens",
+        singular: "honeytoken",
+        schema: "NewHoneytoken",
+        key: "name",
+        list: "listHoneytokens",
+        create: "createHoneytoken",
+        replace: Some("updateHoneytoken"),
+        delete: None,
+        id_prefix: None,
+    },
 ];
+
+/// The key of a campaign: its template and personas (`template[prs_…,prs_…]`).
+pub fn campaign_key(spec: &Map<String, Value>) -> Option<String> {
+    let template = spec.get("template").and_then(Value::as_str)?;
+    let personas: Vec<&str> = spec
+        .get("personas")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    Some(format!("{template}[{}]", personas.join(",")))
+}
 
 /// Lifecycle states a definition may ask for.
 pub const TARGET_STATES: [&str; 4] = ["draft", "active", "paused", "retired"];
@@ -233,19 +330,56 @@ pub fn parse(doc: &Value, contract: &Contract) -> Result<Definition, CliError> {
                 problems.push(format!("{}[{i}] must be a mapping", kind.name));
                 continue;
             };
-            let Some(key) = spec
+            let declared_key = spec
                 .get(kind.key)
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            else {
+                .filter(|s| !s.is_empty());
+            let key = if kind.is_campaign() {
+                declared_key.and(campaign_key(spec))
+            } else {
+                declared_key.map(str::to_owned)
+            };
+            let Some(key) = key else {
                 problems.push(format!("{}[{i}] needs `{}` (its key)", kind.name, kind.key));
                 continue;
             };
+            let key = key.as_str();
             let at = format!("{}[{i}] ({})", kind.name, sanitize_clip(key, 60));
             if !keys.insert(key.to_owned()) {
                 problems.push(format!("{at}: `{}` is declared twice", kind.key));
             }
             let mut check = spec.clone();
+            if kind.is_campaign() {
+                check.remove("template");
+                // The reason may come from `rsh fleet apply --reason` instead.
+                check
+                    .entry("reason")
+                    .or_insert_with(|| json!("declared by a fleet definition"));
+                if spec
+                    .get("personas")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+                {
+                    problems.push(format!("{at}: `personas` must list one persona per decoy"));
+                }
+            }
+            if kind.is_honeytoken() {
+                match check.remove("state") {
+                    None => {}
+                    Some(Value::String(s)) if TOKEN_STATES.contains(&s.as_str()) => {}
+                    Some(_) => problems.push(format!(
+                        "{at}: `state` must be one of {}",
+                        TOKEN_STATES.join(", ")
+                    )),
+                }
+            }
+            if kind.is_profile()
+                && let Some(c) = spec.get("channel").and_then(Value::as_str)
+                && !CHANNELS.contains(&c)
+                && c != WITHDRAWN
+            {
+                problems.push(format!("{at}: unknown `channel`"));
+            }
             if kind.is_decoy() {
                 if spec.contains_key("approvals") {
                     problems.push(format!(
@@ -347,12 +481,54 @@ pub fn json_schema(contract: &Contract) -> Value {
     }
     let mut persona =
         json!({"allOf": [{"$ref": "#/components/schemas/Persona"}, {"required": ["id"]}]});
+    let mut world =
+        json!({"allOf": [{"$ref": "#/components/schemas/WorldDefinition"}, {"required": ["id"]}]});
+    let mut campaign = contract
+        .schema("ApplyTemplate")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if let Some(o) = campaign.as_object_mut() {
+        if let Some(Value::Object(p)) = o.get_mut("properties") {
+            p.insert(
+                "template".into(),
+                json!({"type": "string", "description": "Campaign template to instantiate (`listCampaignTemplates`)."}),
+            );
+        }
+        if let Some(Value::Array(r)) = o.get_mut("required") {
+            r.retain(|x| x != "reason");
+            r.push(json!("template"));
+        }
+        o.insert(
+            "description".into(),
+            json!("An instance of a campaign template, keyed by its template and personas. Applied once: while its personas are on decoys of one campaign it is in place; its decoys are then managed as decoys. `reason` defaults to `rsh fleet apply --reason`."),
+        );
+    }
+    let mut token = contract
+        .schema("NewHoneytoken")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if let Some(o) = token.as_object_mut() {
+        if let Some(Value::Object(p)) = o.get_mut("properties") {
+            p.insert(
+                "state".into(),
+                json!({"enum": TOKEN_STATES, "description": "Target state (`updateHoneytoken`). Absent: not managed; a new token is active."}),
+            );
+        }
+        o.insert(
+            "description".into(),
+            json!("A honeytoken, keyed by `name`. `name`, `description`, `campaign`, `tags` and `state` converge; the other members are fixed at creation. The minted value is never printed by `apply`."),
+        );
+    }
     let mut roots = json!({
         "Sensor": {"$ref": "#/components/schemas/Sensor"},
         "FarmNode": {"$ref": "#/components/schemas/FarmNode"},
         "TwinPoolSpec": {"$ref": "#/components/schemas/TwinPoolSpec"},
+        "ProfileVersion": {"$ref": "#/components/schemas/ProfileVersion"},
         "FleetDecoy": fleet_decoy.clone(),
         "FleetPersona": persona.clone(),
+        "FleetWorld": world.clone(),
+        "FleetCampaign": campaign.clone(),
+        "FleetHoneytoken": token.clone(),
     });
     let mut names = BTreeSet::new();
     collect_refs(&roots, &mut names);
@@ -374,8 +550,14 @@ pub fn json_schema(contract: &Contract) -> Value {
     }
     rewrite_refs(&mut fleet_decoy);
     rewrite_refs(&mut persona);
+    rewrite_refs(&mut world);
+    rewrite_refs(&mut campaign);
+    rewrite_refs(&mut token);
     defs.insert("FleetDecoy".into(), fleet_decoy);
     defs.insert("FleetPersona".into(), persona);
+    defs.insert("FleetWorld".into(), world);
+    defs.insert("FleetCampaign".into(), campaign);
+    defs.insert("FleetHoneytoken".into(), token);
     let mut defs = Value::Object(defs);
     rewrite_refs(&mut defs);
     rewrite_refs(&mut roots);
@@ -397,8 +579,12 @@ pub fn json_schema(contract: &Contract) -> Value {
             "sensors": list("Sensor", "Sensors, keyed by `id`."),
             "farm_nodes": list("FarmNode", "Farm nodes, keyed by `name`."),
             "twin_pools": list("TwinPoolSpec", "Twin pools, keyed by `name`."),
+            "profiles": list("ProfileVersion", "Profile versions, keyed by `profile`; `channel` is reached by promotion."),
+            "worlds": list("FleetWorld", "Fictional organisations, keyed by `id` (required here)."),
             "personas": list("FleetPersona", "Personas, keyed by `id` (required here)."),
             "decoys": list("FleetDecoy", "Decoys and their exposure, keyed by `id`."),
+            "campaigns": list("FleetCampaign", "Campaign template instances, keyed by template and personas."),
+            "honeytokens": list("FleetHoneytoken", "Honeytokens, keyed by `name`."),
         },
         "$defs": defs,
     })
@@ -415,7 +601,7 @@ pub fn crockford(v: u128) -> String {
     out
 }
 
-/// A new identifier for `kind` (`sensor`, `persona`, `decoy`): prefix and UUIDv7.
+/// A new identifier for `kind` (`sensor`, `world`, `persona`, `decoy`): prefix and UUIDv7.
 pub fn new_id(kind: &str) -> Result<String, CliError> {
     let prefix = KINDS
         .iter()
@@ -423,7 +609,7 @@ pub fn new_id(kind: &str) -> Result<String, CliError> {
         .and_then(|k| k.id_prefix)
         .ok_or_else(|| {
             CliError::usage(format!(
-                "no identifier format for `{}` (sensor, persona or decoy; farm nodes and twin pools are keyed by name)",
+                "no identifier format for `{}` (sensor, world, persona or decoy; the other kinds are keyed by name)",
                 sanitize_clip(kind, 40)
             ))
         })?;
@@ -462,11 +648,13 @@ mod tests {
             return;
         };
         for k in &KINDS {
-            for op in [k.list, k.create, k.replace, k.delete] {
+            for op in k.operations() {
                 assert!(c.op(op).is_some(), "{op}");
             }
             assert!(c.schema(k.schema).is_some(), "{}", k.schema);
-            assert!(c.op(k.replace).is_some_and(|o| o.requires_if_match()));
+            if let Some(r) = k.replace {
+                assert!(c.op(r).is_some_and(|o| o.requires_if_match()));
+            }
         }
     }
 

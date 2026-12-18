@@ -3,7 +3,9 @@
 use rsh_base::ConnInfo;
 use serde::{Deserialize, Serialize};
 
+use crate::checks::{ChannelBindingReport, SingleHostReport, TimestampReport};
 use crate::flags::NegotiateFlags;
+use crate::krb::KerberosToken;
 use crate::messages::{Anomaly, AuthenticateMessage, NegotiateMessage};
 use crate::spnego::{NegTokenInit, NegTokenResp};
 use crate::verify::{MicStatus, ResponseScheme, VerifyFailure};
@@ -56,6 +58,25 @@ pub enum NtlmEvent {
     Verification { verification: Verification },
     /// Something irregular in the client's tokens or their sequence.
     Anomaly { anomaly: Anomaly },
+    /// The NTLMv2 client timestamp compared with the decoy's clock.
+    ClientTimestamp { report: TimestampReport },
+    /// The client's channel bindings compared with the channel's.
+    ChannelBinding { report: ChannelBindingReport },
+    /// The client's `MsvAvSingleHost`: its `MachineID` identifies the client machine for
+    /// one boot.
+    SingleHost { report: SingleHostReport },
+    /// A connectionless exchange began with a server-initiated CHALLENGE.
+    ConnectionlessChallenge {
+        flags: NegotiateFlags,
+        server_challenge: [u8; 8],
+    },
+    /// A Kerberos token the acceptor recognised (and did not accept): realm, service name
+    /// and encryption types of the presented ticket.
+    KerberosToken {
+        token: KerberosToken,
+        #[serde(with = "hex_serde")]
+        raw: Vec<u8>,
+    },
 }
 
 /// Receives the events of exchanges started by [`crate::NtlmFactory`].

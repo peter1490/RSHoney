@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rsh_cluster::{Change, ChangeEvent, Clusterer, EvidenceClass, SourceId};
+use rsh_cluster::{ActorId, Change, ChangeEvent, Clusterer, EvidenceClass, SourceId};
 use rsh_core::Severity;
 use serde_json::Value;
 
@@ -76,6 +76,46 @@ fn bound_detail(v: &mut Value, max: usize) {
     }
 }
 
+/// Fields of a change's detail that name actors (the ones the store sink writes rows for).
+const ACTOR_FIELDS: [&str; 7] = [
+    "actor",
+    "survivor",
+    "parent",
+    "split_from",
+    "absorbed",
+    "children",
+    "actors",
+];
+
+/// Adds `actor_revisions`, `{actor: revision}`, for the actors `detail` names (at most
+/// `max` of them): the engine's revision of each, after the changes of the batch, so the
+/// store sink can tag the actor rows with `cluster_revision:<n>`.
+fn add_actor_revisions(detail: &mut Value, engine: &Clusterer, max: usize) {
+    let Some(o) = detail.as_object_mut() else {
+        return;
+    };
+    let mut revisions = serde_json::Map::new();
+    let named = ACTOR_FIELDS.iter().filter_map(|f| o.get(*f)).flat_map(|v| match v {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    });
+    for name in named {
+        if revisions.len() >= max {
+            break;
+        }
+        if revisions.contains_key(name) {
+            continue;
+        }
+        if let Some(r) = ActorId::new(name).ok().and_then(|id| engine.actor(&id)) {
+            revisions.insert(name.to_owned(), Value::from(r.revision));
+        }
+    }
+    if !revisions.is_empty() {
+        o.insert("actor_revisions".into(), Value::Object(revisions));
+    }
+}
+
 fn summary_of(c: &Change) -> String {
     match c {
         Change::ActorCreated { actor, sources, .. } => {
@@ -118,6 +158,9 @@ fn summary_of(c: &Change) -> String {
         Change::AnalystOperation { op, action, .. } => format!("analyst operation {op}: {action}"),
         Change::AnalystUndo { op, undone, .. } => format!("analyst undo {op} of {undone}"),
         Change::CapacityLimit { limit, .. } => format!("capacity limit reached: {limit}"),
+        // Change types a later rsh-cluster adds: named by their tag.
+        #[allow(unreachable_patterns)]
+        other => other.kind().replace('_', " "),
     }
 }
 
@@ -193,6 +236,7 @@ impl Output {
                     };
                     let mut detail = serde_json::to_value(ev).unwrap_or(Value::Null);
                     bound_detail(&mut detail, self.max_listed);
+                    add_actor_revisions(&mut detail, engine, self.max_listed.saturating_mul(3));
                     out.push(Derived {
                         key,
                         publish: self.publish_findings,

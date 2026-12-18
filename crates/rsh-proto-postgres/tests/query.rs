@@ -303,8 +303,13 @@ async fn fatal_recorded_error_closes() {
     let m = read_msg(&mut h.client).await.unwrap();
     assert_eq!(m.field(b'S').as_deref(), Some("FATAL"));
     assert!(until_close(&mut h.client).await.is_empty());
-    let (s, _) = finish(h).await;
+    let (s, ev) = finish(h).await;
     assert!(matches!(s.end_reason, EndReason::FatalError { .. }));
+    // The statement that ended the session is reported like any other.
+    assert!(ev.iter().any(|e| matches!(
+        &e.kind,
+        PgEventKind::Statement { raw, .. } if raw.starts_with(b"select pg_terminate_backend")
+    )));
 }
 
 #[tokio::test]

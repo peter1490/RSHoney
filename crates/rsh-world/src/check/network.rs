@@ -1,7 +1,7 @@
 //! Address-plan rules.
 
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::{CheckOptions, Rule, Sink, path};
 use crate::model::{HostRole, World, Zone};
@@ -172,6 +172,121 @@ pub(super) fn check(w: &World, options: &CheckOptions, sink: &mut Sink) {
                     Rule::AddressOutsidePlan,
                     path("device_configs", &d.id, &format!("interfaces[{}]", i.name)),
                     format!("{}/{} disagrees with {}", i.ip, i.prefix_len, s.network),
+                );
+            }
+            if let (Some(ip6), Some(s)) = (i.ip6, subnets.get(i.subnet.as_str()))
+                && s.network6.is_some_and(|n| !n.contains(ip6))
+            {
+                sink.error(
+                    Rule::AddressOutsidePlan,
+                    path("device_configs", &d.id, &format!("interfaces[{}]", i.name)),
+                    format!("{ip6} is outside the subnet's IPv6 prefix"),
+                );
+            }
+        }
+    }
+    check_ipv6(w, sink);
+}
+
+/// Dual-stack rules: unique-local private prefix, subnet prefixes inside the plan's prefixes
+/// and disjoint, interface addresses inside their subnet's prefix and unique.
+fn check_ipv6(w: &World, sink: &mut Sink) {
+    let plan = &w.address_plan;
+    if let Some(p) = plan.prefix6
+        && !p.is_unique_local()
+    {
+        sink.error(
+            Rule::PrivateSupernet,
+            "address_plan.prefix6",
+            format!("{p} is not unique-local (fc00::/7)"),
+        );
+    }
+    if let Some(p) = plan.public_prefix6 {
+        if p.is_documentation() {
+            sink.warn(
+                Rule::DocumentationRange,
+                "address_plan.public_prefix6",
+                format!("{p} is a documentation prefix: supply the decoys' real public prefix"),
+            );
+        } else if p.is_unique_local() {
+            sink.error(
+                Rule::ReservedRange,
+                "address_plan.public_prefix6",
+                format!("{p} is not public address space"),
+            );
+        }
+    }
+    let nets: Vec<(&crate::model::Subnet, crate::net::Ipv6Net)> = plan
+        .subnets
+        .iter()
+        .filter_map(|s| s.network6.map(|n| (s, n)))
+        .collect();
+    for (i, (s, n)) in nets.iter().enumerate() {
+        let at = path("address_plan.subnets", &s.id, "network6");
+        let parent = if s.zone == Zone::Public {
+            plan.public_prefix6
+        } else {
+            plan.prefix6
+        };
+        if parent.is_none_or(|p| !p.contains_net(n)) {
+            sink.error(
+                Rule::AddressOutsidePlan,
+                at.clone(),
+                format!("{n} is outside the plan's IPv6 prefixes"),
+            );
+        }
+        for (t, m) in nets.iter().skip(i + 1) {
+            if n.overlaps(m) {
+                sink.error(
+                    Rule::AddressOverlap,
+                    at.clone(),
+                    format!("{n} overlaps {m} ({})", t.id),
+                );
+            }
+        }
+    }
+    let by_id: BTreeMap<&str, &crate::model::Subnet> =
+        plan.subnets.iter().map(|s| (s.id.as_str(), s)).collect();
+    let mut used: BTreeMap<Ipv6Addr, String> = BTreeMap::new();
+    for h in &w.hosts {
+        for (k, a) in h.addresses.iter().enumerate() {
+            let Some(ip6) = a.ip6 else {
+                continue;
+            };
+            let at = path("hosts", &h.id, &format!("addresses[{k}].ip6"));
+            let inside = by_id
+                .get(a.subnet.as_str())
+                .and_then(|s| s.network6)
+                .is_some_and(|n| n.contains(ip6) && n.network() != ip6);
+            if !inside {
+                sink.error(
+                    Rule::AddressOutsidePlan,
+                    at.clone(),
+                    format!("{ip6} is not a host address of its subnet's IPv6 prefix"),
+                );
+            }
+            if let Some(first) = used.insert(ip6, at.clone()) {
+                sink.error(
+                    Rule::DuplicateAddress,
+                    at,
+                    format!("{ip6} is also used by {first}"),
+                );
+            }
+        }
+        if let Some(p) = h.public_ip6 {
+            let at = path("hosts", &h.id, "public_ip6");
+            if plan.public_prefix6.is_none_or(|n| !n.contains(p)) {
+                sink.error(
+                    Rule::AddressOutsidePlan,
+                    at.clone(),
+                    format!("{p} is outside the public IPv6 prefix"),
+                );
+            }
+            if let Some(first) = used.insert(p, at.clone()) {
+                sink.error(
+                    Rule::DuplicateAddress,
+                    at,
+                    format!("{p} is also used by {first}"),
                 );
             }
         }

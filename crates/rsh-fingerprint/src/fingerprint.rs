@@ -45,6 +45,16 @@ pub enum FingerprintKind {
     Ja4t,
     /// JA4TS TCP server fingerprint (JA4+, feature `ja4plus`).
     Ja4ts,
+    /// JA4SSH SSH traffic fingerprint (JA4+, feature `ja4plus`).
+    Ja4ssh,
+    /// JA4L client light-distance latency (JA4+, feature `ja4plus`).
+    Ja4l,
+    /// JA4LS server light-distance latency (JA4+, feature `ja4plus`).
+    Ja4ls,
+    /// JA4D DHCP fingerprint (JA4+, feature `ja4plus`).
+    Ja4d,
+    /// JA4N NTP fingerprint (JA4+, feature `ja4plus`).
+    Ja4n,
 }
 
 impl FingerprintKind {
@@ -69,6 +79,11 @@ impl FingerprintKind {
             Self::Ja4x => "ja4x",
             Self::Ja4t => "ja4t",
             Self::Ja4ts => "ja4ts",
+            Self::Ja4ssh => "ja4ssh",
+            Self::Ja4l => "ja4l",
+            Self::Ja4ls => "ja4ls",
+            Self::Ja4d => "ja4d",
+            Self::Ja4n => "ja4n",
         }
     }
 }

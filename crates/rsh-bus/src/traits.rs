@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ProvisionReport, Topology};
+use crate::config::{ProvisionReport, StartTimeSpec, Topology};
 use crate::error::BusError;
 use crate::message::{Delivery, OutboundMessage, PublishAck};
 
@@ -54,6 +54,16 @@ pub trait Consumer: Send + Sync {
 pub trait ConsumerSource: Send + Sync {
     /// Binds to the durable consumer `name` on `stream`.
     async fn bind_consumer(&self, stream: &str, name: &str) -> Result<Arc<dyn Consumer>, BusError>;
+
+    /// Creates an ephemeral consumer that starts at the first message stored at or after
+    /// `spec.start` (no scan of older messages). Needs the right to create consumers on the
+    /// stream. Backends without it return [`BusError::Unsupported`].
+    async fn bind_from_time(&self, spec: &StartTimeSpec) -> Result<Arc<dyn Consumer>, BusError> {
+        Err(BusError::Unsupported(format!(
+            "start-time consumer on {}",
+            spec.stream
+        )))
+    }
 }
 
 /// Creates or updates streams, consumers and buckets. Privileged: never given to the farm.
@@ -73,6 +83,15 @@ pub struct KvEntry {
     pub value: Bytes,
     /// Revision of this value; increases with every write to the bucket.
     pub revision: u64,
+}
+
+/// Keys listed by [`KvStore::keys`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyListing {
+    /// Live keys starting with the prefix, at most the limit, in no particular order.
+    pub keys: Vec<String>,
+    /// More matching keys exist than were returned.
+    pub truncated: bool,
 }
 
 /// A change observed by [`KvStore::watch`].
@@ -132,6 +151,15 @@ pub trait KvStore: Send + Sync {
         &self,
         pattern: &str,
     ) -> Result<BoxStream<'static, Result<KvEvent, BusError>>, BusError>;
+
+    /// Up to `limit` live keys starting with `prefix` (empty: every key), in no particular
+    /// order, and whether more exist. A store that cannot list keys answers
+    /// [`BusError::Unsupported`] (the default). Listing may read the whole bucket: callers
+    /// bound it with a timeout.
+    async fn keys(&self, prefix: &str, limit: usize) -> Result<KeyListing, BusError> {
+        let _ = (prefix, limit);
+        Err(BusError::Unsupported("key listing".to_owned()))
+    }
 }
 
 /// Opens key-value buckets that a [`Provisioner`] created.

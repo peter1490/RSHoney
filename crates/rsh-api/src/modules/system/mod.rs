@@ -159,6 +159,30 @@ pub fn register(r: &mut Registrar) {
         ready,
     );
     r.add(
+        Op::get(
+            "/metrics",
+            "getMetrics",
+            Access::Permission(crate::authz::Permission::AdminManage),
+        )
+        .summary("Process counters (Prometheus text format)")
+        .describe(
+            "Operations answered by status class, refusals before a handler (401, 403, 429, \
+                 503), and the bus publisher's health when one is attached. Fixed label sets; \
+                 nothing request-derived. Counters are operational information: the route needs \
+                 `admin.manage`, like the other operational reads (`listQuarantines`); scrape \
+                 it with an API key (`Authorization: Bearer rshk_…`). `/healthz` and `/readyz` \
+                 stay public.",
+        )
+            .ok_media(
+                200,
+                "text/plain; version=0.0.4",
+                None,
+                "Prometheus exposition format 0.0.4.",
+            )
+            .no_audit(),
+        metrics,
+    );
+    r.add(
         Op::get("/api/v1/openapi.json", "getOpenApi", Access::Public)
             .summary("The OpenAPI 3.1 contract of this API")
             .ok::<Value>(200, "OpenAPI 3.1 document."),
@@ -312,4 +336,23 @@ async fn fields(ctx: Ctx, ApiPath(op_id): ApiPath<String>) -> Result<Json<FieldC
         default_sort: spec.default_sort.to_owned(),
         time_field: set.time_field.and_then(|i| set.at(i)).map(|f| f.name.clone()),
     }))
+}
+
+async fn metrics(ctx: Ctx) -> Response {
+    let bus = ctx
+        .state
+        .port::<rsh_bus::BusMetrics>()
+        .map(|m| m.snapshot());
+    let body = ctx
+        .state
+        .metrics()
+        .render(ctx.state.operations().len(), bus.as_ref());
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        body,
+    )
+        .into_response()
 }

@@ -97,6 +97,17 @@ pub struct WgetArgs {
     /// `-P dir`.
     pub prefix: Option<String>,
     pub method: String,
+    /// Request body (`--post-data`, `--post-file`).
+    pub body: Vec<BodyPart>,
+}
+
+/// One piece of a request body, in the order given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BodyPart {
+    /// Text given on the command line.
+    Inline(String),
+    /// Content of a file of the virtual filesystem (`-` is standard input).
+    File(String),
 }
 
 /// Parses `wget` arguments. Options that take no part in the emulation are accepted and
@@ -121,6 +132,7 @@ pub fn parse_wget(argv: &[String]) -> Result<WgetArgs, String> {
         "--user",
         "--password",
         "--post-data",
+        "--post-file",
         "--output-document",
         "--directory-prefix",
         "--tries",
@@ -146,7 +158,14 @@ pub fn parse_wget(argv: &[String]) -> Result<WgetArgs, String> {
                 "--output-document" => a.output = val,
                 "--directory-prefix" => a.prefix = val,
                 "--quiet" => a.quiet = true,
-                "--post-data" => a.method = "POST".into(),
+                "--post-data" => {
+                    a.method = "POST".into();
+                    a.body.extend(val.map(BodyPart::Inline));
+                }
+                "--post-file" => {
+                    a.method = "POST".into();
+                    a.body.extend(val.map(BodyPart::File));
+                }
                 "--no-check-certificate"
                 | "--continue"
                 | "--header"
@@ -203,6 +222,19 @@ pub struct CurlArgs {
     pub show_error: bool,
     pub fail: bool,
     pub method: String,
+    /// Request body: `-d`/`--data*` pieces (joined with `&`), or the `-T` file.
+    pub body: Vec<BodyPart>,
+    /// The body came from `-T`/`--upload-file` (sent as is, not joined).
+    pub upload: bool,
+}
+
+/// A `-d` value: `@file` reads a file except for `--data-raw`.
+fn curl_data(val: Option<String>, raw: bool) -> Option<BodyPart> {
+    let v = val?;
+    match v.strip_prefix('@') {
+        Some(f) if !raw => Some(BodyPart::File(f.to_owned())),
+        _ => Some(BodyPart::Inline(v)),
+    }
 }
 
 /// Parses `curl` arguments.
@@ -262,6 +294,14 @@ pub fn parse_curl(argv: &[String]) -> Result<CurlArgs, String> {
                     if a.method == "GET" {
                         a.method = "POST".into();
                     }
+                    match name.as_str() {
+                        "--upload-file" => {
+                            a.upload = true;
+                            a.body = val.map(BodyPart::File).into_iter().collect();
+                        }
+                        "--form" => {}
+                        n => a.body.extend(curl_data(val, n == "--data-raw")),
+                    }
                 }
                 "--url" => a.urls.extend(val),
                 "--insecure" | "--location" | "--header" | "--user-agent" | "--user"
@@ -281,10 +321,17 @@ pub fn parse_curl(argv: &[String]) -> Result<CurlArgs, String> {
                     } else {
                         Some(rest.to_owned())
                     };
+                    if matches!(c, 'd' | 'F' | 'T') && a.method == "GET" {
+                        a.method = "POST".into();
+                    }
                     match c {
                         'o' => a.output = val,
                         'X' => a.method = val.unwrap_or_default().to_ascii_uppercase(),
-                        'd' | 'F' | 'T' if a.method == "GET" => a.method = "POST".into(),
+                        'd' => a.body.extend(curl_data(val, false)),
+                        'T' => {
+                            a.upload = true;
+                            a.body = val.map(BodyPart::File).into_iter().collect();
+                        }
                         _ => {}
                     }
                     break;

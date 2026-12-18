@@ -100,6 +100,10 @@ struct Node {
     session: TunnelSession,
     probe: Option<PathProbe>,
     reported: bool,
+    /// The verdict in force while a re-probe runs.
+    previous: Option<PathReport>,
+    /// When the current verdict was reached (for the periodic re-probe).
+    verdict_at: Option<Duration>,
     pending: VecDeque<(Duration, Vec<u8>)>,
     last_heartbeat: Option<Duration>,
 }
@@ -272,6 +276,8 @@ impl SensorCore {
                 ),
                 probe: None,
                 reported: false,
+                previous: None,
+                verdict_at: None,
                 pending: VecDeque::new(),
                 last_heartbeat: None,
             });
@@ -336,7 +342,11 @@ impl SensorCore {
                 state: n.session.state(),
                 eligible: self.is_eligible(i),
                 pending: n.pending.len(),
-                path: n.probe.as_ref().and_then(|p| p.report().cloned()),
+                path: n
+                    .probe
+                    .as_ref()
+                    .and_then(|p| p.report().cloned())
+                    .or_else(|| n.previous.clone()),
                 tunnel: n.session.counters().clone(),
             })
             .collect()
@@ -358,7 +368,12 @@ impl SensorCore {
     }
 
     fn path_allows(&self, n: &Node) -> bool {
-        match n.probe.as_ref().and_then(|p| p.verdict()) {
+        let verdict = n
+            .probe
+            .as_ref()
+            .and_then(|p| p.verdict())
+            .or_else(|| n.previous.as_ref().map(|r| r.verdict));
+        match verdict {
             None | Some(PathVerdict::Unfragmented | PathVerdict::Fragmented) => true,
             Some(PathVerdict::Insufficient) => {
                 self.cfg.path.on_insufficient == InsufficientAction::Degrade
@@ -672,11 +687,32 @@ impl SensorCore {
     }
 
     fn tick_probe(&mut self, i: usize, now: Duration, io: &mut dyn SensorIo) {
+        let interval = self.cfg.path.reprobe_interval_s;
+        let assumed = self.cfg.path.assume.is_some();
         let Some(n) = self.nodes.get_mut(i) else {
             return;
         };
         if n.session.state() != TunnelState::Up {
             return;
+        }
+        let due = interval != 0
+            && !assumed
+            && n.reported
+            && n.verdict_at.is_some_and(|at| {
+                now.saturating_sub(at) >= Duration::from_secs(u64::from(interval))
+            });
+        if due {
+            // Start over; the verdict reached last time stays in force until the new one.
+            let first_id = u32::from_le_bytes(rsh_base::random_array::<4>(&*self.env));
+            n.previous = n.probe.as_ref().and_then(|p| p.report().cloned());
+            n.probe = Some(PathProbe::new(
+                &n.name,
+                self.cfg.path.clone(),
+                OuterFamily::of(&n.endpoint),
+                first_id,
+            ));
+            n.reported = false;
+            n.verdict_at = None;
         }
         let Some(probe) = n.probe.as_mut() else {
             return;
@@ -723,6 +759,8 @@ impl SensorCore {
         }
         if let Some(report) = n.probe.as_ref().and_then(|p| p.report()).cloned() {
             n.reported = true;
+            n.verdict_at = Some(self.env.monotonic());
+            n.previous = None;
             io.set_steady_df(i, report.verdict.df_mode());
             self.observer.on_event(&EdgeEvent::PathReport(report));
         }
@@ -885,6 +923,8 @@ impl SensorCore {
                     ),
                     probe: None,
                     reported: false,
+                    previous: None,
+                    verdict_at: None,
                     pending: VecDeque::new(),
                     last_heartbeat: None,
                 },

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the Golden Lab probe corpus (lab/corpus/<set>/*.yaml, format v1).
+"""Generate the Golden Lab probe corpus (lab/corpus/<set>/*.yaml, format 1; FORMAT2_SETS in 2).
 
     python3 lab/tools/gen-corpus.py            # write every set
     python3 lab/tools/gen-corpus.py --check    # fail if a generated file would change
@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.join(HERE, "corpus"))
 import gen_lib  # noqa: E402
 import sets_http  # noqa: E402
 import sets_services  # noqa: E402
+import sets_state  # noqa: E402
 import sets_wordpress  # noqa: E402
 from gen_lib import b, probe, rc, recv, send, send_hex  # noqa: E402
 
@@ -57,7 +58,12 @@ SET_DOC = {
     "postgres": "PostgreSQL SSL/GSS negotiation, startup, protocol versions, SCRAM first step, errors.",
     "redis": "Redis RESP2/RESP3 commands an attacker runs first, and protocol errors.",
     "ldap": "LDAP root DSE, binds, anonymous searches and writes, StartTLS, LDAPS, BER errors.",
+    "http-state": "Corpus format 2: requests built from an earlier response (validators, redirects), "
+                  "client half-close, and first requests after a server start (fresh_server).",
 }
+
+# Sets written in corpus format 2 (lab/corpus/FORMAT.md section 2.1).
+FORMAT2_SETS = {"http-state"}
 
 
 def ensure_nmap_file() -> str:
@@ -102,7 +108,7 @@ def nmap_set(path: str):
 
 def collect(nmap_path: str):
     sets = {}
-    for mod in (sets_http, sets_wordpress, sets_services):
+    for mod in (sets_http, sets_wordpress, sets_services, sets_state):
         for name, files in mod.sets().items():
             sets.setdefault(name, {}).update(files)
     rev = nmap_revision(nmap_path)
@@ -120,7 +126,8 @@ def render(set_name, fname, spec) -> str:
         header += (f"\nPayloads derived from nmap-service-probes ({spec[3]}),\n"
                    f"image {NMAP_IMAGE}.\nNmap is distributed under the Nmap Public Source License; see "
                    "lab/tools/README.md.")
-    return gen_lib.render_file(set_name, VERSION, desc, defaults, probes, header)
+    fmt = 2 if set_name in FORMAT2_SETS else 1
+    return gen_lib.render_file(set_name, VERSION, desc, defaults, probes, header, fmt)
 
 
 def readme(set_name, files) -> str:

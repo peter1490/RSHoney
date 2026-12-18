@@ -284,6 +284,44 @@ fn route(ev: &Event) -> Vec<RouteAnnotation> {
     }]
 }
 
+/// What the decoy answered to this event, as the client saw it, from what the event keeps:
+/// the HTTP response headers served and the reply line of a line protocol. At most `max`
+/// bytes (the body itself is only kept as a digest in the event).
+pub fn response_bytes(ev: &Event, max: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let push = |out: &mut Vec<u8>, b: &[u8]| {
+        let room = max.saturating_sub(out.len());
+        out.extend_from_slice(b.get(..b.len().min(room)).unwrap_or_default());
+    };
+    if let Some(hs) = ev
+        .rshoney
+        .http
+        .as_ref()
+        .and_then(|h| h.response_headers.as_ref())
+    {
+        for h in hs.iter().take(MAX_HEADERS) {
+            if out.len() >= max {
+                break;
+            }
+            push(&mut out, h.name.as_deref().unwrap_or("").as_bytes());
+            push(&mut out, b": ");
+            push(&mut out, h.value.as_deref().unwrap_or("").as_bytes());
+            push(&mut out, b"\r\n");
+        }
+    }
+    if let Some(l) = ev.rshoney.line.as_ref() {
+        if let Some(code) = l.reply_code {
+            push(&mut out, code.to_string().as_bytes());
+            push(&mut out, b" ");
+        }
+        if let Some(t) = l.reply_text.as_deref() {
+            push(&mut out, t.as_bytes());
+            push(&mut out, b"\r\n");
+        }
+    }
+    out
+}
+
 /// The observation of one event, at `ts_ms`.
 pub fn observation(ev: &Event, ann: &Annotations, ts_ms: u64) -> Observation {
     let (product, version) = profile(ev);

@@ -10,6 +10,7 @@
 //! from here (rule R1). Personas are meant to be compiled from captures of reference systems;
 //! hand-written ones must say so in [`Provenance::Illustrative`].
 
+mod extended;
 mod hex;
 mod layout;
 
@@ -18,11 +19,16 @@ use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
+pub use extended::{
+    CookieWhen, FlowLabelRule, FragmentSpec, Icmp6ErrorSpec, Ipv6Behaviour, Ipv6Override,
+    NeighborSpec, OverlapPolicy, OverlapRules, OverlapWinner, SynCookieSpec, SynDataPolicy,
+    UrgentPointer, UrgentSpec,
+};
 pub use hex::{HexBytes, from_hex, to_hex};
 pub(crate) use layout::render_slots as layout_render_slots;
 pub use layout::{
     LayoutItem, OptKind, OptionLayout, OptionSlot, OptionValues, Padding, RenderedOptions,
-    SynCondition, SynView,
+    SackBlocks, SynCondition, SynView,
 };
 
 use crate::wire::tcp::TcpFlags;
@@ -53,6 +59,10 @@ pub struct NetPersona {
     pub icmp: IcmpBehaviour,
     /// UDP behaviour.
     pub udp: UdpBehaviour,
+    /// IPv6 behaviour. Hosts with an IPv6 address need it; absent, the persona serves IPv4
+    /// only.
+    #[serde(default)]
+    pub ipv6: Option<Ipv6Behaviour>,
 }
 
 /// Origin of a persona's values.
@@ -140,6 +150,9 @@ pub struct IpBehaviour {
     /// Per-class overrides.
     #[serde(default)]
     pub per_class: BTreeMap<ReplyClass, IpOverride>,
+    /// Reassembly of fragmented datagrams. Absent: fragments are dropped (with an anomaly).
+    #[serde(default)]
+    pub fragments: Option<FragmentSpec>,
 }
 
 /// Per-class override of IP-level fields.
@@ -261,6 +274,12 @@ pub struct TcpBehaviour {
     pub connection: ConnectionSpec,
     /// SYN sent by an active open.
     pub active_open: ActiveOpenSpec,
+    /// Data carried by a SYN to an open port (default: discarded).
+    #[serde(default)]
+    pub syn_data: SynDataPolicy,
+    /// SYN cookies (default: none; excess SYNs are dropped by the limits).
+    #[serde(default)]
+    pub syn_cookies: Option<SynCookieSpec>,
 }
 
 /// Initial sequence number generation pattern.
@@ -741,6 +760,21 @@ pub struct ConnectionSpec {
     pub reset_flags: TcpFlags,
     /// Window field of resets sent on a synchronised connection.
     pub reset_window: u16,
+    /// What wins where received segments overlap out-of-order data (default `first`).
+    #[serde(default)]
+    pub reassembly: OverlapPolicy,
+    /// Use the peer's SACK blocks in fast recovery: retransmit the holes they reveal, one per
+    /// duplicate or partial acknowledgment (default: only the first unacknowledged segment is
+    /// retransmitted). Sending SACK blocks is a matter of `segment_options` (`sack_blocks`).
+    #[serde(default)]
+    pub sack_recovery: bool,
+    /// Nagle's algorithm: hold a segment shorter than the MSS while data is unacknowledged
+    /// (default off: data is sent as soon as windows allow).
+    #[serde(default)]
+    pub nagle: bool,
+    /// Urgent data.
+    #[serde(default)]
+    pub urgent: UrgentSpec,
 }
 
 /// Retransmission timeout bounds (RFC 6298).
@@ -1161,6 +1195,15 @@ impl NetPersona {
             && max_reply_len < 56
         {
             return Err(err("icmp.unreachable.quote.max_reply_len below 56".into()));
+        }
+        if let Some(f) = &self.ip.fragments {
+            extended::check_fragments(f).map_err(|p| err(format!("ip.fragments: {p}")))?;
+        }
+        if let Some(c) = &tcp.syn_cookies {
+            extended::check_cookies(c).map_err(|p| err(format!("tcp.syn_cookies: {p}")))?;
+        }
+        if let Some(v) = &self.ipv6 {
+            extended::check_ipv6(v).map_err(|p| err(format!("ipv6: {p}")))?;
         }
         Ok(())
     }

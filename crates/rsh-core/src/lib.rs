@@ -13,6 +13,7 @@
 //! * [`fleet`] — the desired state of decoys, sensors, farm nodes and twin pools, signed with
 //!   Ed25519.
 //! * [`ports`] — object-safe async traits shared by integration crates, with in-memory doubles.
+//! * [`ocsf`] — export of events as OCSF objects, driven by the mapping table.
 //! * [`vocab`] — severity (docs/05 §6), source classes (docs/06 §4.4) and the other closed
 //!   vocabularies.
 //!
@@ -25,6 +26,7 @@ pub mod digest;
 pub mod event;
 pub mod fleet;
 pub mod ids;
+pub mod ocsf;
 pub mod persona;
 pub mod ports;
 pub mod profile_ref;
@@ -36,7 +38,7 @@ pub use digest::Sha256Digest;
 pub use event::{Dataset, Event, Payload};
 pub use ids::{
     ActorId, AlertId, AnyId, ArtifactId, CampaignId, CaseId, DecoyId, HoneytokenId, Id, IdError,
-    PersonaId, SensorId, SessionId, TransactionId,
+    IdGenerator, PersonaId, SensorId, SessionId, TransactionId,
 };
 pub use profile_ref::ProfileRef;
 pub use timestamp::Timestamp;

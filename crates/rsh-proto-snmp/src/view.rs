@@ -24,6 +24,22 @@ impl Family {
             .zip(&self.exact)
             .all(|((s, o), exact)| !exact || s == o)
     }
+
+    /// Whether the family can match some OID starting with `prefix` (no longer than the
+    /// subtree).
+    fn compatible(&self, prefix: &[u32]) -> bool {
+        self.subtree
+            .iter()
+            .zip(prefix)
+            .zip(&self.exact)
+            .all(|((s, o), exact)| !exact || s == o)
+    }
+
+    /// Whether `self` wins over `other` (longest subtree, then the greatest).
+    fn beats(&self, other: &Family) -> bool {
+        self.subtree.len() > other.subtree.len()
+            || (self.subtree.len() == other.subtree.len() && self.subtree > other.subtree)
+    }
 }
 
 /// A compiled view.
@@ -109,19 +125,46 @@ impl View {
                 continue;
             }
             best = match best {
-                None => Some(f),
-                Some(b) => {
-                    if f.subtree.len() > b.subtree.len()
-                        || (f.subtree.len() == b.subtree.len() && f.subtree > b.subtree)
-                    {
-                        Some(f)
-                    } else {
-                        Some(b)
-                    }
-                }
+                Some(b) if !f.beats(b) => Some(b),
+                _ => Some(f),
             };
         }
         best
+    }
+
+    /// Length of the shortest prefix of `oid` whose every extension (the prefix itself
+    /// included) is outside the view; `None` when an included family longer than `oid` may
+    /// still match one of its extensions.
+    ///
+    /// Families no longer than the prefix match all its extensions or none of them; a longer
+    /// family wins wherever it matches. So the extensions are all invisible when the
+    /// decision among the short families is "excluded" (or none) and every longer family
+    /// compatible with the prefix is excluded.
+    fn invisible_prefix(&self, oid: &[u32]) -> Option<usize> {
+        for l in 1..=oid.len() {
+            let p = oid.get(..l)?;
+            let longer_included = self
+                .families
+                .iter()
+                .any(|f| f.included && f.subtree.len() > l && f.compatible(p));
+            if longer_included {
+                continue;
+            }
+            let mut best: Option<&Family> = None;
+            for f in &self.families {
+                if f.subtree.len() > l || !f.matches(p) {
+                    continue;
+                }
+                best = match best {
+                    Some(b) if !f.beats(b) => Some(b),
+                    _ => Some(f),
+                };
+            }
+            if best.is_none_or(|f| !f.included) {
+                return Some(l);
+            }
+        }
+        None
     }
 
     /// Whether `oid` is in the view.
@@ -142,8 +185,10 @@ impl View {
     }
 
     /// The first visible instance at or after store position `start`. Excluded subtrees
-    /// and gaps between families are skipped by binary search; views with masked families
-    /// fall back to linear stepping, bounded by `scan_budget` (exhausting it ends the view).
+    /// and gaps between families are skipped by binary search. With masked families the
+    /// skip goes past the shortest prefix of the current instance that no family can make
+    /// visible; only instances shorter than a compatible included masked family are stepped
+    /// one by one, bounded by `scan_budget` (exhausting it ends the view).
     pub fn next_visible(&self, store: &ObjectStore, start: usize, scan_budget: usize) -> Next {
         let mut i = start;
         let mut budget = scan_budget;
@@ -162,13 +207,18 @@ impl View {
                     }
                     i = target.max(i + 1);
                 }
-                _ => {
-                    if budget == 0 {
-                        return Next::End;
+                _ => match self.invisible_prefix(key).and_then(|l| key.get(..l)) {
+                    Some(prefix) => {
+                        i = store.subtree_end(prefix).max(i + 1);
                     }
-                    budget -= 1;
-                    i += 1;
-                }
+                    None => {
+                        if budget == 0 {
+                            return Next::End;
+                        }
+                        budget -= 1;
+                        i += 1;
+                    }
+                },
             }
         }
         Next::End

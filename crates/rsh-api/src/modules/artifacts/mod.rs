@@ -9,6 +9,7 @@
 //! `download` as well when the sample goes with the metadata. The default [`CtiSink`] sends
 //! nothing.
 
+pub mod malware;
 pub mod model;
 pub mod zip;
 
@@ -29,6 +30,7 @@ use std::sync::LazyLock;
 
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, Registrar, tagged};
 use crate::audit::AuditEvent;
+use crate::authz::approvals::{ApprovalExecutor, ApprovalKind, ApprovalRequest, Prepared};
 use crate::authz::{Access, Permission};
 use crate::contract::{ModuleInfo, ModuleStatus, Op};
 use crate::error::{ApiError, ErrorCode};
@@ -75,6 +77,7 @@ pub fn register(r: &mut Registrar) {
     r.port(|| Arc::new(DevArchiveBuilder::new(env, MAX_ARCHIVE_BYTES)) as Arc<dyn ArchiveBuilder>);
     r.repository::<ArchiveJob>("archive_job", 100_000);
     r.repository::<ShareRecord>("share_record", 100_000);
+    r.approval_executor(ApprovalKind::ArtifactSharing, Arc::new(ArtifactSharingExecutor));
     r.port(|| Arc::new(DisabledCtiSink) as Arc<dyn CtiSink>);
     r.port(|| Arc::new(ShareSettings::default()));
     r.port(|| {
@@ -152,6 +155,41 @@ pub fn register(r: &mut Registrar) {
         .errors(&[ErrorCode::PolicyViolation, ErrorCode::Conflict]),
         share,
     );
+    r.add(
+        Op::get(
+            "/api/v1/share-destinations",
+            "listShareDestinations",
+            Access::Permission(Permission::Read),
+        )
+        .summary("Established CTI partners the API may share with")
+        .describe(
+            "The partners of the sharing configuration (`[[sharing.destinations]]`, docs/07 \
+             §6): identifier (the `destination` of `shareArtifact`), name, kind, the most \
+             restrictive marking each accepts, whether it accepts samples, and who approved \
+             the partnership. Configuration only: no endpoint or credential of the CTI \
+             connector. Empty when sharing is not configured.",
+        )
+        .ok::<ShareDestinations>(200, "The partners."),
+        list_destinations,
+    );
+}
+
+/// The established partners.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct ShareDestinations {
+    /// Partners, in configuration order.
+    pub destinations: Vec<ShareDestination>,
+    /// Whether a CTI connector is configured (without one, `shareArtifact` sends nothing).
+    pub connector_configured: bool,
+}
+
+async fn list_destinations(ctx: Ctx) -> Result<Json<ShareDestinations>, ApiError> {
+    let settings = ctx.port::<ShareSettings>()?;
+    let connector_configured = ctx.port::<dyn CtiSink>()?.configured();
+    Ok(Json(ShareDestinations {
+        destinations: settings.destinations.iter().take(1000).cloned().collect(),
+        connector_configured,
+    }))
 }
 
 // --- Records, views and inputs -------------------------------------------------------------
@@ -298,7 +336,7 @@ impl std::fmt::Debug for ArchiveRequest {
 }
 
 /// A request to share an artifact.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShareRequest {
     /// Partner identifier (from the sharing configuration).
@@ -601,9 +639,22 @@ async fn share(
 ) -> Result<Response, ApiError> {
     check_text("destination", &body.destination, 1, 64)?;
     check_text("reason", &body.reason, 10, 1000)?;
-    let case_id = check_case(&body.case_id)?;
     let v = load(&ctx, &sha).await?;
     if_match.check(&artifact_etag(&sha, v.revision))?;
+    let record = perform_share(&ctx, sha, v, body, None).await?;
+    Ok((StatusCode::ACCEPTED, Json(record)).into_response())
+}
+
+/// The partner of `body` and the checks that do not depend on time: partner listed, marking
+/// accepted, sample accepted and stored. Returns the partner and the case reference.
+async fn share_checks(
+    ctx: &Ctx,
+    sha: &Sha256Digest,
+    body: &ShareRequest,
+) -> Result<(ShareDestination, Option<String>), ApiError> {
+    check_text("destination", &body.destination, 1, 64)?;
+    check_text("reason", &body.reason, 10, 1000)?;
+    let case_id = check_case(&body.case_id)?;
     let settings = ctx.port::<ShareSettings>()?;
     let dest = settings
         .destinations
@@ -629,13 +680,30 @@ async fn share(
             return Err(ApiError::new(ErrorCode::PolicyViolation)
                 .detail(format!("{} does not accept samples", dest.name)));
         }
-        require_sample(&ctx, &sha).await?;
+        require_sample(ctx, sha).await?;
     }
+    Ok((dest, case_id))
+}
+
+/// Sends the bundle of `v` to the partner of `body` and records the share (`approval`: the
+/// platform approval it executes, when it went through one).
+async fn perform_share(
+    ctx: &Ctx,
+    sha: Sha256Digest,
+    v: Versioned<StoredArtifact>,
+    body: ShareRequest,
+    approval: Option<crate::ids::ApprovalId>,
+) -> Result<ShareRecord, ApiError> {
+    let (dest, case_id) = share_checks(ctx, &sha, &body).await?;
     let id = ArtifactShareId::generate(ctx.env());
     let now = ctx.now();
     let me = ctx.principal().id.clone();
     let reason = body.reason.trim().to_owned();
-    ctx.audit(AuditEvent::object(KIND, sha.to_hex()).detail(json!({
+    let mut event = AuditEvent::object(KIND, sha.to_hex());
+    if let Some(a) = approval {
+        event = event.approval(a);
+    }
+    ctx.audit(event.detail(json!({
         "share_id": id,
         "destination": dest.id,
         "destination_name": dest.name,
@@ -661,7 +729,7 @@ async fn share(
             password: CONVENTIONAL_PASSWORD.to_owned(),
             requested_at: now,
         };
-        archive = Some(build_archive(&ctx, &spec).await?);
+        archive = Some(build_archive(ctx, &spec).await?);
     }
     let archive_sha256 = archive.as_ref().map(|a| Sha256Digest::of(&a.bytes));
     let mut indicators = v
@@ -718,7 +786,68 @@ async fn share(
     ctx.port::<dyn Repository<ShareRecord>>()?
         .insert(&id.to_string(), record.clone())
         .await?;
-    Ok((StatusCode::ACCEPTED, Json(record)).into_response())
+    Ok(record)
+}
+
+/// Executes approved `artifact.sharing` approvals (requested through `createApproval` with
+/// the artifact's SHA-256 as object and a [`ShareRequest`] as change): the bundle is sent once,
+/// while the artifact is at the revision the request was made against.
+pub struct ArtifactSharingExecutor;
+
+impl ApprovalExecutor for ArtifactSharingExecutor {
+    fn prepare<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        object_id: &'a str,
+        change: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<Prepared, ApiError>> {
+        Box::pin(async move {
+            let sha = Sha256Digest::parse(object_id)
+                .map_err(|_| ApiError::invalid_field("object_id", "an artifact SHA-256"))?;
+            let body: ShareRequest = serde_json::from_value(change.clone())
+                .map_err(|e| ApiError::invalid_field("change", crate::error::clip(&e.to_string(), 200)))?;
+            let v = load(ctx, &sha).await?;
+            let (dest, _) = share_checks(ctx, &sha, &body).await?;
+            let mut normalised = body.clone();
+            normalised.destination = dest.id.clone();
+            normalised.reason = body.reason.trim().to_owned();
+            Ok(Prepared {
+                object_revision: v.revision,
+                change: serde_json::to_value(&normalised).map_err(|_| ApiError::internal())?,
+                summary: format!(
+                    "share artifact {} with {} at TLP {}{}",
+                    sha.to_hex(),
+                    crate::error::clip(&dest.name, 100),
+                    body.tlp.as_str(),
+                    if body.include_sample {
+                        ", sample included (encrypted)"
+                    } else {
+                        ""
+                    }
+                ),
+            })
+        })
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        request: &'a ApprovalRequest,
+    ) -> BoxFuture<'a, Result<serde_json::Value, ApiError>> {
+        Box::pin(async move {
+            let sha = Sha256Digest::parse(&request.object_id)
+                .map_err(|_| ApiError::new(ErrorCode::ApprovalStale))?;
+            let body: ShareRequest = serde_json::from_value(request.change.clone())
+                .map_err(|_| ApiError::new(ErrorCode::ApprovalStale))?;
+            let v = load(ctx, &sha).await?;
+            if v.revision != request.object_revision {
+                return Err(ApiError::new(ErrorCode::ApprovalStale)
+                    .detail("the artifact changed after the request; request the share again"));
+            }
+            let record = perform_share(ctx, sha, v, body, Some(request.id)).await?;
+            Ok(serde_json::to_value(&record).unwrap_or_default())
+        })
+    }
 }
 
 #[cfg(test)]

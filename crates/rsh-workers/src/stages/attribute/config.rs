@@ -43,6 +43,20 @@ pub struct AttributeConfig {
     pub findings: FindingsConfig,
     /// Lane state caps and windows.
     pub state: StateConfig,
+    /// Organisation-specific terms (brand and product code names, internal host names),
+    /// found case-insensitively in what a client sent: evidence of prior knowledge. Added to
+    /// the classifier file's `features.org_terms`.
+    pub org_terms: Vec<String>,
+    /// Organisation domains, matched like terms. Added to `features.org_domains`.
+    pub org_domains: Vec<String>,
+    /// User names of the organisation (without `DOMAIN\` or `@domain`). Added to
+    /// `features.org_usernames`.
+    pub org_usernames: Vec<String>,
+    /// Decoy identifiers that are branded (besides decoys whose exposure class is
+    /// `external_branded`). Added to `features.branded_decoys`.
+    pub branded_decoys: Vec<String>,
+    /// Persona identifiers that are branded. Added to `features.branded_personas`.
+    pub branded_personas: Vec<String>,
 }
 
 /// Findings policy.
@@ -145,6 +159,9 @@ pub struct StateConfig {
     pub max_user_agents: usize,
     /// Characters kept per remembered user agent.
     pub max_user_agent_chars: usize,
+    /// Classifier feature trackers per lane (one per session, or per source address for
+    /// events without a session); beyond, the least recently updated is dropped.
+    pub max_feature_trackers: usize,
 }
 
 impl Default for StateConfig {
@@ -158,6 +175,7 @@ impl Default for StateConfig {
             max_set: 64,
             max_user_agents: 8,
             max_user_agent_chars: 256,
+            max_feature_trackers: 20_000,
         }
     }
 }
@@ -309,6 +327,23 @@ pub fn validate(cfg: &AttributeConfig) -> Result<(), WorkerError> {
     if s.max_user_agent_chars > 8192 {
         return Err(setup_err("state.max_user_agent_chars must be at most 8192"));
     }
+    if s.max_feature_trackers == 0 || s.max_feature_trackers > 10_000_000 {
+        return Err(setup_err("state.max_feature_trackers must be in 1..=10000000"));
+    }
+    let lists = [
+        ("org_terms", &cfg.org_terms),
+        ("org_domains", &cfg.org_domains),
+        ("org_usernames", &cfg.org_usernames),
+        ("branded_decoys", &cfg.branded_decoys),
+        ("branded_personas", &cfg.branded_personas),
+    ];
+    for (name, l) in lists {
+        if l.len() > 100_000 || l.iter().any(|v| v.len() > 1024) {
+            return Err(setup_err(format!(
+                "{name}: at most 100000 values of at most 1024 bytes"
+            )));
+        }
+    }
     let a = &cfg.attributor;
     if !unit(a.tool_min_confidence) || !unit(a.stage_min_confidence) {
         return Err(setup_err(
@@ -325,6 +360,24 @@ pub fn validate(cfg: &AttributeConfig) -> Result<(), WorkerError> {
         ));
     }
     Ok(())
+}
+
+/// Adds the section's organisation lists to the classifier's feature settings (each value
+/// once, trimmed, empty values ignored).
+fn organisation_lists(cfg: &AttributeConfig, f: &mut rsh_attrib::FeatureConfig) {
+    let merge = |into: &mut Vec<String>, from: &[String]| {
+        for v in from {
+            let v = v.trim();
+            if !v.is_empty() && !into.iter().any(|x| x == v) {
+                into.push(v.to_owned());
+            }
+        }
+    };
+    merge(&mut f.org_terms, &cfg.org_terms);
+    merge(&mut f.org_domains, &cfg.org_domains);
+    merge(&mut f.org_usernames, &cfg.org_usernames);
+    merge(&mut f.branded_decoys, &cfg.branded_decoys);
+    merge(&mut f.branded_personas, &cfg.branded_personas);
 }
 
 /// Loads every file the section names and compiles what can be compiled.
@@ -380,13 +433,27 @@ pub fn prepare(cfg: AttributeConfig, lookup: Option<ActorLookup>) -> Result<Prep
         None => None,
         Some(p) => {
             let text = read_bounded(p, MAX_SIDE_FILE_BYTES, "classifier_file")?;
-            let cc: ClassifierConfig = serde_yaml_ng::from_str(&text)
+            let mut cc: ClassifierConfig = serde_yaml_ng::from_str(&text)
                 .map_err(|e| setup_err(format!("classifier_file {}: {e}", p.display())))?;
+            organisation_lists(&cfg, &mut cc.features);
             let c = Classifier::new(cc)
                 .map_err(|e| setup_err(format!("classifier_file {}: {e}", p.display())))?;
             Some(Arc::new(c))
         }
     };
+    let org_lists = [
+        &cfg.org_terms,
+        &cfg.org_domains,
+        &cfg.org_usernames,
+        &cfg.branded_decoys,
+        &cfg.branded_personas,
+    ];
+    if cfg.classifier_file.is_none() && org_lists.iter().any(|l| !l.is_empty()) {
+        tracing::warn!(
+            stage = NAME,
+            "org_* and branded_* lists are set but no classifier_file: they are not used"
+        );
+    }
     let actors = match &cfg.actors_file {
         None => None,
         Some(p) => {

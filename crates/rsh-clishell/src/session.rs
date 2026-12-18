@@ -16,7 +16,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 
 use crate::cli::{CliEngine, CliPersona, CompiledCli};
-use crate::engine::{Interaction, OutputChunk, Response, SessionCtx};
+use crate::cmd::{CmdEngine, CmdPersona, CompiledCmd};
+use crate::engine::{FlushResult, InputLine, Interaction, OutputChunk, Response, SessionCtx};
 use crate::error::DialectError;
 use crate::event::{EndReason, EngineKind, ResponseSource, ShellEvent, SignalKind, TermSize};
 use crate::hooks::Hooks;
@@ -62,6 +63,7 @@ pub struct SessionOptions {
 pub enum Engine {
     Cli(Box<CliEngine>),
     Shell(Box<ShellEngine>),
+    Cmd(Box<CmdEngine>),
 }
 
 impl Engine {
@@ -69,6 +71,7 @@ impl Engine {
         match self {
             Self::Cli(_) => EngineKind::Cli,
             Self::Shell(_) => EngineKind::Shell,
+            Self::Cmd(_) => EngineKind::Cmd,
         }
     }
 
@@ -76,6 +79,7 @@ impl Engine {
         match self {
             Self::Cli(e) => e.dialect_name().to_owned(),
             Self::Shell(e) => e.dialect_name().to_owned(),
+            Self::Cmd(e) => e.dialect_name().to_owned(),
         }
     }
 
@@ -83,6 +87,7 @@ impl Engine {
         match self {
             Self::Cli(e) => e.prompt(),
             Self::Shell(e) => e.prompt(),
+            Self::Cmd(e) => e.prompt(),
         }
     }
 
@@ -90,6 +95,7 @@ impl Engine {
         match self {
             Self::Cli(e) => e.banner(),
             Self::Shell(e) => e.banner(),
+            Self::Cmd(e) => e.banner(),
         }
     }
 
@@ -97,6 +103,7 @@ impl Engine {
         match self {
             Self::Cli(e) => e.logout_text(),
             Self::Shell(e) => e.logout_text(),
+            Self::Cmd(e) => e.logout_text(),
         }
     }
 
@@ -104,19 +111,42 @@ impl Engine {
         match self {
             Self::Cli(e) => e.set_size(size),
             Self::Shell(e) => e.set_size(size),
+            Self::Cmd(e) => e.set_size(size),
         }
     }
 
     fn set_tty(&mut self, tty: bool) {
+        match self {
+            Self::Shell(e) => e.set_tty(tty),
+            Self::Cmd(e) => e.set_tty(tty),
+            Self::Cli(_) => {}
+        }
+    }
+
+    /// The history a line belongs to when the terminal keeps one per mode.
+    fn history_scope(&self) -> Option<&str> {
+        match self {
+            Self::Cli(e) => Some(e.mode()),
+            Self::Shell(_) | Self::Cmd(_) => None,
+        }
+    }
+
+    fn set_interactive(&mut self, on: bool) {
         if let Self::Shell(e) = self {
-            e.set_tty(tty);
+            e.set_interactive(on);
+        }
+    }
+
+    fn cancel_pending(&mut self) {
+        if let Self::Shell(e) = self {
+            e.cancel_pending();
         }
     }
 
     fn page_rows(&self) -> Option<u16> {
         match self {
             Self::Cli(e) => e.page_rows(),
-            Self::Shell(_) => None,
+            Self::Shell(_) | Self::Cmd(_) => None,
         }
     }
 
@@ -124,13 +154,14 @@ impl Engine {
         match self {
             Self::Cli(e) => e.execute(raw, io).await,
             Self::Shell(e) => e.execute(raw, io).await,
+            Self::Cmd(e) => e.execute(raw, io).await,
         }
     }
 
     async fn suspend(&mut self, io: &mut dyn Interaction) -> Option<Response> {
         match self {
             Self::Cli(e) => Some(e.suspend(io).await),
-            Self::Shell(_) => None,
+            Self::Shell(_) | Self::Cmd(_) => None,
         }
     }
 }
@@ -140,6 +171,7 @@ impl LineAssist for Engine {
         match self {
             Self::Cli(e) => e.complete(before_cursor),
             Self::Shell(e) => e.complete(before_cursor),
+            Self::Cmd(e) => e.complete(before_cursor),
         }
     }
 
@@ -147,6 +179,7 @@ impl LineAssist for Engine {
         match self {
             Self::Cli(e) => e.help(before_cursor),
             Self::Shell(e) => e.help(before_cursor),
+            Self::Cmd(e) => e.help(before_cursor),
         }
     }
 }
@@ -258,6 +291,42 @@ impl ShellSession {
         ))
     }
 
+    /// A Windows `cmd.exe` session over `fs` (webshells, remote shells). Fails if the
+    /// persona's directory is not on a dialect drive or does not exist in `fs`.
+    pub fn cmd(
+        dialect: Arc<CompiledCmd>,
+        persona: CmdPersona,
+        fs: Box<dyn ShellFs>,
+        params: SessionParams,
+        options: SessionOptions,
+    ) -> Result<Self, DialectError> {
+        let user = persona.user.clone();
+        let ctx = Arc::new(SessionCtx::new(
+            params.conn,
+            params.env,
+            params.hooks,
+            params.limits,
+            &user,
+        ));
+        let terminal = dialect.dialect.terminal.clone();
+        let size = options.pty.unwrap_or(terminal.default_size);
+        let engine = CmdEngine::new(
+            dialect,
+            persona,
+            fs,
+            ctx.clone(),
+            options.pty.is_some(),
+            size,
+        )?;
+        Ok(Self::assemble(
+            Engine::Cmd(Box::new(engine)),
+            ctx,
+            terminal,
+            size,
+            options,
+        ))
+    }
+
     fn assemble(
         engine: Engine,
         ctx: Arc<SessionCtx>,
@@ -293,6 +362,7 @@ impl ShellSession {
     pub fn into_fs(self) -> Option<Box<dyn ShellFs>> {
         match self.engine {
             Engine::Shell(e) => Some(e.into_fs()),
+            Engine::Cmd(e) => Some(e.into_fs()),
             Engine::Cli(_) => None,
         }
     }
@@ -309,10 +379,11 @@ impl ShellSession {
             end_reason: self.end,
             final_config: match &self.engine {
                 Engine::Cli(e) => Some(e.config().clone()),
-                Engine::Shell(_) => None,
+                Engine::Shell(_) | Engine::Cmd(_) => None,
             },
             cwd: match &self.engine {
                 Engine::Shell(e) => Some(e.cwd()),
+                Engine::Cmd(e) => Some(e.cwd()),
                 Engine::Cli(_) => None,
             },
         }
@@ -372,6 +443,7 @@ impl ShellSession {
     pub async fn exec(&mut self, command: &[u8]) -> ExecResult {
         self.start(false);
         self.engine.set_tty(false);
+        self.engine.set_interactive(false);
         self.commands += 1;
         self.ctx.next_seq();
         let mut none = crate::engine::NoInteraction;
@@ -402,6 +474,7 @@ impl ShellSession {
         let pty = self.pty.is_some();
         self.start(pty);
         self.engine.set_tty(pty);
+        self.engine.set_interactive(true);
         let limits = self.ctx.limits.clone();
         let mut io = TermIo {
             input,
@@ -417,6 +490,16 @@ impl ShellSession {
             skip_delays: self.skip_delays,
             max_delay_ms: limits.max_delay_ms,
             max_line: limits.max_line_bytes,
+            max_pending: limits.max_pending_input,
+            interrupt_keys: self
+                .terminal
+                .compiled_keymap()
+                .into_iter()
+                .filter(|(_, a)| *a == crate::term::EditAction::Interrupt)
+                .map(|(k, _)| k)
+                .filter(|k| !k.is_empty())
+                .collect(),
+            interrupt_text: self.terminal.texts.interrupt.clone().into_bytes(),
             idle: limits.idle_timeout_secs.map(Duration::from_secs),
             timed_out: false,
             failed: false,
@@ -453,6 +536,10 @@ impl ShellSession {
         if let Some(b) = self.engine.banner() {
             io.write_text(b.as_bytes()).await;
         }
+        // Per-mode histories other than the current one (bounded number of modes).
+        let mut hist_store: indexmap::IndexMap<String, std::collections::VecDeque<Vec<u8>>> =
+            indexmap::IndexMap::new();
+        let mut hist_scope = self.engine.history_scope().unwrap_or_default().to_owned();
         loop {
             if io.failed {
                 return EndReason::IoError;
@@ -465,6 +552,18 @@ impl ShellSession {
             let show_prompt = io.pty || self.terminal.prompt_without_pty;
             if show_prompt {
                 io.write_raw(prompt.as_bytes()).await;
+            }
+            if io.editor.per_mode_history()
+                && let Some(scope) = self.engine.history_scope()
+                && scope != hist_scope
+            {
+                let next = hist_store.shift_remove(scope).unwrap_or_default();
+                let prev = io.editor.swap_history(next);
+                if hist_store.len() < 64 {
+                    hist_store.insert(std::mem::replace(&mut hist_scope, scope.to_owned()), prev);
+                } else {
+                    hist_scope = scope.to_owned();
+                }
             }
             let line = if io.pty {
                 io.editor.begin(prompt.as_bytes());
@@ -500,9 +599,12 @@ impl ShellSession {
                         return EndReason::Logout;
                     }
                 }
-                EditOutcome::Interrupt => self.ctx.emit(ShellEvent::Signal {
-                    kind: SignalKind::Interrupt,
-                }),
+                EditOutcome::Interrupt => {
+                    self.engine.cancel_pending();
+                    self.ctx.emit(ShellEvent::Signal {
+                        kind: SignalKind::Interrupt,
+                    });
+                }
                 EditOutcome::Eof => {
                     self.ctx.emit(ShellEvent::Signal {
                         kind: SignalKind::EndOfFile,
@@ -537,6 +639,11 @@ struct TermIo<R, W> {
     skip_delays: bool,
     max_delay_ms: u64,
     max_line: usize,
+    max_pending: usize,
+    /// Key sequences bound to the interrupt action.
+    interrupt_keys: Vec<Vec<u8>>,
+    /// What the terminal shows for the interrupt key.
+    interrupt_text: Vec<u8>,
     idle: Option<Duration>,
     timed_out: bool,
     failed: bool,
@@ -636,6 +743,58 @@ where
         }
     }
 
+    /// Whether type-ahead holds the interrupt key; if so the type-ahead is discarded (as a
+    /// terminal flushes its input on an interrupt) and the interrupt is echoed.
+    async fn take_interrupt(&mut self) -> bool {
+        let buf: Vec<u8> = self.inbuf.iter().copied().collect();
+        let hit = self
+            .interrupt_keys
+            .iter()
+            .any(|k| buf.windows(k.len()).any(|w| w == k.as_slice()));
+        if hit {
+            self.inbuf.clear();
+            let t = self.interrupt_text.clone();
+            self.write_raw(&t).await;
+        }
+        hit
+    }
+
+    /// Sleeps `ms` while reading type-ahead; true if the interrupt key arrives.
+    async fn delay_interruptible(&mut self, ms: u64) -> bool {
+        if self.take_interrupt().await {
+            return true;
+        }
+        let ms = ms.min(self.max_delay_ms);
+        if ms == 0 || self.skip_delays || self.failed {
+            return false;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        let mut eof = false;
+        loop {
+            if eof {
+                tokio::time::sleep_until(deadline).await;
+                return false;
+            }
+            let mut buf = [0u8; 256];
+            match tokio::time::timeout_at(deadline, self.input.read(&mut buf)).await {
+                Err(_) => return false,
+                Ok(Ok(0)) => eof = true,
+                Ok(Ok(n)) => {
+                    let room = self.max_pending.saturating_sub(self.inbuf.len());
+                    self.inbuf
+                        .extend(buf.get(..n.min(room)).unwrap_or_default());
+                    if self.take_interrupt().await {
+                        return true;
+                    }
+                }
+                Ok(Err(_)) => {
+                    self.failed = true;
+                    return false;
+                }
+            }
+        }
+    }
+
     async fn write_response(
         &mut self,
         resp: &Response,
@@ -643,17 +802,17 @@ where
         cols: u16,
     ) {
         let Some((spec, rows)) = page else {
-            self.write_chunks(&resp.chunks).await;
+            self.write_chunks(resp.unflushed()).await;
             return;
         };
         let total_delay: u64 = resp
-            .chunks
+            .unflushed()
             .iter()
             .map(|c| c.delay_ms)
             .fold(0, u64::saturating_add);
         self.delay(total_delay).await;
         let text: Vec<u8> = resp
-            .chunks
+            .unflushed()
             .iter()
             .flat_map(|c| c.bytes.iter().copied())
             .collect();
@@ -735,6 +894,39 @@ where
             match self.edit_line(&crate::term::NoAssist).await? {
                 EditOutcome::Line(l) => Some(l),
                 _ => None,
+            }
+        })
+    }
+
+    fn flush<'a>(&'a mut self, chunks: &'a [OutputChunk]) -> BoxFuture<'a, FlushResult> {
+        Box::pin(async move {
+            for c in chunks {
+                if self.delay_interruptible(c.delay_ms).await {
+                    return FlushResult::Interrupted;
+                }
+                self.write_text(&c.bytes).await;
+            }
+            if self.take_interrupt().await {
+                return FlushResult::Interrupted;
+            }
+            FlushResult::Written
+        })
+    }
+
+    fn read_input<'a>(&'a mut self, prompt: Vec<u8>, echo: bool) -> BoxFuture<'a, InputLine> {
+        Box::pin(async move {
+            self.write_text(&prompt).await;
+            if !self.pty {
+                return match self.read_plain_line().await {
+                    Some(l) => InputLine::Line(l),
+                    None => InputLine::Eof,
+                };
+            }
+            self.editor.begin_input(&prompt, echo);
+            match self.edit_line(&crate::term::NoAssist).await {
+                Some(EditOutcome::Line(l)) => InputLine::Line(l),
+                Some(EditOutcome::Interrupt) => InputLine::Interrupt,
+                Some(EditOutcome::Eof | EditOutcome::Suspend) | None => InputLine::Eof,
             }
         })
     }

@@ -2,7 +2,7 @@
 //! recording, passive data connections through the node's data-listener hook, active mode
 //! refused (never dialled), TLS with handshake capture.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -15,12 +15,12 @@ use rsh_core::event::{
     Hashes, LineCommand, LineDetail, ObjectRef, Payload,
 };
 use rsh_proto_ftp::{
-    DataChannelProvider, DataError, FtpEvent, FtpEventKind, FtpFileSystem, FtpHandler,
-    PassiveListener, PassiveRequest, SinkError, UploadInfo, UploadOutcome, UploadSink,
-    UploadWriter,
+    DataChannelProvider, DataError, DataTlsUpgrader, FtpEvent, FtpEventKind, FtpFileSystem,
+    FtpHandler, PassiveListener, PassiveRequest, SinkError, UnixIdentity, UpgradedData, UploadInfo,
+    UploadOutcome, UploadSink, UploadWriter,
 };
 use rsh_recorder::{BodyMeta, BodyRole, BodyWriter};
-use rsh_tls::PersonaUpgrader;
+use rsh_tls::{HandshakeInfo, TlsPersona};
 use serde_json::{Value, json};
 
 use super::descriptor::{CaptureSpec, DataSpec};
@@ -113,7 +113,7 @@ async fn handshake_event(
     capture: &HandshakeCapture,
     ctx: &SessionCtx,
     control: bool,
-) -> Option<Event> {
+) -> Option<(Event, Option<HandshakeInfo>)> {
     let captured = capture.take()?;
     let raw = match &captured {
         Captured::Completed(info) => Some(info.client_hello_raw.clone()),
@@ -147,11 +147,16 @@ async fn handshake_event(
             .extra
             .insert("channel".into(), Value::String("data".into()));
     }
-    Some(ctx.emitter.event(payload))
+    let info = match captured {
+        Captured::Completed(info) => Some(*info),
+        Captured::Failed { .. } => None,
+    };
+    Some((ctx.emitter.event(payload), info))
 }
 
 /// One server handshake with capture: the clear text is recorded as a child stream, the TLS
 /// event goes through `pump`. `control` handshakes also stamp the session's later events.
+/// A completed handshake also returns what was captured of it.
 pub async fn handshake(
     tls: &FtpTls,
     io: BoxedIo,
@@ -159,17 +164,21 @@ pub async fn handshake(
     ctx: &SessionCtx,
     pump: &Pump,
     control: bool,
-) -> Result<(BoxedIo, TlsSummary), UpgradeError> {
-    let capture = HandshakeCapture::new();
-    let upgrader = PersonaUpgrader::new(tls.persona.clone(), tls.identity.clone(), ctx.env.clone())
-        .with_observer(capture.clone());
+) -> Result<(BoxedIo, TlsSummary, Option<HandshakeInfo>), UpgradeError> {
+    // The listener's session cache is shared by the control connection and its data
+    // connections, so a data connection can resume the control connection's TLS session as
+    // the persona's `sessions` rules allow.
+    let capture = HandshakeCapture::reporting(ctx.emitter.clone(), (!control).then_some("data"));
+    let upgrader = tls.upgrader(ctx.env.clone(), capture.clone());
     let recording = ctx.recording_upgrader(Arc::new(upgrader));
     let result = tokio::select! {
         r = recording.upgrade(io, conn) => r,
         () = ctx.cancel.cancelled() => Err(UpgradeError("cancelled".into())),
     };
-    if let Some(event) = handshake_event(&capture, ctx, control).await {
+    let mut info = None;
+    if let Some((event, captured)) = handshake_event(&capture, ctx, control).await {
         pump.send(event).await;
+        info = captured;
     }
     match result {
         Ok((io, summary)) => {
@@ -177,7 +186,7 @@ pub async fn handshake(
             if control {
                 ctx.emitter.set_tls(summary.clone());
             }
-            Ok((io, summary))
+            Ok((io, summary, info))
         }
         Err(e) => {
             Metrics::inc(&ctx.metrics.tls_failures);
@@ -187,24 +196,101 @@ pub async fn handshake(
     }
 }
 
+/// What the control connection's TLS session lets a data connection resume: the session id
+/// the server gave (TLS 1.2 and earlier) and whether the TLS persona issues tickets.
+///
+/// rsh-tls never resumes a session (every handshake is a full one), so "resumed" here means
+/// that the client *offered* to resume the control connection's session on the data
+/// connection, as a client of a server that requires session reuse (vsftpd's
+/// `require_ssl_reuse`) does: TLS 1.3 with a `pre_shared_key` when the persona issues
+/// tickets; TLS 1.2 and earlier with the control session's id, or a session ticket when the
+/// persona issues them. A client that offers nothing gets the persona's
+/// `tls.data_not_resumed` reply, as on the real server.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ControlSession {
+    /// The control connection negotiated TLS 1.3.
+    pub tls13: bool,
+    /// `ServerHello.session_id` of the control connection (TLS 1.2 and earlier).
+    pub session_id: Vec<u8>,
+    /// The persona sends TLS 1.3 tickets.
+    pub tls13_tickets: bool,
+    /// The persona issues RFC 5077 tickets.
+    pub tls12_tickets: bool,
+}
+
+/// `ServerHello.legacy_session_id` of a ServerHello handshake message.
+fn server_hello_session_id(raw: &[u8]) -> Vec<u8> {
+    // type (1), length (3), version (2), random (32), session id length (1), session id
+    let Some(&len) = raw.get(38) else {
+        return Vec::new();
+    };
+    raw.get(39..39 + usize::from(len))
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default()
+}
+
+impl ControlSession {
+    /// The resumable session of a completed control handshake under `persona`.
+    pub fn of(info: &HandshakeInfo, persona: &TlsPersona) -> Self {
+        let tls13 = info.version == rsh_tls::codes::ProtocolVersion::TLS13;
+        Self {
+            tls13,
+            session_id: if tls13 {
+                Vec::new()
+            } else {
+                server_hello_session_id(&info.server_hello_raw)
+            },
+            tls13_tickets: persona.sessions.tls13_ticket_count > 0,
+            tls12_tickets: persona.sessions.tls12_tickets,
+        }
+    }
+
+    /// Whether the data connection's ClientHello offered to resume this session.
+    pub fn resumed_by(&self, data: &HandshakeInfo) -> bool {
+        let hello = &data.client_hello;
+        let has = |t: u16, non_empty: bool| {
+            hello
+                .extensions
+                .iter()
+                .any(|e| e.ext_type.0 == t && (!non_empty || !e.data.is_empty()))
+        };
+        if data.version == rsh_tls::codes::ProtocolVersion::TLS13 {
+            return self.tls13 && self.tls13_tickets && has(41, false);
+        }
+        (!self.session_id.is_empty() && hello.session_id == self.session_id)
+            || (self.tls12_tickets && has(35, true))
+    }
+}
+
 /// The in-band upgrader handed to the engine: `AUTH TLS`/`AUTH SSL` on the control
-/// connection, then `PROT P` data connections.
+/// connection, then `PROT P` data connections (which report whether they resumed the
+/// control connection's session, see [`ControlSession`]).
 pub struct SessionTls {
     tls: Arc<FtpTls>,
     ctx: SessionCtx,
     pump: Arc<Pump>,
     /// The control connection is TLS (implicit, or after the first upgrade).
     control_done: AtomicBool,
+    /// The control connection's session, once its handshake completed.
+    control: Mutex<Option<ControlSession>>,
 }
 
 impl SessionTls {
-    /// The upgrader of one session; `implicit` when the control connection is already TLS.
-    pub fn new(tls: Arc<FtpTls>, ctx: SessionCtx, pump: Arc<Pump>, implicit: bool) -> Self {
+    /// The upgrader of one session; `implicit` when the control connection is already TLS
+    /// (`control` is then what its handshake gave).
+    pub fn new(
+        tls: Arc<FtpTls>,
+        ctx: SessionCtx,
+        pump: Arc<Pump>,
+        implicit: bool,
+        control: Option<ControlSession>,
+    ) -> Self {
         Self {
             tls,
             ctx,
             pump,
             control_done: AtomicBool::new(implicit),
+            control: Mutex::new(control),
         }
     }
 }
@@ -218,9 +304,37 @@ impl TlsUpgrader for SessionTls {
         // The engine upgrades the control connection once (AUTH), before any protected data
         // connection (PROT P needs PBSZ, which needs AUTH).
         let control = !self.control_done.swap(true, Ordering::AcqRel);
-        Box::pin(handshake(
-            &self.tls, io, conn, &self.ctx, &self.pump, control,
-        ))
+        Box::pin(async move {
+            let (io, summary, info) =
+                handshake(&self.tls, io, conn, &self.ctx, &self.pump, control).await?;
+            if control && let Some(info) = info {
+                *self.control.lock() = Some(ControlSession::of(&info, &self.tls.persona));
+            }
+            Ok((io, summary))
+        })
+    }
+}
+
+impl DataTlsUpgrader for SessionTls {
+    fn upgrade_data<'a>(
+        &'a self,
+        io: BoxedIo,
+        conn: &'a ConnInfo,
+    ) -> BoxFuture<'a, Result<UpgradedData, UpgradeError>> {
+        Box::pin(async move {
+            let (io, summary, info) =
+                handshake(&self.tls, io, conn, &self.ctx, &self.pump, false).await?;
+            let control = self.control.lock().clone();
+            let resumed = match (control, info) {
+                (Some(c), Some(d)) => Some(c.resumed_by(&d)),
+                _ => None,
+            };
+            Ok(UpgradedData {
+                io,
+                summary,
+                resumed,
+            })
+        })
     }
 }
 
@@ -474,6 +588,8 @@ pub struct Bridge {
     sink: RecorderSink,
     slot: Arc<UploadSlot>,
     tls: Option<SessionTls>,
+    identities: Arc<BTreeMap<String, UnixIdentity>>,
+    clients: u32,
     max_details: usize,
     state: Mutex<State>,
 }
@@ -504,20 +620,34 @@ pub struct BridgeParts {
     pub tls: Option<Arc<FtpTls>>,
     /// The control connection is already TLS.
     pub implicit: bool,
+    /// What the implicit TLS handshake of the control connection gave.
+    pub control_session: Option<ControlSession>,
+    /// Unix identities of principals.
+    pub identities: Arc<BTreeMap<String, UnixIdentity>>,
+    /// Clients of the decoy connected when this session started, itself included.
+    pub clients: u32,
 }
 
 impl Bridge {
     /// The handler of one session.
     pub fn new(p: BridgeParts) -> Self {
         let slot = Arc::new(UploadSlot::default());
-        let tls = p
-            .tls
-            .map(|t| SessionTls::new(t, p.ctx.clone(), p.pump.clone(), p.implicit));
+        let tls = p.tls.map(|t| {
+            SessionTls::new(
+                t,
+                p.ctx.clone(),
+                p.pump.clone(),
+                p.implicit,
+                p.control_session,
+            )
+        });
         Self {
             data: FarmData::new(p.ctx.data_listeners.clone(), p.data),
             sink: RecorderSink::new(p.ctx.clone(), slot.clone(), &p.capture),
             slot,
             tls,
+            identities: p.identities,
+            clients: p.clients,
             max_details: p.capture.max_details_per_command,
             ctx: p.ctx,
             pump: p.pump,
@@ -777,6 +907,18 @@ impl FtpHandler for Bridge {
 
     fn shutdown_signal(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.ctx.cancel.cancelled())
+    }
+
+    fn unix_identity(&self, _conn: &ConnInfo, principal: &str) -> Option<UnixIdentity> {
+        self.identities.get(principal).cloned()
+    }
+
+    fn client_count(&self, _conn: &ConnInfo) -> u32 {
+        self.clients
+    }
+
+    fn data_tls_upgrader(&self) -> Option<&dyn DataTlsUpgrader> {
+        self.tls.as_ref().map(|t| t as &dyn DataTlsUpgrader)
     }
 }
 

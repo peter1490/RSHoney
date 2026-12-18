@@ -235,11 +235,22 @@ impl KdcTelemetry {
     }
 
     fn credential(&self, emitter: &Emitter, c: &CredentialRecord) -> Vec<Item> {
-        let decision = self.auth.decide(&c.credential);
-        let mut attempt = CredentialAttempt::from_captured(SERVICE, &c.credential, Some(&decision));
+        // A password-change request's new password and a PKINIT certificate are captured
+        // material, not authentications: no verdict is asked of the account table.
+        let purpose = match c.verdict {
+            CredentialVerdict::PasswordChange => Some("password_change"),
+            CredentialVerdict::CertificateOffered => Some("pkinit_certificate"),
+            _ => None,
+        };
+        let decision = purpose.is_none().then(|| self.auth.decide(&c.credential));
+        let mut attempt =
+            CredentialAttempt::from_captured(SERVICE, &c.credential, decision.as_ref());
         attempt.credential.honey_account = Some(self.auth.is_honey(&c.credential));
         let x = &mut attempt.credential.extra;
         put(x, "engine_verdict", json!(label(&c.verdict)));
+        if let Some(p) = purpose {
+            put(x, "purpose", json!(p));
+        }
         put(x, "principal_known", json!(c.principal_known));
         put(
             x,
@@ -253,6 +264,9 @@ impl KdcTelemetry {
             dedup: String::new(),
             always: true,
         }];
+        let Some(decision) = decision else {
+            return out;
+        };
         let accepted = matches!(decision, AuthDecision::Accept { .. });
         let engine_ok = matches!(
             c.verdict,

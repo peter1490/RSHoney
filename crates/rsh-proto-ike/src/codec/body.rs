@@ -3,8 +3,83 @@
 use serde::{Deserialize, Serialize};
 
 use super::reader::Reader;
-use super::sa::hex_bytes;
+use super::sa::{Attribute, hex_bytes, parse_attributes};
 use super::{CodecLimits, EncodeError, Writer};
+
+/// IKEv1 fragment payload (payload type 132, the fragmentation vendor extension): fragment
+/// identifier, fragment number from 1, flags (bit 0: last fragment) and a slice of the whole
+/// original message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FragmentV1 {
+    pub id: u16,
+    pub number: u8,
+    pub flags: u8,
+    #[serde(with = "hex_bytes")]
+    pub data: Vec<u8>,
+}
+
+impl FragmentV1 {
+    /// Flag bit of the last fragment.
+    pub const LAST: u8 = 0x01;
+
+    /// Whether this is the last fragment.
+    pub fn is_last(&self) -> bool {
+        self.flags & Self::LAST != 0
+    }
+
+    pub(crate) fn parse(b: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(b);
+        Some(Self {
+            id: r.u16()?,
+            number: r.u8()?,
+            flags: r.u8()?,
+            data: r.take_rest().to_vec(),
+        })
+    }
+
+    pub(crate) fn encode(&self, w: &mut Writer) {
+        w.u16(self.id);
+        w.u8(self.number);
+        w.u8(self.flags);
+        w.bytes(&self.data);
+    }
+}
+
+/// IKEv1 attribute payload (payload type 14) of the transaction exchange used by XAUTH and
+/// mode-config (draft-ietf-ipsec-isakmp-mode-cfg): message type (1 request, 2 reply, 3 set,
+/// 4 acknowledge), reserved byte, identifier and data attributes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttrV1 {
+    pub cfg_type: u8,
+    pub reserved: u8,
+    pub identifier: u16,
+    pub attributes: Vec<Attribute>,
+}
+
+impl AttrV1 {
+    pub(crate) fn parse(b: &[u8], limits: &CodecLimits) -> Option<Self> {
+        let mut r = Reader::new(b);
+        let cfg_type = r.u8()?;
+        let reserved = r.u8()?;
+        let identifier = r.u16()?;
+        Some(Self {
+            cfg_type,
+            reserved,
+            identifier,
+            attributes: parse_attributes(r.take_rest(), limits)?,
+        })
+    }
+
+    pub(crate) fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        w.u8(self.cfg_type);
+        w.u8(self.reserved);
+        w.u16(self.identifier);
+        for a in &self.attributes {
+            a.encode(w)?;
+        }
+        Ok(())
+    }
+}
 
 /// IKEv1 identification payload (RFC 2407 §4.6.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -50,6 +50,82 @@ pub struct TdsPersona {
     pub timeouts: Timeouts,
     /// Response delays.
     pub pacing: Pacing,
+    /// Multiple active result sets (SMP framing after login). Absent: SMP packets are not
+    /// recognised (today's behaviour).
+    #[serde(default)]
+    pub mars: Option<MarsConfig>,
+    /// Bulk-load (`BULK_LOAD` message) answer. Absent: bulk-load data is answered as a miss,
+    /// and still decoded for the handler.
+    #[serde(default)]
+    pub bulk_load: Option<BulkLoadConfig>,
+    /// When requests are passed to the handler's relay (a real twin).
+    #[serde(default)]
+    pub relay: RelayMode,
+}
+
+/// SMP (session multiplexing, [MC-SMP]) after login, when the pre-login answer offers MARS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarsConfig {
+    /// Receive window the server grants: the client may send `window` DATA packets beyond
+    /// the last one received.
+    pub window: u32,
+    /// Whether a FIN from the client is answered with a FIN.
+    pub answer_fin: bool,
+    /// Open SMP sessions at once; a SYN beyond them ends the connection.
+    #[serde(default = "default_mars_sessions")]
+    pub max_sessions: usize,
+    /// Most messages read ahead while waiting for the client's window to open.
+    #[serde(default = "default_mars_backlog")]
+    pub max_backlog: usize,
+}
+
+fn default_mars_sessions() -> usize {
+    16
+}
+
+fn default_mars_backlog() -> usize {
+    64
+}
+
+/// The answer to a bulk load.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkLoadConfig {
+    /// Tokens sent after the data; `{rows}` renders the number of rows received (use it in a
+    /// `raw` substitution for the `DONE` row count).
+    pub response: Vec<TokenSpec>,
+    /// Tokens sent when the data does not decode (`None`: the `response`).
+    #[serde(default)]
+    pub malformed: Option<Vec<TokenSpec>>,
+    /// Rows kept for the handler (the count goes on).
+    #[serde(default = "default_bulk_rows")]
+    pub max_rows: usize,
+    /// Characters kept per value for the handler.
+    #[serde(default = "default_bulk_value")]
+    pub max_value_chars: usize,
+}
+
+fn default_bulk_rows() -> usize {
+    1000
+}
+
+fn default_bulk_value() -> usize {
+    1024
+}
+
+/// When a request goes to the handler's [`crate::BatchRelay`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayMode {
+    /// Never (default).
+    #[default]
+    Never,
+    /// Only what the responder misses.
+    OnMiss,
+    /// Every batch and RPC before the responder (builtins excepted); a declined relay falls
+    /// back to the responder.
+    First,
 }
 
 /// Names rendered by `{server}`, `{instance}`, `{machine}`.
@@ -776,6 +852,24 @@ impl TdsPersona {
         pc.login.check("pacing.login")?;
         pc.batch.check("pacing.batch")?;
         pc.miss.check("pacing.miss")?;
+
+        if let Some(m) = &self.mars {
+            if m.window == 0 {
+                return Err(perr("mars.window", "must be > 0"));
+            }
+            if m.max_sessions == 0 || m.max_sessions > 1024 {
+                return Err(perr("mars.max_sessions", "outside 1..=1024"));
+            }
+            if m.max_backlog == 0 {
+                return Err(perr("mars.max_backlog", "must be > 0"));
+            }
+        }
+        if let Some(b) = &self.bulk_load {
+            check_specs("bulk_load.response", &b.response)?;
+            if let Some(m) = &b.malformed {
+                check_specs("bulk_load.malformed", m)?;
+            }
+        }
         Ok(())
     }
 }

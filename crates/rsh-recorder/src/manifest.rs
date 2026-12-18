@@ -15,7 +15,7 @@
 //! mismatch reveals a deletion or an alteration. Deleting the *latest* manifests is only
 //! detectable against a chain head checkpointed elsewhere ([`ManifestChain::heads`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -85,6 +85,9 @@ pub enum CaptureSource {
     Synthesised,
     /// Packets supplied by the caller as captured (for example by the userspace network stack).
     Raw,
+    /// Synthesised from the decoded bytes of streams that turned compression on in band
+    /// (`inflated.pcapng`; see [`crate::inflate`]).
+    Inflated,
 }
 
 /// What a body or file is.
@@ -143,6 +146,24 @@ pub struct ArtifactEntry {
     pub last_at: Option<WallTime>,
     /// The artifact is incomplete because a limit was hit.
     pub truncated: bool,
+}
+
+/// A body or file still being written when the session finished: listed so that the manifest
+/// accounts for it, without a digest (its content was not complete when the manifest was
+/// sealed; if it completes later, an `ArtifactStored` event carries its digest).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingBodyRecord {
+    /// Name it would have had (`body-NNNN`).
+    pub name: String,
+    pub role: BodyRole,
+    pub stream: Option<StreamId>,
+    pub label: Option<String>,
+    pub media_type: String,
+    /// When writing started.
+    pub first_at: WallTime,
+    /// Bytes offered so far.
+    pub offered_bytes: u64,
 }
 
 /// A recording limit.
@@ -247,6 +268,12 @@ pub struct SessionManifest {
     pub storage_failures: Vec<StorageFailureRecord>,
     /// TLS key-log lines refused as malformed.
     pub key_log_lines_rejected: u64,
+    /// Bodies still being written when the manifest was sealed (absent when none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies_in_progress: Vec<PendingBodyRecord>,
+    /// Stream directions marked compressed and what decoding them gave (absent when none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inflated: Vec<crate::inflate::InflateRecord>,
     pub seal: Option<Seal>,
 }
 
@@ -314,6 +341,11 @@ pub enum ChainError {
     GenesisWithPredecessor,
     #[error("manifest {sequence} cannot be hashed: {reason}")]
     Unhashable { sequence: u64, reason: String },
+    #[error(
+        "fork at sequence {sequence}: more than one manifest with this number is continued, \
+         or one links to a manifest outside the chain"
+    )]
+    Fork { sequence: u64 },
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -538,6 +570,8 @@ pub struct ChainHead {
 #[derive(Debug, Default)]
 pub struct ManifestChain {
     heads: Mutex<HashMap<String, ChainHead>>,
+    /// Sealed manifests being stored (the write-ahead part of a checkpoint).
+    pending: Mutex<HashMap<String, ChainHead>>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -594,8 +628,164 @@ impl ManifestChain {
     }
 
     pub(crate) fn advance(&self, head: ChainHead) {
+        self.pending.lock().remove(&head.decoy_id);
         self.heads.lock().insert(head.decoy_id.clone(), head);
     }
+
+    /// Moves a decoy's head forward to `head` if it is newer (higher sequence) than the head
+    /// held, or if none is held. For a manifest found in storage that the checkpoint does not
+    /// know (a crash after the store, before the checkpoint): the next manifest then follows
+    /// it instead of reusing its sequence number. Returns whether the head moved. Never moves
+    /// a head back.
+    pub fn observe(&self, head: ChainHead) -> bool {
+        let mut heads = self.heads.lock();
+        match heads.get(&head.decoy_id) {
+            Some(h) if h.sequence >= head.sequence => false,
+            _ => {
+                heads.insert(head.decoy_id.clone(), head);
+                true
+            }
+        }
+    }
+
+    /// The checkpoint to save now: every head, and the manifests being stored.
+    pub fn checkpoint(&self) -> crate::checkpoint::ChainCheckpoint {
+        let mut pending: Vec<ChainHead> = self.pending.lock().values().cloned().collect();
+        pending.sort_by(|a, b| a.decoy_id.cmp(&b.decoy_id));
+        crate::checkpoint::ChainCheckpoint {
+            heads: self.heads(),
+            pending,
+        }
+    }
+
+    pub(crate) fn set_pending(&self, head: ChainHead) {
+        self.pending.lock().insert(head.decoy_id.clone(), head);
+    }
+
+    pub(crate) fn clear_pending(&self, decoy_id: &str) {
+        self.pending.lock().remove(decoy_id);
+    }
+}
+
+/// Result of [`verify_chain_recovering`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveredChain {
+    /// Head after the last manifest of the chain.
+    pub head: Option<ChainHead>,
+    /// Manifests outside the chain that reuse the sequence number and the predecessor of a
+    /// chain member and have no successor: stored just before a crash lost the chain head, so
+    /// the next session took the same number. They are genuine (check their seals) but not
+    /// part of the chain.
+    pub orphans: Vec<ChainHead>,
+}
+
+/// Like [`verify_chain`], for the manifests of one decoy in any order, tolerating the trace of
+/// a crash between storing a manifest and checkpointing the chain head: a manifest whose
+/// sequence number and predecessor were reused by another, and that nothing follows, is
+/// reported as an orphan instead of failing. A real fork (two manifests with the same number
+/// that are both continued, or a manifest linking outside the chain) is still an error.
+/// When two manifests compete for the last place, the one that finished last is the head.
+pub fn verify_chain_recovering(
+    manifests: &[SessionManifest],
+    anchor: Option<&ChainHead>,
+) -> Result<RecoveredChain, ChainError> {
+    let Some(decoy) = anchor
+        .map(|a| a.decoy_id.clone())
+        .or_else(|| manifests.first().map(|m| m.decoy_id.clone()))
+    else {
+        return Ok(RecoveredChain::default());
+    };
+    // Digest every manifest once; drop exact duplicates.
+    let mut seen: HashSet<Sha256Digest> = HashSet::new();
+    let mut by_seq: BTreeMap<u64, Vec<(Sha256Digest, &SessionManifest)>> = BTreeMap::new();
+    let mut referenced: HashSet<Sha256Digest> = HashSet::new();
+    for m in manifests {
+        if m.decoy_id != decoy {
+            return Err(ChainError::DecoyMismatch {
+                sequence: m.chain.sequence,
+                expected: decoy,
+                found: m.decoy_id.clone(),
+            });
+        }
+        let digest = manifest_sha256(m).map_err(|e| ChainError::Unhashable {
+            sequence: m.chain.sequence,
+            reason: e.to_string(),
+        })?;
+        if !seen.insert(digest) {
+            continue;
+        }
+        if let Some(p) = m.chain.prev_manifest_sha256 {
+            referenced.insert(p);
+        }
+        by_seq
+            .entry(m.chain.sequence)
+            .or_default()
+            .push((digest, m));
+    }
+    let mut out = RecoveredChain {
+        head: anchor.cloned(),
+        orphans: Vec::new(),
+    };
+    let mut expected = match anchor {
+        Some(a) => a.sequence.saturating_add(1),
+        None => match by_seq.keys().next() {
+            Some(0) | None => 0,
+            Some(first) => return Err(ChainError::MissingAnchor { sequence: *first }),
+        },
+    };
+    while let Some((&seq, _)) = by_seq.iter().next() {
+        if seq != expected {
+            return Err(ChainError::SequenceGap {
+                expected,
+                found: seq,
+            });
+        }
+        let entries = by_seq.remove(&seq).unwrap_or_default();
+        let prev = out.head.as_ref().map(|h| h.manifest_sha256);
+        let (linking, other): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .partition(|(_, m)| m.chain.prev_manifest_sha256 == prev);
+        if linking.is_empty() {
+            return Err(match prev {
+                None => ChainError::GenesisWithPredecessor,
+                Some(_) => ChainError::PrevHashMismatch { sequence: seq },
+            });
+        }
+        if !other.is_empty() {
+            return Err(ChainError::Fork { sequence: seq });
+        }
+        let continued = linking
+            .iter()
+            .filter(|(d, _)| referenced.contains(d))
+            .count();
+        if continued > 1 {
+            return Err(ChainError::Fork { sequence: seq });
+        }
+        let chosen = linking
+            .iter()
+            .max_by(|a, b| {
+                referenced
+                    .contains(&a.0)
+                    .cmp(&referenced.contains(&b.0))
+                    .then(a.1.finished_at.cmp(&b.1.finished_at))
+                    .then(a.0.cmp(&b.0))
+            })
+            .map(|(d, _)| *d);
+        for (d, _) in &linking {
+            let head = ChainHead {
+                decoy_id: decoy.clone(),
+                sequence: seq,
+                manifest_sha256: *d,
+            };
+            if Some(*d) == chosen {
+                out.head = Some(head);
+            } else {
+                out.orphans.push(head);
+            }
+        }
+        expected = seq.saturating_add(1);
+    }
+    Ok(out)
 }
 
 /// Checks that `manifests` (in order) form an unbroken chain. With `anchor`, the first manifest

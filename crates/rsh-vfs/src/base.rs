@@ -8,6 +8,7 @@ use bytes::Bytes;
 use crate::error::VfsError;
 use crate::manifest::{
     ContentSpec, Defaults, EntrySpec, EntryType, HoneytokenSpec, Manifest, ManifestError,
+    StreamSpec,
 };
 use crate::meta::{FileType, Metadata};
 use crate::path::{Anchor, Comp, PathRules};
@@ -49,6 +50,13 @@ pub(crate) struct BaseNode {
     pub meta: Metadata,
     pub kind: BaseKind,
     pub honeytoken: Option<HoneytokenSpec>,
+    /// Hard-link group the file belongs to.
+    pub link_group: Option<u32>,
+    /// For a hard link other than the group's first member: the member whose content (and
+    /// generated-content cache) it shares.
+    pub content_of: Option<NodeId>,
+    /// Named streams: comparison key → (name as written, bytes).
+    pub streams: BTreeMap<String, (String, Bytes)>,
 }
 
 impl BaseNode {
@@ -85,6 +93,8 @@ pub struct BaseTree {
     rules: PathRules,
     nodes: Vec<BaseNode>,
     max_inode: u64,
+    /// Hard-link groups: members in manifest order (the first holds the content).
+    groups: Vec<Vec<NodeId>>,
 }
 
 struct Builder {
@@ -93,6 +103,7 @@ struct Builder {
     nodes: Vec<BaseNode>,
     explicit: Vec<bool>,
     next_inode: u64,
+    groups: Vec<Vec<NodeId>>,
 }
 
 impl BaseTree {
@@ -118,6 +129,7 @@ impl BaseTree {
             btime: defaults.mtime,
             inode: defaults.first_inode,
             short_name: None,
+            security: None,
         };
         let mut b = Builder {
             next_inode: defaults.first_inode.saturating_add(1),
@@ -130,10 +142,14 @@ impl BaseTree {
                     size: defaults.dir_size,
                 },
                 honeytoken: None,
+                link_group: None,
+                content_of: None,
+                streams: BTreeMap::new(),
             }],
             explicit: vec![false],
             rules,
             defaults,
+            groups: Vec::new(),
         };
         if b.rules.has_drives() {
             let drives: Vec<char> = b.rules.drives.clone();
@@ -153,7 +169,32 @@ impl BaseTree {
             rules: b.rules,
             nodes: b.nodes,
             max_inode,
+            groups: b.groups,
         })
+    }
+
+    /// The first member of hard-link group `g` and the number of members.
+    pub(crate) fn group(&self, g: u32) -> Option<(NodeId, usize)> {
+        let members = self.groups.get(g as usize)?;
+        Some((*members.first()?, members.len()))
+    }
+
+    /// Display names from the root to `id`.
+    pub(crate) fn names_of(&self, id: NodeId) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut cur = id;
+        for _ in 0..self.nodes.len() {
+            if cur == ROOT {
+                break;
+            }
+            let Some(node) = self.nodes.get(cur.0 as usize) else {
+                break;
+            };
+            names.push(node.name.clone());
+            cur = node.parent;
+        }
+        names.reverse();
+        names
     }
 
     /// Path rules of this tree.
@@ -290,9 +331,12 @@ fn validate_rules(r: &PathRules) -> Result<(), ManifestError> {
         return err("drives must be ASCII letters");
     }
     if r.flavor == crate::path::Flavor::Unix
-        && (!r.drives.is_empty() || r.short_names || !r.reserved_names.is_empty())
+        && (!r.drives.is_empty()
+            || r.short_names
+            || !r.reserved_names.is_empty()
+            || r.alternate_streams)
     {
-        return err("drives, short names and reserved names are Windows-only");
+        return err("drives, short names, reserved names and streams are Windows-only");
     }
     Ok(())
 }
@@ -350,6 +394,7 @@ impl Builder {
             btime: d.mtime,
             inode: 0,
             short_name: None,
+            security: None,
         };
         m.inode = self.take_inode();
         m
@@ -369,9 +414,147 @@ impl Builder {
                     size,
                 },
                 honeytoken: None,
+                link_group: None,
+                content_of: None,
+                streams: BTreeMap::new(),
             },
             false,
         )
+    }
+
+    /// Named streams of a manifest entry.
+    fn streams_of(
+        &self,
+        e: &EntrySpec,
+    ) -> Result<BTreeMap<String, (String, Bytes)>, ManifestError> {
+        let entry_err = |reason: String| ManifestError::Entry {
+            path: e.path.clone(),
+            reason,
+        };
+        let mut out = BTreeMap::new();
+        if e.streams.is_empty() {
+            return Ok(out);
+        }
+        if !self.rules.alternate_streams || e.entry_type != EntryType::File {
+            return Err(entry_err(
+                "streams need a file and rules with alternate_streams".into(),
+            ));
+        }
+        for StreamSpec { name, content } in &e.streams {
+            if name.is_empty()
+                || name
+                    .chars()
+                    .any(|c| matches!(c, '\0' | '/' | '\\' | ':') || (c as u32) < 0x20)
+                || self.rules.len_units(name) > self.rules.max_component_len
+            {
+                return Err(entry_err(format!("invalid stream name {name:?}")));
+            }
+            let data = match content {
+                ContentSpec::Inline(s) => Bytes::from(s.clone()),
+                ContentSpec::InlineBase64(s) => Bytes::from(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(s)
+                        .map_err(|_| entry_err("invalid base64 stream content".into()))?,
+                ),
+                _ => return Err(entry_err("stream content must be inline".into())),
+            };
+            if out
+                .insert(self.rules.fold(name), (name.clone(), data))
+                .is_some()
+            {
+                return Err(entry_err(format!("duplicate stream {name:?}")));
+            }
+        }
+        Ok(out)
+    }
+
+    /// A hard link to an earlier file entry: same content, metadata, streams and honeytoken.
+    fn add_hardlink(
+        &mut self,
+        e: &EntrySpec,
+        parent: NodeId,
+        leaf: &str,
+    ) -> Result<(), ManifestError> {
+        let entry_err = |reason: &str| ManifestError::Entry {
+            path: e.path.clone(),
+            reason: reason.to_owned(),
+        };
+        if e.content.is_some()
+            || e.mode.is_some()
+            || e.uid.is_some()
+            || e.gid.is_some()
+            || e.owner.is_some()
+            || e.group.is_some()
+            || e.attributes.is_some()
+            || e.mtime.is_some()
+            || e.atime.is_some()
+            || e.ctime.is_some()
+            || e.btime.is_some()
+            || e.inode.is_some()
+            || e.size.is_some()
+            || e.honeytoken.is_some()
+            || !e.streams.is_empty()
+        {
+            return Err(entry_err(
+                "a hard link takes its content and metadata from its target",
+            ));
+        }
+        let target = e
+            .target
+            .as_deref()
+            .ok_or_else(|| entry_err("a hard link needs a target"))?;
+        let keys: Vec<String> = self
+            .parse_entry_path(target)?
+            .iter()
+            .map(|n| self.rules.fold(n))
+            .collect();
+        let mut cur = ROOT;
+        for k in &keys {
+            cur = self
+                .child(cur, k)
+                .ok_or_else(|| entry_err("hard-link target is not an earlier entry"))?;
+        }
+        let t = self
+            .nodes
+            .get(cur.0 as usize)
+            .ok_or_else(|| entry_err("internal: missing node"))?
+            .clone();
+        if !matches!(t.kind, BaseKind::File(_)) {
+            return Err(entry_err("a hard link must name a regular file"));
+        }
+        let g = match t.link_group {
+            Some(g) => g,
+            None => {
+                let g = u32::try_from(self.groups.len())
+                    .map_err(|_| ManifestError::Rules("too many link groups".into()))?;
+                self.groups.push(vec![cur]);
+                if let Some(n) = self.nodes.get_mut(cur.0 as usize) {
+                    n.link_group = Some(g);
+                }
+                g
+            }
+        };
+        let primary = t.content_of.unwrap_or(cur);
+        let mut meta = t.meta.clone();
+        meta.short_name = e.short_name.clone();
+        let id = self.push(
+            parent,
+            BaseNode {
+                name: leaf.to_owned(),
+                parent,
+                meta,
+                kind: t.kind.clone(),
+                honeytoken: t.honeytoken.clone(),
+                link_group: Some(g),
+                content_of: Some(primary),
+                streams: t.streams.clone(),
+            },
+            true,
+        )?;
+        if let Some(members) = self.groups.get_mut(g as usize) {
+            members.push(id);
+        }
+        Ok(())
     }
 
     fn parse_entry_path(&self, path: &str) -> Result<Vec<String>, ManifestError> {
@@ -460,6 +643,10 @@ impl Builder {
             }
             return Err(ManifestError::Duplicate(e.path.clone()));
         }
+        if e.entry_type == EntryType::Hardlink {
+            return self.add_hardlink(e, cur, leaf);
+        }
+        let streams = self.streams_of(e)?;
         let inode = match e.inode {
             Some(i) => i,
             None => self.take_inode(),
@@ -514,6 +701,7 @@ impl Builder {
                     .ok_or_else(|| entry_err("a symbolic link needs a non-empty target"))?;
                 (BaseKind::Symlink(target), d.symlink_mode, d.file_attributes)
             }
+            EntryType::Hardlink => return Err(entry_err("internal: hard link")),
         };
         if e.honeytoken.is_some() && e.entry_type != EntryType::File {
             return Err(entry_err("only files can be honeytokens"));
@@ -531,6 +719,7 @@ impl Builder {
             btime: e.btime.unwrap_or(mtime),
             inode,
             short_name: e.short_name.clone(),
+            security: None,
         };
         self.push(
             cur,
@@ -540,6 +729,9 @@ impl Builder {
                 meta,
                 kind,
                 honeytoken: e.honeytoken.clone(),
+                link_group: None,
+                content_of: None,
+                streams,
             },
             true,
         )?;
@@ -547,7 +739,11 @@ impl Builder {
     }
 
     fn apply_dir_overrides(&mut self, id: NodeId, e: &EntrySpec) -> Result<(), ManifestError> {
-        if e.content.is_some() || e.target.is_some() || e.honeytoken.is_some() {
+        if e.content.is_some()
+            || e.target.is_some()
+            || e.honeytoken.is_some()
+            || !e.streams.is_empty()
+        {
             return Err(ManifestError::Entry {
                 path: e.path.clone(),
                 reason: "a directory has no content, target or honeytoken".into(),

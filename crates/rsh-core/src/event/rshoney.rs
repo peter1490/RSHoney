@@ -69,6 +69,8 @@ section! {
         alert: AlertDetail,
         /// Dataset `rshoney.anomaly`.
         anomaly: AnomalyDetail,
+        /// Dataset `rshoney.tunnel`.
+        tunnel: TunnelDetail,
     }
 }
 
@@ -283,6 +285,125 @@ section! {
         engine: String,
         /// Farm node that served it.
         farm_node: String,
+        /// The client's SYN as the decoy's network stack received it (open phase): raw
+        /// headers and parsed options, the raw material of passive TCP fingerprints.
+        client_syn: ClientSynDetail,
+    }
+}
+
+section! {
+    /// `rshoney.connection.client_syn`: a client SYN, verbatim and decoded. Every value is as
+    /// received (attacker-controlled data). The field names and JSON shapes are those of the
+    /// network stack's own `ClientSyn` serialisation, so its serde output deserialises here
+    /// unchanged; keys this version does not name are kept in `extra`.
+    pub struct ClientSynDetail {
+        /// IP and TCP headers verbatim, lower-case hexadecimal (see [`ClientSynDetail::header_bytes`]).
+        headers: String,
+        /// Sender, `ip:port`.
+        peer: String,
+        /// Decoy address and port the SYN hit, `ip:port`.
+        local: String,
+        /// State of the port the SYN hit: `open`, `closed` or `filtered`.
+        port_state: String,
+        /// IP-level fields.
+        ip: SynIpDetail,
+        /// TCP window field.
+        window: u16,
+        /// Sequence number.
+        seq: u32,
+        /// Acknowledgment number (non-zero in a SYN is a quirk).
+        ack: u32,
+        /// Flags as letters, `C E U A P R S F` order (`S` for a plain SYN).
+        flags: String,
+        /// Reserved bits (with NS), as received.
+        x2: u8,
+        /// Urgent pointer.
+        urgent: u16,
+        /// TCP options in wire order, lossless.
+        options: Vec<SynTcpOption>,
+        /// Compact option layout: `M` MSS, `W` window scale, `S` SACK-permitted, `K` SACK,
+        /// `T` timestamp, `N` NOP, `E` EOL, `?n` other kind; comma-separated, wire order.
+        layout: String,
+        /// MSS offered.
+        mss: u16,
+        /// Window-scale shift offered (not clamped).
+        window_scale: u8,
+        /// SACK-permitted offered.
+        sack_permitted: bool,
+        /// Timestamp option: TSval and TSecr.
+        timestamp: (u32, u32),
+        /// The options area was malformed.
+        options_malformed: bool,
+        /// Non-zero bytes followed an EOL option.
+        data_after_eol: bool,
+        /// ECE and CWR both set (ECN setup).
+        ecn_setup: bool,
+        /// Payload bytes carried by the SYN.
+        payload_len: u64,
+    }
+}
+
+impl ClientSynDetail {
+    /// The verbatim IP and TCP headers, decoded from [`headers`](Self::headers). `None` when
+    /// absent or not valid hexadecimal.
+    pub fn header_bytes(&self) -> Option<Vec<u8>> {
+        let hex = self.headers.as_deref()?;
+        if !hex.len().is_multiple_of(2) {
+            return None;
+        }
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                let hi = char::from(*pair.first()?).to_digit(16)?;
+                let lo = char::from(*pair.get(1)?).to_digit(16)?;
+                u8::try_from((hi << 4) | lo).ok()
+            })
+            .collect()
+    }
+
+    /// Sets [`headers`](Self::headers) from raw bytes (lower-case hexadecimal).
+    pub fn set_header_bytes(&mut self, bytes: &[u8]) {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut s = String::with_capacity(bytes.len().saturating_mul(2));
+        for b in bytes {
+            s.push(char::from(DIGITS[usize::from(b >> 4)]));
+            s.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+        }
+        self.headers = Some(s);
+    }
+}
+
+section! {
+    /// `rshoney.connection.client_syn.ip`: IP-level fields of a client SYN.
+    pub struct SynIpDetail {
+        /// IP version (4 or 6).
+        version: u8,
+        /// TTL (IPv4) or hop limit (IPv6).
+        ttl: u8,
+        /// TOS (IPv4) or traffic class (IPv6).
+        tos: u8,
+        /// Don't-fragment bit.
+        df: bool,
+        /// IP identification (0 for IPv6).
+        id: u16,
+        /// Total length.
+        total_length: u16,
+        /// IPv4 options or IPv6 extension headers, verbatim, lower-case hexadecimal.
+        options: String,
+        /// IPv6 flow label (0 for IPv4).
+        flow_label: u32,
+    }
+}
+
+section! {
+    /// One TCP option of a client SYN, as found on the wire.
+    pub struct SynTcpOption {
+        /// Option kind.
+        kind: u8,
+        /// Length byte as received (absent for EOL and NOP, which have none).
+        len: u8,
+        /// Option data, without the kind and length bytes.
+        data: Vec<u8>,
     }
 }
 
@@ -854,5 +975,119 @@ section! {
         detail: String,
         /// Byte offset in the stream where it was detected.
         offset: u64,
+    }
+}
+
+closed_enum! {
+    /// What happened on a sensor tunnel or a decoy address (dataset `rshoney.tunnel`).
+    pub enum TunnelAction {
+        /// A sensor key was authorised on the hub.
+        SensorAuthorised => "sensor_authorised",
+        /// A sensor could not be authorised (bad key, revoked key, too many sensors).
+        SensorRefused => "sensor_refused",
+        /// A sensor completed a handshake.
+        SensorUp => "sensor_up",
+        /// A sensor sent nothing within the hub's liveness timeout.
+        SensorDown => "sensor_down",
+        /// A sensor's outer address changed.
+        SensorRoamed => "sensor_roamed",
+        /// A sensor was cut (removed or retired in the desired state, or its key changed).
+        SensorRevoked => "sensor_revoked",
+        /// A sensor's heartbeat.
+        Heartbeat => "heartbeat",
+        /// Two sensors claim one decoy address.
+        AddressConflict => "address_conflict",
+        /// A sensor delivered packets for an address it does not carry.
+        AddressNotOwned => "address_not_owned",
+        /// A decoy address's network stack started.
+        HostStarted => "host_started",
+        /// A decoy address's network stack stopped.
+        HostStopped => "host_stopped",
+        /// The tunnel hub was restarted in place (its sensor set rebuilt); every sensor has to
+        /// handshake again. `reason` says why.
+        HubRestarted => "hub_restarted",
+    }
+}
+
+impl TunnelAction {
+    /// ECS `event.type` for this action.
+    pub fn event_types(self) -> Vec<crate::event::EventType> {
+        use crate::event::EventType as T;
+        match self {
+            TunnelAction::SensorAuthorised => vec![T::Allowed],
+            TunnelAction::SensorRefused => vec![T::Denied],
+            TunnelAction::SensorUp | TunnelAction::HostStarted => vec![T::Start],
+            TunnelAction::SensorDown | TunnelAction::HostStopped => vec![T::End],
+            TunnelAction::SensorRoamed => vec![T::Change],
+            TunnelAction::SensorRevoked => vec![T::End, T::Denied],
+            TunnelAction::Heartbeat => vec![T::Info],
+            TunnelAction::AddressConflict | TunnelAction::AddressNotOwned => vec![T::Error],
+            TunnelAction::HubRestarted => vec![T::End, T::Start],
+        }
+    }
+
+    /// ECS `event.action` spelling (kebab case: `sensor-up`).
+    pub fn ecs_action(self) -> String {
+        self.as_str().replace('_', "-")
+    }
+}
+
+section! {
+    /// `rshoney.tunnel.heartbeat`: what a sensor reported in a heartbeat. Sensor-reported
+    /// values are data, never instructions.
+    pub struct SensorHeartbeat {
+        /// Heartbeat format version.
+        version: u8,
+        /// Sequence number of the heartbeat.
+        sequence: u64,
+        /// Sensor wall clock, milliseconds since the Unix epoch.
+        clock_unix_ms: u64,
+        /// Sensor process uptime, milliseconds.
+        uptime_ms: u64,
+        /// State of the tunnel the heartbeat travelled in, as the sensor names it.
+        tunnel_state: String,
+        /// IP packets captured.
+        captured: u64,
+        /// Packets forwarded into tunnels.
+        forwarded: u64,
+        /// Replies injected.
+        injected: u64,
+        /// Drops by reason (non-zero counters only).
+        drops: std::collections::BTreeMap<String, u64>,
+        /// Packets waiting in pending queues.
+        queue_depth: u64,
+    }
+}
+
+section! {
+    /// `rshoney.tunnel`: a sensor tunnel or decoy address event. The sensor's identifier is in
+    /// `rshoney.sensor.id`; the decoy address concerned, if any, in `address`.
+    pub struct TunnelDetail {
+        /// What happened.
+        action: TunnelAction,
+        /// Where the sensor's authorisation came from: `desired_state` or `config`.
+        origin: String,
+        /// Why (refusal, revocation or stop reason).
+        reason: String,
+        /// The sensor's outer address, `ip:port`.
+        endpoint: String,
+        /// The sensor's previous outer address, `ip:port` (`sensor_roamed`).
+        previous_endpoint: String,
+        /// Number of decoy addresses the sensor carries.
+        addresses: u64,
+        /// The decoy address concerned.
+        address: std::net::IpAddr,
+        /// Sensors claiming the address (`address_conflict`).
+        sensors: Vec<String>,
+        /// Network-stack persona of a started decoy address.
+        persona: String,
+        /// Open TCP ports of a started decoy address.
+        tcp_ports: Vec<u16>,
+        /// Open UDP ports of a started decoy address.
+        udp_ports: Vec<u16>,
+        /// Heartbeat content (`heartbeat`).
+        heartbeat: SensorHeartbeat,
+        /// Farm node that observed the event.
+        farm_node: String,
     }
 }

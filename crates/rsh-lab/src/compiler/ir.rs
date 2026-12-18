@@ -195,7 +195,11 @@ pub fn instantiate(
             let key = format!("m{i}/h/{}/{}", String::from_utf8_lossy(&lname), c);
             *c += 1;
             let sm = seg_model(mm, &key).ok_or_else(|| format!("no model for {key}"))?;
-            check_present(sm)?;
+            // A header absent in some runs is part of an observed header sequence: the route
+            // gets the exemplar's sequence.
+            if mm.header_orders.is_empty() {
+                check_present(sm)?;
+            }
             note(&u.range);
             headers.push(SegIr {
                 key: key.clone(),
@@ -234,20 +238,44 @@ pub fn instantiate(
             .or_else(|| em.eoh.as_ref().map(|u| u.range.end))
             .unwrap_or(0);
         let body_end = em.body.last().map_or(body_start, |u| u.range.end);
-        let mut template = Vec::new();
-        for s in &mm.body {
-            check_present(s)?;
-            template.extend(s.template.iter().cloned());
-        }
         let body_range = body_start..body_end.max(body_start);
         note(&body_range);
-        let body = match_template(
-            an,
-            &template,
-            slice(&body_range),
-            base + body_range.start,
-            &what(&format!("m{i}/body")),
-        )?;
+        // The exemplar's body shape: the first observed shape its body matches (every row
+        // when the body has one shape).
+        let mut body = None;
+        let mut first_err = None;
+        for shape in mm.body_shapes() {
+            let mut template = Vec::new();
+            for s in &shape {
+                if mm.body_variants.is_empty() {
+                    check_present(s)?;
+                }
+                template.extend(s.template.iter().cloned());
+            }
+            match match_template(
+                an,
+                &template,
+                slice(&body_range),
+                base + body_range.start,
+                &what(&format!("m{i}/body")),
+            ) {
+                Ok(b) => {
+                    body = Some(b);
+                    break;
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        let body = match body {
+            Some(b) => b,
+            None => {
+                return Err(
+                    first_err.unwrap_or_else(|| format!("step {} m{i}/body: no shape", model.step))
+                );
+            }
+        };
         if start == usize::MAX {
             start = body_range.start;
         }

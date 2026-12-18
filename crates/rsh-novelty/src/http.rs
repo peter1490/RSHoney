@@ -643,7 +643,12 @@ impl HttpView {
 
     /// Body class from `Content-Type` and a sniff of the first bytes.
     pub fn body_class(&self, raw: &[u8]) -> BodyClass {
-        let body = self.body.slice(raw);
+        self.body_class_of(raw, self.body.slice(raw))
+    }
+
+    /// Body class of `body` (for example the decoded body, see [`crate::body`]) from this
+    /// request's `Content-Type` and a sniff of its first bytes.
+    pub fn body_class_of(&self, raw: &[u8], body: &[u8]) -> BodyClass {
         if body.is_empty() {
             return BodyClass::Empty;
         }

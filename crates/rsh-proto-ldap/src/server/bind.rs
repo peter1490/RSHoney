@@ -106,7 +106,12 @@ impl Conn {
         }
         if !self.p.bind.versions.contains(&req.version) {
             self.sasl = None;
-            let mut f = BindFacts::new(method, Outcome::BindVersionUnsupported);
+            let o = if self.p.bind.historical_versions.contains(&req.version) {
+                Outcome::BindVersionHistorical
+            } else {
+                Outcome::BindVersionUnsupported
+            };
+            let mut f = BindFacts::new(method, o);
             if let BindAuth::Simple(pw) = &req.auth {
                 let (u, d) = split_name(&lossy(&req.name));
                 f.credential = Some(CapturedCredential {
@@ -156,6 +161,14 @@ impl Conn {
         };
         let mut f = BindFacts::new("simple", Outcome::BindSuccess);
         f.credential = Some(cred.clone());
+        if self.p.bind.reject_non_dn_names
+            && !req.name.is_empty()
+            && self.h.directory().schema().normalize_dn(&req.name).is_err()
+            && self.resolve_name(&req.name).0.is_none()
+        {
+            f.outcome = Outcome::BindInvalidDn;
+            return self.finish_bind(id, req, f, tpl, t0).await;
+        }
         if req.name.is_empty() && pw.is_empty() {
             f.outcome = match self.p.bind.anonymous {
                 Permit::Allow => Outcome::BindSuccess,
@@ -205,6 +218,11 @@ impl Conn {
         let mut f = BindFacts::new("sasl", Outcome::BindMethodUnsupported);
         f.mechanism = Some(mech.clone());
         let creds = credentials.map(|c| c.0);
+        if mechanism.is_empty() {
+            self.sasl = None;
+            f.outcome = Outcome::BindSaslMechanismMissing;
+            return self.finish_bind(id, req, f, tpl, t0).await;
+        }
         let Some(spec) = spec else {
             self.sasl = None;
             if let Some(c) = &creds {
@@ -332,6 +350,7 @@ impl Conn {
         f.mechanism = Some(format!("tag-{tag}"));
         let Some(spec) = spec else {
             self.sasl = None;
+            f.outcome = Outcome::BindAuthChoiceUnsupported;
             return self.finish_bind(id, req, f, tpl, t0).await;
         };
         match spec.role {
@@ -649,9 +668,15 @@ impl Conn {
             creds = Some(Octets::default());
         }
         let success = f.outcome == Outcome::BindSuccess;
+        self.bound_ndn = None;
         match (&f.principal, success) {
             (Some(p), true) => {
                 let class = self.class_for(p, f.entry);
+                self.bound_ndn = f
+                    .entry
+                    .and_then(|e| store.entry(e))
+                    .map(|e| e.ndn.to_string())
+                    .or_else(|| store.schema().normalize_dn(&req.name).ok());
                 self.identity = Identity::Bound {
                     principal: p.clone(),
                     dn: entry_dn.clone().or_else(|| Some(lossy(&req.name))),

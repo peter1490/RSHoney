@@ -10,6 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::content::{ReportContent, when};
 use super::model::{Cadence, ReportFormat, ReportKind, ReportPeriod, Weekday};
 use crate::ids::ReportId;
 use crate::macros::api_enum;
@@ -79,6 +80,9 @@ pub struct RenderJob {
     pub requested_by: String,
     /// Request time.
     pub requested_at: Timestamp,
+    /// What the report says, gathered when it was requested.
+    #[serde(default)]
+    pub content: ReportContent,
 }
 
 /// Renders reports (implemented by a report worker: data from the events store, the alert
@@ -99,9 +103,9 @@ struct Job {
     bytes: Option<Vec<u8>>,
 }
 
-/// In-memory renderer: a deterministic skeleton document per kind (no data source is
-/// connected), passed through the operational-security filter. By default it renders on
-/// enqueue; [`MemoryReportRenderer::queued`] keeps jobs queued until [`run_pending`] runs.
+/// In-memory renderer: lays out the job's content with [`render`] and keeps the bytes in
+/// memory (tests and development). By default it renders on enqueue;
+/// [`MemoryReportRenderer::queued`] keeps jobs queued until [`run_pending`] runs.
 ///
 /// [`run_pending`]: MemoryReportRenderer::run_pending
 pub struct MemoryReportRenderer {
@@ -133,8 +137,29 @@ fn html_escape(s: &str) -> String {
     out
 }
 
-/// Section titles of each kind (the structure docs/05 §2.15 names; the data comes from the
-/// production renderer).
+/// Markdown text that stays text: the characters that open emphasis, code, HTML, links,
+/// images, tables and autolinks (`http:`, `www.`, `user@host`) are escaped.
+fn md_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev: [char; 3] = [' '; 3];
+    for c in s.chars() {
+        let www = c == '.' && prev.iter().all(|p| p.eq_ignore_ascii_case(&'w'));
+        if www
+            || matches!(
+                c,
+                '\\' | '`' | '*' | '_' | '~' | '<' | '>' | '&' | '(' | ')' | '|' | '!' | ':' | '@'
+                    | '#' | '{' | '}'
+            )
+        {
+            out.push('\\');
+        }
+        out.push(c);
+        prev = [prev[1], prev[2], c];
+    }
+    out
+}
+
+/// Section titles of each kind (the structure docs/05 §2.15 names).
 pub fn sections(kind: ReportKind) -> &'static [&'static str] {
     match kind {
         ReportKind::WeeklySocDigest => &[
@@ -157,7 +182,148 @@ pub fn sections(kind: ReportKind) -> &'static [&'static str] {
     }
 }
 
-/// Renders a job (pure).
+fn kind_name(kind: ReportKind) -> &'static str {
+    match kind {
+        ReportKind::WeeklySocDigest => "Weekly SOC digest",
+        ReportKind::MonthlyManagement => "Monthly management report",
+        ReportKind::Vulnerability => "Vulnerability report",
+        ReportKind::Actor => "Actor report",
+    }
+}
+
+/// `content` with every text passed through `clean`.
+fn scrubbed(content: &ReportContent, clean: &dyn Fn(&str) -> String) -> ReportContent {
+    let mut c = content.clone();
+    for s in &mut c.sections {
+        s.title = clean(&s.title);
+        for f in &mut s.facts {
+            f.label = clean(&f.label);
+            f.value = clean(&f.value);
+        }
+        for n in &mut s.notes {
+            *n = clean(n);
+        }
+        for t in &mut s.tables {
+            t.caption = clean(&t.caption);
+            for col in &mut t.columns {
+                *col = clean(col);
+            }
+            for row in &mut t.rows {
+                for cell in row {
+                    *cell = clean(cell);
+                }
+            }
+        }
+    }
+    c
+}
+
+fn markdown(title: &str, header: &[(String, String)], c: &ReportContent) -> String {
+    let mut s = format!("# {}\n\n", md_escape(title));
+    for (k, v) in header {
+        s.push_str(&format!("- **{}:** {}\n", md_escape(k), md_escape(v)));
+    }
+    if !c.unavailable.is_empty() {
+        s.push_str(&format!(
+            "\n_Sources that did not answer: {}._\n",
+            md_escape(&c.unavailable.join(", "))
+        ));
+    }
+    if c.truncated {
+        s.push_str("\n_Some counts are lower bounds\\: a scan stopped at its cap._\n");
+    }
+    for sec in &c.sections {
+        s.push_str(&format!("\n## {}\n\n", md_escape(&sec.title)));
+        for f in &sec.facts {
+            s.push_str(&format!("- **{}:** {}\n", md_escape(&f.label), md_escape(&f.value)));
+        }
+        if !sec.facts.is_empty() {
+            s.push('\n');
+        }
+        for n in &sec.notes {
+            s.push_str(&format!("_Note\\:_ {}\n\n", md_escape(n)));
+        }
+        for t in &sec.tables {
+            s.push_str(&format!("**{}**\n\n", md_escape(&t.caption)));
+            let cols: Vec<String> = t.columns.iter().map(|c| md_escape(c)).collect();
+            s.push_str(&format!("| {} |\n", cols.join(" | ")));
+            s.push_str(&format!("|{}\n", " --- |".repeat(cols.len().max(1))));
+            for row in &t.rows {
+                let cells: Vec<String> = row.iter().map(|c| md_escape(c)).collect();
+                s.push_str(&format!("| {} |\n", cells.join(" | ")));
+            }
+            if t.omitted > 0 {
+                s.push_str(&format!("\n_{} more rows not shown._\n", t.omitted));
+            }
+            s.push('\n');
+        }
+    }
+    s
+}
+
+fn html(title: &str, header: &[(String, String)], c: &ReportContent) -> String {
+    let e = html_escape;
+    let mut s = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
+         style-src 'unsafe-inline'\"><title>{t}</title><style>\
+         body{{font-family:sans-serif;max-width:60em;margin:2em auto;color:#222}}\
+         table{{border-collapse:collapse;margin:.5em 0 1.5em}}\
+         th,td{{border-bottom:1px solid #ccc;padding:.2em .6em;text-align:left;\
+         vertical-align:top}}dt{{font-weight:bold}}.note{{color:#555}}\
+         </style></head><body><h1>{t}</h1><dl>",
+        t = e(title)
+    );
+    for (k, v) in header {
+        s.push_str(&format!("<dt>{}</dt><dd>{}</dd>", e(k), e(v)));
+    }
+    s.push_str("</dl>");
+    if !c.unavailable.is_empty() {
+        s.push_str(&format!(
+            "<p class=\"note\">Sources that did not answer: {}.</p>",
+            e(&c.unavailable.join(", "))
+        ));
+    }
+    if c.truncated {
+        s.push_str("<p class=\"note\">Some counts are lower bounds: a scan stopped at its cap.</p>");
+    }
+    for sec in &c.sections {
+        s.push_str(&format!("<h2>{}</h2>", e(&sec.title)));
+        if !sec.facts.is_empty() {
+            s.push_str("<dl>");
+            for f in &sec.facts {
+                s.push_str(&format!("<dt>{}</dt><dd>{}</dd>", e(&f.label), e(&f.value)));
+            }
+            s.push_str("</dl>");
+        }
+        for n in &sec.notes {
+            s.push_str(&format!("<p class=\"note\">{}</p>", e(n)));
+        }
+        for t in &sec.tables {
+            s.push_str(&format!("<table><caption>{}</caption><thead><tr>", e(&t.caption)));
+            for col in &t.columns {
+                s.push_str(&format!("<th>{}</th>", e(col)));
+            }
+            s.push_str("</tr></thead><tbody>");
+            for row in &t.rows {
+                s.push_str("<tr>");
+                for cell in row {
+                    s.push_str(&format!("<td>{}</td>", e(cell)));
+                }
+                s.push_str("</tr>");
+            }
+            s.push_str("</tbody></table>");
+            if t.omitted > 0 {
+                s.push_str(&format!("<p class=\"note\">{} more rows not shown.</p>", t.omitted));
+            }
+        }
+    }
+    s.push_str("</body></html>");
+    s
+}
+
+/// Renders a job (pure): the content gathered at request time, passed through the
+/// operational-security filter, laid out in the requested format.
 pub fn render(job: &RenderJob) -> Result<(String, Vec<u8>), String> {
     let filter = job.opsec.as_ref().map(OpsecFilter::new);
     let clean = |s: &str| match &filter {
@@ -166,42 +332,34 @@ pub fn render(job: &RenderJob) -> Result<(String, Vec<u8>), String> {
     };
     let title = clean(&job.title);
     let subject = job.subject.as_deref().map(clean);
-    let note = "No data source is connected to this renderer: sections are empty.";
+    let content = scrubbed(&job.content, &clean);
+    let mut header: Vec<(String, String)> = vec![
+        ("Kind".to_owned(), kind_name(job.kind).to_owned()),
+        (
+            "Period".to_owned(),
+            format!("{} to {} (UTC)", when(job.period.from), when(job.period.to)),
+        ),
+    ];
+    if let Some(subj) = &subject {
+        header.push(("Subject".to_owned(), subj.clone()));
+    }
+    header.push(("Report".to_owned(), job.report_id.to_string()));
+    if let Some(at) = content.generated_at {
+        header.push(("Generated".to_owned(), format!("{} (UTC)", when(at))));
+    }
     match job.format {
-        ReportFormat::Pdf => Err("the in-memory renderer does not produce PDF".to_owned()),
-        ReportFormat::Markdown => {
-            let mut s = format!(
-                "# {title}\n\nKind: {}\nPeriod: {} to {}\n",
-                job.kind, job.period.from, job.period.to
-            );
-            if let Some(subj) = &subject {
-                s.push_str(&format!("Subject: {subj}\n"));
-            }
-            s.push_str(&format!("Report: {}\n\n{note}\n", job.report_id));
-            for sec in sections(job.kind) {
-                s.push_str(&format!("\n## {sec}\n\n_No data._\n"));
-            }
-            Ok(("text/markdown".to_owned(), s.into_bytes()))
-        }
-        ReportFormat::Html => {
-            let mut s = format!(
-                "<!doctype html><html><head><meta charset=\"utf-8\"><title>{t}</title></head>\
-                 <body><h1>{t}</h1><p>Kind: {}<br>ReportPeriod: {} to {}",
-                job.kind,
-                job.period.from,
-                job.period.to,
-                t = html_escape(&title)
-            );
-            if let Some(subj) = &subject {
-                s.push_str(&format!("<br>Subject: {}", html_escape(subj)));
-            }
-            s.push_str(&format!("<br>Report: {}</p><p>{note}</p>", job.report_id));
-            for sec in sections(job.kind) {
-                s.push_str(&format!("<h2>{sec}</h2><p>No data.</p>"));
-            }
-            s.push_str("</body></html>");
-            Ok(("text/html".to_owned(), s.into_bytes()))
-        }
+        ReportFormat::Pdf => Ok((
+            "application/pdf".to_owned(),
+            super::pdf::render(&title, &header, &content, content.generated_at),
+        )),
+        ReportFormat::Markdown => Ok((
+            "text/markdown".to_owned(),
+            markdown(&title, &header, &content).into_bytes(),
+        )),
+        ReportFormat::Html => Ok((
+            "text/html".to_owned(),
+            html(&title, &header, &content).into_bytes(),
+        )),
         ReportFormat::Json => {
             let doc = serde_json::json!({
                 "report": job.report_id,
@@ -209,16 +367,14 @@ pub fn render(job: &RenderJob) -> Result<(String, Vec<u8>), String> {
                 "title": title,
                 "period": job.period,
                 "subject": subject,
-                "note": note,
-                "sections": sections(job.kind)
-                    .iter()
-                    .map(|s| serde_json::json!({"title": s, "rows": []}))
-                    .collect::<Vec<_>>(),
+                "generated_at": content.generated_at,
+                "sections": content.sections,
+                "unavailable": content.unavailable,
+                "truncated": content.truncated,
             });
-            Ok((
-                "application/json".to_owned(),
-                serde_json::to_vec(&doc).unwrap_or_default(),
-            ))
+            serde_json::to_vec(&doc)
+                .map(|b| ("application/json".to_owned(), b))
+                .map_err(|e| format!("the report could not be serialised: {e}"))
         }
     }
 }
@@ -436,5 +592,143 @@ mod tests {
             Some(ts("2027-01-15T06:00:00Z"))
         );
         assert_eq!(next_run(now, Cadence::Weekly, 8, None, None), None);
+    }
+}
+
+/// Most bytes a rendered report may have.
+pub const MAX_OUTPUT_BYTES: usize = 64 << 20;
+
+/// [`ReportRenderer`] whose output goes to the object store: jobs render on a background task
+/// with [`render`], the bytes are written to `objects` (content-addressed: `ReportOutput.sha256`
+/// is the object's address) and the job state is kept in `jobs`, so it survives a restart.
+/// The output leaves through the audited `GET /api/v1/objects/{sha256}`, as an attachment,
+/// never as a page of the API's origin.
+pub struct StoredReportRenderer {
+    objects: std::sync::Arc<dyn rsh_core::ports::ObjectStore>,
+    jobs: std::sync::Arc<dyn crate::store::Repository<JobStatus>>,
+    env: std::sync::Arc<dyn rsh_base::Env>,
+}
+
+impl StoredReportRenderer {
+    /// A renderer writing to `objects`, keeping job states in `jobs`.
+    pub fn new(
+        objects: std::sync::Arc<dyn rsh_core::ports::ObjectStore>,
+        jobs: std::sync::Arc<dyn crate::store::Repository<JobStatus>>,
+        env: std::sync::Arc<dyn rsh_base::Env>,
+    ) -> Self {
+        Self { objects, jobs, env }
+    }
+
+    async fn finish(
+        jobs: &dyn crate::store::Repository<JobStatus>,
+        key: &str,
+        f: impl Fn(&mut JobStatus),
+    ) {
+        for _ in 0..2 {
+            let Ok(Some(cur)) = jobs.get(key).await else {
+                return;
+            };
+            let mut next = cur.value.clone();
+            f(&mut next);
+            match jobs.update(key, cur.revision, next).await {
+                Ok(_) => return,
+                Err(crate::store::StoreError::Conflict { .. }) => continue,
+                Err(e) => {
+                    tracing::error!(error = %e, job = key, "report job not updated");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl ReportRenderer for StoredReportRenderer {
+    fn enqueue(&self, spec: RenderJob) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async move {
+            let job_ref = format!("render:{}", spec.report_id);
+            let status = JobStatus {
+                job: job_ref.clone(),
+                state: RenderState::Queued,
+                output: None,
+                detail: None,
+                finished_at: None,
+            };
+            match self.jobs.get(&job_ref).await.map_err(|e| e.to_string())? {
+                Some(cur) => self
+                    .jobs
+                    .update(&job_ref, cur.revision, status)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())?,
+                None => self
+                    .jobs
+                    .insert(&job_ref, status)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())?,
+            }
+            let objects = self.objects.clone();
+            let jobs = self.jobs.clone();
+            let env = self.env.clone();
+            let key = job_ref.clone();
+            tokio::spawn(async move {
+                Self::finish(jobs.as_ref(), &key, |s| s.state = RenderState::Running).await;
+                let rendered = tokio::task::spawn_blocking(move || render(&spec))
+                    .await
+                    .unwrap_or_else(|_| Err("the renderer stopped".to_owned()))
+                    .and_then(|(media, bytes)| {
+                        if bytes.len() > MAX_OUTPUT_BYTES {
+                            Err(format!("the report is larger than {MAX_OUTPUT_BYTES} bytes"))
+                        } else {
+                            Ok((media, bytes))
+                        }
+                    });
+                let outcome = match rendered {
+                    Ok((media_type, bytes)) => {
+                        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                        objects
+                            .put(bytes::Bytes::from(bytes))
+                            .await
+                            .map(|o| ReportOutput {
+                                media_type,
+                                size,
+                                sha256: o.sha256.to_hex(),
+                            })
+                            .map_err(|e| {
+                                tracing::error!(error = %e, job = %key, "report output not stored");
+                                "the report could not be stored".to_owned()
+                            })
+                    }
+                    Err(e) => Err(e),
+                };
+                let now = Timestamp::now(env.as_ref());
+                Self::finish(jobs.as_ref(), &key, |s| {
+                    match &outcome {
+                        Ok(out) => {
+                            s.state = RenderState::Ready;
+                            s.output = Some(out.clone());
+                        }
+                        Err(e) => {
+                            s.state = RenderState::Failed;
+                            s.detail = Some(e.clone());
+                        }
+                    }
+                    s.finished_at = Some(now);
+                })
+                .await;
+            });
+            Ok(job_ref)
+        })
+    }
+
+    fn status<'a>(&'a self, job: &'a str) -> BoxFuture<'a, Result<Option<JobStatus>, String>> {
+        Box::pin(async move {
+            Ok(self
+                .jobs
+                .get(job)
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|v| v.value))
+        })
     }
 }

@@ -7,7 +7,11 @@
 //! 2. **Named grant.** Requesting, deciding and reading checks needs `credentials.cleartext`,
 //!    held only through a personal named grant; every access is audited.
 //! 3. **Two people.** One person requests a check with a reason; a different person approves
-//!    it before it expires; it runs once (the request is claimed with a compare-and-swap).
+//!    it before it expires; it runs once (the request is claimed with a compare-and-swap). The
+//!    request is a platform approval (`credentials.validity_check`, listed in
+//!    `/api/v1/approvals`) whose identifier the check shares; the routes here decide and
+//!    execute it through the approvals, and [`ValidityCheckExecutor`] runs the check, so the
+//!    generic approval routes work too.
 //! 4. **The checker.** [`ValidityChecker`] is the only component that could test a pair. Its
 //!    default, [`RefusingValidityChecker`], refuses every check. This crate implements no real
 //!    check: the production adapter is `rsh_credintel::ValidityGate` (per-account and global
@@ -29,7 +33,9 @@ use serde_json::json;
 use super::CredentialStore;
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, tagged};
 use crate::audit::AuditEvent;
+use crate::authz::approvals::{ApprovalExecutor, ApprovalKind, ApprovalRequest, Prepared};
 use crate::error::{ApiError, ErrorCode};
+use crate::ids::ApprovalId;
 use crate::etag::{IfMatch, etag};
 use crate::ids::CredentialAttemptId;
 use crate::list::FieldSet;
@@ -188,6 +194,9 @@ pub struct ValidityCheck {
     /// Why the checker refused or failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<ValidityRefusal>,
+    /// The platform approval (`credentials.validity_check`) the request is decided through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<ApprovalId>,
 }
 
 impl ValidityCheck {
@@ -388,9 +397,28 @@ pub(super) async fn request(
         return Err(ApiError::new(ErrorCode::PolicyViolation)
             .detail("only an attempt with a stored clear-text password can be checked"));
     }
+    let change = json!({
+        "attempt_id": attempt.to_string(),
+        "username": stored.attempt.username,
+        "domain": stored.attempt.domain,
+        "service": stored.attempt.service,
+    });
+    // The two-person request is a platform approval; the check shares its identifier.
+    let approval = ctx
+        .state
+        .approvals()
+        .request(
+            &ctx,
+            ApprovalKind::CredentialValidityCheck,
+            &attempt.to_string(),
+            &change,
+            reason,
+            Some(ttl),
+        )
+        .await?;
     let now = ctx.now();
     let check = ValidityCheck {
-        id: ValidityCheckId::generate(ctx.env()),
+        id: ValidityCheckId::from_uuid(approval.value.id.uuid()).map_err(|_| ApiError::internal())?,
         attempt_id: attempt,
         session_id: stored.attempt.session_id,
         username: stored.attempt.username.clone(),
@@ -399,7 +427,7 @@ pub(super) async fn request(
         requested_by: ctx.principal().id.clone(),
         requested_at: now,
         reason: reason.to_owned(),
-        expires_at: now.checked_add(ttl).ok_or_else(ApiError::internal)?,
+        expires_at: approval.value.expires_at,
         status: ValidityStatus::Pending,
         decided_by: None,
         decided_at: None,
@@ -407,10 +435,12 @@ pub(super) async fn request(
         executed_at: None,
         outcome: None,
         refusal: None,
+        approval_id: Some(approval.value.id),
     };
     ctx.audit_write(
         AuditEvent::object(KIND, check.id)
             .after(&check)
+            .approval(approval.value.id)
             .action("credentials.validity_check.request")
             .detail(json!({
                 "attempt": attempt.to_string(),
@@ -489,11 +519,18 @@ pub(super) async fn reject(
     ApiJson(d): ApiJson<ValidityDecision>,
 ) -> Result<Response, ApiError> {
     let cur = decidable(&ctx, &if_match, id).await?;
+    let comment = clip_comment(d.comment)?;
+    if let Some(aid) = cur.value.approval_id {
+        ctx.state
+            .approvals()
+            .decide(&ctx, aid, false, comment.clone())
+            .await?;
+    }
     let mut next = cur.value.clone();
     next.status = ValidityStatus::Rejected;
     next.decided_by = Some(ctx.principal().id.clone());
     next.decided_at = Some(ctx.now());
-    next.decision_comment = clip_comment(d.comment)?;
+    next.decision_comment = comment;
     ctx.audit_write(
         AuditEvent::object(KIND, id)
             .before(&cur.value)
@@ -518,27 +555,48 @@ pub(super) async fn approve(
     let cur = decidable(&ctx, &if_match, id).await?;
     let comment = clip_comment(d.comment)?;
     settings(&ctx)?.require_enabled()?;
-    let me = ctx.principal().id.clone();
-    let now = ctx.now();
+    let Some(aid) = cur.value.approval_id else {
+        // A request filed before checks were platform approvals: decided here.
+        let me = ctx.principal().id.clone();
+        let decided_at = ctx.now();
+        return run_check(&ctx, cur, me, decided_at, comment, None).await;
+    };
+    let approvals = ctx.state.approvals().clone();
+    approvals.decide(&ctx, aid, true, comment).await?;
+    approvals.execute(&ctx, aid).await?;
+    Ok(respond(&ctx, StatusCode::OK, &load(&ctx, id).await?))
+}
+
+/// Claims the pending check `cur`, runs it once and stores the result.
+async fn run_check(
+    ctx: &Ctx,
+    cur: Versioned<ValidityCheck>,
+    approver: String,
+    decided_at: Timestamp,
+    comment: Option<String>,
+    approval: Option<ApprovalId>,
+) -> Result<Response, ApiError> {
+    let id = cur.value.id;
     let mut claimed = cur.value.clone();
     claimed.status = ValidityStatus::Executing;
-    claimed.decided_by = Some(me.clone());
-    claimed.decided_at = Some(now);
+    claimed.decided_by = Some(approver.clone());
+    claimed.decided_at = Some(decided_at);
     claimed.decision_comment = comment;
-    ctx.audit(
-        AuditEvent::object(KIND, id)
-            .before(&cur.value)
-            .after(&claimed)
-            .action("credentials.validity_check.approve")
-            .detail(json!({
-                "attempt": cur.value.attempt_id.to_string(),
-                "requested_by": cur.value.requested_by,
-                "reason": cur.value.reason,
-                "grant": ctx.req.decision.grant().map(|g| g.id.to_string()),
-            })),
-    )
-    .await?;
-    let repo = repo(&ctx)?;
+    let mut event = AuditEvent::object(KIND, id)
+        .before(&cur.value)
+        .after(&claimed)
+        .action("credentials.validity_check.approve")
+        .detail(json!({
+            "attempt": cur.value.attempt_id.to_string(),
+            "requested_by": cur.value.requested_by,
+            "reason": cur.value.reason,
+            "grant": ctx.req.decision.grant().map(|g| g.id.to_string()),
+        }));
+    if let Some(a) = approval {
+        event = event.approval(a);
+    }
+    ctx.audit(event).await?;
+    let repo = repo(ctx)?;
     // Claim: a request runs once, even if two approvals race.
     let claim = match repo.update(&id.to_string(), cur.revision, claimed).await {
         Ok(v) => v,
@@ -553,7 +611,7 @@ pub(super) async fn approve(
         username: claim.value.username.clone(),
         domain: claim.value.domain.clone(),
         requested_by: claim.value.requested_by.clone(),
-        approved_by: me,
+        approved_by: approver,
         reason: claim.value.reason.clone(),
     };
     let result = ctx.port::<dyn ValidityChecker>()?.check(&order).await;
@@ -575,13 +633,97 @@ pub(super) async fn approve(
     }
     let stored = repo.update(&id.to_string(), claim.revision, done).await?;
     match result {
-        Ok(_) => Ok(respond(&ctx, StatusCode::OK, &stored)),
+        Ok(_) => Ok(respond(ctx, StatusCode::OK, &stored)),
         Err(ValidityRefusal::CheckerFailed) => Err(ApiError::unavailable()
             .detail("the validity checker failed; the request is closed as failed")),
         Err(r) => Err(ApiError::new(ErrorCode::PolicyViolation).detail(format!(
             "the validity checker refused ({}); nothing was checked",
             r.as_str()
         ))),
+    }
+}
+
+/// Runs approved `credentials.validity_check` approvals: the check sharing the approval's
+/// identifier, once.
+pub struct ValidityCheckExecutor;
+
+impl ApprovalExecutor for ValidityCheckExecutor {
+    fn prepare<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        object_id: &'a str,
+        change: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<Prepared, ApiError>> {
+        Box::pin(async move {
+            settings(ctx)?.require_enabled()?;
+            let attempt: CredentialAttemptId = object_id
+                .parse()
+                .map_err(|_| ApiError::invalid_field("object_id", "a credential attempt"))?;
+            let stored = ctx
+                .port::<dyn CredentialStore>()?
+                .get(attempt)
+                .await?
+                .ok_or_else(|| ApiError::not_found("credential attempt"))?;
+            if stored.attempt.secret_kind != "plaintext"
+                || !matches!(stored.secret, SecretField::Sealed(_))
+            {
+                return Err(ApiError::new(ErrorCode::PolicyViolation)
+                    .detail("only an attempt with a stored clear-text password can be checked"));
+            }
+            if change.get("attempt_id").and_then(serde_json::Value::as_str)
+                != Some(object_id)
+            {
+                return Err(ApiError::invalid_field("change", "names another attempt"));
+            }
+            Ok(Prepared {
+                object_revision: 0,
+                change: json!({
+                    "attempt_id": object_id,
+                    "username": stored.attempt.username,
+                    "domain": stored.attempt.domain,
+                    "service": stored.attempt.service,
+                }),
+                summary: format!(
+                    "check the attempted password of {} against the identity provider",
+                    crate::error::clip(&stored.attempt.username, 128)
+                ),
+            })
+        })
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        request: &'a ApprovalRequest,
+    ) -> BoxFuture<'a, Result<serde_json::Value, ApiError>> {
+        Box::pin(async move {
+            settings(ctx)?.require_enabled()?;
+            let id = ValidityCheckId::from_uuid(request.id.uuid())
+                .map_err(|_| ApiError::internal())?;
+            let cur = load(ctx, id).await?;
+            if cur.value.status != ValidityStatus::Pending
+                || cur.value.approval_id != Some(request.id)
+            {
+                return Err(ApiError::new(ErrorCode::ApprovalStale)
+                    .detail("the validity check is no longer pending"));
+            }
+            let approver = request
+                .decided_by
+                .clone()
+                .unwrap_or_else(|| ctx.principal().id.clone());
+            let decided_at = request.decided_at.unwrap_or_else(|| ctx.now());
+            run_check(
+                ctx,
+                cur,
+                approver,
+                decided_at,
+                request.decision_comment.clone(),
+                Some(request.id),
+            )
+            .await?;
+            let done = load(ctx, id).await?;
+            Ok(serde_json::to_value(&done.value).unwrap_or_default())
+        })
     }
 }
 

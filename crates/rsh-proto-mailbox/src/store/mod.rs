@@ -83,6 +83,10 @@ pub struct FolderStatus {
     pub unseen: u32,
     /// Keywords used by messages of the folder, in first-seen order.
     pub keywords: Vec<String>,
+    /// Highest modification sequence of the folder (CONDSTORE); 0 when the store does not
+    /// keep modification sequences.
+    #[serde(default)]
+    pub highest_modseq: u64,
 }
 
 /// Metadata of one message.
@@ -99,6 +103,10 @@ pub struct MessageMeta {
     pub size: u64,
     /// Store-wide identifier (for POP3 unique-ids).
     pub guid: String,
+    /// Modification sequence of the last change to the message (CONDSTORE); 0 when the store
+    /// does not keep modification sequences.
+    #[serde(default)]
+    pub modseq: u64,
 }
 
 impl MessageMeta {
@@ -328,6 +336,39 @@ pub trait MailStore: Send + Sync + 'static {
         name: &'a str,
         subscribed: bool,
     ) -> BoxFuture<'a, StoreResult<()>>;
+
+    /// UIDs expunged from `folder` with a modification sequence above `since`, ascending
+    /// (QRESYNC). `None` when the store does not know; the engine then reports every UID of
+    /// the client's known range that no longer exists, as RFC 7162 §3.2.5.1 allows.
+    fn expunged_since<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+        since: u64,
+    ) -> BoxFuture<'a, StoreResult<Option<Vec<u32>>>> {
+        let _ = (principal, folder, since);
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Storage used by the principal and the limit, in octets (QUOTA, RFC 9208). `None`
+    /// when the store has no limit to report.
+    fn storage_quota<'a>(&'a self, principal: &'a str) -> BoxFuture<'a, Option<(u64, u64)>> {
+        let _ = principal;
+        Box::pin(async { None })
+    }
+
+    /// Takes the exclusive maildrop lock of `principal` for `holder` (POP3, RFC 1939 §8).
+    /// Returns `false` when another holder has it. Stores without locking always grant it.
+    fn lock_maildrop<'a>(&'a self, principal: &'a str, holder: u64) -> BoxFuture<'a, bool> {
+        let _ = (principal, holder);
+        Box::pin(async { true })
+    }
+
+    /// Releases a maildrop lock taken by `holder`; a lock held by someone else is left alone.
+    fn unlock_maildrop<'a>(&'a self, principal: &'a str, holder: u64) -> BoxFuture<'a, ()> {
+        let _ = (principal, holder);
+        Box::pin(async {})
+    }
 }
 
 /// Canonical spelling of system flags; keywords are kept as given.

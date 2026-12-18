@@ -1,7 +1,7 @@
 //! The crate's only `unsafe` code: thin wrappers over the `AF_PACKET` and `setsockopt` calls
 //! that neither std, tokio nor nix expose safely (nix has no safe constructor for a
-//! `sockaddr_ll` carrying a hardware address, and no `IP_MTU_DISCOVER`, `PACKET_QDISC_BYPASS`
-//! or `PACKET_ADD_MEMBERSHIP` options).
+//! `sockaddr_ll` carrying a hardware address, and no `IP_MTU_DISCOVER`, `PACKET_QDISC_BYPASS`,
+//! `PACKET_ADD_MEMBERSHIP` or `SO_ATTACH_FILTER` options).
 //!
 //! Audit rules followed by every function: pointers come from live Rust references or slices
 //! with their exact lengths; every return value is checked; descriptors are wrapped in
@@ -26,6 +26,8 @@ const PACKET_MR_MULTICAST: libc::c_ushort = 0;
 const PACKET_QDISC_BYPASS: libc::c_int = 20;
 const IP_MTU_DISCOVER: libc::c_int = 10;
 const IPV6_MTU_DISCOVER: libc::c_int = 23;
+/// `SOL_SOCKET` option attaching a classic BPF program (copied by the kernel during the call).
+const SO_ATTACH_FILTER: libc::c_int = libc::SO_ATTACH_FILTER;
 /// `IP_PMTUDISC_DONT`: DF clear, the kernel fragments.
 pub const PMTUDISC_DONT: libc::c_int = 0;
 /// `IP_PMTUDISC_DO`: DF set, `EMSGSIZE` above the known path MTU.
@@ -255,6 +257,44 @@ struct PacketMreq {
     mr_type: libc::c_ushort,
     mr_alen: libc::c_ushort,
     mr_address: [libc::c_uchar; 8],
+}
+
+/// Attaches (or atomically replaces) the socket's classic BPF filter. The kernel copies the
+/// program during the call; nothing points into `prog` afterwards.
+pub fn attach_filter(fd: &impl AsRawFd, prog: &[crate::bpf::Insn]) -> io::Result<()> {
+    let mut insns: Vec<libc::sock_filter> = prog
+        .iter()
+        .map(|i| libc::sock_filter {
+            code: i.code,
+            jt: i.jt,
+            jf: i.jf,
+            k: i.k,
+        })
+        .collect();
+    let len =
+        u16::try_from(insns.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    if len == 0 {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let fprog = libc::sock_fprog {
+        len,
+        filter: insns.as_mut_ptr(),
+    };
+    // SAFETY: `fprog` points at `insns`, a live vector of exactly `len` instructions; both
+    // outlive the call, and the kernel copies the program before returning.
+    let r = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_ATTACH_FILTER,
+            (&raw const fprog).cast::<libc::c_void>(),
+            libc::socklen_t::try_from(size_of::<libc::sock_fprog>()).unwrap_or(0),
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Adds a link-layer multicast address to the interface filter for this socket (IPv6

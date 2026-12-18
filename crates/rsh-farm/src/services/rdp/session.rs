@@ -10,16 +10,19 @@ use rsh_base::{
     UpgradeError,
 };
 use rsh_core::event::{Event, Payload, RdpDetail};
-use rsh_proto_rdp::{RdpEvent, RdpHandler, RdpSummary, SecurityProtocol};
+use rsh_proto_rdp::{RdpEvent, RdpExtensionEvent, RdpHandler, RdpSummary, SecurityProtocol};
 use rsh_recorder::BodyRole;
-use rsh_tls::{PersonaUpgrader, PrivateKey, ServerIdentity, TlsPersona};
+use rsh_tls::{PrivateKey, ServerIdentity, SessionCache, TlsPersona};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use crate::metrics::Metrics;
 use crate::services::SessionCtx;
 use crate::shared::auth::HoneyAuth;
-use crate::shared::tls::{Captured, HandshakeCapture, tls_payload};
+use crate::shared::text::bounded_json;
+use crate::shared::tls::{
+    Captured, DEFAULT_SESSION_CACHE, HandshakeCapture, TlsChannelBindings, tls_payload,
+};
 use crate::shared::windows::{
     Bridge, Budget, anomaly_event, capped_str, count_request, credential_event, hex_capped, label,
     store_object,
@@ -33,12 +36,16 @@ pub const QUEUE: &str = "rdp-bridge";
 pub const BUDGET: &str = "rdp-session-budget";
 /// Bytes of a Connection Request or CredSSP message copied into its event as hex.
 const EXCERPT: usize = 512;
+/// Longest serialised engine value (capability sets, RDSTLS requests) copied into an event.
+const MAX_VALUE_JSON: usize = 16 * 1024;
 
 /// What the engine and the TLS layer report.
 #[derive(Debug)]
 pub enum Work {
     /// An engine event.
     Rdp(Box<RdpEvent>),
+    /// An engine event of the standard-security, RDSTLS and activation paths.
+    Extension(Box<RdpExtensionEvent>),
     /// An event built elsewhere (the TLS handshake), published in order.
     Ready(Box<Event>),
 }
@@ -55,6 +62,10 @@ pub struct RdpTls {
     pub identity: Arc<ServerIdentity>,
     /// `SubjectPublicKey` bits of each key of each identity entry.
     keys: Vec<EntryKeys>,
+    /// Resumable TLS sessions of the listener.
+    sessions: Arc<SessionCache>,
+    /// `tls-server-end-point` bindings of the certificates, for CredSSP's NTLM.
+    bindings: Arc<TlsChannelBindings>,
 }
 
 /// The names of an identity entry and the public key of each of its keys.
@@ -104,11 +115,19 @@ impl RdpTls {
             }
             keys.push((e.names.clone(), ks));
         }
+        let bindings = Arc::new(TlsChannelBindings::new(&identity).assume_tls());
         Ok(Self {
             persona,
             identity,
             keys,
+            sessions: Arc::new(SessionCache::new(DEFAULT_SESSION_CACHE)),
+            bindings,
         })
+    }
+
+    /// The channel bindings of the certificates (CredSSP always runs inside this TLS).
+    pub fn channel_bindings(&self) -> Arc<TlsChannelBindings> {
+        self.bindings.clone()
     }
 
     /// The public key of the certificate presented for `sni` with `signature_scheme`: the
@@ -166,12 +185,13 @@ impl CaptureUpgrader {
         conn: &ConnInfo,
     ) -> Result<(BoxedIo, TlsSummary), UpgradeError> {
         let ctx = &self.ctx;
-        let capture = HandshakeCapture::new();
-        let upgrader = PersonaUpgrader::new(
+        let capture = HandshakeCapture::reporting(ctx.emitter.clone(), None);
+        let upgrader = rsh_tls::PersonaUpgrader::new(
             self.tls.persona.clone(),
             self.tls.identity.clone(),
             ctx.env.clone(),
         )
+        .with_session_cache(self.tls.sessions.clone())
         .with_observer(capture.clone());
         let recording = ctx.recording_upgrader(Arc::new(upgrader));
         let result = tokio::select! {
@@ -253,6 +273,10 @@ pub struct SessionHandler {
 impl RdpHandler for SessionHandler {
     fn on_event(&self, _conn: &ConnInfo, event: RdpEvent) {
         self.bridge.push(Work::Rdp(Box::new(event)));
+    }
+
+    fn on_extension_event(&self, _conn: &ConnInfo, event: RdpExtensionEvent) {
+        self.bridge.push(Work::Extension(Box::new(event)));
     }
 
     fn tls_upgrader(&self) -> Option<Arc<dyn TlsUpgrader>> {
@@ -381,6 +405,7 @@ impl Telemetry {
         while let Some(w) = rx.recv().await {
             match w {
                 Work::Rdp(e) => self.rdp(*e).await,
+                Work::Extension(e) => self.extension(*e).await,
                 Work::Ready(e) => self.emit(*e).await,
             }
         }
@@ -603,6 +628,125 @@ impl Telemetry {
                 self.emit_rdp(d).await;
             }
         }
+    }
+
+    async fn extension(&mut self, event: RdpExtensionEvent) {
+        count_request(&self.ctx);
+        let stage = |phase: &str, stage: &str| {
+            let mut d = Self::detail(phase);
+            d.extra.insert("stage".into(), json!(stage));
+            d
+        };
+        let d = match event {
+            RdpExtensionEvent::StandardSecuritySelected {
+                client_methods,
+                client_ext_methods,
+                encryption_method,
+                encryption_level,
+                server_random,
+            } => {
+                let mut d = stage("standard_security", "selected");
+                d.extra
+                    .insert("client_methods".into(), json!(client_methods));
+                d.extra
+                    .insert("client_ext_methods".into(), json!(client_ext_methods));
+                d.extra
+                    .insert("encryption_method".into(), json!(encryption_method));
+                d.extra
+                    .insert("encryption_level".into(), json!(encryption_level));
+                d.extra.insert(
+                    "server_random_hex".into(),
+                    json!(hex_capped(&server_random, EXCERPT)),
+                );
+                d
+            }
+            RdpExtensionEvent::SecurityExchange {
+                flags,
+                exchange,
+                client_random,
+            } => {
+                let mut d = stage("standard_security", "security_exchange");
+                d.extra.insert("flags".into(), json!(flags));
+                d.extra
+                    .insert("exchange".into(), bounded_json(&exchange, MAX_VALUE_JSON));
+                d.extra.insert(
+                    "client_random_hex".into(),
+                    json!(hex_capped(&client_random, EXCERPT)),
+                );
+                d
+            }
+            RdpExtensionEvent::MacMismatch { flags, length } => {
+                let mut extra = Map::new();
+                extra.insert("flags".into(), json!(flags));
+                extra.insert("length".into(), json!(length));
+                let e = anomaly_event(
+                    &self.ctx,
+                    SERVICE,
+                    "mac_mismatch",
+                    "a protected client PDU whose MAC did not verify",
+                    None,
+                    extra,
+                );
+                self.emit(e).await;
+                return;
+            }
+            RdpExtensionEvent::RdstlsCapabilities {
+                version,
+                supported_versions,
+            } => {
+                let mut d = stage("rdstls", "capabilities");
+                d.extra.insert("version".into(), json!(version));
+                d.extra
+                    .insert("supported_versions".into(), json!(supported_versions));
+                d
+            }
+            RdpExtensionEvent::RdstlsAuthRequest { request } => {
+                let mut d = stage("rdstls", "auth_request");
+                d.extra
+                    .insert("request".into(), bounded_json(&request, MAX_VALUE_JSON));
+                d
+            }
+            RdpExtensionEvent::RdstlsAuthResponse { result_code } => {
+                let mut d = stage("rdstls", "auth_response");
+                d.extra.insert("result_code".into(), json!(result_code));
+                d
+            }
+            RdpExtensionEvent::DemandActiveSent {
+                share_id,
+                capability_sets,
+            } => {
+                let mut d = stage("activation", "demand_active");
+                d.extra.insert("share_id".into(), json!(share_id));
+                d.extra
+                    .insert("capability_sets".into(), json!(capability_sets));
+                d
+            }
+            RdpExtensionEvent::ConfirmActive { confirm } => {
+                // The client's capability sets: fingerprint material.
+                let mut d = stage("activation", "confirm_active");
+                d.extra
+                    .insert("confirm".into(), bounded_json(&confirm, MAX_VALUE_JSON));
+                d
+            }
+            RdpExtensionEvent::ActivationPdu { pdu } => {
+                let mut d = stage("activation", "client_pdu");
+                d.extra
+                    .insert("pdu".into(), bounded_json(&pdu, MAX_VALUE_JSON));
+                d
+            }
+            RdpExtensionEvent::FastPathPdu { header, length } => {
+                let mut d = stage("activation", "fast_path_pdu");
+                d.extra.insert("header".into(), json!(header));
+                d.extra.insert("length".into(), json!(length));
+                d
+            }
+            RdpExtensionEvent::ActivationComplete { client_pdus } => {
+                let mut d = stage("activation", "complete");
+                d.extra.insert("client_pdus".into(), json!(client_pdus));
+                d
+            }
+        };
+        self.emit_rdp(d).await;
     }
 
     /// The session summary event and recording note.

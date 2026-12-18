@@ -146,6 +146,10 @@ pub struct EngineConfig {
     /// Emit `Updated` actions for firings that do not notify anyone (the console wants them;
     /// a pure notifier may not).
     pub emit_silent_updates: bool,
+    /// Apply exclusive groups across events: an open alert of a group is closed as
+    /// `superseded` when a more severe rule of the group fires for the same activity, and a
+    /// less severe firing is dropped while a more severe alert of the group is open for it.
+    pub exclusive_across_events: bool,
 }
 
 impl Default for EngineConfig {
@@ -171,6 +175,7 @@ impl Default for EngineConfig {
             maintenance: Vec::new(),
             destinations: DestinationSpec::defaults(),
             emit_silent_updates: true,
+            exclusive_across_events: true,
         }
     }
 }

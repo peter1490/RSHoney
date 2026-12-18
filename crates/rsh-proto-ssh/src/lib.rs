@@ -31,15 +31,23 @@ pub mod algorithms;
 pub mod backend;
 mod cipher;
 pub mod events;
+pub mod files;
+pub mod forward;
 pub mod hostkey;
 mod kex;
 mod modp;
 pub mod persona;
+pub mod probe;
 mod rng;
+mod scp;
 mod server;
+mod sftp;
+mod sntrup761;
 #[cfg(test)]
 mod testclient;
+mod transfer;
 mod transport;
+mod umac;
 pub mod userkey;
 pub mod wire;
 
@@ -55,6 +63,14 @@ pub use backend::{
     SessionBackend, SessionIo, SessionKind, SessionRequest, SessionSignal,
 };
 pub use events::{AnomalyKind, AuthAttempt, DataStream, EndReason, SshEvent};
+pub use files::{
+    DirEntry, FileAttributes, FileContext, FileEvent, FileProtocol, FileSink, FsError, FsStats,
+    OpenFlags, ScpMode, SshFileSystem, UploadedFile,
+};
+pub use forward::{
+    DirectTcpipRequest, ForwardDecision, ForwardPolicy, ForwardedConnection, RemoteForwardDecision,
+    RemoteForwardRequest,
+};
 pub use hostkey::{HostKey, HostKeyError, HostKeySet};
 pub use persona::{PersonaIssue, SshPersona};
 
@@ -71,9 +87,33 @@ pub trait SshHandler: Send + Sync + 'static {
     fn backend(&self) -> &dyn SessionBackend;
     /// Receives telemetry. Must not block.
     fn event(&self, conn: &ConnInfo, event: SshEvent);
+
+    /// The decoy's file system for SFTP and SCP served by the engine (when the persona has
+    /// `sftp` / `scp`). Default: none, the backend gets those sessions.
+    fn file_system(&self) -> Option<Arc<dyn SshFileSystem>> {
+        None
+    }
+
+    /// Where uploads over SFTP and SCP go. Default: none (uploads are still summarised in
+    /// [`FileEvent::Upload`]).
+    fn file_sink(&self) -> Option<Arc<dyn FileSink>> {
+        None
+    }
+
+    /// Receives file-transfer telemetry. Must not block. Default: dropped.
+    fn file_event(&self, conn: &ConnInfo, event: FileEvent) {
+        let _ = (conn, event);
+    }
+
+    /// Decides `direct-tcpip` channels and `tcpip-forward` requests, and may hand them to
+    /// streams the caller supplies. Default: none, the persona decides.
+    fn forward_policy(&self) -> Option<Arc<dyn ForwardPolicy>> {
+        None
+    }
 }
 
 type EventSink = Arc<dyn Fn(&ConnInfo, SshEvent) + Send + Sync>;
+type FileEventSink = Arc<dyn Fn(&ConnInfo, FileEvent) + Send + Sync>;
 
 /// A ready-made [`SshHandler`] from parts.
 #[derive(Clone)]
@@ -82,6 +122,10 @@ pub struct SshServices {
     auth: Arc<dyn AuthPolicy>,
     backend: Arc<dyn SessionBackend>,
     sink: Option<EventSink>,
+    file_system: Option<Arc<dyn SshFileSystem>>,
+    file_sink: Option<Arc<dyn FileSink>>,
+    file_events: Option<FileEventSink>,
+    forward_policy: Option<Arc<dyn ForwardPolicy>>,
 }
 
 impl std::fmt::Debug for SshServices {
@@ -104,7 +148,38 @@ impl SshServices {
             auth,
             backend,
             sink: None,
+            file_system: None,
+            file_sink: None,
+            file_events: None,
+            forward_policy: None,
         }
+    }
+
+    /// Serves SFTP and SCP (per persona) against `fs`.
+    pub fn with_file_system(mut self, fs: Arc<dyn SshFileSystem>) -> Self {
+        self.file_system = Some(fs);
+        self
+    }
+
+    /// Sends uploads to `sink`.
+    pub fn with_file_sink(mut self, sink: Arc<dyn FileSink>) -> Self {
+        self.file_sink = Some(sink);
+        self
+    }
+
+    /// Sends file-transfer events to `sink`.
+    pub fn with_file_events(
+        mut self,
+        sink: impl Fn(&ConnInfo, FileEvent) + Send + Sync + 'static,
+    ) -> Self {
+        self.file_events = Some(Arc::new(sink));
+        self
+    }
+
+    /// Lets `policy` decide forwarding.
+    pub fn with_forward_policy(mut self, policy: Arc<dyn ForwardPolicy>) -> Self {
+        self.forward_policy = Some(policy);
+        self
     }
 
     /// Sends events to `sink`.
@@ -134,6 +209,24 @@ impl SshHandler for SshServices {
         if let Some(sink) = &self.sink {
             sink(conn, event);
         }
+    }
+
+    fn file_system(&self) -> Option<Arc<dyn SshFileSystem>> {
+        self.file_system.clone()
+    }
+
+    fn file_sink(&self) -> Option<Arc<dyn FileSink>> {
+        self.file_sink.clone()
+    }
+
+    fn file_event(&self, conn: &ConnInfo, event: FileEvent) {
+        if let Some(sink) = &self.file_events {
+            sink(conn, event);
+        }
+    }
+
+    fn forward_policy(&self) -> Option<Arc<dyn ForwardPolicy>> {
+        self.forward_policy.clone()
     }
 }
 

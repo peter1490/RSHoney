@@ -30,6 +30,9 @@
 //! | `{guid}` | the store's GUID of the message concerned |
 //! | `{arg}` | the argument of the current command (sanitised) |
 //! | `{apop_timestamp}` | the POP3 greeting timestamp |
+//! | `{modseq}` | a modification sequence (HIGHESTMODSEQ of the mailbox concerned) |
+//! | `{set}` | a UID or message set computed by the engine (MODIFIED, VANISHED) |
+//! | `{used}`, `{quota}` | storage used and allowed, in the unit of the QUOTA reply |
 //! | `{rand_hex:N}`, `{rand_HEX:N}` | N random hexadecimal digits, lower or upper case |
 //! | `{rand_alnum:N}`, `{rand_digits:N}` | N random alphanumeric characters or digits |
 //! | `{uuid}`, `{UUID}` | a random version-4 UUID, lower or upper case |
@@ -93,6 +96,10 @@ enum Var {
     Msg,
     Octets,
     Uidl,
+    Modseq,
+    Set,
+    Used,
+    Quota,
     UidHex8(bool),
     UidValidityHex8(bool),
     Guid,
@@ -239,6 +246,10 @@ fn parse_var(name: &str) -> Result<Var, String> {
         "msg" => no_arg(Var::Msg),
         "octets" => no_arg(Var::Octets),
         "uidl" => no_arg(Var::Uidl),
+        "modseq" => no_arg(Var::Modseq),
+        "set" => no_arg(Var::Set),
+        "used" => no_arg(Var::Used),
+        "quota" => no_arg(Var::Quota),
         "uid_hex8" => no_arg(Var::UidHex8(false)),
         "uid_HEX8" => no_arg(Var::UidHex8(true)),
         "uid_validity_hex8" => no_arg(Var::UidValidityHex8(false)),
@@ -317,6 +328,10 @@ pub(crate) struct Values<'a> {
     pub guid: Option<&'a str>,
     pub arg: Option<&'a str>,
     pub apop_timestamp: Option<&'a str>,
+    pub modseq: Option<u64>,
+    pub set: Option<&'a str>,
+    pub used: Option<u64>,
+    pub quota: Option<u64>,
 }
 
 /// Connection-level values plus per-response [`Values`].
@@ -388,6 +403,10 @@ impl RenderContext<'_> {
             Var::Msg => num(out, x.msg),
             Var::Octets => num(out, x.octets),
             Var::Uidl => out.push_str(x.uidl.unwrap_or("")),
+            Var::Modseq => num(out, x.modseq),
+            Var::Set => out.push_str(x.set.unwrap_or("")),
+            Var::Used => num(out, x.used),
+            Var::Quota => num(out, x.quota),
             Var::Guid => out.push_str(x.guid.unwrap_or("")),
             Var::ApopTimestamp => out.push_str(x.apop_timestamp.unwrap_or("")),
             Var::UidHex8(upper) => push_hex8(x.uid, upper, out),

@@ -54,9 +54,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 pub use abi::{
-    Annotations, Call, ConnectionFacts, DeterministicInputs, Disposition, Framing, HandlerResult,
-    Header, HoneytokenRequest, Invocation, Manifest, Reply, RequestView, ResponsePlan, Scope,
-    StateMutation, StateOp, StateSnapshot, StateValue, TlsFacts, VulnMark,
+    Annotations, Call, ConnectionFacts, DeterministicInputs, Disposition, Effects, FlowEvent,
+    Framing, HandlerResult, Header, HoneytokenRequest, Invocation, Manifest, Reply, RequestView,
+    ResponsePlan, Scope, StateMutation, StateOp, StateSnapshot, StateValue, TlsFacts, VulnMark,
 };
 pub use serde_json;
 
@@ -146,10 +146,14 @@ impl Invocation {
     /// The persona fact at a JSON pointer (`/host/name`), deserialised as `T`. `None` when the
     /// persona is not valid JSON, the pointer does not resolve, or the type does not match.
     ///
-    /// Parses the persona on every call; parse once with [`Invocation::persona`] when reading
-    /// many facts.
+    /// While a handler runs under the module's dispatcher (in the sandbox, or through
+    /// [`testing::run`]), the persona is parsed once per call and shared by every
+    /// `persona_at`; called elsewhere it parses on every call.
     pub fn persona_at<T: DeserializeOwned>(&self, pointer: &str) -> Option<T> {
-        fact_at(&self.persona()?, pointer)
+        match persona_cache::get(&self.persona_json) {
+            Some(tree) => fact_at(tree.as_ref().as_ref()?, pointer),
+            None => fact_at(&self.persona()?, pointer),
+        }
     }
 
     /// A session variable.
@@ -188,6 +192,51 @@ impl Invocation {
             counter = counter.wrapping_add(1);
         }
         out
+    }
+}
+
+/// The persona of the call being dispatched, parsed once.
+pub(crate) mod persona_cache {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    type Parsed = Rc<Option<serde_json::Value>>;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+        /// Address and length of the persona text, and its parse.
+        static CACHE: RefCell<Option<(usize, usize, Parsed)>> = const { RefCell::new(None) };
+    }
+
+    /// Runs one handler call with the cache on. The invocation is borrowed for the whole
+    /// call, so its persona text cannot move or change while the cache is keyed on it.
+    pub(crate) fn scoped<R>(f: impl FnOnce() -> R) -> R {
+        let was = ACTIVE.with(|a| a.replace(true));
+        CACHE.with(|c| c.borrow_mut().take());
+        let out = f();
+        CACHE.with(|c| c.borrow_mut().take());
+        ACTIVE.with(|a| a.set(was));
+        out
+    }
+
+    /// The parse of `json`, from the cache while a call is dispatched; `None` otherwise.
+    pub(crate) fn get(json: &str) -> Option<Parsed> {
+        if !ACTIVE.with(Cell::get) {
+            return None;
+        }
+        let key = (json.as_ptr() as usize, json.len());
+        let hit = CACHE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .filter(|(p, l, _)| (*p, *l) == key)
+                .map(|(_, _, v)| Rc::clone(v))
+        });
+        if let Some(v) = hit {
+            return Some(v);
+        }
+        let parsed: Parsed = Rc::new(serde_json::from_str(json).ok());
+        CACHE.with(|c| *c.borrow_mut() = Some((key.0, key.1, Rc::clone(&parsed))));
+        Some(parsed)
     }
 }
 
@@ -326,6 +375,23 @@ impl Reply {
     /// Adds a free-form tag.
     pub fn tag(mut self, tag: impl Into<String>) -> Self {
         self.annotations.tags.push(tag.into());
+        self
+    }
+
+    /// Raises an event on one of the profile's flows, applied after the route's own events
+    /// (result envelope version 2).
+    pub fn flow_event(mut self, flow: impl Into<String>, event: impl Into<String>) -> Self {
+        self.effects.flow_events.push(FlowEvent {
+            flow: flow.into(),
+            event: event.into(),
+        });
+        self
+    }
+
+    /// Answers with the timing of one of the profile's latency classes instead of the
+    /// route's (result envelope version 2).
+    pub fn latency_class(mut self, class: impl Into<String>) -> Self {
+        self.effects.latency_class = Some(class.into());
         self
     }
 }

@@ -35,10 +35,10 @@ use rsh_proto_smb::{SmbHandler, SmbPersona};
 use rsh_vfs::Actor;
 
 use self::descriptor::{MANIFEST_KIND, PERSONA_KIND, SmbDescriptor};
-use self::shares::{Router, ShareWorld, TokenHits};
+use self::shares::{OpenFiles, Router, ShareWorld, TokenHits};
 use self::telemetry::{QUEUE, SessionHandler, Shares, Telemetry, TelemetryDeps, Work};
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
-use crate::shared::overlay::{StateOverlayStore, externalised_warning};
+use crate::shared::overlay::{StateOverlayStore, actor_quota_warning, externalised_warning};
 use crate::shared::windows::{any_account_for, label, load_descriptor, ntlm_factory};
 
 pub use self::telemetry::SERVICE as ENGINE;
@@ -109,7 +109,9 @@ impl SmbInstance {
             .validate()
             .map_err(|e| format!("SMB persona {}: {e}", desc.persona))?;
         let auth = Arc::new(ctx.auth.clone());
-        let ntlm = ntlm_factory(ctx, &desc.ntlm_persona, auth.clone())?;
+        // SMB runs over plain TCP: its channel has no TLS bindings to check (the NTLM
+        // engine reports them as not checked).
+        let ntlm = ntlm_factory(ctx, &desc.ntlm_persona, auth.clone(), None)?;
 
         // Every disk share a session can reach has a filesystem, and every filesystem is a
         // disk share of the persona.
@@ -160,6 +162,9 @@ impl SmbInstance {
                 ))),
             )?;
             if let Some(w) = externalised_warning(&format!("share {}", s.name), &spec.config) {
+                warnings.push(w);
+            }
+            if let Some(w) = actor_quota_warning(&format!("share {}", s.name), &spec.config) {
                 warnings.push(w);
             }
             if s.writable && world.vfs().config().read_only {
@@ -224,7 +229,14 @@ impl SmbInstance {
         let sink = bridge.clone();
         self.router
             .join(&session, Arc::new(move |a| sink.push(Work::Path(a))));
-        let telemetry = Telemetry::new(ctx.clone(), self.deps.clone(), actor.clone(), hits.clone());
+        let open_files = Arc::new(OpenFiles::default());
+        let telemetry = Telemetry::new(
+            ctx.clone(),
+            self.deps.clone(),
+            actor.clone(),
+            hits.clone(),
+            open_files.clone(),
+        );
         let task = tokio::spawn(telemetry.run(rx));
         let handler = Arc::new(SessionHandler {
             ntlm: self.ntlm.clone(),
@@ -232,6 +244,7 @@ impl SmbInstance {
             actor: actor.clone(),
             hits,
             bridge: bridge.clone(),
+            open_files: open_files.clone(),
         });
         let engine = rsh_proto_smb::serve_connection(
             io,
@@ -248,6 +261,15 @@ impl SmbInstance {
         self.router.leave(&session);
         bridge.close();
         let telemetry = task.await.ok();
+        // Opens the engine never reported closed (connection lost, cancelled, a queue full):
+        // their handles are closed before the overlay is saved.
+        for (share, handle) in open_files.drain() {
+            if let Some(world) = self.deps.shares.get(&share)
+                && let Err(e) = world.vfs().close(&actor, &handle).await
+            {
+                tracing::debug!(share = %world.name, error = %e, "share handle close");
+            }
+        }
         for world in self.deps.shares.values() {
             if let Err(e) = crate::shared::overlay::end_session(world.vfs(), &actor).await {
                 tracing::debug!(share = %world.name, error = %e, "share session end");

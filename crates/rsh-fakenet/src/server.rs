@@ -14,7 +14,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::config::{ConfigError, FakeNetConfig, IdleService};
+use crate::config::{ConfigError, FakeNetConfig, GatewayListen, IdleService};
 use crate::dns::DnsResponder;
 use crate::events::{
     AnomalyKind, Answer, EventContext, FakeNetEvent, PayloadSummary, Protocol, Verdict,
@@ -25,12 +25,14 @@ use crate::fetch::{
 use crate::http::{self, HttpExit};
 use crate::io::{Counted, Counters, Prefixed};
 use crate::ntp::NtpResponder;
+use crate::proxy::{self, ProxyCommand};
 use crate::sinks::{
     Artifact, ArtifactKind, ArtifactSink, DiscardArtifacts, FakeNetObserver, NullObserver,
     SessionDirectory, StaticSessions,
 };
 use crate::sniff::{Sniffed, read_and_sniff};
 use crate::tls::{SinkTls, TlsError, capture_client_hello};
+use crate::transparent::{self, OriginalDestination};
 use crate::util::{preview, sha256_hex, unix_millis};
 use crate::{generic, smtp};
 
@@ -83,6 +85,8 @@ pub struct BoundAddrs {
     pub ntp: Vec<SocketAddr>,
     pub tcp: Vec<SocketAddr>,
     pub udp: Vec<SocketAddr>,
+    /// Gateway listeners (PROXY protocol).
+    pub gateway: Vec<SocketAddr>,
 }
 
 /// Result of a graceful shutdown.
@@ -235,6 +239,17 @@ impl Shared {
         client: SocketAddr,
         destination: SocketAddr,
     ) -> EventContext {
+        self.context_via(transport, client, destination, None)
+    }
+
+    /// The context of a connection, relayed by `gateway` when it is `Some`.
+    fn context_via(
+        &self,
+        transport: Transport,
+        client: SocketAddr,
+        destination: SocketAddr,
+        gateway: Option<String>,
+    ) -> EventContext {
         let destination_name = self.dns.names().lock().name_for(destination.ip());
         EventContext {
             time_unix_ms: unix_millis(self.env.as_ref()),
@@ -244,8 +259,9 @@ impl Shared {
             destination,
             destination_name,
             destination_port: destination.port(),
-            session: self.sessions.lookup(client.ip()),
+            session: self.sessions.lookup_via(client.ip(), gateway.as_deref()),
             tls: false,
+            gateway,
         }
     }
 
@@ -387,11 +403,24 @@ impl FakeNet {
             for range in &spec.ports {
                 for port in range.iter() {
                     let addr = SocketAddr::new(spec.address, port);
-                    let l = bind_tcp(addr, "tcp").await?;
+                    let l =
+                        transparent::bind(addr, spec.original_destination).map_err(|source| {
+                            StartError::Bind {
+                                what: "tcp",
+                                addr,
+                                source,
+                            }
+                        })?;
                     bound.tcp.push(l.local_addr().unwrap_or(addr));
-                    tcp.push(l);
+                    tcp.push((l, spec.original_destination));
                 }
             }
+        }
+        let mut gateway = Vec::new();
+        for spec in &listen.gateway {
+            let l = bind_tcp(spec.address, "gateway").await?;
+            bound.gateway.push(l.local_addr().unwrap_or(spec.address));
+            gateway.push((l, Arc::new(spec.clone())));
         }
         let mut udp = Vec::new();
         for spec in &listen.udp {
@@ -417,15 +446,21 @@ impl FakeNet {
                 .tracker
                 .spawn(async move { accept_loop(sh, l, AcceptKind::Dns).await });
         }
+        for (l, spec) in gateway {
+            let sh = Arc::clone(&shared);
+            shared
+                .tracker
+                .spawn(async move { accept_loop(sh, l, AcceptKind::Gateway(spec)).await });
+        }
         for s in ntp {
             let sh = Arc::clone(&shared);
             shared.tracker.spawn(async move { ntp_loop(sh, s).await });
         }
-        for l in tcp {
+        for (l, mode) in tcp {
             let sh = Arc::clone(&shared);
             shared
                 .tracker
-                .spawn(async move { accept_loop(sh, l, AcceptKind::CatchAll).await });
+                .spawn(async move { accept_loop(sh, l, AcceptKind::CatchAll(mode)).await });
         }
         for s in udp {
             let sh = Arc::clone(&shared);
@@ -497,7 +532,26 @@ impl FakeNetHandle {
     /// Serves a TCP connection accepted elsewhere (for example a twin relay that redirected
     /// it), as if it had arrived on `destination`.
     pub async fn serve_tcp(&self, io: BoxedIo, client: SocketAddr, destination: SocketAddr) {
-        serve_catch_all(Arc::clone(&self.shared), io, client, destination).await;
+        serve_catch_all(Arc::clone(&self.shared), io, client, destination, None).await;
+    }
+
+    /// Like [`serve_tcp`](Self::serve_tcp) for a connection relayed by the twin gateway
+    /// named `gateway` (attributed through [`SessionDirectory::lookup_via`]).
+    pub async fn serve_tcp_via(
+        &self,
+        io: BoxedIo,
+        client: SocketAddr,
+        destination: SocketAddr,
+        gateway: &str,
+    ) {
+        serve_catch_all(
+            Arc::clone(&self.shared),
+            io,
+            client,
+            destination,
+            Some(gateway.to_owned()),
+        )
+        .await;
     }
 
     /// Stops accepting, asks open connections to finish, and waits up to the configured grace
@@ -530,10 +584,11 @@ fn local(s: &UdpSocket, fallback: SocketAddr) -> SocketAddr {
     s.local_addr().unwrap_or(fallback)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum AcceptKind {
     Dns,
-    CatchAll,
+    CatchAll(OriginalDestination),
+    Gateway(Arc<GatewayListen>),
 }
 
 async fn accept_loop(shared: Arc<Shared>, listener: TcpListener, kind: AcceptKind) {
@@ -550,16 +605,22 @@ async fn accept_loop(shared: Arc<Shared>, listener: TcpListener, kind: AcceptKin
                 continue;
             }
         };
-        let destination = stream
+        let local = stream
             .local_addr()
             .unwrap_or_else(|_| listener.local_addr().unwrap_or(client));
         let sh = Arc::clone(&shared);
+        let kind = kind.clone();
         shared.tracker.spawn(async move {
             match kind {
-                AcceptKind::Dns => dns_tcp_conn(sh, stream, client, destination).await,
-                AcceptKind::CatchAll => {
+                AcceptKind::Dns => dns_tcp_conn(sh, stream, client, local).await,
+                AcceptKind::CatchAll(mode) => {
+                    let destination = transparent::destination(&stream, mode, local);
                     let _ = stream.set_nodelay(true);
-                    serve_catch_all(sh, Box::new(stream), client, destination).await;
+                    serve_catch_all(sh, Box::new(stream), client, destination, None).await;
+                }
+                AcceptKind::Gateway(spec) => {
+                    let _ = stream.set_nodelay(true);
+                    gateway_conn(sh, stream, client, local, &spec).await;
                 }
             }
         });
@@ -571,8 +632,140 @@ async fn serve_catch_all(
     io: BoxedIo,
     client: SocketAddr,
     destination: SocketAddr,
+    gateway: Option<String>,
 ) {
-    let ctx = shared.context(Transport::Tcp, client, destination);
+    let Ok(permit) = Arc::clone(&shared.slots).try_acquire_owned() else {
+        let ctx = shared.context_via(Transport::Tcp, client, destination, gateway);
+        capacity_refusal(&shared, ctx);
+        return;
+    };
+    serve_permitted(shared, permit, io, client, destination, gateway).await;
+}
+
+/// Reports a connection dropped for lack of a connection slot (within the event budget).
+fn capacity_refusal(shared: &Shared, ctx: EventContext) {
+    let admitted = shared
+        .capacity_budget
+        .lock()
+        .admit(shared.now_secs(), shared.cfg.limits.max_udp_events_per_sec);
+    let Some(suppressed) = admitted else {
+        return;
+    };
+    let port = ctx.destination_port;
+    let st = ConnState {
+        ctx,
+        counters: Counters::default(),
+        deadline: tokio::time::Instant::now(),
+        depth: 0,
+    };
+    shared.anomaly(
+        &st,
+        Protocol::Generic,
+        AnomalyKind::Capacity,
+        "connection limit reached",
+    );
+    let mut v = shared.verdict(
+        &st,
+        Protocol::Generic,
+        format!("connection to port {port} dropped"),
+        Answer::Refused {
+            reason: "connection limit reached".into(),
+        },
+    );
+    v.notes.extend(suppressed_note(suppressed));
+    shared.emit(FakeNetEvent::Verdict(v));
+}
+
+/// A connection relayed by a twin gateway: checks the peer, reads the PROXY header within
+/// its limits (holding a connection slot), then serves the rest of the stream as a
+/// catch-all connection from the header's source to its destination.
+async fn gateway_conn(
+    shared: Arc<Shared>,
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    local: SocketAddr,
+    spec: &GatewayListen,
+) {
+    if !spec.trusts(peer.ip()) {
+        let ctx = shared.context(Transport::Tcp, peer, local);
+        refused_gateway(&shared, ctx, "connection from an untrusted gateway peer");
+        return;
+    }
+    let Ok(permit) = Arc::clone(&shared.slots).try_acquire_owned() else {
+        let ctx = shared.context(Transport::Tcp, peer, local);
+        capacity_refusal(&shared, ctx);
+        return;
+    };
+    let header = tokio::select! {
+        () = shared.cancel.cancelled() => return,
+        r = proxy::read_header(
+            &mut stream,
+            spec.max_header_bytes,
+            Duration::from_millis(spec.header_timeout_ms),
+        ) => r,
+    };
+    let (header, rest) = match header {
+        Ok(h) => h,
+        Err(e) => {
+            let ctx = shared.context(Transport::Tcp, peer, local);
+            refused_gateway(&shared, ctx, &e.to_string());
+            return;
+        }
+    };
+    if header.command == ProxyCommand::Local {
+        // The gateway's own health check: nothing relayed.
+        return;
+    }
+    let gateway = header.unique_id();
+    let (Some(client), Some(destination)) = (header.source, header.destination) else {
+        let ctx = shared.context_via(Transport::Tcp, peer, local, gateway);
+        refused_gateway(&shared, ctx, "PROXY header without addresses");
+        return;
+    };
+    if header.transport != Some(Transport::Tcp) {
+        let ctx = shared.context_via(Transport::Tcp, client, destination, gateway);
+        refused_gateway(&shared, ctx, "only relayed TCP streams are served");
+        return;
+    }
+    let io: BoxedIo = Box::new(Prefixed::new(rest, stream));
+    serve_permitted(shared, permit, io, client, destination, gateway).await;
+}
+
+fn refused_gateway(shared: &Shared, ctx: EventContext, why: &str) {
+    let admitted = shared
+        .capacity_budget
+        .lock()
+        .admit(shared.now_secs(), shared.cfg.limits.max_udp_events_per_sec);
+    if admitted.is_none() {
+        return;
+    }
+    let st = ConnState {
+        ctx,
+        counters: Counters::default(),
+        deadline: tokio::time::Instant::now(),
+        depth: 0,
+    };
+    shared.anomaly(&st, Protocol::Generic, AnomalyKind::Malformed, why);
+    let v = shared.verdict(
+        &st,
+        Protocol::Generic,
+        "gateway connection refused".to_owned(),
+        Answer::Refused {
+            reason: why.to_owned(),
+        },
+    );
+    shared.emit(FakeNetEvent::Verdict(v));
+}
+
+async fn serve_permitted(
+    shared: Arc<Shared>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    io: BoxedIo,
+    client: SocketAddr,
+    destination: SocketAddr,
+    gateway: Option<String>,
+) {
+    let ctx = shared.context_via(Transport::Tcp, client, destination, gateway);
     let counters = Counters::default();
     let limits = &shared.cfg.limits;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(limits.max_connection_ms);
@@ -581,32 +774,6 @@ async fn serve_catch_all(
         counters: counters.clone(),
         deadline,
         depth: 0,
-    };
-    let Ok(_permit) = Arc::clone(&shared.slots).try_acquire_owned() else {
-        let admitted = shared
-            .capacity_budget
-            .lock()
-            .admit(shared.now_secs(), shared.cfg.limits.max_udp_events_per_sec);
-        let Some(suppressed) = admitted else {
-            return;
-        };
-        shared.anomaly(
-            &st,
-            Protocol::Generic,
-            AnomalyKind::Capacity,
-            "connection limit reached",
-        );
-        let mut v = shared.verdict(
-            &st,
-            Protocol::Generic,
-            format!("connection to port {} dropped", destination.port()),
-            Answer::Refused {
-                reason: "connection limit reached".into(),
-            },
-        );
-        v.notes.extend(suppressed_note(suppressed));
-        shared.emit(FakeNetEvent::Verdict(v));
-        return;
     };
     let io: BoxedIo = Box::new(Counted::new(io, counters));
     let cancel = shared.cancel.clone();
@@ -638,6 +805,12 @@ fn dispatch<'a>(shared: &'a Shared, st: &'a mut ConnState, mut io: BoxedIo) -> B
             .tcp
             .behaviour_for(st.ctx.destination_port)
             .clone();
+        if behaviour.dns {
+            return serve_dns_port(shared, st, io).await;
+        }
+        if let Some(profile) = &behaviour.lines {
+            return serve_lines_port(shared, st, io, profile).await;
+        }
         let label = behaviour.label.clone();
         let banner = behaviour.banner.as_ref().map(|b| b.bytes());
         let idle_service =
@@ -794,7 +967,17 @@ fn emit_dns(
     sent: u64,
 ) {
     let ctx = shared.context(transport, client, destination);
-    let mut ctx = ctx;
+    emit_dns_ctx(shared, ctx, query, out, sent);
+}
+
+/// Reports one DNS exchange with an existing context.
+pub(crate) fn emit_dns_ctx(
+    shared: &Shared,
+    mut ctx: EventContext,
+    query: &[u8],
+    out: crate::dns::DnsOutcome,
+    sent: u64,
+) {
     if !out.detail.qname.is_empty() {
         ctx.destination_name = Some(out.detail.qname.clone());
     }
@@ -816,6 +999,125 @@ fn emit_dns(
         notes: out.notes,
     };
     shared.emit(FakeNetEvent::Verdict(verdict));
+}
+
+/// A catch-all port configured with `dns: true`: DNS over TCP, or DNS over TLS when the client
+/// opens with a ClientHello and the sink CA is enabled.
+async fn serve_dns_port(shared: &Shared, st: &mut ConnState, mut io: BoxedIo) {
+    let sniffed = match read_and_sniff(
+        &mut io,
+        shared.cfg.tcp.sniff_max_bytes,
+        Duration::from_millis(shared.cfg.tcp.sniff_timeout_ms),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let initial = sniffed.bytes;
+    if sniffed.kind == Some(Sniffed::Tls) && shared.tls.is_some() && !st.ctx.tls {
+        if let Some(inner) = shared.terminate_tls(st, io, initial).await {
+            dispatch_inner(shared, st, inner).await;
+        }
+        return;
+    }
+    let mut io: BoxedIo = Box::new(Prefixed::new(initial, io));
+    let answered = dns_stream(shared, st, &mut io).await;
+    if answered == 0 {
+        let mut v = shared.verdict(
+            st,
+            Protocol::Dns,
+            format!(
+                "DNS stream to port {} without a query",
+                st.ctx.destination_port
+            ),
+            Answer::Recorded,
+        );
+        v.notes.push("no complete DNS message".into());
+        shared.emit(FakeNetEvent::Verdict(v));
+    }
+    let _ = io.shutdown().await;
+}
+
+/// A catch-all port with a line-protocol profile. A greeting-first profile starts at once; one
+/// that waits for the client sniffs first and terminates TLS when the sink CA is enabled.
+async fn serve_lines_port(
+    shared: &Shared,
+    st: &mut ConnState,
+    mut io: BoxedIo,
+    profile: &crate::lines::LineProfile,
+) {
+    if !profile.greet_after_first_line {
+        return crate::lines::serve(shared, st, io, Vec::new(), profile).await;
+    }
+    let sniffed = match read_and_sniff(
+        &mut io,
+        shared.cfg.tcp.sniff_max_bytes,
+        Duration::from_millis(shared.cfg.tcp.sniff_timeout_ms),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let initial = sniffed.bytes;
+    if sniffed.kind == Some(Sniffed::Tls) && shared.tls.is_some() && !st.ctx.tls {
+        if let Some(inner) = shared.terminate_tls(st, io, initial).await {
+            dispatch_inner(shared, st, inner).await;
+        }
+        return;
+    }
+    crate::lines::serve(shared, st, io, initial, profile).await;
+}
+
+/// Answers length-prefixed DNS messages (RFC 7766) on `io` until the client stops, a limit is
+/// reached, or a message is malformed at the framing level. Returns the messages answered.
+pub(crate) async fn dns_stream(shared: &Shared, st: &ConnState, io: &mut BoxedIo) -> u32 {
+    let idle = Duration::from_millis(shared.cfg.limits.idle_timeout_ms);
+    let mut answered = 0u32;
+    for _ in 0..shared.cfg.limits.dns_tcp_max_queries {
+        let deadline = st.deadline.min(tokio::time::Instant::now() + idle);
+        let mut len = [0u8; 2];
+        let read = tokio::select! {
+            () = shared.cancel.cancelled() => return answered,
+            r = tokio::time::timeout_at(deadline, io.read_exact(&mut len)) => r,
+        };
+        if !matches!(read, Ok(Ok(_))) {
+            return answered;
+        }
+        let n = usize::from(u16::from_be_bytes(len));
+        let mut msg = vec![0u8; n];
+        let deadline = st.deadline.min(tokio::time::Instant::now() + idle);
+        if !matches!(
+            tokio::time::timeout_at(deadline, io.read_exact(&mut msg)).await,
+            Ok(Ok(_))
+        ) {
+            return answered;
+        }
+        let out = shared.dns.respond(&msg, Transport::Tcp);
+        let mut sent = 0u64;
+        let mut ok = true;
+        if let Some(resp) = &out.response {
+            let Ok(rlen) = u16::try_from(resp.len()) else {
+                return answered;
+            };
+            let mut framed = rlen.to_be_bytes().to_vec();
+            framed.extend_from_slice(resp);
+            if io.write_all(&framed).await.is_ok() && io.flush().await.is_ok() {
+                sent = framed.len() as u64;
+            } else {
+                ok = false;
+            }
+        }
+        let mut ctx = st.ctx_now(shared);
+        ctx.transport = Transport::Tcp;
+        emit_dns_ctx(shared, ctx, &msg, out, sent);
+        answered = answered.saturating_add(1);
+        if !ok {
+            return answered;
+        }
+    }
+    answered
 }
 
 async fn dns_tcp_conn(

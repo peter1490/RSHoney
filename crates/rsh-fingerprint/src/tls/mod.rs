@@ -11,8 +11,8 @@ pub use ja4::{Ja4, Ja4Transport, ja4, ja4_fingerprint, version_code};
 #[cfg(feature = "ja4plus")]
 pub use ja4s::{Ja4s, ja4s, ja4s_fingerprint};
 pub use parse::{
-    ClientHello, HandshakeMessage, HelloFlavor, ServerHello, TlsExtension, TlsLimits, ext,
-    handshake_messages, is_grease,
+    ClientHello, HandshakeMessage, HelloFlavor, ServerHello, Sslv2Hello, TlsExtension, TlsLimits,
+    ext, handshake_messages, is_grease,
 };
 
 /// Builders for synthetic hello messages, used by tests and by the JARM prober.

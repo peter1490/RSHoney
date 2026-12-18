@@ -18,7 +18,14 @@ use crate::events::{AnomalyKind, KdcEventKind};
 use crate::handler::KdcHandler;
 use crate::kdc::{self, Ctx};
 use crate::persona::{KdcPersona, Outcome, OverBudget, PersonaError};
-use crate::state::OverBudgetScope;
+use crate::state::{OverBudgetScope, RateSummary};
+
+fn scope_name(scope: OverBudgetScope) -> &'static str {
+    match scope {
+        OverBudgetScope::Source => "source",
+        OverBudgetScope::Global => "global",
+    }
+}
 
 /// What the caller must do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,23 +139,20 @@ impl KdcDatagram {
             .state()
             .admit_datagram(&d.rate, now_ms, peer.ip())
         {
-            let scope_name = match scope {
-                OverBudgetScope::Source => "source",
-                OverBudgetScope::Global => "global",
-            };
             if d.rate.over_budget == OverBudget::Silence {
-                ctx.emit(KdcEventKind::RateLimited {
-                    scope: scope_name,
-                    answered: false,
-                });
+                self.rate_event(&ctx, now_ms, scope, false);
                 return Vec::new();
             }
             let ans = kdc::transport_error(&ctx, Outcome::RateLimited, Some(limit));
-            ctx.emit(KdcEventKind::RateLimited {
-                scope: scope_name,
-                answered: ans.bytes.is_some(),
-            });
+            self.rate_event(&ctx, now_ms, scope, ans.bytes.is_some());
             return Self::actions(peer, ans);
+        }
+        for summary in self
+            .handler
+            .state()
+            .rate_summaries(d.rate.event_window_ms, now_ms)
+        {
+            Self::report_summary(&ctx, summary);
         }
         if bytes.len() > d.max_request_bytes {
             ctx.anomaly(
@@ -164,6 +168,38 @@ impl KdcDatagram {
         };
         kdc::report(&ctx, &mut ans);
         Self::actions(peer, ans)
+    }
+
+    /// Emits the `RateLimited` event of an over-budget datagram, aggregated per the persona's
+    /// window, and the summaries of windows that ended.
+    fn rate_event(&self, ctx: &Ctx<'_>, now_ms: u64, scope: OverBudgetScope, answered: bool) {
+        let window = self.persona.transport.datagram.rate.event_window_ms;
+        let (emit, summaries) = self
+            .handler
+            .state()
+            .rate_limited(window, now_ms, scope, answered);
+        for s in summaries {
+            Self::report_summary(ctx, s);
+        }
+        if emit {
+            ctx.emit(KdcEventKind::RateLimited {
+                scope: scope_name(scope),
+                answered,
+            });
+        }
+    }
+
+    fn report_summary(ctx: &Ctx<'_>, s: RateSummary) {
+        ctx.anomaly(
+            AnomalyKind::RateLimitedSummary,
+            format!(
+                "{} further {} over-budget datagrams ({}) in a {} ms window",
+                s.suppressed,
+                scope_name(s.scope),
+                if s.answered { "answered" } else { "silent" },
+                s.window_ms
+            ),
+        );
     }
 
     fn actions(peer: SocketAddr, ans: kdc::Answer) -> Vec<DatagramAction> {

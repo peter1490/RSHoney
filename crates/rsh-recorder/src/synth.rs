@@ -75,6 +75,28 @@ impl Side {
     }
 }
 
+/// Where a [`TcpSynth`] stopped: sequence numbers, IP identifiers and pending state of the
+/// conversation, to continue it over items recorded later (captures spilled while the session
+/// runs). Opaque.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SynthCursor {
+    next_seq: [u32; 2],
+    ip_id: [u16; 2],
+    fin_sent: [bool; 2],
+    unacked: [u32; 2],
+    started: bool,
+    ended: bool,
+    pending_comment: Option<String>,
+    last_mono: Duration,
+}
+
+impl SynthCursor {
+    /// Whether the conversation has ended (its end item was synthesised).
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+}
+
 /// Lazy TCP packet generator for one transcript.
 #[derive(Debug)]
 pub struct TcpSynth<'a> {
@@ -97,6 +119,8 @@ pub struct TcpSynth<'a> {
     queue: VecDeque<SynthPacket>,
     pending_comment: Option<String>,
     last_mono: Duration,
+    /// The end item was synthesised: nothing follows.
+    ended: bool,
 }
 
 const SYNTH_NOTE: &str = "rsh-recorder: TCP/IP headers synthesised from the recorded byte \
@@ -131,7 +155,59 @@ impl<'a> TcpSynth<'a> {
             queue: VecDeque::new(),
             pending_comment: None,
             last_mono: t.opened.mono,
+            ended: false,
         }
+    }
+
+    /// Continues the conversation of `cursor` from item `start_item` of `t` (the same stream,
+    /// with items recorded since the cursor was taken). The handshake is not repeated.
+    pub fn resume(
+        t: &'a Transcript,
+        cfg: &'a SynthesisConfig,
+        cursor: SynthCursor,
+        start_item: usize,
+    ) -> Self {
+        let mut s = Self::new(
+            t,
+            cfg,
+            TcpSeeds {
+                isn_client: 0,
+                isn_server: 0,
+                ip_id_client: 0,
+                ip_id_server: 0,
+            },
+        );
+        s.next_seq = cursor.next_seq;
+        s.ip_id = cursor.ip_id;
+        s.fin_sent = cursor.fin_sent;
+        s.unacked = cursor.unacked;
+        s.started = cursor.started;
+        s.pending_comment = cursor.pending_comment;
+        s.last_mono = cursor.last_mono.max(t.opened.mono);
+        s.item = start_item.min(t.items.len());
+        s.done = cursor.ended;
+        s
+    }
+
+    /// The cursor after the packets generated so far. Take it once the iterator is exhausted:
+    /// items after the last one available are then synthesised as if recorded afterwards (an
+    /// acknowledgement the next item might have carried is sent on its own).
+    pub fn cursor(&self) -> SynthCursor {
+        SynthCursor {
+            next_seq: self.next_seq,
+            ip_id: self.ip_id,
+            fin_sent: self.fin_sent,
+            unacked: self.unacked,
+            started: self.started,
+            ended: self.ended,
+            pending_comment: self.pending_comment.clone(),
+            last_mono: self.last_mono,
+        }
+    }
+
+    /// Index of the next item to synthesise.
+    pub fn next_item(&self) -> usize {
+        self.item
     }
 
     fn side_of(&self, dir: Direction) -> Side {
@@ -375,6 +451,7 @@ impl<'a> TcpSynth<'a> {
                     let (at, kind) = (at.mono, *kind);
                     let detail = detail.clone();
                     self.item = self.t.items.len();
+                    self.ended = true;
                     self.end(at, kind, detail.as_deref());
                     return !self.queue.is_empty();
                 }

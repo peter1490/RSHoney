@@ -31,6 +31,13 @@ export interface AuthContextValue {
   error: string | null;
   signIn: (request: SignInRequest) => Promise<void>;
   signOut: () => Promise<void>;
+  /**
+   * Signs in again without interaction when the adapter can (silent single sign-on after a
+   * reload or an expired token). Resolves true when signed in afterwards; never throws.
+   */
+  restore: () => Promise<boolean>;
+  /** Whether `restore()` is worth trying now. */
+  canRestore: boolean;
   /** Decision for one permission, from `whoAmI` (modes and active named grants). */
   decide: (permission: Permission) => Decision;
   /** Decision for an operation, from its declared access in the contract. */
@@ -62,7 +69,9 @@ export function AuthProvider({
   const queryClient = useQueryClient();
   const clock = useContext(ClockContext);
   const [state, setState] = useState<State>(() => ({
-    status: adapter.isSignedIn() ? 'loading' : 'signed-out',
+    // A held sign-in, or one the provider may give back silently (after a reload), is checked
+    // before anything is shown.
+    status: adapter.isSignedIn() || adapter.canRestore?.() ? 'loading' : 'signed-out',
     identity: null,
     error: null,
   }));
@@ -73,23 +82,42 @@ export function AuthProvider({
   }, [transport]);
 
   useEffect(() => {
-    if (!adapter.isSignedIn()) return;
+    if (!adapter.isSignedIn() && !adapter.canRestore?.()) return;
     let live = true;
-    fetchIdentity().then(
-      (identity) => {
+    const run = async () => {
+      if (!adapter.isSignedIn() && !(await adapter.restore?.())) {
+        if (live) setState({ status: 'signed-out', identity: null, error: null });
+        return;
+      }
+      try {
+        const identity = await fetchIdentity();
         if (live) setState({ status: 'signed-in', identity, error: null });
-      },
-      (err: unknown) => {
+      } catch (err) {
         if (!live) return;
         if (isApiError(err) && err.isUnauthenticated)
           setState({ status: 'signed-out', identity: null, error: null });
         else setState({ status: 'error', identity: null, error: message(err) });
-      },
-    );
+      }
+    };
+    void run();
     return () => {
       live = false;
     };
   }, [adapter, fetchIdentity]);
+
+  const restore = useCallback(async (): Promise<boolean> => {
+    if (!adapter.restore || !(adapter.isSignedIn() || adapter.canRestore?.())) return false;
+    try {
+      if (!(await adapter.restore())) return false;
+      const identity = await fetchIdentity();
+      queryClient.clear();
+      setState({ status: 'signed-in', identity, error: null });
+      return true;
+    } catch {
+      adapter.expire();
+      return false;
+    }
+  }, [adapter, fetchIdentity, queryClient]);
 
   // A 401 during use: drop the sign-in once; later 401s of the same burst change nothing.
   useEffect(
@@ -131,10 +159,13 @@ export function AuthProvider({
       adapter,
       signIn,
       signOut,
+      restore,
+      // Read with the state it belongs to: it changes only with a sign-in, a sign-out or a 401.
+      canRestore: state.status !== 'signed-in' && (adapter.canRestore?.() ?? false),
       decide: (p) => decidePermission(state.identity, p, clock()),
       decideOperation: (id) => decideOperation(state.identity, id, clock()),
     }),
-    [state, adapter, signIn, signOut, clock],
+    [state, adapter, signIn, signOut, restore, clock],
   );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

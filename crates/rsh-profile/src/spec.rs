@@ -252,6 +252,25 @@ pub enum DistributionSpec {
     QuantilesUs(Vec<u64>),
     /// Weighted buckets.
     Histogram(HistogramSpec),
+    /// Separate distributions for the first byte, the pause before each further chunk of a
+    /// chunked body, and the pause before the end of the body (FORMAT.md §7.6). The answer's
+    /// delay is the first-byte time; the rest is reported in `Annotations::timing`.
+    Split(Box<SplitTimingSpec>),
+}
+
+/// Timing of one answer, split along the response.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitTimingSpec {
+    /// Time from the end of the request to the first byte of the answer.
+    pub first_byte: DistributionSpec,
+    /// Pause before each chunk after the first, for chunked bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_chunk: Option<DistributionSpec>,
+    /// Pause between the first byte and the last part of the answer (the terminating chunk
+    /// of a chunked body, the body of any other framing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_byte: Option<DistributionSpec>,
 }
 
 /// Weighted histogram buckets.
@@ -299,6 +318,35 @@ pub struct LayerSpec {
     /// Route used as the degraded answer for misses in this layer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
+    /// What this layer does to answers from the layers behind it (listed after it) on their
+    /// way out: a reverse proxy rewriting headers, a framework adding its own (FORMAT.md §7.1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wrap: Vec<LayerWrapSpec>,
+}
+
+/// One rewrite a layer applies to the HTTP answers of the layers behind it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerWrapSpec {
+    /// Applies when this holds over the request. Absent: always.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<ConditionSpec>,
+    /// Applies to answers whose status code is in this range. Absent: any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<RangeSpec>,
+    /// Header names removed (ASCII case-insensitive), every occurrence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_headers: Vec<ByteLit>,
+    /// Headers replacing the first header of the same name in place (later ones of that
+    /// name are removed), or appended when the answer has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_headers: Vec<HeaderSpec>,
+    /// Headers inserted before the answer's first header.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prepend_headers: Vec<HeaderSpec>,
+    /// Headers added after the answer's last header.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub append_headers: Vec<HeaderSpec>,
 }
 
 /// Where a credential field is read from.
@@ -347,6 +395,168 @@ pub struct CredentialSpec {
     pub domain: Option<FieldSourceSpec>,
     #[serde(default)]
     pub split_domain: SplitDomainSpec,
+    /// A challenge–response scheme read from an authorization header, instead of fields
+    /// (FORMAT.md §7.5). `username`, `password` and `domain` are then not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<AuthSchemeSpec>,
+}
+
+/// A challenge–response HTTP authentication scheme.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum AuthSchemeSpec {
+    /// A multi-leg token exchange (NTLM, Negotiate) run by the caller's
+    /// `rsh_base::TokenExchangeFactory`, one exchange per connection.
+    TokenExchange(TokenExchangeSpec),
+    /// HTTP Digest (RFC 7616 and RFC 2617), verified against the auth policy's known
+    /// password of the account.
+    Digest(DigestAuthSpec),
+    /// A verdict reached outside the runtime (an engine running the NTLM or Negotiate
+    /// exchange itself), handed to the runtime with the request
+    /// ([`crate::RequestExtras::with_verdict`], FORMAT.md §7.5). The extractor reads nothing
+    /// from the request; without a verdict for its mechanism it extracts nothing.
+    External(ExternalAuthSpec),
+}
+
+/// An extractor fed by an external verdict.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalAuthSpec {
+    /// Mechanism of the verdicts it takes, compared without case. Absent: the extractor's
+    /// `mechanism`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanism: Option<String>,
+}
+
+/// Mechanism of a token exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenMechanismSpec {
+    /// Raw NTLMSSP messages (`NTLM` scheme).
+    Ntlm,
+    /// SPNEGO (`Negotiate` scheme).
+    Spnego,
+}
+
+/// A token exchange carried in an authorization header: `<scheme> <base64 token>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenExchangeSpec {
+    pub mechanism: TokenMechanismSpec,
+    /// Scheme token, compared without case (`NTLM`, `Negotiate`).
+    pub scheme: String,
+    /// Request header carrying the token (first occurrence).
+    #[serde(default = "default_authorization")]
+    pub header: String,
+    /// Service name given to the token exchange and the auth policy.
+    #[serde(default = "default_http")]
+    pub service: String,
+}
+
+/// HTTP Digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DigestAuthSpec {
+    /// Realm the server announces; a response naming another realm is rejected. Persona
+    /// facts and literals only.
+    pub realm: TemplateSource,
+    /// Scheme token, compared without case.
+    #[serde(default = "default_digest")]
+    pub scheme: String,
+    /// Request header carrying the response (first occurrence).
+    #[serde(default = "default_authorization")]
+    pub header: String,
+    /// Algorithms accepted in responses (`algorithm=` absent means MD5).
+    pub algorithms: Vec<DigestAuthAlgorithmSpec>,
+    /// Shape of the nonces this server issues as `${auth.challenge}`.
+    pub nonce: DigestNonceSpec,
+    /// Service name given to the auth policy.
+    #[serde(default = "default_http")]
+    pub service: String,
+    /// Quality-of-protection forms accepted in responses. Absent: `none` (RFC 2069, no
+    /// `qop`) and `auth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qop: Option<Vec<DigestQopSpec>>,
+    /// Track the nonce count (`nc`) of each nonce, so that a replayed response is told
+    /// apart (`auth: { state: failed, failure: replayed }`). Absent: not tracked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce_count: Option<NonceCountSpec>,
+}
+
+/// A Digest quality of protection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DigestQopSpec {
+    /// No `qop` parameter (RFC 2069 responses).
+    #[serde(rename = "none")]
+    None,
+    /// `qop=auth`.
+    #[serde(rename = "auth")]
+    Auth,
+    /// `qop=auth-int`: the request body is part of the digest. Verified when the engine
+    /// passed the whole body; otherwise the response is `failed` (`unsupported`).
+    #[serde(rename = "auth-int")]
+    AuthInt,
+}
+
+/// Nonce-count tracking of a Digest extractor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NonceCountSpec {
+    /// Nonces tracked at once, 1 to 100 000; the nonce first tracked is forgotten first.
+    pub max_nonces: usize,
+    /// What a fresh `nc` must be.
+    #[serde(default)]
+    pub mode: NonceCountModeSpec,
+}
+
+/// Rule a nonce count follows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NonceCountModeSpec {
+    /// Greater than every count verified before for the nonce.
+    #[default]
+    Increasing,
+    /// Exactly one more than the last count verified for the nonce (the first is 1).
+    Sequential,
+}
+
+/// A Digest algorithm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DigestAuthAlgorithmSpec {
+    /// `MD5` (also when `algorithm=` is absent).
+    Md5,
+    /// `MD5-sess`.
+    Md5Sess,
+    /// `SHA-256`.
+    #[serde(rename = "sha-256")]
+    Sha256,
+    /// `SHA-256-sess`.
+    #[serde(rename = "sha-256-sess")]
+    Sha256Sess,
+}
+
+/// Issued nonces: a timestamp and a keyed hash, so that no state is kept per nonce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DigestNonceSpec {
+    /// Raw nonce length in bytes before encoding (8 of them are the issue time); 16 to 64.
+    pub bytes: usize,
+    pub encoding: DigestEncodingSpec,
+    /// A nonce older than this is refused.
+    pub lifetime_secs: u64,
+}
+
+fn default_authorization() -> String {
+    "authorization".to_owned()
+}
+
+fn default_http() -> String {
+    "http".to_owned()
+}
+
+fn default_digest() -> String {
+    "Digest".to_owned()
 }
 
 /// A honeytoken placeholder, resolved at render time through
@@ -386,6 +596,18 @@ pub struct LimitsSpec {
     pub max_headers: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_eval_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_state_retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_auth_exchanges: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_auth_token_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_handler_effects: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_handler_state_keys: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_handler_state_bytes: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -573,6 +795,69 @@ pub enum RandomSpec {
     Base64(Base64Spec),
     /// Integer uniformly in `[min, max]`.
     Integer(IntegerSpec),
+    /// One of fixed values, uniformly or by weight.
+    OneOf(OneOfSpec),
+    /// Characters drawn uniformly from `alphabet`, their number drawn uniformly in
+    /// `[min_length, max_length]`.
+    CharsRange(CharsRangeSpec),
+    /// Random bytes, their number drawn uniformly in `[min_length, max_length]`, written in
+    /// `encoding`.
+    Bytes(RandomBytesSpec),
+}
+
+/// A choice among fixed values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OneOfSpec {
+    /// The values, 1 to 4096 of them, each at most 4096 bytes.
+    pub values: Vec<ByteLit>,
+    /// One weight per value (relative frequencies). Empty: uniform.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weights: Vec<u32>,
+}
+
+/// Random characters of a varying length.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CharsRangeSpec {
+    /// Shortest value (0 allowed).
+    pub min_length: usize,
+    /// Longest value, at most 4096.
+    pub max_length: usize,
+    pub alphabet: AlphabetSpec,
+}
+
+/// Random bytes of a varying length.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RandomBytesSpec {
+    /// Fewest raw bytes (0 allowed).
+    pub min_length: usize,
+    /// Most raw bytes, at most 4096 (before encoding).
+    pub max_length: usize,
+    #[serde(default)]
+    pub encoding: BytesEncodingSpec,
+}
+
+/// How random bytes are written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BytesEncodingSpec {
+    /// The bytes themselves (binary).
+    #[default]
+    Raw,
+    /// Lower-case hexadecimal.
+    Hex,
+    /// Upper-case hexadecimal.
+    HexUpper,
+    /// Standard base64 with padding.
+    Base64,
+    /// Standard base64 without padding.
+    Base64NoPad,
+    /// URL-safe base64 with padding.
+    Base64Url,
+    /// URL-safe base64 without padding.
+    Base64UrlNoPad,
 }
 
 /// Random characters.
@@ -902,6 +1187,13 @@ pub enum AuthStateSpec {
     Accepted,
     /// A credential was extracted and rejected.
     Rejected,
+    /// A token exchange (NTLM, Negotiate) is under way: the client sent a leg that calls
+    /// for another, carried by `${auth.challenge}`. Digest extractors never produce this
+    /// state: a request without a Digest response is `none` (its nonce is still in
+    /// `${auth.challenge}`).
+    Challenged,
+    /// The client's token or Digest response was malformed, out of sequence or stale.
+    Failed,
 }
 
 /// Auth condition.
@@ -912,6 +1204,27 @@ pub struct AuthCondSpec {
     /// Restrict to one extraction point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extractor: Option<String>,
+    /// With `state: failed`: only failures of this kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<AuthFailureSpec>,
+}
+
+/// Why a token or Digest response failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthFailureSpec {
+    /// Unparsable, oversized or incomplete (a token that does not decode, a Digest response
+    /// missing a field, an exchange that refused the token).
+    Malformed,
+    /// A form the profile does not accept (algorithm, `qop`, `userhash`, `auth-int` without
+    /// the body, no token-exchange factory).
+    Unsupported,
+    /// For another realm or request-target, or a nonce this server did not issue.
+    Mismatch,
+    /// A nonce this server issued, older than its lifetime.
+    Stale,
+    /// A nonce count already used (`nonce_count` tracking).
+    Replayed,
 }
 
 /// A condition over the request, the connection and the flow state.
@@ -948,6 +1261,33 @@ pub enum ConditionSpec {
     FlowState(FlowStateCondSpec),
     FlowVar(FlowVarCondSpec),
     Auth(AuthCondSpec),
+    /// Number of requests so far in a scope, this one included (1 for the first).
+    RequestCount(RequestCountSpec),
+}
+
+/// Scope of a request count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountScopeSpec {
+    /// One session (`ConnInfo::session_id`: one connection for HTTP/1).
+    #[default]
+    Session,
+    /// One actor, across sessions.
+    Actor,
+    /// Every request to the decoy.
+    Decoy,
+}
+
+/// Request-count condition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestCountSpec {
+    #[serde(default)]
+    pub scope: CountScopeSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -959,6 +1299,50 @@ pub enum ConditionSpec {
 #[serde(deny_unknown_fields)]
 pub struct RouteFileSpec {
     pub routes: Vec<RouteSpec>,
+}
+
+/// `interim/*.yaml`: interim (1xx) responses that precede the answers of routes
+/// (FORMAT.md §7.8).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterimFileSpec {
+    pub interim: Vec<InterimSpec>,
+}
+
+/// When an interim response is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterimPhaseSpec {
+    /// Before the final answer, once the request is complete (`103 Early Hints`,
+    /// `102 Processing`).
+    #[default]
+    Answer,
+    /// As soon as the head is complete, before the body is read (`100 Continue`): given by
+    /// `Runtime::check_head`; otherwise sent before the final answer like `answer`.
+    Body,
+}
+
+/// One interim response of a route.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterimSpec {
+    /// The route (profile or vuln-pack) whose answers it precedes.
+    pub route: String,
+    /// Sent when this holds (evaluated like the route's `when`). Absent: always.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<ConditionSpec>,
+    #[serde(default)]
+    pub before: InterimPhaseSpec,
+    /// Raw status line without line ending; its code is 100 to 199, not 101.
+    pub status: TemplateSource,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<HeaderSpec>,
+    #[serde(default)]
+    pub line_ending: LineEndingSpec,
+    /// Latency class of its due time, counted from the end of the request (of the head for
+    /// `before: body`). Absent: due at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency: Option<String>,
 }
 
 /// Matching tier and its key.
@@ -1280,6 +1664,47 @@ pub struct BodySpec {
     /// Seeded content of the route's vuln pack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seeded: Option<String>,
+    /// Content coding applied to the rendered body (FORMAT.md §4.3). Every parameter of the
+    /// encoder comes from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode: Option<ContentCodingSpec>,
+}
+
+/// A content coding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ContentCodingSpec {
+    /// RFC 1952 member: a 10-byte header from the fields below, DEFLATE data, CRC-32, size.
+    Gzip(GzipSpec),
+    /// RFC 1950 zlib stream (`Content-Encoding: deflate`), or raw RFC 1951 data.
+    Deflate(DeflateSpec),
+}
+
+/// Gzip encoder parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GzipSpec {
+    /// Compression level, 0 to 9 (10 is the encoder's maximum effort).
+    pub level: u8,
+    /// MTIME header field, Unix seconds (0: none).
+    pub mtime: u32,
+    /// XFL header field.
+    pub xfl: u8,
+    /// OS header field.
+    pub os: u8,
+    /// FNAME header field (sets FLG.FNAME).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<ByteLit>,
+}
+
+/// Deflate encoder parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeflateSpec {
+    /// Compression level, 0 to 10.
+    pub level: u8,
+    /// Wrap in a zlib header and Adler-32 trailer.
+    pub zlib: bool,
 }
 
 /// Message framing.

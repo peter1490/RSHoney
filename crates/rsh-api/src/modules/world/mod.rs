@@ -10,6 +10,7 @@
 //! world ([`ensure_deployable`], called by the fleet module).
 
 pub mod check;
+pub mod engine;
 pub mod model;
 pub mod ports;
 

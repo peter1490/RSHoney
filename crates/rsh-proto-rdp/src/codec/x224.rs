@@ -77,6 +77,9 @@ pub struct ConnectionRequest {
     pub cookie: Option<String>,
     /// A routing token line (without CR LF) that is not an `mstshash` cookie.
     pub routing_token: Option<Vec<u8>>,
+    /// The routing token, interpreted.
+    #[serde(default)]
+    pub routing: Option<RoutingToken>,
     /// The negotiation request, if present.
     pub negotiation: Option<NegotiationRequest>,
     /// Correlation information, if present.
@@ -85,6 +88,88 @@ pub struct ConnectionRequest {
     pub trailing: Vec<u8>,
     /// Non-fatal oddities noticed while parsing (fingerprint material).
     pub oddities: Vec<String>,
+}
+
+/// `Cookie: msts=` prefix of a load-balancing routing token.
+const MSTS_PREFIX: &[u8] = b"Cookie: msts=";
+/// `tsv://` prefix of a Connection Broker load-balance string.
+const TSV_PREFIX: &[u8] = b"tsv://";
+/// The plug-in named by Connection Broker load-balance strings before the collection.
+const TSV_PLUGIN_PREFIX: &str = "MS Terminal Services Plugin.1.";
+
+/// An interpreted routing token (the line before `RDP_NEG_REQ` that is not an `mstshash`
+/// cookie).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RoutingToken {
+    /// `Cookie: msts=<address>.<port>.<reserved>`: the target server chosen by a session
+    /// directory or load balancer. The address is the decimal value of the IPv4 address
+    /// read as a little-endian integer, the port the decimal value of the byte-swapped port.
+    Msts {
+        /// The target address, decoded.
+        address: Option<std::net::Ipv4Addr>,
+        /// The target port, decoded.
+        port: Option<u16>,
+        /// The three fields as sent.
+        encoded_address: String,
+        encoded_port: String,
+        reserved: String,
+    },
+    /// `tsv://...`: a Connection Broker load-balance string naming a collection or a
+    /// virtual desktop pool.
+    Tsv {
+        /// The URL as sent.
+        url: String,
+        /// The collection or pool, when the string uses the Terminal Services plug-in form.
+        collection: Option<String>,
+    },
+    /// Another `Cookie: name=value` line.
+    Cookie { name: String, value: String },
+    /// Anything else (raw bytes are in `routing_token`).
+    Opaque,
+}
+
+impl RoutingToken {
+    /// Interprets a routing token line.
+    pub fn interpret(line: &[u8]) -> Self {
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        if let Some(rest) = line.strip_prefix(MSTS_PREFIX) {
+            let rest = text(rest);
+            let mut parts = rest.splitn(3, '.');
+            let encoded_address = parts.next().unwrap_or_default().to_owned();
+            let encoded_port = parts.next().unwrap_or_default().to_owned();
+            let reserved = parts.next().unwrap_or_default().to_owned();
+            let address = encoded_address
+                .parse::<u32>()
+                .ok()
+                .map(|v| std::net::Ipv4Addr::from(v.to_le_bytes()));
+            let port = encoded_port.parse::<u16>().ok().map(u16::swap_bytes);
+            return Self::Msts {
+                address,
+                port,
+                encoded_address,
+                encoded_port,
+                reserved,
+            };
+        }
+        if line.starts_with(TSV_PREFIX) {
+            let url = text(line);
+            let collection = url
+                .get(TSV_PREFIX.len()..)
+                .and_then(|r| r.strip_prefix(TSV_PLUGIN_PREFIX))
+                .map(str::to_owned);
+            return Self::Tsv { url, collection };
+        }
+        if let Some(rest) = line.strip_prefix(b"Cookie: ".as_slice())
+            && let Some(eq) = rest.iter().position(|b| *b == b'=')
+        {
+            return Self::Cookie {
+                name: text(rest.get(..eq).unwrap_or_default()),
+                value: text(rest.get(eq.saturating_add(1)..).unwrap_or_default()),
+            };
+        }
+        Self::Opaque
+    }
 }
 
 /// Which part of the Connection Request was malformed.
@@ -191,6 +276,7 @@ pub fn parse_connection_request(tpdu: &[u8]) -> Result<ConnectionRequest, Connec
     if !trailing.is_empty() {
         oddities.push(format!("{} trailing bytes", trailing.len()));
     }
+    let routing = routing_token.as_deref().map(RoutingToken::interpret);
     Ok(ConnectionRequest {
         length_indicator: li,
         credit: code & 0x0F,
@@ -199,6 +285,7 @@ pub fn parse_connection_request(tpdu: &[u8]) -> Result<ConnectionRequest, Connec
         class_option,
         cookie,
         routing_token,
+        routing,
         negotiation,
         correlation,
         trailing,

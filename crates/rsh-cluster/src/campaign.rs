@@ -7,6 +7,14 @@
 //! `resume_horizon_secs` resumes it (`campaign_resumed`); beyond that a new campaign starts.
 //! `tick` ends campaigns that have been quiet longer than the gap.
 //!
+//! An activity may join more than one campaign: besides its best match, it joins every other
+//! candidate (up to `max_campaigns_per_activity`) with which it has at least
+//! `extra_join_min_evidence` kinds of same-hands evidence; it adds no theme to those. Two
+//! campaigns that turn out to be one operation — a shared theme, activity periods within the
+//! quiet gap of each other, and `merge_min_evidence` kinds of shared evidence (artifact,
+//! actor, identifying tool) — merge: the one that started first keeps its identifier, the
+//! other is recorded in `merged_from` and its identifier resolves to the survivor.
+//!
 //! Participants are stored by source and mapped to actors when read, so actor merges and
 //! splits are reflected without rewriting campaigns.
 
@@ -119,6 +127,9 @@ pub struct CampaignRecord {
     pub announced: BTreeSet<ActorId>,
     /// Activities.
     pub activities: u64,
+    /// Campaigns merged into this one (at most 64 kept).
+    #[serde(default)]
+    pub merged_from: BTreeSet<CampaignId>,
 }
 
 /// The activity of one observation, ready for campaign matching.
@@ -137,6 +148,18 @@ pub(crate) struct Campaigns {
     #[serde(with = "map_vec")]
     pub by_theme: BTreeMap<Theme, BTreeSet<CampaignId>>,
     pub next: u64,
+    /// Identifiers of merged campaigns, to the campaign that absorbed them.
+    #[serde(default)]
+    pub merged: BTreeMap<CampaignId, CampaignId>,
+}
+
+/// Most campaigns recorded in [`CampaignRecord::merged_from`].
+const MAX_MERGED_FROM: usize = 64;
+
+fn periods_close(a: &CampaignRecord, b: &CampaignRecord, gap_ms: u64) -> bool {
+    let start = a.started.max(b.started);
+    let end = a.last_seen.min(b.last_seen);
+    start.since(end) <= gap_ms
 }
 
 fn themes_of(input: &ActivityInput<'_>) -> BTreeSet<Theme> {
@@ -167,7 +190,8 @@ impl Campaigns {
         rec.participants.keys().filter_map(actor_of).collect()
     }
 
-    /// Matches an activity to a campaign (or starts one) and returns the changes.
+    /// Matches an activity to its campaigns (or starts one) and returns the changes and the
+    /// campaigns it joined, best match first.
     pub fn process(
         &mut self,
         input: &ActivityInput<'_>,
@@ -175,10 +199,10 @@ impl Campaigns {
         actor_of: &dyn Fn(&SourceId) -> Option<ActorId>,
         identifying_tool: &dyn Fn(&str) -> bool,
         prefix: &str,
-    ) -> Vec<Change> {
+    ) -> (Vec<Change>, Vec<CampaignId>) {
         let themes = themes_of(input);
         if themes.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let horizon = rule.resume_horizon_secs.saturating_mul(1000);
         let quiet = rule.quiet_gap_secs.saturating_mul(1000);
@@ -195,7 +219,10 @@ impl Campaigns {
             .map(|t| t.trim().to_ascii_lowercase())
             .filter(|t| !t.is_empty())
             .collect();
-        let mut best: Option<(u64, CampaignId)> = None;
+        let max_join = usize::try_from(rule.max_campaigns_per_activity.max(1)).unwrap_or(1);
+        let extra_min = rule.extra_join_min_evidence.max(1);
+        // (gap, id, evidence) of every candidate within the horizon with same hands.
+        let mut scored: Vec<(u64, CampaignId, u32)> = Vec::new();
         for id in candidates {
             let Some(rec) = self.records.get(id) else {
                 continue;
@@ -204,90 +231,137 @@ impl Campaigns {
             if gap > horizon {
                 continue;
             }
-            let same_hands = rec.participants.contains_key(input.source)
-                || input.artifacts.iter().any(|a| rec.artifacts.contains(a))
-                || tools
-                    .iter()
-                    .any(|t| rec.tools.contains(t) && identifying_tool(t))
-                || input
+            let mut evidence = u32::from(rec.participants.contains_key(input.source))
+                + u32::from(input.artifacts.iter().any(|a| rec.artifacts.contains(a)))
+                + u32::from(
+                    tools
+                        .iter()
+                        .any(|t| rec.tools.contains(t) && identifying_tool(t)),
+                );
+            // The actor check walks the participants: only when it can still matter.
+            if (evidence == 0 || (max_join > 1 && evidence < extra_min))
+                && input
                     .actor
                     .as_ref()
-                    .is_some_and(|a| Self::actors_of(rec, actor_of).contains(a));
-            if !same_hands {
+                    .is_some_and(|a| Self::actors_of(rec, actor_of).contains(a))
+            {
+                evidence = evidence.saturating_add(1);
+            }
+            if evidence == 0 {
                 continue;
             }
-            if best
-                .as_ref()
-                .is_none_or(|(g, b)| gap < *g || (gap == *g && id < b))
-            {
-                best = Some((gap, id.clone()));
+            scored.push((gap, id.clone(), evidence));
+        }
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut joined: Vec<(CampaignId, u64)> = Vec::new();
+        if let Some((gap, id, _)) = scored.first() {
+            joined.push((id.clone(), *gap));
+            for (gap, id, ev) in scored.iter().skip(1) {
+                if joined.len() >= max_join {
+                    break;
+                }
+                if *ev >= extra_min {
+                    joined.push((id.clone(), *gap));
+                }
             }
         }
         let mut changes = Vec::new();
-        let id = match best {
-            Some((gap, id)) => {
-                if gap > quiet
-                    && let Some(rec) = self.records.get_mut(&id)
-                {
-                    rec.resumptions.push(Resumption {
-                        quiet_from: rec.last_seen,
-                        resumed_at: input.at,
-                        quiet_secs: gap / 1000,
-                    });
-                    if rec.resumptions.len() > 64 {
-                        rec.resumptions.remove(0);
-                    }
-                    rec.ended = None;
-                    let mut actors = Self::actors_of(rec, actor_of);
-                    actors.extend(input.actor.clone());
-                    changes.push(Change::CampaignResumed {
-                        campaign: id.clone(),
-                        quiet_secs: gap / 1000,
-                        actors: actors.into_iter().collect(),
-                        resumed_at: input.at,
-                    });
-                }
-                id
-            }
-            None => {
-                self.next = self.next.saturating_add(1);
-                let Ok(id) = CampaignId::new(format!("{prefix}{:06}", self.next)) else {
-                    return changes;
-                };
-                self.records.insert(
-                    id.clone(),
-                    CampaignRecord {
-                        id: id.clone(),
-                        started: input.at,
-                        last_seen: input.at,
-                        ended: None,
-                        themes: BTreeSet::new(),
-                        products: BTreeSet::new(),
-                        vulns: BTreeSet::new(),
-                        decoy_groups: BTreeSet::new(),
-                        techniques: BTreeSet::new(),
-                        tools: BTreeSet::new(),
-                        artifacts: BTreeSet::new(),
-                        participants: BTreeMap::new(),
-                        participants_dropped: 0,
-                        originator: Some(input.source.clone()),
-                        resumptions: Vec::new(),
-                        announced: BTreeSet::new(),
-                        activities: 0,
-                    },
-                );
-                changes.push(Change::CampaignStarted {
-                    campaign: id.clone(),
-                    themes: themes.iter().cloned().collect(),
-                    actors: input.actor.iter().cloned().collect(),
+        let mut started_new = None;
+        if joined.is_empty() {
+            self.next = self.next.saturating_add(1);
+            let Ok(id) = CampaignId::new(format!("{prefix}{:06}", self.next)) else {
+                return (changes, Vec::new());
+            };
+            self.records.insert(
+                id.clone(),
+                CampaignRecord {
+                    id: id.clone(),
                     started: input.at,
+                    last_seen: input.at,
+                    ended: None,
+                    themes: BTreeSet::new(),
+                    products: BTreeSet::new(),
+                    vulns: BTreeSet::new(),
+                    decoy_groups: BTreeSet::new(),
+                    techniques: BTreeSet::new(),
+                    tools: BTreeSet::new(),
+                    artifacts: BTreeSet::new(),
+                    participants: BTreeMap::new(),
+                    participants_dropped: 0,
+                    originator: Some(input.source.clone()),
+                    resumptions: Vec::new(),
+                    announced: BTreeSet::new(),
+                    activities: 0,
+                    merged_from: BTreeSet::new(),
+                },
+            );
+            changes.push(Change::CampaignStarted {
+                campaign: id.clone(),
+                themes: themes.iter().cloned().collect(),
+                actors: input.actor.iter().cloned().collect(),
+                started: input.at,
+            });
+            started_new = Some(id.clone());
+            joined.push((id, 0));
+        }
+        let ids: Vec<CampaignId> = joined.iter().map(|(id, _)| id.clone()).collect();
+        for (i, (id, gap)) in joined.into_iter().enumerate() {
+            if gap > quiet
+                && let Some(rec) = self.records.get_mut(&id)
+            {
+                rec.resumptions.push(Resumption {
+                    quiet_from: rec.last_seen,
+                    resumed_at: input.at,
+                    quiet_secs: gap / 1000,
                 });
-                id
+                if rec.resumptions.len() > 64 {
+                    rec.resumptions.remove(0);
+                }
+                rec.ended = None;
+                let mut actors = Self::actors_of(rec, actor_of);
+                actors.extend(input.actor.clone());
+                changes.push(Change::CampaignResumed {
+                    campaign: id.clone(),
+                    quiet_secs: gap / 1000,
+                    actors: actors.into_iter().collect(),
+                    resumed_at: input.at,
+                });
             }
-        };
+            let is_new = started_new.as_ref() == Some(&id);
+            // Only the best match takes the activity's themes; the others keep theirs.
+            self.record_activity(
+                &id,
+                input,
+                &themes,
+                &tools,
+                i == 0,
+                is_new,
+                rule,
+                actor_of,
+                &mut changes,
+            );
+        }
+        self.evict(rule);
+        (changes, ids)
+    }
+
+    /// Records the activity of `input` in campaign `id`.
+    #[allow(clippy::too_many_arguments)]
+    fn record_activity(
+        &mut self,
+        id: &CampaignId,
+        input: &ActivityInput<'_>,
+        themes: &BTreeSet<Theme>,
+        tools: &BTreeSet<String>,
+        add_themes: bool,
+        is_new: bool,
+        rule: &CampaignRule,
+        actor_of: &dyn Fn(&SourceId) -> Option<ActorId>,
+        changes: &mut Vec<Change>,
+    ) {
         let max = rule.max_entries;
-        let Some(rec) = self.records.get_mut(&id) else {
-            return changes;
+        let Some(rec) = self.records.get_mut(id) else {
+            return;
         };
         rec.activities = rec.activities.saturating_add(1);
         if input.at > rec.last_seen {
@@ -299,9 +373,11 @@ impl Campaigns {
         // Matched activity (continuation, late data or resumption) means it is not over.
         rec.ended = None;
         let mut new_themes = Vec::new();
-        for t in themes {
-            if !rec.themes.contains(&t) && bounded_insert(&mut rec.themes, t.clone(), max) {
-                new_themes.push(t);
+        if add_themes {
+            for t in themes {
+                if !rec.themes.contains(t) && bounded_insert(&mut rec.themes, t.clone(), max) {
+                    new_themes.push(t.clone());
+                }
             }
         }
         let a = input.activity;
@@ -321,7 +397,7 @@ impl Campaigns {
             }
         }
         for t in tools {
-            bounded_insert(&mut rec.tools, t, max);
+            bounded_insert(&mut rec.tools, t.clone(), max);
         }
         for d in &input.artifacts {
             bounded_insert(&mut rec.artifacts, *d, max);
@@ -352,7 +428,7 @@ impl Campaigns {
             && !rec.announced.contains(actor)
         {
             rec.announced.insert(actor.clone());
-            if !matches!(changes.first(), Some(Change::CampaignStarted { .. })) {
+            if !is_new {
                 let stage = rec
                     .participants
                     .iter()
@@ -370,8 +446,241 @@ impl Campaigns {
         for t in new_themes {
             self.by_theme.entry(t).or_default().insert(id.clone());
         }
-        self.evict(rule);
+    }
+
+    /// The campaign an identifier names now (itself, or the campaign that absorbed it).
+    pub fn resolve(&self, id: &CampaignId) -> Option<CampaignId> {
+        if self.records.contains_key(id) {
+            return Some(id.clone());
+        }
+        let mut cur = self.merged.get(id)?;
+        for _ in 0..8 {
+            if self.records.contains_key(cur) {
+                return Some(cur.clone());
+            }
+            cur = self.merged.get(cur)?;
+        }
+        None
+    }
+
+    /// Kinds of evidence two campaigns have in common (artifact, actor, identifying tool).
+    fn merge_evidence(
+        a: &CampaignRecord,
+        b: &CampaignRecord,
+        actor_of: &dyn Fn(&SourceId) -> Option<ActorId>,
+        identifying_tool: &dyn Fn(&str) -> bool,
+    ) -> u32 {
+        let artifact = !a.artifacts.is_disjoint(&b.artifacts);
+        let tool = a.tools.intersection(&b.tools).any(|t| identifying_tool(t));
+        let actor = !Self::actors_of(a, actor_of).is_disjoint(&Self::actors_of(b, actor_of));
+        u32::from(artifact) + u32::from(tool) + u32::from(actor)
+    }
+
+    /// Merges campaigns that are one operation. With `scope`, only pairs among those
+    /// campaigns are compared; otherwise pairs sharing a theme, at most `max_merge_checks`.
+    pub fn merge_pass(
+        &mut self,
+        scope: Option<&[CampaignId]>,
+        rule: &CampaignRule,
+        actor_of: &dyn Fn(&SourceId) -> Option<ActorId>,
+        identifying_tool: &dyn Fn(&str) -> bool,
+    ) -> Vec<Change> {
+        if rule.merge_min_evidence == 0 {
+            return Vec::new();
+        }
+        let budget = usize::try_from(rule.max_merge_checks).unwrap_or(usize::MAX);
+        let mut pairs: BTreeSet<(CampaignId, CampaignId)> = BTreeSet::new();
+        match scope {
+            Some(ids) => {
+                for (i, x) in ids.iter().enumerate() {
+                    for y in ids.iter().skip(i.saturating_add(1)) {
+                        if x != y {
+                            pairs.insert((x.min(y).clone(), x.max(y).clone()));
+                        }
+                    }
+                }
+            }
+            None => {
+                'themes: for ids in self.by_theme.values() {
+                    if ids.len() < 2 {
+                        continue;
+                    }
+                    let v: Vec<&CampaignId> = ids.iter().collect();
+                    for (i, x) in v.iter().enumerate() {
+                        for y in v.iter().skip(i.saturating_add(1)) {
+                            if pairs.len() >= budget {
+                                break 'themes;
+                            }
+                            pairs.insert(((*x).clone(), (*y).clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let gap = rule.quiet_gap_secs.saturating_mul(1000);
+        let mut changes = Vec::new();
+        for (x, y) in pairs.into_iter().take(budget) {
+            let (Some(x), Some(y)) = (self.resolve(&x), self.resolve(&y)) else {
+                continue;
+            };
+            if x == y {
+                continue;
+            }
+            let (Some(a), Some(b)) = (self.records.get(&x), self.records.get(&y)) else {
+                continue;
+            };
+            if a.themes.is_disjoint(&b.themes) || !periods_close(a, b, gap) {
+                continue;
+            }
+            if Self::merge_evidence(a, b, actor_of, identifying_tool) < rule.merge_min_evidence {
+                continue;
+            }
+            let (survivor, absorbed) = if (a.started, &a.id) <= (b.started, &b.id) {
+                (x, y)
+            } else {
+                (y, x)
+            };
+            changes.extend(self.absorb(&survivor, &absorbed, rule, actor_of));
+        }
         changes
+    }
+
+    /// Merges campaign `absorbed` into `survivor`.
+    fn absorb(
+        &mut self,
+        survivor: &CampaignId,
+        absorbed: &CampaignId,
+        rule: &CampaignRule,
+        actor_of: &dyn Fn(&SourceId) -> Option<ActorId>,
+    ) -> Vec<Change> {
+        if !self.records.contains_key(survivor) {
+            return Vec::new();
+        }
+        let Some(b) = self.records.remove(absorbed) else {
+            return Vec::new();
+        };
+        for t in &b.themes {
+            if let Some(ids) = self.by_theme.get_mut(t) {
+                ids.remove(absorbed);
+                if ids.is_empty() {
+                    self.by_theme.remove(t);
+                }
+            }
+        }
+        let max = rule.max_entries;
+        let cap = usize::try_from(rule.max_participants).unwrap_or(usize::MAX);
+        let mut new_themes = Vec::new();
+        let mut changes = Vec::new();
+        if let Some(a) = self.records.get_mut(survivor) {
+            a.started = a.started.min(b.started);
+            a.last_seen = a.last_seen.max(b.last_seen);
+            a.ended = match (a.ended, b.ended) {
+                (Some(x), Some(y)) => Some(x.max(y)),
+                _ => None,
+            };
+            for t in &b.themes {
+                if !a.themes.contains(t) && bounded_insert(&mut a.themes, t.clone(), max) {
+                    new_themes.push(t.clone());
+                }
+            }
+            for (set, vals) in [
+                (&mut a.products, &b.products),
+                (&mut a.vulns, &b.vulns),
+                (&mut a.decoy_groups, &b.decoy_groups),
+                (&mut a.techniques, &b.techniques),
+                (&mut a.tools, &b.tools),
+            ] {
+                for v in vals {
+                    bounded_insert(set, v.clone(), max);
+                }
+            }
+            for d in &b.artifacts {
+                bounded_insert(&mut a.artifacts, *d, max);
+            }
+            for (s, p) in &b.participants {
+                let room = a.participants.len() < cap;
+                match a.participants.get_mut(s) {
+                    Some(q) => {
+                        q.first = q.first.min(p.first);
+                        q.last = q.last.max(p.last);
+                        q.max_stage = q.max_stage.max(p.max_stage);
+                        q.events = q.events.saturating_add(p.events);
+                    }
+                    None if room => {
+                        a.participants.insert(s.clone(), p.clone());
+                    }
+                    None => a.participants_dropped = a.participants_dropped.saturating_add(1),
+                }
+            }
+            a.participants_dropped = a
+                .participants_dropped
+                .saturating_add(b.participants_dropped);
+            if a.originator.is_none() {
+                a.originator.clone_from(&b.originator);
+            }
+            a.resumptions.extend(b.resumptions.iter().cloned());
+            a.resumptions
+                .sort_by(|x, y| x.resumed_at.cmp(&y.resumed_at));
+            let excess = a.resumptions.len().saturating_sub(64);
+            a.resumptions.drain(..excess);
+            a.activities = a.activities.saturating_add(b.activities);
+            for m in std::iter::once(absorbed).chain(b.merged_from.iter()) {
+                if a.merged_from.len() < MAX_MERGED_FROM {
+                    a.merged_from.insert(m.clone());
+                }
+            }
+            // Actors of the absorbed campaign are announced in the survivor.
+            let mut newcomers: BTreeSet<ActorId> = b.announced.clone();
+            newcomers.extend(Self::actors_of(&b, actor_of));
+            for actor in newcomers {
+                if a.announced.contains(&actor) {
+                    continue;
+                }
+                a.announced.insert(actor.clone());
+                let stage = a
+                    .participants
+                    .iter()
+                    .filter(|(s, _)| actor_of(s).as_ref() == Some(&actor))
+                    .map(|(_, p)| p.max_stage)
+                    .max()
+                    .flatten();
+                changes.push(Change::CampaignActorJoined {
+                    campaign: survivor.clone(),
+                    actor,
+                    role: CampaignRole::from_stage(stage),
+                });
+            }
+        }
+        for t in new_themes {
+            self.by_theme.entry(t).or_default().insert(survivor.clone());
+        }
+        for v in self.merged.values_mut() {
+            if v == absorbed {
+                *v = survivor.clone();
+            }
+        }
+        self.merged.insert(absorbed.clone(), survivor.clone());
+        self.bound_aliases(rule);
+        // The absorbed identifier stops: its activity continues under the survivor.
+        changes.push(Change::CampaignEnded {
+            campaign: absorbed.clone(),
+            last_seen: b.last_seen,
+        });
+        changes
+    }
+
+    fn bound_aliases(&mut self, rule: &CampaignRule) {
+        let cap = usize::try_from(rule.max_campaigns).unwrap_or(usize::MAX);
+        if self.merged.len() <= cap {
+            return;
+        }
+        let records = &self.records;
+        self.merged.retain(|_, v| records.contains_key(v));
+        while self.merged.len() > cap {
+            if self.merged.pop_first().is_none() {
+                break;
+            }
+        }
     }
 
     fn evict(&mut self, rule: &CampaignRule) {
@@ -389,6 +698,7 @@ impl Campaigns {
                 })
                 .map(|r| r.id.clone());
             let Some(v) = victim else { break };
+            self.merged.retain(|k, t| *t != v && *k != v);
             if let Some(rec) = self.records.remove(&v) {
                 for t in &rec.themes {
                     if let Some(ids) = self.by_theme.get_mut(t) {
@@ -467,6 +777,9 @@ pub struct CampaignView {
     pub resumptions: Vec<Resumption>,
     /// Participants not tracked (cap).
     pub participants_dropped: u64,
+    /// Campaigns merged into this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_from: Vec<CampaignId>,
 }
 
 impl CampaignRecord {
@@ -508,6 +821,7 @@ impl CampaignRecord {
             actors,
             resumptions: self.resumptions.clone(),
             participants_dropped: self.participants_dropped,
+            merged_from: self.merged_from.iter().cloned().collect(),
         }
     }
 }

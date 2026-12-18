@@ -19,6 +19,8 @@ thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+# Decoded companions of in-band compressed streams. Pure Rust, MIT/Apache-2.0/Zlib.
+miniz_oxide = "0.9.1"
 # Manifest seal. Pure Rust, BSD-3-Clause.
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 

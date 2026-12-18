@@ -15,6 +15,7 @@ path = "src/main.rs"
 rsh-base = { workspace = true }
 rsh-profile = { workspace = true }
 rsh-http = { workspace = true }
+rsh-fingerprint = { workspace = true }
 bytes = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }

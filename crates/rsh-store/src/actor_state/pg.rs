@@ -10,12 +10,13 @@ use std::time::Duration;
 use bytes::Bytes;
 use rsh_base::{BoxFuture, Env};
 use rsh_core::Timestamp;
-use rsh_core::ports::{ActorStateStore, PortError};
+use rsh_core::ports::{ActorStateStore, PortError, Revisioned, SwapOutcome};
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
 
 use super::{
-    ActorStateLimits, CasActorStateStore, CasOutcome, StateEntry, as_u64, expiry, validate,
+    ActorStateLimits, CasActorStateStore, CasOutcome, StateEntry, as_u64, expected_i64, expiry,
+    revisioned, swap_outcome, validate,
 };
 use crate::error::StoreResult;
 use crate::observer::{Backend, NoopObserver, StoreObserver};
@@ -299,6 +300,61 @@ impl ActorStateStore for PgActorStateStore {
             Ok(self
                 .timed("actor_keys", self.key_list(namespace, limit))
                 .await?)
+        })
+    }
+
+    fn supports_revisions(&self) -> bool {
+        true
+    }
+
+    fn get_revisioned<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Revisioned>, PortError>> {
+        Box::pin(async move {
+            let e = CasActorStateStore::get_entry(self, namespace, key).await?;
+            Ok(e.map(revisioned).transpose()?)
+        })
+    }
+
+    fn compare_and_swap<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+        expected: Option<u64>,
+        value: Bytes,
+        ttl: Option<Duration>,
+    ) -> BoxFuture<'a, Result<SwapOutcome, PortError>> {
+        Box::pin(async move {
+            let o = CasActorStateStore::compare_and_set(
+                self,
+                namespace,
+                key,
+                expected.map(expected_i64),
+                value,
+                ttl,
+            )
+            .await?;
+            Ok(swap_outcome(o)?)
+        })
+    }
+
+    fn delete_if_revision<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+        expected: u64,
+    ) -> BoxFuture<'a, Result<SwapOutcome, PortError>> {
+        Box::pin(async move {
+            let o = CasActorStateStore::compare_and_delete(
+                self,
+                namespace,
+                key,
+                expected_i64(expected),
+            )
+            .await?;
+            Ok(swap_outcome(o)?)
         })
     }
 }

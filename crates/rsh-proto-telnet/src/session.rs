@@ -25,14 +25,74 @@ use crate::events::{
 use crate::handler::TelnetHandler;
 use crate::option::{self as o, OptionTable, Side, TelnetOption, Verb};
 use crate::persona::{
-    BareCr, BareLf, Echo, EmptyUsername, Field, InputMode, InterruptAction, OutItem, OutputRules,
-    OverLong, TelnetPersona,
+    BareCr, BareLf, DisabledSubneg, Echo, EmptyUsername, Field, InputMode, InterruptAction,
+    OutItem, OutputRules, OverBudget, OverLong, SlcAnswer, TelnetPersona,
 };
 use crate::subneg::{self, EnvCommand, EnvKind, SubnegInfo};
 use crate::template::{RenderContext, Template};
 
-const READ_BUF: usize = 4096;
 const MAX_ANOMALY_RAW: usize = 64;
+/// `START_TLS` `FOLLOWS`.
+const TLS_FOLLOWS: u8 = 1;
+/// `CHARSET` sub-commands (RFC 2066).
+const CHARSET_REQUEST: u8 = 1;
+const CHARSET_ACCEPTED: u8 = 2;
+const CHARSET_REJECTED: u8 = 3;
+/// `LINEMODE` sub-commands and flags (RFC 1184).
+const LM_MODE: u8 = 1;
+const LM_SLC: u8 = 3;
+const LM_MODE_ACK: u8 = 4;
+const SLC_ACK: u8 = 0x80;
+
+/// A stream whose first bytes were already read (TLS bytes that came with `FOLLOWS`).
+struct Prefixed {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: BoxedIo,
+}
+
+impl tokio::io::AsyncRead for Prefixed {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if let Some(rest) = this.prefix.get(this.pos..)
+            && !rest.is_empty()
+        {
+            let n = rest.len().min(buf.remaining());
+            if let Some(chunk) = rest.get(..n) {
+                buf.put_slice(chunk);
+            }
+            this.pos = this.pos.saturating_add(n);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Prefixed {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 /// Input waiting for the consumer of the current stage.
 enum Held {
@@ -76,7 +136,15 @@ struct OutConv {
 }
 
 impl OutConv {
-    fn push(&mut self, data: &[u8], rules: &OutputRules, out: &mut Vec<u8>) {
+    /// Converts `data`; `binary`: the server's `BINARY` is on and the persona sends binary
+    /// output unconverted.
+    fn push(&mut self, data: &[u8], rules: &OutputRules, binary: bool, out: &mut Vec<u8>) {
+        if binary {
+            self.finish(out);
+            escape_into(data, out);
+            self.last_cr = data.last() == Some(&b'\r');
+            return;
+        }
         for &b in data {
             if self.held_cr {
                 self.held_cr = false;
@@ -99,6 +167,9 @@ impl OutConv {
                 _ => out.push(b),
             }
             self.last_cr = b == b'\r';
+        }
+        if !rules.hold_cr_across_chunks {
+            self.finish(out);
         }
     }
 
@@ -147,6 +218,20 @@ pub(crate) struct Engine<'a> {
     principal: Option<String>,
     attempts: u32,
     step: usize,
+    /// A `USER` arrived through the environment since the last check.
+    environ_late: bool,
+    /// The client's `START_TLS FOLLOWS` was decoded: the handshake is due.
+    tls_requested: bool,
+    /// Bytes read after `FOLLOWS` (the start of the TLS handshake).
+    tls_prefix: Vec<u8>,
+    /// The server sent its own `START_TLS FOLLOWS`.
+    tls_server_follows: bool,
+    /// The handshake happened.
+    tls_done: bool,
+    /// Answers sent per `subneg_replies` rule.
+    reply_counts: Vec<u32>,
+    charset_answers: u32,
+    linemode_answers: u32,
 }
 
 enum LoginNext {
@@ -193,7 +278,7 @@ impl<'a> Engine<'a> {
             conn,
             rd,
             wr,
-            rbuf: vec![0u8; READ_BUF],
+            rbuf: vec![0u8; p.limits.read_buffer.clamp(512, 65_536)],
             out: Vec::new(),
             start_mono: env.monotonic(),
             start: now,
@@ -202,7 +287,7 @@ impl<'a> Engine<'a> {
             stage: Stage::Opening,
             seq: 0,
             table: OptionTable::default(),
-            decoder: Decoder::new(p.limits.subneg_max),
+            decoder: Decoder::new(p.limits.subneg_max).with_iac_mode(p.negotiation.subneg_iac),
             held: VecDeque::new(),
             held_bytes: 0,
             held_overflow_reported: false,
@@ -224,6 +309,14 @@ impl<'a> Engine<'a> {
             principal: None,
             attempts: 0,
             step: 0,
+            environ_late: false,
+            tls_requested: false,
+            tls_prefix: Vec::new(),
+            tls_server_follows: false,
+            tls_done: false,
+            reply_counts: vec![0; p.negotiation.subneg_replies.len()],
+            charset_answers: 0,
+            linemode_answers: 0,
         }
     }
 
@@ -308,6 +401,9 @@ impl<'a> Engine<'a> {
                     if *option == TelnetOption::TTYPE && hex.0 == [1] {
                         self.ttype_sent = self.ttype_sent.saturating_add(1);
                     }
+                    if *option == TelnetOption::START_TLS && hex.0 == [TLS_FOLLOWS] {
+                        self.tls_server_follows = true;
+                    }
                     subneg_bytes(option.0, &hex.0, &mut self.out);
                 }
                 OutItem::Raw { hex } => self.out.extend_from_slice(&hex.0),
@@ -355,8 +451,12 @@ impl<'a> Engine<'a> {
             self.fp.first_input_ms = Some(self.elapsed_ms());
         }
         let mut tokens = Vec::new();
+        self.decoder.stop_on_tls_follows = self.tls_allowed();
         if let Some(chunk) = self.rbuf.get(..n) {
-            self.decoder.feed(chunk, &mut tokens);
+            let used = self.decoder.feed(chunk, &mut tokens);
+            if used < chunk.len() {
+                self.tls_prefix = chunk.get(used..).unwrap_or_default().to_vec();
+            }
         }
         for t in tokens {
             self.on_token(t);
@@ -489,6 +589,13 @@ impl<'a> Engine<'a> {
                     &[o::IAC, verb.byte(), opt],
                 );
             }
+            if self.p.negotiation.over_budget == OverBudget::Refuse {
+                match verb {
+                    Verb::Will => self.send_verb(Verb::Dont, opt),
+                    Verb::Do => self.send_verb(Verb::Wont, opt),
+                    Verb::Wont | Verb::Dont => {}
+                }
+            }
             return;
         }
         if self.fp.negotiation.len() < FP_MAX_NEGOTIATIONS {
@@ -577,7 +684,11 @@ impl<'a> Engine<'a> {
                 format!("{opt} subnegotiation for an option not enabled"),
                 &data,
             );
+            if self.p.negotiation.subneg_when_disabled == DisabledSubneg::RecordOnly {
+                return;
+            }
         }
+        self.answer_subneg(option, &data, malformed);
         match info {
             SubnegInfo::TerminalType { command: 0, name } => {
                 if self.fp.terminal_types.len() < FP_MAX_TTYPES {
@@ -621,6 +732,7 @@ impl<'a> Engine<'a> {
                         }
                         if v.kind == EnvKind::Var && v.name == b"USER" {
                             self.environ_user = Some(val.clone());
+                            self.environ_late = true;
                         }
                     }
                     if self.fp.environment.len() < FP_MAX_ENV {
@@ -630,6 +742,210 @@ impl<'a> Engine<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Persona answers to a client subnegotiation: `subneg_replies`, `charset`, `linemode`,
+    /// and the `START_TLS` request.
+    fn answer_subneg(&mut self, option: u8, data: &[u8], malformed: bool) {
+        let p = self.p;
+        for (k, r) in p.negotiation.subneg_replies.iter().enumerate() {
+            let fired = self.reply_counts.get(k).copied().unwrap_or(u32::MAX);
+            if r.option.0 == option && data.starts_with(&r.prefix.0) && fired < r.max_times {
+                if let Some(c) = self.reply_counts.get_mut(k) {
+                    *c = c.saturating_add(1);
+                }
+                self.send_items(&r.reply);
+                for it in &r.reply {
+                    if let OutItem::Sb { option, hex } = it {
+                        self.emit(TelnetEventKind::SubnegAnswered {
+                            option: *option,
+                            payload: hex.0.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        if malformed {
+            return;
+        }
+        match TelnetOption(option) {
+            TelnetOption::CHARSET => self.answer_charset(data),
+            TelnetOption::LINEMODE => self.answer_linemode(data),
+            TelnetOption::START_TLS => {
+                if data == [TLS_FOLLOWS] && self.tls_allowed() {
+                    self.tls_requested = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn send_subneg(&mut self, option: TelnetOption, payload: Vec<u8>) {
+        subneg_bytes(option.0, &payload, &mut self.out);
+        self.emit(TelnetEventKind::SubnegAnswered { option, payload });
+    }
+
+    /// `CHARSET REQUEST [TTABLE] <sep> <names>`: the first accepted name the client offers.
+    fn answer_charset(&mut self, data: &[u8]) {
+        let p = self.p;
+        let Some(rules) = &p.negotiation.charset else {
+            return;
+        };
+        let Some((&CHARSET_REQUEST, mut rest)) = data.split_first() else {
+            return;
+        };
+        if self.charset_answers >= rules.max_answers {
+            return;
+        }
+        self.charset_answers = self.charset_answers.saturating_add(1);
+        if let Some(after) = rest.strip_prefix(b"[TTABLE]".as_slice()) {
+            // One version byte follows the marker.
+            rest = after.get(1..).unwrap_or_default();
+        }
+        let offered: Vec<&[u8]> = match rest.split_first() {
+            Some((&sep, names)) => names
+                .split(|b| *b == sep)
+                .filter(|n| !n.is_empty())
+                .take(64)
+                .collect(),
+            None => Vec::new(),
+        };
+        let chosen = rules.accept.iter().find_map(|want| {
+            offered
+                .iter()
+                .find(|o| o.eq_ignore_ascii_case(want.as_bytes()))
+                .copied()
+        });
+        let payload = match chosen {
+            Some(name) => {
+                let mut v = vec![CHARSET_ACCEPTED];
+                v.extend_from_slice(name);
+                v
+            }
+            None => vec![CHARSET_REJECTED],
+        };
+        self.send_subneg(TelnetOption::CHARSET, payload);
+    }
+
+    /// `LINEMODE MODE` and `SLC` answers.
+    fn answer_linemode(&mut self, data: &[u8]) {
+        let p = self.p;
+        let Some(rules) = &p.negotiation.linemode else {
+            return;
+        };
+        if self.linemode_answers >= rules.max_answers {
+            return;
+        }
+        let payload = match data {
+            [LM_MODE, mask, ..] if mask & LM_MODE_ACK == 0 => {
+                let Some(allowed) = rules.mode_mask else {
+                    return;
+                };
+                vec![LM_MODE, mask & allowed]
+            }
+            [LM_SLC, triplets @ ..] => match &rules.slc {
+                SlcAnswer::Ignore => return,
+                SlcAnswer::Fixed { hex } => {
+                    let mut v = vec![LM_SLC];
+                    v.extend_from_slice(&hex.0);
+                    v
+                }
+                SlcAnswer::Ack => {
+                    let mut v = vec![LM_SLC];
+                    for t in triplets.chunks_exact(3) {
+                        if let [func, modifier, value] = t
+                            && modifier & SLC_ACK == 0
+                        {
+                            v.extend_from_slice(&[*func, modifier | SLC_ACK, *value]);
+                        }
+                    }
+                    if v.len() == 1 {
+                        return;
+                    }
+                    v
+                }
+            },
+            _ => return,
+        };
+        self.linemode_answers = self.linemode_answers.saturating_add(1);
+        self.send_subneg(TelnetOption::LINEMODE, payload);
+    }
+
+    /// Whether a client `START_TLS FOLLOWS` would start the handshake now.
+    fn tls_allowed(&self) -> bool {
+        let Some(rules) = &self.p.negotiation.start_tls else {
+            return false;
+        };
+        !self.tls_done
+            && self.table.enabled(Side::Remote, TelnetOption::START_TLS.0)
+            && self.h.tls_upgrader().is_some()
+            && (!rules.require_server_follows || self.tls_server_follows)
+            && (!rules.only_before_login || self.stage != Stage::Session)
+    }
+
+    /// Runs the TLS handshake if the client asked for it in the last read.
+    async fn maybe_start_tls(&mut self) -> Result<(), EndReason> {
+        if !std::mem::take(&mut self.tls_requested) {
+            return Ok(());
+        }
+        let p = self.p;
+        let (Some(rules), Some(upgrader)) = (&p.negotiation.start_tls, self.h.tls_upgrader())
+        else {
+            return Ok(());
+        };
+        self.tls_done = true;
+        // Replies produced so far go out in clear, before the handshake.
+        self.flush().await?;
+        let (placeholder, _peer) = tokio::io::duplex(1);
+        let (prd, pwr) = tokio::io::split(Box::new(placeholder) as BoxedIo);
+        let rd = std::mem::replace(&mut self.rd, prd);
+        let wr = std::mem::replace(&mut self.wr, pwr);
+        if !rd.is_pair_of(&wr) {
+            return Err(EndReason::IoError {
+                message: "stream halves do not match".into(),
+            });
+        }
+        let io: BoxedIo = rd.unsplit(wr);
+        let prefix = std::mem::take(&mut self.tls_prefix);
+        let io: BoxedIo = if prefix.is_empty() {
+            io
+        } else {
+            Box::new(Prefixed {
+                prefix,
+                pos: 0,
+                inner: io,
+            })
+        };
+        let limit = Duration::from_secs(rules.handshake_timeout_secs.max(1));
+        let failure = match timeout(limit, upgrader.upgrade(io, self.conn)).await {
+            Ok(Ok((tls, summary))) => {
+                let (r, w) = tokio::io::split(tls);
+                self.rd = r;
+                self.wr = w;
+                self.emit(TelnetEventKind::StartTls {
+                    ok: true,
+                    tls: Some(summary),
+                    error: None,
+                    stage: self.stage,
+                });
+                if rules.reset_options {
+                    self.table = OptionTable::default();
+                }
+                self.decoder =
+                    Decoder::new(p.limits.subneg_max).with_iac_mode(p.negotiation.subneg_iac);
+                self.send_items(&rules.after_handshake);
+                return self.flush().await;
+            }
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "TLS handshake timed out".to_owned(),
+        };
+        self.emit(TelnetEventKind::StartTls {
+            ok: false,
+            tls: None,
+            error: Some(failure.clone()),
+            stage: self.stage,
+        });
+        Err(EndReason::IoError { message: failure })
     }
 
     // --------------------------------------------------------------------------------------
@@ -657,6 +973,7 @@ impl<'a> Engine<'a> {
                     if !self.ingest(r)? {
                         return Err(EndReason::ClientClosed);
                     }
+                    self.maybe_start_tls().await?;
                     if let Some(q) = quiet {
                         quiet_at = Some(Instant::now() + q);
                     }
@@ -698,8 +1015,17 @@ impl<'a> Engine<'a> {
 
     fn editor_config(&self, raw_mode: bool) -> EditorConfig<'a> {
         let p = self.p;
+        let endings: &'a [crate::persona::Terminator] = if self.table.enabled(Side::Remote, 0) {
+            p.input
+                .binary_line_endings
+                .as_deref()
+                .unwrap_or(&p.input.line_endings)
+        } else {
+            &p.input.line_endings
+        };
         EditorConfig {
             input: &p.input,
+            endings,
             line_max: p.limits.line_max,
             over_long: if raw_mode {
                 &OverLong::Truncate
@@ -715,6 +1041,19 @@ impl<'a> Engine<'a> {
             Echo::None
         } else {
             e
+        }
+    }
+
+    /// Echo in the session: `session.echo_requires_will_echo`, else the login rule.
+    fn session_echo(&self) -> Echo {
+        let s = &self.p.session;
+        let requires = s
+            .echo_requires_will_echo
+            .unwrap_or(self.p.login.echo_requires_will_echo);
+        if requires && !self.table.enabled(Side::Local, 1) {
+            Echo::None
+        } else {
+            s.echo
         }
     }
 
@@ -791,7 +1130,7 @@ impl<'a> Engine<'a> {
             if self.step == 0
                 && s.field == Field::Username
                 && p.login.username_from_environ
-                && self.attempts == 0
+                && (self.attempts == 0 || p.login.environ_user_on_retry)
                 && let Some(u) = self.environ_user.clone()
             {
                 self.username = Some(u);
@@ -821,7 +1160,9 @@ impl<'a> Engine<'a> {
         self.line_event(Some(step), &c, password);
         self.send_items(&s.after_line);
         if c.fate == LineFate::Discarded {
-            self.reprompt();
+            if p.login.reprompt_after_discard {
+                self.reprompt();
+            }
             return Ok(LoginNext::Continue);
         }
         if !password {
@@ -905,8 +1246,15 @@ impl<'a> Engine<'a> {
             .map(|s| self.effective_echo(s.echo))
             .unwrap_or(Echo::None);
         let cfg = self.editor_config(false);
+        let action = match c {
+            o::BRK => p
+                .commands
+                .break_at_login
+                .unwrap_or(p.commands.interrupt_at_login),
+            _ => p.commands.interrupt_at_login,
+        };
         match c {
-            o::IP | o::BRK => match p.commands.interrupt_at_login {
+            o::IP | o::BRK => match action {
                 InterruptAction::Ignore => {}
                 InterruptAction::Restart => {
                     self.editor.reset();
@@ -944,6 +1292,22 @@ impl<'a> Engine<'a> {
         let idle = Duration::from_secs(p.timeouts.idle_secs);
         let h = self.h;
         loop {
+            if std::mem::take(&mut self.environ_late)
+                && p.login.username_from_environ
+                && p.login.environ_user_late
+                && self.step == 0
+                && (self.attempts == 0 || p.login.environ_user_on_retry)
+                && !self.editor.started()
+                && p.login.steps.first().map(|s| s.field) == Some(Field::Username)
+                && let Some(u) = self.environ_user.clone()
+            {
+                self.username = Some(u);
+                self.step = 1;
+                if let Some(pr) = self.enter_step() {
+                    self.flush().await?;
+                    return Ok(pr);
+                }
+            }
             while let Some(item) = self.pop_held() {
                 match item {
                     Held::Data(d, read, ms) => {
@@ -999,6 +1363,7 @@ impl<'a> Engine<'a> {
                     if !self.ingest(r)? {
                         return Err(EndReason::ClientClosed);
                     }
+                    self.maybe_start_tls().await?;
                 }
             }
         }
@@ -1045,7 +1410,7 @@ impl<'a> Engine<'a> {
                         }
                         continue;
                     }
-                    let echo = self.effective_echo(p.session.echo);
+                    let echo = self.session_echo();
                     let cfg = self.editor_config(false);
                     let mut echo_buf = Vec::new();
                     let (used, stop) = self.editor.feed(&d, read, ms, echo, &cfg, &mut echo_buf);
@@ -1079,7 +1444,7 @@ impl<'a> Engine<'a> {
                     o::BRK => pending.push_back(BackendInput::Break),
                     o::XEOF => pending.push_back(BackendInput::EndOfFile),
                     o::EC | o::EL if p.commands.erase_commands && !raw_mode => {
-                        let echo = self.effective_echo(p.session.echo);
+                        let echo = self.session_echo();
                         let cfg = self.editor_config(false);
                         let mut echo_buf = Vec::new();
                         if c == o::EC {
@@ -1094,6 +1459,11 @@ impl<'a> Engine<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Whether backend output goes unconverted (server `BINARY` on, persona says so).
+    fn binary_output(&self) -> bool {
+        self.p.output.binary_unconverted && self.table.enabled(Side::Local, 0)
     }
 
     async fn session(&mut self, principal: String) -> Result<EndReason, EndReason> {
@@ -1156,7 +1526,8 @@ impl<'a> Engine<'a> {
                 exit = &mut fut => {
                     while let Ok(chunk) = out_rx.try_recv() {
                         self.c.backend_out = self.c.backend_out.saturating_add(chunk.len() as u64);
-                        conv.push(&chunk, &p.output, &mut self.out);
+                        let binary = self.binary_output();
+                        conv.push(&chunk, &p.output, binary, &mut self.out);
                     }
                     conv.finish(&mut self.out);
                     let reason = match exit {
@@ -1176,7 +1547,8 @@ impl<'a> Engine<'a> {
                 chunk = out_rx.recv(), if out_open => match chunk {
                     Some(chunk) => {
                         self.c.backend_out = self.c.backend_out.saturating_add(chunk.len() as u64);
-                        conv.push(&chunk, &p.output, &mut self.out);
+                        let binary = self.binary_output();
+                        conv.push(&chunk, &p.output, binary, &mut self.out);
                     }
                     None => out_open = false,
                 },
@@ -1193,6 +1565,7 @@ impl<'a> Engine<'a> {
                         let _ = in_tx.try_send(BackendInput::Eof);
                         return Err(EndReason::ClientClosed);
                     }
+                    self.maybe_start_tls().await?;
                 }
             }
         }
@@ -1277,21 +1650,25 @@ mod tests {
         let rules = OutputRules {
             bare_lf: BareLf::Crlf,
             bare_cr: BareCr::CrNul,
+            hold_cr_across_chunks: true,
+            binary_unconverted: false,
         };
         let mut c = OutConv::default();
         let mut out = Vec::new();
-        c.push(b"a\nb\r\nc\r", &rules, &mut out);
-        c.push(b"\nd\rx\xff", &rules, &mut out);
-        c.push(b"e\r", &rules, &mut out);
+        c.push(b"a\nb\r\nc\r", &rules, false, &mut out);
+        c.push(b"\nd\rx\xff", &rules, false, &mut out);
+        c.push(b"e\r", &rules, false, &mut out);
         c.finish(&mut out);
         assert_eq!(out, b"a\r\nb\r\nc\r\nd\r\0x\xff\xffe\r\0");
         let asis = OutputRules {
             bare_lf: BareLf::AsIs,
             bare_cr: BareCr::AsIs,
+            hold_cr_across_chunks: true,
+            binary_unconverted: false,
         };
         let mut c = OutConv::default();
         let mut out = Vec::new();
-        c.push(b"a\nb\r", &asis, &mut out);
+        c.push(b"a\nb\r", &asis, false, &mut out);
         assert_eq!(out, b"a\nb\r");
     }
 }

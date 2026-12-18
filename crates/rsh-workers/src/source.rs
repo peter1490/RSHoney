@@ -157,6 +157,8 @@ pub struct BusSource {
     next: usize,
     range: Option<(SystemTime, SystemTime)>,
     end_when_idle: bool,
+    end_at_range_end: bool,
+    finished: bool,
 }
 
 impl BusSource {
@@ -167,6 +169,8 @@ impl BusSource {
             next: 0,
             range: None,
             end_when_idle: false,
+            end_at_range_end: false,
+            finished: false,
         }
     }
 
@@ -175,6 +179,17 @@ impl BusSource {
     pub fn replay(mut self, from: SystemTime, to: SystemTime) -> Self {
         self.range = Some((from, to));
         self.end_when_idle = true;
+        self
+    }
+
+    /// Replay over ephemeral start-time consumers (`rsh_bus::ConsumerSource::bind_from_time`
+    /// at `from`): as [`BusSource::replay`], and the source also ends at the first message
+    /// stored at or after `to` (the stream stores in time order), which is left unacknowledged
+    /// with everything after it, instead of reading the stream to its end.
+    pub fn replay_until(mut self, from: SystemTime, to: SystemTime) -> Self {
+        self.range = Some((from, to));
+        self.end_when_idle = true;
+        self.end_at_range_end = true;
         self
     }
 }
@@ -192,7 +207,7 @@ impl MessageSource for BusSource {
 
     async fn fetch(&mut self, max: usize, wait: Duration) -> Result<Fetched, WorkerError> {
         let n = self.consumers.len();
-        if n == 0 {
+        if n == 0 || self.finished {
             return Ok(Fetched::End);
         }
         let share = wait / u32::try_from(n).unwrap_or(u32::MAX).max(1);
@@ -210,16 +225,32 @@ impl MessageSource for BusSource {
             }
             let mut out = Vec::with_capacity(batch.len());
             for d in batch {
-                if let Some((from, to)) = self.range
-                    && (d.published < from || d.published >= to)
-                {
-                    let _ = d.ack().await;
-                    continue;
+                if let Some((from, to)) = self.range {
+                    if self.end_at_range_end && d.published >= to {
+                        // Past the range: this consumer is done (its remaining messages
+                        // stay unacknowledged on the ephemeral consumer).
+                        self.finished = n == 1;
+                        if !self.finished {
+                            self.consumers.remove(i);
+                        }
+                        break;
+                    }
+                    if d.published < from || d.published >= to {
+                        let _ = d.ack().await;
+                        continue;
+                    }
                 }
                 out.push(incoming_from_delivery(d));
             }
             if !out.is_empty() {
                 return Ok(Fetched::Messages(out));
+            }
+            if self.finished {
+                return Ok(Fetched::End);
+            }
+            if self.consumers.len() != n {
+                // A consumer reached the end of the range: start over with the others.
+                return Ok(Fetched::Idle);
             }
         }
         if self.end_when_idle {

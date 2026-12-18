@@ -637,6 +637,30 @@ fn decode_one(
     })
 }
 
+/// Decodes a token stream token by token, handing each to `f`, without keeping them; stops at
+/// the first token it cannot decode. Returns the bytes consumed and why it stopped early.
+pub(crate) fn for_each_token(
+    bytes: &[u8],
+    tds_version: u32,
+    max_value: usize,
+    mut f: impl FnMut(Token),
+) -> (usize, Option<String>) {
+    let wide = is_wide(tds_version);
+    let mut c = Cursor::new(bytes);
+    let mut columns = None;
+    while !c.is_empty() {
+        let mut probe = c.clone();
+        match decode_one(&mut probe, wide, &mut columns, max_value) {
+            Ok(t) => {
+                f(t);
+                c = probe;
+            }
+            Err(e) => return (c.pos(), Some(e.to_string())),
+        }
+    }
+    (c.pos(), None)
+}
+
 /// Decodes a token stream, stopping at the first token it cannot decode (kept in `rest`).
 pub fn decode_stream(bytes: &[u8], tds_version: u32, max_tokens: usize) -> DecodedStream {
     let wide = is_wide(tds_version);

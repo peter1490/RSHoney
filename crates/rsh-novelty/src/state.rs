@@ -172,6 +172,37 @@ pub trait NoveltyState: Send {
     fn counters(&self) -> StateCounters;
     /// Serialisable copy of the whole state.
     fn snapshot(&self) -> StateSnapshot;
+    /// Hands over what was recorded since the last call (the *delta*, to be merged into a
+    /// shared baseline with [`MemoryState::merge_snapshot`] or [`crate::Baseline`]) and starts
+    /// again from empty. `None` when the implementation keeps no delta (the default).
+    ///
+    /// Only call it on a state layered over a baseline that will receive the delta: on its
+    /// own, the state forgets its history.
+    fn take_delta(&mut self) -> Option<StateSnapshot> {
+        None
+    }
+}
+
+/// What [`MemoryState::merge_snapshot`] changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeReport {
+    /// Template entries new to this state.
+    pub templates_added: u64,
+    /// Template entries combined with an existing one.
+    pub templates_merged: u64,
+    /// Source entries new to this state.
+    pub sources_added: u64,
+    /// Source entries combined with an existing one.
+    pub sources_merged: u64,
+    /// Route entries new to this state.
+    pub routes_added: u64,
+    /// Route entries combined with an existing one.
+    pub routes_merged: u64,
+    /// Length measures dropped because a route already held `max_fields_per_route`.
+    pub fields_dropped: u64,
+    /// Entries evicted afterwards to stay within this state's caps (templates, sources and
+    /// routes together).
+    pub evictions: u64,
 }
 
 /// One template entry.
@@ -423,6 +454,256 @@ impl MemoryState {
         }
     }
 
+    /// Merges another state into this one, as if this state had also recorded every
+    /// observation the other recorded. See [`Self::merge_snapshot`].
+    pub fn merge(&mut self, other: &MemoryState) -> Result<MergeReport, NoveltyError> {
+        self.merge_parts(
+            other.templates.iter(),
+            other.sources.iter(),
+            other.routes.iter(),
+            &other.evicted,
+            &other.counters,
+        )
+    }
+
+    /// Merges a state snapshot (typically a lane's delta from [`NoveltyState::take_delta`])
+    /// into this state, as if this state had also recorded the snapshot's observations:
+    ///
+    /// * template entries: counts and class histograms add up, distinct sources and decoys
+    ///   are *united* ([`DistinctCounter::merge`], so a source seen on both sides counts
+    ///   once), first seen takes the earliest, last seen the latest, the best score the
+    ///   highest, the owner is the one seen first; this state's protection flags are kept and
+    ///   the other side's are ignored (they belong to another engine's candidates);
+    /// * a template entry new to this state starts from what this state's eviction sketch
+    ///   remembers of it (as [`NoveltyState::record`] does);
+    /// * source entries: requests add up, distinct templates and decoys are united, the class
+    ///   is the one of the latest request;
+    /// * route baselines: running moments are combined exactly ([`LengthStats::merge`]); a
+    ///   route keeps at most `max_fields_per_route` measures;
+    /// * the eviction sketches are added cell by cell, and eviction counters add up.
+    ///
+    /// This state's limits stay in force: once everything is merged, entries are evicted with
+    /// the usual policy until the caps hold. The result does not depend on the order of the
+    /// entries. The snapshot's Count-Min sketch must have this state's shape (same
+    /// `cms_width` and `cms_depth`); otherwise nothing changes and an error is returned.
+    ///
+    /// Merging is not idempotent: merge each delta once (see [`crate::Baseline`], which
+    /// refuses a delta sequence number it has already merged).
+    pub fn merge_snapshot(&mut self, s: &StateSnapshot) -> Result<MergeReport, NoveltyError> {
+        if s.version != STATE_SNAPSHOT_VERSION {
+            return Err(NoveltyError::Snapshot(format!(
+                "state snapshot version {} (expected {STATE_SNAPSHOT_VERSION})",
+                s.version
+            )));
+        }
+        self.merge_parts(
+            s.templates.iter().map(|(k, v)| (k, v)),
+            s.sources.iter().map(|(k, v)| (k, v)),
+            s.routes.iter().map(|(k, v)| (k, v)),
+            &s.evicted,
+            &s.counters,
+        )
+    }
+
+    fn merge_parts<'a>(
+        &mut self,
+        templates: impl Iterator<Item = (&'a String, &'a TemplateEntry)>,
+        sources: impl Iterator<Item = (&'a String, &'a SourceEntry)>,
+        routes: impl Iterator<Item = (&'a String, &'a RouteEntry)>,
+        evicted: &CountMin,
+        counters: &StateCounters,
+    ) -> Result<MergeReport, NoveltyError> {
+        if !evicted.is_consistent() || !self.evicted.same_shape(evicted) {
+            return Err(NoveltyError::Snapshot(format!(
+                "count-min shape {}x{} cannot merge into {}x{}",
+                evicted.width, evicted.depth, self.evicted.width, self.evicted.depth
+            )));
+        }
+        let mut report = MergeReport::default();
+        for (k, e) in templates {
+            self.merge_template(k, e, &mut report);
+        }
+        for (k, e) in sources {
+            self.merge_source(k, e, &mut report);
+        }
+        for (k, e) in routes {
+            self.merge_route(k, e, &mut report);
+        }
+        self.evicted.merge(evicted);
+        let c = &mut self.counters;
+        c.template_evictions = c
+            .template_evictions
+            .saturating_add(counters.template_evictions);
+        c.overshare_evictions = c
+            .overshare_evictions
+            .saturating_add(counters.overshare_evictions);
+        c.forced_evictions = c.forced_evictions.saturating_add(counters.forced_evictions);
+        c.source_evictions = c.source_evictions.saturating_add(counters.source_evictions);
+        c.route_evictions = c.route_evictions.saturating_add(counters.route_evictions);
+        report.evictions = self.enforce_caps();
+        Ok(report)
+    }
+
+    fn merge_template(&mut self, key: &str, o: &TemplateEntry, report: &mut MergeReport) {
+        let e = match self.templates.remove(key) {
+            Some(mut e) => {
+                self.unindex(key, &e);
+                if o.first_seen < e.first_seen {
+                    e.owner = o.owner.clone();
+                }
+                e.first_seen = e.first_seen.min(o.first_seen);
+                e.last_seen = e.last_seen.max(o.last_seen);
+                e.count = e.count.saturating_add(o.count);
+                e.sources.merge(&o.sources);
+                e.decoys.merge(&o.decoys);
+                for (class, n) in &o.classes {
+                    let c = e.classes.entry(*class).or_insert(0);
+                    *c = c.saturating_add(*n);
+                }
+                e.max_score_milli = e.max_score_milli.max(o.max_score_milli);
+                report.templates_merged += 1;
+                e
+            }
+            None => {
+                let prior = self.evicted.estimate(key.as_bytes());
+                let prior = if prior >= self.limits.cms_min_count {
+                    prior
+                } else {
+                    0
+                };
+                let mut e = o.clone();
+                e.count = e.count.saturating_add(prior);
+                e.protected = false;
+                report.templates_added += 1;
+                e
+            }
+        };
+        self.index(key, &e);
+        self.templates.insert(key.to_owned(), e);
+    }
+
+    fn merge_source(&mut self, key: &str, o: &SourceEntry, report: &mut MergeReport) {
+        let e = match self.sources.remove(key) {
+            Some(mut e) => {
+                self.source_lru.remove(&(e.last_seen, key.to_owned()));
+                if o.last_seen >= e.last_seen {
+                    e.class = o.class;
+                }
+                e.first_seen = e.first_seen.min(o.first_seen);
+                e.last_seen = e.last_seen.max(o.last_seen);
+                e.requests = e.requests.saturating_add(o.requests);
+                e.templates.merge(&o.templates);
+                e.decoys.merge(&o.decoys);
+                report.sources_merged += 1;
+                e
+            }
+            None => {
+                report.sources_added += 1;
+                o.clone()
+            }
+        };
+        self.source_lru.insert((e.last_seen, key.to_owned()));
+        self.sources.insert(key.to_owned(), e);
+    }
+
+    fn merge_route(&mut self, key: &str, o: &RouteEntry, report: &mut MergeReport) {
+        let max_fields = self.limits.max_fields_per_route;
+        let mut e = match self.routes.remove(key) {
+            Some(e) => {
+                self.route_lru.remove(&(e.last_seen, key.to_owned()));
+                report.routes_merged += 1;
+                e
+            }
+            None => {
+                report.routes_added += 1;
+                RouteEntry {
+                    last_seen: o.last_seen,
+                    fields: BTreeMap::new(),
+                }
+            }
+        };
+        e.last_seen = e.last_seen.max(o.last_seen);
+        for (k, st) in &o.fields {
+            if let Some(mine) = e.fields.get_mut(k) {
+                mine.merge(st);
+            } else if e.fields.len() < max_fields {
+                e.fields.insert(k.clone(), *st);
+            } else {
+                report.fields_dropped += 1;
+            }
+        }
+        self.route_lru.insert((e.last_seen, key.to_owned()));
+        self.routes.insert(key.to_owned(), e);
+    }
+
+    /// Evicts until every cap holds; returns the number of entries evicted.
+    fn enforce_caps(&mut self) -> u64 {
+        let mut n = 0u64;
+        while self.templates.len() > self.limits.max_templates.max(1) {
+            let before = self.templates.len();
+            self.evict_template();
+            if self.templates.len() == before {
+                break;
+            }
+            n += 1;
+        }
+        while self.sources.len() > self.limits.max_sources.max(1) {
+            let Some((_, k)) = self.source_lru.pop_first() else {
+                break;
+            };
+            self.sources.remove(&k);
+            self.counters.source_evictions += 1;
+            n += 1;
+        }
+        while self.routes.len() > self.limits.max_routes.max(1) {
+            let Some((_, k)) = self.route_lru.pop_first() else {
+                break;
+            };
+            self.routes.remove(&k);
+            self.counters.route_evictions += 1;
+            n += 1;
+        }
+        n
+    }
+
+    /// Takes everything recorded so far as a snapshot (the delta for a shared baseline) and
+    /// starts again from empty, with the same limits. Template entries protected by an active
+    /// candidate stay in the table as empty stubs (no count, no sources) that keep their
+    /// protection, first and last seen, owner and best score, so that eviction keeps
+    /// honouring the engine's candidates; a stub merged later adds nothing to a count.
+    ///
+    /// Eviction counters move to the delta and restart from zero.
+    pub fn split_off_delta(&mut self) -> StateSnapshot {
+        let delta = self.snapshot();
+        let stubs: Vec<(String, TemplateEntry)> = self
+            .templates
+            .iter()
+            .filter(|(_, e)| e.protected)
+            .map(|(k, e)| {
+                (
+                    k.clone(),
+                    TemplateEntry {
+                        first_seen: e.first_seen,
+                        last_seen: e.last_seen,
+                        count: 0,
+                        sources: DistinctCounter::default(),
+                        decoys: DistinctCounter::default(),
+                        classes: BTreeMap::new(),
+                        max_score_milli: e.max_score_milli,
+                        owner: e.owner.clone(),
+                        protected: true,
+                    },
+                )
+            })
+            .collect();
+        *self = Self::new(self.limits.clone());
+        for (k, e) in stubs {
+            self.index(&k, &e);
+            self.templates.insert(k, e);
+        }
+        delta
+    }
+
     fn record_template(&mut self, rec: &Record<'_>) {
         let key = tkey(rec.product, rec.template);
         let mut e = match self.templates.remove(&key) {
@@ -653,6 +934,10 @@ impl NoveltyState for MemoryState {
             evicted: self.evicted.clone(),
             counters: self.counters,
         }
+    }
+
+    fn take_delta(&mut self) -> Option<StateSnapshot> {
+        Some(self.split_off_delta())
     }
 }
 

@@ -20,16 +20,24 @@
 //!
 //! [tools]
 //! enabled = ["search_sessions", "lookup_address", "exploit_activity", "get_actor"]
+//! # opt-in: "session_custody", "session_lab_evidence", "hunt_query", "share_destinations",
+//! # "cluster_operation"
 //!
 //! [privacy]
 //! decoy_ids = "show"                         # or "omit"
+//!
+//! [http]                                     # only for `--transport http`
+//! listen = "127.0.0.1:8765"                  # loopback unless allow_remote = true
+//! token = { env = "RSH_MCP_HTTP_TOKEN" }     # or { file = "…" }; clients send it as a bearer
 //! ```
 //!
 //! Environment overrides: `RSH_MCP_API_URL`, `RSH_MCP_API_KEY_FILE` (switches the key source to
-//! that file), `RSH_MCP_CONSOLE_URL`, `RSH_MCP_TOOLS` (comma-separated tool names).
+//! that file), `RSH_MCP_CONSOLE_URL`, `RSH_MCP_TOOLS` (comma-separated tool names),
+//! `RSH_MCP_PROXY` (proxy URL), `RSH_MCP_PROXY_CREDENTIALS_FILE`, `RSH_MCP_HTTP_LISTEN` and
+//! `RSH_MCP_HTTP_TOKEN_FILE`.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -40,6 +48,8 @@ use crate::sanitize::TextPolicy;
 
 /// Default environment variable holding the API key.
 pub const DEFAULT_KEY_ENV: &str = "RSH_MCP_API_KEY";
+/// Default environment variable holding the HTTP transport's bearer token.
+pub const DEFAULT_HTTP_TOKEN_ENV: &str = "RSH_MCP_HTTP_TOKEN";
 /// Largest configuration file read.
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
@@ -79,7 +89,9 @@ pub enum ConfigError {
     Invalid(&'static str, String),
 }
 
-/// The four tools.
+/// The tools. The four `assist` tools are offered by default; the others read beyond the
+/// `assist` module (two of them are audited sensitive reads) and are offered only when
+/// `tools.enabled` (or `RSH_MCP_TOOLS`) names them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolName {
@@ -91,16 +103,40 @@ pub enum ToolName {
     ExploitActivity,
     /// `assistGetActor`.
     GetActor,
+    /// `getSessionCustody` (opt-in).
+    SessionCustody,
+    /// `getSessionLabEvidence` (opt-in).
+    SessionLabEvidence,
+    /// `buildHuntQuery` (opt-in).
+    HuntQuery,
+    /// `listShareDestinations` (opt-in).
+    ShareDestinations,
+    /// `getClusterOperation` (opt-in).
+    ClusterOperation,
 }
 
 impl ToolName {
-    /// Every tool, in listing order.
+    /// The default tools (the `assist` operations), in listing order.
     pub const ALL: [ToolName; 4] = [
         ToolName::SearchSessions,
         ToolName::LookupAddress,
         ToolName::ExploitActivity,
         ToolName::GetActor,
     ];
+
+    /// The opt-in tools, in listing order.
+    pub const OPT_IN: [ToolName; 5] = [
+        ToolName::SessionCustody,
+        ToolName::SessionLabEvidence,
+        ToolName::HuntQuery,
+        ToolName::ShareDestinations,
+        ToolName::ClusterOperation,
+    ];
+
+    /// Every tool, default ones first.
+    pub fn every() -> impl Iterator<Item = ToolName> {
+        Self::ALL.into_iter().chain(Self::OPT_IN)
+    }
 
     /// The MCP tool name.
     pub fn as_str(self) -> &'static str {
@@ -109,6 +145,11 @@ impl ToolName {
             ToolName::LookupAddress => "lookup_address",
             ToolName::ExploitActivity => "exploit_activity",
             ToolName::GetActor => "get_actor",
+            ToolName::SessionCustody => "session_custody",
+            ToolName::SessionLabEvidence => "session_lab_evidence",
+            ToolName::HuntQuery => "hunt_query",
+            ToolName::ShareDestinations => "share_destinations",
+            ToolName::ClusterOperation => "cluster_operation",
         }
     }
 
@@ -119,12 +160,17 @@ impl ToolName {
             ToolName::LookupAddress => "assistLookupAddress",
             ToolName::ExploitActivity => "assistExploitActivity",
             ToolName::GetActor => "assistGetActor",
+            ToolName::SessionCustody => "getSessionCustody",
+            ToolName::SessionLabEvidence => "getSessionLabEvidence",
+            ToolName::HuntQuery => "buildHuntQuery",
+            ToolName::ShareDestinations => "listShareDestinations",
+            ToolName::ClusterOperation => "getClusterOperation",
         }
     }
 
     /// Looks a tool up by its MCP name.
     pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|t| t.as_str() == s)
+        Self::every().find(|t| t.as_str() == s)
     }
 }
 
@@ -171,6 +217,17 @@ pub struct ApiSettings {
     /// Requests allowed in a burst, 1–1000.
     #[serde(default = "d_burst")]
     pub burst: u32,
+    /// HTTP(S) proxy for the API requests (`http://host:port` or `https://host:port`, no
+    /// credentials in the URL). Without it no proxy is used, whatever the environment says.
+    /// Never used for a loopback API.
+    #[serde(default)]
+    pub proxy: Option<String>,
+    /// Hosts reached without the proxy (`NO_PROXY` syntax: names, `.domain`, addresses, CIDR).
+    #[serde(default)]
+    pub no_proxy: Vec<String>,
+    /// Proxy credentials (`user:password`), from a variable or an owner-only file.
+    #[serde(default)]
+    pub proxy_credentials: Option<KeySource>,
 }
 
 fn d_timeout() -> u64 {
@@ -279,6 +336,13 @@ pub struct Limits {
     /// Longest MCP message accepted from the client, 4 KiB – 16 MiB.
     #[serde(default = "d_max_message")]
     pub max_message_bytes: usize,
+    /// Most leading bytes of each captured reference response a `session_lab_evidence` call
+    /// may ask for (`include_bytes`, shown as hex), 0–4096. 0 never returns bytes.
+    #[serde(default = "d_max_captured")]
+    pub max_captured_bytes: usize,
+    /// Longest rendering of a hunt query text (KQL, Lucene, values), 256–65536 characters.
+    #[serde(default = "d_max_query_text")]
+    pub max_query_text_chars: usize,
 }
 
 fn d_default_results() -> u32 {
@@ -317,6 +381,12 @@ fn d_max_window() -> u32 {
 fn d_max_message() -> usize {
     256 * 1024
 }
+fn d_max_captured() -> usize {
+    256
+}
+fn d_max_query_text() -> usize {
+    8192
+}
 
 impl Default for Limits {
     fn default() -> Self {
@@ -333,6 +403,8 @@ impl Default for Limits {
             default_window_hours: d_default_window(),
             max_window_hours: d_max_window(),
             max_message_bytes: d_max_message(),
+            max_captured_bytes: d_max_captured(),
+            max_query_text_chars: d_max_query_text(),
         }
     }
 }
@@ -342,6 +414,14 @@ impl Limits {
     pub fn text_policy(&self) -> TextPolicy {
         TextPolicy {
             max_chars: self.max_text_chars,
+            max_hex_bytes: self.max_hex_bytes,
+        }
+    }
+
+    /// Rendering policy for hunt query texts (longer, still bounded).
+    pub fn query_text_policy(&self) -> TextPolicy {
+        TextPolicy {
+            max_chars: self.max_query_text_chars,
             max_hex_bytes: self.max_hex_bytes,
         }
     }
@@ -361,7 +441,7 @@ impl Limits {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolSettings {
-    /// Enabled tools (all four by default).
+    /// Enabled tools (the four `assist` tools by default; the opt-in tools must be named).
     #[serde(default = "d_tools")]
     pub enabled: Vec<ToolName>,
 }
@@ -397,6 +477,63 @@ pub struct PrivacySettings {
     pub decoy_ids: DecoyIds,
 }
 
+/// The streamable-HTTP transport (`--transport http`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpSettings {
+    /// Address and port to listen on. A loopback address unless `allow_remote` is true.
+    #[serde(default = "d_listen")]
+    pub listen: String,
+    /// Path of the MCP endpoint.
+    #[serde(default = "d_http_path")]
+    pub path: String,
+    /// Bearer token every HTTP request must carry (from a variable or an owner-only file,
+    /// 32–4096 visible ASCII characters).
+    #[serde(default = "d_http_token")]
+    pub token: KeySource,
+    /// Allow a non-loopback listen address (put TLS in front: this server speaks plain HTTP).
+    #[serde(default)]
+    pub allow_remote: bool,
+    /// Accepted `Host` header values (DNS-rebinding protection). Default: `localhost`,
+    /// `127.0.0.1`, `::1` and the listen address.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    /// Accepted browser `Origin`s (`scheme://host:port`). Default: none, so a request that
+    /// carries an `Origin` header (a browser page) is refused.
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+    /// HTTP requests handled at once, 1–1024; further requests get 503.
+    #[serde(default = "d_http_in_flight")]
+    pub max_in_flight: usize,
+}
+
+fn d_listen() -> String {
+    "127.0.0.1:8765".into()
+}
+fn d_http_path() -> String {
+    "/mcp".into()
+}
+fn d_http_token() -> KeySource {
+    KeySource::Env(DEFAULT_HTTP_TOKEN_ENV.to_owned())
+}
+fn d_http_in_flight() -> usize {
+    32
+}
+
+impl Default for HttpSettings {
+    fn default() -> Self {
+        Self {
+            listen: d_listen(),
+            path: d_http_path(),
+            token: d_http_token(),
+            allow_remote: false,
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+            max_in_flight: d_http_in_flight(),
+        }
+    }
+}
+
 /// The whole configuration, as written by the operator.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -415,6 +552,9 @@ pub struct Config {
     /// Privacy.
     #[serde(default)]
     pub privacy: PrivacySettings,
+    /// Streamable-HTTP transport.
+    #[serde(default)]
+    pub http: HttpSettings,
 }
 
 /// A checked configuration with parsed URLs.
@@ -426,6 +566,10 @@ pub struct Settings {
     pub api_base: Url,
     /// Console base URL (path ends with `/`).
     pub console_base: Option<Url>,
+    /// Proxy for the API requests (`None` for a loopback API or when none is configured).
+    pub proxy: Option<Url>,
+    /// Listen address of the HTTP transport.
+    pub http_listen: SocketAddr,
 }
 
 impl Config {
@@ -441,11 +585,15 @@ impl Config {
                 max_concurrent_requests: d_conc(),
                 requests_per_minute: d_rate(),
                 burst: d_burst(),
+                proxy: None,
+                no_proxy: Vec::new(),
+                proxy_credentials: None,
             },
             console: None,
             limits: Limits::default(),
             tools: ToolSettings::default(),
             privacy: PrivacySettings::default(),
+            http: HttpSettings::default(),
         }
     }
 
@@ -488,6 +636,18 @@ impl Config {
                 None => cfg.console = Some(ConsoleSettings::with_base(url)),
             }
         }
+        if let Some(proxy) = env.var("RSH_MCP_PROXY") {
+            cfg.api.proxy = Some(proxy).filter(|p| !p.trim().is_empty());
+        }
+        if let Some(file) = env.var("RSH_MCP_PROXY_CREDENTIALS_FILE") {
+            cfg.api.proxy_credentials = Some(KeySource::File(PathBuf::from(file)));
+        }
+        if let Some(listen) = env.var("RSH_MCP_HTTP_LISTEN") {
+            cfg.http.listen = listen;
+        }
+        if let Some(file) = env.var("RSH_MCP_HTTP_TOKEN_FILE") {
+            cfg.http.token = KeySource::File(PathBuf::from(file));
+        }
         if let Some(list) = env.var("RSH_MCP_TOOLS") {
             let mut enabled = Vec::new();
             for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -520,15 +680,10 @@ impl Config {
         )?;
         range("api.requests_per_minute", a.requests_per_minute, 1, 6000)?;
         range("api.burst", a.burst, 1, 1000)?;
-        if let KeySource::Env(name) = &a.key
-            && (name.is_empty()
-                || name.len() > 128
-                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-        {
-            return Err(ConfigError::Invalid(
-                "api.key.env",
-                "a variable name of letters, digits and `_`".into(),
-            ));
+        env_name("api.key.env", &a.key)?;
+        env_name("http.token.env", &self.http.token)?;
+        if let Some(c) = &a.proxy_credentials {
+            env_name("api.proxy_credentials.env", c)?;
         }
         let l = &self.limits;
         range("limits.max_results", l.max_results, 1, 500)?;
@@ -568,6 +723,13 @@ impl Config {
             4096,
             16 << 20,
         )?;
+        range("limits.max_captured_bytes", l.max_captured_bytes, 0, 4096)?;
+        range(
+            "limits.max_query_text_chars",
+            l.max_query_text_chars,
+            256,
+            65536,
+        )?;
         if self.tools.enabled.is_empty() {
             return Err(ConfigError::Invalid(
                 "tools.enabled",
@@ -590,6 +752,23 @@ impl Config {
             }
             None => None,
         };
+        let proxy = match &self.api.proxy {
+            Some(p) if !is_loopback(&api_base) => Some(proxy_url(p)?),
+            _ => None,
+        };
+        if self.api.no_proxy.len() > 256
+            || self
+                .api
+                .no_proxy
+                .iter()
+                .any(|h| h.is_empty() || h.len() > 255 || !h.bytes().all(no_proxy_byte))
+        {
+            return Err(ConfigError::Invalid(
+                "api.no_proxy",
+                "at most 256 host names, domains, addresses or CIDR blocks".into(),
+            ));
+        }
+        let http_listen = http_settings(&self.http)?;
         let mut config = self;
         config.tools.enabled.sort();
         config.tools.enabled.dedup();
@@ -597,8 +776,105 @@ impl Config {
             config,
             api_base,
             console_base,
+            proxy,
+            http_listen,
         })
     }
+}
+
+/// A key source naming a variable must name a plausible one.
+fn env_name(setting: &'static str, source: &KeySource) -> Result<(), ConfigError> {
+    if let KeySource::Env(name) = source
+        && (name.is_empty()
+            || name.len() > 128
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        return Err(ConfigError::Invalid(
+            setting,
+            "a variable name of letters, digits and `_`".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn no_proxy_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'/' | b'*' | b'[' | b']')
+}
+
+/// Parses a proxy URL: `http` or `https`, a host, no credentials, no path beyond `/`, no query
+/// or fragment.
+pub fn proxy_url(s: &str) -> Result<Url, ConfigError> {
+    const NAME: &str = "api.proxy";
+    let u = Url::parse(s.trim()).map_err(|e| ConfigError::Invalid(NAME, e.to_string()))?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return Err(ConfigError::Invalid(
+            NAME,
+            "scheme must be http or https".into(),
+        ));
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(ConfigError::Invalid(
+            NAME,
+            "credentials in the proxy URL; use api.proxy_credentials".into(),
+        ));
+    }
+    if u.host_str().is_none_or(str::is_empty) {
+        return Err(ConfigError::Invalid(NAME, "no host".into()));
+    }
+    if u.query().is_some() || u.fragment().is_some() || !matches!(u.path(), "" | "/") {
+        return Err(ConfigError::Invalid(
+            NAME,
+            "a proxy URL is scheme, host and port only".into(),
+        ));
+    }
+    Ok(u)
+}
+
+/// Checks the HTTP transport settings; returns the listen address.
+fn http_settings(h: &HttpSettings) -> Result<SocketAddr, ConfigError> {
+    let listen: SocketAddr = h.listen.trim().parse().map_err(|_| {
+        ConfigError::Invalid(
+            "http.listen",
+            "an address and port such as 127.0.0.1:8765".into(),
+        )
+    })?;
+    if !listen.ip().is_loopback() && !h.allow_remote {
+        return Err(ConfigError::Invalid(
+            "http.listen",
+            "not a loopback address; set http.allow_remote = true to listen beyond this host"
+                .into(),
+        ));
+    }
+    let path_ok = h.path.starts_with('/')
+        && h.path.len() <= 128
+        && !h.path.contains("..")
+        && !h.path.contains("//")
+        && h.path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'));
+    if !path_ok {
+        return Err(ConfigError::Invalid(
+            "http.path",
+            "an absolute path of letters, digits, `/`, `-`, `_` and `.`".into(),
+        ));
+    }
+    range("http.max_in_flight", h.max_in_flight, 1, 1024)?;
+    for (name, list) in [
+        ("http.allowed_hosts", &h.allowed_hosts),
+        ("http.allowed_origins", &h.allowed_origins),
+    ] {
+        if list.len() > 64
+            || list.iter().any(|v| {
+                v.is_empty() || v.len() > 255 || !v.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            })
+        {
+            return Err(ConfigError::Invalid(
+                name,
+                "at most 64 values of visible ASCII".into(),
+            ));
+        }
+    }
+    Ok(listen)
 }
 
 fn range<T: PartialOrd + std::fmt::Display>(

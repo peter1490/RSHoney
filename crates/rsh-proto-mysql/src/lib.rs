@@ -61,17 +61,19 @@ pub use handler::{
 };
 pub use io::PrefixedIo;
 pub use persona::{
-    AccountMatch, AdmissionPoint, AuthConfig, AuthRule, ChangeUserAuth, CharsetEntry, Charsets,
-    Clock, CollationEntry, ColumnTemplate, Compression, ConnType, DatabaseAccess, Diagnostics,
-    EarlyData, ErrorSpec, FastAuth, Field, Greeting, IdRange, Item, KeyPair, LimitAction, Limits,
-    LinkedVariables, MalformedScramble, MyPersona, OutOfOrderSeq, Pacing, PersonaError, Plugin,
-    PrepareMiss, Protocol, REQUIRED_ERRORS, ScrambleRule, SessionConfig, SetOptionReply,
-    SwitchScramble, Timeout, Timeouts, TlsConfig, TlsResponseCaps, TrackConfig, Variable,
+    AccountMatch, AdmissionPoint, AuthConfig, AuthFactor, AuthRule, BulkConfig, BulkInsertId,
+    CacheMetadata, ChangeUserAuth, CharsetEntry, Charsets, Clock, CollationEntry, ColumnTemplate,
+    CommandReply, Compression, ConnType, Cursors, DatabaseAccess, Diagnostics, EarlyData,
+    ErrorSpec, FactorAnswer, FastAuth, Field, Greeting, IdRange, Item, KeyPair, LimitAction,
+    Limits, LinkedVariables, MalformedScramble, MariaDb, MyPersona, OptionalMetadata,
+    OutOfOrderSeq, Pacing, PersonaError, Plugin, PrepareMiss, Protocol, REQUIRED_ERRORS,
+    ReplicationReplies, ScrambleRule, SessionConfig, SetOptionReply, SwitchScramble, Timeout,
+    Timeouts, TlsConfig, TlsResponseCaps, TrackConfig, UnitColumn, UnitValue, Variable,
 };
 pub use responder::{
     Answer, Cell, DescriptorError, Effect, ErrorOut, Exchanges, FallbackResponder, MissResponder,
-    OkInfo, PreparedInfo, QueryPath, QueryRequest, QueryResponder, RecordedResponder, SessionState,
-    Statement, StatementResult,
+    OkInfo, PreparedInfo, QueryPath, QueryRequest, QueryResponder, RecordedResponder,
+    SelectUserVariables, SessionState, Statement, StatementResult, UserValueKind,
 };
 pub use upload::{
     MemoryUploadSink, NullUploadSink, SinkError, StoredUpload, UploadMeta, UploadOrigin,

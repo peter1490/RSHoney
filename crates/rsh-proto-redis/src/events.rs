@@ -145,6 +145,8 @@ pub enum EndReason {
     ServerShutdown,
     /// A `protocol.close_commands` command.
     PolicyClose,
+    /// `ACL DELUSER` removed the user the connection was logged in as.
+    UserDeleted,
     /// Transport error.
     Io {
         /// Error text.
@@ -170,6 +172,15 @@ pub enum AnomalyKind {
     InlineRefused,
     /// Command name that is not printable ASCII.
     BinaryCommandName,
+    /// A full resynchronisation sent the connection's view of the keyspace (size, keys and
+    /// SHA-256 of the RDB in the detail).
+    ReplicaSync,
+    /// A replication payload over `replication.max_payload_bytes`: not sent.
+    PayloadLimit,
+    /// Server-wide state full (ACL users per scope): the change is refused.
+    StateFull,
+    /// A replica fell behind the replication stream: commands were skipped.
+    ReplicaLagged,
 }
 
 /// Event payloads.

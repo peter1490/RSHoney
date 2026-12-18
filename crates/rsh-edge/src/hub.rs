@@ -7,8 +7,10 @@
 //!
 //! * a stream of [`HubPacket`] `(sensor id, receive time, packet bytes)`;
 //! * [`HubHandle::send`]`(sensor id, packet bytes)`;
-//! * per-sensor state, liveness, counters ([`HubHandle::status`]) and run-time revocation
-//!   ([`HubHandle::revoke`]).
+//! * per-sensor state, liveness, counters ([`HubHandle::status`]), run-time revocation
+//!   ([`HubHandle::revoke`]) and its reversal ([`HubHandle::unrevoke`],
+//!   [`HubHandle::reinstate`]), so a revoked key can be authorised again without restarting
+//!   the hub (the other sensors' sessions are untouched).
 //!
 //! Sensors are authenticated by their WireGuard key. A datagram from an unknown or revoked
 //! key gets **no answer at all**: the hub never sends cookie replies (under handshake load it
@@ -330,7 +332,8 @@ impl Hub {
     }
 
     /// Revokes a sensor by id: its session is destroyed at once and its key is refused from
-    /// now on (until the process restarts with a configuration that lists it again).
+    /// now on, until [`unrevoke`](Self::unrevoke) or [`reinstate`](Self::reinstate) lifts the
+    /// revocation (or the process restarts with a configuration that lists it again).
     pub fn revoke(&mut self, id: &str) -> bool {
         let Some(slot) = self.by_id.remove(id) else {
             return false;
@@ -346,6 +349,53 @@ impl Hub {
             });
         }
         true
+    }
+
+    /// Lifts the revocation of `key`: its handshakes are no longer refused as revoked and
+    /// [`add_sensor`](Self::add_sensor) accepts it again. The key is *not* authorised by this
+    /// call: until it is added, its handshakes are ignored as unknown, like any key that is
+    /// not configured. Returns whether the key was revoked. Other sensors are untouched.
+    pub fn unrevoke(&mut self, key: &PublicKey) -> bool {
+        let was = self.revoked.remove(key);
+        if was {
+            self.observer
+                .on_event(&EdgeEvent::KeyUnrevoked { public_key: *key });
+        }
+        was
+    }
+
+    /// Authorises `entry` even if its key was revoked: the revocation is lifted and the sensor
+    /// added, as one step. When the sensor cannot be added (duplicate id or key, too many
+    /// sensors, unreadable pre-shared key) the revocation, if there was one, stays in force
+    /// and the error is returned.
+    pub fn reinstate(&mut self, entry: SensorEntry) -> Result<(), HubError> {
+        let key = entry.public_key;
+        let was = self.revoked.remove(&key);
+        match self.add_sensor(entry) {
+            Ok(()) => {
+                if was {
+                    self.observer
+                        .on_event(&EdgeEvent::KeyUnrevoked { public_key: key });
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if was {
+                    self.revoked.insert(key);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Whether `key` is revoked.
+    pub fn is_revoked(&self, key: &PublicKey) -> bool {
+        self.revoked.contains(key)
+    }
+
+    /// Every revoked key (unordered).
+    pub fn revoked_keys(&self) -> Vec<PublicKey> {
+        self.revoked.iter().copied().collect()
     }
 
     /// Status of every sensor.
@@ -617,7 +667,9 @@ pub struct HubPacket {
 enum Command {
     Send(String, Bytes),
     Revoke(String, oneshot::Sender<bool>),
+    Unrevoke(PublicKey, oneshot::Sender<bool>),
     Add(SensorEntry, oneshot::Sender<Result<(), HubError>>),
+    Reinstate(SensorEntry, oneshot::Sender<Result<(), HubError>>),
     Status(oneshot::Sender<(Vec<SensorStatus>, HubCounters, u64)>),
     Shutdown,
 }
@@ -652,6 +704,28 @@ impl HubHandle {
             return false;
         }
         rx.await.unwrap_or(false)
+    }
+
+    /// Lifts the revocation of `key` at run time ([`Hub::unrevoke`]). Returns whether the key
+    /// was revoked (`false` too when the hub stopped).
+    pub async fn unrevoke(&self, key: PublicKey) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self.cmd.send(Command::Unrevoke(key, tx)).await.is_err() {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    /// Authorises a sensor at run time even if its key was revoked ([`Hub::reinstate`]):
+    /// re-adding a revoked key needs no hub restart.
+    pub async fn reinstate(&self, entry: SensorEntry) -> Result<(), HubError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd
+            .send(Command::Reinstate(entry, tx))
+            .await
+            .map_err(|_| HubError::Key("hub stopped".into()))?;
+        rx.await
+            .unwrap_or_else(|_| Err(HubError::Key("hub stopped".into())))
     }
 
     /// Authorises a sensor at run time.
@@ -750,7 +824,9 @@ pub fn spawn(
                     match cmd {
                         Some(Command::Send(sensor, packet)) => { let _ = hub.send(&sensor, &packet, &mut io); }
                         Some(Command::Revoke(sensor, tx)) => { let _ = tx.send(hub.revoke(&sensor)); }
+                        Some(Command::Unrevoke(key, tx)) => { let _ = tx.send(hub.unrevoke(&key)); }
                         Some(Command::Add(entry, tx)) => { let _ = tx.send(hub.add_sensor(entry)); }
+                        Some(Command::Reinstate(entry, tx)) => { let _ = tx.send(hub.reinstate(entry)); }
                         Some(Command::Status(tx)) => { let _ = tx.send((hub.status(), hub.counters().clone(), inbound_dropped)); }
                         Some(Command::Shutdown) | None => return Ok(()),
                     }

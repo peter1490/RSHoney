@@ -123,6 +123,16 @@ impl<K: Ord + Clone, V> LruMap<K, V> {
         self.entries.iter().map(|(k, (v, _))| (k, v))
     }
 
+    /// Entries with keys after `start` (bound), in key order, without marking them used.
+    pub fn range_from<'a>(
+        &'a self,
+        start: std::ops::Bound<&K>,
+    ) -> impl Iterator<Item = (&'a K, &'a V)> + 'a {
+        self.entries
+            .range((start, std::ops::Bound::Unbounded))
+            .map(|(k, (v, _))| (k, v))
+    }
+
     /// Entries in key order, mutable (does not mark them used).
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
         self.entries.iter_mut().map(|(k, (v, _))| (k, v))

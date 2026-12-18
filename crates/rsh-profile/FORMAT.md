@@ -19,6 +19,7 @@ marked UNVERIFIED).
   signature.yaml                    optional  detached signature over manifest.yaml
   coverage.yaml                     optional  compiler report, exposed as opaque data
   routes/<name>.yaml                profile routes (any number of files)
+  interim/<name>.yaml               optional  interim (1xx) responses of routes (§7.8)
   flows/<name>.yaml                 one state machine per file
   blobs/<sha256>                    bodies and static assets, named by the SHA-256 of their bytes
   handlers/<id>.wasm                optional scripted handlers
@@ -29,7 +30,7 @@ marked UNVERIFIED).
 
 - Any other path is refused (`unexpected file in bundle layout`). Names starting with `.` are
   ignored by the directory reader. Symbolic links are refused. Depth is at most 3.
-- `<name>` of route and flow files is free (`[A-Za-z0-9._-]`, `.yaml`). `<id>` of handlers and
+- `<name>` of route, interim and flow files is free (`[A-Za-z0-9._-]`, `.yaml`). `<id>` of handlers and
   packs follows the identifier rule below.
 - `blobs/<sha256>`: 64 lower-case hex digits; the content must hash to the name.
 - Default size limits (configurable through `LoadOptions`): YAML file 4 MiB, other file 64 MiB,
@@ -91,7 +92,9 @@ layers: [ LayerSpec ]                        # §7.1
 credentials: [ CredentialSpec ]              # §7.5
 honeytokens: [ { id, kind, description? } ]  # §8.3
 miss: { fallback: <route-id> }               # §7.4
-limits: { max_inspect_body, max_render_bytes, max_reflect_bytes, max_fields, max_headers, max_eval_depth }
+limits: { max_inspect_body, max_render_bytes, max_reflect_bytes, max_fields, max_headers, max_eval_depth,
+          max_state_retries, max_auth_exchanges, max_auth_token_bytes,
+          max_handler_effects, max_handler_state_keys, max_handler_state_bytes }
 ```
 
 **Gate.** `GateStatus` is `NotMeasured` without `measured`, `Passed` when every measured value
@@ -100,7 +103,10 @@ meets its threshold (parities ≥, counts ≤, required booleans true), else `Fa
 
 **Limits** (defaults): body bytes inspected by matchers 64 KiB; rendered output 16 MiB;
 reflected request value 8 KiB (before encoding); parsed fields (query, form, cookies) 256;
-headers inspected 256; variable evaluation depth 32. Near misses reported: 8.
+headers inspected 256; variable evaluation depth 32. Near misses reported: 8. Retries of a
+flow commit after a conflict 4 (0 allowed); token exchanges in progress 4096; authentication
+token or Digest header 16 KiB; effects of one handler answer (each list) 64; handler variables
+per scope 256 and 64 KiB serialised.
 
 ## 4. Routes: `routes/*.yaml`, `vuln-packs/<id>/routes/*.yaml`
 
@@ -127,13 +133,16 @@ routes:
 | key | form | semantics |
 |---|---|---|
 | `exact` | `{ method: ByteLit, target: ByteLit }` | raw method and raw request-target, byte for byte (no normalisation, query included) |
-| `exact_rendered` | `{ method: ByteLit, target: Template }` | as `exact`, with a target rendered once per decoy when the runtime is instantiated. The template may read persona facts only (`${fact.canonical_host}`); a fact the decoy lacks refuses instantiation. For absolute-form (`http://host/…`) and authority-form (`host:port`) targets that name the decoy's own host |
+| `exact_rendered` | `{ method: ByteLit, target: Template }` | as `exact`, with a target rendered once per decoy when the runtime is instantiated. The template may read persona facts (`${fact.canonical_host}`) and the local address of the connection (`${req.local_ip}`, `${req.local_port}`, `${req.local_host}`: the IP, bracketed for IPv6); a target that reads the local address is rendered for each request instead. A fact the decoy lacks refuses instantiation. For absolute-form (`http://${req.local_host}/…`) and authority-form (`host:port`) targets that name the decoy's own host |
 | `parametric` | `{ method?: BytesMatch, path: Pattern, normalise?: [step], case_insensitive?: bool, query?: BytesMatch }` | the path (target before `?`, after the authority in absolute-form) matches the pattern after the normalisation steps; `query` matches the raw query (empty when absent) |
 | `class` | `{ validated: bool, validation?: string }` | selected by `when` (required). Only `validated: true` rules answer; others only ever provide a degraded answer to a miss |
 
 **Path patterns**: `/`-separated literal segments; `{name}` captures one whole segment;
-`prefix{name}suffix` captures the middle of a segment (non-empty); a trailing `{name*}` captures
-the remaining segments (at least one, possibly empty), joined by `/`. Parameter names
+`prefix{name}suffix` captures the middle of a segment (non-empty); a segment may hold several
+parameters separated by literals (`{name}.{ext}`, `v{major}_{minor}`): each captures up to the
+next occurrence of the literal that follows it (leftmost split, every capture non-empty);
+adjacent parameters are refused. A trailing `{name*}` captures the remaining segments (at least
+one, possibly empty), joined by `/`. Parameter names
 `[A-Za-z0-9_-]+`, unique per pattern. `case_insensitive` applies to literal parts only.
 Captured values are the (normalised) bytes; templates read them as `${param.<name>}`.
 
@@ -163,7 +172,8 @@ A condition is one single-key map (or a string for none). All byte comparisons a
 | `anomaly` | string | the engine reported this parser anomaly (`bare-lf`, …) |
 | `flow_state` | `{ flow, in: [state] }` | current state of the flow instance |
 | `flow_var` | `{ flow, var, int?: Range, text?: BytesMatch }` | value of a flow variable |
-| `auth` | `{ state: none\|accepted\|rejected, extractor?: id }` | verdict of the auth policy on credentials extracted from this request (§7.5): `none` no credential; `accepted` at least one accepted; `rejected` at least one and none accepted |
+| `auth` | `{ state: none\|accepted\|rejected\|challenged\|failed, extractor?: id, failure?: malformed\|unsupported\|mismatch\|stale\|replayed }` | verdict of the auth policy on credentials extracted from this request (§7.5): `none` no credential; `accepted` at least one accepted; `rejected` at least one and none accepted; `challenged` a token exchange calls for another leg (`${auth.challenge}` holds it); `failed` a token or Digest response was malformed, out of sequence, stale or for another realm. `failure` (only with `state: failed`) narrows `failed` to one kind (§7.5) |
+| `request_count` | `{ scope?: session\|actor\|decoy, min?, max? }` | the number of requests of the scope (session: the connection for HTTP/1), this one included, is in the range. Counters live in the `StateStore` (`count/requests`, scope TTL) and exist only for scopes some condition or `request_count(…)` template (§6.2) reads |
 
 **BytesMatch** — every field that is set must hold:
 `normalise: [step]` (applied first), `case_insensitive: bool` (ASCII, applies to `equals`,
@@ -217,6 +227,13 @@ response:
 | `literal: ByteLit` | inline bytes |
 | `seeded: <id>` | a pack's seeded content (pack routes only) |
 
+`encode` (optional, beside the source) compresses the rendered body: `{ gzip: { level, mtime,
+xfl, os, name? } }` writes one RFC 1952 member whose header fields are exactly those given
+(`name` sets FLG.FNAME; no NUL), or `{ deflate: { level, zlib } }` a zlib stream (`zlib: true`)
+or raw DEFLATE data. `level` is 0–10. Every field is required: the bytes of a real server's
+compressed answer depend on them. `${body.length}` is the encoded length; the template writes
+`Content-Encoding` itself. Static bodies are encoded once at load.
+
 ## 5. Variables
 
 Declared in `profile.yaml` (`variables`), `pack.yaml` (`variables`), routes (`vars`) and text
@@ -230,7 +247,7 @@ documents. Exactly one generator per variable, plus `scope`:
 | `clock` | `{ format: TimeFormat, offset_secs?: i64 }` | current time from `Env` |
 | `file_time` | `{ from: TimeSource, format: TimeFormat }` | a fixed point in time |
 | `uptime` | `{ boot: TimeSource, unit?: TimeUnit, number?: NumberFormat }` | now − boot |
-| `random` | `{ chars: { length, alphabet } }`, `{ guid: { upper?, braces?, compact?, version4?: true } }`, `{ hex: { bytes, upper? } }`, `{ base64: { bytes, url_safe?, pad?: true } }`, `{ integer: { min, max, number? } }` | randomness from `Env`; lengths 1…4096 |
+| `random` | `{ chars: { length, alphabet } }`, `{ guid: { upper?, braces?, compact?, version4?: true } }`, `{ hex: { bytes, upper? } }`, `{ base64: { bytes, url_safe?, pad?: true } }`, `{ integer: { min, max, number? } }`, `{ one_of: { values: [ByteLit], weights?: [u32] } }`, `{ chars_range: { min_length, max_length, alphabet } }`, `{ bytes: { min_length, max_length, encoding?: raw } }` | randomness from `Env`; lengths 1…4096 (see below for the last three) |
 | `counter` | `{ start?: 0, step?: 1, scope: session\|actor\|decoy, number? }` | `start + (n−1)·step` for the n-th response that uses it within the scope |
 | `reflect` | `{ part: <request source>, encode?: [encoder], max_len?, default?: ByteLit }` | a request part (same names as `${req.…}`), truncated to `max_len`, encoded in order |
 | `digest` | `{ algorithm: md5\|sha1\|sha256, of: Template, encoding?: hex\|hex_upper\|base64\|base64_url, truncate? }` | digest of a rendered template |
@@ -244,6 +261,19 @@ documents. Exactly one generator per variable, plus `scope`:
   `microseconds`, `nanoseconds`. **NumberFormat**: `{ base?: decimal|hex, upper?, width? }`.
 - **Alphabets**: `digits`, `hex_lower`, `hex_upper`, `lower`, `upper`, `lower_alnum`,
   `upper_alnum`, `alnum`, `base64`, `base64_url`, `{ custom: "chars" }` (ASCII, no repeats).
+- `random: { one_of: { values: [a, b, c], weights: [5, 1, 1] } }` picks one of 1…4096 values
+  (ByteLit, each ≤ 4096 bytes), uniformly when `weights` is absent or empty, otherwise with
+  probability `weight / sum` (one non-negative weight per value, sum > 0; a zero weight is never
+  picked).
+- `random: { chars_range: { min_length: 8, max_length: 12, alphabet: alnum } }` draws the length
+  uniformly in `[min_length, max_length]`, then each character uniformly from the alphabet.
+  `0 ≤ min_length ≤ max_length`, `1 ≤ max_length ≤ 4096`.
+- `random: { bytes: { min_length: 16, max_length: 16, encoding: hex } }` draws that many random
+  bytes (same length rule; the length counts raw bytes, before encoding) and writes them as
+  `raw` (default: the bytes themselves), `hex`, `hex_upper`, `base64`, `base64_no_pad`,
+  `base64_url` or `base64_url_no_pad` (RFC 4648 alphabets; `_no_pad` drops `=`).
+- Every `random` form takes `scope` like any generator (`request` default) and is usable in
+  profile, pack, route and text variables.
 - **Scope** (`request` default): `request` values are generated once per response and shared by
   every use in it; `session`, `actor`, `decoy` values are generated once and kept in the
   `StateStore` (first writer wins, `put_if_absent`) for the scope's TTL. `counter` takes its
@@ -269,15 +299,26 @@ query) render as empty; a missing persona fact or an unresolvable honeytoken is 
 | `req.method`, `req.target`, `req.path`, `req.query`, `req.version`, `req.body`, `req.host` | raw request parts (`req.body`: inspected prefix) |
 | `req.header.<Name>` | first header value, name case-insensitive |
 | `req.query.<n>`, `req.form.<n>`, `req.cookie.<n>` | first field value (decoded); the name may contain dots |
-| `req.peer_ip`, `req.peer_port`, `req.local_ip`, `req.local_port`, `req.sni` | connection |
+| `req.peer_ip`, `req.peer_port`, `req.local_ip`, `req.local_port`, `req.local_host`, `req.sni` | connection (`req.local_host`: the local IP, bracketed for IPv6, as in a URI) |
 | `param.<name>` | parametric route parameter |
 | `flow.<flow>.state`, `flow.<flow>.vars.<var>` | flow instance (after this request's transitions) |
 | `auth.username`, `auth.domain`, `auth.principal` | first extracted credential / accepted principal |
+| `auth.challenge` | the token a token exchange answers with (raw bytes: write `${auth.challenge \| base64}`), or the fresh Digest nonce (already encoded) |
 | `honeytoken.<id>` | honeytoken value (§8.3) |
 | `body.length` | rendered body length (status, headers, trailers only) |
 | `in.<name>` | caller input (text templates only) |
+| `request_count(scope=session, offset=1, step=1, floor=…)` | `max(floor, offset + step × (n − 1))` in decimal, where n is the number of requests of the scope this one included (§4.2 `request_count`; the first request is n = 1). Arguments are optional `name=value` pairs separated by commas, in any order: `scope` (`session` default, `actor`, `decoy`), `offset` (i64, default 1), `step` (i64, default 1, may be negative), `floor` (i64, default none). No request in texts |
 
 Request-derived values are truncated to `max_reflect_bytes` before filters.
+
+`request_count(…)` makes the countdowns some servers write per connection: Apache's
+`Keep-Alive: timeout=5, max=100` lowers `max` by one per request on the connection, so
+`"timeout=5, max=${request_count(offset=100, step=-1, floor=0)}"` writes `max=100` on the
+first request, `max=99` on the second, and so on down to `0`. Reading it makes the counter of
+its scope exist (as an `auth` or `request_count` condition does); the counter is incremented
+once per request, by `Runtime::respond`, or by `Runtime::check_head` when the request goes
+through it. A value read from a variable is computed like any request-derived value (not
+cached, `scope: request` recommended).
 
 ### 6.3 Filters
 
@@ -313,6 +354,24 @@ For a request, the first layer whose `answers_when` holds is searched. If nothin
 `on_no_match: next` continues with the following layers (each still gated by `answers_when`);
 `miss` stops.
 
+A layer may rewrite the HTTP answers of the layers behind it (a reverse proxy adding `Via`, a
+framework removing `Server`):
+
+```yaml
+wrap:
+  - when: Condition                # optional
+    status: { min: 200, max: 299 } # optional, on the status code
+    remove_headers: [Server]       # every occurrence, case-insensitive
+    set_headers: [[Server, nginx]] # replaces the first of that name in place, drops the others; appended if absent
+    prepend_headers: [ … ]         # before the first header
+    append_headers: [[Via, 1.1 edge]]
+```
+
+When a route of layer *n* answers, the wraps of layers *n−1* … *0* apply in that order
+(nearest first), each in the order listed, with templates that see the request and the flows
+after this request's transitions. `set_headers` takes `[name, value]` pairs only. Wraps never
+touch raw answers or bodies. A wrap on the innermost layer has no effect (warned at load).
+
 ### 7.2 Order within a layer
 
 1. **Exact**: routes whose (method, target) equal the request's raw bytes (`exact`, and
@@ -330,7 +389,7 @@ whose `when` failed are reported as near misses.
 The answer's annotations carry the route id, `source` (`exact` for exact and parametric
 tiers, `class`, or `degraded`), tier, layer, parameters, vuln pack and stage, signature (route
 `signature`, else the pack's), hand-off, honeytokens emitted, flow state changes, credential
-attempts, handler, evidence.
+attempts, handler, evidence, the timing split (§7.6) and the tags a handler set (§10).
 
 ### 7.4 Misses
 
@@ -361,6 +420,105 @@ Every extractor whose `when` holds and that yields a username or a password prod
 `AuthPolicy` with service `http`. This happens before route selection, for every request,
 including misses. `json` reads a top-level string member of a JSON object body.
 
+An extractor with `scheme` (and no `username`, `password` or `domain`) runs a
+challenge–response scheme carried in a header:
+
+```yaml
+  - id: ntlm
+    when: Condition
+    mechanism: ntlm
+    scheme: { token_exchange: { mechanism: ntlm|spnego, scheme: NTLM, header?: authorization, service?: http } }
+  - id: digest
+    mechanism: http-digest
+    scheme:
+      digest:
+        realm: "${fact.realm}"            # facts and literals only
+        scheme?: Digest
+        header?: authorization
+        algorithms: [md5, md5-sess, sha-256, sha-256-sess]
+        nonce: { bytes: 32, encoding: hex|hex_upper|base64|base64_url, lifetime_secs: 300 }
+        service?: http
+```
+
+- `token_exchange`: the header value is `<scheme> <base64 token>` (scheme without case, token
+  ≤ `max_auth_token_bytes`). Each token is given to the caller's
+  `rsh_base::TokenExchangeFactory` exchange of this connection (`ConnInfo::session_id`; one
+  is started on the first leg, and again when the exchange in progress refuses a token, so a
+  client that starts over is served). A leg that calls for another makes the extractor
+  `challenged` with the server's token in `${auth.challenge}`; the last leg yields the
+  exchange's credential and verdict (`accepted` / `rejected`); a refused or undecodable token,
+  or no factory configured, is `failed`. At most `max_auth_exchanges` exchanges are kept, the
+  oldest evicted first; `Runtime::end_session` drops a connection's.
+- `digest`: whenever `when` holds, a fresh nonce (issue time and a keyed hash, so no state is
+  kept per nonce) is offered as `${auth.challenge}` for the `WWW-Authenticate` template. A
+  response must name the realm, an allowed algorithm (absent: MD5), `qop` absent or `auth`, the
+  request target as `uri`, and a nonce this runtime issued within `lifetime_secs`; otherwise
+  the extractor is `failed`. The credential is a `ChallengeResponse` (scheme
+  `http-digest-<algorithm>`, challenge `realm:nonce:nc:cnonce:qop:method:uri`) and is
+  accepted only when it verifies against `AuthPolicy::known_password(service, user)` and
+  the policy then accepts that account. `userhash` is `failed`.
+
+Digest options (all optional; absent, a Digest extractor behaves as above):
+
+```yaml
+      digest:
+        ...
+        qop: [none, auth, auth-int]                         # accepted forms; default [none, auth]
+        nonce_count: { max_nonces: 4096, mode: increasing } # increasing (default) | sequential
+```
+
+- `qop` lists the accepted forms of a response: `none` (no `qop`, RFC 2069), `auth`,
+  `auth-int`. Another form is `failed` (`unsupported`). `auth-int` digests the entity body
+  (`HA2 = H(method:uri:H(body))`) and is verified only when the engine passed the whole body
+  (`body.len() == body_length`), otherwise `failed` (`unsupported`); such a response is
+  evaluated with the body, not by `check_head`. Its credential challenge has `:H(body)`
+  appended (`realm:nonce:nc:cnonce:qop:method:uri:hbody`).
+- `nonce_count` tracks the `nc` of each nonce in a table of at most `max_nonces` (1…100 000)
+  nonces; past that, the nonce first tracked is forgotten (it is then accepted again from any
+  count). Only responses with a `qop` carry `nc`; those must then have `nc` (1 to 8 hex digits,
+  not zero) and `cnonce`, else `failed` (`malformed`). A count is used once the response passes
+  the realm, target and nonce checks, whether or not the password verifies. `increasing`: a
+  count greater than every count already used for the nonce is fresh; `sequential`: only the
+  next one (the first is 1). Any other count is `failed` (`replayed`) and asks the policy
+  nothing: answer it as the profile says with `auth: { state: failed, failure: replayed }`.
+  The table belongs to the runtime instance (one decoy), in memory.
+
+**Failure kinds** (`auth: { state: failed, failure: … }`): `malformed` (a token that does not
+decode, an oversized or unparsable Digest header, a response missing `username`, `response`,
+`nonce` or `uri`, a bad `nc`, a token the exchange refused); `unsupported` (an algorithm, `qop`
+or `userhash` the profile does not accept, `auth-int` without the whole body, no token-exchange
+factory configured); `mismatch` (another realm or request target, a nonce this runtime did not
+issue); `stale` (an issued nonce older than `lifetime_secs`); `replayed` (§ above). A verdict
+supplied with `failed` carries its own kind.
+
+**External verdicts.** When the engine runs an exchange itself (an NTLM or Negotiate state
+machine of its own), it hands the runtime its verdict for the request through
+`rsh_profile::RequestExtras` (`Runtime::respond_with_extras`, `check_head_with_extras`,
+`respond_after_head_with_extras`, `respond_before_body_with_extras`):
+
+```rust
+let extras = RequestExtras::new().with_verdict("ntlm", AuthVerdict::Decided { credential, decision });
+// or AuthVerdict::Challenged { challenge: type2_token } / AuthVerdict::Failed { failure: AuthFailureSpec::Malformed }
+```
+
+Every extractor whose `when` holds and whose mechanism equals a supplied verdict's (ASCII case
+ignored; the first verdict of a mechanism counts, at most 16 per request) takes that verdict
+instead of reading its fields or stepping its token exchange, and the auth policy is not asked:
+`Decided` records the credential and decision (`accepted` / `rejected`, `${auth.username}`,
+`${auth.principal}`), `Challenged` makes it `challenged` with the given raw token as
+`${auth.challenge}`, `Failed` makes it `failed` with the given kind. Digest extractors never
+take verdicts. An extractor that only takes verdicts reads nothing from the request:
+
+```yaml
+  - id: ntlm-engine
+    when: { header: { name: Authorization, value: { prefix: "NTLM ", case_insensitive: true } } }
+    mechanism: ntlm
+    scheme: { external: { mechanism?: ntlm } }   # default: the extractor's mechanism
+```
+
+Without a verdict for its mechanism it extracts nothing (`auth` stays `none` for it). The
+plain methods pass no verdict, so profiles and engines that do not use them behave as before.
+
 ### 7.6 Latency
 
 ```yaml
@@ -373,6 +531,17 @@ latency:
 ```
 
 The plan carries `delay`, the target processing time; the caller pads its own time up to it.
+
+A class may split an answer's timing:
+
+```yaml
+    download: { split: { first_byte: { fixed_us: 900 }, per_chunk: { quantiles_us: [200, 400, 900] }, last_byte: { fixed_us: 50 } } }
+```
+
+`delay` is then the first-byte time and `annotations.timing` holds `first_byte`, one
+`chunk_gaps` entry per chunk after the first of a chunked body (from `per_chunk`, none when
+absent) and `last_byte` (the pause before the terminating chunk, or before the body of other
+framings; zero when absent). Splits do not nest. A handler may choose the class (§10).
 
 ### 7.7 Answers before the body
 
@@ -390,11 +559,60 @@ before_body: { body: drain }   # drain (default) | ignore
   the selected route has `before_body`, it answers (credentials are extracted then);
   otherwise nothing happens and the complete request is answered later as usual. A
   `before_body` route also answers complete requests the usual way.
+- `Runtime::check_head` is the variant whose selection sees credentials: it counts the request
+  and evaluates every extractor whose `when` and fields read only the head (header and
+  query fields, Basic, token exchanges, Digest), then answers when the selected route has
+  `before_body`. Otherwise it returns a `HeadCheck` that `Runtime::respond_after_head` takes
+  with the complete request: the request is not counted twice and no token is stepped twice.
+- With `check_head`, interim responses of the selected route marked `before: body` (§7.8) are
+  rendered on the head and returned by `HeadCheck::interim()`; the engine writes them before
+  reading the body, and `respond_after_head` does not repeat them.
 - `body: drain`: the body is read by its framing and discarded; the route's `connection`
   applies once it is gone (a `close` route closes after the body, or when the body timeout of
   the connection policy fires).
 - `body: ignore`: the body is not read; a `close` route closes at once, a `keep_alive` one
   parses what follows the head as the next request.
+
+### 7.8 Interim responses: `interim/*.yaml`
+
+Interim (1xx) responses a route's answer is preceded by, such as `100 Continue` or `103 Early
+Hints`, conditioned like routes. They are kept in their own files so that route documents do
+not change:
+
+```yaml
+interim:
+  - route: upload-form             # id of a profile or vuln-pack route (required)
+    when: { header: { name: Expect, value: { equals: 100-continue, case_insensitive: true } } }
+    before: body                   # answer (default) | body
+    status: HTTP/1.1 100 Continue  # Template: raw status line, without line ending
+    headers: []                    # as response headers (§4.3); optional
+    line_ending: crlf              # crlf (default) | lf
+    latency: think                 # optional latency class (§7.6); absent: no pause
+```
+
+- `route` must name a route of the bundle (`unknown route` otherwise). Entries of one route are
+  considered in file path order, then list order; every entry whose `when` holds is sent, in
+  that order. `when` is a condition (§4.2) evaluated like the route's own, in the route's scope
+  (its pack's flows, its parameters); templates see the route's variables, `param.*`,
+  `auth.*`, `request_count(…)`, flows as the request found them, but not `body.length` (an
+  interim response has no body).
+- `status` must render a status line whose code is 100…199 other than 101 (checked at load when
+  it is a literal; a rendered one that is not makes the answer `render_failed`).
+- `before: answer` entries are sent when the request is answered, before the answer
+  (`ResponsePlan::interim`). `before: body` entries belong to the moment the head is complete:
+  `Runtime::check_head` gives them for the route its selection finds (`HeadCheck::interim()`;
+  `when` must not test the body), and the answer `respond_after_head` computes then carries
+  no `before: body` entry (not even those of another route the complete request selects;
+  stateful values drawn for them are shared with the answer); an answer computed
+  without `check_head` (`respond`, `respond_before_body`, an early answer) carries them in
+  `ResponsePlan::interim` with the others.
+- Each one is a status line, its headers and an empty line, no body; the runtime adds nothing.
+  `InterimResponse::delay` is the pause before it (sampled from `latency`), counted from the
+  previous interim response or, for the first, from the end of the request (its head for
+  `HeadCheck::interim()`). `ResponsePlan::delay` still counts from the end of the request;
+  `ResponsePlan::delay_after_interim()` is what remains after the interim pauses.
+  `ResponsePlan::wire_bytes()` is the interim responses followed by the answer.
+- Wraps (§7.1) do not apply to interim responses.
 
 ## 8. Flows, packs, honeytokens
 
@@ -422,10 +640,17 @@ transitions:
   when the caller attributes no actor —, or the decoy).
 - On load, an instance whose state has expired moves to `then` (else `initial`), resetting the
   listed variables; repeated expiries are applied in one step.
-- A route's `events` are applied in order. For each, the first transition with that `on`, a
-  matching `from` and a true `guard` fires; guards see the effects of earlier events of the same
-  request. `set` templates see the state before the request. Events with no applicable
-  transition are reported as `ignored`. Responses render after all transitions.
+- A route's `events` are applied in order, then those its handler raised (§10). For each, the
+  first transition with that `on`, a matching `from` and a true `guard` fires; guards see the
+  effects of earlier events of the same request. `set` templates see the state before the
+  request. Events with no applicable transition are reported as `ignored`. Responses render
+  after all transitions.
+- Changed instances are written with `StateStore::compare_and_swap` against the value they
+  were loaded from. When another request changed one in between, the instances not written
+  yet are reloaded and the transitions and the answer evaluated again, up to
+  `max_state_retries` times (the handler is not called again; values already drawn from
+  stateful variables and honeytokens are kept); then the request is a `state_unavailable`
+  miss.
 - Every event a route names must have at least one transition (checked at load).
 
 ### 8.2 Vuln packs: `vuln-packs/<id>/pack.yaml`
@@ -464,16 +689,33 @@ values) are reported in `annotations.honeytokens`. An unresolved token fails the
 
 `profile.yaml` `texts` holds named templates for non-HTTP use (banners). They may use facts,
 variables that do not depend on the request, and caller inputs `${in.<name>}`
-(`Runtime::render_text`). The same language is available without a bundle through
+(`Runtime::render_text`). A text (or seeded content) whose value depends only on persona facts
+and literals is rendered once per runtime and cached. The same language is available without a bundle through
 `TextTemplates::from_yaml`, whose document has `encoders`, `variables` and `templates`.
 
 ## 10. Handlers
 
-A route with `response.handler` calls `HandlerHost::call` with the handler name and module
-bytes (as verified by the manifest), the route, the request view, connection, facts, flow
-instances, parameters and the route's `config`. It returns a status line (or none), headers,
-body, framing and connection disposition. Without a host, or when it fails, the request is a
-`Miss`.
+A route with `response.handler` calls `HandlerHost::call_with_effects` (by default
+`HandlerHost::call`) with the handler name and module bytes (as verified by the manifest), the
+route, the request view, connection, facts, flow instances, parameters, the route's `config`
+and the handler's own variables (`HandlerState`: one map per session and per actor, stored
+under `handler/<name>`). It returns a status line (or none), headers, body, framing and
+connection disposition. Without a host, or when it fails, the request is a `Miss`.
+
+Its effects (each list at most `max_handler_effects`):
+
+- `events`: flow events applied after the route's (§8.1); an unknown flow is reported as an
+  ignored change.
+- `honeytokens`: `mint { kind, placeholder }` resolves a token of `kind` (id
+  `handler:<name>:<hex of placeholder>`) through the `HoneytokenSource` and substitutes it for
+  every occurrence of the placeholder in headers and body (a `Content-Length` equal to the old
+  body length is updated); an unresolved token fails the handler. `register { kind, value }`
+  reports a value the handler planted itself (with the value).
+- `mutations`: `set`, `delete`, `add` on the handler's variables, written after the flows with
+  compare-and-swap; a mutation that would exceed `max_handler_state_keys` or
+  `max_handler_state_bytes` is skipped.
+- `latency_class`: a `latency.classes` name replacing the route's; unknown names are ignored.
+- `tags`: labels reported in `annotations.tags`.
 
 ## 11. Integrity and signature
 

@@ -1,10 +1,16 @@
-//! Advancing a world in time without changing anything an attacker may have seen.
+//! Advancing a world in time without contradicting anything an attacker may have seen.
 //!
-//! A refresh moves the reference time forward and appends what the elapsed time produced:
-//! new mail threads, new log segments, renewed certificates (each renewal is a new
-//! certificate pointing at its predecessor). Existing entities are never rewritten; the
-//! result is verified with [`crate::freeze::diff`], which must show only additions outside
-//! the world's metadata.
+//! A refresh moves the reference time forward and applies what the elapsed time produced:
+//! departures and hires (with the new hires' workstations and group memberships), logons and
+//! password changes, patches and reboots (with the rebooted hosts' process lists), new
+//! documents on the department shares, new mail threads, new log segments, renewed
+//! certificates (each renewal is a new certificate pointing at its predecessor), and the
+//! directory entries that mirror those changes.
+//!
+//! Every change happens after the previous reference time. The result is verified with
+//! [`verify_refresh`]: entities are only added, except for the fields listed in
+//! [`REFRESH_MUTABLE_FIELDS`], which only move forward in time (a departure is never undone,
+//! a boot never goes back, a share only gains files).
 
 use std::collections::BTreeMap;
 
@@ -14,9 +20,9 @@ use serde::{Deserialize, Serialize};
 use crate::calendar::{DAY, MINUTE};
 use crate::catalog::Catalog;
 use crate::error::WorldError;
-use crate::freeze::{ChangeKind, Diff, content_hash, diff};
-use crate::generate::{Ctx, hosts as host_gen, mail, shell};
-use crate::model::{Certificate, HostRole, RefreshRecord, World};
+use crate::freeze::{ChangeKind, Diff, EntityChange, content_hash, diff};
+use crate::generate::{Ctx, evolve, files, hosts as host_gen, mail, shell};
+use crate::model::{Certificate, EntryKind, HostRole, RefreshRecord, World};
 use crate::packs::Packs;
 
 /// Longest refresh step accepted at once.
@@ -33,15 +39,58 @@ pub struct RefreshReport {
     pub added: BTreeMap<String, u32>,
     /// The verified difference between the old and the new world.
     pub diff: Diff,
+    /// Existing entities changed, by collection (only in the fields a refresh may change).
+    #[serde(default)]
+    pub changed: BTreeMap<String, u32>,
+    /// People who left during the window.
+    #[serde(default)]
+    pub left: u32,
+    /// People hired during the window.
+    #[serde(default)]
+    pub hired: u32,
+    /// Hosts that installed a patch during the window.
+    #[serde(default)]
+    pub patched: u32,
+    /// Documents added to department shares.
+    #[serde(default)]
+    pub documents: u32,
 }
 
-/// Collections a refresh may change (other than by adding entities).
+/// Collections a refresh may change as a whole (other than by adding entities).
 pub const REFRESH_MUTABLE: &[&str] = &["meta"];
 
-/// Verifies that `new` only adds to `old` (apart from the metadata) and returns the diff.
+/// Fields of existing entities a refresh may change, by collection.
+pub const REFRESH_MUTABLE_FIELDS: &[(&str, &[&str])] = &[
+    (
+        "people",
+        &["left", "disabled", "last_logon", "password_last_set"],
+    ),
+    ("hosts", &["patch", "last_boot"]),
+    ("groups", &["members"]),
+    ("content.file_trees", &["entries"]),
+    ("content.shells", &["processes"]),
+    ("content.directory", &["attributes"]),
+];
+
+fn field_change_allowed(c: &EntityChange) -> bool {
+    c.kind == ChangeKind::Changed
+        && REFRESH_MUTABLE_FIELDS
+            .iter()
+            .find(|(col, _)| *col == c.collection)
+            .is_some_and(|(_, fields)| {
+                !c.fields.is_empty() && c.fields.iter().all(|f| fields.contains(&f.as_str()))
+            })
+}
+
+/// Verifies that `new` only adds to `old`, apart from the metadata and the fields listed in
+/// [`REFRESH_MUTABLE_FIELDS`], and that those fields only moved forward: returns the diff.
 pub fn verify_refresh(old: &World, new: &World) -> Result<Diff, WorldError> {
     let d = diff(old, new)?;
-    let bad = d.non_additive(REFRESH_MUTABLE);
+    let bad: Vec<&EntityChange> = d
+        .non_additive(REFRESH_MUTABLE)
+        .into_iter()
+        .filter(|c| !field_change_allowed(c))
+        .collect();
     if let Some(first) = bad.first() {
         return Err(WorldError::Refresh(format!(
             "{} change(s) to existing entities, first: {:?} {} `{}` {:?}",
@@ -52,7 +101,118 @@ pub fn verify_refresh(old: &World, new: &World) -> Result<Diff, WorldError> {
             first.fields
         )));
     }
+    forward_only(old, new)?;
     Ok(d)
+}
+
+/// The mutable fields only move forward, and only after the old reference time.
+fn forward_only(old: &World, new: &World) -> Result<(), WorldError> {
+    let then = old.meta.reference_time;
+    let fail = |what: String| Err(WorldError::Refresh(what));
+    let people: BTreeMap<&str, &crate::model::Person> =
+        new.people.iter().map(|p| (p.id.as_str(), p)).collect();
+    for p in &old.people {
+        let Some(q) = people.get(p.id.as_str()) else {
+            continue;
+        };
+        if p.left.is_some() && q.left != p.left {
+            return fail(format!("person {}: a departure was rewritten", p.id));
+        }
+        if q.left != p.left && q.left.is_some_and(|l| l <= then) {
+            return fail(format!(
+                "person {}: departure before the last refresh",
+                p.id
+            ));
+        }
+        if p.disabled && !q.disabled {
+            return fail(format!(
+                "person {}: a disabled account was re-enabled",
+                p.id
+            ));
+        }
+        if q.last_logon != p.last_logon
+            && (q.last_logon < p.last_logon || q.last_logon.is_some_and(|l| l <= then))
+        {
+            return fail(format!("person {}: last logon moved back", p.id));
+        }
+        if q.password_last_set != p.password_last_set && q.password_last_set <= then {
+            return fail(format!("person {}: password change moved back", p.id));
+        }
+    }
+    let hosts: BTreeMap<&str, &crate::model::Host> =
+        new.hosts.iter().map(|h| (h.id.as_str(), h)).collect();
+    let mut rebooted = std::collections::BTreeSet::new();
+    for h in &old.hosts {
+        let Some(g) = hosts.get(h.id.as_str()) else {
+            continue;
+        };
+        if g.last_boot != h.last_boot {
+            if g.last_boot <= then || g.last_boot < h.last_boot {
+                return fail(format!("host {}: last boot moved back", h.id));
+            }
+            rebooted.insert(h.id.as_str());
+        }
+        if g.patch != h.patch && g.patch.as_ref().is_none_or(|p| p.installed <= then) {
+            return fail(format!("host {}: a patch was removed or backdated", h.id));
+        }
+    }
+    let shells: BTreeMap<&str, &crate::model::ShellState> = new
+        .content
+        .shells
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    for s in &old.content.shells {
+        if let Some(t) = shells.get(s.id.as_str())
+            && t.processes != s.processes
+            && !rebooted.contains(s.host.as_str())
+        {
+            return fail(format!(
+                "shell {}: processes changed without a reboot",
+                s.id
+            ));
+        }
+    }
+    let trees: BTreeMap<&str, &crate::model::FileTree> = new
+        .content
+        .file_trees
+        .iter()
+        .map(|t| (t.id.as_str(), t))
+        .collect();
+    for t in &old.content.file_trees {
+        let Some(u) = trees.get(t.id.as_str()) else {
+            continue;
+        };
+        if u.entries == t.entries {
+            continue;
+        }
+        let entries: BTreeMap<&str, &crate::model::FileEntry> =
+            u.entries.iter().map(|e| (e.path.as_str(), e)).collect();
+        for e in &t.entries {
+            let same = entries.get(e.path.as_str()).is_some_and(|f| {
+                if e.kind == EntryKind::Dir {
+                    f.kind == EntryKind::Dir
+                        && f.created == e.created
+                        && f.owner == e.owner
+                        && f.modified >= e.modified
+                } else {
+                    *f == e
+                }
+            });
+            if !same {
+                return fail(format!(
+                    "file tree {}: `{}` was rewritten or removed",
+                    t.id, e.path
+                ));
+            }
+        }
+        for f in &u.entries {
+            if !t.entries.iter().any(|e| e.path == f.path) && f.created <= then {
+                return fail(format!("file tree {}: `{}` is backdated", t.id, f.path));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Advances `world` to `to`. The catalogue and packs must be the ones the world was built
@@ -78,6 +238,11 @@ pub fn refresh(
     let n = world.meta.refreshes.len() + 1;
     let label = format!("refresh-{n}");
     let mut ctx = Ctx::for_world(world.clone(), to_s, packs, catalog, &spec)?;
+    // People first: who left must not write mail or log on after leaving.
+    let staff = evolve::staff(&mut ctx, from_s, to_s, &label)?;
+    let patched = evolve::maintain_hosts(&mut ctx, from_s, to_s, &label)?;
+    shell::restart_processes(&mut ctx, from_s, &label)?;
+    let documents = files::add_documents(&mut ctx, from_s, to_s, &label)?;
     mail::add_threads(
         &mut ctx,
         from_s,
@@ -87,13 +252,20 @@ pub fn refresh(
     )?;
     shell::extend_logs(&mut ctx, from_s, to_s, &label)?;
     renew_certificates(&mut ctx, from_s, to_s, &label)?;
+    evolve::rebuild_directory(&mut ctx)?;
     let mut new = ctx.into_world()?;
 
-    // Count additions, record the refresh.
+    // Count additions and changes, record the refresh.
     let d = verify_refresh(world, &new)?;
     let mut added: BTreeMap<String, u32> = BTreeMap::new();
-    for c in d.changes.iter().filter(|c| c.kind == ChangeKind::Added) {
-        *added.entry(c.collection.clone()).or_insert(0) += 1;
+    let mut changed: BTreeMap<String, u32> = BTreeMap::new();
+    for c in &d.changes {
+        let map = match c.kind {
+            ChangeKind::Added => &mut added,
+            ChangeKind::Changed if c.collection != "meta" => &mut changed,
+            _ => continue,
+        };
+        *map.entry(c.collection.clone()).or_insert(0) += 1;
     }
     new.meta.reference_time = to;
     new.meta.refreshes.push(RefreshRecord {
@@ -110,6 +282,11 @@ pub fn refresh(
             to,
             added,
             diff: d,
+            changed,
+            left: u32::try_from(staff.left.len()).unwrap_or(u32::MAX),
+            hired: u32::try_from(staff.hired.len()).unwrap_or(u32::MAX),
+            patched: u32::try_from(patched).unwrap_or(u32::MAX),
+            documents: u32::try_from(documents).unwrap_or(u32::MAX),
         },
     ))
 }

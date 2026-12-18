@@ -156,6 +156,42 @@ impl DistinctCounter {
             DistinctCounter::Hll { .. } => None,
         }
     }
+
+    /// Unites `other` into `self`: afterwards `self` counts the items of both (the union, not
+    /// the sum: an item seen by both counts once).
+    ///
+    /// Exact ∪ exact stays exact while the union fits in [`EXACT_CAP`] and switches to
+    /// HyperLogLog beyond; any HyperLogLog side gives the register-wise maximum, which is
+    /// exactly the sketch of the union, so the merged estimate has the same ±6.5% error as a
+    /// single counter fed every item. Merging is commutative, associative and idempotent.
+    pub fn merge(&mut self, other: &DistinctCounter) {
+        match other {
+            DistinctCounter::Exact { items } => {
+                for &h in items {
+                    self.insert(h);
+                }
+            }
+            DistinctCounter::Hll { registers } => {
+                let mut regs = match self {
+                    DistinctCounter::Hll { registers } => std::mem::take(registers),
+                    DistinctCounter::Exact { items } => {
+                        let mut r = vec![0u8; HLL_M];
+                        for &x in items.iter() {
+                            hll_add(&mut r, x);
+                        }
+                        r
+                    }
+                };
+                regs.resize(HLL_M, 0);
+                for (mine, theirs) in regs.iter_mut().zip(registers.iter()) {
+                    if *theirs > *mine {
+                        *mine = (*theirs).min(64);
+                    }
+                }
+                *self = DistinctCounter::Hll { registers: regs };
+            }
+        }
+    }
 }
 
 fn hll_add(regs: &mut [u8], h: u64) {
@@ -258,6 +294,35 @@ impl CountMin {
             }
         }
         self.mass = self.mass.saturating_add(n);
+    }
+
+    /// True when `other` has the same width and depth (and so the same hash functions).
+    pub fn same_shape(&self, other: &CountMin) -> bool {
+        self.width == other.width && self.depth == other.depth
+    }
+
+    /// Adds `other`'s counters into `self`, cell by cell (saturating). Both sketches must
+    /// have the same shape and be consistent; otherwise nothing changes and `false` is
+    /// returned.
+    ///
+    /// The sum of two conservative-update sketches still never under-estimates the count of a
+    /// key in the combined stream (each cell is at least the true count of the key on its
+    /// side), and its over-estimate stays within `e/w · (M₁ + M₂)` with the same probability.
+    pub fn merge(&mut self, other: &CountMin) -> bool {
+        if !self.same_shape(other) || !self.is_consistent() || !other.is_consistent() {
+            return false;
+        }
+        for (mine, theirs) in self
+            .cells
+            .chunks_exact_mut(4)
+            .zip(other.cells.chunks_exact(4))
+        {
+            let a = <[u8; 4]>::try_from(&*mine).map_or(0, u32::from_le_bytes);
+            let b = <[u8; 4]>::try_from(theirs).map_or(0, u32::from_le_bytes);
+            mine.copy_from_slice(&a.saturating_add(b).to_le_bytes());
+        }
+        self.mass = self.mass.saturating_add(other.mass);
+        true
     }
 
     /// True when the cell buffer matches the dimensions (checked on restore).

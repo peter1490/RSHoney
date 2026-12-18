@@ -314,6 +314,14 @@ impl Op {
         }
         self
     }
+    /// A body of another media type, described by `T`'s schema (the handler reads the bytes).
+    pub fn body_media<T: JsonSchema>(mut self, media: &'static str) -> Self {
+        self.0.body = Some((media, schema_of::<T>, None));
+        for c in [ErrorCode::UnsupportedMediaType, ErrorCode::PayloadTooLarge] {
+            self.0.errors.insert(c);
+        }
+        self
+    }
     /// An example of the request body.
     pub fn body_example(mut self, example: Value) -> Self {
         if let Some(b) = &mut self.0.body {

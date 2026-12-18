@@ -636,16 +636,49 @@ pub struct QemuDriverConfig {
     pub restore_timeout_ms: u64,
     #[serde(default = "d_hold_ms")]
     pub health_hold_ms: u64,
+    /// `qemu-img`, used to create the bounded overlays.
+    #[serde(default = "d_qemu_img")]
+    pub qemu_img_binary: PathBuf,
+    /// For `cold` and `incoming` restores, write the guest's disk changes to an explicit qcow2
+    /// overlay in the twin's runtime directory instead of QEMU's unbounded `snapshot=on`
+    /// temporary file. The overlay is bounded by `limits.disk_mib`: the health check fails a
+    /// twin whose overlay grows past it, and on Linux the QEMU process cannot write a file
+    /// larger than that (`RLIMIT_FSIZE`; QEMU is killed by `SIGXFSZ` if it tries). On by
+    /// default.
+    #[serde(default = "d_true")]
+    pub bounded_overlays: bool,
+    /// `tc` binary: when set, each tap device is limited to `limits.bandwidth_kbit` per
+    /// direction before the twin starts (tap networking only; needs `CAP_NET_ADMIN`).
+    #[serde(default)]
+    pub tc_binary: Option<PathBuf>,
 }
 
 fn d_hold_ms() -> u64 {
     300
 }
+fn d_qemu_img() -> PathBuf {
+    PathBuf::from("/usr/bin/qemu-img")
+}
+fn d_true() -> bool {
+    true
+}
+
+/// Largest size of a twin's disk overlay for `disk_mib` MiB of guest writes (qcow2 metadata
+/// included).
+pub fn overlay_bound_bytes(disk_mib: u32) -> u64 {
+    let mib = u64::from(disk_mib);
+    mib.saturating_add((mib / 64).max(4))
+        .saturating_mul(1024 * 1024)
+}
 
 impl QemuDriverConfig {
     /// Validates paths and devices.
     pub fn validate(&self) -> Result<(), TwinError> {
-        if !path_ok(&self.qemu_binary) || !path_ok(&self.runtime_dir) {
+        if !path_ok(&self.qemu_binary)
+            || !path_ok(&self.runtime_dir)
+            || !path_ok(&self.qemu_img_binary)
+            || self.tc_binary.as_ref().is_some_and(|p| !path_ok(p))
+        {
             return Err(TwinError::config("qemu paths must be safe absolute paths"));
         }
         if let QemuNetworkMode::Tap { devices } = &self.network
@@ -688,6 +721,20 @@ pub fn qemu_args(
     slot_disk: Option<&Path>,
     net: &QemuNetPlan,
 ) -> Vec<OsString> {
+    qemu_args_with(id, spec, q, qmp_socket, slot_disk, net, None)
+}
+
+/// [`qemu_args`] with an explicit qcow2 `overlay` (backed by the descriptor's disk) for `cold`
+/// and `incoming` restores, instead of `snapshot=on`.
+pub fn qemu_args_with(
+    id: &TwinId,
+    spec: &TwinSpec,
+    q: &QemuSpec,
+    qmp_socket: &Path,
+    slot_disk: Option<&Path>,
+    net: &QemuNetPlan,
+    overlay: Option<&Path>,
+) -> Vec<OsString> {
     let mut a: Vec<OsString> = Vec::new();
     let mut push = |s: String| a.push(OsString::from(s));
     push("-name".into());
@@ -722,10 +769,13 @@ pub fn qemu_args(
     match &q.restore {
         QemuRestore::Cold { disk } | QemuRestore::Incoming { disk, .. } => {
             push("-drive".into());
-            push(format!(
-                "file={},if=virtio,format={fmt},snapshot=on",
-                disk.display()
-            ));
+            match overlay {
+                Some(o) => push(format!("file={},if=virtio,format=qcow2", o.display())),
+                None => push(format!(
+                    "file={},if=virtio,format={fmt},snapshot=on",
+                    disk.display()
+                )),
+            }
         }
         QemuRestore::InternalSnapshot { vmstate_node, .. } => {
             let disk = slot_disk
@@ -824,6 +874,8 @@ mod driver {
         tap: Option<String>,
         slot: Option<PathBuf>,
         endpoints: Vec<ServiceEndpoint>,
+        /// The bounded overlay and its size limit.
+        overlay: Option<(PathBuf, u64)>,
     }
 
     /// One QEMU process per twin.
@@ -942,6 +994,118 @@ mod driver {
             }
         }
 
+        async fn tool(
+            &self,
+            op: &'static str,
+            program: &Path,
+            args: Vec<OsString>,
+        ) -> Result<bool, TwinError> {
+            let out = crate::driver::process::run(
+                program,
+                &args,
+                self.ms(self.config.qmp_timeout_ms),
+                64 * 1024,
+            )
+            .await
+            .map_err(|e| TwinError::driver(DRIVER, op, e.to_string()))?;
+            Ok(out.success)
+        }
+
+        /// Creates the bounded overlay of a `cold` or `incoming` twin.
+        async fn create_overlay(&self, q: &QemuSpec, overlay: &Path) -> Result<(), TwinError> {
+            let (QemuRestore::Cold { disk } | QemuRestore::Incoming { disk, .. }) = &q.restore
+            else {
+                return Ok(());
+            };
+            let args: Vec<OsString> = vec![
+                "create".into(),
+                "-q".into(),
+                "-f".into(),
+                "qcow2".into(),
+                "-F".into(),
+                q.disk_format.as_str().into(),
+                "-b".into(),
+                disk.clone().into_os_string(),
+                overlay.as_os_str().to_owned(),
+            ];
+            if self
+                .tool("create overlay", &self.config.qemu_img_binary, args)
+                .await?
+            {
+                Ok(())
+            } else {
+                Err(TwinError::driver(
+                    DRIVER,
+                    "create overlay",
+                    "qemu-img failed",
+                ))
+            }
+        }
+
+        /// Kills QEMU processes and removes runtime directories left by an earlier run of a
+        /// driver with the same runtime directory (Linux `/proc`).
+        #[cfg(target_os = "linux")]
+        async fn sweep_leftovers(&self) -> Result<usize, TwinError> {
+            use crate::driver::vmm::{leftovers, runtime_dirs};
+            let runtime = self.config.runtime_dir.clone();
+            let mut programs: Vec<&std::ffi::OsStr> = Vec::new();
+            if let Some(n) = self.config.qemu_binary.file_name() {
+                programs.push(n);
+            }
+            let id_of = |v: &str| {
+                v.strip_prefix("rsh-twin-")
+                    .and_then(|x| TwinId::parse(x).ok())
+            };
+            let owned = |_pid: i32, twin: &TwinId, args: &[&std::ffi::OsStr]| -> bool {
+                let qmp = format!(
+                    "unix:{},",
+                    runtime.join(twin.as_str()).join("qmp.sock").display()
+                );
+                args.windows(2).any(|w| {
+                    matches!(w, [k, v] if *k == std::ffi::OsStr::new("-qmp")
+                        && v.to_str().is_some_and(|v| v.starts_with(&qmp)))
+                })
+            };
+            let victims = leftovers::find(&programs, "-name", &id_of, &owned);
+            let mut n = leftovers::kill(&victims, Duration::from_secs(10))
+                .await
+                .map_err(|alive| {
+                    TwinError::driver(DRIVER, "sweep", format!("processes still alive: {alive:?}"))
+                })?;
+            let tracked: BTreeSet<TwinId> = self.twins.lock().await.keys().cloned().collect();
+            let dirs = runtime_dirs(&runtime)
+                .map_err(|e| TwinError::driver(DRIVER, "sweep", e.to_string()))?;
+            for (id, dir) in dirs {
+                if tracked.contains(&id) {
+                    continue;
+                }
+                remove_runtime_dir(&runtime, &dir)?;
+                n += 1;
+            }
+            Ok(n)
+        }
+
+        /// Limits a tap device's bandwidth with `tc`.
+        async fn shape_tap(&self, tc: &Path, tap: &str, spec: &TwinSpec) -> Result<(), TwinError> {
+            let cmds = crate::driver::vmm::tc_commands(
+                tap,
+                spec.limits.bandwidth_kbit,
+                spec.limits.bandwidth_bytes_per_sec(),
+            );
+            for (i, args) in cmds.into_iter().enumerate() {
+                let ok = self.tool("shape bandwidth", tc, args).await?;
+                // The first command removes an ingress qdisc that may not exist.
+                if !ok && i > 0 {
+                    return Err(TwinError::driver(
+                        DRIVER,
+                        "shape bandwidth",
+                        format!("tc failed on {tap}"),
+                    ));
+                }
+            }
+            Ok(())
+        }
+
         async fn restore(&self, qmp: &mut QmpClient, q: &QemuSpec) -> Result<(), TwinError> {
             let poll = self.ms(self.config.job_poll_ms);
             let timeout = self.ms(self.config.restore_timeout_ms);
@@ -1012,8 +1176,16 @@ mod driver {
                 enforced: EnforcedLimits {
                     cpu: false,
                     memory: true,
-                    disk: false,
-                    bandwidth: false,
+                    disk: self.config.bounded_overlays
+                        && matches!(
+                            &spec.backend,
+                            BackendSpec::Qemu(QemuSpec {
+                                restore: QemuRestore::Cold { .. } | QemuRestore::Incoming { .. },
+                                ..
+                            })
+                        ),
+                    bandwidth: self.config.tc_binary.is_some()
+                        && matches!(self.config.network, QemuNetworkMode::Tap { .. }),
                     pids: false,
                 },
             }
@@ -1060,9 +1232,43 @@ mod driver {
                 };
                 let dir = self.config.runtime_dir.join(id.as_str());
                 let socket = dir.join("qmp.sock");
-                let args = qemu_args(id, spec, q, &socket, slot.as_deref(), &plan);
-                let launched = std::fs::create_dir_all(&dir)
-                    .and_then(|()| self.launcher.launch(&self.config.qemu_binary, &args));
+                let overlay = (self.config.bounded_overlays
+                    && matches!(
+                        q.restore,
+                        QemuRestore::Cold { .. } | QemuRestore::Incoming { .. }
+                    ))
+                .then(|| {
+                    (
+                        dir.join("overlay.qcow2"),
+                        overlay_bound_bytes(spec.limits.disk_mib),
+                    )
+                });
+                let staged = async {
+                    std::fs::create_dir_all(&dir)?;
+                    if let Some((path, _)) = &overlay {
+                        self.create_overlay(q, path).await?;
+                    }
+                    if let (Some(tc), Some(tap)) = (&self.config.tc_binary, &tap) {
+                        self.shape_tap(tc, tap, spec).await?;
+                    }
+                    Ok::<_, TwinError>(())
+                }
+                .await;
+                if let Err(e) = staged {
+                    self.release_resources(tap, slot);
+                    let _ = remove_runtime_dir(&self.config.runtime_dir, &dir);
+                    return Err(e);
+                }
+                let args = qemu_args_with(
+                    id,
+                    spec,
+                    q,
+                    &socket,
+                    slot.as_deref(),
+                    &plan,
+                    overlay.as_ref().map(|(p, _)| p.as_path()),
+                );
+                let launched = self.launcher.launch(&self.config.qemu_binary, &args);
                 let mut process = match launched {
                     Ok(p) => p,
                     Err(e) => {
@@ -1071,6 +1277,25 @@ mod driver {
                         return Err(TwinError::driver(DRIVER, "launch", e.to_string()));
                     }
                 };
+                // QEMU starts paused (-S): the limit is in place before the guest writes.
+                if let Some((_, bound)) = &overlay
+                    && cfg!(target_os = "linux")
+                {
+                    let limited = process
+                        .pid()
+                        .ok_or_else(|| std::io::Error::other("no pid"))
+                        .and_then(|pid| crate::driver::vmm::limit_file_size(pid, *bound));
+                    if let Err(e) = limited {
+                        process.kill().await;
+                        self.release_resources(tap, slot);
+                        let _ = remove_runtime_dir(&self.config.runtime_dir, &dir);
+                        return Err(TwinError::driver(
+                            DRIVER,
+                            "limit disk",
+                            format!("cannot bound the overlay: {e}"),
+                        ));
+                    }
+                }
                 let connector = UnixSocketConnector::new(&socket);
                 let timeout = self.ms(self.config.qmp_timeout_ms);
                 let connected = async {
@@ -1092,6 +1317,7 @@ mod driver {
                             tap,
                             slot,
                             endpoints,
+                            overlay,
                         };
                         self.twins
                             .lock()
@@ -1133,6 +1359,17 @@ mod driver {
                         return Ok(TwinHealth::Unhealthy {
                             reason: format!("vm status {}", status.status),
                         });
+                    }
+                    if let Some((path, bound)) = &t.overlay {
+                        // A missing overlay is a failure too (the disk is not what it seems).
+                        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+                        if size > *bound {
+                            return Ok(TwinHealth::Unhealthy {
+                                reason: format!(
+                                    "disk overlay over its bound ({size} > {bound} bytes)"
+                                ),
+                            });
+                        }
                     }
                     t.endpoints.clone()
                 };
@@ -1209,6 +1446,8 @@ mod driver {
                 for id in ids {
                     self.destroy(&id).await?;
                 }
+                #[cfg(target_os = "linux")]
+                let n = n.saturating_add(self.sweep_leftovers().await?);
                 Ok(n)
             })
         }

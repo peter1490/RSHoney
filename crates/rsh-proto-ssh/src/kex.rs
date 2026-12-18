@@ -1,6 +1,6 @@
 //! Server side of the key-exchange methods, exchange hash and key derivation
 //! (RFC 4253 §7–8, RFC 5656, RFC 8731, RFC 4419, RFC 8268, and the
-//! `mlkem768x25519-sha256` hybrid).
+//! `mlkem768x25519-sha256` and `sntrup761x25519-sha512` hybrids).
 
 use crypto_bigint::modular::{BoxedMontyForm, BoxedMontyParams};
 use crypto_bigint::{BoxedUint, Odd};
@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 use crate::modp;
 use crate::persona::GexGroup;
 use crate::rng::EnvRng;
+use crate::sntrup761;
 use crate::wire::Writer;
 
 /// Key-exchange failure caused by the client's values.
@@ -58,6 +59,7 @@ pub(crate) enum KexMethod {
     Curve25519,
     Ecdh(Curve),
     MlKem768X25519,
+    Sntrup761X25519,
     DhFixed { group: &'static str, hash: HashAlg },
     Gex { hash: HashAlg },
 }
@@ -70,6 +72,9 @@ impl KexMethod {
             "ecdh-sha2-nistp384" => KexMethod::Ecdh(Curve::P384),
             "ecdh-sha2-nistp521" => KexMethod::Ecdh(Curve::P521),
             "mlkem768x25519-sha256" => KexMethod::MlKem768X25519,
+            "sntrup761x25519-sha512" | "sntrup761x25519-sha512@openssh.com" => {
+                KexMethod::Sntrup761X25519
+            }
             "diffie-hellman-group1-sha1" => KexMethod::DhFixed {
                 group: modp::GROUP1,
                 hash: HashAlg::Sha1,
@@ -113,7 +118,7 @@ impl KexMethod {
             KexMethod::Curve25519 | KexMethod::MlKem768X25519 => HashAlg::Sha256,
             KexMethod::Ecdh(Curve::P256) => HashAlg::Sha256,
             KexMethod::Ecdh(Curve::P384) => HashAlg::Sha384,
-            KexMethod::Ecdh(Curve::P521) => HashAlg::Sha512,
+            KexMethod::Ecdh(Curve::P521) | KexMethod::Sntrup761X25519 => HashAlg::Sha512,
             KexMethod::DhFixed { hash, .. } | KexMethod::Gex { hash } => hash,
         }
     }
@@ -219,6 +224,25 @@ pub(crate) fn ecdh_like(
             h.update(x_shared.as_slice());
             let k = Zeroizing::new(h.finalize().to_vec());
             let mut reply = ct.as_slice().to_vec();
+            reply.extend_from_slice(&x_public);
+            Ok(Ephemeral {
+                server_public: reply,
+                shared: SharedSecret::String(k),
+            })
+        }
+        KexMethod::Sntrup761X25519 => {
+            if client.len() != sntrup761::PUBLIC_KEY_BYTES.saturating_add(32) {
+                return Err(KexError::BadValue("C_INIT has the wrong length"));
+            }
+            let (pk, x_client) = client.split_at(sntrup761::PUBLIC_KEY_BYTES);
+            let (ct, k_pq) = sntrup761::encapsulate(pk, env)
+                .ok_or(KexError::BadValue("sntrup761 public key length"))?;
+            let (x_public, x_shared) = x25519_pair(env, x_client)?;
+            let mut h = sha2::Sha512::new();
+            h.update(k_pq.as_slice());
+            h.update(x_shared.as_slice());
+            let k = Zeroizing::new(h.finalize().to_vec());
+            let mut reply = ct;
             reply.extend_from_slice(&x_public);
             Ok(Ephemeral {
                 server_public: reply,

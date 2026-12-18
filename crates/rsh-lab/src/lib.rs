@@ -27,6 +27,7 @@ pub mod corpus;
 pub mod differ;
 pub mod error;
 pub mod escape;
+pub mod fingerprints;
 pub mod placeholder;
 pub mod recognise;
 pub mod replica;
@@ -38,5 +39,6 @@ pub mod target;
 pub mod template;
 pub mod tools;
 pub mod util;
+pub mod wire;
 
 pub use error::LabError;

@@ -384,6 +384,53 @@ impl MmdbDatabase {
         })
     }
 
+    /// Calls `f` with every network of the database and its ASN (the configured
+    /// `asn.number` field) until `f` returns false. Records without a readable ASN are counted
+    /// in `invalid`. Returns whether `f` stopped the walk. Blocking, proportional to the file;
+    /// fails when the database has no `asn` fields configured.
+    pub fn for_each_asn_network(
+        &self,
+        mut f: impl FnMut(IpNet, u32) -> bool,
+        invalid: &mut usize,
+    ) -> Result<bool, MmdbError> {
+        let Some(path) = self.config.asn.as_ref().and_then(|a| a.number.clone()) else {
+            return Err(MmdbError::Lookup(format!(
+                "database {:?} has no asn.number field configured",
+                self.config.name
+            )));
+        };
+        let loaded = Arc::clone(&self.state.read());
+        let walk = loaded
+            .reader
+            .networks(maxminddb::WithinOptions::default())
+            .map_err(|e| MmdbError::Lookup(e.to_string()))?;
+        let elements = path.elements();
+        for item in walk {
+            let Ok(r) = item else {
+                *invalid = invalid.saturating_add(1);
+                continue;
+            };
+            let net = r
+                .network()
+                .ok()
+                .and_then(|n| IpNet::new(n.ip(), n.prefix()).ok());
+            let asn = r
+                .decode_path::<Value>(&elements)
+                .ok()
+                .flatten()
+                .and_then(as_u32);
+            match (net, asn) {
+                (Some(net), Some(asn)) => {
+                    if !f(net, asn) {
+                        return Ok(true);
+                    }
+                }
+                _ => *invalid = invalid.saturating_add(1),
+            }
+        }
+        Ok(false)
+    }
+
     /// Looks up `ip`. IPv4-mapped IPv6 addresses are looked up as IPv4; an IPv6 address in an
     /// IPv4-only database yields `None`. Fields that are missing or of an unexpected type
     /// are left empty.

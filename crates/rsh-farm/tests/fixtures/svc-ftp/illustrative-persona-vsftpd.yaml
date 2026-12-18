@@ -1,0 +1,39 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative decoy persona for the farm's replay of the vsftpd 3.0.5 capture: the two local
+# accounts of the lab reference (its Dockerfile), as honey accounts allowed on ftp, and a
+# certificate for explicit TLS. Host facts are invented; vsftpd shows none of them.
+persona: nwt-ftp01
+host:
+  hostname: nwt-ftp01
+  fqdn: nwt-ftp01.example.test
+os:
+  family: linux
+  name: Debian GNU/Linux
+  version: "13"
+timezone: UTC
+install_date: 2026-11-02T09:00:00Z
+last_boot: 2026-12-01T06:30:00Z
+certificates:
+  - id: ftp
+    template: illustrative-chain-rsa
+    subject_cn: localhost
+    subject_alt_names: [localhost, 127.0.0.1]
+    not_before: 2026-01-01T00:00:00Z
+    not_after: 2030-01-01T00:00:00Z
+accounts:
+  - username: jsmith
+    password: Northwind2026!
+    role: user
+    honey: true
+    services: [ftp]
+    email: jsmith@example.test
+  - username: upload
+    password: upload2024
+    role: user
+    honey: true
+    services: [ftp]
+    email: upload@example.test
+facts:
+  host:
+    name: nwt-ftp01
+    boot_time: "2026-12-01T06:30:00Z"

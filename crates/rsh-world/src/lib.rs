@@ -40,7 +40,7 @@ pub use generate::{GenerationReport, generate, generate_with_report, token_marke
 pub use model::World;
 pub use packs::Packs;
 pub use persona::{decoy_personas, derive_persona, persona_yaml};
-pub use refresh::{RefreshReport, refresh, verify_refresh};
+pub use refresh::{REFRESH_MUTABLE_FIELDS, RefreshReport, refresh, verify_refresh};
 pub use spec::WorldSpec;
 pub use tokens::{
     DeterministicMinter, MintedToken, TokenMinter, TokenTrace, fill_tokens, trace_token,

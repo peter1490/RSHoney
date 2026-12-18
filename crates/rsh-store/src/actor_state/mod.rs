@@ -1,5 +1,10 @@
 //! Per-actor state (rsh-core's [`ActorStateStore`] port) with expiry and compare-and-set.
 //!
+//! Both stores also implement the port's revision methods
+//! ([`ActorStateStore::get_revisioned`], [`ActorStateStore::compare_and_swap`],
+//! [`ActorStateStore::delete_if_revision`]) on the same atomic write path as
+//! [`CasActorStateStore`], and report [`ActorStateStore::supports_revisions`] `true`.
+//!
 //! Decoys keep what an attacker uploaded, created or was told, keyed by actor cluster, so a
 //! returning attacker sees a consistent machine. [`CasActorStateStore`] adds revisions, so two
 //! sessions of the same actor updating the same key cannot lose each other's writes.
@@ -23,8 +28,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use rsh_base::BoxFuture;
 use rsh_core::Timestamp;
-use rsh_core::ports::ActorStateStore;
 pub use rsh_core::ports::memory::ActorStateLimits;
+use rsh_core::ports::{ActorStateStore, Revisioned, SwapOutcome};
 use serde::Serialize;
 
 use crate::error::{StoreError, StoreResult};
@@ -151,6 +156,41 @@ pub(crate) fn expiry(now: Timestamp, ttl: Option<Duration>) -> StoreResult<Optio
             .map(|t| Some(crate::state::value::micros(t)))
             .ok_or_else(|| StoreError::invalid("actor-state ttl out of range")),
     }
+}
+
+/// An expected revision that no entry ever carries (revisions are positive): an `expected`
+/// beyond `i64::MAX` cannot match, so it maps to this and the write reports a conflict.
+pub(crate) const NEVER_REVISION: i64 = -1;
+
+/// The store-side form of a port-side expected revision.
+pub(crate) fn expected_i64(expected: u64) -> i64 {
+    i64::try_from(expected).unwrap_or(NEVER_REVISION)
+}
+
+/// The port-side form of a store revision.
+pub(crate) fn revision_u64(revision: i64) -> StoreResult<u64> {
+    u64::try_from(revision)
+        .map_err(|_| StoreError::Integrity(format!("negative actor-state revision {revision}")))
+}
+
+/// The port-side form of a [`CasOutcome`].
+pub(crate) fn swap_outcome(o: CasOutcome) -> StoreResult<SwapOutcome> {
+    Ok(match o {
+        CasOutcome::Applied { revision } => SwapOutcome::Applied {
+            revision: revision_u64(revision)?,
+        },
+        CasOutcome::Conflict { current } => SwapOutcome::Conflict {
+            current: current.map(revision_u64).transpose()?,
+        },
+    })
+}
+
+/// The port-side form of a [`StateEntry`].
+pub(crate) fn revisioned(e: StateEntry) -> StoreResult<Revisioned> {
+    Ok(Revisioned {
+        value: e.value,
+        revision: revision_u64(e.revision)?,
+    })
 }
 
 pub(crate) fn as_u64(n: usize) -> u64 {

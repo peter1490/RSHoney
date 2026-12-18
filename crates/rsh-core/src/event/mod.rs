@@ -91,6 +91,9 @@ closed_enum! {
         Alert => "rshoney.alert",
         /// Protocol anomaly.
         Anomaly => "rshoney.anomaly",
+        /// Sensor tunnel and decoy address lifecycle: sensors authorised, up, down, roamed,
+        /// revoked, heartbeats, address conflicts, decoy hosts started and stopped.
+        Tunnel => "rshoney.tunnel",
     }
 }
 
@@ -118,6 +121,7 @@ impl Dataset {
             Dataset::Twin => "rshoney.twin",
             Dataset::Alert => "rshoney.alert",
             Dataset::Anomaly => "rshoney.anomaly",
+            Dataset::Tunnel => "rshoney.tunnel",
         }
     }
 
@@ -146,7 +150,8 @@ impl Dataset {
             | Dataset::Ldap
             | Dataset::Dns
             | Dataset::Outbound
-            | Dataset::Anomaly => vec![C::Network],
+            | Dataset::Anomaly
+            | Dataset::Tunnel => vec![C::Network],
             Dataset::Database => vec![C::Database, C::Network],
             Dataset::Credential => vec![C::Authentication],
             Dataset::Command => vec![C::Process],
@@ -168,7 +173,7 @@ impl Dataset {
             Dataset::Outbound => vec![T::Connection],
             Dataset::Honeytoken => vec![T::Indicator],
             Dataset::Twin => vec![T::Change],
-            Dataset::Alert | Dataset::Anomaly => vec![T::Info],
+            Dataset::Alert | Dataset::Anomaly | Dataset::Tunnel => vec![T::Info],
             _ => vec![T::Protocol],
         }
     }

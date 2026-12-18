@@ -13,8 +13,9 @@ use sha2::{Digest, Sha256};
 
 use super::engine::{Outcome, ShellEngine};
 use super::fs::{FileKind, FileMeta, FsError, VPath};
-use super::{ls, net, printf, text};
-use crate::engine::Response;
+use super::interp::reads_stdin;
+use super::{awk, ls, net, printf, text};
+use crate::engine::{Interaction, Response};
 use crate::event::{MissReason, ShellEvent, WriteCause};
 use crate::hooks::{FetchOutcome, FetchRequest};
 use crate::template::to_value;
@@ -189,6 +190,7 @@ pub fn apply_mode(spec: &str, cur: u32, umask: u32, is_dir: bool) -> Option<u32>
 
 impl ShellEngine {
     /// Runs built-in `imp` invoked as `name`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn builtin(
         &mut self,
         imp: &str,
@@ -197,9 +199,32 @@ impl ShellEngine {
         stdin: Option<Vec<u8>>,
         tty: bool,
         out: &mut Response,
+        io: &mut dyn Interaction,
     ) -> Outcome {
         let args: Vec<String> = argv.iter().skip(1).map(|a| lossy(a)).collect();
         let argv_s: Vec<String> = argv.iter().map(|a| lossy(a)).collect();
+        // A filter without input of its own reads the enclosing compound's input, or the
+        // terminal (`cat` echoes each line as it comes).
+        let mut stdin = stdin;
+        if stdin.is_none() && imp != "read" && reads_stdin(imp, &args) {
+            let stream = imp == "cat" && tty && args.is_empty();
+            let from_terminal = self.stdin_stack.is_empty();
+            match self.inherited_stdin(stream, out, io).await {
+                Ok(Some(d)) if stream && from_terminal => {
+                    let _ = d;
+                    return Outcome::default();
+                }
+                Ok(d) => stdin = d,
+                Err(()) => return Outcome::status(self.status),
+            }
+        }
+        if super::interp::is_language_builtin(imp)
+            && let Some(o) = self
+                .language_builtin(imp, name, &args, stdin.take(), out, io)
+                .await
+        {
+            return o;
+        }
         match imp {
             "cd" => self.b_cd(name, &args),
             "pwd" => Outcome::ok(format!("{}\n", self.cwd).into_bytes()),
@@ -212,14 +237,14 @@ impl ShellEngine {
                 }
                 Outcome::default()
             }
-            "env" => self.b_env(name, argv, stdin, tty, out).await,
+            "env" => self.b_env(name, argv, stdin, tty, out, io).await,
             "true" => Outcome::default(),
             "false" => Outcome::status(1),
             "exit" => self.b_exit(name, &args),
             "history" => self.b_history(name, &args),
             "which" => self.b_which(name, &args),
             "type" => self.b_type(name, &args),
-            "command" => self.b_command(name, argv, stdin, tty, out).await,
+            "command" => self.b_command(name, argv, stdin, tty, out, io).await,
             "sleep" => self.b_sleep(name, &args),
             "ls" => self.b_ls(name, &args, tty),
             "cat" => self.b_cat(name, &args, stdin),
@@ -240,14 +265,15 @@ impl ShellEngine {
             "mv" => self.b_mv(name, &args),
             "chmod" => self.b_chmod(name, &args),
             "ln" => self.b_ln(name, &args),
-            "wget" => self.b_wget(name, &argv_s).await,
-            "curl" => self.b_curl(name, &argv_s, tty).await,
+            "stat" => self.b_stat(name, &args),
+            "wget" => self.b_wget(name, &argv_s, &stdin).await,
+            "curl" => self.b_curl(name, &argv_s, tty, &stdin).await,
             "tftp" => self.b_tftp(name, &argv_s).await,
             "ftpget" => self.b_ftpget(name, &argv_s).await,
-            "sh" => self.b_sh(name, argv, stdin, out).await,
-            "source" => self.b_source(name, &args, out).await,
-            "busybox" => self.b_busybox(name, argv, stdin, tty, out).await,
-            "nohup" => self.b_nohup(name, argv, stdin, tty, out).await,
+            "sh" => self.b_sh(name, argv, stdin, out, io).await,
+            "source" => self.b_source(name, &args, out, io).await,
+            "busybox" => self.b_busybox(name, argv, stdin, tty, out, io).await,
+            "nohup" => self.b_nohup(name, argv, stdin, tty, out, io).await,
             _ => Outcome {
                 missing: Some(MissReason::NotCaptured),
                 ..Default::default()
@@ -293,6 +319,83 @@ impl ShellEngine {
             }
         }
         v
+    }
+
+    /// Operands of a recursive search with directories replaced by the regular files below
+    /// them (no operand: the working directory, shown without a `./` prefix); links inside
+    /// a tree are followed only with `follow`. Bounded by `max_tree_entries`.
+    fn expand_trees(
+        &mut self,
+        cmd: &str,
+        operands: &[String],
+        follow: bool,
+    ) -> (Vec<String>, bool) {
+        let mut out = Vec::new();
+        let mut any_dir = false;
+        let mut budget = self.ctx.limits.max_tree_entries;
+        let implicit = operands.is_empty();
+        let ops: Vec<String> = if implicit {
+            vec![".".to_owned()]
+        } else {
+            operands.to_vec()
+        };
+        for op in ops {
+            let is_dir = self
+                .path(&op)
+                .and_then(|p| self.fs.stat(&p))
+                .is_ok_and(|m| m.kind == FileKind::Dir);
+            if !is_dir {
+                out.push(op);
+                continue;
+            }
+            any_dir = true;
+            let Ok(root) = self.path(&op) else { continue };
+            let mut stack: Vec<(VPath, String)> = vec![(root, String::new())];
+            while let Some((d, shown)) = stack.pop() {
+                let Ok(entries) = self.fs.read_dir(&d) else {
+                    continue;
+                };
+                let mut subdirs = Vec::new();
+                for e in entries {
+                    if budget == 0 {
+                        self.ctx.emit(ShellEvent::Anomaly {
+                            kind: "tree_limit".into(),
+                            detail: cmd.to_owned(),
+                        });
+                        return (out, any_dir);
+                    }
+                    budget -= 1;
+                    let rel = if shown.is_empty() {
+                        e.name.clone()
+                    } else {
+                        format!("{shown}/{}", e.name)
+                    };
+                    let display = if implicit {
+                        rel.clone()
+                    } else if op.ends_with('/') {
+                        format!("{op}{rel}")
+                    } else {
+                        format!("{op}/{rel}")
+                    };
+                    let p = d.join(&e.name);
+                    let kind = if e.meta.kind == FileKind::Symlink && follow {
+                        self.fs
+                            .stat(&p)
+                            .map(|m| m.kind)
+                            .unwrap_or(FileKind::Symlink)
+                    } else {
+                        e.meta.kind
+                    };
+                    match kind {
+                        FileKind::Dir => subdirs.push((p, rel)),
+                        FileKind::File => out.push(display),
+                        _ => {}
+                    }
+                }
+                stack.extend(subdirs.into_iter().rev());
+            }
+        }
+        (out, any_dir)
     }
 
     /// How the dialect names standard input in headers and prefixes.
@@ -479,6 +582,7 @@ impl ShellEngine {
         stdin: Option<Vec<u8>>,
         tty: bool,
         out: &mut Response,
+        io: &mut dyn Interaction,
     ) -> Outcome {
         let mut i = 1;
         let mut tmp: Vec<(String, String)> = Vec::new();
@@ -508,7 +612,7 @@ impl ShellEngine {
             Outcome::ok(s)
         } else {
             let rest = argv.get(i..).unwrap_or_default().to_vec();
-            self.dispatch(rest, stdin, tty, out).await
+            self.dispatch(rest, stdin, tty, out, io).await
         };
         for (k, v) in saved {
             match v {
@@ -622,6 +726,7 @@ impl ShellEngine {
         stdin: Option<Vec<u8>>,
         tty: bool,
         out: &mut Response,
+        io: &mut dyn Interaction,
     ) -> Outcome {
         let first = argv.get(1).map(|a| lossy(a));
         match first.as_deref() {
@@ -646,7 +751,7 @@ impl ShellEngine {
             Some(s) if s.starts_with('-') => self.bad_option(name, s),
             Some(_) => {
                 let rest = argv.get(1..).unwrap_or_default().to_vec();
-                self.dispatch(rest, stdin, tty, out).await
+                self.dispatch(rest, stdin, tty, out, io).await
             }
             None => Outcome::default(),
         }
@@ -902,9 +1007,10 @@ impl ShellEngine {
     fn b_ls(&mut self, name: &str, args: &[String], tty: bool) -> Outcome {
         let opts = match parse_opts(
             args,
-            "laAhd1trSinF",
+            "laAhd1trSinFR",
             "",
             &[
+                ("recursive", 'R'),
                 ("all", 'a'),
                 ("almost-all", 'A'),
                 ("human-readable", 'h'),
@@ -958,8 +1064,13 @@ impl ShellEngine {
         }
         let sort = self.d.dialect.ls.sort;
         ls::sort_names(&mut dirs, |d| d.0.as_str(), sort);
-        let headers = operands.len() > 1;
-        for (op, p) in dirs {
+        let recursive = opts.has('R') && !opts.has('d');
+        let headers = operands.len() > 1 || recursive;
+        // A stack: with -R each directory's subdirectories are listed right after it.
+        let mut dirs = dirs;
+        dirs.reverse();
+        let mut budget = self.ctx.limits.max_tree_entries;
+        while let Some((op, p)) = dirs.pop() {
             let Ok(dm) = self.fs.stat(&p) else { continue };
             if !self.can(&dm, 4) {
                 self.fail_path(&mut o, name, "cannot_open_dir", op.as_str(), 2);
@@ -975,12 +1086,31 @@ impl ShellEngine {
                 let parent = self.fs.stat(&p.parent()).unwrap_or_else(|_| dm.clone());
                 entries.push(("..".into(), parent));
             }
+            let mut subdirs: Vec<(String, VPath)> = Vec::new();
             for e in list {
                 if e.name.starts_with('.') && !opts.has('a') && !opts.has('A') {
                     continue;
                 }
+                if recursive && e.meta.kind == FileKind::Dir {
+                    if budget == 0 {
+                        self.ctx.emit(ShellEvent::Anomaly {
+                            kind: "tree_limit".into(),
+                            detail: name.to_owned(),
+                        });
+                    } else {
+                        budget -= 1;
+                        let shown = if op.ends_with('/') {
+                            format!("{op}{}", e.name)
+                        } else {
+                            format!("{op}/{}", e.name)
+                        };
+                        subdirs.push((shown, p.join(&e.name)));
+                    }
+                }
                 entries.push((e.name, e.meta));
             }
+            ls::sort_names(&mut subdirs, |d| d.0.as_str(), sort);
+            dirs.extend(subdirs.into_iter().rev());
             if groups > 0 && self.d.dialect.ls.blank_between {
                 o.stdout.push(b'\n');
             }
@@ -1156,9 +1286,11 @@ impl ShellEngine {
     fn b_grep(&mut self, name: &str, args: &[String], stdin: Option<Vec<u8>>) -> Outcome {
         let opts = match parse_opts(
             args,
-            "ivcnoqEFwsHhle",
+            "ivcnoqEFwsHhlerR",
             "e",
             &[
+                ("recursive", 'r'),
+                ("dereference-recursive", 'R'),
                 ("ignore-case", 'i'),
                 ("invert-match", 'v'),
                 ("count", 'c'),
@@ -1205,6 +1337,13 @@ impl ShellEngine {
                 return o;
             }
         };
+        let recursive = opts.has('r') || opts.has('R');
+        let mut walked = false;
+        if recursive {
+            let (files, any_dir) = self.expand_trees(name, &operands, opts.has('R'));
+            walked = any_dir;
+            operands = files;
+        }
         let mut err = Outcome::default();
         let inputs = self.inputs(name, &operands, &stdin, &mut err);
         if !opts.has('s') {
@@ -1213,7 +1352,7 @@ impl ShellEngine {
         if o.missing.is_none() {
             o.missing = err.missing;
         }
-        let prefix = (operands.len() > 1 && !opts.has('h')) || opts.has('H');
+        let prefix = ((operands.len() > 1 || walked) && !opts.has('h')) || opts.has('H');
         let go = text::GrepOpts {
             invert: opts.has('v'),
             count: opts.has('c'),
@@ -1376,23 +1515,177 @@ impl ShellEngine {
         o
     }
 
+    /// `awk [-F fs] [-v var=value]... [-f progfile | 'program'] [operand...]`, interpreted
+    /// by [`awk`](super::awk) under `max_awk_steps`. Programs using what the interpreter
+    /// lacks (user functions, `getline`, redirections) are misses. Error texts: `usage`,
+    /// `division_by_zero`, `limit` (optional: without it the output stops silently).
     fn b_awk(&mut self, name: &str, args: &[String], stdin: Option<Vec<u8>>) -> Outcome {
-        let opts = match parse_opts(args, "F", "F", &[]) {
-            Ok(o) => o,
-            Err(opt) => return self.bad_option(name, &opt),
-        };
         let mut o = Outcome::default();
-        let Some(prog) = opts.operands.first() else {
-            self.fail(&mut o, name, "usage", BTreeMap::new(), 2);
-            return o;
+        let mut field_sep: Option<Vec<u8>> = None;
+        let mut assigns: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut prog_files: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        // Options end at the program text (POSIX).
+        while let Some(a) = args.get(i) {
+            if a == "--" {
+                i += 1;
+                break;
+            }
+            let Some(rest) = a.strip_prefix('-').filter(|r| !r.is_empty()) else {
+                break;
+            };
+            let (flag, inline) = match rest.char_indices().nth(1) {
+                Some((pos, _)) => (rest.get(..pos).unwrap_or(rest), rest.get(pos..)),
+                None => (rest, None),
+            };
+            if !matches!(flag, "F" | "v" | "f") {
+                return self.bad_option(name, a);
+            }
+            let value = match inline {
+                Some(v) => v.to_owned(),
+                None => {
+                    i += 1;
+                    match args.get(i) {
+                        Some(v) => v.clone(),
+                        None => return self.bad_option(name, a),
+                    }
+                }
+            };
+            match flag {
+                "F" => field_sep = Some(value.into_bytes()),
+                "v" => match awk::is_assignment(&value) {
+                    Some(kv) => assigns.push(kv),
+                    None => {
+                        o.missing = Some(MissReason::UnsupportedArguments);
+                        return o;
+                    }
+                },
+                _ => prog_files.push(value),
+            }
+            i += 1;
+        }
+        let rest = args.get(i..).unwrap_or_default();
+        let (prog_text, operands) = if prog_files.is_empty() {
+            let Some(p) = rest.first() else {
+                self.fail(&mut o, name, "usage", BTreeMap::new(), 2);
+                return o;
+            };
+            (p.clone(), rest.get(1..).unwrap_or_default())
+        } else {
+            let mut text = String::new();
+            for f in &prog_files {
+                match self.read_file(f) {
+                    Ok(d) => {
+                        text.push_str(&String::from_utf8_lossy(&d));
+                        text.push('\n');
+                    }
+                    Err(e) => {
+                        self.fail_path(&mut o, name, e.key(), f, 2);
+                        return o;
+                    }
+                }
+            }
+            (text, rest)
         };
-        let Some(groups) = text::parse_awk_print(prog) else {
-            o.missing = Some(MissReason::UnsupportedArguments);
-            return o;
+        let lim = awk::AwkLimits {
+            max_steps: self.ctx.limits.max_awk_steps,
+            max_string: self.ctx.limits.max_variable_bytes.max(1024),
+            max_output: self.ctx.limits.max_output_bytes,
+            max_array_entries: self.ctx.limits.max_awk_entries.max(16),
+            max_depth: self.ctx.limits.max_syntax_depth,
+            max_memory: self.ctx.limits.max_awk_memory,
         };
-        let files = opts.operands.get(1..).unwrap_or_default().to_vec();
-        let all = self.concat(name, &files, &stdin, &mut o);
-        o.stdout = text::awk_print(&all, &groups, opts.value('F').map(str::as_bytes));
+        let program = match awk::parse(&prog_text, lim.max_depth) {
+            Ok(p) => p,
+            Err(_) => {
+                o.missing = Some(MissReason::UnsupportedArguments);
+                return o;
+            }
+        };
+        // Operands: assignments and inputs, read lazily in order. Reads are bounded by
+        // `max_file_bytes` in total.
+        let mut sources = Vec::new();
+        let mut budget = self.ctx.limits.max_file_bytes;
+        let mut any_input = false;
+        for op in operands {
+            if let Some((k, v)) = awk::is_assignment(op) {
+                sources.push(awk::AwkSource::Assign(k, v));
+                continue;
+            }
+            any_input = true;
+            if op == "-" {
+                let d = stdin.clone().unwrap_or_default();
+                budget = budget.saturating_sub(d.len());
+                sources.push(awk::AwkSource::Input {
+                    name: None,
+                    data: d,
+                });
+                continue;
+            }
+            match self.read_file(op) {
+                Ok(mut d) => {
+                    d.truncate(budget);
+                    budget = budget.saturating_sub(d.len());
+                    sources.push(awk::AwkSource::Input {
+                        name: Some(op.clone()),
+                        data: d,
+                    });
+                }
+                Err(e) => {
+                    sources.push(awk::AwkSource::Unreadable {
+                        name: op.clone(),
+                        key: e.key(),
+                    });
+                    break;
+                }
+            }
+        }
+        if !any_input {
+            sources.push(awk::AwkSource::Input {
+                name: None,
+                data: stdin.unwrap_or_default(),
+            });
+        }
+        let mut argv = vec![name.to_owned()];
+        argv.extend(operands.iter().cloned());
+        let env = awk::AwkEnv {
+            argv,
+            environ: self
+                .vars
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            assigns,
+            field_sep,
+            now: self.ctx.now_secs(),
+        };
+        let run = awk::run(&program, sources, &env, lim);
+        o.stdout = run.stdout;
+        o.status = run.status;
+        match run.error {
+            None => {}
+            Some(awk::AwkError::Unsupported(_) | awk::AwkError::Runtime(_)) => {
+                o.stdout.clear();
+                o.missing = Some(MissReason::UnsupportedArguments);
+            }
+            Some(awk::AwkError::DivisionByZero) => {
+                self.fail(&mut o, name, "division_by_zero", BTreeMap::new(), 2);
+            }
+            Some(awk::AwkError::Unreadable { name: f, key }) => {
+                self.fail_path(&mut o, name, key, &f, 2);
+            }
+            Some(awk::AwkError::Limit(what)) => {
+                self.ctx.emit(ShellEvent::Anomaly {
+                    kind: "awk_limit".into(),
+                    detail: what.to_owned(),
+                });
+                if self.d.text(name, "limit").is_some() {
+                    self.fail(&mut o, name, "limit", x1("what", what), 2);
+                } else {
+                    o.status = self.d.status(name, "limit").unwrap_or(2);
+                }
+            }
+        }
         o
     }
 
@@ -1678,15 +1971,23 @@ impl ShellEngine {
     }
 
     fn b_cp(&mut self, name: &str, args: &[String]) -> Outcome {
-        let opts = match parse_opts(args, "fp", "", &[("force", 'f')]) {
+        let opts = match parse_opts(
+            args,
+            "fprRad",
+            "",
+            &[("force", 'f'), ("recursive", 'r'), ("archive", 'a')],
+        ) {
             Ok(o) => o,
             Err(opt) => return self.bad_option(name, &opt),
         };
+        let recursive = opts.has('r') || opts.has('R') || opts.has('a');
+        let keep = opts.has('p') || opts.has('a');
         let mut o = Outcome::default();
         let Some((dest, srcs)) = opts.operands.split_last().filter(|(_, s)| !s.is_empty()) else {
             self.fail(&mut o, name, "missing_operand", BTreeMap::new(), 1);
             return o;
         };
+        let mut budget = self.ctx.limits.max_tree_entries;
         for s in srcs {
             let src_meta = match self.path(s).and_then(|p| self.fs.stat(&p)) {
                 Ok(m) => m,
@@ -1696,7 +1997,11 @@ impl ShellEngine {
                 }
             };
             if src_meta.kind == FileKind::Dir {
-                self.fail_path(&mut o, name, "omitting_directory", s, 1);
+                if recursive {
+                    self.copy_tree(name, s, dest, keep, &mut budget, &mut o);
+                } else {
+                    self.fail_path(&mut o, name, "omitting_directory", s, 1);
+                }
                 continue;
             }
             let data = match self.read_file(s) {
@@ -1718,6 +2023,123 @@ impl ShellEngine {
             }
         }
         o
+    }
+
+    /// `cp -r` of directory `src` to `dest` (into it when it is a directory). Symbolic
+    /// links are copied as links; a copy into the source's own tree is refused.
+    fn copy_tree(
+        &mut self,
+        name: &str,
+        src: &str,
+        dest: &str,
+        keep: bool,
+        budget: &mut usize,
+        o: &mut Outcome,
+    ) {
+        let (sp, dp) = match self.path(src).and_then(|sp| {
+            let dp = match self
+                .path(dest)
+                .and_then(|d| self.fs.stat(&d).map(|m| (d, m)))
+            {
+                Ok((d, m)) if m.kind == FileKind::Dir => d.join(sp.file_name().unwrap_or_default()),
+                Ok(_) => return Err(FsError::NotADirectory),
+                Err(FsError::NotFound) => self.path(dest)?,
+                Err(e) => return Err(e),
+            };
+            Ok((sp, dp))
+        }) {
+            Ok(x) => x,
+            Err(e) => {
+                self.fail_path(o, name, e.key(), dest, 1);
+                return;
+            }
+        };
+        if dp.starts_with(&sp) {
+            self.fail_path(o, name, "invalid_argument", dest, 1);
+            return;
+        }
+        let mut stack = vec![(sp, dp)];
+        while let Some((from, to)) = stack.pop() {
+            if *budget == 0 {
+                self.ctx.emit(ShellEvent::Anomaly {
+                    kind: "tree_limit".into(),
+                    detail: name.to_owned(),
+                });
+                return;
+            }
+            *budget -= 1;
+            let meta = match self.fs.lstat(&from) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.fail_path(o, name, e.key(), &from.to_string(), 1);
+                    continue;
+                }
+            };
+            let to_s = to.to_string();
+            match meta.kind {
+                FileKind::Dir => {
+                    let entries = match self.fs.read_dir(&from) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.fail_path(o, name, e.key(), &from.to_string(), 1);
+                            continue;
+                        }
+                    };
+                    let made = match self.fs.stat(&to) {
+                        Ok(m) if m.kind == FileKind::Dir => Ok(()),
+                        Ok(_) => Err(FsError::Exists),
+                        Err(_) => self.parent_writable(&to).and_then(|()| {
+                            let who = self.creator(meta.mode & 0o7777);
+                            self.fs.mkdir(&to, who)
+                        }),
+                    };
+                    if let Err(e) = made {
+                        self.fail_path(o, name, e.key(), &to_s, 1);
+                        continue;
+                    }
+                    if keep {
+                        let _ = self.fs.set_mode(&to, meta.mode & 0o7777);
+                        let _ = self.fs.set_mtime(&to, meta.mtime);
+                    }
+                    for e in entries.into_iter().rev() {
+                        stack.push((from.join(&e.name), to.join(&e.name)));
+                    }
+                }
+                FileKind::Symlink => {
+                    let target = meta.target.clone().unwrap_or_default();
+                    let r = self.parent_writable(&to).and_then(|()| {
+                        let who = self.creator(0o777);
+                        self.fs.symlink(&target, &to, who)
+                    });
+                    if let Err(e) = r {
+                        self.fail_path(o, name, e.key(), &to_s, 1);
+                    }
+                }
+                _ => {
+                    let data = match self.fs.read(&from, self.ctx.limits.max_file_bytes) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            self.fail_path(o, name, e.key(), &from.to_string(), 1);
+                            continue;
+                        }
+                    };
+                    match self.write_file(&to_s, &data, false, WriteCause::Copy) {
+                        Ok(d) => {
+                            let mode = if keep {
+                                meta.mode & 0o7777
+                            } else {
+                                meta.mode & 0o7777 & !self.umask
+                            };
+                            let _ = self.fs.set_mode(&d, mode);
+                            if keep {
+                                let _ = self.fs.set_mtime(&d, meta.mtime);
+                            }
+                        }
+                        Err(e) => self.fail_path(o, name, e.key(), &to_s, 1),
+                    }
+                }
+            }
+        }
     }
 
     fn b_mv(&mut self, name: &str, args: &[String]) -> Outcome {
@@ -1764,21 +2186,70 @@ impl ShellEngine {
     fn b_chmod(&mut self, name: &str, args: &[String]) -> Outcome {
         // Symbolic modes such as `-x` look like options: take the first operand verbatim.
         let mut o = Outcome::default();
-        let mut it = args.iter().filter(|a| a.as_str() != "--");
+        let mut it = args.iter().filter(|a| a.as_str() != "--").peekable();
+        let mut recursive = false;
+        while let Some(a) = it.peek() {
+            match a.as_str() {
+                "-R" | "--recursive" => recursive = true,
+                "-f" | "-v" | "-c" | "--silent" | "--quiet" | "--verbose" => {
+                    return self.bad_option(name, a);
+                }
+                _ => break,
+            }
+            it.next();
+        }
         let Some(spec) = it.next().cloned() else {
             self.fail(&mut o, name, "missing_operand", BTreeMap::new(), 1);
             return o;
         };
-        if spec == "-R" || spec == "-f" || spec == "-v" {
-            return self.bad_option(name, &spec);
-        }
-        let files: Vec<String> = it.cloned().collect();
-        if files.is_empty() {
+        let operands: Vec<String> = it.cloned().collect();
+        if operands.is_empty() {
             self.fail(&mut o, name, "missing_operand", BTreeMap::new(), 1);
             return o;
         }
-        for f in &files {
-            let r = self.path(f).and_then(|p| self.fs.stat(&p).map(|m| (p, m)));
+        // With -R, every operand expands to its tree (links inside are not followed).
+        let mut files: Vec<(String, Option<VPath>)> = Vec::new();
+        let mut budget = self.ctx.limits.max_tree_entries;
+        for f in &operands {
+            files.push((f.clone(), None));
+            if !recursive {
+                continue;
+            }
+            let Ok(root) = self.path(f) else { continue };
+            if !self.fs.stat(&root).is_ok_and(|m| m.kind == FileKind::Dir) {
+                continue;
+            }
+            let mut stack = vec![root];
+            while let Some(d) = stack.pop() {
+                let Ok(entries) = self.fs.read_dir(&d) else {
+                    continue;
+                };
+                for e in entries {
+                    if budget == 0 {
+                        break;
+                    }
+                    budget -= 1;
+                    let p = d.join(&e.name);
+                    if e.meta.kind == FileKind::Dir {
+                        stack.push(p.clone());
+                    }
+                    if e.meta.kind != FileKind::Symlink {
+                        files.push((p.to_string(), Some(p)));
+                    }
+                }
+            }
+        }
+        if budget == 0 {
+            self.ctx.emit(ShellEvent::Anomaly {
+                kind: "tree_limit".into(),
+                detail: name.to_owned(),
+            });
+        }
+        for (f, known) in &files {
+            let r = match known {
+                Some(p) => self.fs.stat(p).map(|m| (p.clone(), m)),
+                None => self.path(f).and_then(|p| self.fs.stat(&p).map(|m| (p, m))),
+            };
             let (p, m) = match r {
                 Ok(x) => x,
                 Err(e) => {
@@ -1806,23 +2277,41 @@ impl ShellEngine {
     }
 
     fn b_ln(&mut self, name: &str, args: &[String]) -> Outcome {
-        let opts = match parse_opts(args, "sf", "", &[("symbolic", 's'), ("force", 'f')]) {
+        let opts = match parse_opts(
+            args,
+            "sfLP",
+            "",
+            &[
+                ("symbolic", 's'),
+                ("force", 'f'),
+                ("logical", 'L'),
+                ("physical", 'P'),
+            ],
+        ) {
             Ok(o) => o,
             Err(opt) => return self.bad_option(name, &opt),
         };
         let mut o = Outcome::default();
-        if !opts.has('s') {
-            o.missing = Some(MissReason::UnsupportedArguments);
-            return o;
-        }
         let (target, link) = match opts.operands.as_slice() {
             [t] => (t.clone(), t.rsplit('/').next().unwrap_or(t).to_owned()),
             [t, l] => (t.clone(), l.clone()),
             _ => {
+                if !opts.has('s') && !self.fs.supports_links() {
+                    o.missing = Some(MissReason::UnsupportedArguments);
+                    return o;
+                }
                 self.fail(&mut o, name, "missing_operand", BTreeMap::new(), 1);
                 return o;
             }
         };
+        if !opts.has('s') {
+            if !self.fs.supports_links() {
+                o.missing = Some(MissReason::UnsupportedArguments);
+                return o;
+            }
+            self.ln_hard(name, &opts, &target, &link, &mut o);
+            return o;
+        }
         let r = self.dest_path(&target, &link).and_then(|lp| {
             if opts.has('f') && self.fs.lstat(&lp).is_ok() {
                 self.fs.remove(&lp, false)?;
@@ -1844,6 +2333,309 @@ impl ShellEngine {
         o
     }
 
+    /// `ln` without `-s`: a hard link. Errors use the texts `hard_link_<error>` when the
+    /// dialect has them (the source is named for source errors, the link otherwise), else
+    /// the plain error texts; a directory source uses `hard_link_dir`.
+    fn ln_hard(&mut self, name: &str, opts: &Opts, target: &str, link: &str, o: &mut Outcome) {
+        enum Fail {
+            Source(FsError),
+            Dest(FsError),
+            Dir,
+        }
+        let r = (|| {
+            let mut src = self.path(target).map_err(Fail::Source)?;
+            if opts.has('L') {
+                src = self.fs.canonicalize(&src).map_err(Fail::Source)?;
+            }
+            let m = self.fs.lstat(&src).map_err(Fail::Source)?;
+            if m.kind == FileKind::Dir {
+                return Err(Fail::Dir);
+            }
+            let lp = self.dest_path(target, link).map_err(Fail::Dest)?;
+            if self.fs.lstat(&lp).is_ok() {
+                if !opts.has('f') {
+                    return Err(Fail::Dest(FsError::Exists));
+                }
+                if lp == src {
+                    // `ln -f a a`: the same file.
+                    return Err(Fail::Dest(FsError::Invalid));
+                }
+                self.fs.remove(&lp, false).map_err(Fail::Dest)?;
+            }
+            self.parent_writable(&lp).map_err(Fail::Dest)?;
+            self.fs.link(&src, &lp).map_err(Fail::Dest)?;
+            Ok((lp, m))
+        })();
+        match r {
+            Ok((lp, m)) => {
+                let data = if m.kind == FileKind::File {
+                    self.fs
+                        .read(&lp, self.ctx.limits.max_file_bytes)
+                        .unwrap_or_default()
+                } else {
+                    m.target.clone().unwrap_or_default().into_bytes()
+                };
+                self.ctx.emit(ShellEvent::FileWritten {
+                    path: lp.to_string(),
+                    bytes: data.len() as u64,
+                    sha256: hex::encode(Sha256::digest(&data)),
+                    cause: WriteCause::Builtin,
+                });
+            }
+            Err(Fail::Dir) => self.fail_path(o, name, "hard_link_dir", target, 1),
+            Err(Fail::Source(e)) => {
+                let key = self.hard_link_key(name, e);
+                self.fail_path(o, name, &key, target, 1);
+            }
+            Err(Fail::Dest(e)) => {
+                let key = self.hard_link_key(name, e);
+                let mut x = x1("path", link.to_owned());
+                x.insert("target", Value::from(target.to_owned()));
+                self.fail(o, name, &key, x, 1);
+            }
+        }
+    }
+
+    fn hard_link_key(&self, cmd: &str, e: FsError) -> String {
+        let specific = format!("hard_link_{}", e.key());
+        if self.d.text(cmd, &specific).is_some() {
+            specific
+        } else {
+            e.key().to_owned()
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // stat
+    // ---------------------------------------------------------------------------------------
+
+    /// `stat [-L] [-t] [-c FORMAT | --printf FORMAT] FILE...`. Without a format the
+    /// dialect's `stat.default` text is rendered per file; `-t` uses the format of option
+    /// `stat.terse_format`. Directives are interpreted by [`Self::stat_format`].
+    fn b_stat(&mut self, name: &str, args: &[String]) -> Outcome {
+        let opts = match parse_opts(
+            args,
+            "Lct",
+            "cp",
+            &[
+                ("dereference", 'L'),
+                ("format", 'c'),
+                ("printf", 'p'),
+                ("terse", 't'),
+            ],
+        ) {
+            Ok(o) => o,
+            Err(opt) => return self.bad_option(name, &opt),
+        };
+        let printf_fmt = opts.value('p').map(str::to_owned);
+        let operands = opts.operands.clone();
+        let mut o = Outcome::default();
+        if operands.is_empty() {
+            self.fail(&mut o, name, "missing_operand", BTreeMap::new(), 1);
+            return o;
+        }
+        let format: Option<(String, bool)> = if let Some(p) = printf_fmt {
+            Some((lossy(&printf::echo_escapes(p.as_bytes(), true).0), false))
+        } else if let Some(c) = opts.value('c') {
+            Some((c.to_owned(), true))
+        } else if opts.has('t') {
+            match self
+                .d
+                .option(name, "terse_format")
+                .and_then(Json::as_str)
+                .map(str::to_owned)
+            {
+                Some(f) => Some((f, true)),
+                None => {
+                    o.missing = Some(MissReason::UnsupportedArguments);
+                    return o;
+                }
+            }
+        } else {
+            None
+        };
+        let mut status = 0;
+        for f in &operands {
+            let r = self.path(f).and_then(|p| {
+                if opts.has('L') {
+                    self.fs.stat(&p)
+                } else {
+                    self.fs.lstat(&p)
+                }
+            });
+            let m = match r {
+                Ok(m) => m,
+                Err(e) => {
+                    self.fail_path(&mut o, name, e.key(), f, 1);
+                    status = o.status;
+                    continue;
+                }
+            };
+            match &format {
+                Some((fmt, newline)) => match self.stat_format(name, fmt, f, &m) {
+                    Some(mut line) => {
+                        if *newline {
+                            line.push('\n');
+                        }
+                        o.stdout.extend_from_slice(line.as_bytes());
+                    }
+                    None => {
+                        o.missing = Some(MissReason::UnsupportedArguments);
+                        return o;
+                    }
+                },
+                None => {
+                    let ctx = self.stat_context(name, f, &m);
+                    self.say(&mut o, name, "default", ctx, 0, true, false);
+                    if o.missing.is_some() {
+                        return o;
+                    }
+                }
+            }
+        }
+        o.status = status;
+        o
+    }
+
+    /// Time of a stat field, formatted with option `stat.time_format` (`strftime`).
+    fn stat_time(&self, cmd: &str, t: i64) -> Option<String> {
+        let fmt = self.d.option(cmd, "time_format").and_then(Json::as_str)?;
+        let tz_off = self
+            .facts
+            .get("tz_offset")
+            .and_then(Json::as_i64)
+            .unwrap_or(0);
+        let tz_name = self
+            .facts
+            .get("tz_name")
+            .and_then(Json::as_str)
+            .unwrap_or("UTC");
+        Some(timefmt::strftime(
+            t,
+            fmt,
+            tz_off,
+            tz_name,
+            &self.d.dialect.locale,
+        ))
+    }
+
+    /// The dialect's name of a file kind (`stat.kind_<kind>`, `stat.kind_empty_file`).
+    fn stat_kind(&self, cmd: &str, m: &FileMeta) -> Option<String> {
+        let k = match m.kind {
+            FileKind::File if m.size == 0 => "kind_empty_file",
+            FileKind::File => "kind_file",
+            FileKind::Dir => "kind_dir",
+            FileKind::Symlink => "kind_symlink",
+            FileKind::CharDevice => "kind_char_device",
+            FileKind::BlockDevice => "kind_block_device",
+            FileKind::Fifo => "kind_fifo",
+            FileKind::Socket => "kind_socket",
+        };
+        self.text(cmd, k, BTreeMap::new())
+    }
+
+    fn stat_type_bits(m: &FileMeta) -> u32 {
+        match m.kind {
+            FileKind::File => 0o100000,
+            FileKind::Dir => 0o040000,
+            FileKind::Symlink => 0o120000,
+            FileKind::CharDevice => 0o020000,
+            FileKind::BlockDevice => 0o060000,
+            FileKind::Fifo => 0o010000,
+            FileKind::Socket => 0o140000,
+        }
+    }
+
+    /// Context of the `stat.default` text.
+    fn stat_context(&self, cmd: &str, file: &str, m: &FileMeta) -> BTreeMap<&'static str, Value> {
+        let unit = self.opt_u64(cmd, "block_unit").unwrap_or(512).max(1);
+        let blocks = m.blocks.saturating_mul(1024) / unit;
+        let (major, minor) = m.rdev.unwrap_or((0, 0));
+        let time = self.stat_time(cmd, m.mtime);
+        let mut x = BTreeMap::new();
+        x.insert("file", Value::from(file.to_owned()));
+        x.insert("target", Value::from(m.target.clone()));
+        x.insert("size", Value::from(m.size));
+        x.insert("blocks", Value::from(blocks));
+        x.insert("io_block", Value::from(self.opt_u64(cmd, "io_block")));
+        x.insert("device", Value::from(self.opt_u64(cmd, "device")));
+        x.insert("kind", Value::from(self.stat_kind(cmd, m)));
+        x.insert("inode", Value::from(m.inode));
+        x.insert("nlink", Value::from(m.nlink));
+        x.insert(
+            "mode_octal",
+            Value::from(format!("{:04o}", m.mode & 0o7777)),
+        );
+        x.insert("mode_string", Value::from(ls::mode_string(m)));
+        x.insert("uid", Value::from(m.uid));
+        x.insert("gid", Value::from(m.gid));
+        x.insert("owner", Value::from(self.user_name(m.uid, false)));
+        x.insert("group", Value::from(self.group_name(m.gid, false)));
+        x.insert("is_device", Value::from(m.rdev.is_some()));
+        x.insert("major", Value::from(major));
+        x.insert("minor", Value::from(minor));
+        x.insert("mtime", Value::from(m.mtime));
+        x.insert("time", Value::from(time));
+        x
+    }
+
+    /// Expands a `stat -c` format. `None` when a directive needs data the dialect lacks or
+    /// is unknown (the answer is then a miss).
+    fn stat_format(&self, cmd: &str, fmt: &str, file: &str, m: &FileMeta) -> Option<String> {
+        let mut out = String::new();
+        let mut chars = fmt.chars();
+        let unit = self.opt_u64(cmd, "block_unit").unwrap_or(512).max(1);
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            let Some(d) = chars.next() else {
+                out.push('%');
+                break;
+            };
+            match d {
+                '%' => out.push('%'),
+                'n' => out.push_str(file),
+                'N' => {
+                    let mut x = x1("file", file.to_owned());
+                    x.insert("target", Value::from(m.target.clone()));
+                    out.push_str(&self.text(cmd, "quoted_name", x)?);
+                }
+                's' => out.push_str(&m.size.to_string()),
+                'b' => out.push_str(&(m.blocks.saturating_mul(1024) / unit).to_string()),
+                'B' => out.push_str(&unit.to_string()),
+                'o' => out.push_str(&self.opt_u64(cmd, "io_block")?.to_string()),
+                'd' => out.push_str(&self.opt_u64(cmd, "device")?.to_string()),
+                'D' => out.push_str(&format!("{:x}", self.opt_u64(cmd, "device")?)),
+                'f' => out.push_str(&format!(
+                    "{:x}",
+                    Self::stat_type_bits(m) | (m.mode & 0o7777)
+                )),
+                'F' => out.push_str(&self.stat_kind(cmd, m)?),
+                'a' => out.push_str(&format!("{:o}", m.mode & 0o7777)),
+                'A' => out.push_str(&ls::mode_string(m)),
+                'h' => out.push_str(&m.nlink.to_string()),
+                'i' => out.push_str(&m.inode.to_string()),
+                'u' => out.push_str(&m.uid.to_string()),
+                'U' => out.push_str(&self.user_name(m.uid, false)),
+                'g' => out.push_str(&m.gid.to_string()),
+                'G' => out.push_str(&self.group_name(m.gid, false)),
+                't' => out.push_str(&format!("{:x}", m.rdev.map_or(0, |r| r.0))),
+                'T' => out.push_str(&format!("{:x}", m.rdev.map_or(0, |r| r.1))),
+                'x' | 'y' | 'z' => out.push_str(&self.stat_time(cmd, m.mtime)?),
+                'X' | 'Y' | 'Z' => out.push_str(&m.mtime.to_string()),
+                'w' => out.push_str(&self.text(cmd, "no_birth", BTreeMap::new())?),
+                'W' => out.push('0'),
+                _ => return None,
+            }
+            if out.len() > self.ctx.limits.max_file_bytes {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
     // ---------------------------------------------------------------------------------------
     // Downloads
     // ---------------------------------------------------------------------------------------
@@ -1855,6 +2647,51 @@ impl ShellEngine {
         url: &str,
         method: &str,
     ) -> FetchOutcome {
+        self.fetch_with(tool, argv, url, method, None).await
+    }
+
+    /// The bytes of a request body; `Err` names the unreadable file.
+    fn request_body(
+        &mut self,
+        parts: &[net::BodyPart],
+        join: bool,
+        stdin: &Option<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, (FsError, String)> {
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let max = self.ctx.limits.max_fetch_bytes;
+        let mut body = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            if join && i > 0 {
+                body.push(b'&');
+            }
+            match p {
+                net::BodyPart::Inline(s) => body.extend_from_slice(s.as_bytes()),
+                net::BodyPart::File(f) if f == "-" => {
+                    body.extend_from_slice(stdin.as_deref().unwrap_or_default());
+                }
+                net::BodyPart::File(f) => match self.read_file(f) {
+                    Ok(d) => body.extend_from_slice(&d),
+                    Err(e) => return Err((e, f.clone())),
+                },
+            }
+            if body.len() > max {
+                body.truncate(max);
+                break;
+            }
+        }
+        Ok(Some(body))
+    }
+
+    async fn fetch_with(
+        &mut self,
+        tool: &str,
+        argv: &[String],
+        url: &str,
+        method: &str,
+        body: Option<Vec<u8>>,
+    ) -> FetchOutcome {
         let req = FetchRequest {
             decoy_id: self.ctx.conn.decoy_id.clone(),
             session_id: self.ctx.conn.session_id.clone(),
@@ -1863,6 +2700,7 @@ impl ShellEngine {
             url: url.to_owned(),
             method: method.to_owned(),
             cwd: self.cwd.to_string(),
+            body,
         };
         let mut r = self.ctx.hooks.fetch.fetch(&req).await;
         if let FetchOutcome::Fetched { body, .. } = &mut r {
@@ -1947,12 +2785,19 @@ impl ShellEngine {
         }
     }
 
-    async fn b_wget(&mut self, name: &str, argv: &[String]) -> Outcome {
+    async fn b_wget(&mut self, name: &str, argv: &[String], stdin: &Option<Vec<u8>>) -> Outcome {
         let a = match net::parse_wget(argv) {
             Ok(a) => a,
             Err(opt) => return self.bad_option(name, &opt),
         };
         let mut o = Outcome::default();
+        let body = match self.request_body(&a.body, false, stdin) {
+            Ok(b) => b,
+            Err((e, f)) => {
+                self.fail_path(&mut o, name, e.key(), &f, 1);
+                return o;
+            }
+        };
         if a.urls.is_empty() {
             self.fail(&mut o, name, "missing_url", BTreeMap::new(), 1);
             return o;
@@ -1967,7 +2812,9 @@ impl ShellEngine {
                 final_status = o.status;
                 continue;
             };
-            let r = self.fetch(name, argv, &url.full, &a.method).await;
+            let r = self
+                .fetch_with(name, argv, &url.full, &a.method, body.clone())
+                .await;
             let mut x = Self::fetch_context(&url, &r);
             match &r {
                 FetchOutcome::Fetched { status, body, .. } if *status < 400 => {
@@ -2092,10 +2939,24 @@ impl ShellEngine {
         o
     }
 
-    async fn b_curl(&mut self, name: &str, argv: &[String], tty: bool) -> Outcome {
+    async fn b_curl(
+        &mut self,
+        name: &str,
+        argv: &[String],
+        tty: bool,
+        stdin: &Option<Vec<u8>>,
+    ) -> Outcome {
         let a = match net::parse_curl(argv) {
             Ok(a) => a,
             Err(opt) => return self.bad_option(name, &opt),
+        };
+        let body = match self.request_body(&a.body, !a.upload, stdin) {
+            Ok(b) => b,
+            Err((e, f)) => {
+                let mut o = Outcome::default();
+                self.fail_path(&mut o, name, e.key(), &f, 26);
+                return o;
+            }
         };
         let mut o = Outcome::default();
         if a.urls.is_empty() {
@@ -2119,7 +2980,9 @@ impl ShellEngine {
                 final_status = o.status;
                 continue;
             };
-            let r = self.fetch(name, argv, &url.full, &a.method).await;
+            let r = self
+                .fetch_with(name, argv, &url.full, &a.method, body.clone())
+                .await;
             let mut x = Self::fetch_context(&url, &r);
             let http_status = match &r {
                 FetchOutcome::Fetched { status, .. } | FetchOutcome::HttpError { status, .. } => {
@@ -2256,12 +3119,17 @@ impl ShellEngine {
             full: full.clone(),
         };
         if !a.get {
-            // Upload: the content is captured by the read event; the hook sees the request.
-            if let Err(e) = self.read_file(&a.local) {
-                self.fail_path(&mut o, name, e.key(), &a.local, 1);
-                return o;
-            }
-            let r = self.fetch(name, argv, &full, "put").await;
+            // Upload: the hook sees the request and the content sent.
+            let data = match self.read_file(&a.local) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.fail_path(&mut o, name, e.key(), &a.local, 1);
+                    return o;
+                }
+            };
+            let mut data = data;
+            data.truncate(self.ctx.limits.max_fetch_bytes);
+            let r = self.fetch_with(name, argv, &full, "put", Some(data)).await;
             self.report_download(name, argv, &full, r.name(), None, None, None);
             let x = Self::fetch_context(&url, &r);
             self.say(&mut o, name, &format!("put_{}", r.name()), x, 1, true, true);
@@ -2372,6 +3240,7 @@ impl ShellEngine {
         argv: &[Vec<u8>],
         stdin: Option<Vec<u8>>,
         out: &mut Response,
+        io: &mut dyn Interaction,
     ) -> Outcome {
         let args: Vec<String> = argv.iter().skip(1).map(|a| lossy(a)).collect();
         let mut i = 0;
@@ -2385,7 +3254,7 @@ impl ShellEngine {
                     };
                     let src = src.clone();
                     let pos = args.get(i + 2..).unwrap_or_default().to_vec();
-                    return self.interpret(&src, pos, out, false).await;
+                    return self.interpret(&src, pos, out, io, false).await;
                 }
                 "-" | "-s" => break,
                 s if s.starts_with('-')
@@ -2398,7 +3267,7 @@ impl ShellEngine {
                 file => {
                     let file = file.to_owned();
                     let rest = argv.get(i + 1..).unwrap_or_default().to_vec();
-                    return self.exec_file(&file, rest, out, Some(name)).await;
+                    return self.exec_file(&file, rest, out, io, Some(name)).await;
                 }
             }
         }
@@ -2412,14 +3281,20 @@ impl ShellEngine {
                     detail: Some(name.to_owned()),
                     outcome: "interpreted".into(),
                 });
-                self.interpret(&src, Vec::new(), out, false).await
+                self.interpret(&src, Vec::new(), out, io, false).await
             }
             // An interactive child shell: the session simply continues.
             None => Outcome::default(),
         }
     }
 
-    async fn b_source(&mut self, name: &str, args: &[String], out: &mut Response) -> Outcome {
+    async fn b_source(
+        &mut self,
+        name: &str,
+        args: &[String],
+        out: &mut Response,
+        io: &mut dyn Interaction,
+    ) -> Outcome {
         let mut o = Outcome::default();
         let Some(file) = args.first() else {
             self.fail(&mut o, name, "usage", BTreeMap::new(), 2);
@@ -2436,7 +3311,7 @@ impl ShellEngine {
                     outcome: "interpreted".into(),
                 });
                 let pos = args.get(1..).unwrap_or_default().to_vec();
-                self.interpret(&src, pos, out, true).await
+                self.interpret(&src, pos, out, io, true).await
             }
             Err(e) => {
                 self.fail_path(&mut o, name, e.key(), file, 1);
@@ -2452,6 +3327,7 @@ impl ShellEngine {
         stdin: Option<Vec<u8>>,
         tty: bool,
         out: &mut Response,
+        io: &mut dyn Interaction,
     ) -> Outcome {
         let mut o = Outcome::default();
         let Some(applet) = argv.get(1).map(|a| lossy(a)) else {
@@ -2480,7 +3356,7 @@ impl ShellEngine {
             return o;
         }
         let rest = argv.get(1..).unwrap_or_default().to_vec();
-        self.dispatch(rest, stdin, tty, out).await
+        self.dispatch(rest, stdin, tty, out, io).await
     }
 
     async fn b_nohup(
@@ -2490,6 +3366,7 @@ impl ShellEngine {
         stdin: Option<Vec<u8>>,
         tty: bool,
         out: &mut Response,
+        io: &mut dyn Interaction,
     ) -> Outcome {
         let rest = argv.get(1..).unwrap_or_default().to_vec();
         if rest.is_empty() {
@@ -2497,7 +3374,7 @@ impl ShellEngine {
             self.fail(&mut o, name, "missing_operand", BTreeMap::new(), 125);
             return o;
         }
-        let mut o = self.dispatch(rest, stdin, false, out).await;
+        let mut o = self.dispatch(rest, stdin, false, out, io).await;
         if tty {
             let data = std::mem::take(&mut o.stdout);
             match self

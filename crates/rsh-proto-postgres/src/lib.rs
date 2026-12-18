@@ -28,6 +28,8 @@
 
 pub mod classify;
 pub mod codec;
+mod copycount;
+mod cursor;
 mod events;
 mod handler;
 mod io;
@@ -52,20 +54,22 @@ pub use events::{
     StatementOutcome, TlsOutcome,
 };
 pub use handler::{
-    Admission, DEFAULT_HEURISTICS, EventLog, NullObserver, PgHandler, PgObserver, PgServices,
-    default_classifier,
+    Admission, CancelRegistry, DEFAULT_HEURISTICS, EventLog, NullObserver, PgHandler, PgObserver,
+    PgServices, default_classifier,
 };
 pub use io::PrefixedIo;
 pub use persona::{
-    AuthConfig, AuthRule, BackendKeyRule, Clock, ConnType, EarlyData, ErrorSpec, LimitAction,
-    Limits, MAX_SCRAM_ITERATIONS, Method, Pacing, PersonaError, PgPersona, ProtocolConfig,
-    REQUIRED_ERRORS, ScramConfig, Setting, StartupConfig, StatusEntry, Timeout, Timeouts,
-    TlsAnswer, TlsConfig, UnverifiableBinding,
+    AuthConfig, AuthRule, BackendKeyRule, Clock, ConnType, CursorConfig, EarlyData, ErrorSpec,
+    GssAuthConfig, GssEncAnswer, GssEncConfig, KeywordError, KeywordSlot, KeywordValue,
+    LimitAction, Limits, MAX_SCRAM_ITERATIONS, Method, OPTIONAL_ERRORS, Pacing, PersonaError,
+    PgPersona, ProtocolConfig, REQUIRED_ERRORS, ReplicationConfig, ResumedPortalTag, RoleConfig,
+    ScramConfig, Setting, StartupConfig, StatusEntry, Timeout, Timeouts, TlsAnswer, TlsConfig,
+    UnverifiableBinding,
 };
 pub use responder::{
-    Answer, BoundParams, DescriptorError, Exchanges, FallbackResponder, FunctionAnswer,
-    FunctionRequest, MissResponder, QueryPath, QueryRequest, QueryResponder, RecordedResponder,
-    SessionState, ShowColumnName, Statement, StatementResult, TxStatus,
+    Answer, BoundParams, ConnectionKind, CursorInfo, DescriptorError, Exchanges, FallbackResponder,
+    FunctionAnswer, FunctionRequest, MissResponder, QueryPath, QueryRequest, QueryResponder,
+    RecordedResponder, SessionState, ShowColumnName, Statement, StatementResult, TxStatus,
 };
 pub use upload::{
     MemoryUploadSink, NullUploadSink, SinkError, StoredUpload, UploadMeta, UploadOrigin,

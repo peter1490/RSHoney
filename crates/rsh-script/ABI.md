@@ -1,4 +1,4 @@
-# RSHoney handler ABI — version 1
+# RSHoney handler ABI — version 1, result envelope version 2
 
 Normative description of the boundary between the `rsh-script` host and a handler module.
 The Rust definitions live in `crates/rsh-handler-sdk/src/abi.rs`; when this document and that
@@ -60,7 +60,7 @@ limiter), output size.
 
 ```
 offset 0  magic     4 bytes   "RSHI" call · "RSHR" result · "RSHM" manifest
-offset 4  version   u16 LE    1
+offset 4  version   u16 LE    1 (a result: 1 or 2, §5.2)
 offset 6  body      postcard encoding of the message type, nothing after it
 ```
 
@@ -70,8 +70,11 @@ any undecodable result into `ScriptError::MalformedOutput`.
 
 **Versioning.** The version changes whenever any type below changes on the wire: a field
 added, removed, reordered or retyped, an enum variant added anywhere. There is no optional
-extension mechanism inside a version. A host may speak several versions in future; today
-both sides speak exactly 1.
+extension mechanism inside a version. Additions are versioned and optional: a new version
+appends to the previous body, and a side sends it only when it has something to say with it,
+so modules and hosts of the earlier version keep working unchanged. Calls and manifests are
+version 1. Results are version 1, or version 2 when the reply carries effects (§5.2); a host
+of this ABI accepts both, and a guest built with this SDK sends version 1 whenever it can.
 
 ## 5. Body encoding
 
@@ -128,6 +131,18 @@ Mutations apply in order. `StateSnapshot::apply` in the SDK is the reference imp
 
 Example: `Miss` is `52 53 48 52 01 00 00`.
 
+**Version 2** (`RESULT_EFFECTS_VERSION`): the version 1 body (a `HandlerResult` that is a
+`Respond`) followed by one `Effects` value, nothing after it. A version 2 envelope whose result
+is not `Respond` is malformed.
+
+| Type | Fields, in order |
+|---|---|
+| `Effects` | `flow_events: Vec<FlowEvent>` (applied in order after the route's own events), `latency_class: Option<String>` (a latency class of the profile, replacing the route's) |
+| `FlowEvent` | `flow: String` (flow id), `event: String` |
+
+A guest sends version 2 only when `flow_events` is not empty or `latency_class` is set. In
+the SDK: `Reply::flow_event`, `Reply::latency_class`; the effects are `Reply::effects`.
+
 ### 5.3 Manifest (`RSHM`)
 
 | Type | Fields, in order |
@@ -137,12 +152,16 @@ Example: `Miss` is `52 53 48 52 01 00 00`.
 ## 6. Signatures
 
 Optional, per host policy (`HostConfig.signatures`). A signature is 64 bytes of ed25519 over
+one of
 
 ```
-"rshoney/handler-module/v1\0" || SHA-256(module bytes)
+v2: "rshoney/handler-module/v2\0" || u32 BE byte length of the module id || module id (UTF-8) || SHA-256(module bytes)
+v1: "rshoney/handler-module/v1\0" || SHA-256(module bytes)
 ```
 
 verified with the strict variant against the configured trusted keys, before compilation.
+Version 2 binds the id the module is installed under, so a signed module cannot be served
+under another module's id; `SignaturePolicy.bind_module_id` refuses version 1 signatures.
 A signature that is present is always checked, even when signatures are optional. In a
 directory, `<id>.wasm.sig` holds the signature as 64 raw bytes or 128 hex digits.
 

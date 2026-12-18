@@ -1,4 +1,5 @@
-//! Password-hash computations: SHA-512-crypt and MD5-crypt (crypt(3) `$6$` / `$1$`),
+//! Password-hash computations: SHA-512-crypt, SHA-256-crypt and MD5-crypt (crypt(3) `$6$` /
+//! `$5$` / `$1$`), yescrypt's crypt64 codec,
 //! PBKDF2-HMAC-SHA-256, NTLM, MySQL native and plain digests. bcrypt uses the `bcrypt` crate.
 //!
 //! These operate on platform-generated honey passwords only, never on attacker input.
@@ -117,6 +118,141 @@ pub fn sha512_crypt(password: &[u8], salt: &[u8], rounds: Option<u32>) -> String
     }
     to64(&mut out, byte(&c, 63), 2);
     out
+}
+
+/// SHA-256-crypt (`$5$`), per the SHA-crypt specification. `rounds: None` uses 5000 and
+/// omits the `rounds=` field; `Some(r)` is clamped to 1000..=999 999 999 and written out.
+pub fn sha256_crypt(password: &[u8], salt: &[u8], rounds: Option<u32>) -> String {
+    let salt = salt.get(..salt.len().min(16)).unwrap_or_default();
+    let r = rounds.map_or(SHA_CRYPT_DEFAULT_ROUNDS, |r| r.clamp(1000, 999_999_999));
+    let pw = password;
+
+    let b = Sha256::new()
+        .chain_update(pw)
+        .chain_update(salt)
+        .chain_update(pw)
+        .finalize();
+
+    let mut a = Sha256::new().chain_update(pw).chain_update(salt);
+    let mut cnt = pw.len();
+    while cnt > 32 {
+        a.update(b);
+        cnt -= 32;
+    }
+    a.update(b.get(..cnt).unwrap_or_default());
+    let mut cnt = pw.len();
+    while cnt > 0 {
+        if cnt & 1 != 0 {
+            a.update(b);
+        } else {
+            a.update(pw);
+        }
+        cnt >>= 1;
+    }
+    let a = a.finalize();
+
+    let mut dp = Sha256::new();
+    for _ in 0..pw.len() {
+        dp.update(pw);
+    }
+    let dp = dp.finalize();
+    let p: Vec<u8> = dp.iter().copied().cycle().take(pw.len()).collect();
+
+    let mut ds = Sha256::new();
+    for _ in 0..(16 + byte(&a, 0)) {
+        ds.update(salt);
+    }
+    let ds = ds.finalize();
+    let s: Vec<u8> = ds.iter().copied().cycle().take(salt.len()).collect();
+
+    let mut c = a.to_vec();
+    for i in 0..r {
+        let mut h = Sha256::new();
+        if i & 1 != 0 {
+            h.update(&p);
+        } else {
+            h.update(&c);
+        }
+        if i % 3 != 0 {
+            h.update(&s);
+        }
+        if i % 7 != 0 {
+            h.update(&p);
+        }
+        if i & 1 != 0 {
+            h.update(&c);
+        } else {
+            h.update(&p);
+        }
+        c = h.finalize().to_vec();
+    }
+
+    let mut out = String::from("$5$");
+    if rounds.is_some() {
+        out.push_str(&format!("rounds={r}$"));
+    }
+    out.push_str(&String::from_utf8_lossy(salt));
+    out.push('$');
+    for k in 0..10usize {
+        let (x, y, z) = (k, k + 10, k + 20);
+        let (i0, i1, i2) = match k % 3 {
+            0 => (x, y, z),
+            1 => (z, x, y),
+            _ => (y, z, x),
+        };
+        to64(
+            &mut out,
+            (byte(&c, i0) << 16) | (byte(&c, i1) << 8) | byte(&c, i2),
+            4,
+        );
+    }
+    to64(&mut out, (byte(&c, 31) << 8) | byte(&c, 30), 3);
+    out
+}
+
+/// yescrypt's little-endian crypt64 encoding (`encode64` of the reference implementation):
+/// each group of up to 3 bytes is read as a little-endian integer and written low 6 bits first.
+pub fn encode64_le(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let mut value = 0u32;
+        for (i, b) in group.iter().enumerate() {
+            value |= u32::from(*b) << (8 * i);
+        }
+        let n = match group.len() {
+            1 => 2,
+            2 => 3,
+            _ => 4,
+        };
+        to64(&mut out, value, n);
+    }
+    out
+}
+
+/// Inverse of [`encode64_le`]; `None` on a character outside crypt64, an impossible length,
+/// or non-canonical trailing bits.
+pub fn decode64_le(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3 + 2);
+    for group in text.chunks(4) {
+        let mut value = 0u32;
+        for (i, c) in group.iter().enumerate() {
+            let v = u32::try_from(ITOA64.iter().position(|a| a == c)?).ok()?;
+            value |= v << (6 * i);
+        }
+        let n = match group.len() {
+            2 => 1,
+            3 => 2,
+            4 => 3,
+            _ => return None,
+        };
+        if value >> (8 * n) != 0 {
+            return None;
+        }
+        for i in 0..n {
+            out.push(u8::try_from((value >> (8 * i)) & 0xff).ok()?);
+        }
+    }
+    Some(out)
 }
 
 /// MD5-crypt (`$1$`), as in FreeBSD/glibc/OpenSSL.

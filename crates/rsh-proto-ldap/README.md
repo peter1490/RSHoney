@@ -13,8 +13,9 @@ Everything an attacker could fingerprint comes from data (rule R1): the root ent
 dynamic values, result codes and diagnostic texts for every outcome (bind failures by
 account state included), controls, extended operations, SASL mechanisms, limits, paging
 cookies, attribute order and name case, BER length forms, tolerated encoding deviations,
-reactions to malformed input, referrals and pacing. **No product profile ships with this
-crate.** The fixtures are invented and marked `UNVERIFIED`.
+reactions to malformed input, referrals and pacing. One captured profile ships with the
+crate: `tests/fixtures/captured-openldap-2.6.10/` (see below). The other fixtures are
+invented and marked `UNVERIFIED`.
 
 ## Public API
 
@@ -82,7 +83,7 @@ flow lists (`["cn=a,dc=x"]`). `validate()` runs on load and rejects incomplete p
 | `results` | One `ResultSpec` (code, message template, `matched_dn` rule, referral) for **every** `Outcome`; templates use `{dn} {user} {oid} {attribute} {mechanism} {op} {code} {principal}`. |
 | `bind` | Versions, anonymous/unauthenticated binds, bind-name forms (`dn`, `upn`, `down_level`, `plain`), account-state table (filter → bind-failure outcome, optionally only with the right password). |
 | `sasl` | Mechanisms (`exchange` through the token-exchange factory, `plain`, `refuse`), vendor authentication choices by tag (`discovery`, `negotiate`, `response`), reaction to security-layer traffic, max legs. |
-| `controls`, `extended` | Recognised OIDs and their built-in behaviour (paged results, server-side sort, ManageDsaIT, ignore; StartTLS, who-am-I template, password modify, refuse). |
+| `controls`, `extended` | Recognised OIDs and their built-in behaviour. Controls: paged results, server-side sort, ManageDsaIT, assertion, subentries, persistent search, content sync (refreshOnly and refreshAndPersist), VLV, `declared` vendor controls with a BER-template response, ignore. Extended operations: StartTLS, who-am-I template, password modify (generated passwords included), cancel, a static answer, refuse. |
 | `access` | Never-returned attributes; privileged principals or filter; per class (anonymous / authenticated / privileged): search, compare, denial outcome, hidden attributes, hidden entries, size and time limits. |
 | `paging` | Max page size, concurrent paged searches, cookie format (`random` or `counter`), total reporting, size-limit bypass, strict cookies. |
 | `malformed` | Reaction (`close`, `notice`, `respond`, `ignore`) to oversized, undecodable, bad-operation, over-limit, unknown and response-type messages; notice responseName. |
@@ -91,10 +92,11 @@ flow lists (`["cn=a,dc=x"]`). `validate()` runs on load and rejects incomplete p
 | `connection` | Idle timeout and its reaction, lifetime, operations per connection, read-ahead while streaming. |
 | `referrals` | Bases outside the naming contexts (`no_such_object` or `referral` URLs); continuation references. |
 | `pacing` | Response delay ranges (bind success/failure, search, other). |
-| `writes` | `refuse` or `overlay`; outcome for anonymous writes; overlay bounds. |
+| `writes` | `refuse` or `overlay`; outcome for anonymous writes; overlay bounds; `checks_before_refusal`, `schema_checks` (overlay writes checked against the schema), `rename_subtrees` (modify-DN of non-leaf entries). |
+| `aliases` | Optional: alias object class, target attribute, hop limit and per-search dereference bound (RFC 4512 §2.6); absent: aliases are ordinary entries. |
 | `matching` | Evaluation of unknown attributes, unsupported rules, approximate match; implicit objectClass presence; hidden attributes as Undefined; in-chain bounds. |
 | `search` | Selector keywords (`*`, `+`, `1.1` or others), attribute name case and order, range retrieval policy, outcomes for exhausted work and bad scope. |
-| `cldap` | Request/response caps, amplification factor, per-source token bucket, filter-as-parameters, ping attributes built from parts (`hex`, `assertion`, `value`), single datagram. |
+| `cldap` | Request/response caps, amplification factor, per-source token bucket, filter-as-parameters, ping attributes built from parts (`hex`, `assertion`, `value`), single datagram; optional `directory` (anonymous searches beyond the root entry, bounded by `max_entries`). |
 
 ## Directory descriptor (`DirectoryDescriptor`)
 
@@ -107,6 +109,29 @@ matching rules by OID/name with kind `equality`/`ordering`/`bit_and`/`bit_or`/`i
 
 `descriptors/heuristic-enumeration-shapes.yaml` is a **heuristic, unverified** table of
 enumeration shapes (user/group/SPN/delegation/... queries) reported as neutral facts.
+
+## Captured profile: OpenLDAP 2.6.10
+
+`tests/fixtures/captured-openldap-2.6.10/` holds a persona and a directory built from the lab
+reference (OpenLDAP slapd 2.6.10, Debian 13), with the fictional lab tenant. Every value
+cites the scenario of `scenarios.yaml` it was read from, in the reference transcript
+`reference.json`. Values the scenarios do not exercise are marked "not observed". The
+`lab_scenarios` example replays the scenarios against a live server (`run`), compares two
+recordings (`compare`, `stable`), replays them against the engine in memory (`engine`),
+serves the engine on TCP for the lab's candidate slot (`serve`), and loads and validates the
+fixture (`check`: 77 results, 9 controls, 6 extended operations, 11 entries, 256 scenarios).
+
+Known differences from the reference, and choices not captured:
+
+- search field validation is checked before controls;
+- the persistent-search event is emitted when the search is registered;
+- transactions are modelled as a refusal with strongerAuthRequired;
+- password modify is not accepted;
+- aliases are unset (the reference directory has none);
+- the size bound for authenticated messages was not observed.
+
+The engine-versus-reference comparison (`lab_scenarios engine`) has not been run since this
+round's changes.
 
 ## Verified and assumed
 
@@ -126,8 +151,10 @@ StartTLS) and the OpenLDAP 2.4.28 command-line clients shipped with macOS (`ldap
 `ldapwhoami`, `-E pr=3/noprompt`, `-ZZ`) over TCP on an ephemeral port. Those tests skip
 when the tools are missing.
 
-**Not verified against any real directory server.** Every persona value in the fixtures is
-invented. Behaviour that is assumed rather than captured:
+**Not verified against any real directory server**, except for what the captured profile
+records. The engine's byte-level parity with the reference has not been re-measured. Every
+value in the `illustrative-*` fixtures is invented. Behaviour that is assumed rather than
+captured:
 
 - DN attribute values compare case-insensitively; matchedDN is the closest existing ancestor.
 - Paging state is an offset into the candidate list (stable for an unchanged directory).
@@ -144,10 +171,15 @@ invented. Behaviour that is assumed rather than captured:
   exchange exposes no wrap/unwrap. Wrapped traffic is detected and handled per
   `sasl.on_wrapped_traffic`. Channel-binding tokens are not inspected; requirements are
   expressed as transport × method rules.
-- Not implemented: alias dereferencing (accepted, ignored), persistent search, content
-  sync, VLV, dirsync-style controls (unknown critical controls get
-  unavailableCriticalExtension), intermediate responses, password-modify generated
-  passwords, modify-DN of non-leaf entries, schema checks on overlay writes.
-- CLDAP requests other than a base search of the root entry are recorded and not answered;
-  one event per datagram (rate-limited ones included) — callers should aggregate.
-- Persona profiles for real products must be built from captures (plan R1); none exist yet.
+- Tests are still to be written for the capabilities added in the last round: compare,
+  schema-checked writes, subtree rename, generated passwords, cancel and static extended
+  operations, persistent search, content sync, VLV, declared controls, aliases, subentries,
+  and CLDAP directory answers.
+- Content sync serves only the principal's own overlay changes; no other source of change
+  exists. Persistent search behaves the same way.
+- Vendor change-tracking controls (dirsync and similar) are only as faithful as their
+  `declared` template; they do not keep real change state.
+- CLDAP sends one event per datagram, rate-limited datagrams included; callers should
+  aggregate.
+- Only one product profile exists (OpenLDAP 2.6.10). Active Directory and other products
+  still have to be captured (plan R1).

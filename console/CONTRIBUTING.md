@@ -1,6 +1,6 @@
 # Building a console module
 
-How to turn a placeholder into a module page without stepping on other teams. Overview
+How to add or change a module page without stepping on other teams. Overview
 (`src/modules/overview/`) and Sessions (`src/modules/sessions/`) are the reference
 implementations. Copy their patterns.
 
@@ -16,9 +16,9 @@ A module team owns one folder, `src/modules/<module>/`, and nothing else:
 | `*Page.tsx` … | Pages, module components, CSS Modules                                          |
 | `*.test.tsx`  | Tests, next to what they test                                                  |
 
-Modules are discovered with `import.meta.glob`: a folder with a `routes.tsx` is **live**, the
-others are routed to a placeholder (the registry's status and the sidebar's "soon" tag are
-derived from that). The mock finds `mock.ts` the same way. Adding or finishing a module needs no
+Modules are discovered with `import.meta.glob`: every module of the registry has a folder with a
+`routes.tsx`, and a registry entry without one stops the console at start-up (there is no
+placeholder page). The mock finds `mock.ts` the same way. Adding or finishing a module needs no
 edit outside its folder: no route table, no registry flag, no shared mock file.
 
 Shared code lives in `src/components/` (design system), `src/investigation/` (investigation
@@ -162,15 +162,20 @@ on screen.
 ### Streams
 
 Operations marked `x-rsh-stream` (today `streamSessions`, the live feed) are read with
-`useApiStream(id, args, { onEvent, onLagged })`, never with `useApiQuery`: events go to `onEvent`,
-already parsed by a bounded parser (line and event size caps; malformed frames dropped and
+`useApiStream(id, args, { onEvent | onBatch, batching, onLagged })`, never with `useApiQuery`:
+events go to `onEvent` one by one, or to `onBatch(events, skipped)` at most every
+`batching.intervalMs` (250 ms by default; one render per batch, the back-pressure a busy feed
+needs), already parsed by a bounded parser (line and event size caps; malformed frames dropped and
 counted) and narrowed to the contract's types, and never enter the query cache. The hook returns
 the stream's state (`status`: `connecting`, `open`, `retrying`, `stopped`; `error`; `lagged`, the
-events the API dropped because the console read too slowly; `malformed`) and `restart()`. It
+events the API dropped because the console read too slowly; `malformed`; `skipped`, the events
+the console dropped because more than `batching.maxQueued` (2000) waited for one batch) and
+`restart()`. It
 reconnects with capped backoff and jitter after a close, a network failure, a 5xx or 429
 (`too_many_streams` included, honouring `Retry-After`), stops on 401 (the session-expiry flow takes
 over), 400 and 403, and closes on unmount or when `args` change (`null` disconnects). Keep what a
-page shows from a stream in a bounded buffer, and show `lagged` and `too_many_streams` to the user.
+page shows from a stream in a bounded buffer, and show `lagged`, `skipped` and `too_many_streams`
+to the user.
 Mock streams are `streams: { streamSessions: (req, ctx, out) => … }` in a module's `mock.ts`:
 `out.event(name, data)`, `out.after(ms, fn)` on the mock's stream clock, `out.close()`.
 
@@ -288,6 +293,10 @@ Use these instead of a local copy (each has tests next to it):
 | A change that needs a second person         | `@/components/approval` ([Approvals](#approvals))                                                     |
 | An API list: query bar, table, export       | `ListView`, or `OperationListView` with `useListUrlState` (`@/investigation`)                         |
 | ATT&CK matrix data, HTTP replay pairs       | `attackMatrixOf`, `httpFramesByTransaction` / `framesOfTransaction` (`@/investigation`)               |
+| A step that opens another page, as a button | `ActionLink` (`to` from `paths`, `disabled` with the reason as `title`)                               |
+| A SIEM hunt for what the page shows         | `HuntButton` / `HuntDialog` (`@/investigation`) with a `HuntSpec` (`@/lib/hunt`)                      |
+| Indicators for feeds, from data             | `@/lib/indicators` (validated kinds; URLs parsed, never fetched)                                      |
+| The fidelity gate of a profile              | `FidelityGate` (`@/investigation`)                                                                    |
 
 `@/components/access` and `@/components/approval` read access decisions, so they are imported
 from their own path, not from the `@/components` index (which `@/auth` imports).
@@ -325,8 +334,11 @@ Every view and filter must have a URL (docs/05 §8). Use:
 
 - Production: single sign-on with the authorization code flow and PKCE (S256), as the public
   client `getAuthConfig` names (`console_client_id`), in a pop-up window
-  (`public/oidc-callback.html`). Tokens live in memory only, so a reload asks to sign in again.
-  Who the caller is comes from `whoAmI`.
+  (`public/oidc-callback.html`). Tokens live in memory only. They are renewed before they expire
+  with the refresh token, or else in a hidden frame with `prompt=none`; after a reload the
+  sign-in page tries that frame once ("Renewing your session") before it shows the button. The
+  only thing kept in `localStorage` is `rsh.sso.hint` = `1` ("a provider session may exist"),
+  never a token; signing out removes it. Who the caller is comes from `whoAmI`.
 - Development and tests: the development sign-in (`src/auth/devAdapter.ts`) picks roles and
   named grants; the mock serves that identity as `whoAmI`. It keeps only the identity in
   `sessionStorage`, never a secret.

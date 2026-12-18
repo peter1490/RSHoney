@@ -50,6 +50,27 @@ pub struct Limits {
     pub max_variables: usize,
     /// Bytes of one shell variable value (longer values are cut).
     pub max_variable_bytes: usize,
+    /// Nesting of compound commands and of `${…}` words at parse time, and of arithmetic
+    /// expressions.
+    pub max_syntax_depth: usize,
+    /// Run-time nesting of compound commands and function calls together.
+    pub max_call_depth: usize,
+    /// Shell functions defined per session.
+    pub max_functions: usize,
+    /// Background jobs remembered per session.
+    pub max_jobs: usize,
+    /// Words one brace expansion may produce.
+    pub max_brace_expansion: usize,
+    /// Total artificial delay of one command line; later delays are dropped.
+    pub max_line_delay_ms: u64,
+    /// Entries one recursive command (`cp -r`, `chmod -R`, `ls -R`, `grep -r`) visits.
+    pub max_tree_entries: usize,
+    /// Statements, expressions and records one `awk` run evaluates.
+    pub max_awk_steps: u64,
+    /// Elements of one `awk` array (and fields of one record, and variables).
+    pub max_awk_entries: usize,
+    /// Bytes one `awk` run holds in variables, arrays and the current record.
+    pub max_awk_memory: usize,
 }
 
 impl Default for Limits {
@@ -75,6 +96,16 @@ impl Default for Limits {
             idle_timeout_secs: Some(1800),
             max_variables: 1024,
             max_variable_bytes: 256 * 1024,
+            max_syntax_depth: 32,
+            max_call_depth: 32,
+            max_functions: 256,
+            max_jobs: 64,
+            max_brace_expansion: 4096,
+            max_line_delay_ms: 600_000,
+            max_tree_entries: 10_000,
+            max_awk_steps: 1_000_000,
+            max_awk_entries: 100_000,
+            max_awk_memory: 32 * 1024 * 1024,
         }
     }
 }

@@ -80,6 +80,219 @@ pub struct OrgNaming {
     /// naming convention, e.g. `^[a-z]+\.[a-z]+$` for `first.last`. An attempted name with
     /// no account that matches one is classed as plausible.
     pub naming_patterns: Vec<String>,
+    /// Rules deriving the other spellings of a person's account name ("real person, wrong
+    /// format"). Empty by default: no variant matching.
+    pub name_variants: NameVariantRules,
+}
+
+/// Rules deriving the other spellings of a person's account name, so that an attempt on
+/// `jsmith` or `smith.john` is recognised as aimed at the person behind `john.smith` (match
+/// strength [`MatchStrength::FormatVariant`]). These are organisation facts supplied with
+/// the snapshot; nothing is derived unless `parse` and `formats` are both set.
+///
+/// ```json
+/// { "parse": ["^(?P<given>[a-z]+)\\.(?P<surname>[a-z]+)$"],
+///   "formats": ["{g}{surname}", "{surname}{g}", "{given}{surname}", "{given}_{surname}",
+///               "{surname}.{given}", "{g}.{surname}"] }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NameVariantRules {
+    /// Regular expressions over the normalised (lower-case) local part of each name of an
+    /// account (down-level name, principal name, e-mail address, aliases), with the named
+    /// groups `given` and `surname`, and optionally `middle`. The first expression that
+    /// matches a name gives the person's name parts; names that match none give no variant.
+    pub parse: Vec<String>,
+    /// Templates of the spellings derived from the parts: `{given}`, `{surname}`,
+    /// `{middle}`, and their first letters `{g}`, `{s}`, `{m}`; other text is literal. A
+    /// template naming `middle` is skipped for names without one.
+    pub formats: Vec<String>,
+    /// Shortest variant indexed, in characters (short variants collide across people).
+    pub min_len: usize,
+    /// Most variants indexed per account.
+    pub max_per_account: usize,
+    /// Most variants indexed per snapshot; further ones are not indexed.
+    pub max_total: usize,
+}
+
+impl Default for NameVariantRules {
+    fn default() -> Self {
+        Self {
+            parse: Vec::new(),
+            formats: Vec::new(),
+            min_len: 4,
+            max_per_account: 32,
+            max_total: 1_000_000,
+        }
+    }
+}
+
+/// One piece of a compiled variant template.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Piece {
+    Lit(String),
+    Given,
+    Surname,
+    Middle,
+    GivenInitial,
+    SurnameInitial,
+    MiddleInitial,
+}
+
+/// Most bytes of one variant template.
+const MAX_FORMAT_BYTES: usize = 256;
+
+fn compile_format(t: &str) -> Result<Vec<Piece>, String> {
+    if t.len() > MAX_FORMAT_BYTES {
+        return Err(format!("longer than {MAX_FORMAT_BYTES} bytes"));
+    }
+    let mut out = Vec::new();
+    let mut lit = String::new();
+    let mut rest = t;
+    while let Some(open) = rest.find('{') {
+        lit.push_str(rest.get(..open).unwrap_or_default());
+        let after = rest.get(open.saturating_add(1)..).unwrap_or_default();
+        let Some(close) = after.find('}') else {
+            return Err("unclosed `{`".into());
+        };
+        let name = after.get(..close).unwrap_or_default();
+        let piece = match name {
+            "given" => Piece::Given,
+            "surname" => Piece::Surname,
+            "middle" => Piece::Middle,
+            "g" => Piece::GivenInitial,
+            "s" => Piece::SurnameInitial,
+            "m" => Piece::MiddleInitial,
+            other => return Err(format!("unknown placeholder `{{{other}}}`")),
+        };
+        if !lit.is_empty() {
+            out.push(Piece::Lit(std::mem::take(&mut lit)));
+        }
+        out.push(piece);
+        rest = after.get(close.saturating_add(1)..).unwrap_or_default();
+    }
+    lit.push_str(rest);
+    if !lit.is_empty() {
+        out.push(Piece::Lit(lit));
+    }
+    if !out.iter().any(|p| !matches!(p, Piece::Lit(_))) {
+        return Err("names no part of the name".into());
+    }
+    Ok(out)
+}
+
+/// Name parts read out of one account name.
+struct Parts<'a> {
+    given: &'a str,
+    surname: &'a str,
+    middle: Option<&'a str>,
+}
+
+fn first_char(s: &str) -> Option<char> {
+    s.chars().next()
+}
+
+fn render(pieces: &[Piece], p: &Parts<'_>) -> Option<String> {
+    let mut out = String::new();
+    for piece in pieces {
+        match piece {
+            Piece::Lit(l) => out.push_str(l),
+            Piece::Given => out.push_str(p.given),
+            Piece::Surname => out.push_str(p.surname),
+            Piece::Middle => out.push_str(p.middle?),
+            Piece::GivenInitial => out.push(first_char(p.given)?),
+            Piece::SurnameInitial => out.push(first_char(p.surname)?),
+            Piece::MiddleInitial => out.push(first_char(p.middle?)?),
+        }
+    }
+    Some(out)
+}
+
+/// Compiled [`NameVariantRules`].
+struct VariantRules {
+    parse: Vec<Regex>,
+    formats: Vec<Vec<Piece>>,
+    min_len: usize,
+    max_per_account: usize,
+    max_total: usize,
+}
+
+impl VariantRules {
+    fn build(r: &NameVariantRules, limits: &DirectoryLimits) -> Result<Self, DirectoryError> {
+        if r.parse.len() > limits.max_patterns {
+            return Err(DirectoryError::TooLarge("name_variants.parse"));
+        }
+        if r.formats.len() > limits.max_patterns {
+            return Err(DirectoryError::TooLarge("name_variants.formats"));
+        }
+        let mut parse = Vec::new();
+        for (index, p) in r.parse.iter().enumerate() {
+            let re = RegexBuilder::new(p)
+                .size_limit(limits.pattern_size_limit)
+                .build()
+                .map_err(|e| DirectoryError::BadVariantRule {
+                    index,
+                    message: e.to_string(),
+                })?;
+            let names: Vec<&str> = re.capture_names().flatten().collect();
+            if !names.contains(&"given") || !names.contains(&"surname") {
+                return Err(DirectoryError::BadVariantRule {
+                    index,
+                    message: "needs the named groups `given` and `surname`".into(),
+                });
+            }
+            parse.push(re);
+        }
+        let mut formats = Vec::new();
+        for (i, f) in r.formats.iter().enumerate() {
+            let pieces = compile_format(f).map_err(|message| DirectoryError::BadVariantRule {
+                index: r.parse.len().saturating_add(i),
+                message: format!("format {f:?}: {message}"),
+            })?;
+            formats.push(pieces);
+        }
+        Ok(Self {
+            parse,
+            formats,
+            min_len: r.min_len,
+            max_per_account: r.max_per_account,
+            max_total: r.max_total,
+        })
+    }
+
+    fn enabled(&self) -> bool {
+        !self.parse.is_empty() && !self.formats.is_empty()
+    }
+
+    /// Variants of one normalised local part, appended to `out` (deduplicated), at most
+    /// `room` of them.
+    fn variants_of(&self, local: &str, out: &mut Vec<String>, room: usize) {
+        let Some(caps) = self.parse.iter().find_map(|re| re.captures(local)) else {
+            return;
+        };
+        let part = |n: &str| caps.name(n).map(|m| m.as_str()).filter(|s| !s.is_empty());
+        let (Some(given), Some(surname)) = (part("given"), part("surname")) else {
+            return;
+        };
+        let parts = Parts {
+            given,
+            surname,
+            middle: part("middle"),
+        };
+        for f in &self.formats {
+            if out.len() >= room {
+                return;
+            }
+            let Some(v) = render(f, &parts) else {
+                continue;
+            };
+            let v = names::normalize(v.as_bytes(), None).local;
+            if v.chars().count() < self.min_len.max(1) || v == local || out.contains(&v) {
+                continue;
+            }
+            out.push(v);
+        }
+    }
 }
 
 /// A directory snapshot supplied by the caller.
@@ -139,6 +352,9 @@ pub enum MatchStrength {
     Confusable,
     /// Matches a naming pattern only.
     Pattern,
+    /// The same person under another spelling of the account name (`jsmith` for
+    /// `john.smith`), derived by the organisation's [`NameVariantRules`].
+    FormatVariant,
 }
 
 /// Result of classifying one attempted name.
@@ -220,6 +436,15 @@ pub enum DirectoryError {
         /// Compiler message.
         message: String,
     },
+    /// A name-variant rule is invalid.
+    #[error("invalid name-variant rule #{index}: {message}")]
+    BadVariantRule {
+        /// Index in `name_variants.parse`, then in `name_variants.formats` (counted after
+        /// the parse rules).
+        index: usize,
+        /// What is wrong.
+        message: String,
+    },
 }
 
 struct AccountMeta {
@@ -234,6 +459,8 @@ struct Compiled {
     by_local: HashMap<String, Vec<u32>>,
     by_full: HashMap<String, Vec<u32>>,
     by_skeleton: HashMap<String, Vec<u32>>,
+    by_variant: HashMap<String, Vec<u32>>,
+    variants_indexed: usize,
     org_domains: HashSet<String>,
     patterns: Vec<Regex>,
 }
@@ -267,6 +494,7 @@ impl Compiled {
                 })?;
             patterns.push(re);
         }
+        let rules = VariantRules::build(&s.organisation.name_variants, limits)?;
         let canon = |d: &str| names::normalize(d.as_bytes(), None).local;
         let mut org_domains: HashSet<String> = HashSet::new();
         for d in s
@@ -287,9 +515,12 @@ impl Compiled {
             by_local: HashMap::new(),
             by_full: HashMap::new(),
             by_skeleton: HashMap::new(),
+            by_variant: HashMap::new(),
+            variants_indexed: 0,
             org_domains,
             patterns,
         };
+        let mut variants: Vec<String> = Vec::new();
         for a in &s.accounts {
             let Ok(idx) = u32::try_from(c.accounts.len()) else {
                 return Err(DirectoryError::TooLarge("accounts"));
@@ -317,8 +548,26 @@ impl Compiled {
                     push_idx(&mut c.by_full, n.full(), idx);
                 }
                 push_idx(&mut c.by_skeleton, n.skeleton.clone(), idx);
+                if rules.enabled() {
+                    // `variants` holds this account's variants so far; the global room
+                    // excludes them until they are indexed below.
+                    let room = rules
+                        .max_per_account
+                        .min(rules.max_total.saturating_sub(c.variants_indexed));
+                    rules.variants_of(&n.local, &mut variants, room);
+                }
                 push_idx(&mut c.by_local, n.local, idx);
             }
+            for v in variants.drain(..) {
+                c.variants_indexed = c.variants_indexed.saturating_add(1);
+                push_idx(&mut c.by_variant, v, idx);
+            }
+        }
+        if c.variants_indexed >= rules.max_total && rules.enabled() {
+            tracing::warn!(
+                indexed = c.variants_indexed,
+                "name-variant index full; further variants are not indexed"
+            );
         }
         Ok(c)
     }
@@ -363,8 +612,15 @@ impl Compiled {
             hits.extend_from_slice(v);
             strength = Some(MatchStrength::Confusable);
         }
+        let domain_ok = n.domain.as_deref().is_none_or(|d| self.is_org_domain(d));
+        if hits.is_empty()
+            && domain_ok
+            && let Some(v) = self.by_variant.get(&n.local)
+        {
+            hits.extend_from_slice(v);
+            strength = Some(MatchStrength::FormatVariant);
+        }
         if hits.is_empty() {
-            let domain_ok = n.domain.as_deref().is_none_or(|d| self.is_org_domain(d));
             if domain_ok && self.patterns.iter().any(|p| p.is_match(&n.local)) {
                 return DirectoryMatch {
                     class: MatchClass::Plausible,
@@ -464,6 +720,15 @@ impl DirectoryMatcher {
         self.current.read().as_ref().map(|c| c.version)
     }
 
+    /// Name variants indexed from the installed snapshot's [`NameVariantRules`] (0 when no
+    /// snapshot is installed or no rule is set).
+    pub fn variants_indexed(&self) -> usize {
+        self.current
+            .read()
+            .as_ref()
+            .map_or(0, |c| c.variants_indexed)
+    }
+
     /// Classifies a normalised name.
     pub fn classify(&self, name: &NormalizedName) -> DirectoryMatch {
         let snap = self.current.read().clone();
@@ -501,6 +766,7 @@ mod tests {
                 upn_suffixes: vec!["corp.example".into()],
                 email_domains: vec!["example.com".into()],
                 naming_patterns: vec![r"^[a-z]+\.[a-z]+$".into()],
+                ..OrgNaming::default()
             },
             accounts: vec![
                 acct("u1", "jdoe", AccountFlags::default()),

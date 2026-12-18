@@ -22,6 +22,7 @@
 //! coalesced so that a burst from one address triggers one lookup.
 #![forbid(unsafe_code)]
 
+pub mod asndb;
 pub mod cache;
 pub mod context;
 mod enricher;
@@ -33,9 +34,12 @@ pub mod provider;
 pub mod rdns;
 #[cfg(feature = "system-resolver")]
 pub mod rdns_system;
+pub mod refresh;
+pub mod retry;
 pub mod special;
 mod timeutil;
 
+pub use asndb::AsnPrefixes;
 pub use cache::{CacheStore, CacheStoreError, MemoryCacheStore};
 pub use context::{
     ClassEvidence, Depth, Geo, NetworkClasses, NetworkOwner, Provenance, ProviderFactRecord,
@@ -53,3 +57,8 @@ pub use provider::{
     ProviderFacts, ProviderPolicy, SkipReason,
 };
 pub use rdns::{MockResolver, NameRule, RdnsConfig, ResolveError, Resolver};
+pub use refresh::{
+    FetchError, FetchRequest, FetchResponse, ListFetcher, ListRefresher, RefreshOutcome,
+    RefreshReport, RefreshSpec, RefreshState,
+};
+pub use retry::{RetryConfig, RetryStats};

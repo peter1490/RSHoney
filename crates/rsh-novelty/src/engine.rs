@@ -151,6 +151,12 @@ pub enum UpdateKind {
     Evicted,
     /// A closed candidate unseen for `closed_ttl_ms` was dropped.
     Expired,
+    /// The candidate (a variant of the same template family on the other side of a length
+    /// bucket) was merged into `into` and no longer exists; its id resolves to `into`.
+    Merged {
+        /// Surviving candidate.
+        into: String,
+    },
 }
 
 /// A change to a candidate, for the console and the alerting stage.
@@ -292,6 +298,9 @@ pub struct EngineSnapshot {
     pub seeds: Vec<Seed>,
     /// Recent observation ids (duplicate detection), oldest first.
     pub recent: Vec<String>,
+    /// Ids of candidates merged into another (absorbed id, surviving id), oldest first.
+    #[serde(default)]
+    pub merged: Vec<(String, String)>,
 }
 
 /// The novelty engine.
@@ -306,6 +315,8 @@ pub struct Engine {
     seed_order: VecDeque<String>,
     recent: VecDeque<String>,
     recent_set: BTreeSet<String>,
+    merged: BTreeMap<String, String>,
+    merged_order: VecDeque<String>,
     now: Millis,
     counters: EngineCounters,
 }
@@ -329,6 +340,13 @@ fn make_example(obs: &Observation, inputs: &ScoreInputs, sc: &NoveltyScore, cap:
         raw_truncated: n < obs.raw.len(),
         inputs: inputs.clone(),
         score: sc.clone(),
+    }
+}
+
+/// Protects (or releases) every template of a candidate (its own and its variants).
+fn protect(state: &mut dyn NoveltyState, product: &str, c: &Candidate, active: bool) {
+    for t in c.templates() {
+        state.set_protected(product, t, active);
     }
 }
 
@@ -406,6 +424,8 @@ impl Engine {
             seed_order: VecDeque::new(),
             recent: VecDeque::new(),
             recent_set: BTreeSet::new(),
+            merged: BTreeMap::new(),
+            merged_order: VecDeque::new(),
             now: Millis(0),
             counters: EngineCounters::default(),
         })
@@ -419,6 +439,13 @@ impl Engine {
     /// Read access to the rarity and behaviour state.
     pub fn state(&self) -> &dyn NoveltyState {
         self.state.as_ref()
+    }
+
+    /// Takes the rarity state's delta since the last call ([`NoveltyState::take_delta`]), to
+    /// merge into a shared [`crate::Baseline`]. `None` when the state keeps no delta. Call it
+    /// only when the engine's state is layered over the baseline that receives the delta.
+    pub fn take_state_delta(&mut self) -> Option<StateSnapshot> {
+        self.state.take_delta()
     }
 
     /// The compiled marker descriptor.
@@ -630,6 +657,15 @@ impl Engine {
             self.join(&id, obs, a, sc, updates);
             return Some(id);
         }
+        // The same shape on the other side of a length-bucket boundary.
+        if self.cfg.queue.merge_across_buckets
+            && let Some(id) =
+                self.queue
+                    .find_family(&a.template.family, &a.template.id, &a.template.sketch)
+        {
+            self.join(&id, obs, a, sc, updates);
+            return Some(id);
+        }
         if sc.total < self.cfg.scoring.queue_threshold {
             return None;
         }
@@ -693,6 +729,7 @@ impl Engine {
             suppressed_by: None,
             auto_closed: false,
             reraised: 0,
+            variants: BTreeSet::new(),
         }
     }
 
@@ -713,7 +750,7 @@ impl Engine {
         match self.queue.insert(c) {
             Ok(evicted) => {
                 for e in evicted {
-                    self.state.set_protected(e.product(), &e.template, false);
+                    protect(self.state.as_mut(), e.product(), &e, false);
                     updates.push(upd(&e, at, UpdateKind::Evicted));
                 }
                 self.counters.candidates_created += 1;
@@ -738,12 +775,8 @@ impl Engine {
                     c.closed_digest = Some(c.digest());
                     updates.push(upd(c, at, UpdateKind::Suppressed { suppression: sid }));
                 }
-                let (product, template, active) = (
-                    c.product().to_owned(),
-                    c.template.clone(),
-                    c.state.is_active(),
-                );
-                self.state.set_protected(&product, &template, active);
+                let active = c.state.is_active();
+                protect(self.state.as_mut(), &c.product().to_owned(), c, active);
                 Some(id)
             }
             Err(_) => None,
@@ -774,6 +807,11 @@ impl Engine {
         c.count = c.count.saturating_add(1);
         c.first_seen = c.first_seen.min(at);
         c.last_seen = c.last_seen.max(at);
+        if a.template.id != c.template
+            && (c.variants.len() < qc.max_variants || c.variants.contains(&a.template.id))
+        {
+            c.variants.insert(a.template.id.clone());
+        }
         let src = ctx.source.to_string();
         c.sources.insert_bytes(src.as_bytes());
         if c.sample_sources.len() < qc.max_sample_sources && !c.sample_sources.contains(&src) {
@@ -850,9 +888,8 @@ impl Engine {
                 ));
             }
         }
-        let (product, template, active) =
-            (ctx.product.clone(), c.template.clone(), c.state.is_active());
-        self.state.set_protected(&product, &template, active);
+        let active = c.state.is_active();
+        protect(self.state.as_mut(), &ctx.product, c, active);
         self.refresh(id, at, "observation", updates);
     }
 
@@ -866,7 +903,9 @@ impl Engine {
         let at = link.evidence.later_at;
         let target = link
             .earlier_candidate
-            .clone()
+            .as_deref()
+            .and_then(|c| self.resolve_candidate(c))
+            .map(str::to_owned)
             .or_else(|| promoted.get(&link.earlier_obs).cloned())
             .filter(|id| self.queue.get(id).is_some());
         let id = match target {
@@ -919,12 +958,8 @@ impl Engine {
             }
             c.follow_ups.push(ev);
         }
-        let (product, template, active) = (
-            c.product().to_owned(),
-            c.template.clone(),
-            c.state.is_active(),
-        );
-        self.state.set_protected(&product, &template, active);
+        let active = c.state.is_active();
+        protect(self.state.as_mut(), &c.product().to_owned(), c, active);
         self.refresh(&id, at, "follow-up", updates);
     }
 
@@ -964,7 +999,13 @@ impl Engine {
     }
 
     fn dynamic_for(&self, c: &Candidate) -> DynamicInputs {
-        let tv = self.state.template(c.product(), &c.template);
+        // Rarity over the candidate's template and its variants (other length buckets).
+        let mut tv = self.state.template(c.product(), &c.template);
+        for v in &c.variants {
+            let o = self.state.template(c.product(), v);
+            tv.count = tv.count.saturating_add(o.count);
+            tv.distinct_sources = tv.distinct_sources.max(o.distinct_sources);
+        }
         let breadth = median(
             c.sample_sources
                 .iter()
@@ -1048,6 +1089,7 @@ impl Engine {
             }
         }
         let mut updates = Vec::new();
+        self.merge_families(now, &mut updates);
         self.refresh_all(now, "tick", &mut updates);
         let ttl = self.cfg.queue.closed_ttl_ms;
         for id in self.queue.ids() {
@@ -1057,7 +1099,7 @@ impl Engine {
                 .is_some_and(|c| c.state.is_closed() && now.since(c.last_seen) > ttl);
             if stale && let Some(c) = self.queue.remove(&id) {
                 self.queue.counters.expired += 1;
-                self.state.set_protected(c.product(), &c.template, false);
+                protect(self.state.as_mut(), c.product(), &c, false);
                 updates.push(upd(&c, now, UpdateKind::Expired));
             }
         }
@@ -1096,6 +1138,10 @@ impl Engine {
 
     /// Applies an analyst verdict.
     pub fn apply_verdict(&mut self, v: Verdict) -> Result<Vec<CandidateUpdate>, NoveltyError> {
+        let mut v = v;
+        if let Some(to) = self.resolve_candidate(&v.candidate) {
+            v.candidate = to.to_owned();
+        }
         if self.feedback.has_verdict(&v.id) {
             return Err(NoveltyError::DuplicateVerdict(v.id));
         }
@@ -1183,12 +1229,8 @@ impl Engine {
                     verdict: Some(vid),
                 },
             ));
-            let (p, t, active) = (
-                c.product().to_owned(),
-                c.template.clone(),
-                c.state.is_active(),
-            );
-            self.state.set_protected(&p, &t, active);
+            let active = c.state.is_active();
+            protect(self.state.as_mut(), &c.product().to_owned(), c, active);
         }
         if let Some(sid) = sup_id {
             self.spread_suppression(&sid, at, &mut updates);
@@ -1224,12 +1266,8 @@ impl Engine {
                     verdict: Some(id.to_owned()),
                 },
             ));
-            let (p, t, active) = (
-                c.product().to_owned(),
-                c.template.clone(),
-                c.state.is_active(),
-            );
-            self.state.set_protected(&p, &t, active);
+            let active = c.state.is_active();
+            protect(self.state.as_mut(), &c.product().to_owned(), c, active);
         }
         self.refresh_all(at, "verdict reverted", &mut updates);
         Ok(updates)
@@ -1299,8 +1337,7 @@ impl Engine {
                         verdict: None,
                     },
                 ));
-                let (p, t) = (c.product().to_owned(), c.template.clone());
-                self.state.set_protected(&p, &t, false);
+                protect(self.state.as_mut(), &c.product().to_owned(), c, false);
             }
         }
     }
@@ -1334,11 +1371,168 @@ impl Engine {
                             verdict: None,
                         },
                     ));
-                    let (p, t) = (c.product().to_owned(), c.template.clone());
-                    self.state.set_protected(&p, &t, true);
+                    protect(self.state.as_mut(), &c.product().to_owned(), c, true);
                 }
             }
         }
+    }
+
+    /// The id a candidate is known by now: `id` itself when it exists, the surviving
+    /// candidate when it was merged into another (followed through successive merges),
+    /// `None` otherwise.
+    pub fn resolve_candidate<'a>(&'a self, id: &'a str) -> Option<&'a str> {
+        let mut cur = id;
+        for _ in 0..16 {
+            if self.queue.get(cur).is_some() {
+                return Some(cur);
+            }
+            cur = self.merged.get(cur)?.as_str();
+        }
+        None
+    }
+
+    fn remember_merge(&mut self, from: String, to: String) {
+        let cap = self.cfg.queue.max_candidates.max(1);
+        while self.merged.len() >= cap {
+            let Some(old) = self.merged_order.pop_front() else {
+                break;
+            };
+            self.merged.remove(&old);
+        }
+        if self.merged.insert(from.clone(), to).is_none() {
+            self.merged_order.push_back(from);
+        }
+    }
+
+    /// Merges `new` candidates of one template family whose templates differ only by length
+    /// buckets and whose payloads are similar (`family_similarity`): the oldest survives and
+    /// absorbs the others' counts, sources, products, decoys, traits, follow-ups and best
+    /// example. Candidates an analyst has touched are never merged.
+    fn merge_families(&mut self, at: Millis, updates: &mut Vec<CandidateUpdate>) {
+        if !self.cfg.queue.merge_across_buckets {
+            return;
+        }
+        const MAX_PER_FAMILY: usize = 64;
+        let sim_min = self.cfg.queue.family_similarity;
+        let max_variants = self.cfg.queue.max_variants;
+        for fam in self.queue.split_families() {
+            let mut members: Vec<(Millis, String)> = self
+                .queue
+                .family_members(&fam)
+                .into_iter()
+                .filter_map(|id| {
+                    self.queue
+                        .get(&id)
+                        .filter(|c| c.state == CandidateState::New && c.verdicts.is_empty())
+                        .map(|c| (c.created, id))
+                })
+                .collect();
+            members.sort();
+            members.truncate(MAX_PER_FAMILY);
+            let mut gone: BTreeSet<String> = BTreeSet::new();
+            for i in 0..members.len() {
+                let Some((_, sid)) = members.get(i).cloned() else {
+                    continue;
+                };
+                if gone.contains(&sid) {
+                    continue;
+                }
+                for j in (i + 1)..members.len() {
+                    let Some((_, oid)) = members.get(j).cloned() else {
+                        continue;
+                    };
+                    if gone.contains(&oid) {
+                        continue;
+                    }
+                    let fits = match (self.queue.get(&sid), self.queue.get(&oid)) {
+                        (Some(s), Some(o)) => {
+                            let extra: BTreeSet<&String> = o
+                                .templates()
+                                .filter(|t| **t != s.template && !s.variants.contains(*t))
+                                .collect();
+                            s.template != o.template
+                                && s.variants.len() + extra.len() <= max_variants
+                                && s.sketch.similarity(&o.sketch) >= sim_min
+                        }
+                        _ => false,
+                    };
+                    if !fits {
+                        continue;
+                    }
+                    let Some(o) = self.queue.remove(&oid) else {
+                        continue;
+                    };
+                    self.absorb(&sid, &o, at);
+                    self.followups.rename_candidate(&oid, &sid);
+                    self.remember_merge(oid.clone(), sid.clone());
+                    updates.push(upd(&o, at, UpdateKind::Merged { into: sid.clone() }));
+                    gone.insert(oid);
+                }
+            }
+        }
+    }
+
+    /// Folds candidate `o` into candidate `sid`.
+    fn absorb(&mut self, sid: &str, o: &Candidate, at: Millis) {
+        let qc = self.cfg.queue.clone();
+        let Some(c) = self.queue.get_mut(sid) else {
+            return;
+        };
+        c.count = c.count.saturating_add(o.count);
+        c.first_seen = c.first_seen.min(o.first_seen);
+        c.last_seen = c.last_seen.max(o.last_seen);
+        c.sources.merge(&o.sources);
+        for s in &o.sample_sources {
+            if c.sample_sources.len() >= qc.max_sample_sources {
+                break;
+            }
+            if !c.sample_sources.contains(s) {
+                c.sample_sources.push(s.clone());
+            }
+        }
+        for (class, n) in &o.source_classes {
+            let m = c.source_classes.entry(*class).or_insert(0);
+            *m = m.saturating_add(*n);
+        }
+        for (product, versions) in &o.products {
+            if c.products.len() < qc.max_products || c.products.contains_key(product) {
+                let mine = c.products.entry(product.clone()).or_default();
+                for v in versions {
+                    capped_insert(mine, v, qc.max_versions);
+                }
+            }
+        }
+        for d in &o.decoys {
+            capped_insert(&mut c.decoys, d, qc.max_decoys);
+        }
+        c.feature_kinds.extend(o.feature_kinds.iter().copied());
+        for f in &o.follow_ups {
+            let dup = c
+                .follow_ups
+                .iter()
+                .any(|e| e.later_obs == f.later_obs && e.kind.name() == f.kind.name());
+            if !dup && c.follow_ups.len() < qc.max_follow_ups {
+                c.follow_ups.push(f.clone());
+            }
+        }
+        if o.best.score.total > c.best.score.total {
+            c.best = o.best.clone();
+        }
+        for t in o.templates() {
+            if *t != c.template && c.variants.len() < qc.max_variants {
+                c.variants.insert(t.clone());
+            }
+        }
+        c.history.push_back(ScorePoint {
+            at,
+            total: c.score.total,
+            reason: format!("merged {}", o.id),
+        });
+        while c.history.len() > qc.max_history.max(1) {
+            c.history.pop_front();
+        }
+        let active = c.state.is_active();
+        protect(self.state.as_mut(), &c.product().to_owned(), c, active);
     }
 
     /// The data the lab needs to replay a candidate against reference builds.
@@ -1379,6 +1573,11 @@ impl Engine {
                 .filter_map(|k| self.seeds.get(k).cloned())
                 .collect(),
             recent: self.recent.iter().cloned().collect(),
+            merged: self
+                .merged_order
+                .iter()
+                .filter_map(|k| self.merged.get(k).map(|v| (k.clone(), v.clone())))
+                .collect(),
         }
     }
 
@@ -1438,6 +1637,9 @@ impl Engine {
         for r in s.recent {
             e.recent_set.insert(r.clone());
             e.recent.push_back(r);
+        }
+        for (from, to) in s.merged {
+            e.remember_merge(from, to);
         }
         e.now = s.now;
         e.counters = s.counters;

@@ -21,6 +21,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::model::*;
+use crate::macros::api_enum;
 use crate::etag::etag;
 use crate::list::eval::select;
 use crate::list::{FieldSet, ListQuery, PageOut};
@@ -83,6 +84,71 @@ pub enum ClusterOpError {
     Store(#[from] StoreError),
 }
 
+api_enum! {
+    /// State of a request queued for the clustering engine.
+    pub enum ClusterOpStatus {
+        /// Written by the API, not yet taken by the engine.
+        Pending => "pending",
+        /// Applied by the engine.
+        Applied => "applied",
+        /// Refused by the engine (reason in `detail`).
+        Refused => "refused",
+    }
+}
+
+/// A request queued for the clustering engine (merge, split, pins and their undo), with what
+/// the engine reported.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ClusterOperation {
+    /// Identifier (also the queue key).
+    pub id: ActorOpId,
+    /// State.
+    pub status: ClusterOpStatus,
+    /// The actor the request is about, when its row is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<ActorId>,
+    /// That actor's cluster identifier (`act_000042`).
+    pub cluster_actor: String,
+    /// Kind (`merge`, `split`, `pin_together`, `pin_apart`, `undo`).
+    pub kind: String,
+    /// The operation in the clustering engine's form (`rsh_cluster::AnalystAction`).
+    pub action: Value,
+    /// Cluster revision of the actor the request expects (`null`: any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    /// Who asked.
+    pub requested_by: String,
+    /// When.
+    pub requested_at: Timestamp,
+    /// What the engine wrote back: the refusal reason of a refused request, the engine's
+    /// operation identifier of an applied one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The clustering engine's own operation identifier, once it applied the request (the
+    /// identifier its operation log and its undo know). Undo through this API names the
+    /// request (`id`); the workers resolve it to this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_operation: Option<String>,
+    /// The actor's current cluster revision, when the request was refused as stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_revision: Option<u64>,
+    /// Actors the engine created (cluster identifiers).
+    #[serde(default)]
+    pub new_actors: Vec<String>,
+    /// The same actors, where their rows are known.
+    #[serde(default)]
+    pub new_actor_ids: Vec<ActorId>,
+}
+
+/// What became of a submitted operation.
+#[derive(Clone, Debug)]
+pub enum Submission {
+    /// Applied at once.
+    Applied(OpOutcome),
+    /// Queued for the clustering engine.
+    Queued(ClusterOperation),
+}
+
 /// What the actors module needs from the clustering engine. An adapter over
 /// `rsh_cluster::Clusterer` (its `actors`, `actor`, `profile`, `campaigns`, `apply`, `undo`
 /// and `op_log`) implements it in the integration crate.
@@ -127,6 +193,32 @@ pub trait ClusterPort: Send + Sync + 'static {
         &'a self,
         id: CampaignId,
     ) -> BoxFuture<'a, Result<Option<Campaign>, StoreError>>;
+    /// Submits an operation: applied at once ([`ClusterPort::apply`], the default) or queued
+    /// for a clustering engine in another process.
+    fn submit<'a>(&'a self, op: AnalystOp) -> BoxFuture<'a, Result<Submission, ClusterOpError>> {
+        Box::pin(async move { self.apply(op).await.map(Submission::Applied) })
+    }
+    /// Submits the undo of `op` (an operation or a queued request), like [`ClusterPort::submit`].
+    fn submit_undo<'a>(
+        &'a self,
+        op: ActorOpId,
+        author: &'a str,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<Submission, ClusterOpError>> {
+        Box::pin(async move {
+            self.undo(op, author, reason)
+                .await
+                .map(Submission::Applied)
+        })
+    }
+    /// A queued request (none when the port applies everything at once).
+    fn cluster_operation<'a>(
+        &'a self,
+        id: ActorOpId,
+    ) -> BoxFuture<'a, Result<Option<ClusterOperation>, StoreError>> {
+        let _ = id;
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Catalog of `listActors`.

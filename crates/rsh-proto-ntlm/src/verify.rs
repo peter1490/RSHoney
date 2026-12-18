@@ -126,6 +126,14 @@ pub enum VerifyFailure {
     MicMismatch,
     /// The response matches no scheme that can be verified.
     UnsupportedScheme,
+    /// The NTLMv2 timestamp lies outside the persona's window.
+    TimestampSkew,
+    /// `MsvAvChannelBindings` does not match the channel.
+    ChannelBindingMismatch,
+    /// The persona requires channel bindings and the client sent none.
+    ChannelBindingMissing,
+    /// `MsvAvSingleHost` carries the decoy's own machine identifier.
+    SingleHostLocalMachine,
 }
 
 /// The three messages of the exchange, for the MIC.

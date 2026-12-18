@@ -23,6 +23,8 @@ pub(crate) struct ParseLimits {
     pub id_fields: usize,
     pub flags: usize,
     pub case_insensitive: bool,
+    /// Parse the BINARY fetch items (RFC 3516), only when the persona advertises BINARY.
+    pub binary: bool,
 }
 
 /// Why a command was not parsed.
@@ -76,15 +78,42 @@ pub(crate) enum FetchItem {
     Body,
     BodyStructure,
     Uid,
+    /// `MODSEQ` (CONDSTORE).
+    Modseq,
     Section {
         peek: bool,
         section: Section,
         partial: Option<(u32, u32)>,
     },
+    /// `BINARY[part]` / `BINARY.PEEK[part]` (RFC 3516): the part with its transfer
+    /// encoding removed.
+    Binary {
+        peek: bool,
+        part: Vec<u32>,
+        partial: Option<(u32, u32)>,
+    },
+    /// `BINARY.SIZE[part]`.
+    BinarySize(Vec<u32>),
 }
 
 /// ID parameter pairs; `None` values are NIL.
 pub(crate) type IdFields = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+
+/// The QRESYNC parameter of SELECT and EXAMINE (RFC 7162 §3.2.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Qresync {
+    pub uid_validity: u32,
+    pub modseq: u64,
+    /// UIDs the client knows; absent: all.
+    pub known_uids: Option<SeqSet>,
+}
+
+/// Parameters of SELECT and EXAMINE.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SelectParams {
+    pub condstore: bool,
+    pub qresync: Option<Qresync>,
+}
 
 /// Parsed arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,7 +137,23 @@ pub(crate) enum Args {
         reference: Vec<u8>,
         pattern: Vec<u8>,
     },
+    /// LIST with selection options, several patterns or return options (RFC 5258).
+    ListExtended {
+        reference: Vec<u8>,
+        patterns: Vec<Vec<u8>>,
+        /// Selection options, upper case.
+        selection: Vec<String>,
+        /// Return options other than STATUS, upper case.
+        returns: Vec<String>,
+        /// STATUS items of `RETURN (STATUS (…))` (RFC 5819); empty when not asked.
+        status: Vec<String>,
+    },
     Mailbox(Vec<u8>),
+    /// SELECT or EXAMINE with parameters.
+    Select {
+        mailbox: Vec<u8>,
+        params: SelectParams,
+    },
     Rename(Vec<u8>, Vec<u8>),
     Status {
         mailbox: Vec<u8>,
@@ -119,22 +164,40 @@ pub(crate) enum Args {
         key: SearchKey,
         /// Span of the criteria in the command bytes.
         span: Range<usize>,
+        /// ESEARCH result options (`RETURN (MIN MAX COUNT ALL)`, RFC 4731), upper case;
+        /// an empty list means `ALL`.
+        ret: Option<Vec<String>>,
     },
     Fetch {
         set: SeqSet,
         items: Vec<FetchItem>,
+        /// `CHANGEDSINCE` modifier (CONDSTORE).
+        changed_since: Option<u64>,
+        /// `VANISHED` modifier (QRESYNC).
+        vanished: bool,
     },
     Store {
         set: SeqSet,
         op: FlagOp,
         silent: bool,
         flags: Vec<String>,
+        /// `UNCHANGEDSINCE` modifier (CONDSTORE).
+        unchanged_since: Option<u64>,
     },
     Copy {
         set: SeqSet,
         mailbox: Vec<u8>,
     },
     UidExpunge(SeqSet),
+    /// GETQUOTA root, GETQUOTAROOT mailbox.
+    Quota(Vec<u8>),
+    /// SETQUOTA root (resource limit …).
+    SetQuota {
+        root: Vec<u8>,
+        limits: Vec<(String, u64)>,
+    },
+    /// COMPRESS algorithm, upper case.
+    Compress(String),
 }
 
 /// A parsed command.
@@ -159,6 +222,71 @@ pub(crate) struct AppendStart {
     pub date: Option<(MailDate, String)>,
     pub size: u64,
     pub nonsync: bool,
+    /// The message is a literal8 (`~{n}`, BINARY or UTF8 APPEND).
+    pub literal8: bool,
+    /// The message is wrapped as `UTF8 (~{n} …)` (RFC 6855 §4); a `)` follows it.
+    pub utf8: bool,
+}
+
+/// One more message of a MULTIAPPEND (RFC 3502).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AppendPart {
+    pub flags: Vec<String>,
+    pub date: Option<(MailDate, String)>,
+    pub size: u64,
+    pub nonsync: bool,
+    pub literal8: bool,
+    pub utf8: bool,
+}
+
+/// `[flags SP] [date-time SP] (literal | ~literal | UTF8 (~literal)` up to the end of `b`;
+/// returns the flags, the date, whether the literal is a literal8 and whether it is wrapped
+/// in `UTF8 (`.
+fn append_message_head(p: &mut P<'_>) -> Option<AppendPart> {
+    let mut flags = Vec::new();
+    if p.peek() == Some(b'(') {
+        flags = p.flag_list().ok()?;
+        p.sp().ok()?;
+    }
+    let mut date = None;
+    if p.peek() == Some(b'"') {
+        date = Some(p.date_time().ok()?);
+        p.sp().ok()?;
+    }
+    let mut utf8 = false;
+    if p.peek_ci(b"UTF8 (") {
+        utf8 = true;
+        p.pos += 6;
+    }
+    let rest = p.b.get(p.pos..)?;
+    let (size, nonsync) = literal_marker(rest)?;
+    let literal8 = rest.starts_with(b"~{");
+    // The marker must be all that is left; UTF8 requires a literal8.
+    let single = rest.iter().filter(|&&c| c == b'{').count() == 1;
+    if !single || !(rest.starts_with(b"{") || literal8) || utf8 && !literal8 {
+        return None;
+    }
+    Some(AppendPart {
+        flags,
+        date,
+        size,
+        nonsync,
+        literal8,
+        utf8,
+    })
+}
+
+/// The next message of a MULTIAPPEND: the line after a message literal, ` [flags] [date] {n}`.
+pub(crate) fn parse_append_more(b: &[u8], lim: &ParseLimits) -> Option<AppendPart> {
+    let mut p = P {
+        b,
+        pos: 0,
+        lim,
+        depth: 0,
+        keys: 0,
+    };
+    p.sp().ok()?;
+    append_message_head(&mut p)
 }
 
 type PResult<T> = Result<T, FailKind>;
@@ -508,6 +636,50 @@ impl<'a> P<'a> {
         }
     }
 
+    /// `<start.length>` after a section, if present.
+    fn partial(&mut self) -> PResult<Option<(u32, u32)>> {
+        if !self.eat(b'<') {
+            return Ok(None);
+        }
+        let start = self.number()?;
+        if !self.eat(b'.') {
+            return syn("bad partial");
+        }
+        let len = self.number()?;
+        if len == 0 || !self.eat(b'>') {
+            return syn("bad partial");
+        }
+        Ok(Some((start, len)))
+    }
+
+    /// `[1.2.3]` of the BINARY items: part numbers only.
+    fn section_binary(&mut self) -> PResult<Vec<u32>> {
+        if !self.eat(b'[') {
+            return syn("expected a section");
+        }
+        let mut part = Vec::new();
+        if self.eat(b']') {
+            return Ok(part);
+        }
+        loop {
+            let n = self.number()?;
+            if n == 0 {
+                return syn("part numbers start at 1");
+            }
+            part.push(n);
+            if part.len() > self.lim.nesting {
+                return Err(FailKind::Limit("section part too deep".into()));
+            }
+            if self.eat(b'.') {
+                continue;
+            }
+            if self.eat(b']') {
+                return Ok(part);
+            }
+            return syn("bad binary section");
+        }
+    }
+
     fn section(&mut self) -> PResult<Section> {
         if !self.eat(b'[') {
             return syn("expected a section");
@@ -587,6 +759,19 @@ impl<'a> P<'a> {
             "RFC822.TEXT" => vec![FetchItem::Rfc822Text],
             "BODYSTRUCTURE" => vec![FetchItem::BodyStructure],
             "UID" => vec![FetchItem::Uid],
+            "MODSEQ" => vec![FetchItem::Modseq],
+            "BINARY" | "BINARY.PEEK" | "BINARY.SIZE" if self.lim.binary => {
+                let part = self.section_binary()?;
+                if kw == "BINARY.SIZE" {
+                    return Ok(vec![FetchItem::BinarySize(part)]);
+                }
+                let partial = self.partial()?;
+                vec![FetchItem::Binary {
+                    peek: kw == "BINARY.PEEK",
+                    part,
+                    partial,
+                }]
+            }
             "BODY" | "BODY.PEEK" => {
                 let peek = kw == "BODY.PEEK";
                 if self.peek() != Some(b'[') {
@@ -596,19 +781,7 @@ impl<'a> P<'a> {
                     return Ok(vec![FetchItem::Body]);
                 }
                 let section = self.section()?;
-                let partial = if self.eat(b'<') {
-                    let start = self.number()?;
-                    if !self.eat(b'.') {
-                        return syn("bad partial");
-                    }
-                    let len = self.number()?;
-                    if len == 0 || !self.eat(b'>') {
-                        return syn("bad partial");
-                    }
-                    Some((start, len))
-                } else {
-                    None
-                };
+                let partial = self.partial()?;
                 vec![FetchItem::Section {
                     peek,
                     section,
@@ -726,6 +899,20 @@ impl<'a> P<'a> {
             "UID" => {
                 self.sp()?;
                 SearchKey::UidSet(self.seq_set()?)
+            }
+            "MODSEQ" => {
+                self.sp()?;
+                if self.peek() == Some(b'"') {
+                    // Metadata entry name and type (RFC 7162 §3.1.5); one value per message.
+                    self.quoted()?;
+                    self.sp()?;
+                    let t = String::from_utf8_lossy(self.atom()?).to_ascii_lowercase();
+                    if !matches!(t.as_str(), "all" | "shared" | "priv") {
+                        return syn("bad MODSEQ entry type");
+                    }
+                    self.sp()?;
+                }
+                SearchKey::Modseq(self.number64()?)
             }
             "NOT" => {
                 self.sp()?;
@@ -860,29 +1047,16 @@ pub(crate) fn parse_append_start(b: &[u8], lim: &ParseLimits) -> Option<AppendSt
     p.sp().ok()?;
     let mailbox = p.astring().ok()?;
     p.sp().ok()?;
-    let mut flags = Vec::new();
-    if p.peek() == Some(b'(') {
-        flags = p.flag_list().ok()?;
-        p.sp().ok()?;
-    }
-    let mut date = None;
-    if p.peek() == Some(b'"') {
-        date = Some(p.date_time().ok()?);
-        p.sp().ok()?;
-    }
-    let rest = b.get(p.pos..)?;
-    let (size, nonsync) = literal_marker(rest)?;
-    // The marker must be all that is left.
-    if !rest.starts_with(b"{") {
-        return None;
-    }
+    let part = append_message_head(&mut p)?;
     Some(AppendStart {
         tag: tag.to_vec(),
         mailbox,
-        flags,
-        date,
-        size,
-        nonsync,
+        flags: part.flags,
+        date: part.date,
+        size: part.size,
+        nonsync: part.nonsync,
+        literal8: part.literal8,
+        utf8: part.utf8,
     })
 }
 
@@ -943,6 +1117,110 @@ pub(crate) fn parse_command(b: &[u8], lim: &ParseLimits) -> Result<Command, Pars
         args,
         lowercase,
     })
+}
+
+/// A parenthesised list of STATUS items, upper case.
+fn status_items(p: &mut P<'_>) -> PResult<Vec<String>> {
+    if !p.eat(b'(') {
+        return syn("STATUS needs an item list");
+    }
+    let mut items = Vec::new();
+    loop {
+        let k = p.keyword()?.to_ascii_uppercase();
+        if !matches!(
+            k.as_str(),
+            "MESSAGES" | "RECENT" | "UIDNEXT" | "UIDVALIDITY" | "UNSEEN" | "HIGHESTMODSEQ"
+        ) {
+            return syn("unknown STATUS item");
+        }
+        items.push(k);
+        if items.len() > 16 {
+            return Err(FailKind::Limit("too many STATUS items".into()));
+        }
+        if p.eat(b')') {
+            break;
+        }
+        p.sp()?;
+    }
+    Ok(items)
+}
+
+/// `(CONDSTORE)` or `(QRESYNC (uidvalidity modseq [known-uids [(seqs uids)]]))`.
+fn select_params(p: &mut P<'_>) -> PResult<SelectParams> {
+    let mut out = SelectParams::default();
+    if !p.eat(b'(') {
+        return syn("SELECT parameters must be a list");
+    }
+    p.enter()?;
+    loop {
+        match p.keyword()?.to_ascii_uppercase().as_str() {
+            "CONDSTORE" => out.condstore = true,
+            "QRESYNC" => {
+                p.sp()?;
+                if !p.eat(b'(') {
+                    return syn("QRESYNC needs a list");
+                }
+                p.enter()?;
+                let uid_validity = p.number()?;
+                if uid_validity == 0 {
+                    return syn("UIDVALIDITY must be non-zero");
+                }
+                p.sp()?;
+                let modseq = p.number64()?;
+                if modseq == 0 {
+                    return syn("mod-sequence must be non-zero");
+                }
+                let mut known_uids = None;
+                if p.eat(b' ') {
+                    if p.peek() != Some(b'(') {
+                        known_uids = Some(p.seq_set()?);
+                        if !p.eat(b' ') {
+                            if !p.eat(b')') {
+                                return syn("QRESYNC list not closed");
+                            }
+                            p.leave();
+                            out.qresync = Some(Qresync {
+                                uid_validity,
+                                modseq,
+                                known_uids,
+                            });
+                            if p.eat(b')') {
+                                break;
+                            }
+                            p.sp()?;
+                            continue;
+                        }
+                    }
+                    // Sequence match data: checked, not used.
+                    if !p.eat(b'(') {
+                        return syn("bad QRESYNC sequence match data");
+                    }
+                    p.seq_set()?;
+                    p.sp()?;
+                    p.seq_set()?;
+                    if !p.eat(b')') {
+                        return syn("bad QRESYNC sequence match data");
+                    }
+                }
+                if !p.eat(b')') {
+                    return syn("QRESYNC list not closed");
+                }
+                p.leave();
+                out.qresync = Some(Qresync {
+                    uid_validity,
+                    modseq,
+                    known_uids,
+                });
+            }
+            _ => return syn("unknown SELECT parameter"),
+        }
+        if p.eat(b')') {
+            break;
+        }
+        p.sp()?;
+    }
+    p.leave();
+    Ok(out)
 }
 
 fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
@@ -1029,12 +1307,116 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
         }
         "LIST" | "LSUB" => {
             p.sp()?;
+            let ext = verb == "LIST";
+            let mut extended = false;
+            let mut selection: Vec<String> = Vec::new();
+            if ext && p.eat(b'(') {
+                extended = true;
+                while !p.eat(b')') {
+                    if !selection.is_empty() {
+                        p.sp()?;
+                    }
+                    let o = String::from_utf8_lossy(p.atom()?).to_ascii_uppercase();
+                    if !matches!(
+                        o.as_str(),
+                        "SUBSCRIBED" | "REMOTE" | "RECURSIVEMATCH" | "SPECIAL-USE"
+                    ) {
+                        return syn("unknown LIST selection option");
+                    }
+                    if !selection.contains(&o) {
+                        selection.push(o);
+                    }
+                    if selection.len() > 8 {
+                        return Err(FailKind::Limit("too many LIST options".into()));
+                    }
+                }
+                if selection.iter().any(|o| o == "RECURSIVEMATCH")
+                    && !selection
+                        .iter()
+                        .any(|o| o != "RECURSIVEMATCH" && o != "REMOTE")
+                {
+                    return syn("RECURSIVEMATCH needs another selection option");
+                }
+                p.sp()?;
+            }
             let reference = p.astring().or_else(|_| p.list_mailbox())?;
             p.sp()?;
-            let pattern = p.list_mailbox()?;
-            Args::List { reference, pattern }
+            let mut patterns: Vec<Vec<u8>> = Vec::new();
+            if ext && p.eat(b'(') {
+                extended = true;
+                loop {
+                    patterns.push(p.list_mailbox()?);
+                    if patterns.len() > 16 {
+                        return Err(FailKind::Limit("too many LIST patterns".into()));
+                    }
+                    if p.eat(b')') {
+                        break;
+                    }
+                    p.sp()?;
+                }
+            } else {
+                patterns.push(p.list_mailbox()?);
+            }
+            let mut returns: Vec<String> = Vec::new();
+            let mut status: Vec<String> = Vec::new();
+            if ext && p.peek_ci(b" RETURN ") {
+                extended = true;
+                p.pos += 8;
+                if !p.eat(b'(') {
+                    return syn("RETURN needs a list");
+                }
+                let mut first = true;
+                while !p.eat(b')') {
+                    if !first {
+                        p.sp()?;
+                    }
+                    first = false;
+                    let o = String::from_utf8_lossy(p.atom()?).to_ascii_uppercase();
+                    match o.as_str() {
+                        "SUBSCRIBED" | "CHILDREN" | "SPECIAL-USE" => {
+                            if !returns.contains(&o) {
+                                returns.push(o);
+                            }
+                        }
+                        "STATUS" => {
+                            p.sp()?;
+                            status = status_items(p)?;
+                        }
+                        _ => return syn("unknown LIST return option"),
+                    }
+                    if returns.len() > 8 {
+                        return Err(FailKind::Limit("too many LIST options".into()));
+                    }
+                }
+            }
+            if extended {
+                Args::ListExtended {
+                    reference,
+                    patterns,
+                    selection,
+                    returns,
+                    status,
+                }
+            } else {
+                Args::List {
+                    reference,
+                    pattern: patterns.pop().unwrap_or_default(),
+                }
+            }
         }
-        "SELECT" | "EXAMINE" | "CREATE" | "DELETE" | "SUBSCRIBE" | "UNSUBSCRIBE" => {
+        "SELECT" | "EXAMINE" => {
+            p.sp()?;
+            let mailbox = p.astring()?;
+            if p.eat(b' ') {
+                Args::Select {
+                    mailbox,
+                    params: select_params(p)?,
+                }
+            } else {
+                Args::Mailbox(mailbox)
+            }
+        }
+        "CREATE" | "DELETE" | "SUBSCRIBE" | "UNSUBSCRIBE" => {
             p.sp()?;
             Args::Mailbox(p.astring()?)
         }
@@ -1049,31 +1431,36 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
             p.sp()?;
             let mailbox = p.astring()?;
             p.sp()?;
-            if !p.eat(b'(') {
-                return syn("STATUS needs an item list");
-            }
-            let mut items = Vec::new();
-            loop {
-                let k = p.keyword()?.to_ascii_uppercase();
-                if !matches!(
-                    k.as_str(),
-                    "MESSAGES" | "RECENT" | "UIDNEXT" | "UIDVALIDITY" | "UNSEEN"
-                ) {
-                    return syn("unknown STATUS item");
-                }
-                items.push(k);
-                if items.len() > 16 {
-                    return Err(FailKind::Limit("too many STATUS items".into()));
-                }
-                if p.eat(b')') {
-                    break;
-                }
-                p.sp()?;
-            }
+            let items = status_items(p)?;
             Args::Status { mailbox, items }
         }
         "SEARCH" => {
             p.sp()?;
+            let mut ret = None;
+            if p.peek_ci(b"RETURN ") {
+                p.pos += 7;
+                if !p.eat(b'(') {
+                    return syn("RETURN needs a list");
+                }
+                let mut opts: Vec<String> = Vec::new();
+                while !p.eat(b')') {
+                    if !opts.is_empty() {
+                        p.sp()?;
+                    }
+                    let o = String::from_utf8_lossy(p.atom()?).to_ascii_uppercase();
+                    if !matches!(o.as_str(), "MIN" | "MAX" | "COUNT" | "ALL" | "SAVE") {
+                        return syn("unknown RETURN option");
+                    }
+                    if !opts.contains(&o) {
+                        opts.push(o);
+                    }
+                    if opts.len() > 8 {
+                        return Err(FailKind::Limit("too many RETURN options".into()));
+                    }
+                }
+                ret = Some(opts);
+                p.sp()?;
+            }
             let mut charset = None;
             if p.peek_ci(b"CHARSET ") {
                 p.pos += 8;
@@ -1091,19 +1478,66 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
             } else {
                 SearchKey::And(keys)
             };
-            Args::Search { charset, key, span }
+            Args::Search {
+                charset,
+                key,
+                span,
+                ret,
+            }
         }
         "FETCH" => {
             p.sp()?;
             let set = p.seq_set()?;
             p.sp()?;
             let items = p.fetch_items()?;
-            Args::Fetch { set, items }
+            let mut changed_since = None;
+            let mut vanished = false;
+            if p.eat(b' ') {
+                if !p.eat(b'(') {
+                    return syn("FETCH modifiers must be a list");
+                }
+                loop {
+                    match p.keyword()?.to_ascii_uppercase().as_str() {
+                        "CHANGEDSINCE" => {
+                            p.sp()?;
+                            let n = p.number64()?;
+                            if n == 0 {
+                                return syn("CHANGEDSINCE needs a non-zero value");
+                            }
+                            changed_since = Some(n);
+                        }
+                        "VANISHED" => vanished = true,
+                        _ => return syn("unknown FETCH modifier"),
+                    }
+                    if p.eat(b')') {
+                        break;
+                    }
+                    p.sp()?;
+                }
+            }
+            Args::Fetch {
+                set,
+                items,
+                changed_since,
+                vanished,
+            }
         }
         "STORE" => {
             p.sp()?;
             let set = p.seq_set()?;
             p.sp()?;
+            let mut unchanged_since = None;
+            if p.eat(b'(') {
+                if p.keyword()?.to_ascii_uppercase() != "UNCHANGEDSINCE" {
+                    return syn("unknown STORE modifier");
+                }
+                p.sp()?;
+                unchanged_since = Some(p.number64()?);
+                if !p.eat(b')') {
+                    return syn("STORE modifier list not closed");
+                }
+                p.sp()?;
+            }
             let op = if p.eat(b'+') {
                 FlagOp::Add
             } else if p.eat(b'-') {
@@ -1136,6 +1570,7 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
                 op,
                 silent,
                 flags,
+                unchanged_since,
             }
         }
         "COPY" | "MOVE" => {
@@ -1146,6 +1581,35 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
                 set,
                 mailbox: p.astring()?,
             }
+        }
+        "GETQUOTA" | "GETQUOTAROOT" => {
+            p.sp()?;
+            Args::Quota(p.astring()?)
+        }
+        "SETQUOTA" => {
+            p.sp()?;
+            let root = p.astring()?;
+            p.sp()?;
+            if !p.eat(b'(') {
+                return syn("SETQUOTA needs a list");
+            }
+            let mut limits = Vec::new();
+            while !p.eat(b')') {
+                if !limits.is_empty() {
+                    p.sp()?;
+                }
+                let r = String::from_utf8_lossy(p.atom()?).to_ascii_uppercase();
+                p.sp()?;
+                limits.push((r, p.number64()?));
+                if limits.len() > 16 {
+                    return Err(FailKind::Limit("too many quota resources".into()));
+                }
+            }
+            Args::SetQuota { root, limits }
+        }
+        "COMPRESS" => {
+            p.sp()?;
+            Args::Compress(String::from_utf8_lossy(p.atom()?).to_ascii_uppercase())
         }
         // APPEND reaches here only without a literal (always malformed).
         _ => return syn("missing arguments"),
@@ -1166,6 +1630,7 @@ mod tests {
         id_fields: 8,
         flags: 8,
         case_insensitive: true,
+        binary: false,
     };
 
     fn parse(s: &[u8]) -> Result<Command, ParseFailure> {
@@ -1231,7 +1696,7 @@ mod tests {
     fn sequence_sets_and_limits() {
         let c = parse(b"a FETCH 1:3,5,7:* FLAGS").unwrap();
         match c.args {
-            Args::Fetch { set, items } => {
+            Args::Fetch { set, items, .. } => {
                 assert_eq!(set.0.len(), 3);
                 assert_eq!(items, vec![FetchItem::Flags]);
             }
@@ -1316,7 +1781,8 @@ mod tests {
                 set: SeqSet(vec![(SeqNum::Num(1), SeqNum::Num(2))]),
                 op: FlagOp::Add,
                 silent: true,
-                flags: vec!["\\Seen".into(), "$Junk".into()]
+                flags: vec!["\\Seen".into(), "$Junk".into()],
+                unchanged_since: None,
             }
         );
         let c = parse(b"a STORE 1 -FLAGS \\Deleted").unwrap();

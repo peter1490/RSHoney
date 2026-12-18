@@ -952,6 +952,10 @@ pub enum CtiError {
 pub trait CtiSink: Send + Sync + 'static {
     /// Sends `bundle`.
     fn send<'a>(&'a self, bundle: &'a CtiBundle) -> BoxFuture<'a, Result<String, CtiError>>;
+    /// Whether a CTI platform is configured behind it (default true).
+    fn configured(&self) -> bool {
+        true
+    }
 }
 
 /// The default sink: refuses, sends nothing.
@@ -961,6 +965,9 @@ pub struct DisabledCtiSink;
 impl CtiSink for DisabledCtiSink {
     fn send<'a>(&'a self, _bundle: &'a CtiBundle) -> BoxFuture<'a, Result<String, CtiError>> {
         Box::pin(async { Err(CtiError::Disabled) })
+    }
+    fn configured(&self) -> bool {
+        false
     }
 }
 

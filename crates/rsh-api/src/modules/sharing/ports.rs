@@ -78,6 +78,23 @@ pub trait PublicationEngine: Send + Sync + 'static {
     fn delivery(&self, feed: FeedId) -> BoxFuture<'_, Result<DeliveryStatus, String>>;
 }
 
+/// Feeds the pipeline writes (the workers' publish stage), read-only through the API.
+///
+/// The store back end implements it over the `feeds` and `published_indicators` tables; the
+/// in-memory back end has none (the port is optional).
+pub trait PipelineFeeds: Send + Sync + 'static {
+    /// Every pipeline feed (bounded by the implementation).
+    fn feeds(&self) -> BoxFuture<'_, Result<Vec<Feed>, String>>;
+    /// One page of a pipeline feed's entries (fields of [`entry_fields`]).
+    fn entries<'a>(
+        &'a self,
+        feed: FeedId,
+        query: &'a ListQuery,
+    ) -> BoxFuture<'a, Result<PageOut<PublishedEntry>, String>>;
+    /// Number of live entries of a pipeline feed.
+    fn count(&self, feed: FeedId) -> BoxFuture<'_, Result<u64, String>>;
+}
+
 /// Most allow-list entries read per evaluation.
 pub const MAX_ALLOW_ENTRIES: usize = 100_000;
 
@@ -87,7 +104,7 @@ pub struct MemoryPublicationEngine {
     allow: Arc<dyn Repository<AllowEntry>>,
     inventory: Arc<dyn OpsecInventory>,
     policy: GuardPolicy,
-    entries: MemoryRepository<PublishedEntry>,
+    entries: Arc<dyn Repository<PublishedEntry>>,
     external: RwLock<BTreeMap<FeedId, DeliveryStatus>>,
     sent: AtomicU64,
 }
@@ -105,7 +122,25 @@ impl MemoryPublicationEngine {
             allow,
             inventory,
             policy,
-            entries: MemoryRepository::new(capacity),
+            entries: Arc::new(MemoryRepository::new(capacity)),
+            external: RwLock::new(BTreeMap::new()),
+            sent: AtomicU64::new(0),
+        }
+    }
+
+    /// [`MemoryPublicationEngine::new`] keeping its entries in `entries` (the state store on
+    /// the store back end, so that published entries survive a restart).
+    pub fn with_entries(
+        allow: Arc<dyn Repository<AllowEntry>>,
+        inventory: Arc<dyn OpsecInventory>,
+        policy: GuardPolicy,
+        entries: Arc<dyn Repository<PublishedEntry>>,
+    ) -> Self {
+        Self {
+            allow,
+            inventory,
+            policy,
+            entries,
             external: RwLock::new(BTreeMap::new()),
             sent: AtomicU64::new(0),
         }
@@ -127,8 +162,14 @@ impl MemoryPublicationEngine {
             .collect()
     }
 
+    /// Storage key of an entry: the feed and the canonical key, or the canonical key's
+    /// SHA-256 when it is long (a URL), so that every key fits a store's key limit.
     fn storage_key(feed: FeedId, key: &str) -> String {
-        format!("{feed}/{key}")
+        if key.len() <= 200 {
+            format!("{feed}/{key}")
+        } else {
+            format!("{feed}/sha256:{}", hex::encode(Sha256::digest(key.as_bytes())))
+        }
     }
 
     fn feed_query(feed: FeedId, limit: usize) -> ListQuery {

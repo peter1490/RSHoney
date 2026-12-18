@@ -47,6 +47,12 @@ pub struct ProposalReport {
     /// report says where the rule stops being evidence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exceptions: Vec<String>,
+    /// Exceptions excluded from the rule: each a request shape (a path condition) that holds
+    /// for the exceptions it covers and for no request the rule answers in its own form. The
+    /// rule's `when` refuses that shape, so an unseen request shaped like an exception is not
+    /// answered by the rule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclusions: Vec<Exclusion>,
     /// Candidate whose exemplar the route was emitted from, and the emission.
     #[serde(skip)]
     pub exemplar_cand: Option<usize>,
@@ -55,6 +61,16 @@ pub struct ProposalReport {
     /// Generalised form of the accepted response (YAML signature).
     #[serde(skip)]
     pub form: Option<String>,
+}
+
+/// A request shape excluded from a class rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Exclusion {
+    /// The excluded shape, as the condition the rule negates (`path contains "%2"`, `path one
+    /// of […]`).
+    pub condition: String,
+    /// Exceptions of the rule the shape covers.
+    pub covers: Vec<String>,
 }
 
 struct Member {
@@ -311,6 +327,7 @@ async fn try_family(
         accepted: false,
         reason: String::new(),
         exceptions: Vec::new(),
+        exclusions: Vec::new(),
         exemplar_cand: None,
         emitted: None,
         form: None,
@@ -471,7 +488,8 @@ async fn try_family(
 /// class rule, in a generalised form other than the rule's.
 #[allow(clippy::too_many_arguments)]
 async fn class_exceptions(
-    asm: &Assembly,
+    asm: &mut Assembly,
+    route_members: &[RouteMembers],
     probes: &[ProbeIr<'_>],
     cands: &[Cand],
     single: &[(usize, usize)],
@@ -484,11 +502,150 @@ async fn class_exceptions(
     if !out.iter().any(|r| r.accepted && r.kind == "class") {
         return Ok(());
     }
+    // Per accepted class rule (index in `out`): exceptions and agreeing probes (answered by
+    // the rule in its own form), as probe indices.
+    let mut excepted: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut agreeing: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    {
+        let rt = generalised_runtime(asm, persona, env.clone())?;
+        for &(pi, ci) in single {
+            if taken.contains(&pi) || !matches!(cands[ci].key, KeyPlan::Exact { .. }) {
+                continue;
+            }
+            let Some(route_id) = answering_route(&rt, &probes[pi]).await else {
+                continue;
+            };
+            let Some(ri) = out
+                .iter()
+                .position(|r| r.accepted && r.kind == "class" && r.route == route_id)
+            else {
+                continue;
+            };
+            let same = match (
+                &out[ri].form,
+                form_of(&probes[pi], &cands[ci], inline, None),
+            ) {
+                (Some(f), Ok((g, _))) => *f == g,
+                _ => false,
+            };
+            if same {
+                agreeing.entry(ri).or_default().push(pi);
+            } else if out[ri].exceptions.len() < MAX_EXCEPTIONS {
+                out[ri].exceptions.push(probes[pi].member(0));
+                excepted.entry(ri).or_default().push(pi);
+            }
+        }
+    }
+    // Exclude the exceptions' shapes from their rule.
+    let path_of = |pi: usize| -> Option<Vec<u8>> {
+        probes[pi]
+            .exchanges
+            .first()
+            .and_then(|e| e.first())
+            .map(|e| split_target(&e.view.target).0.to_vec())
+    };
+    let mut changed: Vec<(usize, Vec<ConditionSpec>, Vec<Exclusion>)> = Vec::new();
+    for (&ri, exc) in &excepted {
+        let route_id = out[ri].route.clone();
+        let mut keep: Vec<usize> = agreeing.get(&ri).cloned().unwrap_or_default();
+        if let Some((_, ms, _)) = route_members.iter().find(|(id, _, _)| *id == route_id) {
+            keep.extend(ms.iter().map(|(pi, _)| *pi));
+        }
+        let keep_paths: Vec<Vec<u8>> = keep.iter().filter_map(|&pi| path_of(pi)).collect();
+        let exc_paths: Vec<(String, Vec<u8>)> = exc
+            .iter()
+            .filter_map(|&pi| path_of(pi).map(|p| (probes[pi].member(0), p)))
+            .collect();
+        // A rule is excluded from the shapes of its exceptions only when the exceptions are the
+        // minority: when most requests the rule covers are answered otherwise (existing
+        // resources answered by their exact routes), the rule's answer is the product's
+        // answer to unseen requests, and excluding the exceptions' shapes would take it from
+        // unseen requests that share a byte sequence with them.
+        if exc_paths.len() >= keep_paths.len() {
+            continue;
+        }
+        let shapes = exclusion_shapes(&exc_paths, &keep_paths);
+        if shapes.is_empty() {
+            continue;
+        }
+        let (conds, excl): (Vec<ConditionSpec>, Vec<Exclusion>) = shapes.into_iter().unzip();
+        changed.push((ri, conds, excl));
+    }
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let mut trial = asm.clone();
+    for (ri, conds, _) in &changed {
+        if let Some(r) = trial.routes.iter_mut().find(|r| r.id == out[*ri].route) {
+            let mut all = match r.when.take() {
+                Some(ConditionSpec::All(v)) => v,
+                Some(c) => vec![c],
+                None => Vec::new(),
+            };
+            all.extend(
+                conds
+                    .iter()
+                    .cloned()
+                    .map(|c| ConditionSpec::Not(Box::new(c))),
+            );
+            r.when = Some(ConditionSpec::All(all));
+        }
+    }
+    // Verify through the runtime: every covered exception is no longer answered by its rule,
+    // every member and agreeing probe still is. A rule whose check fails keeps no exclusion.
+    let rt = generalised_runtime(&trial, persona, env)?;
+    let mut refused: HashSet<usize> = HashSet::new();
+    for (ri, _, _) in &changed {
+        let route_id = &out[*ri].route;
+        let mut keep: Vec<usize> = agreeing.get(ri).cloned().unwrap_or_default();
+        if let Some((_, ms, _)) = route_members.iter().find(|(id, _, _)| id == route_id) {
+            keep.extend(ms.iter().map(|(pi, _)| *pi));
+        }
+        for pi in keep {
+            if answering_route(&rt, &probes[pi]).await.as_ref() != Some(route_id) {
+                refused.insert(*ri);
+            }
+        }
+        for &pi in excepted.get(ri).map(Vec::as_slice).unwrap_or(&[]) {
+            if answering_route(&rt, &probes[pi]).await.as_ref() == Some(route_id) {
+                refused.insert(*ri);
+            }
+        }
+    }
+    for (ri, conds, excl) in changed {
+        if refused.contains(&ri) {
+            continue;
+        }
+        if let Some(r) = asm.routes.iter_mut().find(|r| r.id == out[ri].route) {
+            let mut all = match r.when.take() {
+                Some(ConditionSpec::All(v)) => v,
+                Some(c) => vec![c],
+                None => Vec::new(),
+            };
+            all.extend(conds.into_iter().map(|c| ConditionSpec::Not(Box::new(c))));
+            r.when = Some(ConditionSpec::All(all));
+        }
+        out[ri].exclusions = excl;
+    }
+    Ok(())
+}
+
+/// A runtime holding only the generalised routes of `asm` (parametric routes, then class rules
+/// in their precedence order).
+fn generalised_runtime(
+    asm: &Assembly,
+    persona: &serde_json::Value,
+    env: Arc<dyn Env>,
+) -> Result<rsh_profile::Runtime, CompileError> {
     let mut only = asm.clone();
     only.routes
         .retain(|r| matches!(r.matcher, MatchSpec::Class(_) | MatchSpec::Parametric(_)));
     let (bundle, _) = only.bundle()?;
-    let rt = crate::compiler::lab_runtime(Arc::new(bundle), persona.clone(), env)?;
+    crate::compiler::lab_runtime(Arc::new(bundle), persona.clone(), env)
+}
+
+/// Route that answers the first request of probe `p` in `rt`, if any.
+async fn answering_route(rt: &rsh_profile::Runtime, p: &ProbeIr<'_>) -> Option<String> {
     let conn = ConnInfo {
         peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 40_000),
         local: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80),
@@ -497,45 +654,108 @@ async fn class_exceptions(
         session_id: "exceptions".into(),
         tls: None,
     };
-    for &(pi, ci) in single {
-        if taken.contains(&pi) || !matches!(cands[ci].key, KeyPlan::Exact { .. }) {
-            continue;
+    let view = p
+        .exchanges
+        .first()
+        .and_then(|e| e.first())
+        .map(|e| &e.view)?;
+    let outcome = rt
+        .respond(
+            view,
+            &RequestContext {
+                conn: &conn,
+                actor: None,
+            },
+        )
+        .await;
+    outcome.plan().map(|plan| plan.annotations.route_id.clone())
+}
+
+/// Longest byte sequence tried as an exception shape.
+const MAX_SHAPE_LEN: usize = 3;
+/// Most shapes excluded from one rule (the last one lists the remaining exception paths).
+const MAX_SHAPES: usize = 8;
+
+/// Request shapes that separate a rule's exceptions from the requests it answers in its own
+/// form (`keep`): byte sequences of 1 to [`MAX_SHAPE_LEN`] bytes, each with a byte that is not
+/// alphanumeric, found in the path of at least two exceptions and in no kept path (greedy: the
+/// shape covering most uncovered exceptions first, then the shorter, then the smaller bytes).
+/// Exceptions no shared shape covers are excluded by their exact paths. Every shape is derived
+/// from the captured requests; nothing is assumed about which bytes a product normalises.
+fn exclusion_shapes(
+    exceptions: &[(String, Vec<u8>)],
+    keep: &[Vec<u8>],
+) -> Vec<(ConditionSpec, Exclusion)> {
+    let lit = |b: &[u8]| ByteLit(b.to_vec());
+    let mut out: Vec<(ConditionSpec, Exclusion)> = Vec::new();
+    let mut left: Vec<usize> = (0..exceptions.len()).collect();
+    while out.len() + 1 < MAX_SHAPES && left.len() >= 2 {
+        let mut counts: BTreeMap<Vec<u8>, BTreeSet<usize>> = BTreeMap::new();
+        for &i in &left {
+            let path = &exceptions[i].1;
+            for n in 1..=MAX_SHAPE_LEN {
+                for w in path.windows(n) {
+                    if w.iter().all(u8::is_ascii_alphanumeric) {
+                        continue;
+                    }
+                    counts.entry(w.to_vec()).or_default().insert(i);
+                }
+            }
         }
-        let Some(view) = probes[pi]
-            .exchanges
-            .first()
-            .and_then(|e| e.first())
-            .map(|e| &e.view)
-        else {
-            continue;
+        let best = counts
+            .into_iter()
+            .filter(|(g, covers)| {
+                covers.len() >= 2 && !keep.iter().any(|k| crate::util::find(k, g).is_some())
+            })
+            .max_by(|(ga, ca), (gb, cb)| {
+                ca.len()
+                    .cmp(&cb.len())
+                    .then_with(|| gb.len().cmp(&ga.len()))
+                    .then_with(|| gb.cmp(ga))
+            });
+        let Some((gram, covers)) = best else {
+            break;
         };
-        let outcome = rt
-            .respond(
-                view,
-                &RequestContext {
-                    conn: &conn,
-                    actor: None,
-                },
-            )
-            .await;
-        let Some(plan) = outcome.plan() else {
-            continue;
-        };
-        let Some(rule) = out
-            .iter_mut()
-            .find(|r| r.accepted && r.kind == "class" && r.route == plan.annotations.route_id)
-        else {
-            continue;
-        };
-        let same = match (&rule.form, form_of(&probes[pi], &cands[ci], inline, None)) {
-            (Some(f), Ok((g, _))) => *f == g,
-            _ => false,
-        };
-        if !same && rule.exceptions.len() < MAX_EXCEPTIONS {
-            rule.exceptions.push(probes[pi].member(0));
-        }
+        out.push((
+            ConditionSpec::Path(BytesMatchSpec {
+                contains: Some(lit(&gram)),
+                ..BytesMatchSpec::default()
+            }),
+            Exclusion {
+                condition: format!("path contains {:?}", escape_bytes(&gram, 16)),
+                covers: covers.iter().map(|&i| exceptions[i].0.clone()).collect(),
+            },
+        ));
+        left.retain(|i| !covers.contains(i));
     }
-    Ok(())
+    // The rest by exact path, unless a kept request has the same path.
+    let rest: Vec<usize> = left
+        .into_iter()
+        .filter(|&i| !keep.iter().any(|k| *k == exceptions[i].1))
+        .collect();
+    if !rest.is_empty() {
+        let mut paths: Vec<Vec<u8>> = rest.iter().map(|&i| exceptions[i].1.clone()).collect();
+        paths.sort();
+        paths.dedup();
+        out.push((
+            ConditionSpec::Path(BytesMatchSpec {
+                one_of: Some(paths.iter().map(|p| lit(p)).collect()),
+                ..BytesMatchSpec::default()
+            }),
+            Exclusion {
+                condition: format!(
+                    "path one of {}",
+                    paths
+                        .iter()
+                        .map(|p| format!("{:?}", escape_bytes(p, 64)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                covers: rest.iter().map(|&i| exceptions[i].0.clone()).collect(),
+            },
+        ));
+    }
+    out
 }
 
 /// Exceptions listed per class rule.
@@ -554,7 +774,10 @@ fn specificity(r: &RouteSpec) -> (bool, usize) {
         .any(|c| matches!(c, ConditionSpec::Path(_) | ConditionSpec::Target(_)));
     let n = conds
         .iter()
-        .filter(|c| !matches!(c, ConditionSpec::Not(x) if matches!(**x, ConditionSpec::Anomaly(_))))
+        .filter(|c| {
+            !matches!(c, ConditionSpec::Not(x)
+                if matches!(**x, ConditionSpec::Anomaly(_) | ConditionSpec::Path(_)))
+        })
         .count();
     (named, n)
 }
@@ -959,6 +1182,8 @@ pub(crate) async fn generalise(
                 KeyPlan::Exact { method, .. }
                 | KeyPlan::Rendered { method, .. }
                 | KeyPlan::Param { method, .. } => method.clone(),
+                // Groups are formed from exact keys only.
+                KeyPlan::Limit { .. } | KeyPlan::TargetPattern { .. } => continue,
             };
             let p0 = &probes[g[0].0];
             let rid = ident(&format!("param.{}.{}", p0.set, pattern.replace('/', "_")));
@@ -1019,6 +1244,7 @@ pub(crate) async fn generalise(
     }
     class_exceptions(
         asm,
+        route_members,
         probes,
         cands,
         &single,

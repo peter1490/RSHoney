@@ -16,21 +16,30 @@
 //!   - { type: ssh-rsa, bits: 3072 }
 //!   - { type: ssh-ed25519, openssh: k } # or supplied: ssh-hostkey/<k> (OpenSSH private key)
 //! command_line:
-//!   engine: shell                       # shell (Unix-like, over the filesystem) or cli
-//!   dialect: illustrative-busybox       # shell-dialect/<name> or cli-dialect/<name>
+//!   engine: shell                       # shell (Unix-like, over the filesystem), cli or cmd
+//!   dialect: illustrative-busybox       # shell-dialect/<name>, cli-dialect/<name> or
+//!                                       # cmd-dialect/<name>
 //!   download_outcome: { outcome: connection_refused }
 //!   umask: "0022"                       # shell
-//!   logins: { admin: root }             # shell: user name typed -> virtual login
+//!   logins: { admin: root }             # shell, cmd: user name typed -> virtual login
 //!   fallback_login: root                # shell: when the user is not in /etc/passwd
+//!   cwd: 'C:\Users\admin'               # shell: start directory; cmd: required, Windows form
+//!   uid: 1000                           # cmd: owner of files the session creates (0)
+//!   gid: 1000                           # cmd: group of those files (0)
 //!   facts: { kernel: "4.9.0" }          # merged over the persona's runtime facts
 //!   config: name                        # cli: cli-config/<name> (YAML or JSON tree)
-//! filesystem:                           # shell: the per-actor world
+//! filesystem:                           # shell, cmd: the per-actor world
 //!   manifest: illustrative-host         # vfs-manifest/<name>
 //!   config: { fs_id: host-root, world_mode: private, quota: {...}, ... }   # rsh_vfs::VfsConfig
 //!   load: { max_nodes: 4096, max_bytes: 16777216 }
 //! capture: { max_file_bytes: 16777216, max_session_bytes: 67108864 }
 //! cancel_grace_ms: 2000
 //! ```
+//!
+//! The `cmd` engine (Windows `cmd.exe`) has no dialect of its own: the descriptor names one
+//! (`cmd-dialect/<name>`, a file the catalogue maps), and a missing or invalid dialect stops
+//! the service at start-up. Its drives are directories of the (unix-flavour) world the
+//! dialect maps them to (`C:` → `/c`, for example).
 
 use std::collections::BTreeMap;
 
@@ -50,6 +59,8 @@ pub const KIND_SHELL_DIALECT: &str = "shell-dialect";
 pub const KIND_CLI_DIALECT: &str = "cli-dialect";
 /// Descriptor kind of a CLI configuration model.
 pub const KIND_CLI_CONFIG: &str = "cli-config";
+/// Descriptor kind of a Windows `cmd.exe` dialect (rsh-clishell `CmdDialect`).
+pub const KIND_CMD_DIALECT: &str = "cmd-dialect";
 /// Descriptor kind of an rsh-vfs manifest.
 pub const KIND_VFS_MANIFEST: &str = "vfs-manifest";
 /// Descriptor kind of a special-file tree (rsh-clishell `FsSpec`: device nodes, FIFOs).
@@ -76,6 +87,131 @@ pub struct ServiceDescriptor {
     /// connection is dropped.
     #[serde(default = "default_grace")]
     pub cancel_grace_ms: u64,
+    /// SSH: how `direct-tcpip` channels and `tcpip-forward` requests are decided. Absent:
+    /// the persona decides everything (no policy is handed to the engine).
+    #[serde(default)]
+    pub forwarding: ForwardingSpec,
+    /// Telnet: the TLS persona and certificate `START_TLS` upgrades to (the surface's `tls`
+    /// block wins). Absent: `START_TLS` subnegotiations are recorded only, as the persona's
+    /// `negotiation.start_tls` allows.
+    #[serde(default)]
+    pub tls: Option<crate::shared::tls::TlsRef>,
+}
+
+/// SSH forwarding decisions (`forwarding`).
+///
+/// ```yaml
+/// # UNVERIFIED example
+/// forwarding:
+///   direct_tcpip:
+///     rules:                                  # first match wins
+///       - { ports: [3306], action: { twin: { service: mysql } } }   # the decoy's twin
+///       - { hosts: ["169.254.*"], action: { refuse: { code: 1, description: "..." } } }
+///       - { ports: [25], action: discard }    # confirm, capture, never answer
+///     otherwise: persona                      # persona | discard | close | refuse | twin
+///     twin_connect_timeout_ms: 5000
+///   tcpip_forward: refuse                     # persona | refuse
+/// ```
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ForwardingSpec {
+    /// `direct-tcpip` channels (`ssh -L`, `ssh -W`).
+    pub direct_tcpip: DirectTcpipSpec,
+    /// `tcpip-forward` requests (`ssh -R`).
+    pub tcpip_forward: RemoteForwardAction,
+}
+
+impl ForwardingSpec {
+    /// Whether every decision is the persona's (today's behaviour).
+    pub fn is_persona_only(&self) -> bool {
+        self.direct_tcpip.rules.is_empty()
+            && self.direct_tcpip.otherwise == ForwardAction::Persona
+            && self.tcpip_forward == RemoteForwardAction::Persona
+    }
+
+    /// Whether a `direct-tcpip` decision may hand the channel to the twin.
+    pub fn uses_twin(&self) -> bool {
+        let twin = |a: &ForwardAction| matches!(a, ForwardAction::Twin { .. });
+        twin(&self.direct_tcpip.otherwise)
+            || self.direct_tcpip.rules.iter().any(|r| twin(&r.action))
+    }
+}
+
+/// `direct-tcpip` rules.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DirectTcpipSpec {
+    /// Rules, first match wins.
+    pub rules: Vec<ForwardRule>,
+    /// What applies when no rule matches.
+    pub otherwise: ForwardAction,
+    /// How long connecting to the twin's service may take (the persona's
+    /// `limits.forward_decision_ms` bounds the whole decision too).
+    pub twin_connect_timeout_ms: u64,
+}
+
+impl Default for DirectTcpipSpec {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            otherwise: ForwardAction::Persona,
+            twin_connect_timeout_ms: 5_000,
+        }
+    }
+}
+
+/// One `direct-tcpip` rule.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardRule {
+    /// Target host patterns (`*`, `?`; case-insensitive). Empty: any host.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// Target ports. Empty: any port.
+    #[serde(default)]
+    pub ports: Vec<u32>,
+    /// What to do.
+    pub action: ForwardAction,
+}
+
+/// The answer to a `direct-tcpip` request. Never a connection to the requested target.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ForwardAction {
+    /// The persona's `connection.direct_tcpip`.
+    #[default]
+    Persona,
+    /// Refuse with this reason code and text (RFC 4254 §5.1).
+    Refuse {
+        /// Reason code.
+        code: u32,
+        /// Description.
+        description: String,
+    },
+    /// Confirm the channel, capture what the client sends, never answer.
+    Discard,
+    /// Confirm the channel, then close it.
+    Close,
+    /// Relay the channel to `service` on the decoy's twin (its lease endpoint) when the
+    /// actor qualifies and a twin is free; `fallback` otherwise.
+    Twin {
+        /// Service name of the twin's lease.
+        service: String,
+        /// What applies when the twin is not used.
+        #[serde(default)]
+        fallback: Box<ForwardAction>,
+    },
+}
+
+/// The answer to a `tcpip-forward` request.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteForwardAction {
+    /// The persona's `connection.tcpip_forward`.
+    #[default]
+    Persona,
+    /// Refuse the request.
+    Refuse,
 }
 
 fn default_grace() -> u64 {
@@ -114,6 +250,9 @@ pub enum EngineChoice {
     Shell,
     /// The network-OS CLI over a per-actor configuration model.
     Cli,
+    /// Windows `cmd.exe` over the per-actor filesystem (drives are directories of the
+    /// world). There is no built-in dialect: `dialect` names `cmd-dialect/<name>`.
+    Cmd,
 }
 
 /// The command line behind the login.
@@ -122,7 +261,8 @@ pub enum EngineChoice {
 pub struct CommandLineSpec {
     /// Engine.
     pub engine: EngineChoice,
-    /// Dialect name (`shell-dialect/<name>` or `cli-dialect/<name>`).
+    /// Dialect name (`shell-dialect/<name>`, `cli-dialect/<name>` or `cmd-dialect/<name>`,
+    /// as the engine says).
     pub dialect: String,
     /// What a download command (`wget`, `curl`, `tftp`…) shows: nothing is ever fetched by
     /// this service.
@@ -136,12 +276,20 @@ pub struct CommandLineSpec {
     /// Shell: file-creation mask, octal (`"0022"`).
     #[serde(default)]
     pub umask: Option<String>,
-    /// Shell: starting directory (the login's home when absent).
+    /// Shell: starting directory (the login's home when absent). Cmd: starting directory,
+    /// Windows form (`C:\Users\admin`), required.
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Shell: user name typed at login → virtual login in `/etc/passwd`.
+    /// Shell: user name typed at login → virtual login in `/etc/passwd`. Cmd: user name
+    /// typed → account the session runs as (the typed name when absent).
     #[serde(default)]
     pub logins: BTreeMap<String, String>,
+    /// Cmd: numeric owner of the files the session creates in the world (0 when absent).
+    #[serde(default)]
+    pub uid: Option<u32>,
+    /// Cmd: numeric group of the files the session creates in the world (0 when absent).
+    #[serde(default)]
+    pub gid: Option<u32>,
     /// Shell: virtual login used when the typed user name is not in `/etc/passwd`.
     #[serde(default)]
     pub fallback_login: Option<String>,
@@ -218,6 +366,9 @@ pub struct CaptureSpec {
     /// File content waiting in the telemetry queue (beyond it, captures are dropped and
     /// counted).
     pub max_queued_bytes: u64,
+    /// SFTP and SCP requests reported as command events per session (beyond it, they are
+    /// counted and reported once).
+    pub max_file_operations: u64,
 }
 
 impl Default for CaptureSpec {
@@ -230,6 +381,7 @@ impl Default for CaptureSpec {
             max_forward_bytes: 64 * 1024,
             queue: 4096,
             max_queued_bytes: 32 * 1024 * 1024,
+            max_file_operations: 4096,
         }
     }
 }

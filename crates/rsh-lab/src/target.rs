@@ -49,7 +49,44 @@ pub struct TargetDef {
     pub unknown_keys: Vec<String>,
 }
 
+/// How the lab restarts a reference (`product.deployment.restart` in the target definition):
+/// used before each run of a probe that needs a fresh server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestartSpec {
+    /// Command and arguments, run without a shell.
+    pub argv: Vec<String>,
+    /// Longest wait for the command (`restart_timeout_ms`, default 120 000).
+    pub timeout_ms: u64,
+    /// Longest wait for the service to accept connections afterwards (`restart_ready_ms`,
+    /// default 60 000).
+    pub ready_ms: u64,
+    /// Pause after the first accepted connection (`restart_settle_ms`, default 500).
+    pub settle_ms: u64,
+}
+
 impl TargetDef {
+    /// The restart command of the reference, from `product.deployment.restart` (a list of
+    /// strings), if any.
+    pub fn restart(&self) -> Option<RestartSpec> {
+        let dep = self.product.as_ref()?.get("deployment")?;
+        let argv: Vec<String> = dep
+            .get("restart")?
+            .as_array()?
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()?;
+        if argv.is_empty() {
+            return None;
+        }
+        let ms = |k: &str, d: u64| dep.get(k).and_then(serde_json::Value::as_u64).unwrap_or(d);
+        Some(RestartSpec {
+            argv,
+            timeout_ms: ms("restart_timeout_ms", 120_000).clamp(1, 600_000),
+            ready_ms: ms("restart_ready_ms", 60_000).clamp(1, 600_000),
+            settle_ms: ms("restart_settle_ms", 500).min(60_000),
+        })
+    }
+
     /// The service called `name`.
     pub fn service(&self, name: &str) -> Option<&ServiceDef> {
         self.services.get(name)

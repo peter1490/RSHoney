@@ -70,6 +70,10 @@ pub enum TlsErrorKind {
     BadKeyExchange,
     /// The client's Finished did not verify.
     BadFinished,
+    /// A renegotiation ClientHello with a missing or wrong RFC 5746 binding.
+    RenegotiationInfoMismatch,
+    /// Resumption of an extended-master-secret session without the extension (RFC 7627).
+    EmsMismatch,
     /// The client sent an alert.
     PeerAlert {
         /// 1 = warning, 2 = fatal.

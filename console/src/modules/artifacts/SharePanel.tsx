@@ -1,21 +1,26 @@
 import { Send } from 'lucide-react';
 import { useState } from 'react';
-import type { ArtifactWithAnalysis, Tlp } from '@/api/schemas';
+import type { ArtifactWithAnalysis, ShareDestination, Tlp } from '@/api/schemas';
 import { usePermission } from '@/auth';
 import {
   Badge,
+  Banner,
   Button,
   Card,
   Checkbox,
+  EmptyState,
+  ErrorState,
   Field,
+  KeyValues,
   ReasonDialog,
   Select,
+  SkeletonText,
   TextInput,
   useOperation,
 } from '@/components';
 import { formatTimestamp } from '@/lib/format';
 import { TLPS } from './catalog';
-import { useShareArtifact } from './data';
+import { useShareArtifact, useShareDestinations } from './data';
 import styles from './artifacts.module.css';
 
 export const TLP_LABEL: Record<Tlp, string> = {
@@ -35,18 +40,32 @@ const TLP_TONE = {
 } as const;
 
 /** Why the sample cannot go with the bundle, or '' when it can. */
-function sampleBlocker(artifact: ArtifactWithAnalysis, allowed: boolean, reason: string) {
+function sampleBlocker(
+  artifact: ArtifactWithAnalysis,
+  partner: ShareDestination | null,
+  allowed: boolean,
+  reason: string,
+) {
   if (!allowed) return reason || 'Sending the sample also needs evidence.download';
   if (!artifact.sample_held) return 'The platform does not hold the bytes of this artifact';
+  if (partner && partner.allows_samples !== true) return `${partner.name} accepts no samples`;
   return '';
+}
+
+/** Markings a partner may receive: up to its most restrictive one (`max_tlp`). */
+export function markingsFor(partner: ShareDestination | null): readonly Tlp[] {
+  if (!partner) return TLPS;
+  const max = TLPS.indexOf(partner.max_tlp);
+  return max < 0 ? TLPS : TLPS.slice(0, max + 1);
 }
 
 /**
  * Sharing with an established CTI partner (W6). Outward-facing: the confirmation names what
  * leaves the organisation, asks for the reason the API records and sends with the bundle, and the
- * marking. The API accepts only partners from the sharing configuration, at a marking they
- * accept, and refuses when no CTI platform is configured ("nothing was sent"). The contract
- * offers no list of partners, so the partner identifier is typed.
+ * marking. The partners come from the sharing configuration (`listShareDestinations`): the
+ * dialog offers only those, the markings each accepts and the sample only to a partner that
+ * takes samples. The API checks all of it again, and refuses when no CTI connector is
+ * configured ("nothing was sent"); the panel says so beforehand.
  */
 export function SharePanel({
   artifact,
@@ -58,16 +77,28 @@ export function SharePanel({
   const perm = usePermission('feeds.publish');
   const download = usePermission('evidence.download');
   const share = useShareArtifact();
+  const destinations = useShareDestinations();
   const op = useOperation(onStale);
   const [open, setOpen] = useState(false);
   const [destination, setDestination] = useState('');
-  const [tlp, setTlp] = useState<Tlp>('amber');
+  const [tlpChoice, setTlp] = useState<Tlp>('amber');
   const [withSample, setWithSample] = useState(false);
   const [caseId, setCaseId] = useState('');
   const blocker = perm.allowed ? '' : perm.reason || 'Needs feeds.publish';
-  const noSample = sampleBlocker(artifact, download.allowed, download.reason);
+  const partners = destinations.data?.destinations ?? [];
+  // Without the list (an older API, or the read failed) the identifier is typed, as before;
+  // the API checks it against the sharing configuration either way.
+  const typed = destinations.isError;
+  const partner = typed
+    ? null
+    : (partners.find((p) => p.id === destination) ?? partners[0] ?? null);
+  const markings = markingsFor(partner);
+  // The marking chosen, or the partner's most restrictive one when it accepts less.
+  const tlp: Tlp = markings.includes(tlpChoice) ? tlpChoice : (markings.at(-1) ?? 'clear');
+  const noSample = sampleBlocker(artifact, partner, download.allowed, download.reason);
   const fieldError = (f: string) => op.fieldErrors.find((e) => e.field === f)?.message;
-  const dest = destination.trim();
+  const dest = typed ? destination.trim() : (partner?.id ?? '');
+  const connectorOff = destinations.data?.connector_configured === false;
 
   return (
     <Card
@@ -92,6 +123,11 @@ export function SharePanel({
         </Button>
       }
     >
+      {connectorOff && (
+        <p className={styles.muted} role="note">
+          No CTI connector is configured: the API refuses shares and nothing is sent.
+        </p>
+      )}
       {artifact.shares.length === 0 ? (
         <p className={styles.muted}>This artifact was not shared.</p>
       ) : (
@@ -116,7 +152,9 @@ export function SharePanel({
           danger
           minReason={10}
           maxReason={1000}
-          ready={dest.length >= 1 && dest.length <= 64 && caseId.length <= 128}
+          ready={
+            (typed ? dest.length >= 1 && dest.length <= 64 : !!partner) && caseId.length <= 128
+          }
           busy={op.busy}
           error={op.error}
           fieldErrors={op.fieldErrors}
@@ -129,35 +167,104 @@ export function SharePanel({
                     destination: dest,
                     reason,
                     tlp,
-                    include_sample: withSample,
+                    include_sample: withSample && !noSample,
                     case_id: caseId.trim() || null,
                   }),
-                { title: 'Shared with the partner', description: `Sent to ${dest}.` },
+                {
+                  title: 'Shared with the partner',
+                  description: `Sent to ${partner?.name ?? dest}.`,
+                },
               )
               .then((ok) => ok && setOpen(false))
           }
         >
-          <Field
-            label="Partner identifier"
-            hint="As listed in the sharing configuration (for example national-cert); the API refuses any other destination"
-            error={fieldError('destination')}
-          >
-            <TextInput
-              value={destination}
-              onChange={(e) => setDestination(e.target.value)}
-              maxLength={64}
+          {destinations.isPending ? (
+            <SkeletonText lines={3} lineHeight={16} />
+          ) : typed ? (
+            <>
+              <ErrorState
+                error={destinations.error}
+                onRetry={() => void destinations.refetch()}
+                compact
+              />
+              <Field
+                label="Partner identifier"
+                hint="The list of partners could not be read: type the identifier from the sharing configuration"
+                error={fieldError('destination')}
+              >
+                <TextInput
+                  mono
+                  value={destination}
+                  onChange={(e) => setDestination(e.target.value)}
+                  maxLength={64}
+                />
+              </Field>
+              <Field label="Marking" error={fieldError('tlp')}>
+                <Select<Tlp>
+                  value={tlp}
+                  onChange={setTlp}
+                  options={markings.map((t) => ({ value: t, label: TLP_LABEL[t] }))}
+                />
+              </Field>
+            </>
+          ) : partners.length === 0 ? (
+            <EmptyState
+              compact
+              title="No established partner"
+              description="The sharing configuration lists no CTI partner: there is nobody to share with."
             />
-          </Field>
-          <Field label="Marking">
-            <Select<Tlp>
-              value={tlp}
-              onChange={setTlp}
-              options={TLPS.map((t) => ({ value: t, label: TLP_LABEL[t] }))}
-            />
-          </Field>
+          ) : (
+            <>
+              {connectorOff && (
+                <Banner tone="warning" label="No CTI connector">
+                  No CTI connector is configured: the API will refuse the share and send nothing.
+                </Banner>
+              )}
+              <Field
+                label="Partner"
+                hint="Established partners from the sharing configuration"
+                error={fieldError('destination')}
+              >
+                <Select
+                  value={partner?.id ?? ''}
+                  onChange={setDestination}
+                  options={partners.map((p) => ({
+                    value: p.id,
+                    label: `${p.name} (${p.kind}, up to ${TLP_LABEL[p.max_tlp]})`,
+                  }))}
+                />
+              </Field>
+              {partner && (
+                <KeyValues
+                  label="Partner"
+                  items={[
+                    ['Identifier', <span className={styles.mono}>{partner.id}</span>],
+                    ['Kind', partner.kind],
+                    ['Most restrictive marking', TLP_LABEL[partner.max_tlp]],
+                    [
+                      'Samples',
+                      partner.allows_samples ? 'Accepted (encrypted archive)' : 'Not accepted',
+                    ],
+                    [
+                      'Approved',
+                      `${formatTimestamp(partner.approved_at)} by ${partner.approved_by}`,
+                    ],
+                    ['Agreement', <span className={styles.mono}>{partner.reference}</span>],
+                  ]}
+                />
+              )}
+              <Field label="Marking" error={fieldError('tlp')}>
+                <Select<Tlp>
+                  value={tlp}
+                  onChange={setTlp}
+                  options={markings.map((t) => ({ value: t, label: TLP_LABEL[t] }))}
+                />
+              </Field>
+            </>
+          )}
           <Checkbox
             label="Also send the sample, as an encrypted archive"
-            checked={withSample}
+            checked={withSample && !noSample}
             disabled={!!noSample}
             title={noSample || undefined}
             onChange={(e) => setWithSample(e.target.checked)}

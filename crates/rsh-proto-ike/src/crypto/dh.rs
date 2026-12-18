@@ -1,4 +1,5 @@
-//! Diffie-Hellman groups: MODP (RFC 2409, RFC 3526), ECP (RFC 5903) and Curve25519 (RFC 8031).
+//! Diffie-Hellman groups: MODP (RFC 2409, RFC 3526), ECP (RFC 5903), Brainpool P-256 and
+//! P-384 (RFC 6954, same encoding as RFC 5903) and Curve25519 (RFC 8031).
 //!
 //! The MODP primes were generated from the RFC formula
 //! `p = 2^n - 2^(n-64) - 1 + 2^64 * (floor(2^(n-130) * pi) + k)` and checked to be safe primes;
@@ -29,6 +30,10 @@ pub enum DhGroup {
     Ecp384,
     Ecp521,
     Curve25519,
+    /// brainpoolP256r1 (group 28).
+    Brainpool256,
+    /// brainpoolP384r1 (group 29).
+    Brainpool384,
 }
 
 impl DhGroup {
@@ -46,6 +51,8 @@ impl DhGroup {
             19 => Self::Ecp256,
             20 => Self::Ecp384,
             21 => Self::Ecp521,
+            28 => Self::Brainpool256,
+            29 => Self::Brainpool384,
             31 => Self::Curve25519,
             _ => return None,
         })
@@ -65,6 +72,8 @@ impl DhGroup {
             Self::Ecp256 => 19,
             Self::Ecp384 => 20,
             Self::Ecp521 => 21,
+            Self::Brainpool256 => 28,
+            Self::Brainpool384 => 29,
             Self::Curve25519 => 31,
         }
     }
@@ -86,8 +95,8 @@ impl DhGroup {
     /// Length of the key exchange data on the wire.
     pub fn public_len(self) -> usize {
         match self {
-            Self::Ecp256 => 64,
-            Self::Ecp384 => 96,
+            Self::Ecp256 | Self::Brainpool256 => 64,
+            Self::Ecp384 | Self::Brainpool384 => 96,
             Self::Ecp521 => 132,
             Self::Curve25519 => 32,
             modp => modp.prime_hex().map(|h| h.len() / 2).unwrap_or(0),
@@ -172,6 +181,31 @@ macro_rules! ecp {
     }};
 }
 
+/// ECDH on a curve without an `ecdh` module: the x coordinate of `secret * peer`.
+macro_rules! ecp_generic {
+    ($curve:ty, $secret:expr, $peer:expr) => {{
+        use bp256::elliptic_curve::point::AffineCoordinates as _;
+        type Sk = bp256::elliptic_curve::SecretKey<$curve>;
+        type Pk = bp256::elliptic_curve::PublicKey<$curve>;
+        let secret = Sk::from_slice($secret).map_err(|_| CryptoError::Invalid("EC secret"))?;
+        match $peer {
+            None => {
+                let point = secret.public_key().to_sec1_point(false);
+                Ok(point.as_bytes().get(1..).unwrap_or(&[]).to_vec())
+            }
+            Some(peer) => {
+                let mut sec1 = Vec::with_capacity(peer.len().saturating_add(1));
+                sec1.push(4u8);
+                sec1.extend_from_slice(peer);
+                let pk =
+                    Pk::from_sec1_bytes(&sec1).map_err(|_| CryptoError::Invalid("EC point"))?;
+                let shared = (pk.to_projective() * *secret.to_nonzero_scalar()).to_affine();
+                Ok(shared.x().to_vec())
+            }
+        }
+    }};
+}
+
 fn ecp_op(group: DhGroup, secret: &[u8], peer: Option<&[u8]>) -> Result<Vec<u8>, CryptoError> {
     if let Some(p) = peer
         && p.len() != group.public_len()
@@ -182,6 +216,8 @@ fn ecp_op(group: DhGroup, secret: &[u8], peer: Option<&[u8]>) -> Result<Vec<u8>,
         DhGroup::Ecp256 => ecp!(p256, secret, peer),
         DhGroup::Ecp384 => ecp!(p384, secret, peer),
         DhGroup::Ecp521 => ecp!(p521, secret, peer),
+        DhGroup::Brainpool256 => ecp_generic!(bp256::BrainpoolP256r1, secret, peer),
+        DhGroup::Brainpool384 => ecp_generic!(bp384::BrainpoolP384r1, secret, peer),
         _ => Err(CryptoError::Unsupported("group")),
     }
 }
@@ -207,7 +243,11 @@ fn x25519_op(secret: &[u8], peer: Option<&[u8]>) -> Result<Vec<u8>, CryptoError>
 /// [`generate`]).
 pub fn public_from_secret(group: DhGroup, secret: &[u8]) -> Result<Vec<u8>, CryptoError> {
     match group {
-        DhGroup::Ecp256 | DhGroup::Ecp384 | DhGroup::Ecp521 => ecp_op(group, secret, None),
+        DhGroup::Ecp256
+        | DhGroup::Ecp384
+        | DhGroup::Ecp521
+        | DhGroup::Brainpool256
+        | DhGroup::Brainpool384 => ecp_op(group, secret, None),
         DhGroup::Curve25519 => x25519_op(secret, None),
         modp => modp_generator_pow(modp, secret),
     }
@@ -237,9 +277,11 @@ pub fn shared_from_secret(
     peer_public: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
     let out = match group {
-        DhGroup::Ecp256 | DhGroup::Ecp384 | DhGroup::Ecp521 => {
-            ecp_op(group, secret, Some(peer_public))?
-        }
+        DhGroup::Ecp256
+        | DhGroup::Ecp384
+        | DhGroup::Ecp521
+        | DhGroup::Brainpool256
+        | DhGroup::Brainpool384 => ecp_op(group, secret, Some(peer_public))?,
         DhGroup::Curve25519 => x25519_op(secret, Some(peer_public))?,
         modp => {
             if peer_public.len() != modp.public_len() {
@@ -263,6 +305,20 @@ pub fn generate(group: DhGroup, env: &dyn Env) -> Result<KeyPair, CryptoError> {
         DhGroup::Ecp521 => p521::SecretKey::generate_from_rng(&mut EnvRng(env))
             .to_bytes()
             .to_vec(),
+        DhGroup::Brainpool256 => {
+            bp256::elliptic_curve::SecretKey::<bp256::BrainpoolP256r1>::generate_from_rng(
+                &mut EnvRng(env),
+            )
+            .to_bytes()
+            .to_vec()
+        }
+        DhGroup::Brainpool384 => {
+            bp384::elliptic_curve::SecretKey::<bp384::BrainpoolP384r1>::generate_from_rng(
+                &mut EnvRng(env),
+            )
+            .to_bytes()
+            .to_vec()
+        }
         DhGroup::Curve25519 => {
             let mut s = vec![0u8; 32];
             env.fill_random(&mut s);

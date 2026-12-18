@@ -8,14 +8,17 @@ use std::net::IpAddr;
 use rsh_core::Timestamp;
 use rsh_core::ids::{Id, kind as core};
 use rsh_store::state::pipeline::kind as pipeline;
-use rsh_store::state::{FindingRow, SessionRow, SourceLinkRow, VisitRow};
+use rsh_store::state::{
+    CredentialRow, EnrichmentRow, FindingRow, QuarantineRow, SessionRow, SourceLinkRow, VisitRow,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::ids::{derived_id, micros};
 use super::mapping::{MAX_IDENT, MAX_LISTED, MAX_TEXT, bounded};
 use crate::records::{
-    FileRef, FindingRecord, LinkRecord, ResponseCounts, SessionCounts, SessionRecord, VisitSummary,
+    EnrichmentUpdate, FileRef, FindingRecord, LinkRecord, QuarantineRecord, ResponseCounts,
+    SessionCounts, SessionRecord, VisitSummary,
 };
 
 /// Largest stage-specific document kept on a row (serialised bytes); larger ones are
@@ -258,6 +261,162 @@ pub fn link_row(l: &LinkRecord, at: Timestamp) -> Option<SourceLinkRow> {
         },
         evidence: list(&l.evidence, MAX_LISTED, MAX_TEXT),
         linked_at: micros(at),
+    })
+}
+
+/// `<key id>:<hex>` of a keyed hash.
+fn keyed(h: Option<&rsh_credintel::KeyedHash>) -> Option<String> {
+    h.map(|h| {
+        bounded(
+            &format!("{}:{}", h.key_id.as_str(), hex::encode(h.value)),
+            MAX_IDENT,
+        )
+    })
+}
+
+/// The `credential_records` row of a protected credential record; `None` when it has no
+/// record identifier. Holds no clear secret and no sealed material (those stay in the
+/// record's document).
+pub fn credential_row(
+    c: &rsh_credintel::CredentialRecord,
+    record_key: &str,
+) -> Option<CredentialRow> {
+    let record_id = bounded(c.record_id.as_str(), MAX_IDENT);
+    if record_id.is_empty() {
+        return None;
+    }
+    let cx = &c.context;
+    let observed_at = i64::try_from(cx.observed_at.unix_millis())
+        .ok()
+        .and_then(Timestamp::from_unix_millis)
+        .map(micros)?;
+    let id = derived_id::<pipeline::CredentialRecord>(
+        observed_at.unix_millis(),
+        &format!("credential:{record_id}"),
+    )?;
+    let sec = &c.secret;
+    let lossy = |t: &rsh_credintel::RawText| text(Some(t.to_lossy().as_ref()), MAX_IDENT);
+    let detail = bounded_doc(json!({
+        "shape": sec.shape,
+        "username_truncated": c.username.as_ref().map(rsh_credintel::RawText::is_truncated),
+        "username_len": c.username.as_ref().map(rsh_credintel::RawText::original_len),
+    }));
+    Some(CredentialRow {
+        id,
+        record_id,
+        record_key: bounded(record_key, MAX_TEXT),
+        schema_version: i64::from(c.schema_version),
+        observed_at,
+        decoy_id: text(Some(&cx.decoy_id), MAX_IDENT),
+        product: text(cx.product.as_deref(), MAX_IDENT),
+        service: bounded(&cx.service, 64),
+        source_ip: Some(cx.source_ip),
+        source_port: cx.source_port.map(i64::from),
+        session_id: text(Some(&cx.session_id), MAX_IDENT),
+        source_class: wire(&cx.source_class),
+        internal_decoy: cx.internal_decoy,
+        mechanism: bounded(&c.mechanism.to_lossy(), 64),
+        username: c.username.as_ref().and_then(lossy),
+        auth_domain: c.domain.as_ref().and_then(lossy),
+        workstation: c.workstation.as_ref().and_then(lossy),
+        user_hash: keyed(c.user_hash.as_ref()),
+        secret_kind: wire(&sec.kind).unwrap_or_else(|| "none".into()),
+        secret_scheme: text(sec.scheme.as_deref(), 64),
+        secret_hash: keyed(sec.secret_hash.as_ref()),
+        pair_hash: keyed(sec.pair_hash.as_ref()),
+        public_key_fingerprint: text(sec.public_key_fingerprint.as_deref(), MAX_IDENT),
+        secret_len: count(sec.original_len),
+        truncated: sec.truncated,
+        crackable: sec.crackable,
+        sealed: sec.sealed.is_some(),
+        detail,
+    })
+}
+
+/// The `enrichment_updates` row of a late enrichment result.
+pub fn enrichment_row(e: &EnrichmentUpdate, record_key: &str) -> Option<EnrichmentRow> {
+    let key = bounded(record_key, MAX_TEXT);
+    if key.is_empty() {
+        return None;
+    }
+    let cx = &e.context;
+    let enriched_at = Timestamp::from_unix_millis(
+        i64::try_from(cx.enriched_at.unix_timestamp_nanos() / 1_000_000).ok()?,
+    )
+    .map(micros)?;
+    let id = derived_id::<pipeline::EnrichmentUpdate>(
+        enriched_at.unix_millis(),
+        &format!("enrichment:{key}"),
+    )?;
+    let c = &cx.classes;
+    let mut classes = Vec::new();
+    for (on, name) in [
+        (c.hosting, "hosting"),
+        (c.residential, "residential"),
+        (c.mobile, "mobile"),
+        (c.vpn, "vpn"),
+        (c.proxy, "proxy"),
+        (c.tor, "tor"),
+        (c.cdn, "cdn"),
+        (c.shared_egress, "shared_egress"),
+        (c.research_scanner, "research_scanner"),
+        (c.own_network, "own_network"),
+        (c.own_tooling, "own_tooling"),
+        (c.internal, "internal"),
+    ] {
+        if on {
+            classes.push(name.to_owned());
+        }
+    }
+    let rdns = cx.reverse_dns.as_ref();
+    Some(EnrichmentRow {
+        id,
+        record_key: key,
+        source_ip: addr(Some(&e.source_ip)).or(Some(cx.ip)),
+        session_id: text(e.session_id.as_deref(), MAX_IDENT),
+        event_key: bounded(&e.event_key, MAX_TEXT),
+        enriched_at,
+        changed: list(&e.changed, MAX_LISTED, 64),
+        asn: cx.network.as_ref().and_then(|n| n.asn).map(i64::from),
+        as_org: text(
+            cx.network.as_ref().and_then(|n| n.organisation.as_deref()),
+            MAX_IDENT,
+        ),
+        country: text(cx.geo.as_ref().and_then(|g| g.country_iso.as_deref()), 8),
+        reverse_dns: text(rdns.and_then(|r| r.name.as_deref()), MAX_IDENT),
+        reverse_dns_confirmed: rdns.is_some_and(|r| r.forward_confirmed),
+        classes,
+        allow_listed: cx.is_allow_listed(),
+        context: bounded_doc(serde_json::to_value(cx).unwrap_or(Value::Null)),
+    })
+}
+
+/// The `quarantines` row of a quarantined event.
+pub fn quarantine_row(q: &QuarantineRecord, record_key: &str) -> Option<QuarantineRow> {
+    let key = bounded(record_key, MAX_TEXT);
+    if key.is_empty() {
+        return None;
+    }
+    let at = micros(q.at);
+    let id = derived_id::<pipeline::Quarantine>(at.unix_millis(), &format!("quarantine:{key}"))?;
+    let sha = q.payload_sha256.to_ascii_lowercase();
+    Some(QuarantineRow {
+        id,
+        record_key: key,
+        stage: bounded(&q.stage, 64),
+        code: bounded(&q.code, 64),
+        detail: bounded(&q.detail, MAX_TEXT),
+        subject: text(q.subject.as_deref(), MAX_IDENT),
+        stream: text(q.stream.as_deref(), MAX_IDENT),
+        stream_sequence: q.stream_sequence.and_then(|n| i64::try_from(n).ok()),
+        producer: text(q.producer.as_deref(), MAX_IDENT),
+        payload_sha256: if sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            sha
+        } else {
+            String::new()
+        },
+        payload_len: i64::try_from(q.payload_len).unwrap_or(i64::MAX),
+        quarantined_at: at,
     })
 }
 

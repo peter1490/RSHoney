@@ -1,4 +1,5 @@
-//! Hash functions, HMAC-based PRFs and the IKEv2 `prf+` construction (RFC 7296 §2.13).
+//! Hash functions, HMAC-based PRFs, the AES-based IKEv2 PRFs and the IKEv2 `prf+`
+//! construction (RFC 7296 §2.13).
 
 use hmac::digest::KeyInit;
 use hmac::{Hmac, Mac};
@@ -9,6 +10,11 @@ use sha2::{Sha256, Sha384, Sha512};
 use zeroize::Zeroizing;
 
 /// Hash function underlying a PRF (IKEv2) or the negotiated hash (IKEv1).
+///
+/// The two AES variants are IKEv2 PRFs only, not hash functions: for them
+/// [`HashAlg::hmac`] computes the AES-based PRF, and [`HashAlg::digest`] (which the crate never
+/// asks of them: persona validation refuses them wherever a digest is needed) the PRF under
+/// the all-zero key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HashAlg {
@@ -17,6 +23,10 @@ pub enum HashAlg {
     Sha256,
     Sha384,
     Sha512,
+    /// `PRF_AES128_XCBC` (RFC 4434).
+    AesXcbcPrf128,
+    /// `PRF_AES128_CMAC` (RFC 4615).
+    AesCmacPrf128,
 }
 
 macro_rules! hmac_with {
@@ -45,11 +55,13 @@ macro_rules! digest_with {
 }
 
 impl HashAlg {
-    /// IKEv2 "Transform Type 2" (PRF) identifier: HMAC variants only.
+    /// IKEv2 "Transform Type 2" (PRF) identifier.
     pub fn from_ikev2_prf(id: u16) -> Option<Self> {
         Some(match id {
             1 => Self::Md5,
             2 => Self::Sha1,
+            4 => Self::AesXcbcPrf128,
+            8 => Self::AesCmacPrf128,
             5 => Self::Sha256,
             6 => Self::Sha384,
             7 => Self::Sha512,
@@ -69,9 +81,24 @@ impl HashAlg {
         })
     }
 
+    /// Whether this is a hash function (and not one of the AES-based PRFs).
+    pub fn is_hash(self) -> bool {
+        !matches!(self, Self::AesXcbcPrf128 | Self::AesCmacPrf128)
+    }
+
+    /// Whether the PRF takes a fixed-length key (RFC 7296 §2.14: SKEYSEED then uses the
+    /// first half of the key length from each nonce).
+    pub fn fixed_key_len(self) -> Option<usize> {
+        match self {
+            Self::AesXcbcPrf128 | Self::AesCmacPrf128 => Some(16),
+            _ => None,
+        }
+    }
+
     /// Output length in bytes.
     pub fn output_len(self) -> usize {
         match self {
+            Self::AesXcbcPrf128 | Self::AesCmacPrf128 => 16,
             Self::Md5 => 16,
             Self::Sha1 => 20,
             Self::Sha256 => 32,
@@ -88,6 +115,7 @@ impl HashAlg {
             Self::Sha256 => digest_with!(Sha256, parts),
             Self::Sha384 => digest_with!(Sha384, parts),
             Self::Sha512 => digest_with!(Sha512, parts),
+            Self::AesXcbcPrf128 | Self::AesCmacPrf128 => self.hmac(&[0u8; 16], parts),
         }
     }
 
@@ -99,6 +127,8 @@ impl HashAlg {
             Self::Sha256 => hmac_with!(Sha256, key, parts),
             Self::Sha384 => hmac_with!(Sha384, key, parts),
             Self::Sha512 => hmac_with!(Sha512, key, parts),
+            Self::AesXcbcPrf128 => super::aesmac::xcbc_prf(key, &parts.concat()).to_vec(),
+            Self::AesCmacPrf128 => super::aesmac::cmac_prf(key, &parts.concat()).to_vec(),
         }
     }
 }

@@ -15,8 +15,22 @@
 //!
 //! A disclosure package (docs/06 §9: request, lab result, affected builds, for a vendor or a
 //! CERT) is an evidence package built by [`build_disclosure`], with decoy internals scrubbed.
+//!
+//! **Signing.** With a [`PackageSigner`] ([`EvidencePackageBuilder::sign_with`],
+//! [`build_disclosure_signed`]) the archive also carries `manifest.sig`: an Ed25519
+//! signature over `"rshoney-evidence-signature/1\0"` followed by the bytes of
+//! `manifest.json`, with the key identifier, the public key and the manifest digest
+//! ([`PackageSignature`]). Since the manifest lists every file's digest, the signature covers
+//! the whole package. [`verify_signed_package`] checks integrity, then the signature against
+//! a [`PackageVerifier`]'s trusted keys (the embedded public key is informative only: trust
+//! comes from the verifier). [`verify_package`] still checks integrity of signed and unsigned
+//! packages alike.
 
+use std::collections::BTreeMap;
 use std::io::Write;
+
+use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use zeroize::Zeroizing;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,6 +61,9 @@ pub enum PackageError {
     /// The archive is malformed or a digest does not match.
     #[error("verification failed: {0}")]
     Verify(String),
+    /// A signing key is unusable, or a signature is missing, untrusted or invalid.
+    #[error("signature: {0}")]
+    Signature(String),
 }
 
 /// One entry of the custody record.
@@ -96,6 +113,233 @@ pub struct Manifest {
 /// Format identifier written in manifests.
 pub const FORMAT: &str = "rshoney-evidence/1";
 
+/// Format identifier of `manifest.sig`.
+pub const SIGNATURE_FORMAT: &str = "rshoney-evidence-signature/1";
+
+/// Domain separation prefix of the signed message.
+const SIGNATURE_CONTEXT: &[u8] = b"rshoney-evidence-signature/1\0";
+
+/// Name of the signature entry.
+pub const SIGNATURE_FILE: &str = "manifest.sig";
+
+/// `manifest.sig`: an Ed25519 signature over the manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageSignature {
+    /// [`SIGNATURE_FORMAT`].
+    pub format: String,
+    /// `ed25519`.
+    pub algorithm: String,
+    /// Identifier of the signing key.
+    pub key_id: String,
+    /// Public key, hex (informative: verification uses the verifier's trusted key).
+    pub public_key: String,
+    /// SHA-256 of `manifest.json`, hex.
+    pub manifest_sha256: String,
+    /// Signature, hex (64 bytes).
+    pub signature: String,
+}
+
+fn signed_message(manifest: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(SIGNATURE_CONTEXT.len().saturating_add(manifest.len()));
+    m.extend_from_slice(SIGNATURE_CONTEXT);
+    m.extend_from_slice(manifest);
+    m
+}
+
+fn valid_key_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
+}
+
+/// Decodes a 32-byte value written as 64 hex digits or as base64.
+fn decode_32(text: &str) -> Option<Zeroizing<[u8; 32]>> {
+    use base64::Engine as _;
+    let t = text.trim();
+    let raw = Zeroizing::new(if t.len() == 64 {
+        hex::decode(t).ok()?
+    } else {
+        base64::engine::general_purpose::STANDARD.decode(t).ok()?
+    });
+    let mut out = Zeroizing::new([0u8; 32]);
+    if raw.len() != 32 {
+        return None;
+    }
+    out.copy_from_slice(&raw);
+    Some(out)
+}
+
+/// Signs packages with an Ed25519 key. The key is zeroed on drop and never printed.
+#[derive(Clone)]
+pub struct PackageSigner {
+    key: SigningKey,
+    key_id: String,
+}
+
+impl std::fmt::Debug for PackageSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackageSigner")
+            .field("key_id", &self.key_id)
+            .field("public_key", &self.public_key_hex())
+            .finish()
+    }
+}
+
+impl PackageSigner {
+    /// A signer from a 32-byte Ed25519 seed (`[A-Za-z0-9._:/-]` key identifier).
+    pub fn from_seed(seed: &[u8; 32], key_id: &str) -> Result<Self, PackageError> {
+        if !valid_key_id(key_id) {
+            return Err(PackageError::Signature(format!(
+                "invalid key id {}",
+                visible(key_id, 80)
+            )));
+        }
+        Ok(Self {
+            key: SigningKey::from_bytes(seed),
+            key_id: key_id.to_owned(),
+        })
+    }
+
+    /// A signer from a secret holding the seed as 64 hex digits or base64.
+    pub fn from_secret(
+        secret: &crate::secret::SecretString,
+        key_id: &str,
+    ) -> Result<Self, PackageError> {
+        let seed = decode_32(secret.expose()).ok_or_else(|| {
+            PackageError::Signature("the signing key is not 32 bytes of hex or base64".into())
+        })?;
+        Self::from_seed(&seed, key_id)
+    }
+
+    /// Key identifier.
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    /// Public key.
+    pub fn public_key(&self) -> [u8; 32] {
+        self.key.verifying_key().to_bytes()
+    }
+
+    /// Public key, hex (for the verifier's configuration).
+    pub fn public_key_hex(&self) -> String {
+        hex::encode(self.public_key())
+    }
+
+    /// Signs the bytes of a `manifest.json`.
+    pub fn sign_manifest(&self, manifest: &[u8]) -> PackageSignature {
+        let sig: Signature = self.key.sign(&signed_message(manifest));
+        PackageSignature {
+            format: SIGNATURE_FORMAT.to_owned(),
+            algorithm: "ed25519".to_owned(),
+            key_id: self.key_id.clone(),
+            public_key: self.public_key_hex(),
+            manifest_sha256: hex::encode(Sha256::digest(manifest)),
+            signature: hex::encode(sig.to_bytes()),
+        }
+    }
+}
+
+/// A trusted public key, as configured.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedKey {
+    /// Key identifier.
+    pub key_id: String,
+    /// Public key: 64 hex digits or base64.
+    pub public_key: String,
+}
+
+/// The public keys a package signature may come from.
+#[derive(Clone, Debug, Default)]
+pub struct PackageVerifier {
+    keys: BTreeMap<String, VerifyingKey>,
+}
+
+impl PackageVerifier {
+    /// No trusted key.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Trusts `public_key` under `key_id`.
+    pub fn with_key(mut self, key_id: &str, public_key: &[u8; 32]) -> Result<Self, PackageError> {
+        if !valid_key_id(key_id) {
+            return Err(PackageError::Signature(format!(
+                "invalid key id {}",
+                visible(key_id, 80)
+            )));
+        }
+        let vk = VerifyingKey::from_bytes(public_key)
+            .map_err(|_| PackageError::Signature("invalid public key".into()))?;
+        if vk.is_weak() {
+            return Err(PackageError::Signature("weak public key".into()));
+        }
+        self.keys.insert(key_id.to_owned(), vk);
+        Ok(self)
+    }
+
+    /// A verifier from configured keys.
+    pub fn from_keys(keys: &[TrustedKey]) -> Result<Self, PackageError> {
+        let mut v = Self::new();
+        for k in keys {
+            let pk = decode_32(&k.public_key).ok_or_else(|| {
+                PackageError::Signature(format!(
+                    "public key of {} is not 32 bytes of hex or base64",
+                    visible(&k.key_id, 80)
+                ))
+            })?;
+            v = v.with_key(&k.key_id, &pk)?;
+        }
+        Ok(v)
+    }
+
+    /// Number of trusted keys.
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// True when no key is trusted.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Checks `sig` over the bytes of a `manifest.json`.
+    pub fn verify_manifest(
+        &self,
+        manifest: &[u8],
+        sig: &PackageSignature,
+    ) -> Result<(), PackageError> {
+        let bad = |m: &str| PackageError::Signature(m.to_owned());
+        if sig.format != SIGNATURE_FORMAT || sig.algorithm != "ed25519" {
+            return Err(bad("unsupported signature format"));
+        }
+        let vk = self
+            .keys
+            .get(&sig.key_id)
+            .ok_or_else(|| bad("signed by an untrusted key"))?;
+        if !sig
+            .manifest_sha256
+            .eq_ignore_ascii_case(&hex::encode(Sha256::digest(manifest)))
+        {
+            return Err(bad("manifest digest does not match the signature"));
+        }
+        if sig.signature.len() != 128 {
+            return Err(bad("signature is not 64 bytes"));
+        }
+        let raw = hex::decode(&sig.signature).map_err(|_| bad("signature is not hex"))?;
+        let bytes: [u8; 64] = raw
+            .try_into()
+            .map_err(|_| bad("signature is not 64 bytes"))?;
+        let signature = Signature::from_bytes(&bytes);
+        vk.verify_strict(&signed_message(manifest), &signature)
+            .map_err(|_| bad("invalid signature"))
+    }
+}
+
 struct File {
     name: String,
     media_type: String,
@@ -111,6 +355,7 @@ pub struct EvidencePackageBuilder {
     files: Vec<File>,
     custody: Vec<CustodyEntry>,
     redaction: Option<OpsecFilter>,
+    signer: Option<PackageSigner>,
 }
 
 impl std::fmt::Debug for EvidencePackageBuilder {
@@ -118,6 +363,7 @@ impl std::fmt::Debug for EvidencePackageBuilder {
         f.debug_struct("EvidencePackageBuilder")
             .field("case_id", &self.case_id)
             .field("files", &self.files.len())
+            .field("signed", &self.signer.is_some())
             .finish()
     }
 }
@@ -137,7 +383,12 @@ pub fn valid_name(name: &str) -> bool {
         })
 }
 
-const RESERVED: &[&str] = &["manifest.json", "manifest.sha256", "custody.json"];
+const RESERVED: &[&str] = &[
+    "manifest.json",
+    "manifest.sha256",
+    "custody.json",
+    SIGNATURE_FILE,
+];
 
 impl EvidencePackageBuilder {
     /// A new package.
@@ -149,7 +400,14 @@ impl EvidencePackageBuilder {
             files: Vec::new(),
             custody: Vec::new(),
             redaction: None,
+            signer: None,
         }
+    }
+
+    /// Signs the package with `signer` when it is written (`manifest.sig`).
+    pub fn sign_with(&mut self, signer: PackageSigner) -> &mut Self {
+        self.signer = Some(signer);
+        self
     }
 
     /// Redacts every JSON file added afterwards with `policy`.
@@ -249,6 +507,10 @@ impl EvidencePackageBuilder {
         write_entry(&mut w, "manifest.json", &mbytes, mtime)?;
         let digest = format!("{}  manifest.json\n", hex::encode(Sha256::digest(&mbytes)));
         write_entry(&mut w, "manifest.sha256", digest.as_bytes(), mtime)?;
+        if let Some(signer) = &self.signer {
+            let sig = serde_json::to_vec_pretty(&signer.sign_manifest(&mbytes)).unwrap_or_default();
+            write_entry(&mut w, SIGNATURE_FILE, &sig, mtime)?;
+        }
         w.write_all(&[0u8; 1024])?;
         w.flush()?;
         Ok(manifest)
@@ -414,11 +676,54 @@ pub fn verify_package(bytes: &[u8]) -> Result<Manifest, PackageError> {
             )));
         }
     }
-    let listed = manifest.files.len().saturating_add(2);
+    let signed = entries.iter().filter(|(n, _)| n == SIGNATURE_FILE).count();
+    if signed > 1 {
+        return Err(PackageError::Verify("more than one signature".into()));
+    }
+    let listed = manifest
+        .files
+        .len()
+        .saturating_add(2)
+        .saturating_add(signed);
     if entries.len() != listed {
         return Err(PackageError::Verify("unlisted files in archive".into()));
     }
     Ok(manifest)
+}
+
+/// The signature of a package, if it carries one (read, not verified).
+pub fn read_signature(bytes: &[u8]) -> Result<Option<PackageSignature>, PackageError> {
+    let entries = read_archive(bytes)?;
+    match entries.iter().find(|(n, _)| n == SIGNATURE_FILE) {
+        None => Ok(None),
+        Some((_, c)) => serde_json::from_slice(c)
+            .map(Some)
+            .map_err(|_| PackageError::Signature("manifest.sig is not valid".into())),
+    }
+}
+
+/// Checks a package's integrity ([`verify_package`]) and its signature against `trusted`.
+/// An unsigned package is refused.
+pub fn verify_signed_package(
+    bytes: &[u8],
+    trusted: &PackageVerifier,
+) -> Result<(Manifest, PackageSignature), PackageError> {
+    let manifest = verify_package(bytes)?;
+    let entries = read_archive(bytes)?;
+    let get = |n: &str| {
+        entries
+            .iter()
+            .find(|(name, _)| name == n)
+            .map(|(_, c)| c.as_slice())
+    };
+    let mbytes =
+        get("manifest.json").ok_or_else(|| PackageError::Verify("manifest.json missing".into()))?;
+    let sig_bytes = get(SIGNATURE_FILE)
+        .ok_or_else(|| PackageError::Signature("package is not signed".into()))?;
+    let sig: PackageSignature = serde_json::from_slice(sig_bytes)
+        .map_err(|_| PackageError::Signature("manifest.sig is not valid".into()))?;
+    trusted.verify_manifest(mbytes, &sig)?;
+    Ok((manifest, sig))
 }
 
 /// Content of a disclosure package (suspected new flaw, for a vendor or a CERT).
@@ -472,6 +777,29 @@ pub fn build_disclosure<W: Write>(
     opts: &DisclosureOptions,
     actor: &str,
     now: Timestamp,
+    w: W,
+) -> Result<Manifest, PackageError> {
+    disclosure(input, opts, actor, now, None, w)
+}
+
+/// [`build_disclosure`], signed with `signer`.
+pub fn build_disclosure_signed<W: Write>(
+    input: &DisclosureInput,
+    opts: &DisclosureOptions,
+    actor: &str,
+    now: Timestamp,
+    signer: &PackageSigner,
+    w: W,
+) -> Result<Manifest, PackageError> {
+    disclosure(input, opts, actor, now, Some(signer), w)
+}
+
+fn disclosure<W: Write>(
+    input: &DisclosureInput,
+    opts: &DisclosureOptions,
+    actor: &str,
+    now: Timestamp,
+    signer: Option<&PackageSigner>,
     w: W,
 ) -> Result<Manifest, PackageError> {
     let f = opts.opsec.compile();
@@ -532,5 +860,8 @@ pub fn build_disclosure<W: Write>(
         "disclosure-package-built",
         "decoy details scrubbed",
     );
+    if let Some(s) = signer {
+        b.sign_with(s.clone());
+    }
     b.write_to(w)
 }

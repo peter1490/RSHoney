@@ -82,6 +82,8 @@ pub struct Evaluator<'a> {
     pub policy: &'a MatchingPolicy,
     /// Canonical keys hidden from the requester.
     pub hidden: &'a (dyn Fn(&str) -> bool + Sync),
+    /// Canonical keys hidden from the requester on a given entry (self-only attributes).
+    pub entry_hidden: Option<&'a (dyn Fn(&str, &Entry) -> bool + Sync)>,
     pub now: SystemTime,
     steps: Cell<u64>,
     max_steps: u64,
@@ -99,10 +101,21 @@ impl<'a> Evaluator<'a> {
             store,
             policy,
             hidden,
+            entry_hidden: None,
             now,
             steps: Cell::new(0),
             max_steps,
         }
+    }
+
+    /// Adds a per-entry hiding rule.
+    pub fn with_entry_hidden(mut self, f: &'a (dyn Fn(&str, &Entry) -> bool + Sync)) -> Self {
+        self.entry_hidden = Some(f);
+        self
+    }
+
+    fn is_hidden(&self, key: &str, view: EntryView<'_>) -> bool {
+        (self.hidden)(key) || self.entry_hidden.is_some_and(|f| f(key, view.entry))
     }
 
     /// Steps used so far.
@@ -190,11 +203,11 @@ impl<'a> Evaluator<'a> {
 
     /// Resolves an attribute description to its key, or the early result when the
     /// attribute is hidden or unknown.
-    fn key_for(&self, desc: &[u8]) -> Result<String, Tri> {
+    fn key_for(&self, desc: &[u8], view: EntryView<'_>) -> Result<String, Tri> {
         let text = String::from_utf8_lossy(desc);
         let schema = self.schema();
         let key = schema.canonical(&text);
-        if self.policy.hidden_is_undefined && (self.hidden)(&key) {
+        if self.policy.hidden_is_undefined && self.is_hidden(&key, view) {
             return Err(Tri::Undefined);
         }
         let constructed = self
@@ -218,7 +231,7 @@ impl<'a> Evaluator<'a> {
         if key == "objectclass" && self.policy.objectclass_always_present {
             return Tri::True;
         }
-        if self.policy.hidden_is_undefined && (self.hidden)(&key) {
+        if self.policy.hidden_is_undefined && self.is_hidden(&key, view) {
             return Tri::Undefined;
         }
         if self.values(view, &key).is_empty() {
@@ -229,10 +242,13 @@ impl<'a> Evaluator<'a> {
     }
 
     fn equality(&self, a: &Ava, view: EntryView<'_>) -> Result<Tri, Exhausted> {
-        let key = match self.key_for(&a.attribute) {
+        let key = match self.key_for(&a.attribute, view) {
             Ok(k) => k,
             Err(t) => return Ok(t),
         };
+        if !self.schema().has_equality(&key) {
+            return Ok(Tri::Undefined);
+        }
         let syntax = self.schema().syntax(&key);
         self.match_syntax(syntax, &key, &a.value, view)
     }
@@ -261,10 +277,13 @@ impl<'a> Evaluator<'a> {
     }
 
     fn ordering(&self, a: &Ava, view: EntryView<'_>, ge: bool) -> Result<Tri, Exhausted> {
-        let key = match self.key_for(&a.attribute) {
+        let key = match self.key_for(&a.attribute, view) {
             Ok(k) => k,
             Err(t) => return Ok(t),
         };
+        if !self.schema().has_ordering(&key) {
+            return Ok(Tri::Undefined);
+        }
         let syntax = self.schema().syntax(&key);
         self.order_values(syntax, &key, &a.value, view, ge)
     }
@@ -298,10 +317,13 @@ impl<'a> Evaluator<'a> {
     }
 
     fn substrings(&self, s: &Substrings, view: EntryView<'_>) -> Result<Tri, Exhausted> {
-        let key = match self.key_for(&s.attribute) {
+        let key = match self.key_for(&s.attribute, view) {
             Ok(k) => k,
             Err(t) => return Ok(t),
         };
+        if !self.schema().has_substrings(&key) {
+            return Ok(Tri::Undefined);
+        }
         let syntax = self.schema().syntax(&key);
         if !schema::supports_substrings(syntax) {
             return Ok(Tri::Undefined);
@@ -406,7 +428,7 @@ impl<'a> Evaluator<'a> {
         };
         match &e.attribute {
             Some(desc) => {
-                let key = match self.key_for(desc) {
+                let key = match self.key_for(desc, view) {
                     Ok(k) => k,
                     Err(t) => return Ok(t),
                 };
@@ -421,7 +443,7 @@ impl<'a> Evaluator<'a> {
                     .attributes
                     .iter()
                     .map(|a| a.key.to_string())
-                    .filter(|k| !(self.hidden)(k))
+                    .filter(|k| !self.is_hidden(k, view))
                     .collect();
                 for k in keys {
                     let t = self.apply_rule(rule, &k, &e.value, view)?;

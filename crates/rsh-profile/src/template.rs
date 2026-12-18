@@ -3,7 +3,8 @@
 //! * `$${` writes a literal `${`; `$$` writes `$`; any other `$` is literal.
 //! * Sources: a variable name, `fact.<dotted.path>`, `req.<part>`, `param.<name>`,
 //!   `flow.<flow>.state`, `flow.<flow>.vars.<var>`, `body.length`, `honeytoken.<id>`,
-//!   `auth.username|domain|principal`, `in.<name>` (text API inputs).
+//!   `auth.username|domain|principal|challenge`, `in.<name>` (text API inputs), and the
+//!   function `request_count(scope=…, offset=…, step=…, floor=…)`.
 //! * Filters: named encoders (built-in `html`, `url`, `json`, or declared in
 //!   `encoders:`), `upper`, `lower`, `hex`, `base64`, `base64url`, `trim`, `truncate:N`.
 
@@ -12,7 +13,7 @@ use std::rc::Rc;
 
 use base64::Engine as _;
 
-use crate::spec::{EncoderSpec, JsonEscapeSpec, PercentSpec};
+use crate::spec::{CountScopeSpec, EncoderSpec, JsonEscapeSpec, PercentSpec};
 
 /// Index of a variable in the compiled variable table.
 pub(crate) type VarId = usize;
@@ -91,6 +92,8 @@ pub(crate) enum ReqPart {
     PeerPort,
     LocalIp,
     LocalPort,
+    /// The local address as a URI host: IPv4 dotted, IPv6 in brackets.
+    LocalHost,
     Sni,
     Header(Vec<u8>),
     QueryParam(Vec<u8>),
@@ -104,6 +107,9 @@ pub(crate) enum AuthField {
     Username,
     Domain,
     Principal,
+    /// What the server sends in its next challenge: the token of a multi-leg exchange
+    /// (raw bytes; templates encode it), or a fresh Digest nonce.
+    Challenge,
 }
 
 /// What an expression reads.
@@ -119,6 +125,76 @@ pub(crate) enum Source {
     Honeytoken(usize),
     Auth(AuthField),
     Input(String),
+    /// `request_count(…)`: `max(floor, offset + step × (n − 1))` for the n-th request of the
+    /// scope.
+    RequestCount(CountFn),
+}
+
+/// Parameters of the `request_count(…)` template function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CountFn {
+    pub scope: CountScopeSpec,
+    pub offset: i64,
+    pub step: i64,
+    pub floor: Option<i64>,
+}
+
+impl CountFn {
+    /// The value for the `n`-th request (1 for the first).
+    pub(crate) fn value(&self, n: i64) -> i128 {
+        let v = i128::from(self.offset)
+            .saturating_add(i128::from(self.step).saturating_mul(i128::from(n).saturating_sub(1)));
+        match self.floor {
+            Some(f) => v.max(i128::from(f)),
+            None => v,
+        }
+    }
+}
+
+/// Parses the arguments of `request_count(…)`: `name=value` pairs separated by commas, any
+/// of `scope` (`session`, `actor`, `decoy`), `offset`, `step`, `floor` (integers).
+fn parse_count_fn(args: &str) -> Result<CountFn, String> {
+    let mut f = CountFn {
+        scope: CountScopeSpec::Session,
+        offset: 1,
+        step: 1,
+        floor: None,
+    };
+    let mut seen: Vec<&str> = Vec::new();
+    for arg in args.split(',').map(str::trim).filter(|a| !a.is_empty()) {
+        let (name, value) = arg
+            .split_once('=')
+            .map(|(n, v)| (n.trim(), v.trim()))
+            .ok_or_else(|| format!("`request_count` argument `{arg}` is not `name=value`"))?;
+        if seen.contains(&name) {
+            return Err(format!("`request_count` repeats `{name}`"));
+        }
+        seen.push(name);
+        let int = || {
+            value
+                .parse::<i64>()
+                .map_err(|_| format!("`request_count` `{name}` must be an integer"))
+        };
+        match name {
+            "scope" => {
+                f.scope = match value {
+                    "session" => CountScopeSpec::Session,
+                    "actor" => CountScopeSpec::Actor,
+                    "decoy" => CountScopeSpec::Decoy,
+                    _ => {
+                        return Err(format!(
+                            "`request_count` scope `{value}` is not session, actor or decoy"
+                        ));
+                    }
+                }
+            }
+            "offset" => f.offset = int()?,
+            "step" => f.step = int()?,
+            "floor" => f.floor = Some(int()?),
+            _ => return Err(format!("unknown `request_count` argument `{name}`")),
+        }
+    }
+    Ok(f)
 }
 
 /// A filter applied to an expression's value.
@@ -310,6 +386,7 @@ fn parse_req_part(rest: &str) -> Result<ReqPart, String> {
         "peer_port" => Some(ReqPart::PeerPort),
         "local_ip" => Some(ReqPart::LocalIp),
         "local_port" => Some(ReqPart::LocalPort),
+        "local_host" => Some(ReqPart::LocalHost),
         "sni" => Some(ReqPart::Sni),
         _ => None,
     };
@@ -336,6 +413,20 @@ fn parse_req_part(rest: &str) -> Result<ReqPart, String> {
 pub(crate) fn resolve_source(path: &str, names: &Names<'_>) -> Result<Source, String> {
     if path.is_empty() {
         return Err("empty expression".into());
+    }
+    // A variable may be named `request_count…`: only a call is the function.
+    if let Some(call) = path
+        .strip_prefix("request_count")
+        .map(str::trim_start)
+        .and_then(|r| r.strip_prefix('('))
+    {
+        let args = call
+            .strip_suffix(')')
+            .ok_or_else(|| format!("`{path}`: expected `request_count(name=value, …)`"))?;
+        if !names.allow_req {
+            return Err(format!("`{path}`: the request is not available here"));
+        }
+        return parse_count_fn(args).map(Source::RequestCount);
     }
     if let Some(rest) = path.strip_prefix("fact.") {
         return FactPath::parse(rest).map(Source::Fact);
@@ -400,6 +491,7 @@ pub(crate) fn resolve_source(path: &str, names: &Names<'_>) -> Result<Source, St
             "username" => Ok(Source::Auth(AuthField::Username)),
             "domain" => Ok(Source::Auth(AuthField::Domain)),
             "principal" => Ok(Source::Auth(AuthField::Principal)),
+            "challenge" => Ok(Source::Auth(AuthField::Challenge)),
             _ => Err(format!("unknown auth field `{rest}`")),
         };
     }

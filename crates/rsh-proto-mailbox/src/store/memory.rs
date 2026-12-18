@@ -77,6 +77,8 @@ struct Principal {
 struct Inner {
     principals: HashMap<String, Principal>,
     tick: u64,
+    /// POP3 maildrop locks: principal → holder.
+    locks: HashMap<String, u64>,
 }
 
 /// The in-memory store. Cheap to share behind an `Arc`.
@@ -126,12 +128,14 @@ impl MemoryStore {
                 default: seed.default_account.clone(),
                 empty: MailboxState {
                     folders: vec![FolderState::empty("INBOX", seed.empty_uid_validity)],
+                    quota_bytes: None,
                 },
             },
             limits,
             inner: Mutex::new(Inner {
                 principals: HashMap::new(),
                 tick: 0,
+                locks: HashMap::new(),
             }),
         })
     }
@@ -229,6 +233,9 @@ fn selectable(f: &FolderState) -> bool {
         .any(|a| a.eq_ignore_ascii_case("\\Noselect"))
 }
 
+/// Expunged UIDs remembered per folder for QRESYNC.
+const VANISHED_LOG: usize = 4096;
+
 fn meta(m: &Msg) -> MessageMeta {
     MessageMeta {
         uid: m.uid,
@@ -236,6 +243,20 @@ fn meta(m: &Msg) -> MessageMeta {
         internal_date: m.internal_date,
         size: m.raw.len() as u64,
         guid: m.guid.clone(),
+        modseq: m.modseq,
+    }
+}
+
+/// Records expunged UIDs at modification sequence `modseq`, forgetting the oldest beyond
+/// the log size.
+fn log_vanished(f: &mut FolderState, uids: &[u32], modseq: u64) {
+    f.vanished.extend(uids.iter().map(|&u| (u, modseq)));
+    if f.vanished.len() > VANISHED_LOG {
+        let drop = f.vanished.len() - VANISHED_LOG;
+        if let Some(&(_, m)) = f.vanished.get(drop.saturating_sub(1)) {
+            f.vanished_floor = f.vanished_floor.max(m);
+        }
+        f.vanished.drain(..drop);
     }
 }
 
@@ -257,6 +278,7 @@ fn status_of(f: &FolderState) -> FolderStatus {
         recent,
         unseen,
         keywords: f.keywords.clone(),
+        highest_modseq: f.highest_modseq,
     }
 }
 
@@ -351,6 +373,11 @@ impl MemoryStore {
             }
             let mut mapping = Vec::with_capacity(picked.len());
             let mut added = Vec::with_capacity(picked.len());
+            let modseq = if picked.is_empty() {
+                dst.highest_modseq
+            } else {
+                dst.bump_modseq()
+            };
             for m in picked {
                 let uid = next_uid(dst)?;
                 for k in m.flags.iter().filter(|f| !f.starts_with('\\')) {
@@ -363,6 +390,7 @@ impl MemoryStore {
                 added.push(Msg {
                     uid,
                     recent: true,
+                    modseq,
                     ..m
                 });
             }
@@ -373,6 +401,10 @@ impl MemoryStore {
                 // also when moving into the same folder.
                 let moved: Vec<u32> = mapping.iter().map(|(s, _)| *s).collect();
                 src.messages.retain(|m| !moved.contains(&m.uid));
+                if !moved.is_empty() {
+                    let at = src.bump_modseq();
+                    log_vanished(src, &moved, at);
+                }
             }
             p.dirty = true;
             Ok(CopyResult {
@@ -539,6 +571,7 @@ impl MailStore for MemoryStore {
             let admitted = admit_flags(f, flags, allow_new_keywords, limits);
             let mut out = Vec::new();
             let mut changed = false;
+            let next = f.highest_modseq.saturating_add(1);
             for m in f.messages.iter_mut().filter(|m| uids.contains(&m.uid)) {
                 let before = m.flags.clone();
                 match op {
@@ -560,10 +593,14 @@ impl MailStore for MemoryStore {
                     }
                 }
                 m.flags.truncate(limits.flags_per_message);
-                changed |= before != m.flags;
+                if before != m.flags {
+                    changed = true;
+                    m.modseq = next;
+                }
                 out.push((m.uid, m.flags.clone()));
             }
             if changed {
+                f.highest_modseq = next;
                 p.dirty = true;
             }
             Ok(out)
@@ -588,10 +625,12 @@ impl MailStore for MemoryStore {
                 }
                 !del
             });
+            gone.sort_unstable();
             if !gone.is_empty() {
+                let at = f.bump_modseq();
+                log_vanished(f, &gone, at);
                 p.dirty = true;
             }
-            gone.sort_unstable();
             Ok(gone)
         });
         Box::pin(async move { r })
@@ -650,6 +689,7 @@ impl MailStore for MemoryStore {
             let uid = next_uid(f)?;
             let guid = derive_guid(f.uid_validity, uid, &message);
             let uid_validity = f.uid_validity;
+            let modseq = f.bump_modseq();
             f.messages.push(Msg {
                 uid,
                 flags: admitted,
@@ -657,6 +697,7 @@ impl MailStore for MemoryStore {
                 raw: message,
                 guid,
                 recent: true,
+                modseq,
             });
             p.appended = p.appended.saturating_add(size);
             p.dirty = true;
@@ -795,5 +836,73 @@ impl MailStore for MemoryStore {
             Ok(())
         });
         Box::pin(async move { r })
+    }
+
+    fn expunged_since<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+        since: u64,
+    ) -> BoxFuture<'a, StoreResult<Option<Vec<u32>>>> {
+        let r = self.with(principal, |p, _| {
+            let f = find_mut(&mut p.mailbox, folder)?;
+            if since < f.vanished_floor {
+                return Ok(None);
+            }
+            let mut v: Vec<u32> = f
+                .vanished
+                .iter()
+                .filter(|(_, m)| *m > since)
+                .map(|(u, _)| *u)
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            Ok(Some(v))
+        });
+        Box::pin(async move { r })
+    }
+
+    fn storage_quota<'a>(&'a self, principal: &'a str) -> BoxFuture<'a, Option<(u64, u64)>> {
+        let r = self.with(principal, |p, _| {
+            let limit = p.mailbox.quota_bytes?;
+            let used = p
+                .mailbox
+                .folders
+                .iter()
+                .flat_map(|f| &f.messages)
+                .fold(0u64, |a, m| a.saturating_add(m.raw.len() as u64));
+            Some((used, limit))
+        });
+        Box::pin(async move { r })
+    }
+
+    fn lock_maildrop<'a>(&'a self, principal: &'a str, holder: u64) -> BoxFuture<'a, bool> {
+        let r = {
+            let mut g = self.lock();
+            match g.locks.get(principal) {
+                Some(h) if *h != holder => false,
+                Some(_) => true,
+                None => {
+                    // Bounded like the views: a store never holds more locks than principals.
+                    if g.locks.len() >= self.limits.max_principals.max(1) {
+                        false
+                    } else {
+                        g.locks.insert(principal.to_owned(), holder);
+                        true
+                    }
+                }
+            }
+        };
+        Box::pin(async move { r })
+    }
+
+    fn unlock_maildrop<'a>(&'a self, principal: &'a str, holder: u64) -> BoxFuture<'a, ()> {
+        {
+            let mut g = self.lock();
+            if g.locks.get(principal) == Some(&holder) {
+                g.locks.remove(principal);
+            }
+        }
+        Box::pin(async {})
     }
 }

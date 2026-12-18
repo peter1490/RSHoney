@@ -217,20 +217,24 @@ on recorded traffic with `replay`. Assumed behaviours:
 
 ## Known gaps
 
-- No decompression of gzip/deflate bodies or chunked re-assembly. Markers inside compressed
-  payloads are only flagged as compressed blobs.
+- Gzip, deflate and chunked bodies are decoded (bounded) and scanned, but templates and
+  lengths are still computed from the raw bytes, and evidence spans found in a decoded body
+  point into the decoded bytes, not the raw stream. Other encodings (brotli, zstd,
+  multipart) are not decoded.
 - Binary protocols are scanned through a strings view. Their framing is not parsed, so the
   caller supplies `operation`.
-- Length-bucket boundaries split template ids. The family id groups them, but candidates do
-  not merge across buckets.
+- Candidates merge across length buckets only when their family id matches and the
+  configured similarity is met (`merge_across_buckets`); `split_families` is analyst-driven.
 - The first two or three steps of a list walk can look like a second stage. Breadth
   rescoring at `tick` corrects this once the walk continues.
 - HyperLogLog and Count-Min error bounds apply above 32 sources and after eviction.
+- State merges are not idempotent: `Baseline::merge_delta` relies on the per-contributor
+  sequence number to drop replays; `merge_baseline` of the same snapshot twice double-counts.
+- No job here writes the shared baseline: the caller decides when to `take_state_delta` and
+  where `Baseline` lives (its snapshot is serde/JSON).
 - Every repeat of a candidate emits an `observed` update. Callers that need fewer updates
   must aggregate them.
 - The number of suppressions is not capped (they are analyst-created).
-- No persistent `NoveltyState` implementation ships here: the trait is object-safe for one,
-  and `MemoryState` snapshots are serde.
 
 ## Tests
 

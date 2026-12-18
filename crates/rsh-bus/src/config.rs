@@ -101,6 +101,81 @@ fn default_max_ack_pending() -> u32 {
     1_000
 }
 
+/// An ephemeral pull consumer that starts at a point in time instead of at the start of the
+/// stream (replays). The server assigns its name and removes it after
+/// `inactive_threshold_ms` without a fetch; dropping the handle of an in-memory one removes
+/// it at once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartTimeSpec {
+    /// Stream the consumer reads.
+    pub stream: String,
+    /// First message delivered: the first one the stream stored at or after this time.
+    pub start: std::time::SystemTime,
+    /// Only messages matching one of these patterns are delivered (empty = all).
+    #[serde(default)]
+    pub filter_subjects: Vec<String>,
+    /// Acknowledgement wait, in milliseconds.
+    #[serde(default = "default_ack_wait")]
+    pub ack_wait_ms: u64,
+    /// Deliveries before a message is dead-lettered (at least 1).
+    #[serde(default = "default_max_deliveries")]
+    pub max_deliveries: u32,
+    /// Where dead-lettered messages are published. `None` drops them (counted).
+    #[serde(default)]
+    pub dead_letter_subject: Option<String>,
+    /// Most messages delivered and not yet acknowledged at once.
+    #[serde(default = "default_max_ack_pending")]
+    pub max_ack_pending: u32,
+    /// The server deletes the consumer after this long without activity, in milliseconds.
+    #[serde(default = "default_inactive_threshold")]
+    pub inactive_threshold_ms: u64,
+}
+
+fn default_inactive_threshold() -> u64 {
+    300_000
+}
+
+impl StartTimeSpec {
+    /// A consumer of every subject of `stream` from `start`, with the default limits.
+    pub fn new(stream: impl Into<String>, start: std::time::SystemTime) -> Self {
+        Self {
+            stream: stream.into(),
+            start,
+            filter_subjects: Vec::new(),
+            ack_wait_ms: default_ack_wait(),
+            max_deliveries: default_max_deliveries(),
+            dead_letter_subject: None,
+            max_ack_pending: default_max_ack_pending(),
+            inactive_threshold_ms: default_inactive_threshold(),
+        }
+    }
+
+    /// Checks the stream name, patterns and limits.
+    pub fn validate(&self) -> Result<(), BusError> {
+        validate_name(&self.stream)?;
+        for s in &self.filter_subjects {
+            validate_pattern(s)?;
+        }
+        if let Some(d) = &self.dead_letter_subject {
+            validate_subject(d)?;
+        }
+        if self.max_deliveries == 0 || self.ack_wait_ms == 0 || self.max_ack_pending == 0 {
+            return Err(invalid(format!(
+                "start-time consumer on {}: max_deliveries, ack_wait_ms and max_ack_pending must be > 0",
+                self.stream
+            )));
+        }
+        if self.inactive_threshold_ms < 1_000 {
+            return Err(invalid(format!(
+                "start-time consumer on {}: inactive_threshold_ms must be >= 1000",
+                self.stream
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// A key-value bucket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

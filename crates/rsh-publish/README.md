@@ -26,12 +26,13 @@ Two rules drive the design:
 | `indicator`, `net`, `timestamp` | Typed indicators (address, network, URL, domain, file hash, client fingerprint), canonicalisation, protected ranges, millisecond timestamps |
 | `policy`, `compiler`, `diff` | `FeedPolicy` (serde), `FeedCompiler` (guard rails, merge, aggregation, caps), deterministic `CompiledFeed`, `diff` |
 | `format::{plain, csv, jsonl, stix, misp}` | Pure renderers driven by descriptors |
-| `taxii` | TAXII 2.1 read-only server as a pure `handle(cfg, store, request) -> response` function, with an in-memory store |
+| `taxii` | TAXII 2.1 server as pure functions: read-only `handle(cfg, store, request)`, and `handle_request(cfg, write_cfg, store, auth, request, now)` with POST of objects, status resources and a `TaxiiAuth` hook (`TokenAuth`: Bearer or Basic, SHA-256 token digests, per-collection grants); in-memory store |
+| `psl` | Public-suffix list read from an operator-supplied file (`FeedPolicy::public_suffix`); no list is embedded |
 | `escape`, `template` | Per-format escapers; a small safe template language (`{{ path \| filter }}`) |
 | `sink::{webhook, intake, syslog, chat, paging, file}` | One `Sink` trait. HTTP goes through reqwest with rustls only; syslog uses RFC 5424 with octet counting over TCP or TLS, and optional CEF |
-| `delivery` | Sans-IO `Lane` per destination (bounded queue, batching, backoff with jitter, `Retry-After`, circuit breaker, token bucket) plus the `DeliveryEngine` tokio driver: dead letters, audit log, drain |
+| `delivery` | Sans-IO `Lane` per destination (bounded queue, batching, backoff with jitter, `Retry-After`, circuit breaker, token bucket) plus the `DeliveryEngine` tokio driver: dead letters, audit log, drain. `delivery::durable`: file-backed `FileDeadLetters` (journal, replay, compaction) and `FileDeliveryLog` (rotated JSON lines) |
 | `destination`, `secret`, `opsec` | URL validation and redirect policy; secrets through `SecretResolver`, redacted everywhere; opsec filter and per-destination field allow-list |
-| `package` | Evidence and disclosure packages: deterministic ustar archive, SHA-256 manifest, custody record, verifier |
+| `package` | Evidence and disclosure packages: deterministic ustar archive, SHA-256 manifest, custody record, optional Ed25519 signature (`manifest.sig`), verifiers |
 
 ## Public API sketch
 
@@ -52,10 +53,17 @@ format::stix::render(&feed, &StixDescriptor::new(namespace, "producer", created)
 format::stix::validate_bundle(&bytes);                        // Vec<StixViolation>
 format::misp::render(&feed, &MispDescriptor::new(namespace, "org", org_uuid))?;
 taxii::handle(&taxii_cfg, &store, &TaxiiRequest { method, path, query, accept });
+let auth = TokenAuth::new(&TokenAuthConfig { realm, principals })?;  // or impl TaxiiAuth
+taxii::handle_request(&taxii_cfg, &TaxiiWriteConfig::default(), &mut store, &auth,
+    &TaxiiHttpRequest { method, path, query, accept, content_type, authorization, body }, now);
+// Public suffixes: FeedPolicy { public_suffix: Some(PublicSuffixPolicy { file, sha256, .. }), .. }
+FeedCompiler::new(policy)?.with_public_suffix_list(Arc::new(PublicSuffixList::load(&p)?));
 
 // Delivery
 let engine = DeliveryEngine::start(vec![DestinationSpec { sink, opsec, policy, min_severity, kinds }],
                                    env, delivery_log, dead_letters);
+let dead = Arc::new(FileDeadLetters::open(FileDeadLetterConfig::new("/var/lib/rsh/dead"))?);
+let log = Arc::new(FileDeliveryLog::open(FileLogConfig::new("/var/lib/rsh/delivery"))?);
 engine.submit(&alert_envelope.to_item());                     // routing + opsec, then queue
 engine.requeue_dead_letters(Some("siem"));
 engine.shutdown(Duration::from_secs(30)).await;               // DrainReport
@@ -68,6 +76,10 @@ sink::webhook::verify_signature(secret, ts, body, header, now_secs, tolerance_se
 // Packages
 EvidencePackageBuilder::new(case, actor, now).add_file(..)?.add_json(..)?.custody(..).write_to(w)?;
 package::build_disclosure(&input, &opts, actor, now, w)?;  package::verify_package(&bytes)?;
+let signer = PackageSigner::from_secret(&resolved_seed, "evidence-2026")?;
+builder.sign_with(signer.clone());  package::build_disclosure_signed(&input, &opts, actor, now, &signer, w)?;
+let trusted = PackageVerifier::from_keys(&[TrustedKey { key_id, public_key }])?;
+let (manifest, signature) = package::verify_signed_package(&bytes, &trusted)?;
 ```
 
 Every configuration type is `serde`-deserialisable with `deny_unknown_fields`. Enums are
@@ -103,23 +115,26 @@ Checks run in this order. The first one that fails is the rejection reason, with
    - domain (the name, its subdomains and its parents);
    - hash;
    - fingerprint.
-5. **`kind_not_accepted`**.
-6. **`no_justification`**: no session reference.
-7. **`invalid_evidence`**: malformed session id, or an observation further in the future than
+5. **`public_suffix`**: with `public_suffix` configured, a domain that is itself a public
+   suffix in the operator's list (a registry-level name such as a country second level or a
+   shared hosting suffix). The list's digest is folded into `policy_sha256`.
+6. **`kind_not_accepted`**.
+7. **`no_justification`**: no session reference.
+8. **`invalid_evidence`**: malformed session id, or an observation further in the future than
    the clock skew allows.
-8. **`source_class_excluded`**: own tooling is always excluded; research scanners are excluded
+9. **`source_class_excluded`**: own tooling is always excluded; research scanners are excluded
    from blocking feeds; plus operator exclusions.
-9. **`below_confidence`**.
-10. **`invalid_times`**: first sighting after the last, last sighting in the future, or expiry
+10. **`below_confidence`**.
+11. **`invalid_times`**: first sighting after the last, last sighting in the future, or expiry
     not after the first sighting.
-11. **`missing_expiry`**: expiry is mandatory.
-12. **`expired`**: `expires <= now`, with `now` from `Env`. Exactly-now is expired; now + 1 ms is
+12. **`missing_expiry`**: expiry is mandatory.
+13. **`expired`**: `expires <= now`, with `now` from `Env`. Exactly-now is expired; now + 1 ms is
     accepted.
-13. **`network_too_broad`**: shorter than `min_prefix_v4` / `min_prefix_v6`.
-14. **`insufficient_evidence`**, blocking feeds only. The candidate needs `min_blocking_stage`
+14. **`network_too_broad`**: shorter than `min_prefix_v4` / `min_prefix_v6`.
+15. **`insufficient_evidence`**, blocking feeds only. The candidate needs `min_blocking_stage`
     (at least `trigger`, enforced by `validate`) or, when `honey_credential_qualifies`, a
     honey-credential use. Probes never qualify, however many there are.
-15. **`cap_exceeded`**: per-kind caps, then the feed cap. Priority order:
+16. **`cap_exceeded`**: per-kind caps, then the feed cap. Priority order:
     1. higher confidence;
     2. further exploit stage;
     3. honey-credential use;
@@ -162,6 +177,11 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
   - `no_proxy` is set.
   - Redirects are refused by default. Same-host redirects (same scheme, host and port, at most
     3) can be enabled per destination. Cross-host redirects are always refused.
+- **Secret URLs.** Webhook, intake, chat and paging configurations accept `url_secret`: the
+  secret's value replaces `{secret}` in `url` (the placeholder must come after the host), or,
+  when `url` has no placeholder, is the whole URL, which must keep `url`'s scheme, host and
+  port. The host stays in reviewable configuration and is validated and pinned when the sink
+  is built; the resolved URL is validated again at each delivery and redacted from errors.
 - **Secrets** come through `SecretResolver`.
   - `SecretString` is zeroized on drop and prints `<redacted>`.
   - Secret header values are marked sensitive.
@@ -209,6 +229,12 @@ Nothing has been checked against a real product. In particular, these are **assu
 - **Paging.** `PagingConfig::generic_body()` is a neutral example, not any vendor's schema.
 - **Webhook signing.** `X-RSH-*` headers, HMAC-SHA256 over `"{timestamp}.{body}"`. This is
   RSHoney's own convention.
+- **Package signatures.** `manifest.sig` (Ed25519 over a domain-separated manifest) is
+  RSHoney's own convention, not a standard signature container.
+- **TAXII writes.** The POST envelope, the `202` status resource and the status endpoint
+  follow the TAXII 2.1 specification as read, not a capture from a TAXII client or server.
+- **Public-suffix matching** follows the publisher's documented algorithm (exceptions,
+  wildcards, implicit `*`); it has not been run against the published list.
 - **STIX.**
   - Client fingerprints use the custom `x-rshoney-client-fingerprint` object path in patterns
     (no standard SCO exists).
@@ -224,21 +250,22 @@ Nothing has been checked against a real product. In particular, these are **assu
 
 ## Known gaps
 
-- **URL-embedded credentials.** Chat webhook URL paths often contain a credential. They are
-  redacted when printed, but must sit in the configuration: there is no `SecretRef` form for
-  URLs yet.
 - **Syslog over TCP/TLS has no application acknowledgement.** Bytes accepted by the kernel just
   before the peer drops the connection can be lost, so syslog is not strictly at-least-once.
 - **TLS provider.** rustls uses the `ring` provider, which has no post-quantum key exchange
   (its constructor is deprecated in rustls 0.23.48; used with `#[allow(deprecated)]`, as in
   sibling crates). Switching to `aws-lc-rs` would bring hybrid key exchange.
-- **Domain policy.** No public-suffix list: `min_domain_labels` (default 2) is the only guard
-  against publishing a registry-level domain.
-- **TAXII.** Read-only (no POST, no status endpoint). Pagination uses an opaque keyset cursor
-  (`next`). There are no authentication hooks: the HTTP layer must authenticate.
-- **Packages.** Integrity only (SHA-256 manifest inside the archive). Sign the package
-  externally for authenticity.
-- **Persistence.** `DeadLetterStore` and `DeliveryLog` have in-memory implementations only. A
-  durable implementation belongs to the integration crate.
+- **Domain policy.** No public-suffix list is embedded: without an operator file
+  (`public_suffix`), `min_domain_labels` (default 2) is the only guard against publishing a
+  registry-level domain. The list is read when the compiler is built, not watched.
+- **TAXII.** Writes are processed synchronously (statuses are always `complete`); no object
+  deletion, no versions other than STIX 2.1. `TokenAuth` covers Bearer and Basic only; rate
+  limiting of writers belongs to the HTTP layer. Pagination uses an opaque keyset cursor
+  (`next`).
+- **Packages.** Signing key management (rotation, revocation, distribution of trusted public
+  keys) is the caller's; there is no trusted timestamp on signatures.
+- **Persistence.** `FileDeadLetters` and `FileDeliveryLog` write synchronously on the delivery
+  path (small appends, optional sync per record); they are not crash-tested, and a
+  database-backed store for many nodes belongs to the integration crate.
 - **Engine time.** The engine waits on tokio time while lanes read `Env::monotonic`, because
   `rsh_base::Env` has no async sleep. Under a manual `TestEnv` clock, drive `Lane` directly.

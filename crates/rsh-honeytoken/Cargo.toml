@@ -10,22 +10,28 @@ publish.workspace = true
 [dependencies]
 rsh-base = { workspace = true }
 aho-corasick = "1.1"
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 memchr = "2.7"
 base64 = { workspace = true }
 bcrypt = "0.19"
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 hex = { workspace = true }
-hmac = { workspace = true }
+hmac = { workspace = true, features = ["zeroize"] }
 md-5 = { workspace = true }
 md4 = "0.11"
 num-bigint = "0.5"
+num-integer = "0.1"
 num-traits = "0.2"
+p256 = { version = "0.14", default-features = false, features = ["alloc", "arithmetic", "ecdsa", "pkcs8"] }
+p384 = { version = "0.14", default-features = false, features = ["alloc", "arithmetic", "ecdsa", "pkcs8"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha1 = { workspace = true }
-sha2 = { workspace = true }
+sha2 = { workspace = true, features = ["zeroize"] }
 subtle = "2.6"
 thiserror = { workspace = true }
 tracing = { workspace = true }
+yescrypt = { version = "0.1", default-features = false }
 zeroize = "1.9"
 
 [dev-dependencies]

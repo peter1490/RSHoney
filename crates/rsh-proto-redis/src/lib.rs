@@ -30,6 +30,7 @@ mod persona;
 pub mod rdb;
 pub mod resp;
 mod session;
+pub mod state;
 mod template;
 mod yaml;
 

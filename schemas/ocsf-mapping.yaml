@@ -302,6 +302,28 @@ datasets:
       rule.id: finding_info.analytic.uid
       rule.name: finding_info.analytic.name
 
+  rshoney.tunnel:
+    class_uid: 4014
+    class_name: Tunnel Activity
+    category_uid: 4
+    activity: "rshoney.tunnel.action: sensor_up, host_started -> 1 Open; sensor_down, sensor_revoked, host_stopped -> 2 Close; sensor_roamed, hub_restarted -> 3 Renew; other 99"
+    note: "Platform lifecycle of sensor tunnels and decoy addresses. Heartbeat counters, origin, persona and ports go to unmapped. Sensor-reported values are data."
+    fields:
+      rshoney.sensor.id: device.uid
+      rshoney.tunnel.action: activity_id
+      rshoney.tunnel.reason: status_detail
+      rshoney.tunnel.address: dst_endpoint.ip
+      rshoney.tunnel.farm_node: unmapped.farm_node
+      rshoney.tunnel.heartbeat.tunnel_state: unmapped.tunnel_state
+    variants:
+      - when: { field: rshoney.tunnel.action, equals: address_conflict }
+        class_uid: 2004
+        class_name: Detection Finding
+        category_uid: 2
+        fields:
+          rshoney.tunnel.address: finding_info.title
+          rshoney.tunnel.sensors: unmapped.claiming_sensors
+
   rshoney.anomaly:
     class_uid: 4001
     class_name: Network Activity

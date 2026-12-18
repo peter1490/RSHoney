@@ -191,6 +191,7 @@ fn run(c: &mut Clusterer, step: Step) {
                 let _ = c.apply(op(AnalystAction::Split {
                     actor: x,
                     sources: vec![s(b)],
+                    name: None,
                 }));
             }
         }

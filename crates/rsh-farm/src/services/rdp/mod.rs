@@ -25,7 +25,7 @@ use std::sync::Arc;
 use rsh_base::{BoxFuture, BoxedIo, TlsUpgrader, TokenExchangeFactory, Transport};
 use rsh_core::event::{Payload, TwinDetail, TwinState};
 use rsh_proto_rdp::{RdpHandler, RdpPersona};
-use rsh_twin::{NullObserver, NullTap, RelayContext, SessionFacts};
+use rsh_twin::{NullObserver, NullTap, RelayContext};
 
 use self::descriptor::{AfterAuth, PERSONA_KIND, RdpDescriptor, ServiceLimits};
 use self::session::{Authenticated, CaptureUpgrader, QUEUE, RdpTls, SessionHandler, Telemetry};
@@ -159,7 +159,13 @@ impl RdpInstance {
                     desc.persona
                 ));
             }
-            (true, Some(name)) => Some(ntlm_factory(ctx, name, auth.clone())?),
+            (true, Some(name)) => Some(ntlm_factory(
+                ctx,
+                name,
+                auth.clone(),
+                tls.as_ref()
+                    .map(|t| t.channel_bindings() as Arc<dyn rsh_proto_ntlm::ChannelBindingSource>),
+            )?),
             (false, Some(name)) => {
                 warnings.push(format!(
                     "RDP persona {} never selects CredSSP: NTLM persona {name} is unused",
@@ -223,20 +229,26 @@ impl RdpInstance {
         };
         let actor = actor_key(ctx);
         let authenticated = remember.contains(&actor);
-        let watchlisted = h
-            .manager
-            .watchlisted(ctx.actor.as_deref(), ctx.conn.peer.ip());
-        if !authenticated && !watchlisted {
+        // The watch list and what earlier sessions of the actor showed on this decoy
+        // (through any service: a honey login, a command).
+        let mut facts = h.manager.first_byte_facts(
+            &ctx.conn.decoy_id,
+            ctx.actor.as_deref(),
+            ctx.conn.peer.ip(),
+            &ctx.conn.session_id,
+            Some(h.decoy.exposure.clone()),
+        );
+        facts.honey_credential_used |= authenticated;
+        if !facts.honey_credential_used
+            && !facts.actor_watchlisted
+            && facts.exploit_stage == rsh_twin::ExploitStage::None
+        {
             return Err(io);
         }
-        let facts = SessionFacts {
-            session_id: ctx.conn.session_id.clone(),
-            honey_credential_used: authenticated,
-            actor_watchlisted: watchlisted,
-            exposure_class: Some(h.decoy.exposure.clone()),
-            ..SessionFacts::default()
-        };
-        let slot = match h.manager.acquire(&h.decoy, &facts).await {
+        // Counted by the pool's quotas against the actor key and the source address.
+        let requester =
+            crate::twin::TwinManager::requester(ctx.actor.as_deref(), ctx.conn.peer.ip());
+        let slot = match h.manager.acquire_for(&h.decoy, &facts, &requester).await {
             Ok(s) => s,
             Err(refusal) => {
                 let event = ctx.emitter.event(Payload::Twin(TwinDetail {

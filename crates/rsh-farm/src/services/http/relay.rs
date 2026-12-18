@@ -16,11 +16,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use rsh_recorder::{Initiator, Layer, RecordingIo, StreamSpec};
-use rsh_twin::{NullObserver, NullTap, RelayContext, exchange};
+use rsh_twin::{NullObserver, NullTap, RelayContext, RelayEnd, exchange};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-use super::plan::Http1Boundary;
+use super::plan::{Http1Boundary, TwinAnswer};
 use crate::services::SessionCtx;
 use crate::twin::{TwinManager, TwinSlot};
 
@@ -165,15 +165,17 @@ impl History {
     }
 }
 
-/// Sends one request to the twin and reads its answer. Fails when the gate is closed, the
-/// recorder must stop, the lease is revoked or the exchange fails.
+/// Sends one request to the twin and reads its answer with rsh-http's response parser
+/// ([`TwinAnswer`]): the client gets the twin's bytes up to the end of its response, and the
+/// twin connection is kept only after a cleanly framed answer. Fails when the gate is
+/// closed, the recorder must stop, the lease is revoked or the exchange fails.
 pub async fn relay(
     attached: &Attached,
     manager: &Arc<TwinManager>,
     ctx: &SessionCtx,
     request: &[u8],
     head_request: bool,
-) -> Result<Bytes, String> {
+) -> Result<TwinAnswer, String> {
     if !manager.gate().is_open() {
         return Err(format!(
             "twin gate closed: {}",
@@ -237,17 +239,20 @@ pub async fn relay(
         home: attached.conn.clone(),
     };
     let result = exchange(lent, request, &rctx, limits, Some(&boundary)).await;
+    let answer = result.as_ref().ok().map(|o| {
+        // The boundary ended the read: the response is framed; otherwise the twin closed,
+        // went quiet or hit a limit, and a close-delimited body ends there.
+        let at_eof = o.summary.end != RelayEnd::Complete;
+        TwinAnswer::read(o.response.clone(), head_request, at_eof)
+    });
     // Only a cleanly framed answer leaves the connection reusable.
-    let reusable = reuse
-        && result
-            .as_ref()
-            .is_ok_and(|o| !super::session::close_delimited(&o.response, head_request));
+    let reusable = reuse && answer.as_ref().is_some_and(|a| a.reusable);
     if !reusable {
         drop(attached.conn.lock().take());
     }
-    let out = result.map_err(|e| e.to_string())?;
+    result.map_err(|e| e.to_string())?;
     lease.touch();
-    Ok(out.response)
+    answer.ok_or_else(|| "twin exchange failed".to_owned())
 }
 
 /// Replays the session's earlier requests to a newly attached twin. Answers are recorded

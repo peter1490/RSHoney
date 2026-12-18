@@ -119,6 +119,17 @@ impl Default for SynthesisConfig {
     }
 }
 
+/// Writing captures to the sink while the session runs, instead of only at finish.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpillConfig {
+    /// When the material a session holds in memory reaches this many bytes, what was recorded
+    /// so far is synthesised and appended to the session's open capture uploads, and its memory
+    /// is released. 0 (the default) never spills: captures are written at finish. A failed
+    /// spill write is a storage failure, so under `fail_closed` it stops the session.
+    pub threshold_bytes: u64,
+}
+
 /// Complete recorder configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -128,6 +139,14 @@ pub struct RecorderConfig {
     pub synthesis: SynthesisConfig,
     /// Size of the pieces in which objects are streamed to the sink.
     pub upload_chunk_bytes: u32,
+    /// Incremental capture writing.
+    pub spill: SpillConfig,
+    /// How long `finish` waits for bodies still being written before sealing the manifest
+    /// (0: no wait). Bodies that complete in time are listed as artifacts; the others are
+    /// listed as `bodies_in_progress`.
+    pub body_finish_wait_ms: u32,
+    /// Bounds on the decoded companions of streams marked compressed.
+    pub inflate: crate::inflate::InflateConfig,
 }
 
 impl Default for RecorderConfig {
@@ -137,6 +156,9 @@ impl Default for RecorderConfig {
             failure_policy: FailurePolicy::default(),
             synthesis: SynthesisConfig::default(),
             upload_chunk_bytes: 64 * 1024,
+            spill: SpillConfig::default(),
+            body_finish_wait_ms: 0,
+            inflate: crate::inflate::InflateConfig::default(),
         }
     }
 }

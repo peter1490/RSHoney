@@ -12,9 +12,14 @@
 //! * **Honeytokens** — rsh-honeytoken's scanner over the credential attempt, bounded text
 //!   fields, DNS question names (canary names) and the request body; each trip becomes a
 //!   `token_trip` record with its placement, and a `rshoney.honeytoken` event.
+//! * **List refresh** — lists with a `refresh` section are fetched again on their schedule
+//!   from the operator-configured URLs only ([`lists`]); their refresh state survives
+//!   restarts in lane 0's checkpoint. Provider requests skipped for rate limits or quota are
+//!   retried by rsh-enrich's retry task.
 
 pub mod fingerprints;
 pub mod honeytokens;
+pub mod lists;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -27,11 +32,12 @@ use futures::FutureExt;
 use rsh_core::SourceClass;
 use rsh_core::digest::Sha256Digest;
 use rsh_core::event::{AutonomousSystem, Endpoint, Geo, GeoPoint, Organization};
-use rsh_enrich::{EnrichConfig, Enricher, ListClass, SourceContext};
+use rsh_enrich::{EnrichConfig, Enricher, ListClass, ListFetcher, RefreshState, SourceContext};
 use rsh_fingerprint::Material;
 use serde::{Deserialize, Serialize};
 
 pub use honeytokens::{MemoryPlacements, PlacementDirectory};
+pub use lists::{HttpsListFetcher, ListFetchConfig, configured_locations};
 
 use crate::annotations::SourceAnnotation;
 use crate::error::WorkerError;
@@ -143,6 +149,23 @@ pub struct EnrichStageConfig {
     pub max_object_bytes: Option<usize>,
     /// Honeytokens.
     pub honeytokens: HoneytokenConfig,
+    /// List refresh and provider retry.
+    pub list_fetch: ListFetchConfig,
+}
+
+/// Background tasks of the shared enricher, started once and stopped with the stage.
+#[derive(Default)]
+struct Background {
+    started: std::sync::atomic::AtomicBool,
+    tasks: parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        for t in self.tasks.get_mut().drain(..) {
+            t.abort();
+        }
+    }
 }
 
 struct Shared {
@@ -153,6 +176,33 @@ struct Shared {
     placements: Arc<dyn PlacementDirectory>,
     objects: Option<Arc<dyn rsh_core::ports::ObjectStore>>,
     registry: Arc<rsh_fingerprint::Registry>,
+    /// The list fetcher, when some list has a refresh schedule and refresh is on.
+    fetcher: Option<Arc<dyn ListFetcher>>,
+    /// Start the provider retry task.
+    provider_retry: bool,
+    background: Background,
+}
+
+impl Shared {
+    /// Starts the list refresher and the provider retry task, once (first call wins). Needs
+    /// a Tokio runtime.
+    fn start_background(&self) {
+        use std::sync::atomic::Ordering;
+        if self.background.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let mut tasks = self.background.tasks.lock();
+        if let Some(f) = &self.fetcher {
+            tasks.push(self.enricher.spawn_list_refresher(f.clone()));
+            tracing::info!(stage = NAME, "list refresher running");
+        }
+        if self.provider_retry {
+            tasks.push(self.enricher.spawn_provider_retry());
+        }
+    }
 }
 
 fn load_scanner(
@@ -218,6 +268,21 @@ pub fn registration() -> StageRegistration {
                     None => Arc::new(MemoryPlacements::default()),
                 },
             };
+        let scheduled = !configured_locations(&cfg.enricher).is_empty();
+        let fetcher: Option<Arc<dyn ListFetcher>> = if !cfg.list_fetch.enabled || !scheduled {
+            None
+        } else {
+            match setup.services.get::<Arc<dyn ListFetcher>>() {
+                Some(f) => Some(f),
+                None => Some(Arc::new(
+                    HttpsListFetcher::for_lists(&cfg.list_fetch, &cfg.enricher)
+                        .map_err(|e| WorkerError::setup(NAME, e))?,
+                ) as Arc<dyn ListFetcher>),
+            }
+        };
+        let provider_retry = cfg.list_fetch.provider_retry
+            && cfg.enricher.provider_retry.enabled
+            && providers;
         let shared = Arc::new(Shared {
             enricher,
             full_active,
@@ -226,9 +291,12 @@ pub fn registration() -> StageRegistration {
             placements,
             objects: setup.services.object_store(),
             registry: Arc::new(rsh_fingerprint::Registry::default()),
+            fetcher: if setup.check_only { None } else { fetcher },
+            provider_retry: provider_retry && !setup.check_only,
+            background: Background::default(),
         });
-        Ok(Arc::new(move |_lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
-            Ok(Box::new(Enrich::new(shared.clone())))
+        Ok(Arc::new(move |lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
+            Ok(Box::new(Enrich::new(shared.clone(), lane)))
         }) as Arc<dyn crate::stage::LaneFactory>)
     })
 }
@@ -250,6 +318,9 @@ struct Pending {
 struct Snapshot {
     pending: Vec<(IpAddr, String, Option<String>)>,
     recent: Vec<IpAddr>,
+    /// Refresh state of the enricher's lists (lane 0 only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    list_refresh: Vec<RefreshState>,
 }
 
 /// The enrich stage (one per lane).
@@ -258,6 +329,7 @@ pub struct Enrich {
     pending: HashMap<IpAddr, Pending>,
     recent: VecDeque<IpAddr>,
     recent_set: HashSet<IpAddr>,
+    lane: LaneInfo,
 }
 
 fn class_of(ctx: &SourceContext) -> Option<SourceClass> {
@@ -338,12 +410,25 @@ fn changed_fields(fast: &SourceContext, full: &SourceContext) -> Vec<String> {
 }
 
 impl Enrich {
-    fn new(shared: Arc<Shared>) -> Self {
+    fn new(shared: Arc<Shared>, lane: LaneInfo) -> Self {
         Self {
             shared,
             pending: HashMap::new(),
             recent: VecDeque::new(),
             recent_set: HashSet::new(),
+            lane,
+        }
+    }
+
+    /// Lane 0 owns the shared enricher's background tasks and their state.
+    fn owns_background(&self) -> bool {
+        self.lane.lane == 0
+    }
+
+    /// Starts the background tasks from lane 0, after its restore.
+    fn ensure_background(&self) {
+        if self.owns_background() {
+            self.shared.start_background();
         }
     }
 
@@ -460,6 +545,7 @@ impl Stage for Enrich {
         item: &mut WorkItem,
         cx: &mut StageContext<'_>,
     ) -> Result<(), StageError> {
+        self.ensure_background();
         self.collect(cx);
         let shared = self.shared.clone();
         let Some(ev) = item.event.as_mut() else {
@@ -600,12 +686,31 @@ impl Stage for Enrich {
     }
 
     async fn on_tick(&mut self, cx: &mut StageContext<'_>) -> Result<(), StageError> {
+        self.ensure_background();
         self.collect(cx);
+        if self.owns_background() {
+            if self.shared.fetcher.is_some() {
+                let states = self.shared.enricher.list_refresh_states();
+                let failing = states.iter().filter(|s| s.consecutive_failures > 0).count();
+                cx.gauge("lists_refresh_failing", failing as f64);
+            }
+            if self.shared.provider_retry {
+                cx.gauge(
+                    "provider_retries_pending",
+                    self.shared.enricher.pending_provider_retries() as f64,
+                );
+            }
+        }
         Ok(())
     }
 
     fn snapshot(&self) -> Result<Option<Vec<u8>>, StageError> {
-        if !self.shared.full_active {
+        let list_refresh = if self.owns_background() && self.shared.fetcher.is_some() {
+            self.shared.enricher.list_refresh_states()
+        } else {
+            Vec::new()
+        };
+        if !self.shared.full_active && list_refresh.is_empty() {
             return Ok(None);
         }
         let s = Snapshot {
@@ -615,6 +720,7 @@ impl Stage for Enrich {
                 .map(|(ip, p)| (*ip, p.event_key.clone(), p.session.clone()))
                 .collect(),
             recent: self.recent.iter().copied().collect(),
+            list_refresh,
         };
         serde_json::to_vec(&s)
             .map(Some)
@@ -624,6 +730,12 @@ impl Stage for Enrich {
     fn restore(&mut self, snapshot: &[u8]) -> Result<(), StageError> {
         let s: Snapshot =
             serde_json::from_slice(snapshot).map_err(|e| StageError::State(e.to_string()))?;
+        if self.owns_background() && !s.list_refresh.is_empty() {
+            // Before the refresher starts (first call after the restore).
+            self.shared
+                .enricher
+                .restore_list_refresh_states(s.list_refresh);
+        }
         for ip in s.recent {
             self.remember(ip);
         }

@@ -15,8 +15,8 @@ use crate::generators::{GeneratorRegistry, sha256_hex};
 use crate::hooks::SignatureVerifier;
 use crate::model::CompiledProfile;
 use crate::spec::{
-    FidelityGateSpec, FlowSpec, MANIFEST_FORMAT, ManifestEntry, ManifestSpec, PackSpec,
-    ProfileSpec, RouteFileSpec, SignatureSpec, SurfaceSpec,
+    FidelityGateSpec, FlowSpec, InterimFileSpec, MANIFEST_FORMAT, ManifestEntry, ManifestSpec,
+    PackSpec, ProfileSpec, RouteFileSpec, SignatureSpec, SurfaceSpec,
 };
 
 /// Options of [`Bundle::load_dir`] and [`Bundle::from_files`].
@@ -122,6 +122,7 @@ enum FileKind {
     Signature,
     Coverage,
     Route,
+    Interim,
     Flow,
     Blob(String),
     Handler(String),
@@ -146,6 +147,7 @@ fn classify(path: &str) -> Option<FileKind> {
         ["signature.yaml"] => Some(FileKind::Signature),
         ["coverage.yaml"] => Some(FileKind::Coverage),
         ["routes", f] => yaml_stem(f).map(|_| FileKind::Route),
+        ["interim", f] => yaml_stem(f).map(|_| FileKind::Interim),
         ["flows", f] => yaml_stem(f).map(|_| FileKind::Flow),
         ["blobs", sha] => (sha.len() == 64
             && sha.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
@@ -570,6 +572,7 @@ impl Bundle {
         let mut profile: Option<ProfileSpec> = None;
         let mut coverage = None;
         let mut routes: Vec<(String, RouteFileSpec)> = Vec::new();
+        let mut interims: Vec<(String, InterimFileSpec)> = Vec::new();
         let mut flows: Vec<(String, FlowSpec)> = Vec::new();
         let mut blobs: BTreeMap<String, Bytes> = BTreeMap::new();
         let mut handlers: BTreeMap<String, HandlerModule> = BTreeMap::new();
@@ -613,6 +616,10 @@ impl Bundle {
                 },
                 FileKind::Route => match parse_yaml::<RouteFileSpec>(path, bytes) {
                     Ok(r) => routes.push((path.clone(), r)),
+                    Err(d) => errors.push(d),
+                },
+                FileKind::Interim => match parse_yaml::<InterimFileSpec>(path, bytes) {
+                    Ok(f) => interims.push((path.clone(), f)),
                     Err(d) => errors.push(d),
                 },
                 FileKind::Flow => match parse_yaml::<FlowSpec>(path, bytes) {
@@ -709,6 +716,7 @@ impl Bundle {
             profile: &profile,
             profile_file: "profile.yaml",
             routes: &routes,
+            interims: &interims,
             flows: &flows,
             packs: &packs,
             blobs: &blobs,

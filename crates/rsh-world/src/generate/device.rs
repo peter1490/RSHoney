@@ -218,6 +218,7 @@ pub(super) fn device_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
                 zone: zone_name(s.zone).to_owned(),
                 ip: a.ip,
                 prefix_len: s.network.prefix(),
+                ip6: a.ip6,
                 vlan: s.vlan,
                 subnet: s.id.clone(),
                 allow_access: allow.iter().map(|x| (*x).to_owned()).collect(),
@@ -240,6 +241,7 @@ pub(super) fn device_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
                 zone: zone_name(s.zone).to_owned(),
                 ip: pip,
                 prefix_len: s.network.prefix(),
+                ip6: h.public_ip6,
                 vlan: s.vlan,
                 subnet: s.id.clone(),
                 allow_access: vec!["https".into()],
@@ -283,7 +285,11 @@ pub(super) fn device_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
         for s in w.hosts.iter().filter(|x| {
             !matches!(
                 x.role,
-                HostRole::Workstation | HostRole::Switch | HostRole::Router
+                HostRole::Workstation
+                    | HostRole::Switch
+                    | HostRole::Router
+                    | HostRole::AccessPoint
+                    | HostRole::Printer
             ) && x.id != h.id
         }) {
             let (Some(a), name) = (

@@ -11,14 +11,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use rsh_core::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::calendar::{Date, WorkCalendar};
 use crate::naming::NamingConvention;
-use crate::net::{Ipv4Net, Mac};
+use crate::net::{Ipv4Net, Ipv6Net, Mac};
 use crate::spec::WorldSpec;
 
 /// Version of the serialised world format.
@@ -175,11 +175,17 @@ pub enum HostRole {
     Switch,
     /// Workstation or laptop.
     Workstation,
+    /// Wireless LAN controller.
+    WirelessController,
+    /// Wireless access point.
+    AccessPoint,
+    /// Network printer or multifunction device.
+    Printer,
 }
 
 impl HostRole {
     /// Every role.
-    pub const ALL: [HostRole; 18] = [
+    pub const ALL: [HostRole; 21] = [
         HostRole::DomainController,
         HostRole::FileServer,
         HostRole::MailServer,
@@ -198,6 +204,9 @@ impl HostRole {
         HostRole::Router,
         HostRole::Switch,
         HostRole::Workstation,
+        HostRole::WirelessController,
+        HostRole::AccessPoint,
+        HostRole::Printer,
     ];
 
     /// Snake-case name.
@@ -221,6 +230,9 @@ impl HostRole {
             HostRole::Router => "router",
             HostRole::Switch => "switch",
             HostRole::Workstation => "workstation",
+            HostRole::WirelessController => "wireless_controller",
+            HostRole::AccessPoint => "access_point",
+            HostRole::Printer => "printer",
         }
     }
 
@@ -228,8 +240,18 @@ impl HostRole {
     pub fn is_network_device(self) -> bool {
         matches!(
             self,
-            HostRole::Firewall | HostRole::VpnGateway | HostRole::Router | HostRole::Switch
+            HostRole::Firewall
+                | HostRole::VpnGateway
+                | HostRole::Router
+                | HostRole::Switch
+                | HostRole::WirelessController
+                | HostRole::AccessPoint
         )
+    }
+
+    /// Embedded devices without an interactive shell or device configuration (printers).
+    pub fn is_embedded(self) -> bool {
+        matches!(self, HostRole::Printer)
     }
 }
 
@@ -418,6 +440,12 @@ pub struct AddressPlan {
     pub private_supernet: Ipv4Net,
     /// Subnets.
     pub subnets: Vec<Subnet>,
+    /// IPv6 prefix the subnets' /64s are carved from (a /48), when the world is dual-stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix6: Option<Ipv6Net>,
+    /// Public IPv6 prefix (documentation range or operator-supplied), when dual-stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_prefix6: Option<Ipv6Net>,
 }
 
 /// A subnet.
@@ -438,6 +466,9 @@ pub struct Subnet {
     pub gateway: Ipv4Addr,
     /// Description as a network team would write it.
     pub description: String,
+    /// IPv6 prefix (a /64), when the world is dual-stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network6: Option<Ipv6Net>,
 }
 
 /// Kind of site.
@@ -718,6 +749,9 @@ pub struct HostAddress {
     pub interface: String,
     /// MAC address.
     pub mac: Mac,
+    /// IPv6 address in the subnet's prefix, when the world is dual-stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip6: Option<Ipv6Addr>,
 }
 
 /// A host.
@@ -756,6 +790,9 @@ pub struct Host {
     /// Public address translated to this host, for exposed hosts behind a firewall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_ip: Option<Ipv4Addr>,
+    /// Public IPv6 address, when the world is dual-stack and the host is exposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_ip6: Option<Ipv6Addr>,
     /// Published names (fully qualified) answering for this host.
     #[serde(default)]
     pub public_names: Vec<String>,
@@ -1276,6 +1313,9 @@ pub struct DeviceInterface {
     pub ip: Ipv4Addr,
     /// Prefix length.
     pub prefix_len: u8,
+    /// IPv6 address (always a /64), when the world is dual-stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip6: Option<Ipv6Addr>,
     /// VLAN.
     pub vlan: u16,
     /// Subnet.
@@ -1611,6 +1651,25 @@ pub struct ShellState {
     pub histories: Vec<ShellHistory>,
     /// Processes.
     pub processes: Vec<ProcessEntry>,
+    /// Small files in the accounts' home directories (SSH keys and client configuration).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<ShellFile>,
+}
+
+/// A small file in an account's home directory on a shell host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellFile {
+    /// Account owning the file.
+    pub account: String,
+    /// Path relative to the account's home directory, `/`-separated (`.ssh/id_ed25519`).
+    pub path: String,
+    /// Permission bits as the product writes them (`0600`).
+    pub mode: String,
+    /// Content (may carry honeytoken markers until filled).
+    pub text: String,
+    /// Creation.
+    pub created: Timestamp,
 }
 
 /// A log stream of a host.
@@ -2011,6 +2070,10 @@ pub fn for_each_text(w: &World, mut f: impl FnMut(&'static str, &str, &'static s
         for p in s.processes.iter() {
             f("shells", &id, "processes.command", &p.command);
         }
+        for file in s.files.iter() {
+            f("shells", &id, "files.path", &file.path);
+            f("shells", &id, "files.text", &file.text);
+        }
     }
     for seg in w.content.log_segments.iter() {
         let id = seg.id.0.clone();
@@ -2120,6 +2183,10 @@ pub fn for_each_text_mut(
         }
         for p in s.processes.iter_mut() {
             f("shells", &id, "processes.command", &mut p.command);
+        }
+        for file in s.files.iter_mut() {
+            f("shells", &id, "files.path", &mut file.path);
+            f("shells", &id, "files.text", &mut file.text);
         }
     }
     for seg in w.content.log_segments.iter_mut() {

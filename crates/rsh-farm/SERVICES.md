@@ -116,12 +116,12 @@ under the names its services already used and adds what only that family needs.
 | Module | What it holds |
 |---|---|
 | `auth` | `HoneyAuth`: decisions, proof verifiers, and redaction of honey passwords as substrings (`redact`, `redacted`, `redact_owned`, `redact_bytes`, `redact_json`, `contains_password`; the marker is `REDACTED`, `[redacted]`) |
-| `credentials` | `credential_event`, `aborted_credential`, `any_account_for`, `ntlm_factory`, `ntlm_factory_for`, `SecretGuard` (per-service redaction of identity fields, statements and SQL literals before an event is built), `MAX_SECRET_CANDIDATES` |
+| `credentials` | `credential_event`, `aborted_credential`, `any_account_for`, `ntlm_factory` (with channel bindings), `ntlm_factory_for`, `tls_bindings`, `SecretGuard` (per-service redaction of identity fields, statements and SQL literals before an event is built), `MAX_SECRET_CANDIDATES` |
 | `descriptor` | `load_text`, `load_descriptor`, `parse_yaml`, `parse_yaml_as_json`, `text_and_digest` |
 | `facts` | `FactSource` (`decoy_fact`, `derived`, `kept`, `value`), `Transform`, `BasisName`, `resolve_facts` (`MissingFact::Error` or `Warn`), `resolve_text_facts`, `substitute_braces` (`{{name}}`), `substitute_fact` (`${fact:name}`), `load_with_facts`, `persona_with_facts`; fact paths under `accounts` and `certificates` are refused |
-| `text` | event caps (`EVENT_TEXT`, `EVENT_ITEMS`), `capped`, `lossy_capped`, `cap`, `cap_clean`, `lossy`, `hex_capped`, `as_u64`, `label`, `label_any` |
+| `text` | event caps (`EVENT_TEXT`, `EVENT_ITEMS`), `capped`, `lossy_capped`, `cap`, `cap_clean`, `lossy`, `hex_capped`, `as_u64`, `label`, `label_any`, `bounded_json` |
 | `pump` | `BridgeLimits`, `count_request`, `Bridge` (bounded queue for the Windows services), `EventPump` (queue plus stored objects), `EventQueue<T>` (typed queue), `EventPush`, `StoredObject`, `store_bytes`, `BodyCapture` |
-| `tls` | `TlsRef`, `ServiceTls`, `resolve_tls`, `handshake`, `implicit_handshake`, `StartTls` (a `TlsUpgrader` that captures the handshake) |
+| `tls` | `TlsRef`, `ServiceTls` (persona, identity, session cache), `resolve_tls`, `handshake`, `implicit_handshake`, `StartTls` (a `TlsUpgrader` that captures the handshake), `HandshakeCapture::reporting` (renegotiation events), `TlsChannelBindings` (NTLM `tls-server-end-point`) |
 | `overlay` | `StateOverlayStore` (rsh-vfs overlays in the node's state store, so files survive a rebuild and a restart), `end_session` (reports uploads and saves the actor's overlay), `snapshot_bound`, `externalised_warning` |
 | `window` | per-source window aggregation of datagram telemetry for CLDAP and Kerberos over UDP (`Aggregator`, `summary_event`), `reply_bound`, `node_reply_bound` |
 | `datagram` | the aggregation of SNMP and IKE (per-source credential caps, sampled overflow sources) |
@@ -265,7 +265,7 @@ token bucket. Services do nothing for this.
 | `http` | (always) | `http`, `https` (TCP) | rsh-http (HTTP/1), rsh-http2 (h2 via ALPN), rsh-profile runtime, rsh-script handlers | Basic, form and NTLM/Negotiate credentials; misses degrade or go to a twin |
 | `ssh`, `telnet` | `svc-shell` | `ssh`, `telnet` (TCP) | rsh-proto-ssh, rsh-proto-telnet, rsh-vfs, rsh-clishell | see `src/services/ssh/README.md` |
 | `smtp`, `imap`, `pop3` | `svc-mail` | TCP, implicit and STARTTLS | rsh-proto-smtp, rsh-proto-mailbox | CRAM-MD5, APOP, NTLM verified by `HoneyAuth`; see `src/services/smtp/README.md` |
-| `snmp` | `svc-datagram` | `snmp` (UDP) | rsh-proto-snmp | timer hook (expiry, aggregation windows), shutdown flush; see `src/services/snmp/README.md` |
+| `snmp` | `svc-datagram` | `snmp` (UDP; TCP per RFC 3430) | rsh-proto-snmp | timer hook (expiry, aggregation windows, scheduled notifications), shutdown flush; TCP shares the UDP surface's agent; see `src/services/snmp/README.md` |
 | `ike` | `svc-datagram` | `ike` (UDP 500/4500) | rsh-proto-ike | retransmissions sent through the timer hook; see `src/services/snmp/README.md` |
 | `ftp` | `svc-ftp` | `ftp`, `ftps` (TCP; AUTH TLS and implicit) | rsh-proto-ftp, rsh-vfs | passive through the data-listener hook; active mode never dialled; uploads kept in the state store across rebuilds; see `src/services/ftp/README.md` |
 | `smb` | `svc-windows` | `smb`, `netbios-ssn` (TCP) | rsh-proto-smb, rsh-vfs | descriptor `smb/<profile>`: SMB persona, NTLM persona, one manifest per share; `HoneyAuth`; private overlay per actor, kept in the state store across rebuilds; written files stored; honeytokens; see `src/services/smb/README.md` |
@@ -276,6 +276,28 @@ token bucket. Services do nothing for this.
 | `tds` | `svc-tds` | `tds`, `mssql` (TCP) | rsh-proto-tds | pre-login and strict TLS through the farm's TLS personas; LOGIN7 and NTLM through `HoneyAuth`; recorded and captured answers; host statements stored, linked servers denied; see `src/services/tds/README.md` |
 | `postgres` | `svc-postgres` | `postgres`, `postgresql` (TCP; SSLRequest and TLS, GSSENC per descriptor) | rsh-proto-postgres | MD5 and SCRAM verified by `HoneyAuth`; host statements captured, never run; tables per actor; see `src/services/postgres/README.md` |
 | `mysql` | `svc-mysql` | `mysql` (TCP; SSL request and TLS) | rsh-proto-mysql | native and caching_sha2 verified by `HoneyAuth`; LOCAL INFILE never requested; OUTFILE, UDF and plugin statements captured; see `src/services/mysql/README.md` |
+
+## Engine hooks wired by the farm
+
+What each service hands its engine beyond the basic handler, and where it is configured.
+Every new descriptor field is optional and defaults to the earlier behaviour.
+
+| Service | Hook | Farm side |
+|---|---|---|
+| `ssh` | `file_system`, `file_sink`, `file_event` | `ssh::files::ActorFiles`: SFTP and SCP over the actor's shell world (`ssh::actorfs`), POSIX permissions from the world's `/etc/passwd` and `/etc/group`, uploads stored in the recording and kept in the world (bounded by the world's `max_bytes`); only when the persona has `sftp`/`scp`. Operations and downloads are `rshoney.command` (interface `sftp`/`scp`, at most `capture.max_file_operations`), uploads `rshoney.file`, honeytoken paths `rshoney.honeytoken` |
+| `ssh` | `forward_policy` | descriptor `forwarding` (`ssh::descriptor::ForwardingSpec`): `direct_tcpip` rules (hosts, ports) to `persona` (default), `refuse`, `discard`, `close` or `twin { service, fallback }`; `tcpip_forward` `persona` or `refuse`. A twin channel goes to `lease.endpoint(service)` only (`rshoney.twin` `attached` with `ssh_direct_tcpip`), never to the requested host. Certificates and `sk-*` keys reach the credential event (`certificate`, `security_key`) |
+| `telnet` | `tls_upgrader` | descriptor `tls` (a `shared::tls::TlsRef`), used when the persona has `negotiation.start_tls` |
+| every TLS service | session cache, renegotiation | one `rsh_tls::SessionCache` per listener (`TlsRef.session_cache`, default 1024; FTP control and data connections share it); `TlsObserver::renegotiation` events are `rshoney.tls` with `extra.renegotiation` (at most 16 per handshake) |
+| `ftp` | `FtpFileSystem::set_mode` | `SITE CHMOD` kept in the actor's rsh-vfs overlay (owner check by rsh-vfs) |
+| `smb` | `SmbFilesystem::set_basic` | times and attributes kept in the actor's overlay |
+| `postgres` | cancel hooks, `token_exchange` | one `CancelRegistry` per surface (`cancel_keys`, default 4096); a cancel acts only when the persona defines `query_canceled`; the cancel connection's `rshoney.db` `CancelRequest` carries `routed`. `ntlm_persona` runs the tokens of `gss`/`sspi` rules |
+| `tds` | `on_bulk_load`, `relay` | bulk-load data stored as JSON and reported as `rshoney.file` (`bulk_load: true`); no twin path, so `relay()` stays none |
+| SMB, RDP, LDAP, SMTP, IMAP, POP3, TDS, PostgreSQL | NTLM channel bindings | `shared::tls::TlsChannelBindings`: `tls-server-end-point` (RFC 5929) of the certificate the connection was served, passed with `NtlmFactory::with_channel_bindings`; plain TCP (SMB) has none (not checked). RDP assumes its TLS for CredSSP |
+| `rdp` | `on_extension_event` | standard security, RDSTLS and activation events as `rshoney.rdp` (`phase`, `stage`); a MAC mismatch is `rshoney.anomaly` `mac_mismatch` |
+| `kerberos` | `DecoyState::with_store` | `kerberos::tickets::NodeTicketStore`: issued tickets written through to the node's state store (ticket keys expire with the ticket; an index of the 1024 most recent), reloaded at a surface's first session; `node.max_ticket_records` in memory. Ticket-granting keys still derive from the kept seed. Password-change and PKINIT certificate credentials are reported with `purpose` and no verdict |
+| `redis` | `shared_state`, `state_scope` | the actor's server-wide state (`CONFIG SET`, `REPLICAOF`, ACL users and log) in scope `actor:<actor>`, saved with its keyspace in `shared.state`, so it survives reconnections and is never another actor's |
+| `imap`, `pop3` | `MailStore` quota, QRESYNC, maildrop lock | the engine's `MemoryStore` (one per decoy version) implements them; IMAP `COMPRESS=DEFLATE` is withdrawn from the persona unless the descriptor sets `allow_compress: true` |
+| `snmp` | stream surface, notifications | a TCP `snmp` surface is served by `rsh_proto_snmp::stream::serve_connection` with the same agent as the UDP surface of the same port when both are built from the same inputs; scheduled traps and informs leave through the UDP timer hook, from the decoy's address and the surface port |
 
 ## Still to attach
 
@@ -356,6 +378,10 @@ no difference in the API:
 - Data listeners (above) work on tunnel addresses: `DataListener::local_addr()` is the decoy
   address with the chosen port, opened on a companion stack for that port, and the peer rule,
   time limits and bounds are the same (`core_tunnel::data_listeners_open_on_tunnel_addresses`).
+- `Accepted.client_syn` carries the client's SYN as the stack saw it (headers verbatim,
+  options in order, decoded fields); the node attaches it to the connection-open event as
+  `rshoney.connection.client_syn` (no rsh-core field yet). At most
+  `frontend.tunnel.limits.client_syns_kept` SYNs wait for their connection.
 - `ctx.reset_connection()` does nothing yet through the stack (no abort hook): the connection
   ends with an orderly close when the service returns. A persona that must answer with a
   reset cannot do so through the tunnel.
@@ -384,15 +410,33 @@ For a surface whose `protocol` is listed, on a decoy whose policy grants a twin,
 build wraps the surface's engine (`handover::wrap`); a listed protocol with no engine in the
 build gets the route `twin-relay`. Each session then:
 
-1. is checked against the decoy's egress policy (a twin kind with a default route is refused
-   for `egress.mode: deny_all`) and the recorder (a recorder that must stop closes the gate);
-2. qualifies through `TwinManager::acquire` (node rules, then the decoy's grant; at the first
-   byte only the watch list and the exposure class are known), under the decoy's
-   `max_concurrent` and the pool's limits;
+1. is checked against the decoy's egress policy (`TwinManager::egress_check`, computed when
+   the decoy is built and enforced by `TwinManager::acquire` for every service: a twin kind
+   with a default route is refused for `egress.mode: deny_all`, and for `fake_internet` when
+   the node runs no fake internet) and the recorder (a recorder that must stop closes the
+   gate);
+2. qualifies through `TwinManager::acquire` (node rules, then the decoy's grant) on what is
+   known at the first byte (`TwinManager::first_byte_facts`): the watch list, the exposure
+   class, and what earlier sessions of the same actor key showed on this decoy through any
+   service: an accepted (honey) credential or a command (`twin::ActorFactsSink` sees every
+   event on its way to the bus), the furthest HTTP exploit stage, a MySQL statement without
+   an answer after a honey login. Under the decoy's `max_concurrent`, the desired state's
+   pool size (`twin_pools[].max_size`) and the pool's limits;
 3. is relayed byte for byte from its first byte to `lease.endpoint(service)` (never to an
    address from the session), with the twin side recorded as a stream labelled `twin`;
 4. ends with the session (kill switch, removal, shutdown), the lease (gate trip), the gate
-   closing, or a relay limit (`relay`, `max_duration_ms` capped by the decoy's `max_session`).
+   closing, or a relay limit (`relay`, `max_duration_ms` capped by the decoy's `max_session`
+   and the desired pool's `max_session_seconds`, `idle_timeout_ms` by its
+   `idle_timeout_seconds`).
+
+**Egress modes on twin networks.** `fetch_proxy` is served by the node's fake internet:
+its fetch policy (`fakenet.config.fetch`, the upper bound) is narrowed at every apply to the
+decoys whose `egress.fetch_proxy` is set and to their sessions on a twin, with the smallest
+`max_bytes` and `max_fetches_per_session` and the common schemes; the fake internet tells a
+twin's session from the kind's fixed `network.twin_address`, or from the twin identifier a
+twin gateway names in its PROXY header (`TwinDirectory`); a fetch it cannot tie to a session
+is refused. `controlled_callback` is not provided: the farm opens no path out of a twin network
+(build warning `twin egress: …`, like every part of an egress policy a twin cannot have).
 
 A refused session goes to the engine untouched (`on_refusal: engine`, the default; it has
 read nothing) or is closed (`close`, and always when there is no engine). Events: `rshoney.twin`

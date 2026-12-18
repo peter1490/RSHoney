@@ -14,6 +14,7 @@ pub mod contract;
 pub mod credentials;
 pub mod exit;
 pub mod files;
+pub mod filter;
 pub mod fleet;
 pub mod output;
 pub mod problem;
@@ -38,6 +39,10 @@ use crate::output::sanitize::sanitize;
 pub const ENV_URL: &str = "RSH_API_URL";
 /// Environment variable with a PEM file of extra roots.
 pub const ENV_CA_FILE: &str = "RSH_CA_FILE";
+/// Environment variable with the proxy URL.
+pub const ENV_PROXY: &str = "RSH_PROXY";
+/// Environment variable with the hosts reached without the proxy.
+pub const ENV_NO_PROXY: &str = "RSH_NO_PROXY";
 /// Largest file or stdin input read (`--body`, definitions, entries).
 pub const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -124,6 +129,22 @@ impl<'a> Ctx<'a> {
         client::check_base_url(&url).map_err(CliError::Usage)?;
         let env = self.env;
         let var = |k: &str| env.var(k);
+        let proxy = match self
+            .global
+            .proxy
+            .clone()
+            .or_else(|| self.env.var(ENV_PROXY))
+            .filter(|p| !p.trim().is_empty())
+        {
+            Some(p) => Some(client::ProxyConfig {
+                url: client::check_proxy_url(&p).map_err(CliError::Usage)?,
+                no_proxy: client::parse_no_proxy(&self.env.var(ENV_NO_PROXY).unwrap_or_default())
+                    .map_err(CliError::Usage)?,
+                credentials: credentials::load_proxy_credentials(&var)
+                    .map_err(|e| CliError::Usage(e.to_string()))?,
+            }),
+            None => None,
+        };
         let key = credentials::load(&var, self.global.api_key_file.as_deref())
             .map_err(|e| CliError::Usage(e.to_string()))?;
         let cfg = ClientConfig {
@@ -139,6 +160,7 @@ impl<'a> Ctx<'a> {
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
             }),
+            proxy,
             ..ClientConfig::default()
         };
         let c = Arc::new(Client::new(cfg, key)?);

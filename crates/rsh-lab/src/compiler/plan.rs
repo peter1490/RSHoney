@@ -21,11 +21,28 @@ use crate::compiler::generate::{
     CANONICAL_HOST_FACT, FactNeed, GenInput, Generated, Namer, Place, RunReq, generate,
 };
 use crate::compiler::ir::{MsgIr, instantiate};
-use crate::compiler::request::{ExchangeView, send_bounds, split_exchanges};
+use crate::compiler::request::{ExchangeView, Tail, split_run};
 use crate::corpus::TransportKind;
 
 /// Prefix of the reason a probe is skipped (not measured) rather than failed.
 pub const NOT_COMPILED: &str = "not compiled: ";
+
+/// Prefix of the reason a probe needs no route: the connection policy alone reproduces it (no
+/// request, no answer, the close the reference made or did not make by then).
+pub const POLICY_ONLY: &str = "reproduced by the connection policy: ";
+
+/// `validation` of the class route that answers requests the engine delivers as unparseable
+/// because a head size limit was broken.
+pub const LIMIT_VALIDATION: &str =
+    "captured exactly: requests beyond a head size limit, answered alike in every run";
+
+/// Head size limit anomalies (kebab case, as in request views).
+pub const LIMIT_ANOMALIES: [&str; 4] = [
+    "request-line-too-long",
+    "header-line-too-long",
+    "too-many-headers",
+    "head-too-large",
+];
 
 /// Name of the flow that carries connection state.
 pub const SESSION_FLOW: &str = "session";
@@ -67,6 +84,11 @@ pub struct ParamPlan {
 pub const EMPTY_TOKEN_VALIDATION: &str =
     "captured exactly: request line with an empty method or target";
 
+/// `validation` of the class rule that keys a non-origin-form request-target holding
+/// placeholders.
+pub const TARGET_PATTERN_VALIDATION: &str =
+    "captured exactly: request-target pattern of the placeholders' alphabets";
+
 /// How a route is keyed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyPlan {
@@ -91,14 +113,36 @@ pub enum KeyPlan {
         query: Option<String>,
         params: Vec<ParamPlan>,
     },
+    /// The engine delivers the request as unparseable because it broke a head size limit: a
+    /// class route on the limit anomaly (and the method, when no placeholder is in it).
+    Limit {
+        method: Option<Vec<u8>>,
+        anomaly: String,
+    },
+    /// A request-target that is not origin-form (`rtsp://addr/`, `sip:user@addr`) held
+    /// placeholders: a class route on the method and a pattern of the whole target (no route
+    /// path pattern can start there).
+    TargetPattern {
+        method: Vec<u8>,
+        regex: String,
+    },
 }
 
 impl KeyPlan {
     /// Grouping key: routes with the same id compete for the same requests.
     pub fn id(&self) -> String {
         match self {
+            KeyPlan::Limit { method, anomaly } => format!(
+                "limit {} {anomaly}",
+                method
+                    .as_deref()
+                    .map_or_else(|| "*".to_owned(), hex::encode)
+            ),
             KeyPlan::Exact { method, target } => {
                 format!("exact {} {}", hex::encode(method), hex::encode(target))
+            }
+            KeyPlan::TargetPattern { method, regex } => {
+                format!("target {} {regex}", hex::encode(method))
             }
             KeyPlan::Rendered { method, parts, .. } => format!(
                 "rendered {} {}",
@@ -128,8 +172,8 @@ impl KeyPlan {
     /// `exact` or `parametric`.
     pub fn tier(&self) -> &'static str {
         match self {
-            KeyPlan::Exact { .. } | KeyPlan::Rendered { .. } => "exact",
-            KeyPlan::Param { .. } => "parametric",
+            KeyPlan::Exact { .. } | KeyPlan::Rendered { .. } | KeyPlan::Limit { .. } => "exact",
+            KeyPlan::Param { .. } | KeyPlan::TargetPattern { .. } => "parametric",
         }
     }
 
@@ -148,6 +192,41 @@ impl KeyPlan {
     /// Match key and the conditions the parameters impose.
     pub fn matcher(&self) -> (MatchSpec, Vec<ConditionSpec>) {
         match self {
+            KeyPlan::Limit { method, anomaly } => {
+                let mut conds = vec![
+                    ConditionSpec::Anomaly("unparseable".into()),
+                    ConditionSpec::Anomaly(anomaly.clone()),
+                ];
+                if let Some(m) = method {
+                    conds.push(ConditionSpec::Method(BytesMatchSpec {
+                        equals: Some(ByteLit(m.clone())),
+                        ..BytesMatchSpec::default()
+                    }));
+                }
+                (
+                    MatchSpec::Class(ClassMatchSpec {
+                        validated: true,
+                        validation: Some(LIMIT_VALIDATION.into()),
+                    }),
+                    conds,
+                )
+            }
+            KeyPlan::TargetPattern { method, regex } => (
+                MatchSpec::Class(ClassMatchSpec {
+                    validated: true,
+                    validation: Some(TARGET_PATTERN_VALIDATION.into()),
+                }),
+                vec![
+                    ConditionSpec::Method(BytesMatchSpec {
+                        equals: Some(ByteLit(method.clone())),
+                        ..BytesMatchSpec::default()
+                    }),
+                    ConditionSpec::Target(BytesMatchSpec {
+                        regex: Some(regex.clone()),
+                        ..BytesMatchSpec::default()
+                    }),
+                ],
+            ),
             // A request line with an empty method or target (malformed input) has no exact
             // key: a validated class rule requires that exact method and target instead.
             KeyPlan::Exact { method, target } if method.is_empty() || target.is_empty() => {
@@ -243,6 +322,31 @@ pub struct ProbeIr<'a> {
     /// Exchanges the reference answered on the head, before the body arrived, with what
     /// became of the body.
     pub early: Vec<Option<BodyFate>>,
+    /// Interim (1xx) responses the reference sent before each exchange's final response,
+    /// byte for byte (empty: none). Only `100 Continue` to `Expect: 100-continue` compiles.
+    pub interim: Vec<Vec<Vec<u8>>>,
+}
+
+/// Status code of a message's status line (`HTTP/x.y NNN …`), from the exemplar's bytes.
+fn status_code(rx: &[u8], m: &MsgIr) -> Option<u16> {
+    let seg = m.status.as_ref()?;
+    let start = seg.parts.first()?.range.start;
+    let end = seg.parts.last()?.range.end;
+    let line = rx.get(start..end)?;
+    let mut it = line.split(|&b| b == b' ').filter(|t| !t.is_empty());
+    let _version = it.next()?;
+    let code = it.next()?;
+    if code.len() != 3 || !code.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(code).ok()?.parse().ok()
+}
+
+/// Whether a request carries `Expect: 100-continue` (name and value ASCII case-insensitive).
+pub fn expects_continue(v: &rsh_profile::HttpRequestView) -> bool {
+    v.headers.iter().any(|(n, val)| {
+        n.eq_ignore_ascii_case(b"expect") && val.trim_ascii().eq_ignore_ascii_case(b"100-continue")
+    })
 }
 
 impl ProbeIr<'_> {
@@ -265,6 +369,13 @@ fn regex_bytes(b: &[u8]) -> String {
 }
 
 fn placeholder_regex(expr: &str) -> Option<String> {
+    // Connection values (lab/corpus/FORMAT.md): the textual IP address (IPv4 or IPv6) and the
+    // port the lab fills in; a route holds for any address or port, as the decoy's own.
+    match expr {
+        "target.addr" | "client.addr" => return Some("[0-9A-Fa-f:.]{2,45}".to_owned()),
+        "target.port" | "client.port" => return Some("[0-9]{1,5}".to_owned()),
+        _ => {}
+    }
     let spec = expr.strip_prefix("rand.")?;
     let spec = spec.split('#').next().unwrap_or(spec);
     let (kind, len) = spec.split_once(':')?;
@@ -326,7 +437,10 @@ fn target_expansions<'r>(
     let mut out = Vec::new();
     for x in &run.run.expansions {
         let r = exp_range(x);
-        if r.is_empty() {
+        // A value extracted from an earlier response of the connection (format 2
+        // `{{var.<name>}}`) is what the reference itself sent: the replica sends the same,
+        // so it keys like literal bytes (runs that differ in it fail the exact key).
+        if r.is_empty() || x.expr.starts_with("var.") {
             continue;
         }
         if overlaps(&r, &e.method_span) {
@@ -419,6 +533,99 @@ fn rendered_key(
     }))
 }
 
+/// The key of a request the engine delivers as unparseable because of a head size limit: the
+/// limit anomaly, which every run must show, and the method when no placeholder is in it.
+fn limit_key(
+    runs: &[&RunView],
+    exchanges: &[Vec<ExchangeView>],
+    k: usize,
+) -> Result<KeyPlan, String> {
+    let anomaly_of = |e: &ExchangeView| {
+        LIMIT_ANOMALIES
+            .iter()
+            .find(|a| e.view.anomalies.iter().any(|x| x == *a))
+            .map(|a| (*a).to_owned())
+    };
+    let mut anomaly: Option<String> = None;
+    let mut method: Option<Vec<u8>> = None;
+    let mut plain = true;
+    for (r, ex) in runs.iter().zip(exchanges) {
+        let Some(e) = ex.get(k) else {
+            return Err(format!("run {} has fewer requests", r.run.run));
+        };
+        if !e.is_limit() {
+            return Err(format!(
+                "request {k} breaks a head size limit in some runs only (run {})",
+                r.run.run
+            ));
+        }
+        let a = anomaly_of(e)
+            .ok_or_else(|| format!("request {k}: limit without a known limit anomaly"))?;
+        if anomaly.as_ref().is_some_and(|x| *x != a) {
+            return Err(format!(
+                "request {k} breaks different limits in different runs"
+            ));
+        }
+        anomaly = Some(a);
+        let tainted = r.run.expansions.iter().any(|x| {
+            let xr = exp_range(x);
+            !xr.is_empty() && overlaps(&xr, &e.method_span)
+        });
+        plain &= !tainted;
+        match &method {
+            Some(m) if m.as_slice() != e.view.method.as_ref() => plain = false,
+            _ => method = Some(e.view.method.to_vec()),
+        }
+    }
+    Ok(KeyPlan::Limit {
+        method: method.filter(|m| plain && !m.is_empty()),
+        anomaly: anomaly.ok_or_else(|| format!("request {k}: no run"))?,
+    })
+}
+
+/// The key of a non-origin-form target holding placeholders: the whole target as a pattern
+/// (literal bytes, and each placeholder's alphabet), checked against every run.
+fn target_pattern_key(
+    runs: &[&RunView],
+    exchanges: &[Vec<ExchangeView>],
+    k: usize,
+    method: Vec<u8>,
+    target0: &[u8],
+    exps0: &[(Range<usize>, &ExpansionRecord)],
+) -> Result<KeyPlan, String> {
+    let mut regex = String::from("(?-u)^");
+    let mut pos = 0usize;
+    for (r, x) in exps0 {
+        let re = placeholder_regex(&x.expr).ok_or_else(|| {
+            format!(
+                "placeholder {} in the request-target has no route pattern",
+                x.expr
+            )
+        })?;
+        regex.push_str(&regex_bytes(target0.get(pos..r.start).unwrap_or(&[])));
+        regex.push_str(&format!("(?:{re})"));
+        pos = r.end;
+    }
+    regex.push_str(&regex_bytes(target0.get(pos..).unwrap_or(&[])));
+    regex.push('$');
+    let re = regex::bytes::Regex::new(&regex).map_err(|e| format!("target pattern: {e}"))?;
+    for (r, ex) in runs.iter().zip(exchanges) {
+        let Some(e) = ex.get(k) else {
+            return Err(format!("run {} has fewer requests", r.run.run));
+        };
+        if e.view.method.as_ref() != method.as_slice() {
+            return Err(format!("request {k} method differs in run {}", r.run.run));
+        }
+        if !re.is_match(&e.view.target) {
+            return Err(format!(
+                "request {k}: the target of run {} does not match the placeholders' pattern",
+                r.run.run
+            ));
+        }
+    }
+    Ok(KeyPlan::TargetPattern { method, regex })
+}
+
 fn build_key(
     runs: &[&RunView],
     exchanges: &[Vec<ExchangeView>],
@@ -427,6 +634,9 @@ fn build_key(
     let (Some(r0), Some(e0)) = (runs.first(), exchanges.first().and_then(|v| v.get(k))) else {
         return Err("no exemplar request".into());
     };
+    if e0.is_limit() {
+        return limit_key(runs, exchanges, k);
+    }
     let exps0 = target_expansions(r0, e0)?;
     let method = e0.view.method.to_vec();
     let target0 = e0.view.target.to_vec();
@@ -450,6 +660,9 @@ fn build_key(
             target: target0,
         });
     }
+    if !target0.starts_with(b"/") {
+        return target_pattern_key(runs, exchanges, k, method, &target0, &exps0);
+    }
     let (path_r, query_r) = split_offsets(&target0);
     // Literal pieces between expansions.
     let mut lits: Vec<Range<usize>> = Vec::new();
@@ -461,7 +674,7 @@ fn build_key(
     lits.push(pos..target0.len());
     let mut path = String::new();
     let mut query = String::new();
-    let mut params = Vec::new();
+    let mut params: Vec<ParamPlan> = Vec::new();
     let mut seg_has_param = false;
     let push_lit = |path: &mut String,
                     query: &mut String,
@@ -488,17 +701,40 @@ fn build_key(
         }
         Ok(())
     };
+    // Per path parameter: the first and last expansion it covers (placeholders of one path
+    // segment, with the literal bytes between them, form one parameter).
+    let mut members: Vec<(usize, usize)> = Vec::new();
     for (i, (r, x)) in exps0.iter().enumerate() {
-        if let Some(l) = lits.get(i) {
-            push_lit(&mut path, &mut query, &mut seg_has_param, l)?;
-        }
         let re = placeholder_regex(&x.expr).ok_or_else(|| {
             format!(
                 "placeholder {} in the request-target has no route pattern",
                 x.expr
             )
         })?;
-        if inside(r, &path_r) {
+        let lit = lits.get(i).cloned().unwrap_or(0..0);
+        let lit_bytes = target0.get(lit.clone()).unwrap_or(&[]);
+        let in_path = inside(r, &path_r);
+        if in_path
+            && seg_has_param
+            && inside(&lit, &path_r)
+            && !lit_bytes.contains(&b'/')
+            && lit_bytes
+                .iter()
+                .all(|&c| c.is_ascii() && !c.is_ascii_control() && c != b'{' && c != b'}')
+        {
+            // Same path segment as the previous placeholder: one parameter covers both.
+            if let (Some(p), Some(m)) = (params.last_mut(), members.last_mut()) {
+                let mut re_all = p.regex.strip_suffix('$').unwrap_or(&p.regex).to_owned();
+                re_all.push_str(&regex_bytes(lit_bytes));
+                re_all.push_str(&re);
+                re_all.push('$');
+                p.regex = re_all;
+                m.1 = i;
+            }
+            continue;
+        }
+        push_lit(&mut path, &mut query, &mut seg_has_param, &lit)?;
+        if in_path {
             if seg_has_param {
                 return Err("two placeholders in one path segment".into());
             }
@@ -510,6 +746,7 @@ fn build_key(
                 regex: format!("^{re}$"),
                 values: Vec::new(),
             });
+            members.push((i, i));
         } else if query_r.as_ref().is_some_and(|q| inside(r, q)) {
             query.push_str(&format!("(?:{re})"));
         } else {
@@ -524,6 +761,12 @@ fn build_key(
     }
     if path.is_empty() {
         return Err("empty path in a parametric target".into());
+    }
+    if !path.starts_with('/') {
+        return Err(format!(
+            "placeholder in a request-target that is not origin-form ({}): a route path pattern starts with `/`",
+            String::from_utf8_lossy(target0.get(..target0.len().min(40)).unwrap_or(&[]))
+        ));
     }
     // Values per run, and consistency of the literal parts.
     for (r, ex) in runs.iter().zip(exchanges) {
@@ -541,21 +784,26 @@ fn build_key(
             ));
         }
         let mut rebuilt = Vec::new();
-        let mut path_i = 0usize;
         for (i, (xr, _)) in xs.iter().enumerate() {
             rebuilt.extend_from_slice(
                 lits.get(i)
                     .and_then(|l| target0.get(l.clone()))
                     .unwrap_or(&[]),
             );
-            let v = e.view.target.get(xr.clone()).unwrap_or(&[]).to_vec();
-            rebuilt.extend_from_slice(&v);
-            if exps0.get(i).is_some_and(|(r0x, _)| inside(r0x, &path_r)) {
-                if let Some(p) = params.get_mut(path_i) {
-                    p.values.push(v);
-                }
-                path_i += 1;
-            }
+            rebuilt.extend_from_slice(e.view.target.get(xr.clone()).unwrap_or(&[]));
+        }
+        // A parameter's value: from its first placeholder to the end of its last.
+        for (p, &(first, last)) in params.iter_mut().zip(&members) {
+            let (Some((a, _)), Some((b, _))) = (xs.get(first), xs.get(last)) else {
+                continue;
+            };
+            p.values.push(
+                e.view
+                    .target
+                    .get(a.start..b.end.max(a.start))
+                    .unwrap_or(&[])
+                    .to_vec(),
+            );
         }
         rebuilt.extend_from_slice(
             lits.last()
@@ -581,7 +829,10 @@ fn build_key(
 /// Microseconds from the last received chunk to the server's FIN, when the server closed the
 /// connection after the client's last write.
 pub(crate) fn idle_gap_us(run: &ProbeRun) -> Option<u64> {
-    if run.outcome.kind != OutcomeKind::Fin || run.outcome.by != Party::Server {
+    if run.outcome.kind != OutcomeKind::Fin
+        || run.outcome.by != Party::Server
+        || client_ended_first(run).is_some()
+    {
         return None;
     }
     let last_rx = run
@@ -600,12 +851,50 @@ pub(crate) fn idle_gap_us(run: &ProbeRun) -> Option<u64> {
     (last_tx <= last_rx).then(|| run.outcome.t_us.saturating_sub(last_rx))
 }
 
+/// The client ended its sending side (a `shutdown` or `close` step) before the connection's
+/// outcome: a server close after it may answer the client's end of stream.
+pub(crate) fn client_ended_first(run: &ProbeRun) -> Option<u64> {
+    run.steps
+        .iter()
+        .filter(|s| (s.kind == "shutdown" || s.kind == "close") && s.t_start_us <= run.outcome.t_us)
+        .map(|s| s.t_start_us)
+        .min()
+}
+
+/// The response head announces that the server closes after it: `Connection: close`, or an
+/// HTTP/1.0 status line without `Connection: keep-alive` (RFC 9112 §9.3).
+fn announces_close(rx: &[u8], m: &MsgIr) -> bool {
+    let msg = rx.get(m.range.clone()).unwrap_or(&[]);
+    let head_end = crate::util::find(msg, b"\r\n\r\n").unwrap_or(msg.len());
+    let head = msg.get(..head_end).unwrap_or(&[]);
+    let mut lines = head.split(|&b| b == b'\n');
+    let http10 = lines.next().is_some_and(|l| l.starts_with(b"HTTP/1.0"));
+    let mut close = false;
+    let mut keep = false;
+    for l in lines {
+        let Some(c) = l.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let (name, value) = (l.get(..c).unwrap_or(&[]), l.get(c + 1..).unwrap_or(&[]));
+        if !name.trim_ascii().eq_ignore_ascii_case(b"connection") {
+            continue;
+        }
+        for t in value.split(|&b| b == b',') {
+            let t = t.trim_ascii();
+            close |= t.eq_ignore_ascii_case(b"close");
+            keep |= t.eq_ignore_ascii_case(b"keep-alive");
+        }
+    }
+    close || (http10 && !keep)
+}
+
 /// Every byte the client sent forms complete requests, bodies included (a declared
 /// `Content-Length` is fully sent).
 pub(crate) fn requests_complete(r: &RunView, ex: &[ExchangeView]) -> bool {
     ex.last().is_some_and(|e| e.tx.end == r.tx.len())
         && ex.iter().all(|e| {
             e.parsed
+                && e.body_complete
                 && e.view
                     .headers
                     .iter()
@@ -620,12 +909,14 @@ pub(crate) fn requests_complete(r: &RunView, ex: &[ExchangeView]) -> bool {
 }
 
 /// `idle_close_us`: a server close later than this after the last response is an idle timeout.
+/// `policy`: the connection policy the requests are delimited with (the derived one).
 pub fn prepare<'a>(
     src: usize,
     an: &'a Analysis,
     caps: &'a Captures,
     model: &'a ProbeModel,
     idle_close_us: u64,
+    policy: &ConnPolicy,
 ) -> Result<ProbeIr<'a>, Vec<ProbeError>> {
     let set = an.corpus.set.clone();
     let err = |field: Option<String>, message: String| ProbeError {
@@ -695,11 +986,14 @@ pub fn prepare<'a>(
     let Some(meta) = caps.meta.get(r0.capture) else {
         return Err(vec![err(None, "exemplar capture missing".into())]);
     };
-    let policy = ConnPolicy::default();
-    let exchanges: Vec<Vec<ExchangeView>> = runs
+    let splits: Vec<(Vec<ExchangeView>, Option<Tail>)> = runs
         .iter()
-        .map(|r| split_exchanges(&r.tx, &send_bounds(&r.run), &policy).0)
+        // An incomplete head the client half-closed after: with `eof.incomplete_head: delegate`
+        // the engine hands it to the handler as an exchange of its own.
+        .map(|r| split_run(&r.tx, &r.run, policy))
         .collect();
+    let tails: Vec<Option<Tail>> = splits.iter().map(|s| s.1.clone()).collect();
+    let exchanges: Vec<Vec<ExchangeView>> = splits.into_iter().map(|s| s.0).collect();
     let n_ex = exchanges.first().map_or(0, Vec::len);
     if exchanges.iter().any(|e| e.len() != n_ex) {
         errs.push(err(
@@ -714,11 +1008,61 @@ pub fn prepare<'a>(
             Err(e) => errs.push(err(None, e)),
         }
     }
+    // Interim responses: a 1xx message other than 101 (which ends the exchange: upgrade)
+    // belongs to the exchange of the next final message. Only constant `100 Continue` bytes
+    // answering `Expect: 100-continue` have a runtime form (the engine's interim policy).
+    let mut interim: Vec<Vec<Vec<u8>>> = vec![Vec::new(); n_ex];
+    {
+        let mut finals = Vec::with_capacity(msgs.len());
+        let mut k = 0usize;
+        for m in std::mem::take(&mut msgs) {
+            let code = status_code(&r0.rx, &m);
+            if !matches!(code, Some(c) if (100..200).contains(&c) && c != 101) {
+                finals.push(m);
+                k += 1;
+                continue;
+            }
+            let c = code.unwrap_or(0);
+            let constant = m.parts().iter().all(|p| p.field.is_none());
+            let expect = exchanges
+                .iter()
+                .all(|ex| ex.get(k).is_some_and(|e| expects_continue(&e.view)));
+            let bytes = r0.rx.get(m.range.clone()).unwrap_or(&[]).to_vec();
+            if c != 100 {
+                errs.push(err(
+                    None,
+                    format!(
+                        "request {k}: interim {c} response (only 100 Continue has a runtime form: connection_policy.interim)"
+                    ),
+                ));
+            } else if !expect {
+                errs.push(err(
+                    None,
+                    format!(
+                        "request {k}: 100 Continue to a request without Expect: 100-continue (no runtime form)"
+                    ),
+                ));
+            } else if !constant {
+                errs.push(err(
+                    None,
+                    format!("request {k}: the 100 Continue response varies between runs (no runtime form)"),
+                ));
+            } else if let Some(slot) = interim.get_mut(k) {
+                slot.push(bytes);
+            } else {
+                errs.push(err(
+                    None,
+                    format!("interim response after the last request ({k}) (no runtime form)"),
+                ));
+            }
+        }
+        msgs = finals;
+    }
     if msgs.len() > n_ex {
         errs.push(err(
             None,
             format!(
-                "{} response messages for {n_ex} requests (interim 1xx responses or unsolicited data have no runtime form)",
+                "{} response messages for {n_ex} requests (unsolicited data has no runtime form)",
                 msgs.len()
             ),
         ));
@@ -756,6 +1100,23 @@ pub fn prepare<'a>(
                     *slot = e;
                 }
             }
+        }
+    }
+    // A request whose body never completes, in every run, and no answer: the engine waits for
+    // the body and never hands the request over; the body timeout or the client ends it.
+    if msgs.is_empty()
+        && n_ex == 1
+        && tails.iter().all(Option::is_none)
+        && exchanges
+            .iter()
+            .all(|ex| ex.first().is_some_and(|e| e.parsed && !e.body_complete))
+    {
+        match body_wait(&runs, &exchanges, policy) {
+            Ok(why) => return Err(vec![err(None, format!("{POLICY_ONLY}{why}"))]),
+            Err(why) => errs.push(err(
+                None,
+                format!("the request body never completes, and {why}"),
+            )),
         }
     }
     let mut keys = Vec::new();
@@ -799,10 +1160,40 @@ pub fn prepare<'a>(
     } else {
         n_ex
     };
+    // Every run's client half-closed (or closed) after sending complete requests and before
+    // the server's FIN: the engine closes at that end of stream once it has answered, so the
+    // route keeps the connection unless its answer announces the close itself.
+    let eof_close = server_closed
+        && model.outcome.kind == OutcomeKind::Fin
+        && runs
+            .iter()
+            .zip(&exchanges)
+            .all(|(r, ex)| requests_complete(r, ex) && client_ended_first(&r.run).is_some())
+        && !reachable
+            .checked_sub(1)
+            .and_then(|k| msgs.get(k))
+            .is_some_and(|m| announces_close(&r0.rx, m));
+    // The reference closed long after its answer while client bytes were unread, in every
+    // run, and the connection policy lingers only briefly (FIN first): the route holds the
+    // connection until the observed close.
+    let hang_ms = (policy.linger.shutdown_first
+        && server_closed
+        && model.outcome.kind == OutcomeKind::Fin
+        && !idle_close
+        && !eof_close
+        && runs.iter().zip(&exchanges).zip(&tails).all(|((r, ex), t)| {
+            (t.is_some() || !requests_complete(r, ex))
+                && idle_gap_us(&r.run).is_some_and(|g| g > idle_close_us)
+        }))
+    .then(|| runs.iter().filter_map(|r| idle_gap_us(&r.run)).min())
+    .flatten()
+    .map(|us| us / 1000);
     let mut fates = vec![ConnectionSpec::KeepAlive; n_ex];
-    if server_closed && !idle_close && reachable > 0 {
+    if server_closed && !idle_close && !eof_close && reachable > 0 {
         let fate = if model.outcome.kind == OutcomeKind::Rst {
             ConnectionSpec::Reset
+        } else if let Some(max_ms) = hang_ms {
+            ConnectionSpec::Hang(rsh_profile::spec::HangSpec { max_ms })
         } else {
             ConnectionSpec::Close
         };
@@ -811,6 +1202,17 @@ pub fn prepare<'a>(
         }
     }
     if n_ex == 0 {
+        if msgs.is_empty() {
+            match policy_only(&runs, &tails, policy) {
+                Ok(why) => return Err(vec![err(None, format!("{POLICY_ONLY}{why}"))]),
+                Err(why) => {
+                    return Err(vec![err(
+                        None,
+                        format!("the probe sends no complete request, and {why}"),
+                    )]);
+                }
+            }
+        }
         return Err(vec![err(
             None,
             "the probe sends no complete request".into(),
@@ -821,6 +1223,15 @@ pub fn prepare<'a>(
     let mut fates_of_body: Vec<Option<BodyFate>> = vec![None; n_ex];
     for (k, slot) in fates_of_body.iter_mut().enumerate() {
         if !early.get(k).copied().unwrap_or(false) {
+            continue;
+        }
+        // A body that never completes cannot be drained: the answer leaves it unread, and
+        // the connection policy's lingering close reads what follows.
+        if exchanges
+            .iter()
+            .any(|ex| ex.get(k).is_some_and(|e| !e.body_complete))
+        {
+            *slot = Some(BodyFate::Ignore);
             continue;
         }
         if !matches!(
@@ -867,7 +1278,199 @@ pub fn prepare<'a>(
         idle_gap_us: idle_gap,
         reachable,
         early: fates_of_body,
+        interim,
     })
+}
+
+/// Whether `policy` alone reproduces a probe that sends no complete request and gets no
+/// answer: in every run the reference closed when the policy's timeout for that state fires
+/// (no earlier, and before the next whole second after it), or the client ended the connection
+/// before that timeout. `Ok`: why; `Err`: what does not fit.
+fn policy_only(
+    runs: &[&RunView],
+    tails: &[Option<Tail>],
+    policy: &ConnPolicy,
+) -> Result<String, String> {
+    let mut why: Vec<String> = Vec::new();
+    for (r, tail) in runs.iter().zip(tails) {
+        let run = &r.run;
+        if !r.rx.is_empty() {
+            return Err(format!("run {} received bytes", run.run));
+        }
+        let connect = run.timing.connect_us.unwrap_or(0);
+        let first_tx = run
+            .events
+            .iter()
+            .filter(|e| e.dir == Dir::Tx)
+            .map(|e| e.t_us)
+            .min();
+        // The client half-closed and the server closed soon after, without an answer: the
+        // engine closes at that end of stream (before a request, or an incomplete head with
+        // `eof.incomplete_head: close`).
+        let shutdown = run
+            .steps
+            .iter()
+            .find(|s| s.kind == "shutdown")
+            .map(|s| s.t_start_us);
+        if let Some(sd) = shutdown
+            && run.outcome.by == Party::Server
+            && run.outcome.kind == OutcomeKind::Fin
+            && run.outcome.t_us >= sd
+            && run.outcome.t_us - sd <= 1_000_000
+        {
+            match (first_tx, tail) {
+                (None, _) => {
+                    why.push("client half close before a request: the engine closes".into());
+                    continue;
+                }
+                (Some(_), Some(t))
+                    if t.incomplete && policy.eof.incomplete_head == rsh_http::OnEof::Close =>
+                {
+                    why.push(
+                        "client half close of an incomplete head: the engine closes (eof.incomplete_head close)"
+                            .into(),
+                    );
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let (rule, start, state) = match (first_tx, tail) {
+            (None, _) => (
+                policy.timeouts.initial_idle.as_ref(),
+                connect,
+                "initial idle",
+            ),
+            (Some(t), Some(tail)) if tail.incomplete => {
+                let start = match policy.timeouts.header_start {
+                    rsh_http::HeaderTimerStart::FirstByte => t,
+                    _ => connect,
+                };
+                (policy.timeouts.header.as_ref(), start, "header")
+            }
+            _ => {
+                return Err(format!(
+                    "run {}: bytes that are not a request head",
+                    run.run
+                ));
+            }
+        };
+        let closes = rule.filter(|x| matches!(x.on_fire, rsh_http::OnTimeout::Close));
+        let elapsed_ms = run.outcome.t_us.saturating_sub(start) / 1000;
+        let by_server = run.outcome.by == Party::Server;
+        match (by_server, run.outcome.kind, closes) {
+            (true, OutcomeKind::Fin, Some(x)) => {
+                if elapsed_ms < x.after_ms || elapsed_ms > x.after_ms.saturating_add(1000) {
+                    return Err(format!(
+                        "run {}: closed after {elapsed_ms} ms, the {state} timeout is {} ms",
+                        run.run, x.after_ms
+                    ));
+                }
+                why.push(format!("{state} timeout {} ms", x.after_ms));
+            }
+            (true, kind, _) => {
+                return Err(format!(
+                    "run {}: the reference ended the connection ({kind:?}) with no {state} timeout that closes then",
+                    run.run
+                ));
+            }
+            (false, _, Some(x)) if elapsed_ms >= x.after_ms => {
+                return Err(format!(
+                    "run {}: the client ended the connection after {elapsed_ms} ms, past the {state} timeout ({} ms)",
+                    run.run, x.after_ms
+                ));
+            }
+            (false, kind, _) => why.push(format!(
+                "client {} before the {state} timeout",
+                match kind {
+                    OutcomeKind::Rst => "reset",
+                    OutcomeKind::Fin => "close",
+                    _ => "end",
+                }
+            )),
+        }
+    }
+    why.sort();
+    why.dedup();
+    if why.is_empty() {
+        return Err("no reference run".into());
+    }
+    Ok(format!("no request, no answer; {}", why.join("; ")))
+}
+
+/// Whether the connection policy alone reproduces a request whose body never completes and
+/// gets no answer: in every run the reference closed when the body timeout fires (from the
+/// end of the head, before the next whole second after it), or the client ended the
+/// connection before that timeout. `Ok`: why; `Err`: what does not fit.
+fn body_wait(
+    runs: &[&RunView],
+    exchanges: &[Vec<ExchangeView>],
+    policy: &ConnPolicy,
+) -> Result<String, String> {
+    let rule = policy.timeouts.body.as_ref();
+    let mut why: Vec<String> = Vec::new();
+    for (r, ex) in runs.iter().zip(exchanges) {
+        let run = &r.run;
+        if !r.rx.is_empty() {
+            return Err(format!("run {} received bytes", run.run));
+        }
+        let Some(e) = ex.first() else {
+            return Err(format!("run {} has no request", run.run));
+        };
+        let req = r.tx.get(e.tx.clone()).unwrap_or(&[]);
+        let head_len = crate::util::find(req, b"\r\n\r\n")
+            .map(|p| p + 4)
+            .or_else(|| crate::util::find(req, b"\n\n").map(|p| p + 2))
+            .ok_or_else(|| format!("run {}: no end of head", run.run))?;
+        let head_end = e.tx.start.saturating_add(head_len).saturating_sub(1);
+        let head_sent = run
+            .steps
+            .iter()
+            .find_map(|s| {
+                let [a, b] = s.tx?;
+                let (a, b) = (
+                    usize::try_from(a).unwrap_or(usize::MAX),
+                    usize::try_from(b).unwrap_or(usize::MAX),
+                );
+                (a <= head_end && head_end < b).then_some(s.t_end_us)
+            })
+            .ok_or_else(|| format!("run {}: the end of the head was not sent", run.run))?;
+        let elapsed_ms = run.outcome.t_us.saturating_sub(head_sent) / 1000;
+        let closes = rule.filter(|x| matches!(x.on_fire, rsh_http::OnTimeout::Close));
+        match (run.outcome.by == Party::Server, run.outcome.kind, closes) {
+            (true, OutcomeKind::Fin, Some(x)) => {
+                if elapsed_ms < x.after_ms || elapsed_ms > x.after_ms.saturating_add(1000) {
+                    return Err(format!(
+                        "run {}: closed {elapsed_ms} ms after the head, the body timeout is {} ms",
+                        run.run, x.after_ms
+                    ));
+                }
+                why.push(format!("body timeout {} ms", x.after_ms));
+            }
+            (true, kind, _) => {
+                return Err(format!(
+                    "run {}: the reference ended the connection ({kind:?}) with no body timeout that closes then",
+                    run.run
+                ));
+            }
+            (false, _, Some(x)) if elapsed_ms >= x.after_ms => {
+                return Err(format!(
+                    "run {}: the client ended the connection {elapsed_ms} ms after the head, past the body timeout ({} ms)",
+                    run.run, x.after_ms
+                ));
+            }
+            (false, _, _) => why.push("the client gave up before the body timeout".into()),
+        }
+    }
+    why.sort();
+    why.dedup();
+    if why.is_empty() {
+        return Err("no reference run".into());
+    }
+    Ok(format!(
+        "the body never completes, no answer: the engine waits for it; {}",
+        why.join("; ")
+    ))
 }
 
 /// When the client started sending the last byte of request `e` (µs from connection start).
@@ -907,7 +1510,8 @@ fn answered_early(r: &RunView, e: &ExchangeView, answer_step: usize) -> Early {
         })
     };
     let last = e.tx.end.saturating_sub(1);
-    if step_of(last).is_none_or(|s| s < answer_step) {
+    // A body that never completed was answered on the head, whenever the client sent it.
+    if e.body_complete && step_of(last).is_none_or(|s| s < answer_step) {
         return Early::No;
     }
     let bytes = r.tx.get(e.tx.clone()).unwrap_or(&[]);
@@ -1035,7 +1639,10 @@ pub async fn cands_of(
                     .iter()
                     .filter_map(|pp| pp.values.get(ri).map(|v| (pp.name.clone(), v.clone())))
                     .collect(),
-                KeyPlan::Exact { .. } | KeyPlan::Rendered { .. } => Vec::new(),
+                KeyPlan::Exact { .. }
+                | KeyPlan::Rendered { .. }
+                | KeyPlan::Limit { .. }
+                | KeyPlan::TargetPattern { .. } => Vec::new(),
             })
             .collect();
         let reqs: Vec<RunReq<'_>> = p
@@ -1250,8 +1857,22 @@ fn value_pattern(run: &RunView, from: usize, v: &[u8]) -> Option<String> {
     literal += lit.len();
     re.push_str(&regex_bytes(lit));
     re.push('$');
-    (literal > 0).then_some(re)
+    if literal == 0 {
+        // The whole value is the connection's address (`{{target.addr}}`): an IP literal, told
+        // apart from a host name by its form whatever the decoy's address.
+        let addr = run
+            .run
+            .expansions
+            .iter()
+            .find(|x| exp_range(x) == (start..end))
+            .is_some_and(|x| matches!(x.expr.as_str(), "target.addr" | "client.addr"));
+        return addr.then(|| format!("(?-u)^(?:{IP_LITERAL})$"));
+    }
+    Some(re)
 }
+
+/// An IPv4 address in dotted form or a bracketed IPv6 address (a `Host` value or authority).
+const IP_LITERAL: &str = r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:.]+\]";
 
 pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
     let mut out = Vec::new();

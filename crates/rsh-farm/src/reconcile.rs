@@ -316,6 +316,8 @@ impl Reconciler {
                 Some(_) => {}
             }
         }
+        // Per-decoy state of decoys no longer served goes with them.
+        self.shared.scope.retain(|d| next.contains_key(d));
         let table = Arc::new(table);
         let endpoints = table.endpoints();
         *self.table.write() = table;

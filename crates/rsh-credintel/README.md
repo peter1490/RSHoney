@@ -286,17 +286,25 @@ Assumed, not verified against a real system:
 
 ## Known gaps and follow-ups
 
-* Challenge–response and public-key attempts do not feed the volume detectors (their keyed
-  hashes are per exchange, so "distinct secrets" would be meaningless); attempt-count-only
-  brute force for NTLM is not implemented.
-* Pepper rotation splits grouping (hashes are per pepper); honey credentials must be
-  re-registered after a rotation. A dual-hash period is not implemented.
-* Detector state is in memory and lost on restart; `CredIntel::analyse` can replay stored
-  records, but there is no snapshot/restore.
+* Challenge–response and hash attempts feed an attempt-count brute-force detector
+  (`DetectionConfig.attempts`); they still do not feed the distinct-secret detectors (their
+  keyed hashes are per exchange). Public-key attempts feed neither.
+* Pepper rotation is dual-hash (`PepperRotation`: `next` before the switch, `previous` for a
+  grace period after): records carry `alt_hashes`, honey matching and the detectors follow
+  both, and detector state is re-keyed when records under the new pepper arrive. The
+  store's top user-name and secret lists are still kept per pepper, so they split across the
+  rotation until the old buckets age out.
+* Detector and store state survive restarts through `CredIntel::snapshot`/`restore`
+  (`CredIntelSnapshot`, serde, versioned); the caller decides where it is persisted. A
+  wordlist sketch is dropped on restore when its seed or hash count changed.
 * Out-of-order observations are windowed by the latest time seen (an approximation).
-* No "real person, wrong format" match (e.g. `jsmith` when the account is `john.smith`);
-  plausible names rely on operator regexes.
+* "Real person, wrong format" matches (`MatchStrength::FormatVariant`) need operator rules
+  (`OrgNaming.name_variants`: a parse regex and target formats); none ship, so the check is
+  off by default. Severity of such findings is capped by `SeverityPolicy.format_variant_cap`.
 * Retention (docs/06 §8: passwords deleted after 90 days, user names kept in aggregate) is
   the storage layer's job: records are deletable units and the store has `purge_before`.
-* Zeroisation covers buffers this crate owns; copies made by the caller before intake (for
-  example a cloned `CapturedCredential`) are out of its reach.
+* Zeroisation covers buffers this crate owns (including `RevealedSecret::to_json`); copies
+  made by the caller before intake (for example a cloned `CapturedCredential`) or after
+  reveal are out of its reach.
+* `Revealer::reveal_stored` asks the reveal policy with an empty record list (the record
+  itself is not at hand); `SealOpener` trusts the caller's `ExternalAuthorization`.

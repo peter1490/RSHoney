@@ -284,18 +284,8 @@ export function useDeleteProfileVersion() {
   return useApiMutation('deleteProfileVersion');
 }
 
-/**
- * The fidelity scorecard of a profile version (`getFidelityScorecard`, profiles module): the
- * fidelity gate shown before a decoy or an exposure request is filed.
- */
-export function useFidelityScorecard(ref: string | null) {
-  const [name, version] = (ref ?? '').split('@');
-  return useApiQuery(
-    'getFidelityScorecard',
-    ref && name ? { path: { name }, query: { version: version || undefined } } : null,
-    { retry: false },
-  );
-}
+// The fidelity scorecard (`getFidelityScorecard`) is read by `FidelityGate` in the
+// investigation layer, shared with the approval page.
 
 // --- Templates -----------------------------------------------------------------------------
 
@@ -325,5 +315,30 @@ export function useApprovalsFor(objectId: string, enabled: boolean) {
       ? { query: { q: `object_id:${quoteValue(objectId)}`, sort: '-requested_at', limit: 20 } }
       : null,
     { enabled, retry: false },
+  );
+}
+
+/** How far back the decoy page looks for the last degraded answer. */
+export const DEGRADED_LOOKBACK_MS = 30 * 24 * 3600_000;
+
+/**
+ * The last session of a decoy that received a degraded answer (docs/05 W5: the session that
+ * most likely identified it), over the last 30 days.
+ */
+export function useLastDegradedSession(decoyId: string, now: number, enabled: boolean) {
+  return useApiQuery(
+    'searchSessions',
+    decoyId
+      ? {
+          query: {
+            q: `decoy:${quoteValue(decoyId)} AND event.rshoney.response.fidelity:degraded`,
+            sort: '-started_at',
+            limit: 1,
+            from: new Date(now - DEGRADED_LOOKBACK_MS).toISOString(),
+            to: new Date(now + 60_000).toISOString(),
+          },
+        }
+      : null,
+    { enabled },
   );
 }

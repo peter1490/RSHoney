@@ -648,9 +648,21 @@ pub struct RecorderSection {
     #[serde(default)]
     pub sink: RecorderSink,
     /// Limits and synthesis settings (the failure policy is forced to
-    /// `continue_unrecorded`: the node itself fails closed for twins).
+    /// `continue_unrecorded`: the node itself fails closed for twins). Among them:
+    /// `spill.threshold_bytes` (write captures to the sink while a session runs once it holds
+    /// this many bytes; 0, the default, writes them at finish) and `body_finish_wait_ms` (how
+    /// long a finishing session waits for bodies still being written before its manifest is
+    /// sealed; 0, the default, does not wait).
     #[serde(default)]
     pub config: RecorderConfig,
+    /// Where the heads of the decoys' manifest chains are checkpointed (rsh-recorder's
+    /// `FileCheckpointStore`), so that a restart continues each chain instead of starting it
+    /// again, and a manifest stored just before a crash is found again. Default:
+    /// `<node.state_dir>/recorder-chain.json` when the node has a state directory. Used only
+    /// with a durable sink (`dir`, `s3`, or an embedding's sink with its object source); the
+    /// memory sink keeps no chain across restarts.
+    #[serde(default)]
+    pub checkpoint_file: Option<PathBuf>,
     /// File holding the hex seed of the manifest signing key. Default: a key generated at
     /// start (and logged by public key).
     #[serde(default)]
@@ -889,14 +901,84 @@ pub struct HttpSection {
     /// Enable WASM handlers (rsh-script).
     #[serde(default = "yes")]
     pub handlers: bool,
+    /// Credential mechanisms of profile extractors that take the verdict of the session's
+    /// NTLM/Negotiate exchange instead of the honey accounts' (for example `[ntlm]`, with an
+    /// extractor `{ mechanism: ntlm, username: { header: authorization } }`). Empty (the
+    /// default): the profile never sees NTLM verdicts.
+    #[serde(default)]
+    pub ntlm_verdict_mechanisms: Vec<String>,
+    /// Bounds of the session and actor variables of WASM handlers (the ABI's state snapshot
+    /// and mutations), which the profile runtime keeps in the node's state store.
+    #[serde(default)]
+    pub handler_state: HandlerStateSection,
+}
+
+/// Bounds of the WASM handlers' state (`http.handler_state`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandlerStateSection {
+    /// Keep the variables handlers set (off: every call sees an empty snapshot and
+    /// mutations are dropped).
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Most variables per scope (session, actor); further new variables are dropped.
+    #[serde(default = "d_handler_vars")]
+    pub max_vars: usize,
+    /// Longest variable name, bytes.
+    #[serde(default = "d_handler_key")]
+    pub max_key_bytes: usize,
+    /// Largest text or bytes value, bytes; a longer one is dropped.
+    #[serde(default = "d_handler_value")]
+    pub max_value_bytes: usize,
+    /// Accepted for compatibility, no longer used: handler variables are kept by the profile
+    /// runtime (`handler/<name>` in the state store) and live as long as its session state.
+    #[serde(default = "d_handler_session_ttl")]
+    pub session_ttl_secs: u64,
+    /// Accepted for compatibility, no longer used: actor variables live as long as the
+    /// runtime's actor state.
+    #[serde(default = "d_handler_actor_ttl")]
+    pub actor_ttl_secs: u64,
+}
+
+impl Default for HandlerStateSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_vars: d_handler_vars(),
+            max_key_bytes: d_handler_key(),
+            max_value_bytes: d_handler_value(),
+            session_ttl_secs: d_handler_session_ttl(),
+            actor_ttl_secs: d_handler_actor_ttl(),
+        }
+    }
+}
+
+fn d_handler_vars() -> usize {
+    64
+}
+fn d_handler_key() -> usize {
+    128
+}
+fn d_handler_value() -> usize {
+    4096
+}
+fn d_handler_session_ttl() -> u64 {
+    24 * 3600
+}
+fn d_handler_actor_ttl() -> u64 {
+    30 * 24 * 3600
 }
 
 /// Honeytoken values the profile runtime plants (seeded files, leaked secrets).
 ///
 /// A token resolves to its fixed value when one is configured (`<pack>/<token>` first, then
-/// `<token>`), else to a value derived from the honeytoken key, the decoy, the profile, the
-/// pack and the token: stable across restarts and distinct per decoy. Nodes that must plant
-/// the same values (and hash them alike in events) share one key file.
+/// `<token>`); else, with `keyring_file` and `kinds_file`, to a value minted by
+/// rsh-honeytoken when its kind maps to a descriptor (`tokens`, `kinds`, or the declared kind
+/// itself): one placement per decoy, profile, pack and token, kept in `node.state_dir`, so
+/// the value is stable and the pipeline's scanner recognises it anywhere with the platform
+/// keyring alone; else to a value derived from the honeytoken key, the decoy, the profile,
+/// the pack and the token: stable across restarts and distinct per decoy. Nodes that must
+/// plant the same derived values (and hash them alike in events) share one key file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HoneytokensSection {
@@ -911,10 +993,39 @@ pub struct HoneytokensSection {
     /// Hexadecimal digits in a derived value (8 to 64).
     #[serde(default = "d_token_hex")]
     pub derived_hex_digits: usize,
+    /// The platform's rsh-honeytoken keyring (YAML list of key entries, secrets in hex), the
+    /// file the pipeline's scanner reads. With `kinds_file`, tokens whose kind maps to a
+    /// descriptor are minted by rsh-honeytoken (self-describing, recognised fleet-wide)
+    /// instead of derived locally.
+    #[serde(default)]
+    pub keyring_file: Option<PathBuf>,
+    /// The rsh-honeytoken kind descriptors (YAML list), the file the pipeline reads.
+    #[serde(default)]
+    pub kinds_file: Option<PathBuf>,
+    /// Declared kind (as profiles, packs and services name it) → kind descriptor id. A
+    /// declared kind that is itself a descriptor id needs no entry.
+    #[serde(default)]
+    pub kinds: BTreeMap<String, String>,
+    /// Token (`<pack>/<token>` or `<token>`) → kind descriptor id; wins over `kinds`.
+    #[serde(default)]
+    pub tokens: BTreeMap<String, String>,
+    /// Authentication-bit floor of the minter (it selects layouts: must equal the
+    /// pipeline's).
+    #[serde(default = "d_min_tag_bits")]
+    pub min_tag_bits: u32,
+    /// Most placements kept (one per planted token; persisted in `node.state_dir`).
+    #[serde(default = "d_max_placements")]
+    pub max_placements: usize,
 }
 
 fn d_token_hex() -> usize {
     32
+}
+fn d_min_tag_bits() -> u32 {
+    20
+}
+fn d_max_placements() -> usize {
+    65_536
 }
 
 impl Default for HoneytokensSection {
@@ -923,6 +1034,12 @@ impl Default for HoneytokensSection {
             values: BTreeMap::new(),
             key_file: None,
             derived_hex_digits: d_token_hex(),
+            keyring_file: None,
+            kinds_file: None,
+            kinds: BTreeMap::new(),
+            tokens: BTreeMap::new(),
+            min_tag_bits: d_min_tag_bits(),
+            max_placements: d_max_placements(),
         }
     }
 }

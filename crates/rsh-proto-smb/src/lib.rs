@@ -29,7 +29,7 @@ pub use events::{
     AnomalyKind, AuthOutcome, BasicHandler, ClientContext, EndReason, EventSink, NegotiateInfo,
     SessionKind, SessionPrincipal, SessionSummary, SmbEvent, SmbHandler, SmbSummary,
 };
-pub use fs::{FileMeta, FileTimes, FsError, MemFs, OpenIntent, SmbFilesystem, SmbPath};
+pub use fs::{BasicInfo, FileMeta, FileTimes, FsError, MemFs, OpenIntent, SmbFilesystem, SmbPath};
 pub use persona::{PersonaError, SmbPersona};
 pub use server::{SmbError, serve_connection};
 pub use wire::{filetime, filetime_from_unix};

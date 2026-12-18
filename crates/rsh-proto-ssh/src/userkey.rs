@@ -20,6 +20,310 @@ pub const VERIFIABLE: &[&str] = &[
     "ssh-rsa",
 ];
 
+/// Security-key (FIDO) signature algorithms the engine verifies. They authenticate only when
+/// the persona lists them in `auth.publickey.accepted_algorithms`.
+pub const SECURITY_KEY_ALGORITHMS: &[&str] = &[
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
+
+/// OpenSSH certificate algorithms the engine parses and verifies (PROTOCOL.certkeys). They
+/// authenticate only when listed in `auth.publickey.accepted_algorithms` and signed by a CA
+/// the persona trusts.
+pub const CERTIFICATE_ALGORITHMS: &[&str] = &[
+    "ssh-ed25519-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+    "rsa-sha2-256-cert-v01@openssh.com",
+    "rsa-sha2-512-cert-v01@openssh.com",
+    "ssh-rsa-cert-v01@openssh.com",
+    "sk-ssh-ed25519-cert-v01@openssh.com",
+    "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+];
+
+const CERT_SUFFIX: &str = "-cert-v01@openssh.com";
+
+/// Most principals, options or extensions kept from one certificate.
+const MAX_CERT_LIST: usize = 256;
+
+/// A parsed OpenSSH certificate.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Certificate {
+    /// Certificate key type, e.g. `ssh-ed25519-cert-v01@openssh.com`.
+    pub cert_type: String,
+    /// Plain type of the certified key, e.g. `ssh-ed25519`.
+    pub key_type: String,
+    /// The certified key as a plain public-key blob.
+    pub public_key: Vec<u8>,
+    /// SHA-256 fingerprint of the certified key.
+    pub key_fingerprint_sha256: String,
+    /// Nonce.
+    pub nonce: Vec<u8>,
+    /// Serial number.
+    pub serial: u64,
+    /// 1 for a user certificate, 2 for a host certificate.
+    pub kind: u32,
+    /// Key id (lossy).
+    pub key_id: String,
+    /// Valid principals (lossy). Empty: any.
+    pub principals: Vec<String>,
+    /// Start of validity, seconds since the epoch.
+    pub valid_after: u64,
+    /// End of validity (exclusive), seconds since the epoch.
+    pub valid_before: u64,
+    /// Critical options `(name, data)`.
+    pub critical_options: Vec<(String, Vec<u8>)>,
+    /// Extensions `(name, data)`.
+    pub extensions: Vec<(String, Vec<u8>)>,
+    /// Type of the CA key.
+    pub ca_key_type: String,
+    /// SHA-256 fingerprint of the CA key.
+    pub ca_fingerprint_sha256: String,
+    /// The CA key blob.
+    pub ca_key: Vec<u8>,
+    /// Algorithm of the CA signature.
+    pub signature_algorithm: String,
+    /// Whether the CA signature verifies.
+    pub ca_signature: SignatureCheck,
+}
+
+/// What a security key reported with its signature.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SecurityKeySignature {
+    /// FIDO application string of the key (lossy), e.g. `ssh:`.
+    pub application: String,
+    /// Flags byte.
+    pub flags: u8,
+    /// Signature counter.
+    pub counter: u32,
+    /// User-presence flag (0x01).
+    pub user_presence: bool,
+    /// User-verification flag (0x04).
+    pub user_verification: bool,
+}
+
+/// Result of [`verify_signature_ex`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verification {
+    /// The signature check.
+    pub check: SignatureCheck,
+    /// Present when the key is a certificate (whether or not the signature was checked).
+    pub certificate: Option<Certificate>,
+    /// Present for security-key signatures that parsed.
+    pub security_key: Option<SecurityKeySignature>,
+}
+
+/// Plain key type for a certificate key type (`None` when `t` is not a certificate type).
+pub fn certificate_base_type(t: &str) -> Option<String> {
+    let base = t.strip_suffix(CERT_SUFFIX)?;
+    Some(match base {
+        "sk-ssh-ed25519" => "sk-ssh-ed25519@openssh.com".to_owned(),
+        "sk-ecdsa-sha2-nistp256" => "sk-ecdsa-sha2-nistp256@openssh.com".to_owned(),
+        other => other.to_owned(),
+    })
+}
+
+/// Parses a certificate blob. Signature of the CA checked; validity, principals and trust
+/// are left to the caller.
+pub fn parse_certificate(blob: &[u8]) -> Option<Certificate> {
+    let mut r = Reader::new(blob);
+    let cert_type = String::from_utf8_lossy(r.string().ok()?).into_owned();
+    let base = certificate_base_type(&cert_type)?;
+    let nonce = r.string().ok()?.to_vec();
+    let mut key = crate::wire::Writer::new();
+    key.str(&base);
+    match base.as_str() {
+        "ssh-ed25519" => {
+            key.string(r.string().ok()?);
+        }
+        "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" => {
+            key.string(r.string().ok()?).string(r.string().ok()?);
+        }
+        "ssh-rsa" => {
+            key.string(r.mpint().ok()?).string(r.mpint().ok()?);
+        }
+        "sk-ssh-ed25519@openssh.com" => {
+            key.string(r.string().ok()?).string(r.string().ok()?);
+        }
+        "sk-ecdsa-sha2-nistp256@openssh.com" => {
+            key.string(r.string().ok()?)
+                .string(r.string().ok()?)
+                .string(r.string().ok()?);
+        }
+        _ => return None,
+    }
+    let serial = r.u64().ok()?;
+    let kind = r.u32().ok()?;
+    let key_id = String::from_utf8_lossy(r.string().ok()?).into_owned();
+    let mut principals = Vec::new();
+    let mut pr = Reader::new(r.string().ok()?);
+    while !pr.is_empty() && principals.len() < MAX_CERT_LIST {
+        principals.push(String::from_utf8_lossy(pr.string().ok()?).into_owned());
+    }
+    let valid_after = r.u64().ok()?;
+    let valid_before = r.u64().ok()?;
+    let pairs = |raw: &[u8]| -> Option<Vec<(String, Vec<u8>)>> {
+        let mut out = Vec::new();
+        let mut pr = Reader::new(raw);
+        while !pr.is_empty() && out.len() < MAX_CERT_LIST {
+            let n = String::from_utf8_lossy(pr.string().ok()?).into_owned();
+            let d = pr.string().ok()?.to_vec();
+            out.push((n, d));
+        }
+        Some(out)
+    };
+    let critical_options = pairs(r.string().ok()?)?;
+    let extensions = pairs(r.string().ok()?)?;
+    let _reserved = r.string().ok()?;
+    let ca_key = r.string().ok()?.to_vec();
+    let signed_len = blob.len().checked_sub(r.remaining())?;
+    let signed = blob.get(..signed_len)?;
+    let sig_blob = r.string().ok()?;
+    let signature_algorithm = Reader::new(sig_blob)
+        .string()
+        .ok()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .unwrap_or_default();
+    let ca_key_type = blob_key_type(&ca_key).unwrap_or_default();
+    // A certificate cannot be the CA of another one.
+    let ca_signature = if certificate_base_type(&ca_key_type).is_some() {
+        SignatureCheck::Unsupported
+    } else {
+        verify_plain(&ca_key, &signature_algorithm, sig_blob, signed).check
+    };
+    let public_key = key.into_vec();
+    Some(Certificate {
+        cert_type,
+        key_type: base,
+        key_fingerprint_sha256: crate::hostkey::fingerprint_sha256(&public_key),
+        public_key,
+        nonce,
+        serial,
+        kind,
+        key_id,
+        principals,
+        valid_after,
+        valid_before,
+        critical_options,
+        extensions,
+        ca_fingerprint_sha256: crate::hostkey::fingerprint_sha256(&ca_key),
+        ca_key_type,
+        ca_key,
+        signature_algorithm,
+        ca_signature,
+    })
+}
+
+/// Like [`verify_signature`], and also for certificates (the certified key signs; the CA
+/// signature is checked and reported) and security keys (flags and counter reported).
+pub fn verify_signature_ex(
+    blob: &[u8],
+    requested_alg: &str,
+    signature_blob: &[u8],
+    data: &[u8],
+) -> Verification {
+    let key_type = blob_key_type(blob).unwrap_or_default();
+    if certificate_base_type(&key_type).is_none() {
+        return verify_plain(blob, requested_alg, signature_blob, data);
+    }
+    let Some(cert) = parse_certificate(blob) else {
+        return Verification {
+            check: SignatureCheck::Invalid,
+            certificate: None,
+            security_key: None,
+        };
+    };
+    let Some(base_alg) = certificate_base_type(requested_alg) else {
+        return Verification {
+            check: SignatureCheck::Invalid,
+            certificate: Some(cert),
+            security_key: None,
+        };
+    };
+    let inner = verify_plain(&cert.public_key, &base_alg, signature_blob, data);
+    Verification {
+        check: inner.check,
+        certificate: Some(cert),
+        security_key: inner.security_key,
+    }
+}
+
+/// Signature check for a plain (non-certificate) key, security keys included.
+fn verify_plain(blob: &[u8], alg: &str, signature_blob: &[u8], data: &[u8]) -> Verification {
+    let plain = |check| Verification {
+        check,
+        certificate: None,
+        security_key: None,
+    };
+    if !SECURITY_KEY_ALGORITHMS.contains(&alg) {
+        return plain(verify_signature(blob, alg, signature_blob, data));
+    }
+    let Some(key_type) = blob_key_type(blob) else {
+        return plain(SignatureCheck::Invalid);
+    };
+    if key_type != alg {
+        return plain(SignatureCheck::Invalid);
+    }
+    let mut kr = Reader::new(blob);
+    let _ = kr.string();
+    let (pk, application) = if alg == "sk-ssh-ed25519@openssh.com" {
+        match (kr.string(), kr.string()) {
+            (Ok(pk), Ok(app)) => (pk, app),
+            _ => return plain(SignatureCheck::Invalid),
+        }
+    } else {
+        match (kr.string(), kr.string(), kr.string()) {
+            (Ok(_curve), Ok(q), Ok(app)) => (q, app),
+            _ => return plain(SignatureCheck::Invalid),
+        }
+    };
+    let mut sr = Reader::new(signature_blob);
+    let (Ok(sig_alg), Ok(sig), Ok(flags), Ok(counter)) =
+        (sr.string(), sr.string(), sr.u8(), sr.u32())
+    else {
+        return plain(SignatureCheck::Invalid);
+    };
+    let security_key = Some(SecurityKeySignature {
+        application: String::from_utf8_lossy(application).into_owned(),
+        flags,
+        counter,
+        user_presence: flags & 0x01 != 0,
+        user_verification: flags & 0x04 != 0,
+    });
+    if sig_alg != alg.as_bytes() {
+        return Verification {
+            check: SignatureCheck::Invalid,
+            certificate: None,
+            security_key,
+        };
+    }
+    use sha2::Digest;
+    let mut signed = Vec::with_capacity(69);
+    signed.extend_from_slice(&sha2::Sha256::digest(application));
+    signed.push(flags);
+    signed.extend_from_slice(&counter.to_be_bytes());
+    signed.extend_from_slice(&sha2::Sha256::digest(data));
+    let ok = if alg == "sk-ssh-ed25519@openssh.com" {
+        let mut fake = crate::wire::Writer::new();
+        fake.str("ssh-ed25519").string(pk);
+        verify_ed25519(fake.as_slice(), sig, &signed)
+    } else {
+        let mut fake = crate::wire::Writer::new();
+        fake.str("ecdsa-sha2-nistp256").str("nistp256").string(pk);
+        verify_p256(fake.as_slice(), sig, &signed)
+    };
+    Verification {
+        check: if ok {
+            SignatureCheck::Valid
+        } else {
+            SignatureCheck::Invalid
+        },
+        certificate: None,
+        security_key,
+    }
+}
+
 /// Outcome of a signature check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -11,6 +11,7 @@ publish.workspace = true
 rsh-base = { workspace = true }
 
 bytes = { workspace = true }
+futures = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -18,6 +19,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+
+# Linux only: pidfd and signals to find and kill VMM processes left by an earlier run.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["process"] }
 
 [dev-dependencies]
 proptest = { workspace = true }

@@ -117,6 +117,16 @@ pub enum AnomalyKind {
     MalformedSasl,
     /// The token exchange rejected a token.
     TokenExchangeFailed,
+    /// A HELO/EHLO name breaking the persona's validation rules.
+    InvalidHeloName,
+    /// A line refused before parsing: HTTP verb or mail header sent as a command.
+    ForbiddenCommand,
+    /// A command line that is not valid UTF-8.
+    InvalidUtf8,
+    /// XCLIENT: the client claims to be a proxy and overrides client attributes.
+    XclientAttempt,
+    /// XFORWARD: the client claims to forward another client's attributes.
+    XforwardAttempt,
 }
 
 /// What happened.
@@ -154,7 +164,9 @@ pub enum SmtpEventKind {
     /// The client used an ESMTP extension.
     CapabilityUsed {
         /// Extension keyword (`PIPELINING`, `SIZE`, `8BITMIME`, `SMTPUTF8`, `CHUNKING`,
-        /// `STARTTLS`, `AUTH`, `DSN`).
+        /// `STARTTLS`, `AUTH`, `DSN`, `ETRN`, `XCLIENT`, `XFORWARD`). For `DSN` the detail
+        /// carries the DSN parameters of the command (`RET=HDRS ENVID=x`, `NOTIFY=… ORCPT=…`);
+        /// for `ETRN` the domain.
         capability: String,
         /// Detail such as the mechanism or the BODY value.
         detail: Option<String>,

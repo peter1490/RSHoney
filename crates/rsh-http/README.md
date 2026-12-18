@@ -34,13 +34,35 @@ pub trait HttpHandler: Send + Sync + 'static {
 
 pub fn authorizations(head: &RequestHead) -> Vec<Authorization>;   // scheme + raw token
 pub fn basic_credential(a: &Authorization) -> Option<CapturedCredential>;
+pub fn digest_authorization(a: &Authorization) -> Option<DigestAuthorization>; // ordered params
+pub fn digest_credential(a: &Authorization, method: &[u8]) -> Option<CapturedCredential>;
+
+// Twin relay: where a response ends and its parts, lossless and bounded.
+pub fn parse_response(input: &[u8], ctx: &ResponseContext, limits: &ResponseLimits)
+    -> ResponseParse;  // Complete { response, consumed } | Incomplete | Invalid { reason }
+pub fn response_end(input: &[u8], ctx: &ResponseContext, limits: &ResponseLimits) -> Option<usize>;
+// Header edits on a planned payload (used for `last_request.edits`).
+pub fn edit_response_head(payload: &Payload, edits: &[HeaderEdit]) -> Payload;
 ```
 
-`ExchangeInput { index, last_allowed, exchange }` where `exchange` is either
+`ResponseContext { head_request, connect_request, at_eof }` says what the response answers;
+`ParsedResponse` holds the interim (1xx) heads, the final head (status line, version, status,
+reason, fields in order), the framing (`none`, `content_length`, `chunked`,
+`close_delimited`, `tunnel`), the body (wire bytes, decoded bytes, trailers), the exact raw
+bytes and framing anomalies. A close-delimited body is complete only with `at_eof`.
+
+`DigestAuthorization` keeps every parameter in order (`name`, unquoted `value`, exact `raw`,
+`quoted`), plus what did not parse (`malformed`, `rest`). The engine emits Digest credentials
+as `CapturedSecret::ChallengeResponse { scheme: "http-digest-<algorithm>", challenge:
+"realm:nonce:method:uri:qop:nc:cnonce", response }` (`domain` is the realm).
+
+`ExchangeInput { index, last_allowed, exchange, peer_closed }` where `exchange` is either
 
 * `Request { head, body, anomalies, timing, expect_continue }` — `head.raw` holds every byte
   of the head; `leading`, `request_line`, each `HeaderField::raw` and `terminator` are exact
-  slices that concatenate back to it; `method`, `target`, `version` are byte views; headers
+  slices that concatenate back to it; `method`, `target`, `version` are byte views
+  (`version_token` splits the raw version: name, slash, major, dot, minor, numeric values,
+  `canonical`, trailing whitespace, so `HTTP/1.01` and `http/1.1` stay visible); headers
   are in received order with original casing; `body.raw` is the wire body (chunk framing
   included), `body.data` the decoded payload; or
 * `Unparseable { raw, cause, anomalies, partial }` — every byte received for the exchange,
@@ -59,7 +81,8 @@ missing or duplicate Host, invalid/duplicate/conflicting Content-Length, CL with
 ending in chunked, repeated chunked, unknown or non-canonical codings, TE in HTTP/1.0, unknown
 expectation, every size limit, every chunk-framing error, incomplete at timeout or EOF,
 non-HTTP signatures (TLS, SSLv2, SSH, TPKT, SMB, binary), pipelined data, trailing garbage,
-and truncation of the list itself.
+a request line rejected by the persona's grammar (offset, byte, part), a version accepted
+only by the lenient version syntax, a client half close, and truncation of the list itself.
 
 ### ResponsePlan
 
@@ -83,13 +106,24 @@ strings when UTF-8 and as `{"base64": ...}` otherwise; `{"hex": ...}` is accepte
 
 | Field | Meaning |
 |---|---|
-| `limits.max_request_line`, `max_header_line` | Longest line, terminator included |
+| `limits.max_request_line`, `max_header_line` | Longest line (terminator included unless `count_terminator: false`) |
+| `limits.line_cutoff` | When a line still arriving is cut: `exceeded` (one byte past the limit) \| `certain` (when the line can no longer fit) \| `line_end` (only once its LF arrives) |
+| `on_limit.request_line`, `header_line`, `headers`, `head` | Answer to each head limit: `{type: delegate}` (handler) \| `{type: close}` \| `{type: plan, plan}` |
 | `limits.max_headers`, `max_head` | Physical header lines; whole head |
 | `limits.max_body`, `max_body_wire` | Decoded body; body on the wire (chunk overhead) |
 | `limits.max_chunk_line`, `max_trailers` | Chunk-size line; trailer section |
 | `limits.max_anomalies`, `read_chunk` | Anomaly list cap; bytes asked per read |
 | `timeouts.initial_idle`, `keepalive_idle`, `header`, `body` | `{ after_ms, on_fire: close \| delegate \| plan{plan} }` |
 | `timeouts.send_ms`, `max_connection_ms` | Per-write bound; hard lifetime cap (take-over included) |
+| `timeouts.header_start` | Header timer starts at `first_byte` \| `accept` (first request) \| `wait_start` (every request) |
+| `timeouts.header_min_rate`, `body_min_rate` | `{ bytes_per_sec, max_ms? }`: each byte received extends the phase timeout |
+| `parse.version` | `{ case_insensitive_name, max_digits, leading_zeros }`: which version tokens parse |
+| `non_http.request_line_rules` | Request-line grammar checked byte by byte; the first rejected byte ends the exchange (`invalid_method_byte` cause): byte sets per part (`method`, `target`, `target_first`, `version`, `after_version`, separators), version prefix, bare LF/CR, missing parts, leading empty lines |
+| `interim.expect_continue`, `only_with_body`, `min_version` | Interim responses sent for `Expect: 100-continue` when the handler's `before_body` gives none |
+| `last_request.edits`, `last_request.after` | On the exchange `max_requests` ends: header `set` / `remove` / `add` on the planned head; end replacing `keep_alive` |
+| `half_close.detect_ms`, `half_close.on_request` | Look for the client's FIN after each complete request; then `answer` \| `close` \| `plan{plan}` |
+| `linger.on_close`, `close_linger_ms` | Lingering for `after: close`: `never` \| `when_unread` \| `always` |
+| `linger.read_timeout_ms`, `max_bytes`, `shutdown_first` | Lingering stops after an idle read or that many bytes; FIN before or after |
 | `parse.http09_simple_request` | A two-token request line ends the head |
 | `parse.framing_precedence` | CL+TE: `transfer_encoding` \| `content_length` \| `invalid` |
 | `non_http.on_signature` | `parse_as_http` \| `deliver` \| `deliver_after_record` (whole TLS record) |
@@ -106,7 +140,7 @@ Timeout plans and keep-alive after a timeout are treated as close.
 ## Events
 
 `HttpEvent` (serde, `event`-tagged): `request_received`, `unparseable`, `credential`
-(`Basic` as `CapturedCredential`), `interim_sent`, `response_sent` (bytes, first/last byte
+(`Basic` and `Digest` as `CapturedCredential`), `interim_sent`, `response_sent` (bytes, first/last byte
 times, completeness, plan source), `body_drained`, `linger_discarded`, `connection_ended`
 (`HttpSummary` with the `EndReason`). Times are microseconds since connection start, from
 `Env::monotonic`. The raw stream itself is recorded by the caller wrapping `io`.
@@ -129,15 +163,22 @@ captures. The non-HTTP signatures are protocol record layouts, not product behav
 
 * Timeouts and delays use tokio's clock (`rsh_base::Env` has no timer); event timestamps use
   `Env`. Tests pause tokio's clock and use an `Env` that follows it.
-* No minimum-rate timeout (Apache `RequestReadTimeout ... MinRate`); the header timeout
-  starts at the request's first byte, not at connection accept.
+* A minimum rate only extends its phase timeout by the bytes received (capped by
+  `max_ms`); there is no separate check of the rate between reads.
+* Half close is only seen when `half_close.detect_ms` gives it time to arrive after a
+  complete request (or when a read already returned end of stream).
+* The request-line grammar checks bytes one at a time; it has no counted repetitions beyond
+  `max_method` / `max_version`, and header lines have no grammar.
+* `last_request.edits` work on the first 64 KiB of a raw payload; interim responses are not
+  edited.
 * `After::Reset` is a true RST only through `serve_connection_with_abort` (the caller sets
   zero linger); `serve_connection` drops the stream.
 * `Hang` neither reads nor writes; a lingering close reads and discards (counted, not kept).
 * NTLM/Negotiate over HTTP are exposed as raw tokens (`authorizations`); driving the exchange
-  through `TokenExchangeFactory` is the handler's job. Digest is not parsed.
-* No HTTP/2 (`PRI *` preface is reported as an anomaly), no response parsing (twin relay),
-  no compression.
+  through `TokenExchangeFactory` is the handler's job. Digest credentials are captured, not
+  verified (`crackable` is `None`).
+* The response parser reads HTTP/1 only; it does not decode content codings.
+* No HTTP/2 (`PRI *` preface is reported as an anomaly), no compression.
 
 ## Running
 

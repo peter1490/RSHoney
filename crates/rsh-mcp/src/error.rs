@@ -292,7 +292,19 @@ fn valid_request_id(r: &str) -> bool {
 
 /// Parameter names this server sends; any other `field` in a problem document is dropped.
 const SENT_PARAMETERS: &[&str] = &[
-    "q", "sort", "cursor", "limit", "from", "to", "ip", "vuln", "id",
+    "q",
+    "sort",
+    "cursor",
+    "limit",
+    "from",
+    "to",
+    "ip",
+    "vuln",
+    "id",
+    "product",
+    "session",
+    "artifact",
+    "directory_match",
 ];
 
 #[cfg(test)]

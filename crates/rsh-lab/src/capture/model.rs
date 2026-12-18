@@ -216,6 +216,16 @@ pub struct ExpansionRecord {
     pub len: u64,
 }
 
+/// A variable extracted from a response (corpus format 2), located in the rx stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractionRecord {
+    pub var: String,
+    /// `recv` step it was extracted from.
+    pub step: usize,
+    pub off: u64,
+    pub len: u64,
+}
+
 /// A completed TLS handshake.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TlsRecord {
@@ -346,6 +356,9 @@ pub struct ProbeRun {
     /// Reads and writes in time order.
     pub events: Vec<ChunkEvent>,
     pub expansions: Vec<ExpansionRecord>,
+    /// Variables extracted from responses (corpus format 2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extractions: Vec<ExtractionRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tls: Vec<TlsRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

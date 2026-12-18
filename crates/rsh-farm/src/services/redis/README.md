@@ -32,7 +32,9 @@ seed: illustrative-seed               # redis-seed/<name>; absent: an empty keys
 facts:                                # values of ${fact:<name>} in the persona text
   os: { decoy_fact: kernel.release }  #   a path in the decoy's fact tree (never accounts.* or
   executable: { decoy_fact: kv.executable }   #   certificates.*); missing fact = build error
-  run_id: { kept: { octets: 20 } }    #   random, hex, kept per decoy (catalog.persistent)
+  run_id: { kept: { octets: 20 } }    #   random, hex, kept per decoy (catalog.persistent);
+                                      #   also the server's run id (absent: generated the
+                                      #   same way under the name `run_id`)
   # name: { value: "literal" }
 keyspace:                             # required
   max_actors: 64                      #   actors held in memory at once (engine LRU beyond)
@@ -46,6 +48,11 @@ capture:                              # node side, not visible to the client (de
   max_file_bytes: 16777216            #   would-be dump file kept (also capped by the persona)
 basis: synthetic                      # exact | class | degraded | synthetic (event labelling)
 ```
+
+The server's run id and TCP port are deployment facts: whatever the persona says (a captured
+persona carries the reference's run id and port), the decoy reports its own run id (the
+`run_id` fact, generated and kept per decoy when the descriptor names none) and the
+surface's port.
 
 Packet and bulk sizes, pipeline depth (the query buffer), inline length, session and idle
 time come from the persona's `limits` and `timeouts`; keys and bytes per actor from

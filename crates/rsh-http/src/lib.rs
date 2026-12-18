@@ -29,37 +29,51 @@
 mod anomaly;
 mod auth;
 mod body;
+mod edit;
 mod engine;
 mod event;
 mod exchange;
+mod grammar;
 mod handler;
 mod head;
 mod plan;
 mod policy;
 mod raw;
+mod response;
 mod sniff;
 
 pub use anomaly::{Anomaly, NonHttpKind, Phase};
-pub use auth::{Authorization, authorizations, basic_credential};
+pub use auth::{
+    Authorization, DigestAuthorization, DigestParam, authorizations, basic_credential,
+    digest_authorization, digest_credential,
+};
 pub use body::{BodyFraming, RequestBody};
+pub use edit::edit_response_head;
 pub use engine::{HttpError, Served, serve_connection, serve_connection_with_abort};
 pub use event::{EndReason, HttpEvent, HttpSummary, PlanSource};
 pub use exchange::{
     Exchange, ExchangeInput, Parsed, Request, RequestTiming, Unparseable, UnparseableCause,
     parse_request,
 };
+pub use grammar::{ByteClass, ByteSet, RequestLinePart, RequestLineRules};
 pub use handler::{BodyAction, BodyInfo, HttpHandler, TakenStream};
-pub use head::{HeaderField, HttpVersion, RequestHead, TargetForm};
+pub use head::{HeaderField, HttpVersion, RequestHead, TargetForm, VersionToken};
 pub use plan::{
     After, BodySpec, ChunkSpec, ChunkedSpec, HeaderSpec, HexCase, Interim, LastChunkSpec, Message,
     Payload, ResponsePlan, Segment, WriteMode,
 };
 pub use policy::{
-    ConnPolicy, EofPolicy, FramingErrorAction, FramingPrecedence, LeftoverAction, LeftoverPolicy,
-    Limits, NonHttpPolicy, OnEof, OnTimeout, ParsePolicy, PolicyError, SignatureAction,
-    TimeoutRule, Timeouts,
+    ConnPolicy, EofPolicy, FramingErrorAction, FramingPrecedence, HalfClosePolicy, HeaderEdit,
+    HeaderTimerStart, InterimPolicy, LastRequestPolicy, LeftoverAction, LeftoverPolicy,
+    LimitResponses, Limits, LineCutoff, LingerOnClose, LingerPolicy, MinRate, NonHttpPolicy, OnEof,
+    OnHalfClose, OnLimit, OnTimeout, ParsePolicy, PolicyError, SignatureAction, TimeoutRule,
+    Timeouts, VersionSyntax,
 };
 pub use raw::RawBytes;
+pub use response::{
+    ParsedResponse, ResponseBody, ResponseContext, ResponseFraming, ResponseHead, ResponseLimits,
+    ResponseParse, parse_response, response_end,
+};
 
 /// Re-exported so handlers can implement [`HttpHandler`] without naming the crate.
 pub use async_trait::async_trait;

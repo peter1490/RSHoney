@@ -161,6 +161,10 @@ pub enum FsOp {
     Delete,
     /// `RNFR` + `RNTO`.
     Rename,
+    /// `SITE CHMOD`; `to` holds the new mode in octal.
+    Chmod,
+    /// `SITE CPFR` + `SITE CPTO`; `to` is the copy.
+    Copy,
 }
 
 /// What happened.

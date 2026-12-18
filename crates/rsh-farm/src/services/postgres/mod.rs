@@ -30,12 +30,14 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
-use rsh_base::{AuthPolicy, BoxFuture, BoxedIo, CapturedCredential, ConnInfo, Transport};
+use rsh_base::{
+    AuthPolicy, BoxFuture, BoxedIo, CapturedCredential, ConnInfo, TokenExchangeFactory, Transport,
+};
 use rsh_core::event::DatabaseDetail;
 use rsh_profile::{ScopeKey, StateKey, StateStore};
 use rsh_proto_postgres::{
-    Classifier, Heuristics, PgEvent, PgHandler, PgPersona, PrefixedIo, QueryResponder,
-    RecordedResponder, TlsAnswer, UploadSink, scram,
+    CancelRegistry, Classifier, Heuristics, Method, PgEvent, PgHandler, PgPersona, PrefixedIo,
+    QueryResponder, RecordedResponder, TlsAnswer, UploadSink, scram,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -157,6 +159,10 @@ pub struct PgInstance {
     actor_state: Option<Arc<ActorStateSpec>>,
     state: Arc<dyn StateStore>,
     bridge: BridgeLimits,
+    /// Backend keys of the surface's sessions, for cancel requests on other connections.
+    cancels: Arc<CancelRegistry>,
+    /// NTLM and SPNEGO exchange of `gss` and `sspi` authentication.
+    tokens: Option<Arc<dyn TokenExchangeFactory>>,
     warnings: Vec<String>,
 }
 
@@ -252,6 +258,7 @@ impl PgInstance {
             ));
         }
         let auth = Arc::new(honey_auth(ctx, &persona));
+        let tokens = token_exchange(ctx, &desc, &persona, &auth, tls.as_deref(), &mut warnings)?;
         let guard = SecretGuard::new(auth.clone(), SYSTEM);
         let fatal = Arc::new(persona_errors_fatal(&persona));
         Ok(Self {
@@ -269,6 +276,8 @@ impl PgInstance {
             actor_state: desc.actor_state.clone().map(Arc::new),
             state: ctx.shared.state.clone(),
             bridge: desc.bridge,
+            cancels: Arc::new(CancelRegistry::new(desc.cancel_keys)),
+            tokens,
             warnings,
         })
     }
@@ -438,6 +447,9 @@ impl PgInstance {
                 slots,
             },
             stop,
+            cancels: self.cancels.clone(),
+            tokens: self.tokens.clone(),
+            ctx: ctx.clone(),
         });
         let engine = rsh_proto_postgres::serve_connection(
             io,
@@ -469,6 +481,49 @@ impl PgInstance {
                 SessionEnd::reason("engine_error")
             }
             None => SessionEnd::reason("cancelled"),
+        }
+    }
+}
+
+/// The token exchange of the persona's `gss` and `sspi` rules: the NTLM persona the
+/// descriptor names, with the channel bindings of the surface's certificate.
+fn token_exchange(
+    ctx: &DecoyContext<'_>,
+    desc: &PgServiceDescriptor,
+    persona: &PgPersona,
+    auth: &Arc<HoneyAuth>,
+    tls: Option<&DbTls>,
+    warnings: &mut Vec<String>,
+) -> Result<Option<Arc<dyn TokenExchangeFactory>>, String> {
+    let gss = persona
+        .auth
+        .rules
+        .iter()
+        .any(|r| matches!(r.method, Method::Gss | Method::Sspi));
+    let exchanged = gss && persona.auth.gss.exchange;
+    match &desc.ntlm_persona {
+        None => {
+            if exchanged {
+                warnings.push(
+                    "the persona's gss/sspi rules exchange tokens but the service descriptor                      names no ntlm_persona: only the first token is captured"
+                        .to_owned(),
+                );
+            }
+            Ok(None)
+        }
+        Some(name) => {
+            if !exchanged {
+                warnings.push(format!(
+                    "NTLM persona {name} is named but the engine persona has no gss or sspi                      rule that exchanges tokens"
+                ));
+            }
+            crate::shared::credentials::ntlm_factory(
+                ctx,
+                name,
+                auth.clone(),
+                crate::shared::credentials::tls_bindings(tls),
+            )
+            .map(Some)
         }
     }
 }
@@ -517,6 +572,9 @@ struct PgSession {
     classifier: Arc<Classifier>,
     sink: RecorderSink,
     stop: CancellationToken,
+    cancels: Arc<CancelRegistry>,
+    tokens: Option<Arc<dyn TokenExchangeFactory>>,
+    ctx: SessionCtx,
 }
 
 impl PgHandler for PgSession {
@@ -546,5 +604,43 @@ impl PgHandler for PgSession {
 
     fn shutdown_signal(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.stop.cancelled())
+    }
+
+    fn token_exchange(&self) -> Option<&dyn TokenExchangeFactory> {
+        self.tokens.as_deref()
+    }
+
+    fn on_backend_key(&self, conn: &ConnInfo, pid: u32, secret: &[u8]) {
+        if !self.cancels.register(&conn.session_id, pid, secret) {
+            tracing::debug!(
+                session = %conn.session_id,
+                "cancel registry full: the session's key is not registered"
+            );
+        }
+    }
+
+    fn on_backend_end(&self, conn: &ConnInfo, _pid: u32) {
+        self.cancels.unregister(&conn.session_id);
+    }
+
+    fn on_cancel_request(&self, _conn: &ConnInfo, pid: u32, secret: &[u8]) {
+        // The engine reports the request itself (`CancelRequest`); this notes whether it named
+        // a live session of the surface. Published on the emitter directly: the connection
+        // closes right after, and its queue with it.
+        let matched = self.cancels.cancel(pid, secret);
+        let mut d = DatabaseDetail {
+            system: Some(SYSTEM.to_owned()),
+            command: Some("CancelRequest".to_owned()),
+            ..DatabaseDetail::default()
+        };
+        d.extra.insert("pid".into(), serde_json::json!(pid));
+        d.extra.insert("routed".into(), serde_json::json!(matched));
+        let event = database_event(&self.ctx, d);
+        let emitter = self.ctx.emitter.clone();
+        tokio::spawn(async move { emitter.emit(event).await });
+    }
+
+    fn cancel_signal(&self, conn: &ConnInfo) -> BoxFuture<'_, ()> {
+        self.cancels.signal(&conn.session_id)
     }
 }

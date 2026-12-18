@@ -15,6 +15,7 @@
 
 pub(crate) mod defaults;
 pub(crate) mod reuse;
+pub(crate) mod snapshot;
 pub(crate) mod window;
 pub(crate) mod wordlist;
 
@@ -25,19 +26,24 @@ use serde::{Deserialize, Serialize};
 
 pub use defaults::{DefaultCredentialDescriptor, DefaultCredentialList};
 pub use reuse::ReuseConfig;
+pub use snapshot::{
+    DETECTOR_SNAPSHOT_VERSION, DedupEntrySnapshot, DetectorRestoreReport, DetectorSnapshot,
+    FiredSnapshot, RecentSnapshot, ReusePairSnapshot, ScopeSnapshot, SourceScopeSnapshot,
+    WindowEventSnapshot, WindowSnapshot, WordlistSketchSnapshot,
+};
 pub use window::Thresholds;
 pub use wordlist::{SimilarityLink, WordlistConfig};
 
 use self::defaults::DefaultMatcher;
 use self::reuse::{ReuseInput, ReuseTracker};
-use self::window::{Ev, K, Trigger, WindowState};
+use self::window::{Ev, K, NextKeys, SCOPE_KEY, Trigger, WindowState};
 use self::wordlist::WordlistTracker;
 use crate::directory::{DirectoryMatch, MatchClass};
 use crate::finding::{
     Entities, EvidenceRef, Finding, FindingDetail, FindingKind, FindingVariant, Severity,
     SeverityPolicy, Window, finding_id,
 };
-use crate::keys::{KeyProvider, KeyedHash};
+use crate::keys::{KeyId, KeyProvider, KeyedHash};
 use crate::names::NormalizedName;
 use crate::observation::{CredentialRecord, SecretKind};
 use crate::timestamp::Timestamp;
@@ -60,6 +66,41 @@ impl Default for DistributedConfig {
             enabled: true,
             min_sources: 3,
             max_events: 65_536,
+        }
+    }
+}
+
+/// Attempt-count brute force, for secrets whose keyed hash is unique per exchange
+/// (challenge–response such as NTLM, hashes sent as such): "distinct secrets per user" is
+/// meaningless there, so the detector counts attempts per user name instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttemptConfig {
+    /// Enabled.
+    pub enabled: bool,
+    /// Kinds of secret counted this way (`challenge_response`, `hash`). Clear-text
+    /// passwords always go through the volume detectors instead.
+    pub kinds: Vec<SecretKind>,
+    /// Window length.
+    pub window_secs: u64,
+    /// Events kept per source.
+    pub max_events: usize,
+    /// Attempts against one user name from one source within the window.
+    pub min_attempts_per_user: u32,
+    /// Attempts against one user name across sources within the window (distributed
+    /// variant; needs `distributed.enabled` and `distributed.min_sources` sources).
+    pub distributed_min_attempts_per_user: u32,
+}
+
+impl Default for AttemptConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            kinds: vec![SecretKind::ChallengeResponse, SecretKind::Hash],
+            window_secs: 3600,
+            max_events: 2048,
+            min_attempts_per_user: 20,
+            distributed_min_attempts_per_user: 30,
         }
     }
 }
@@ -102,6 +143,8 @@ pub struct DetectionConfig {
     pub max_dedup_entries: usize,
     /// Evidence references attached to a pattern finding.
     pub max_evidence: usize,
+    /// Attempt-count brute force for challenge–response and hash attempts.
+    pub attempts: AttemptConfig,
 }
 
 impl Default for DetectionConfig {
@@ -123,6 +166,7 @@ impl Default for DetectionConfig {
             per_subject_realert_secs: 86_400,
             max_dedup_entries: 65_536,
             max_evidence: 8,
+            attempts: AttemptConfig::default(),
         }
     }
 }
@@ -157,6 +201,18 @@ impl Dedup {
     pub fn len(&self) -> usize {
         self.map.len()
     }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&String, &u64)> {
+        self.map.iter()
+    }
+
+    pub(crate) fn restore(&mut self, mut entries: Vec<(String, u64)>, cap: usize) {
+        self.map.clear();
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (k, t) in entries.into_iter().take(cap) {
+            self.map.entry(k).or_insert(t);
+        }
+    }
 }
 
 const MAX_FIRED: usize = 512;
@@ -176,9 +232,12 @@ struct Recent {
 struct ScopeState {
     short: WindowState,
     long: Option<WindowState>,
+    /// Attempt-count window (challenge–response, hashes).
+    attempts: Option<WindowState>,
     last_seen: u64,
     fired_short: HashMap<(FindingKind, K), u64>,
     fired_long: HashMap<(FindingKind, K), u64>,
+    fired_attempts: HashMap<(FindingKind, K), u64>,
     recent: VecDeque<Recent>,
     last_real_hit: Option<u64>,
     last_privileged_hit: Option<u64>,
@@ -188,6 +247,7 @@ impl ScopeState {
     fn new(cfg: &DetectionConfig, global: bool) -> Self {
         let short_ms = cfg.short_window_secs.saturating_mul(1000);
         let long_ms = cfg.long_window_secs.saturating_mul(1000);
+        let attempts_ms = cfg.attempts.window_secs.saturating_mul(1000);
         if global {
             return Self {
                 short: WindowState::new(
@@ -197,9 +257,13 @@ impl ScopeState {
                     true,
                 ),
                 long: None,
+                attempts: cfg.attempts.enabled.then(|| {
+                    WindowState::new(attempts_ms, cfg.distributed.max_events, u32::MAX, true)
+                }),
                 last_seen: 0,
                 fired_short: HashMap::new(),
                 fired_long: HashMap::new(),
+                fired_attempts: HashMap::new(),
                 recent: VecDeque::new(),
                 last_real_hit: None,
                 last_privileged_hit: None,
@@ -220,9 +284,14 @@ impl ScopeState {
                     false,
                 )
             }),
+            attempts: cfg
+                .attempts
+                .enabled
+                .then(|| WindowState::new(attempts_ms, cfg.attempts.max_events, u32::MAX, false)),
             last_seen: 0,
             fired_short: HashMap::new(),
             fired_long: HashMap::new(),
+            fired_attempts: HashMap::new(),
             recent: VecDeque::new(),
             last_real_hit: None,
             last_privileged_hit: None,
@@ -233,6 +302,79 @@ impl ScopeState {
         self.short
             .len()
             .saturating_add(self.long.as_ref().map_or(0, WindowState::len))
+            .saturating_add(self.attempts.as_ref().map_or(0, WindowState::len))
+    }
+
+    fn windows_mut(&mut self) -> impl Iterator<Item = &mut WindowState> {
+        std::iter::once(&mut self.short)
+            .chain(self.long.as_mut())
+            .chain(self.attempts.as_mut())
+    }
+
+    fn windows(&self) -> impl Iterator<Item = &WindowState> {
+        std::iter::once(&self.short)
+            .chain(self.long.as_ref())
+            .chain(self.attempts.as_ref())
+    }
+
+    /// Pushes `recent` and the hit times shared by every window of the scope.
+    fn note(&mut self, t: u64, recent: Recent, real: bool, privileged: bool, max_evidence: usize) {
+        self.last_seen = self.last_seen.max(t);
+        if real {
+            self.last_real_hit = Some(t);
+        }
+        if privileged {
+            self.last_privileged_hit = Some(t);
+        }
+        self.recent.push_back(recent);
+        while self.recent.len() > max_evidence {
+            self.recent.pop_front();
+        }
+    }
+}
+
+/// Re-keys a firing map through `map` (old key to next-pepper key); entries whose key has
+/// no mapping are dropped, scope-wide entries are kept.
+fn remap_fired(m: &mut HashMap<(FindingKind, K), u64>, map: &HashMap<K, K>) {
+    let old = std::mem::take(m);
+    for ((kind, k), t) in old {
+        let nk = if k == SCOPE_KEY {
+            Some(k)
+        } else {
+            map.get(&k).copied()
+        };
+        if let Some(nk) = nk {
+            let e = m.entry((kind, nk)).or_insert(t);
+            *e = (*e).max(t);
+        }
+    }
+}
+
+fn source_key(ip: IpAddr) -> K {
+    let mut k = [0u8; 16];
+    match ip {
+        IpAddr::V4(v4) => {
+            if let Some(dst) = k.get_mut(..4) {
+                dst.copy_from_slice(&v4.octets());
+            }
+        }
+        IpAddr::V6(v6) => k = v6.octets(),
+    }
+    k
+}
+
+fn recent_of(rec: &CredentialRecord) -> Recent {
+    Recent {
+        evidence: EvidenceRef {
+            record_id: rec.record_id.clone(),
+            session_id: rec.context.session_id.clone(),
+            observed_at: rec.context.observed_at,
+        },
+        username: clip_name(&rec.username_display()),
+        source: rec.context.source_ip,
+        decoy: rec.context.decoy_id.clone(),
+        product: rec.context.product.clone(),
+        service: rec.context.service.clone(),
     }
 }
 
@@ -294,6 +436,12 @@ pub struct DetectorStats {
     pub wordlist_sources: usize,
     /// De-duplication entries.
     pub dedup_entries: usize,
+    /// Events held in attempt-count windows (per source and all sources).
+    #[serde(default)]
+    pub attempt_events: usize,
+    /// Events dropped by a re-keying at the end of a dual-hash period (no next-pepper keys).
+    #[serde(default)]
+    pub rekey_dropped: u64,
 }
 
 /// What the engine knows about one record beyond the record itself.
@@ -309,11 +457,20 @@ pub(crate) struct Detectors {
     global: ScopeState,
     total_events: usize,
     burst_fired: HashMap<(FindingKind, K), u64>,
+    attempts_fired: HashMap<(FindingKind, K), u64>,
     reuse: ReuseTracker,
     wordlist: WordlistTracker,
     defaults: Option<DefaultMatcher>,
     dedup: Dedup,
     reported_links: HashSet<(IpAddr, IpAddr)>,
+    /// Pepper that will become current (dual-hash period): its hashes are kept beside the
+    /// state's own keys.
+    next_pepper: Option<KeyId>,
+    /// Pepper the state is keyed under (that of the latest record).
+    state_pepper: Option<KeyId>,
+    /// Pepper of the next-pepper keys held in the state.
+    state_next: Option<KeyId>,
+    rekey_dropped: u64,
 }
 
 impl Detectors {
@@ -326,12 +483,110 @@ impl Detectors {
             global,
             total_events: 0,
             burst_fired: HashMap::new(),
+            attempts_fired: HashMap::new(),
             reuse: ReuseTracker::default(),
             wordlist,
             defaults: None,
             dedup: Dedup::default(),
             reported_links: HashSet::new(),
+            next_pepper: None,
+            state_pepper: None,
+            state_next: None,
+            rekey_dropped: 0,
         }
+    }
+
+    /// Sets the pepper that will become current. While set, the detectors keep each
+    /// attempt's keys under it, so that the switch re-keys the state instead of
+    /// restarting it.
+    /// Clearing it keeps the next-pepper keys already held: the switch may still come.
+    pub fn set_next_pepper(&mut self, next: Option<KeyId>) {
+        if next.is_some() && self.state_next.is_some() && next != self.state_next {
+            self.strip_next();
+        }
+        self.next_pepper = next;
+    }
+
+    fn strip_next(&mut self) {
+        for s in self.scopes.values_mut() {
+            s.windows_mut().for_each(WindowState::strip_next);
+        }
+        self.global.windows_mut().for_each(WindowState::strip_next);
+        self.reuse.strip_next();
+        self.state_next = None;
+    }
+
+    /// Keys of `rec` under the next pepper, if it carries hashes under it.
+    fn next_hashes<'r>(
+        &self,
+        rec: &'r CredentialRecord,
+    ) -> Option<&'r crate::observation::AltHashes> {
+        let next = self.next_pepper.as_ref()?;
+        rec.alt_hashes.iter().find(|a| &a.pepper_id == next)
+    }
+
+    /// Notes the pepper of `rec`'s hashes. When it is the pepper whose keys the state holds
+    /// beside its own (the end of a dual-hash period), the state is re-keyed under it.
+    fn note_pepper(&mut self, rec: &CredentialRecord) {
+        let Some(p) = rec
+            .user_hash
+            .as_ref()
+            .or(rec.secret.secret_hash.as_ref())
+            .map(|h| &h.key_id)
+        else {
+            return;
+        };
+        if self.state_pepper.as_ref() == Some(p) {
+            return;
+        }
+        if self.state_pepper.is_some() && self.state_next.as_ref() == Some(p) {
+            self.rekey();
+        } else if self.state_next.is_some() {
+            self.strip_next();
+        }
+        self.state_pepper = Some(p.clone());
+    }
+
+    /// Switches every structure to the next-pepper keys it holds.
+    fn rekey(&mut self) {
+        let mut map: HashMap<K, K> = HashMap::new();
+        let all = self
+            .scopes
+            .values()
+            .flat_map(ScopeState::windows)
+            .chain(self.global.windows());
+        for w in all {
+            for e in w.events() {
+                if let Some(n) = e.next {
+                    map.insert(e.user, n.user);
+                    map.insert(e.secret, n.secret);
+                }
+            }
+        }
+        let mut dropped = 0usize;
+        for s in self.scopes.values_mut() {
+            for w in s.windows_mut() {
+                dropped = dropped.saturating_add(w.rekey());
+            }
+            remap_fired(&mut s.fired_short, &map);
+            remap_fired(&mut s.fired_long, &map);
+            remap_fired(&mut s.fired_attempts, &map);
+        }
+        for w in self.global.windows_mut() {
+            dropped = dropped.saturating_add(w.rekey());
+        }
+        remap_fired(&mut self.global.fired_short, &map);
+        remap_fired(&mut self.global.fired_long, &map);
+        remap_fired(&mut self.global.fired_attempts, &map);
+        remap_fired(&mut self.burst_fired, &map);
+        remap_fired(&mut self.attempts_fired, &map);
+        dropped = dropped.saturating_add(self.reuse.rekey());
+        self.total_events = self.scopes.values().map(ScopeState::events).sum();
+        self.rekey_dropped = self
+            .rekey_dropped
+            .saturating_add(u64::try_from(dropped).unwrap_or(u64::MAX));
+        self.state_next = None;
+        tracing::info!(dropped, "detector state re-keyed under the new pepper");
     }
 
     pub fn config(&self) -> &DetectionConfig {
@@ -357,6 +612,13 @@ impl Detectors {
             reuse_pairs: self.reuse.len(),
             wordlist_sources: self.wordlist.len(),
             dedup_entries: self.dedup.len(),
+            attempt_events: self
+                .scopes
+                .values()
+                .chain(std::iter::once(&self.global))
+                .map(|s| s.attempts.as_ref().map_or(0, WindowState::len))
+                .sum(),
+            rekey_dropped: self.rekey_dropped,
         }
     }
 
@@ -372,6 +634,17 @@ impl Detectors {
         let mut out = Vec::new();
         let t = rec.context.observed_at.unix_millis();
         self.default_credentials(rec, keys, env, policy, &mut out);
+        self.note_pepper(rec);
+
+        if rec.secret.kind != SecretKind::Plaintext
+            && self.cfg.attempts.enabled
+            && self.cfg.attempts.kinds.contains(&rec.secret.kind)
+        {
+            if let Some(user) = rec.user_hash.as_ref() {
+                self.observe_attempt(rec, user, ctx, env, policy, &mut out);
+            }
+            return out;
+        }
 
         let (Some(user), Some(secret), Some(pair)) = (
             rec.user_hash.as_ref(),
@@ -384,25 +657,25 @@ impl Detectors {
             return out;
         }
         let ip = rec.context.source_ip;
-        let source_key = {
-            let mut k = [0u8; 16];
-            match ip {
-                IpAddr::V4(v4) => {
-                    if let Some(dst) = k.get_mut(..4) {
-                        dst.copy_from_slice(&v4.octets());
-                    }
-                }
-                IpAddr::V6(v6) => k = v6.octets(),
-            }
-            k
-        };
+        let alt = self.next_hashes(rec);
+        let next = alt.and_then(|a| {
+            Some(NextKeys {
+                user: short_key(a.user_hash.as_ref()?),
+                secret: short_key(a.secret_hash.as_ref()?),
+                pair: short_key(a.pair_hash.as_ref()?),
+            })
+        });
+        if next.is_some() {
+            self.state_next.clone_from(&self.next_pepper);
+        }
         let ev = Ev {
             t,
             user: short_key(user),
             secret: short_key(secret),
             pair: short_key(pair),
-            source: source_key,
+            source: source_key(ip),
             email: ctx.name.is_some_and(NormalizedName::is_email_shaped),
+            next,
         };
         let class = ctx.directory.map(|d| d.class);
         let real = class.is_some_and(MatchClass::is_real);
@@ -410,18 +683,7 @@ impl Detectors {
             class,
             Some(MatchClass::RealPrivileged | MatchClass::RealExecutive)
         );
-        let recent = Recent {
-            evidence: EvidenceRef {
-                record_id: rec.record_id.clone(),
-                session_id: rec.context.session_id.clone(),
-                observed_at: rec.context.observed_at,
-            },
-            username: clip_name(&rec.username_display()),
-            source: ip,
-            decoy: rec.context.decoy_id.clone(),
-            product: rec.context.product.clone(),
-            service: rec.context.service.clone(),
-        };
+        let recent = recent_of(rec);
 
         // Per-source windows.
         self.ensure_scope(ip, t);
@@ -434,17 +696,7 @@ impl Detectors {
         let mut scope_snapshot: Option<(Vec<Recent>, bool, bool)> = None;
         if let Some(scope) = self.scopes.get_mut(&ip) {
             let before = scope.events();
-            scope.last_seen = scope.last_seen.max(t);
-            if real {
-                scope.last_real_hit = Some(t);
-            }
-            if privileged {
-                scope.last_privileged_hit = Some(t);
-            }
-            scope.recent.push_back(recent.clone());
-            while scope.recent.len() > max_evidence {
-                scope.recent.pop_front();
-            }
+            scope.note(t, recent.clone(), real, privileged, max_evidence);
             scope.short.push(ev);
             for trig in scope.short.evaluate(&ev, &self.cfg.short, None) {
                 let key = (trig.kind, trig.subkey);
@@ -515,17 +767,7 @@ impl Detectors {
         // All-sources window.
         if self.cfg.distributed.enabled {
             let g = &mut self.global;
-            g.last_seen = g.last_seen.max(t);
-            if real {
-                g.last_real_hit = Some(t);
-            }
-            if privileged {
-                g.last_privileged_hit = Some(t);
-            }
-            g.recent.push_back(recent.clone());
-            while g.recent.len() > max_evidence {
-                g.recent.pop_front();
-            }
+            g.note(t, recent.clone(), real, privileged, max_evidence);
             g.short.push(ev);
             let min_sources = self.cfg.distributed.min_sources.max(2);
             let mut triggers = Vec::new();
@@ -572,6 +814,9 @@ impl Detectors {
                 source: ip,
                 username: &username,
                 secret_hash: secret,
+                next: alt.and_then(|a| {
+                    Some((short_key(a.pair_hash.as_ref()?), a.secret_hash.as_ref()?))
+                }),
             },
         ) {
             let mut counts = BTreeMap::new();
@@ -622,14 +867,161 @@ impl Detectors {
             });
         }
 
-        // Word lists.
-        let mut prefix = [0u8; 8];
-        prefix.copy_from_slice(&secret.value[..8]);
+        // Word lists. During a dual-hash period both hashes are sketched, so that sources
+        // seen across the switch stay comparable.
+        let prefix_of = |h: &KeyedHash| {
+            let mut prefix = [0u8; 8];
+            prefix.copy_from_slice(&h.value[..8]);
+            u64::from_be_bytes(prefix)
+        };
+        let next_secret = alt.and_then(|a| a.secret_hash.as_ref()).map(prefix_of);
         self.wordlist
-            .observe(&self.cfg.wordlist, ip, u64::from_be_bytes(prefix), t);
+            .observe(&self.cfg.wordlist, ip, prefix_of(secret), t);
+        if let Some(p) = next_secret {
+            self.wordlist.observe(&self.cfg.wordlist, ip, p, t);
+        }
 
         self.enforce_budget(ip);
         out
+    }
+
+    /// Attempt-count brute force for one challenge–response or hash attempt.
+    fn observe_attempt(
+        &mut self,
+        rec: &CredentialRecord,
+        user: &KeyedHash,
+        ctx: &RecordContext<'_>,
+        env: &dyn rsh_base::Env,
+        policy: &SeverityPolicy,
+        out: &mut Vec<Finding>,
+    ) {
+        let t = rec.context.observed_at.unix_millis();
+        let ip = rec.context.source_ip;
+        let next = self
+            .next_hashes(rec)
+            .and_then(|a| a.user_hash.as_ref())
+            .map(|u| NextKeys {
+                user: short_key(u),
+                secret: SCOPE_KEY,
+                pair: SCOPE_KEY,
+            });
+        if next.is_some() {
+            self.state_next.clone_from(&self.next_pepper);
+        }
+        let ev = Ev {
+            t,
+            user: short_key(user),
+            secret: SCOPE_KEY,
+            pair: SCOPE_KEY,
+            source: source_key(ip),
+            email: ctx.name.is_some_and(NormalizedName::is_email_shaped),
+            next,
+        };
+        let class = ctx.directory.map(|d| d.class);
+        let real = class.is_some_and(MatchClass::is_real);
+        let privileged = matches!(
+            class,
+            Some(MatchClass::RealPrivileged | MatchClass::RealExecutive)
+        );
+        let recent = recent_of(rec);
+        let acfg = self.cfg.attempts.clone();
+        let window_ms = acfg.window_secs.saturating_mul(1000);
+        let realert_ms = self.cfg.realert_after_secs.saturating_mul(1000);
+        let long_ms = self.cfg.long_window_secs.saturating_mul(1000);
+        let max_evidence = self.cfg.max_evidence.max(1);
+
+        self.ensure_scope(ip, t);
+        let mut local: Option<(Trigger, Vec<Recent>, bool, bool)> = None;
+        if let Some(scope) = self.scopes.get_mut(&ip) {
+            let before = scope.events();
+            scope.note(t, recent.clone(), real, privileged, max_evidence);
+            let mut trig = None;
+            if let Some(w) = scope.attempts.as_mut() {
+                w.push(ev);
+                if let Some(tr) = w.evaluate_attempts(&ev, acfg.min_attempts_per_user, None) {
+                    let key = (tr.kind, tr.subkey);
+                    if !fired_within(&scope.fired_attempts, &key, t, realert_ms) {
+                        note_fired(&mut scope.fired_attempts, key, t, window_ms.max(realert_ms));
+                        note_fired(&mut self.attempts_fired, key, t, window_ms);
+                        trig = Some(tr);
+                    }
+                }
+            }
+            let after = scope.events();
+            self.total_events = self
+                .total_events
+                .saturating_add(after)
+                .saturating_sub(before);
+            if let Some(tr) = trig {
+                let real_recent = scope
+                    .last_real_hit
+                    .is_some_and(|h| t.saturating_sub(h) < long_ms);
+                let priv_recent = scope
+                    .last_privileged_hit
+                    .is_some_and(|h| t.saturating_sub(h) < long_ms);
+                local = Some((
+                    tr,
+                    scope.recent.iter().cloned().collect(),
+                    real_recent,
+                    priv_recent,
+                ));
+            }
+        }
+        if let Some((tr, list, r, p)) = &local {
+            out.push(self.pattern_finding(
+                rec,
+                tr,
+                FindingVariant::Burst,
+                list,
+                *r,
+                *p,
+                env,
+                policy,
+            ));
+        }
+
+        if self.cfg.distributed.enabled {
+            let min_sources = self.cfg.distributed.min_sources.max(2);
+            let g = &mut self.global;
+            g.note(t, recent, real, privileged, max_evidence);
+            let mut trig = None;
+            if let Some(w) = g.attempts.as_mut() {
+                w.push(ev);
+                if let Some(tr) = w.evaluate_attempts(
+                    &ev,
+                    acfg.distributed_min_attempts_per_user,
+                    Some(min_sources),
+                ) {
+                    let key = (tr.kind, tr.subkey);
+                    if !fired_within(&self.attempts_fired, &key, t, window_ms)
+                        && !fired_within(&g.fired_attempts, &key, t, realert_ms)
+                    {
+                        note_fired(&mut g.fired_attempts, key, t, realert_ms);
+                        trig = Some(tr);
+                    }
+                }
+            }
+            if let Some(tr) = trig {
+                let list: Vec<Recent> = g.recent.iter().cloned().collect();
+                let r = g
+                    .last_real_hit
+                    .is_some_and(|h| t.saturating_sub(h) < window_ms);
+                let p = g
+                    .last_privileged_hit
+                    .is_some_and(|h| t.saturating_sub(h) < window_ms);
+                out.push(self.pattern_finding(
+                    rec,
+                    &tr,
+                    FindingVariant::Distributed,
+                    &list,
+                    r,
+                    p,
+                    env,
+                    policy,
+                ));
+            }
+        }
+        self.enforce_budget(ip);
     }
 
     fn ensure_scope(&mut self, ip: IpAddr, t: u64) {

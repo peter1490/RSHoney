@@ -21,6 +21,10 @@ product:
   deployment:
     compose: lab/refs/wordpress-7.2.0/compose.yaml
     service: wp-b
+    # fresh_server probes (corpus format 2): restart this service's container before each run.
+    # The socat gateway accepts at once, so the settle pause is what lets the server start.
+    restart: [docker, restart, rshlab-wordpress-7-2-0-wp-b-1]
+    restart_settle_ms: 3000
     network: rshlab-wordpress-7-2-0_lab
     internal_http: wp-b:80
     internal_https: wp-b:443

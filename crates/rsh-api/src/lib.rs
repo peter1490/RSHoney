@@ -22,6 +22,7 @@ pub mod etag;
 pub mod http;
 pub mod ids;
 pub mod list;
+pub mod metrics;
 pub mod modules;
 pub mod server;
 pub mod store;

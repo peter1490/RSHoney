@@ -35,7 +35,7 @@ pub mod surface;
 pub mod wire;
 
 pub use events::{ClientSyn, ConnId, NetEvent};
-pub use limits::StackLimits;
+pub use limits::{ExtendedLimits, StackLimits};
 pub use persona::NetPersona;
 pub use stack::{
     Accepted, Actions, AppEvent, ConnError, ConnStatus, Datagram, Stack, StackConfig, StackError,

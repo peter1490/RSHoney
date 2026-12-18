@@ -62,6 +62,7 @@ fn events_serialise_with_tags() {
             destination_port: 80,
             session: None,
             tls: false,
+            gateway: None,
         },
         protocol: Protocol::Http,
         summary: "GET c2.example/".into(),

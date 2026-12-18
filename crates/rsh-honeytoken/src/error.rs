@@ -60,6 +60,9 @@ pub enum HoneytokenError {
         /// Why.
         reason: String,
     },
+    /// The registry store failed (I/O, corrupt journal, limit reached).
+    #[error("registry storage: {0}")]
+    Storage(String),
     /// Invariant violation inside the library. Should not happen; report it.
     #[error("internal error: {0}")]
     Internal(String),

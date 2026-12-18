@@ -105,6 +105,7 @@ pub fn snapshot(version: u64) -> DirectorySnapshot {
             upn_suffixes: vec!["corp.example".into()],
             email_domains: vec!["example.com".into()],
             naming_patterns: vec![r"^[a-z]+\.[a-z]+$".into()],
+            ..OrgNaming::default()
         },
         accounts: vec![
             acct("u1", "jdoe", AccountFlags::default()),

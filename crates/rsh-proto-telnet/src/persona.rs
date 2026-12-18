@@ -318,6 +318,159 @@ pub struct Negotiation {
     /// `SB TTYPE SEND` requests sent in total: after each `IS` that differs from the previous
     /// one, the server asks again until this count (RFC 1091 cycling). 0 disables re-asking.
     pub ttype_requests: u8,
+    /// `IAC x` (other than `IAC SE` and `IAC IAC`) inside a subnegotiation.
+    #[serde(default)]
+    pub subneg_iac: SubnegIac,
+    /// Subnegotiations for options that are not enabled.
+    #[serde(default)]
+    pub subneg_when_disabled: DisabledSubneg,
+    /// Negotiation beyond `limits.negotiations_per_option`.
+    #[serde(default)]
+    pub over_budget: OverBudget,
+    /// Fixed answers to client subnegotiations, by payload prefix.
+    #[serde(default)]
+    pub subneg_replies: Vec<SubnegReply>,
+    /// `CHARSET` (RFC 2066) requests from the client. Absent: recorded only.
+    #[serde(default)]
+    pub charset: Option<CharsetRules>,
+    /// `LINEMODE` (RFC 1184) answers. Absent: recorded only.
+    #[serde(default)]
+    pub linemode: Option<LinemodeRules>,
+    /// `START_TLS`: absent, the option's subnegotiations are recorded only.
+    #[serde(default)]
+    pub start_tls: Option<StartTlsRules>,
+}
+
+/// `IAC x` inside a subnegotiation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubnegIac {
+    /// It ends the subnegotiation (reported as malformed) and `x` is processed as a command.
+    #[default]
+    EndAndProcess,
+    /// It ends the subnegotiation (malformed); `x` is dropped.
+    EndAndDrop,
+    /// Both bytes stay in the payload and the subnegotiation goes on to `IAC SE` (reported
+    /// as malformed).
+    Keep,
+}
+
+/// Subnegotiations for options that are not enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisabledSubneg {
+    /// Parsed, recorded, flagged and used (terminal type, window size, environment).
+    #[default]
+    Use,
+    /// Parsed, recorded and flagged, but not used and not answered.
+    RecordOnly,
+}
+
+/// Negotiation beyond the per-option budget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverBudget {
+    /// Ignored, no reply.
+    #[default]
+    Ignore,
+    /// `WILL` gets `DONT`, `DO` gets `WONT` (no state change); `WONT` and `DONT` nothing.
+    Refuse,
+}
+
+/// A fixed answer to a client subnegotiation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubnegReply {
+    /// Option of the client's subnegotiation.
+    pub option: TelnetOption,
+    /// Payload prefix that selects this answer (empty: any payload).
+    #[serde(default)]
+    pub prefix: HexBytes,
+    /// What is sent.
+    pub reply: Vec<OutItem>,
+    /// Times it may fire per connection.
+    #[serde(default = "one_u32")]
+    pub max_times: u32,
+}
+
+fn one_u32() -> u32 {
+    1
+}
+
+/// Answers to `CHARSET REQUEST`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CharsetRules {
+    /// Character sets the server accepts, in its order of preference (compared without
+    /// case). The first one the client offers is `ACCEPTED`; none: `REJECTED`.
+    pub accept: Vec<String>,
+    /// Requests answered per connection (later ones are recorded only).
+    #[serde(default = "one_u32")]
+    pub max_answers: u32,
+}
+
+/// Answers to the client's `LINEMODE` subnegotiations.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinemodeRules {
+    /// A client `MODE mask` without `MODE_ACK` is answered with `MODE (mask & mode_mask)`.
+    /// Absent: not answered.
+    #[serde(default)]
+    pub mode_mask: Option<u8>,
+    /// The client's `SLC` list.
+    #[serde(default)]
+    pub slc: SlcAnswer,
+    /// Answers sent per connection, all kinds together (loop guard).
+    #[serde(default = "default_linemode_answers")]
+    pub max_answers: u32,
+}
+
+fn default_linemode_answers() -> u32 {
+    16
+}
+
+/// Answer to an `SLC` list.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SlcAnswer {
+    /// Not answered.
+    #[default]
+    Ignore,
+    /// Every triplet without `SLC_ACK` is sent back with `SLC_ACK` set (the client's values
+    /// agreed).
+    Ack,
+    /// `SB LINEMODE SLC <hex>` (the server's own values).
+    Fixed {
+        /// Triplets.
+        hex: HexBytes,
+    },
+}
+
+/// `START_TLS`: once the client sends `SB START_TLS FOLLOWS`, the TLS handshake runs through
+/// the handler's `TlsUpgrader`. The server's own `DO START_TLS` and `SB START_TLS FOLLOWS`
+/// come from the opening and the option's `on_remote_enabled`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartTlsRules {
+    /// The client's FOLLOWS starts the handshake only after the server sent its own.
+    #[serde(default)]
+    pub require_server_follows: bool,
+    /// After the handshake, every option is back to its initial (disabled) state.
+    #[serde(default)]
+    pub reset_options: bool,
+    /// Sent over TLS right after the handshake (for example the opening negotiation again).
+    #[serde(default)]
+    pub after_handshake: Vec<OutItem>,
+    /// The handshake may happen only before login completes.
+    #[serde(default)]
+    pub only_before_login: bool,
+    /// Longest handshake.
+    #[serde(default = "default_tls_timeout")]
+    pub handshake_timeout_secs: u64,
+}
+
+fn default_tls_timeout() -> u64 {
+    30
 }
 
 /// A line terminator.
@@ -360,6 +513,25 @@ pub struct InputRules {
     pub non_printable: NonPrintable,
     /// Echo of a terminator when echo is on.
     pub echo_newline: HexBytes,
+    /// `echo_newline` is sent even when echo is `none` (for example after a password).
+    #[serde(default)]
+    pub echo_newline_without_echo: bool,
+    /// Echo of `kill`, sent once. Absent: `erase_echo` once per erased character.
+    #[serde(default)]
+    pub kill_echo: Option<HexBytes>,
+    /// Bytes ≥ 0x80 are printable (echoed). Otherwise they are non-printable.
+    #[serde(default = "yes")]
+    pub high_bytes_printable: bool,
+    /// ESC marks a line as binary (like other control bytes).
+    #[serde(default)]
+    pub escape_marks_binary: bool,
+    /// Terminators accepted while the client's `BINARY` is enabled. Absent: `line_endings`.
+    #[serde(default)]
+    pub binary_line_endings: Option<Vec<Terminator>>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Conversion of bare line breaks in backend output.
@@ -390,6 +562,14 @@ pub struct OutputRules {
     pub bare_lf: BareLf,
     /// Bare CR in backend output.
     pub bare_cr: BareCr,
+    /// A CR at the end of a backend chunk waits for the next chunk to choose between CR LF and
+    /// CR NUL. Otherwise it is completed at once.
+    #[serde(default = "yes")]
+    pub hold_cr_across_chunks: bool,
+    /// While the server's `BINARY` is enabled, backend output is sent unconverted (only `IAC`
+    /// doubled).
+    #[serde(default)]
+    pub binary_unconverted: bool,
 }
 
 /// What a login step collects.
@@ -474,6 +654,16 @@ pub struct LoginRules {
     /// Principal when `steps` is empty.
     #[serde(default)]
     pub open_principal: String,
+    /// The environment's `USER` also fills the user-name step on later attempts.
+    #[serde(default)]
+    pub environ_user_on_retry: bool,
+    /// A `USER` that arrives while the first user-name prompt waits (nothing typed yet) fills
+    /// it and the script moves on. Otherwise only a `USER` received before the prompt counts.
+    #[serde(default)]
+    pub environ_user_late: bool,
+    /// A line discarded as over-long shows the current prompt again.
+    #[serde(default = "yes")]
+    pub reprompt_after_discard: bool,
 }
 
 /// Input handling in the session.
@@ -500,6 +690,9 @@ pub struct SessionRules {
     /// Sent when the backend ends, before closing. Absent: nothing.
     #[serde(default)]
     pub exit_text: Option<Template>,
+    /// Session echo only once `WILL ECHO` is agreed. Absent: `login.echo_requires_will_echo`.
+    #[serde(default)]
+    pub echo_requires_will_echo: Option<bool>,
 }
 
 /// Effect of `IAC IP` or `IAC BRK` during login.
@@ -521,8 +714,11 @@ pub struct InbandRules {
     /// Answer to `IAC AYT`. Absent: ignored.
     #[serde(default)]
     pub ayt: Option<Template>,
-    /// `IAC IP` / `IAC BRK` during login.
+    /// `IAC IP` (and `IAC BRK` unless `break_at_login` is set) during login.
     pub interrupt_at_login: InterruptAction,
+    /// `IAC BRK` during login. Absent: `interrupt_at_login`.
+    #[serde(default)]
+    pub break_at_login: Option<InterruptAction>,
     /// `IAC EC` and `IAC EL` edit the current line.
     pub erase_commands: bool,
 }
@@ -577,6 +773,13 @@ pub struct Limits {
     /// Input bytes held while the engine waits (opening, failure delay, backend backlog);
     /// beyond, input is dropped. At least 4096.
     pub held_input_max: usize,
+    /// Bytes read from the connection at a time (512 to 65536).
+    #[serde(default = "default_read_buffer")]
+    pub read_buffer: usize,
+}
+
+fn default_read_buffer() -> usize {
+    4096
 }
 
 /// Timeouts.
@@ -683,6 +886,46 @@ impl TelnetPersona {
             4096,
             1 << 24,
         )?;
+        range("limits.read_buffer", l.read_buffer as u64, 512, 65_536)?;
+        let n = &self.negotiation;
+        for (k, r) in n.subneg_replies.iter().enumerate() {
+            check_items(
+                &format!("negotiation.subneg_replies[{k}].reply"),
+                &r.reply,
+                l.subneg_max,
+            )?;
+        }
+        if let Some(c) = &n.charset {
+            for (k, name) in c.accept.iter().enumerate() {
+                if name.is_empty() || name.len() > 64 || !name.is_ascii() {
+                    return Err(perr(
+                        format!("negotiation.charset.accept[{k}]"),
+                        "1 to 64 ASCII characters",
+                    ));
+                }
+            }
+        }
+        if let Some(lm) = &n.linemode
+            && let SlcAnswer::Fixed { hex } = &lm.slc
+            && (hex.0.is_empty() || hex.0.len() % 3 != 0 || hex.0.len() > l.subneg_max.max(64))
+        {
+            return Err(perr(
+                "negotiation.linemode.slc.hex",
+                "whole triplets, within limits.subneg_max",
+            ));
+        }
+        if let Some(t) = &n.start_tls {
+            check_items(
+                "negotiation.start_tls.after_handshake",
+                &t.after_handshake,
+                l.subneg_max,
+            )?;
+        }
+        if let Some(e) = &self.input.binary_line_endings
+            && e.is_empty()
+        {
+            return Err(perr("input.binary_line_endings", "at least one terminator"));
+        }
         let t = &self.timeouts;
         range("timeouts.idle_secs", t.idle_secs, 1, 86_400)?;
         if let Some(v) = t.login_secs {

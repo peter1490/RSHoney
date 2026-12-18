@@ -26,6 +26,7 @@ import {
   type ModuleMockFactory,
 } from '@/api/mock/kit';
 import { HOSTILE } from '@/api/mock/hostile';
+import { toHex, utf8 } from '@/lib/bytes';
 import { PRODUCT_BY_KEY, type MockSession } from '@/api/mock/world';
 import { DIRECTORY, PRODUCTION_SYSTEMS } from '@/api/mock/world/catalog';
 import type * as S from '@/api/schemas';
@@ -176,7 +177,8 @@ export function createCredentialsBackend(ctx: MockContext, options: CredentialsM
     usersBySource.set(ip, set);
   }
   const seqBySource = new Map<string, number>();
-  const secrets = new Map<string, S.CapturedSecretSchema>();
+  /** Revealed secrets in rsh-credintel's form (`Revealed.secret`). */
+  const secrets = new Map<string, { type: 'password'; text: string; hex: string }>();
   const passwordOf = new Map<string, string>();
   const keyedHash = (password: string) => fakeSha256(`${ctx.seed}:secret-key:${password}`);
 
@@ -196,7 +198,7 @@ export function createCredentialsBackend(ctx: MockContext, options: CredentialsM
       const username = cred.principal ?? '';
       const service = cred.service ?? session.summary.protocol ?? 'unknown';
       const id = typedId(ctx.rng(`cra:${tx.id}`), 'cra');
-      secrets.set(id, { kind: 'plaintext', password });
+      secrets.set(id, { type: 'password', text: password, hex: toHex(utf8(password)) });
       passwordOf.set(id, password);
       return {
         id,

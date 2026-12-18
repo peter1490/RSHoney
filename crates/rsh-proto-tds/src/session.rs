@@ -1,5 +1,6 @@
 //! The connection state machine.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,12 +12,14 @@ use tokio::time::Instant;
 
 use crate::SERVICE;
 use crate::TdsSummary;
+use crate::codec::bulk::{self, BulkLimits};
 use crate::codec::login7::{self, FedAuthRequest, Login7, LoginLimits, fedauth_library};
-use crate::codec::packet::{Assembler, Message, frame, ptype, status};
+use crate::codec::packet::{Assembler, HEADER_LEN, Message, PacketHeader, frame, ptype, status};
 use crate::codec::prelogin;
 use crate::codec::request::{
     RpcLimits, parse_fed_auth_token, parse_rpc, parse_sql_batch, parse_transaction_manager, tm,
 };
+use crate::codec::smp::{self, flags as smp_flags};
 use crate::codec::token::{TokenWriter, is_wide};
 use crate::codec::types::code;
 use crate::codec::ucs2;
@@ -24,9 +27,10 @@ use crate::events::{
     AnomalyKind, AnswerInfo, CallSummary, EndReason, FailureReason, MissRequest, ParamSummary,
     ResponseSource, TdsEvent, TdsEventKind, TlsOutcome,
 };
-use crate::handler::TdsHandler;
+use crate::handler::{RelayAnswer, RelayRequest, TdsHandler};
 use crate::persona::{
-    EncMode, Failure, HeaderSpid, PacketIdMode, PreloginValue, Reaction, StrictMode, TdsPersona,
+    EncMode, Failure, HeaderSpid, MarsConfig, PacketIdMode, PreloginValue, Reaction, RelayMode,
+    StrictMode, TdsPersona,
 };
 use crate::responder::{Answer, Request, RequestContext, SessionView, statement_of};
 use crate::spec::{LoginAckData, RenderCtx, TokenSpec, render};
@@ -95,6 +99,173 @@ pub(crate) struct Session {
     rpcs: u32,
     misses: u32,
     messages: u64,
+    /// SMP state once the client multiplexes (MARS).
+    mars: Option<Mars>,
+    /// SMP session of the message being answered.
+    mars_sid: Option<u16>,
+}
+
+/// One SMP session.
+struct SmpSession {
+    assembler: Assembler,
+    /// TDS bytes received that do not yet form a packet.
+    pending: Vec<u8>,
+    /// Last DATA sequence number received.
+    recv_seq: u32,
+    /// Highest sequence number the client may send (as last told).
+    granted: u32,
+    /// Last DATA sequence number sent.
+    send_seq: u32,
+    /// Highest sequence number the client accepts.
+    peer_window: u32,
+}
+
+#[derive(Default)]
+struct Mars {
+    sessions: BTreeMap<u16, SmpSession>,
+    ready: VecDeque<(u16, Message)>,
+}
+
+/// What handling one SMP packet produced.
+#[derive(Default)]
+struct SmpOutcome {
+    anomalies: Vec<String>,
+    send: Vec<u8>,
+    end: Option<EndReason>,
+}
+
+/// `a` is at most `b` in sequence-number arithmetic.
+fn seq_le(a: u32, b: u32) -> bool {
+    b.wrapping_sub(a) < (1 << 31)
+}
+
+impl Mars {
+    /// Handles one SMP packet.
+    fn handle(
+        &mut self,
+        cfg: &MarsConfig,
+        h: smp::SmpHeader,
+        payload: Vec<u8>,
+        max_packet: usize,
+        max_message: usize,
+    ) -> SmpOutcome {
+        let mut o = SmpOutcome::default();
+        match h.flags {
+            smp_flags::SYN => {
+                if self.sessions.contains_key(&h.sid) {
+                    o.anomalies
+                        .push(format!("SYN for open SMP session {}", h.sid));
+                } else if self.sessions.len() >= cfg.max_sessions {
+                    o.anomalies
+                        .push(format!("more than {} SMP sessions", cfg.max_sessions));
+                    o.end = Some(EndReason::PolicyClose);
+                } else {
+                    self.sessions.insert(
+                        h.sid,
+                        SmpSession {
+                            assembler: Assembler::new(max_message),
+                            pending: Vec::new(),
+                            recv_seq: 0,
+                            granted: cfg.window,
+                            send_seq: 0,
+                            peer_window: h.window,
+                        },
+                    );
+                }
+            }
+            smp_flags::ACK => match self.sessions.get_mut(&h.sid) {
+                Some(s) => s.peer_window = h.window,
+                None => o
+                    .anomalies
+                    .push(format!("ACK for unknown SMP session {}", h.sid)),
+            },
+            smp_flags::FIN => match self.sessions.remove(&h.sid) {
+                Some(s) => {
+                    self.ready.retain(|(sid, _)| *sid != h.sid);
+                    if cfg.answer_fin {
+                        let window = s.recv_seq.wrapping_add(cfg.window);
+                        o.send = smp::encode(smp_flags::FIN, h.sid, s.send_seq, window, &[]);
+                    }
+                }
+                None => o
+                    .anomalies
+                    .push(format!("FIN for unknown SMP session {}", h.sid)),
+            },
+            smp_flags::DATA => {
+                let Some(s) = self.sessions.get_mut(&h.sid) else {
+                    o.anomalies
+                        .push(format!("DATA for unknown SMP session {}", h.sid));
+                    o.end = Some(EndReason::PolicyClose);
+                    return o;
+                };
+                if h.seq != s.recv_seq.wrapping_add(1) {
+                    o.anomalies.push(format!(
+                        "SMP session {} sequence {} after {}",
+                        h.sid, h.seq, s.recv_seq
+                    ));
+                }
+                if !seq_le(h.seq, s.granted) {
+                    o.anomalies.push(format!(
+                        "SMP session {} sequence {} beyond the window {}",
+                        h.sid, h.seq, s.granted
+                    ));
+                }
+                s.recv_seq = h.seq;
+                s.peer_window = h.window;
+                if s.pending.len().saturating_add(payload.len()) > max_packet.saturating_mul(2) {
+                    o.end = Some(EndReason::InputLimit);
+                    return o;
+                }
+                s.pending.extend_from_slice(&payload);
+                let mut completed = false;
+                while let Some(ph) = PacketHeader::parse(&s.pending) {
+                    let len = usize::from(ph.length);
+                    if len < HEADER_LEN || len > max_packet {
+                        o.anomalies.push(format!(
+                            "TDS packet length {} in SMP session {}",
+                            ph.length, h.sid
+                        ));
+                        o.end = Some(EndReason::PolicyClose);
+                        return o;
+                    }
+                    if s.pending.len() < len {
+                        break;
+                    }
+                    let pkt: Vec<u8> = s.pending.drain(..len).collect();
+                    match s
+                        .assembler
+                        .push(ph, pkt.get(HEADER_LEN..).unwrap_or_default())
+                    {
+                        Ok(Some(m)) => {
+                            completed = true;
+                            if self.ready.len() >= cfg.max_backlog {
+                                o.anomalies
+                                    .push(format!("more than {} queued messages", cfg.max_backlog));
+                                o.end = Some(EndReason::InputLimit);
+                                return o;
+                            }
+                            self.ready.push_back((h.sid, m));
+                        }
+                        Ok(None) => {}
+                        Err(fe) => {
+                            o.anomalies.push(fe.to_string());
+                            o.end = Some(EndReason::PolicyClose);
+                            return o;
+                        }
+                    }
+                }
+                // The client has used its window and no answer will move it: grant more.
+                if !completed && seq_le(s.granted, s.recv_seq) {
+                    s.granted = s.recv_seq.wrapping_add(cfg.window);
+                    o.send = smp::encode(smp_flags::ACK, h.sid, s.send_seq, s.granted, &[]);
+                }
+            }
+            other => o
+                .anomalies
+                .push(format!("SMP flags {other:#04x} on session {}", h.sid)),
+        }
+        o
+    }
 }
 
 fn cap_chars(s: &str, n: usize) -> (String, bool) {
@@ -168,6 +339,43 @@ fn token_text(token: &[u8]) -> String {
             _ => hex::encode(token),
         },
     }
+}
+
+/// Claims of a JSON Web Token used to name the account (unverified: the signature is not
+/// checked). Returns (account, tenant).
+fn jwt_identity(token: &str) -> (Option<String>, Option<String>) {
+    use base64::Engine as _;
+    let claims = token
+        .split('.')
+        .nth(1)
+        .filter(|p| p.len() <= 64 * 1024)
+        .and_then(|p| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(p.trim_end_matches('='))
+                .ok()
+        })
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let Some(serde_json::Value::Object(c)) = claims else {
+        return (None, None);
+    };
+    let text = |k: &str| {
+        c.get(k)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| cap_chars(s, 256).0)
+    };
+    let account = [
+        "upn",
+        "unique_name",
+        "preferred_username",
+        "email",
+        "appid",
+        "oid",
+        "sub",
+    ]
+    .iter()
+    .find_map(|k| text(k));
+    (account, text("tid"))
 }
 
 async fn pause(d: Duration) {
@@ -252,6 +460,8 @@ impl Session {
             rpcs: 0,
             misses: 0,
             messages: 0,
+            mars: None,
+            mars_sid: None,
             wire,
             shared,
             persona,
@@ -351,13 +561,31 @@ impl Session {
                 state: "write".into(),
             },
             WireError::Io(error) => EndReason::Io { error },
-            WireError::Framing(_) => EndReason::PolicyClose,
+            WireError::Framing(_) | WireError::Smp(_) => EndReason::PolicyClose,
             WireError::InputLimit => EndReason::InputLimit,
             WireError::Shutdown => EndReason::Shutdown,
         }
     }
 
     async fn read_message(&mut self, phase: Phase) -> Flow<Message> {
+        if self.logged_in && self.persona.mars.is_some() {
+            if self.mars.is_none() {
+                let (deadline, what) = self.deadline(phase);
+                let sd = self.shutdown_fn();
+                let first = self
+                    .wire
+                    .peek(deadline, sd)
+                    .await
+                    .map_err(|e| self.wire_end(e, what))?;
+                if first == smp::SMID {
+                    self.mars = Some(Mars::default());
+                }
+            }
+            if self.mars.is_some() {
+                return self.read_mars_message(phase).await;
+            }
+        }
+        self.mars_sid = None;
         loop {
             let (deadline, what) = self.deadline(phase);
             let max = self.persona.limits.max_packet_len;
@@ -382,6 +610,109 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// The next message of any SMP session.
+    async fn read_mars_message(&mut self, phase: Phase) -> Flow<Message> {
+        loop {
+            if let Some((sid, m)) = self.mars.as_mut().and_then(|m| m.ready.pop_front()) {
+                self.mars_sid = Some(sid);
+                return Ok(m);
+            }
+            let (deadline, what) = self.deadline(phase);
+            self.mars_step(deadline, what).await?;
+        }
+    }
+
+    /// Reads and handles one SMP packet.
+    async fn mars_step(&mut self, deadline: Instant, what: &str) -> Flow<()> {
+        let Some(cfg) = self.persona.mars.clone() else {
+            return Err(EndReason::PolicyClose);
+        };
+        let lim = &self.persona.limits;
+        let (max_packet, max_message) = (lim.max_packet_len, lim.max_message_bytes);
+        let sd = self.shutdown_fn();
+        let read = self
+            .wire
+            .read_smp(deadline, max_packet.saturating_add(smp::HEADER_LEN), sd)
+            .await;
+        let (h, payload) = match read {
+            Ok(p) => p,
+            Err(WireError::Smp(e)) => {
+                self.anomaly(AnomalyKind::Framing, e);
+                return Err(EndReason::PolicyClose);
+            }
+            Err(e) => return Err(self.wire_end(e, what)),
+        };
+        let o = self.mars.get_or_insert_with(Mars::default).handle(
+            &cfg,
+            h,
+            payload,
+            max_packet,
+            max_message,
+        );
+        for a in o.anomalies {
+            self.anomaly(AnomalyKind::Framing, a);
+        }
+        if !o.send.is_empty() {
+            self.wire
+                .write_all(&o.send)
+                .await
+                .map_err(|e| self.wire_end(e, "write"))?;
+        }
+        match o.end {
+            Some(r) => Err(r),
+            None => Ok(()),
+        }
+    }
+
+    /// Sends framed TDS packets on SMP session `sid`, one DATA packet each, within the
+    /// client's window (waiting for its ACKs when the window is used up).
+    async fn send_smp(&mut self, sid: u16, mut rest: &[u8]) -> Flow<()> {
+        let Some(cfg) = self.persona.mars.clone() else {
+            return Ok(());
+        };
+        let mut out = Vec::new();
+        while !rest.is_empty() {
+            let len = PacketHeader::parse(rest)
+                .map(|h| usize::from(h.length))
+                .filter(|l| *l >= HEADER_LEN)
+                .unwrap_or(rest.len())
+                .min(rest.len());
+            let (pkt, tail) = rest.split_at(len);
+            rest = tail;
+            let wait_until = Instant::now() + Duration::from_secs(self.persona.timeouts.write_secs);
+            loop {
+                let Some(s) = self.mars.as_mut().and_then(|m| m.sessions.get_mut(&sid)) else {
+                    // The client closed the session: the rest of the answer is dropped.
+                    return Ok(());
+                };
+                if seq_le(s.send_seq.wrapping_add(1), s.peer_window) {
+                    s.send_seq = s.send_seq.wrapping_add(1);
+                    s.granted = s.recv_seq.wrapping_add(cfg.window);
+                    out.extend(smp::encode(
+                        smp_flags::DATA,
+                        sid,
+                        s.send_seq,
+                        s.granted,
+                        pkt,
+                    ));
+                    break;
+                }
+                if !out.is_empty() {
+                    let b = std::mem::take(&mut out);
+                    self.wire
+                        .write_all(&b)
+                        .await
+                        .map_err(|e| self.wire_end(e, "write"))?;
+                }
+                self.mars_step(wait_until, "write").await?;
+            }
+        }
+        self.wire
+            .write_all(&out)
+            .await
+            .map_err(|e| self.wire_end(e, "write"))
     }
 
     async fn framing_violation(&mut self) -> Flow<()> {
@@ -429,6 +760,11 @@ impl Session {
             first,
         );
         self.next_packet_id = next;
+        if let Some(sid) = self.mars_sid
+            && self.mars.is_some()
+        {
+            return self.send_smp(sid, &bytes).await;
+        }
         self.wire
             .write_all(&bytes)
             .await
@@ -1095,14 +1431,17 @@ impl Session {
             request: fa,
             token_len: token.len(),
         });
+        let value = token_text(&token);
+        // A bearer token (an Entra ID access token) names its account in its claims.
+        let (username, domain) = jwt_identity(&value);
         let cred = CapturedCredential {
             mechanism: "fedauth".into(),
-            username: None,
-            domain: None,
+            username,
+            domain,
             workstation: non_empty(&login.hostname),
             secret: CapturedSecret::Hash {
                 scheme: scheme.into(),
-                value: token_text(&token),
+                value,
             },
         };
         Ok(match self.decide(cred, false).await {
@@ -1177,16 +1516,7 @@ impl Session {
                     self.send(&b, Stage::Session).await?;
                 }
                 ptype::TRANSACTION_MANAGER => self.handle_tm(&msg, prefix).await?,
-                ptype::BULK_LOAD => {
-                    self.misses = self.misses.saturating_add(1);
-                    self.emit(TdsEventKind::Miss(MissRequest::BulkLoad {
-                        len: msg.payload.len(),
-                    }));
-                    let specs = self.persona.session.miss.clone();
-                    let mut b = prefix;
-                    b.extend(self.render(&specs)?);
-                    self.send(&b, Stage::Session).await?;
-                }
+                ptype::BULK_LOAD => self.handle_bulk_load(&msg, prefix).await?,
                 other => {
                     self.anomaly(
                         AnomalyKind::UnexpectedPacket,
@@ -1196,6 +1526,71 @@ impl Session {
                     self.react(&r, Stage::Session).await?;
                 }
             }
+        }
+    }
+
+    /// A bulk load: the data is decoded for the handler, then answered by the persona's
+    /// `bulk_load` (with `{rows}`) or as a miss.
+    async fn handle_bulk_load(&mut self, msg: &Message, prefix: Vec<u8>) -> Flow<()> {
+        let cfg = self.persona.bulk_load.clone();
+        let limits = BulkLimits {
+            max_rows: cfg.as_ref().map_or(1000, |c| c.max_rows),
+            max_value_chars: cfg.as_ref().map_or(1024, |c| c.max_value_chars),
+            max_value_bytes: self.persona.limits.max_value_bytes,
+        };
+        let load = bulk::decode(&msg.payload, self.tds_version, limits);
+        if let Some(e) = &load.error {
+            self.anomaly(AnomalyKind::MalformedRequest, format!("bulk load: {e}"));
+        }
+        self.handler.on_bulk_load(&self.conn, &load);
+        let mut b = prefix;
+        match cfg {
+            Some(c) => {
+                self.vars.rows = load.row_count.to_string();
+                let specs = match (&load.error, &c.malformed) {
+                    (Some(_), Some(m)) => m.clone(),
+                    _ => c.response.clone(),
+                };
+                let r = self.render(&specs);
+                self.vars.rows.clear();
+                b.extend(r?);
+                pause(self.pace(false)).await;
+            }
+            None => {
+                self.misses = self.misses.saturating_add(1);
+                self.emit(TdsEventKind::Miss(MissRequest::BulkLoad {
+                    len: msg.payload.len(),
+                }));
+                let specs = self.persona.session.miss.clone();
+                b.extend(self.render(&specs)?);
+            }
+        }
+        self.send(&b, Stage::Session).await
+    }
+
+    /// Passes the message to the handler's relay; `None` when there is none or it declines.
+    async fn relay(&mut self, msg: &Message) -> Option<(Vec<u8>, AnswerInfo)> {
+        let handler = self.handler.clone();
+        let relay = handler.relay()?;
+        let view = self.view();
+        let req = RelayRequest {
+            conn: &self.conn,
+            session: &view,
+            packet_type: msg.ptype,
+            status: msg.first_status,
+            payload: &msg.payload,
+            tds_version: self.tds_version,
+            mars_session: self.mars_sid,
+        };
+        match relay.relay(&req).await {
+            RelayAnswer::Respond { tokens, rule } => Some((
+                tokens,
+                AnswerInfo {
+                    source: ResponseSource::Real,
+                    rule,
+                },
+            )),
+            RelayAnswer::Decline => None,
         }
     }
 
@@ -1322,12 +1717,37 @@ impl Session {
                 )
             }
             None => {
-                let ans = self
-                    .ask_responder(Request::Batch {
-                        text: &batch.text,
-                        normalized: &normalized,
-                    })
-                    .await;
+                let mode = self.persona.relay;
+                let first = if mode == RelayMode::First {
+                    self.relay(msg).await
+                } else {
+                    None
+                };
+                let ans = match first {
+                    Some((tokens, info)) => Answer::Respond {
+                        tokens,
+                        source: info.source,
+                        rule: info.rule,
+                    },
+                    None => {
+                        self.ask_responder(Request::Batch {
+                            text: &batch.text,
+                            normalized: &normalized,
+                        })
+                        .await
+                    }
+                };
+                let ans = match ans {
+                    Answer::Miss if mode != RelayMode::Never => match self.relay(msg).await {
+                        Some((tokens, info)) => Answer::Respond {
+                            tokens,
+                            source: info.source,
+                            rule: info.rule,
+                        },
+                        None => Answer::Miss,
+                    },
+                    other => other,
+                };
                 match ans {
                     Answer::Respond {
                         tokens,
@@ -1406,12 +1826,20 @@ impl Session {
         }
         let max_text = self.persona.limits.max_event_text;
         let mut facts: Vec<Fact> = Vec::new();
+        let prefix_len = prefix.len();
         let mut out = prefix;
         let mut answer = AnswerInfo {
             source: ResponseSource::Exact,
             rule: None,
         };
         let mut summaries = Vec::new();
+        let mode = self.persona.relay;
+        let relayed_first = if mode == RelayMode::First {
+            self.relay(msg).await
+        } else {
+            None
+        };
+        let mut misses: Vec<MissRequest> = Vec::new();
         for call in &req.calls {
             let proc = call.proc.display_name();
             let statement = statement_of(call);
@@ -1465,6 +1893,9 @@ impl Session {
                     .collect(),
                 complete: call.complete,
             });
+            if relayed_first.is_some() {
+                continue;
+            }
             let ans = self
                 .ask_responder(Request::Rpc {
                     call,
@@ -1490,15 +1921,33 @@ impl Session {
                         source: ResponseSource::Miss,
                         rule: None,
                     };
-                    self.misses = self.misses.saturating_add(1);
                     let st = statement.as_deref().map(|s| cap_chars(s, max_text).0);
                     let nm = normalized.as_deref().map(|s| cap_chars(s, max_text).0);
-                    self.emit(TdsEventKind::Miss(MissRequest::Rpc {
+                    misses.push(MissRequest::Rpc {
                         proc,
                         statement: st,
                         normalized: nm,
                         raw: cap_bytes(&msg.payload),
-                    }));
+                    });
+                }
+            }
+        }
+        let relayed = match relayed_first {
+            Some(r) => Some(r),
+            None if !misses.is_empty() && mode != RelayMode::Never => self.relay(msg).await,
+            None => None,
+        };
+        match relayed {
+            Some((tokens, info)) => {
+                // The twin answered the whole message: what the responder gave is dropped.
+                out.truncate(prefix_len);
+                out.extend(tokens);
+                answer = info;
+            }
+            None => {
+                for m in misses {
+                    self.misses = self.misses.saturating_add(1);
+                    self.emit(TdsEventKind::Miss(m));
                 }
             }
         }

@@ -3,8 +3,10 @@
 //!
 //! For every active event it builds an rsh-attrib observation from the event, its canonical
 //! forms, fingerprints and source annotation; attributes it within its session (multi-step
-//! signatures, tool indicators, furthest stage); classifies its source from the behaviour of
-//! the source's sessions on this lane; looks up a known actor; writes `rshoney.attribution`
+//! signatures, tool indicators, furthest stage); feeds the session's rsh-attrib
+//! [`rsh_attrib::FeatureTracker`] with the observation, its attribution, the decoy's response
+//! and the source's enrichment, and classifies the source from what the tracker extracted
+//! (`Classifier::classify_tracked`); looks up a known actor; writes `rshoney.attribution`
 //! and `rshoney.actor`; and raises findings for detections, once per session and stage. The
 //! full rsh-attrib result is left in `annotations.ext` for the stages after it (novelty).
 //!
@@ -24,14 +26,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use rsh_attrib::{Attribution, Attributor, Classification, Classifier, SessionFeatures};
+use rsh_attrib::{Attribution, Attributor, Classification, Classifier};
 use rsh_core::{ExposureClass, Severity, Timestamp};
 use serde_json::json;
 
 use self::config::Prepared;
-use self::lane::{LaneState, SourceTrack};
+use self::lane::{LaneState, SourceTrack, tracker_key};
 use self::output::{ClassOutcome, rank};
-use crate::annotations::SourceAnnotation;
 use crate::error::WorkerError;
 use crate::item::{WorkItem, caps};
 use crate::partition::Partition;
@@ -171,100 +172,40 @@ impl Attribute {
         }
     }
 
-    /// Updates the source's behaviour with this event and its attribution.
-    fn update_source(
+    /// Feeds the feature tracker of the event's session (or source) and classifies from it.
+    fn classify(
         &mut self,
-        src: &mut SourceTrack,
+        cl: &Classifier,
+        key: &str,
         item: &WorkItem,
+        obs: &rsh_attrib::Observation,
         a: Option<&Attribution>,
-        session_furthest: Option<rsh_attrib::Stage>,
-    ) {
-        let cap = self.lane_state.cfg().max_set;
-        let max_ua = self.lane_state.cfg().max_user_agents;
-        let ua_chars = self.lane_state.cfg().max_user_agent_chars;
-        let ov = &mut self.lane_state.overflow;
-        src.requests = src.requests.saturating_add(1);
-        let Some(ev) = item.event.as_ref() else {
-            return;
-        };
-        if let Some(d) = ev.rshoney.decoy.as_ref()
-            && let Some(id) = d.id.as_deref()
-        {
-            SourceTrack::add(&mut src.decoys, id, cap, ov);
-            if d.exposure == Some(ExposureClass::ExternalBranded) {
-                SourceTrack::add(&mut src.branded, id, cap, ov);
+    ) -> Classification {
+        let x = cl.feature_extractor();
+        let t = self.lane_state.tracker(key);
+        x.observe(t, obs, a);
+        if let Some(ev) = item.event.as_ref() {
+            let response = observe::response_bytes(ev, x.config().max_response_bytes);
+            if !response.is_empty() {
+                x.observe_response(t, &response);
+            }
+            if let Some(d) = ev.rshoney.decoy.as_ref()
+                && let Some(id) = d.id.as_deref()
+                && d.exposure == Some(ExposureClass::ExternalBranded)
+            {
+                x.observe_decoy(t, id, true);
             }
         }
-        if let Some(ua) = ev.user_agent.as_ref().and_then(|u| u.original.as_deref()) {
-            let ua: String = ua.chars().take(ua_chars).collect();
-            if !ua.is_empty() && !src.user_agents.contains(&ua) {
-                if src.user_agents.len() < max_ua {
-                    src.user_agents.push(ua);
-                } else {
-                    ov.source_set_overflow = ov.source_set_overflow.saturating_add(1);
-                }
-            }
+        if let Some(ctx) = item.annotations.source.as_ref().map(|s| &s.context) {
+            let rdns = ctx.reverse_dns.as_ref();
+            x.set_network(
+                t,
+                ctx.network.as_ref().and_then(|n| n.asn),
+                rdns.and_then(|r| r.name.as_deref()),
+                rdns.is_some_and(|r| r.forward_confirmed),
+            );
         }
-        let interactive = ev
-            .process
-            .as_ref()
-            .and_then(|p| p.command_line.as_ref())
-            .is_some()
-            || ev
-                .rshoney
-                .ssh
-                .as_ref()
-                .and_then(|s| s.exec.as_ref())
-                .and_then(|e| e.command.as_ref())
-                .is_some();
-        if interactive {
-            src.interactive_commands = src.interactive_commands.saturating_add(1);
-        }
-        if let Some(a) = a {
-            for f in &a.findings {
-                SourceTrack::add(&mut src.behaviours, &f.key, cap, ov);
-            }
-            for v in &a.vulns {
-                SourceTrack::add(&mut src.exploits, v, cap, ov);
-            }
-            if let Some(t) = &a.tool {
-                src.tool = Some(t.chars().take(128).collect());
-            }
-        }
-        if let Some(s) = session_furthest {
-            src.furthest = Some(src.furthest.map_or(s, |f| f.max(s)));
-        }
-    }
-
-    fn features(
-        src_ip: &str,
-        src: &SourceTrack,
-        enrich: Option<&SourceAnnotation>,
-        timing_cv: Option<f64>,
-    ) -> SessionFeatures {
-        let ctx = enrich.map(|s| &s.context);
-        let rdns = ctx.and_then(|c| c.reverse_dns.as_ref());
-        let decoys = u64::try_from(src.decoys.len()).unwrap_or(u64::MAX);
-        let branded = u64::try_from(src.branded.len()).unwrap_or(u64::MAX);
-        SessionFeatures {
-            source_ip: src_ip.parse().ok(),
-            asn: ctx.and_then(|c| c.network.as_ref()).and_then(|n| n.asn),
-            reverse_dns: rdns.and_then(|r| r.name.clone()),
-            reverse_dns_confirmed: rdns.is_some_and(|r| r.forward_confirmed),
-            user_agents: src.user_agents.clone(),
-            request_count: src.requests,
-            distinct_targets: decoys,
-            distinct_behaviours: u64::try_from(src.behaviours.len()).unwrap_or(u64::MAX),
-            distinct_exploits: u64::try_from(src.exploits.len()).unwrap_or(u64::MAX),
-            timing_cv,
-            adaptation_events: 0,
-            interactive_commands: src.interactive_commands,
-            org_specific_names: 0,
-            branded_decoy_share: (decoys > 0).then(|| branded as f64 / decoys as f64),
-            known_tool: src.tool.clone(),
-            automatic_follow_up: false,
-            furthest_stage: src.furthest,
-        }
+        cl.classify_tracked(t)
     }
 
     fn actor_of(&self, src_ip: Option<&str>) -> Option<(String, f64)> {
@@ -295,19 +236,15 @@ impl Attribute {
 
         // Attribution within the session.
         let mut findings = Vec::new();
-        let mut session_furthest = None;
-        let mut timing_cv = None;
-        let attribution = match shared.attributor.as_deref() {
-            None => None,
-            Some(attr) => {
-                let obs = observe::observation(ev, &item.annotations, ms_u64(at_ms));
+        let obs = (shared.attributor.is_some() || shared.classifier.is_some())
+            .then(|| observe::observation(ev, &item.annotations, ms_u64(at_ms)));
+        let attribution = match (shared.attributor.as_deref(), obs.as_ref()) {
+            (Some(attr), Some(obs)) => {
                 match sid.as_deref() {
                     Some(sid) => {
                         let mut track = self.lane_state.take_session(sid, attr);
                         let furthest_before = track.state.stages().furthest;
-                        let a = attr.attribute_in_session(&obs, &mut track.state);
-                        session_furthest = track.state.stages().furthest;
-                        timing_cv = track.state.timing().map(|t| t.cv);
+                        let a = attr.attribute_in_session(obs, &mut track.state);
                         self.session_findings(
                             item,
                             at,
@@ -320,12 +257,13 @@ impl Attribute {
                         Some(a)
                     }
                     None => {
-                        let a = attr.attribute(&obs);
+                        let a = attr.attribute(obs);
                         self.event_findings(item, at, &a, &mut findings);
                         Some(a)
                     }
                 }
             }
+            _ => None,
         };
 
         // Source behaviour and class.
@@ -335,11 +273,15 @@ impl Attribute {
             None => ClassOutcome::NotEvaluated,
         };
         let mut class_changed = false;
+        let tracked = match (shared.classifier.as_deref(), obs.as_ref()) {
+            (Some(cl), Some(obs)) => tracker_key(sid.as_deref(), src_ip.as_deref())
+                .map(|key| self.classify(cl, &key, item, obs, attribution.as_ref())),
+            _ => None,
+        };
         if let Some(ip) = src_ip.as_deref() {
-            let mut src = self.lane_state.take_source(ip);
-            self.update_source(&mut src, item, attribution.as_ref(), session_furthest);
-            if let (Some(cl), ClassOutcome::NotEvaluated) = (shared.classifier.as_deref(), &class) {
-                let c: Classification = cl.classify(&Self::features(ip, &src, enrich, timing_cv));
+            let mut src: SourceTrack = self.lane_state.take_source(ip);
+            src.requests = src.requests.saturating_add(1);
+            if let (Some(c), ClassOutcome::NotEvaluated) = (tracked, &class) {
                 if src.class != Some(c.class) {
                     // A change to a decided class is reported; a fall back to `unknown` is not.
                     class_changed = c.class != rsh_attrib::SourceClass::Unknown;
@@ -521,7 +463,9 @@ impl Attribute {
 
     fn drain_metrics(&mut self, cx: &StageContext<'_>) {
         let o = std::mem::take(&mut self.lane_state.overflow);
+        let trackers_evicted = self.lane_state.take_tracker_evictions();
         for (name, n) in [
+            ("feature_trackers_evicted", trackers_evicted),
             ("sessions_evicted", o.sessions_evicted),
             ("sessions_expired", o.sessions_expired),
             ("sources_evicted", o.sources_evicted),

@@ -2,24 +2,29 @@
 
 mod file;
 mod ioctl;
+mod oplock;
 pub(crate) mod path;
 mod session;
 mod smb1;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rsh_base::{ConnInfo, Env, Io, TokenExchange};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 
 use crate::crypto::{self, SigningKey};
 use crate::events::{
     AnomalyKind, EndReason, SessionKind, SessionPrincipal, SmbEvent, SmbHandler, SmbSummary,
 };
 use crate::fs::{FileMeta, FsError, SmbFilesystem, SmbPath};
-use crate::persona::{DialectPersona, PersonaError, ShareKind, SmbPersona};
+use crate::persona::{
+    CreditScheme, DialectPersona, EncryptionNonce, KeepaliveFirst, OversizedFrame, PersonaError,
+    ShareKind, SmbPersona,
+};
 use crate::rpc::RpcPipe;
 use crate::smb2::{self, FileId, HEADER_LEN, Header, cmd, flags};
 
@@ -58,25 +63,48 @@ pub async fn serve_connection(
 ) -> Result<SmbSummary, SmbError> {
     persona.validate()?;
     let limits = persona.limits;
+    let framing = FrameRules {
+        max: limits.max_frame_bytes,
+        read_any_type: persona.transport.read_length_before_type,
+        drain_oversized: persona.transport.oversized_frame == OversizedFrame::Drain,
+        check_protocol_first: persona.transport.check_protocol_first,
+    };
     let mut c = Conn::new(persona, handler, env, conn);
     let lifetime = Duration::from_secs(limits.max_connection_secs);
     let idle = Duration::from_secs(limits.idle_timeout_secs);
-    let start = tokio::time::Instant::now();
+    let start = Instant::now();
+    // A limit too large for the clock means "about a century".
+    let after = |t: Instant, d: Duration| {
+        t.checked_add(d)
+            .or_else(|| t.checked_add(Duration::from_secs(100 * 365 * 86_400)))
+            .unwrap_or(t)
+    };
+    let life_end = after(start, lifetime);
+    let mut idle_end = after(start, idle);
+    let mut reader = FrameReader::new(framing);
     let end = loop {
-        let left = lifetime.saturating_sub(start.elapsed());
-        if left.is_zero() {
+        let now = Instant::now();
+        if now >= idle_end && idle_end <= life_end {
+            break EndReason::IdleTimeout;
+        }
+        if now >= life_end {
             break EndReason::LifetimeExceeded;
         }
-        let wait = idle.min(left);
-        let frame =
-            match tokio::time::timeout(wait, read_frame(&mut io, limits.max_frame_bytes)).await {
-                Err(_) if idle <= left => break EndReason::IdleTimeout,
-                Err(_) => break EndReason::LifetimeExceeded,
-                Ok(Err(e)) if is_disconnect(&e) => break EndReason::ClientClosed,
-                Ok(Err(e)) => return Err(e.into()),
-                Ok(Ok(f)) => f,
-            };
-        let outcome = c.handle_frame(frame).await;
+        let mut wake = idle_end.min(life_end);
+        if let Some(t) = c.next_deadline() {
+            wake = wake.min(t);
+        }
+        // `FrameReader::next` keeps partial frames across a timeout, so a timer firing in the
+        // middle of a frame loses nothing.
+        let outcome = match tokio::time::timeout_at(wake, reader.next(&mut io)).await {
+            Err(_) => c.expire(Instant::now()),
+            Ok(Err(e)) if is_disconnect(&e) => break EndReason::ClientClosed,
+            Ok(Err(e)) => return Err(e.into()),
+            Ok(Ok(frame)) => {
+                idle_end = after(Instant::now(), idle);
+                c.handle_frame(frame).await
+            }
+        };
         let mut write_failed = false;
         for (kind, payload) in &outcome.frames {
             if let Err(e) = write_frame(&mut io, *kind, payload).await {
@@ -98,9 +126,24 @@ pub async fn serve_connection(
         }
     };
     let _ = io.flush().await;
+    if c.persona.transport.drain_before_close && matches!(end, EndReason::ServerClosed { .. }) {
+        drain_pending(&mut io).await;
+    }
     let _ = io.shutdown().await;
     c.summary.end = end;
     Ok(c.summary)
+}
+
+/// Reads and discards what the peer has already sent (bounded: 64 KiB, a few milliseconds).
+async fn drain_pending(io: &mut (impl Io + ?Sized)) {
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    while total < 64 * 1024 {
+        match tokio::time::timeout(Duration::from_millis(5), io.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => total += n,
+            _ => break,
+        }
+    }
 }
 
 fn is_disconnect(e: &io::Error) -> bool {
@@ -128,31 +171,126 @@ pub(crate) enum Frame {
     BadType(u8),
 }
 
-async fn read_frame(io: &mut (impl Io + ?Sized), max: u32) -> io::Result<Frame> {
-    let mut h = [0u8; 4];
-    io.read_exact(&mut h).await?;
-    let len = u32::from_be_bytes([0, h[1], h[2], h[3]]);
-    match h[0] {
-        0x00 | 0x81 | 0x85 => {
-            if len > max {
-                return Ok(Frame::TooLarge(len));
+/// How frames are read (from the persona's transport section and limits).
+#[derive(Clone, Copy)]
+struct FrameRules {
+    max: u32,
+    read_any_type: bool,
+    drain_oversized: bool,
+    check_protocol_first: bool,
+}
+
+/// Bytes read from the peer per `read` call.
+const READ_CHUNK: usize = 16 * 1024;
+
+/// Splits the byte stream into transport frames.
+///
+/// Cancel-safe: every await point is a single `read` into a buffer the reader owns, so a
+/// timeout in the middle of a frame keeps what has arrived. Memory stays bounded by one frame
+/// (at most `max` bytes, the limit) plus one read chunk: an oversized frame is never buffered.
+struct FrameReader {
+    rules: FrameRules,
+    buf: Vec<u8>,
+    /// An oversized frame being discarded: bytes still to skip, and the length to report.
+    draining: Option<(u64, u32)>,
+    chunk: Vec<u8>,
+}
+
+impl FrameReader {
+    fn new(rules: FrameRules) -> Self {
+        Self {
+            rules,
+            buf: Vec::new(),
+            draining: None,
+            chunk: vec![0u8; READ_CHUNK],
+        }
+    }
+
+    /// The next frame, or an error (`UnexpectedEof` when the peer closes mid-frame or between
+    /// frames).
+    async fn next(&mut self, io: &mut (impl Io + ?Sized)) -> io::Result<Frame> {
+        loop {
+            if let Some(f) = self.parse() {
+                return Ok(f);
             }
-            // Grow as bytes arrive instead of trusting the declared length up front.
-            let mut buf = Vec::with_capacity(len.min(64 * 1024) as usize);
-            let n = (&mut *io)
-                .take(u64::from(len))
-                .read_to_end(&mut buf)
-                .await?;
-            if n != len as usize {
+            let n = io.read(&mut self.chunk).await?;
+            if n == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            Ok(match h[0] {
-                0x00 => Frame::Session(buf),
-                0x81 => Frame::SessionRequest(buf),
-                _ => Frame::Keepalive,
-            })
+            let got = self.chunk.get(..n).unwrap_or(&[]);
+            match &mut self.draining {
+                Some((left, _)) => {
+                    let skip = usize::try_from(*left).unwrap_or(usize::MAX).min(got.len());
+                    *left = left.saturating_sub(skip as u64);
+                    self.buf.extend_from_slice(got.get(skip..).unwrap_or(&[]));
+                }
+                None => self.buf.extend_from_slice(got),
+            }
         }
-        t => Ok(Frame::BadType(t)),
+    }
+
+    /// A complete frame from the buffer, if there is one.
+    fn parse(&mut self) -> Option<Frame> {
+        if let Some((left, len)) = self.draining {
+            if left > 0 {
+                return None;
+            }
+            self.draining = None;
+            return Some(Frame::TooLarge(len));
+        }
+        let h = self.buf.get(..4)?;
+        let kind = h[0];
+        let len = u32::from_be_bytes([0, h[1], h[2], h[3]]);
+        let known = matches!(kind, 0x00 | 0x81 | 0x85);
+        if !known && !self.rules.read_any_type {
+            self.buf.clear();
+            return Some(Frame::BadType(kind));
+        }
+        let mut judged = len;
+        if self.rules.check_protocol_first && kind == 0x00 && len >= 4 {
+            let p = self.buf.get(4..8)?;
+            let known_proto = [
+                smb2::PROTO_SMB2,
+                smb2::PROTO_SMB1,
+                smb2::PROTO_TRANSFORM,
+                smb2::PROTO_COMPRESSED,
+            ];
+            if !known_proto.iter().any(|k| k[..] == *p) {
+                // Judged at once: handle_payload closes on the unknown identifier.
+                let head = p.to_vec();
+                self.buf.clear();
+                return Some(Frame::Session(head));
+            }
+            judged = len - 4;
+        }
+        if judged > self.rules.max {
+            if !self.rules.drain_oversized {
+                self.buf.clear();
+                return Some(Frame::TooLarge(judged));
+            }
+            // Discard without keeping anything; ends early only when the peer closes.
+            let have = self.buf.len().saturating_sub(4);
+            let take = have.min(len as usize);
+            self.buf.drain(..4 + take);
+            let left = u64::from(len).saturating_sub(take as u64);
+            if left == 0 {
+                return Some(Frame::TooLarge(judged));
+            }
+            self.draining = Some((left, judged));
+            return None;
+        }
+        let total = 4usize.checked_add(len as usize)?;
+        if self.buf.len() < total {
+            return None;
+        }
+        let payload = self.buf.get(4..total)?.to_vec();
+        self.buf.drain(..total);
+        Some(match kind {
+            0x00 => Frame::Session(payload),
+            0x81 => Frame::SessionRequest(payload),
+            0x85 => Frame::Keepalive,
+            t => Frame::BadType(t),
+        })
     }
 }
 
@@ -197,6 +335,9 @@ pub(crate) struct Negotiated {
     pub(crate) client_capabilities: u32,
     /// Signing algorithm from `SMB2_SIGNING_CAPABILITIES`, if negotiated.
     pub(crate) signing_algo: Option<u16>,
+    /// Cipher sessions encrypt with: from `SMB2_ENCRYPTION_CAPABILITIES` (3.1.1), or AES-128-CCM
+    /// when 3.0 or 3.0.2 was negotiated with `SMB2_GLOBAL_CAP_ENCRYPTION`.
+    pub(crate) cipher: Option<u16>,
 }
 
 pub(crate) struct Tree {
@@ -205,6 +346,8 @@ pub(crate) struct Tree {
     pub(crate) kind: ShareKind,
     pub(crate) maximal_access: u32,
     pub(crate) fs: Option<Arc<dyn SmbFilesystem>>,
+    /// The share requires encryption (`SMB2_SHAREFLAG_ENCRYPT_DATA` granted on this tree).
+    pub(crate) encrypt: bool,
 }
 
 pub(crate) struct Session {
@@ -213,11 +356,49 @@ pub(crate) struct Session {
     pub(crate) principal: SessionPrincipal,
     pub(crate) signing_key: Option<SigningKey>,
     pub(crate) signing_required: bool,
+    /// Encryption keys and nonce state, once authenticated with a session key.
+    pub(crate) cipher: Option<SessionCipher>,
+    /// Every response of the session is encrypted (`SMB2_SESSION_FLAG_ENCRYPT_DATA`).
+    pub(crate) encrypt_data: bool,
     pub(crate) preauth: [u8; 64],
     pub(crate) exchange: Option<Box<dyn TokenExchange>>,
     pub(crate) mechanism: &'static str,
     pub(crate) legs: u32,
     pub(crate) trees: HashMap<u32, Tree>,
+}
+
+/// A session's encryption state.
+#[derive(Clone, Debug)]
+pub(crate) struct SessionCipher {
+    pub(crate) keys: crypto::CipherKeys,
+    /// Messages encrypted so far (the counter of [`EncryptionNonce::Counter`]).
+    pub(crate) nonce_low: u64,
+    /// Fixed per-session part of a counter nonce.
+    pub(crate) nonce_high: u64,
+}
+
+impl SessionCipher {
+    /// The next response nonce (16 bytes; only the cipher's nonce length is used).
+    fn next_nonce(&mut self, scheme: EncryptionNonce, env: &dyn Env) -> [u8; 16] {
+        let mut nonce = [0u8; 16];
+        let n = self.keys.algo.nonce_len();
+        match scheme {
+            EncryptionNonce::Random => {
+                if let Some(part) = nonce.get_mut(..n) {
+                    env.fill_random(part);
+                }
+            }
+            EncryptionNonce::Counter => {
+                self.nonce_low = self.nonce_low.wrapping_add(1);
+                nonce[..8].copy_from_slice(&self.nonce_low.to_le_bytes());
+                let high = self.nonce_high.to_le_bytes();
+                for (d, s) in nonce.iter_mut().take(n).skip(8).zip(high.iter()) {
+                    *d = *s;
+                }
+            }
+        }
+        nonce
+    }
 }
 
 pub(crate) struct Enumeration {
@@ -250,13 +431,66 @@ pub(crate) struct Open {
     pub(crate) bytes_read: u64,
     pub(crate) bytes_written: u64,
     pub(crate) delete_on_close: bool,
+    /// Oplock level held (0 when none or when the open holds a lease).
+    pub(crate) oplock: u8,
+    /// Level an oplock break notification asked for, until acknowledged.
+    pub(crate) oplock_breaking_to: Option<u8>,
+    /// Key of the lease this open belongs to.
+    pub(crate) lease_key: Option<[u8; 16]>,
+}
+
+impl Open {
+    /// Identity of the file for oplock and lease conflicts: share and path, case-insensitive.
+    pub(crate) fn file_key(&self) -> Option<String> {
+        match &self.target {
+            Target::File { path, .. } => Some(format!(
+                "{}{}",
+                self.share_name.to_uppercase(),
+                path.to_string().to_uppercase()
+            )),
+            Target::Pipe { .. } => None,
+        }
+    }
+}
+
+/// A lease (MS-SMB2 3.3.1.4), shared by the opens that carry its key.
+pub(crate) struct Lease {
+    /// [`Open::file_key`] of the file it caches.
+    pub(crate) file: String,
+    /// Granted state (bits read 0x1, handle 0x2, write 0x4).
+    pub(crate) state: u32,
+    /// State a break notification asked for, until acknowledged.
+    pub(crate) breaking_to: Option<u32>,
+    /// Version 2 lease epoch.
+    pub(crate) epoch: u16,
+    pub(crate) version2: bool,
+    /// Session whose keys protect break notifications.
+    pub(crate) session_id: u64,
+    pub(crate) tree_id: u32,
 }
 
 pub(crate) struct PendingNotify {
     pub(crate) message_id: u64,
     pub(crate) async_id: u64,
     pub(crate) session_id: u64,
+    pub(crate) tree_id: u32,
     pub(crate) volatile: u64,
+    /// The request came encrypted: so does its completion.
+    pub(crate) encrypted: bool,
+}
+
+/// A pipe `READ` waiting for data (see `rpc.empty_read_wait_ms`).
+pub(crate) struct PendingRead {
+    pub(crate) message_id: u64,
+    pub(crate) async_id: u64,
+    pub(crate) credit_charge: u16,
+    pub(crate) session_id: u64,
+    pub(crate) tree_id: u32,
+    pub(crate) volatile: u64,
+    pub(crate) length: u32,
+    pub(crate) signed: bool,
+    pub(crate) encrypted: bool,
+    pub(crate) deadline: Instant,
 }
 
 #[derive(Default)]
@@ -315,6 +549,10 @@ pub(crate) struct Reply {
     pub(crate) async_id: Option<u64>,
     /// Credit grant override.
     pub(crate) credits: Option<u16>,
+    /// Interim response: sent with `CreditCharge` 0.
+    pub(crate) interim: bool,
+    /// Never encrypt this response (refusal of an unencrypted request).
+    pub(crate) no_encrypt: bool,
 }
 
 impl Reply {
@@ -337,6 +575,8 @@ impl Reply {
             suppress: false,
             async_id: None,
             credits: None,
+            interim: false,
+            no_encrypt: false,
         }
     }
 
@@ -364,6 +604,8 @@ struct Built {
     sign: Option<SigningKey>,
     preauth_session: Option<u64>,
     preauth_connection: bool,
+    /// Session whose keys encrypt the frame (the first message of a compound decides).
+    seal: Option<u64>,
 }
 
 pub(crate) struct Conn {
@@ -386,6 +628,23 @@ pub(crate) struct Conn {
     pub(crate) outstanding: u32,
     /// Messages to send before the current frame's responses (asynchronous completions).
     pub(crate) async_out: Vec<Vec<u8>>,
+    /// Messages to send after the current frame's responses, each in its own frame.
+    pub(crate) late_out: Vec<Vec<u8>>,
+    /// Granted `MessageId` window: lowest id not yet used, first id not granted.
+    pub(crate) seq_low: u64,
+    pub(crate) seq_high: u64,
+    /// Ids used inside the window (bounded by the window size).
+    pub(crate) seq_used: BTreeSet<u64>,
+    /// Session whose keys encrypt the responses of the frame being handled (the request came
+    /// in a transform message). Responses are then not signed.
+    pub(crate) encrypt_for: Option<u64>,
+    /// Keys of a session logged off by the frame being handled, so that its `LOGOFF` response
+    /// can still be encrypted.
+    pub(crate) retired_cipher: Option<(u64, SessionCipher)>,
+    /// Leases by key.
+    pub(crate) leases: HashMap<[u8; 16], Lease>,
+    /// Pipe reads waiting for data, oldest first.
+    pub(crate) pending_reads: Vec<PendingRead>,
 }
 
 impl Conn {
@@ -412,7 +671,88 @@ impl Conn {
             counters: Counters::default(),
             outstanding: 1,
             async_out: Vec::new(),
+            late_out: Vec::new(),
+            seq_low: 0,
+            seq_high: 1,
+            seq_used: BTreeSet::new(),
+            encrypt_for: None,
+            retired_cipher: None,
+            leases: HashMap::new(),
+            pending_reads: Vec::new(),
         }
+    }
+
+    /// Whether the response to `req` (or a message about it) is encrypted, and with which
+    /// session's keys: always when the request came encrypted, otherwise when the session or
+    /// the tree requires encryption (MS-SMB2 3.3.4.1.4). `SESSION_SETUP` responses are only
+    /// encrypted when their request was.
+    fn seal_for(&self, session_id: u64, tree_id: u32, command: u16) -> Option<u64> {
+        if let Some(sid) = self.encrypt_for {
+            return Some(sid);
+        }
+        if command == cmd::SESSION_SETUP || command == cmd::NEGOTIATE {
+            return None;
+        }
+        let s = self.sessions.get(&session_id)?;
+        if !s.valid || s.cipher.is_none() {
+            return None;
+        }
+        // The client learns that a tree requires encryption from the TREE_CONNECT response.
+        let tree = command != cmd::TREE_CONNECT && s.trees.get(&tree_id).is_some_and(|t| t.encrypt);
+        (s.encrypt_data || tree).then_some(session_id)
+    }
+
+    /// Wraps one message (or compound) in a transform header with the keys of session `sid`.
+    fn seal_message(&mut self, sid: u64, plain: &[u8]) -> Option<Vec<u8>> {
+        let scheme = self.persona.session.encryption_nonce;
+        let env = self.env.clone();
+        let cipher = match self.sessions.get_mut(&sid).and_then(|s| s.cipher.as_mut()) {
+            Some(c) => c,
+            None => match &mut self.retired_cipher {
+                Some((id, c)) if *id == sid => c,
+                _ => return None,
+            },
+        };
+        let nonce = cipher.next_nonce(scheme, env.as_ref());
+        crypto::encrypt(&cipher.keys, &nonce, sid, plain)
+    }
+
+    /// Finishes a message sent outside the request/response flow of the current frame (an
+    /// asynchronous completion or a break notification): encrypts it when `seal` names a
+    /// session with keys, otherwise signs it with `sign`.
+    pub(crate) fn finish_out_of_band(
+        &mut self,
+        mut msg: Vec<u8>,
+        seal: Option<u64>,
+        sign: Option<SigningKey>,
+    ) -> Vec<u8> {
+        if let Some(sid) = seal
+            && let Some(sealed) = self.seal_message(sid, &msg)
+        {
+            return sealed;
+        }
+        if let Some(k) = sign {
+            crypto::sign(&k, &mut msg);
+        }
+        msg
+    }
+
+    /// Session whose keys encrypt a message about an open of `session_id` / `tree_id`.
+    pub(crate) fn seal_for_open(
+        &self,
+        session_id: u64,
+        tree_id: u32,
+        encrypted: bool,
+    ) -> Option<u64> {
+        if encrypted {
+            return Some(session_id);
+        }
+        let s = self.sessions.get(&session_id)?;
+        if !s.valid || s.cipher.is_none() {
+            return None;
+        }
+        let tree = s.trees.get(&tree_id).is_some_and(|t| t.encrypt);
+        (s.encrypt_data || tree).then_some(session_id)
     }
 
     pub(crate) fn emit(&mut self, event: SmbEvent) {
@@ -475,6 +815,9 @@ impl Conn {
 
     /// Key to sign a response with, for a request on `session_id`.
     pub(crate) fn response_key(&self, session_id: u64, request_signed: bool) -> Option<SigningKey> {
+        if self.encrypt_for.is_some() {
+            return None;
+        }
         let s = self.sessions.get(&session_id)?;
         if !s.valid || s.kind != SessionKind::Authenticated {
             return None;
@@ -483,22 +826,92 @@ impl Conn {
         (s.signing_required || request_signed).then(|| key.clone())
     }
 
-    fn grant(&mut self, hdr: &Header) -> u16 {
+    fn grant(&mut self, hdr: &Header, status: u32) -> u16 {
         let c = self.persona.credits;
         let charge = u32::from(hdr.credit_charge.max(1));
         self.outstanding = self.outstanding.saturating_sub(charge);
-        let want = u32::from(
-            hdr.credits
-                .max(c.min_grant)
-                .min(c.max_grant.max(c.min_grant)),
-        );
         let room = c.max_outstanding.saturating_sub(self.outstanding);
-        let mut g = want.min(room);
-        if g == 0 && self.outstanding == 0 {
-            g = 1;
-        }
+        let mut g = match c.scheme {
+            CreditScheme::Clamped => {
+                let want = u32::from(
+                    hdr.credits
+                        .max(c.min_grant)
+                        .min(c.max_grant.max(c.min_grant)),
+                );
+                let mut g = want.min(room);
+                if g == 0 && self.outstanding == 0 {
+                    g = 1;
+                }
+                g
+            }
+            CreditScheme::ChargePlusRequested {
+                session_setup_extra_only_on_success,
+            } => {
+                let extra = u32::from(hdr.credits.max(1)) - 1;
+                let extra = if hdr.command == cmd::NEGOTIATE
+                    || (hdr.command == cmd::SESSION_SETUP
+                        && session_setup_extra_only_on_success
+                        && status != nt::SUCCESS)
+                {
+                    0
+                } else {
+                    extra
+                };
+                charge.saturating_add(extra).min(room)
+            }
+        };
+        g = g.min(u32::from(u16::MAX));
         self.outstanding = self.outstanding.saturating_add(g);
+        self.seq_high = self.seq_high.saturating_add(u64::from(g));
         u16::try_from(g).unwrap_or(u16::MAX)
+    }
+
+    /// Whether a multi-credit request carries a `CreditCharge` below
+    /// `(max(SendPayloadSize, ExpectedResponseSize) - 1) / 65536 + 1` (MS-SMB2 3.3.5.2.5). Only
+    /// on dialects past 2.0.2 with `SMB2_GLOBAL_CAP_LARGE_MTU`.
+    fn undercharged(&self, hdr: &Header, msg: &[u8]) -> bool {
+        let Some(neg) = &self.neg else {
+            return false;
+        };
+        if neg.dialect <= 0x0202 || neg.entry.capabilities & 0x0000_0004 == 0 {
+            return false;
+        }
+        let b = |off: usize| crate::wire::le_u32(msg, HEADER_LEN + off).map_or(0, u64::from);
+        let payload = match hdr.command {
+            cmd::READ | cmd::WRITE | cmd::CHANGE_NOTIFY | cmd::SET_INFO => b(4),
+            cmd::QUERY_INFO => b(4).max(b(12)),
+            cmd::QUERY_DIRECTORY => b(28),
+            cmd::IOCTL => (b(28) + b(40)).max(b(32) + b(44)),
+            _ => return false,
+        };
+        let need = if payload == 0 {
+            1
+        } else {
+            (payload - 1) / 65536 + 1
+        };
+        u64::from(hdr.credit_charge.max(1)) < need
+    }
+
+    /// Records the use of `MessageId`s `[mid, mid + charge)`; false when one of them was not
+    /// granted or was already used.
+    fn consume_sequence(&mut self, hdr: &Header) -> bool {
+        let charge = u64::from(hdr.credit_charge.max(1));
+        let Some(end) = hdr.message_id.checked_add(charge) else {
+            return false;
+        };
+        if hdr.message_id < self.seq_low || end > self.seq_high {
+            return false;
+        }
+        if self.seq_used.range(hdr.message_id..end).next().is_some() {
+            return false;
+        }
+        for m in hdr.message_id..end {
+            self.seq_used.insert(m);
+        }
+        while self.seq_used.remove(&self.seq_low) {
+            self.seq_low = self.seq_low.saturating_add(1);
+        }
+        true
     }
 
     pub(crate) async fn handle_frame(&mut self, frame: Frame) -> FrameOutcome {
@@ -521,6 +934,17 @@ impl Conn {
                     &[t],
                 );
                 FrameOutcome::close("bad transport message type")
+            }
+            Frame::Keepalive
+                if first && self.persona.transport.keepalive_first == KeepaliveFirst::Close =>
+            {
+                self.anomaly(
+                    AnomalyKind::BadTransportType,
+                    None,
+                    "keep-alive as first frame",
+                    &[0x85],
+                );
+                FrameOutcome::close("keep-alive as first frame")
             }
             Frame::Keepalive => FrameOutcome::default(),
             Frame::SessionRequest(p) => {
@@ -552,10 +976,7 @@ impl Conn {
         match proto {
             smb2::PROTO_SMB2 => self.handle_smb2(p).await,
             smb2::PROTO_SMB1 => self.handle_smb1(p).await,
-            smb2::PROTO_TRANSFORM => {
-                self.anomaly(AnomalyKind::EncryptedMessage, None, "transform header", p);
-                FrameOutcome::close("encrypted message not supported")
-            }
+            smb2::PROTO_TRANSFORM => self.handle_transform(p).await,
             smb2::PROTO_COMPRESSED => {
                 self.anomaly(
                     AnomalyKind::CompressedMessage,
@@ -570,6 +991,61 @@ impl Conn {
                 FrameOutcome::close("unknown protocol")
             }
         }
+    }
+
+    /// An encrypted message: decrypt with the session's keys, handle the SMB2 message(s)
+    /// inside, and encrypt every response produced. A message that cannot be decrypted closes
+    /// the connection (MS-SMB2 3.3.5.2.1.1).
+    async fn handle_transform(&mut self, p: &[u8]) -> FrameOutcome {
+        let sid = crypto::transform_session_id(p);
+        let state = sid.and_then(|sid| {
+            self.sessions
+                .get(&sid)
+                .filter(|s| s.valid)
+                .and_then(|s| s.cipher.clone())
+        });
+        let (Some(sid), Some(state)) = (sid, state) else {
+            self.anomaly(
+                AnomalyKind::EncryptedMessage,
+                None,
+                "transform message for a session without encryption keys",
+                p,
+            );
+            return FrameOutcome::close("encrypted message without keys");
+        };
+        let Some(plain) = crypto::decrypt(&state.keys, p) else {
+            self.anomaly(
+                AnomalyKind::EncryptedMessage,
+                None,
+                "transform message failed to decrypt",
+                p,
+            );
+            return FrameOutcome::close("decryption failed");
+        };
+        if plain.get(..4) != Some(&smb2::PROTO_SMB2[..]) {
+            self.anomaly(
+                AnomalyKind::EncryptedMessage,
+                None,
+                "transform message does not hold an SMB2 message",
+                &plain,
+            );
+            return FrameOutcome::close("bad encrypted payload");
+        }
+        // MS-SMB2 3.3.5.2.1.1: the decrypted message belongs to the transform's session.
+        if Header::parse(&plain).is_some_and(|h| h.session_id != sid) {
+            self.anomaly(
+                AnomalyKind::EncryptedMessage,
+                None,
+                "decrypted message names another session",
+                &plain,
+            );
+            return FrameOutcome::close("encrypted message for another session");
+        }
+        // Responses of the frame are encrypted by `assemble` with the same session's keys.
+        self.encrypt_for = Some(sid);
+        let out = self.handle_smb2(&plain).await;
+        self.encrypt_for = None;
+        out
     }
 
     async fn handle_smb2(&mut self, payload: &[u8]) -> FrameOutcome {
@@ -623,6 +1099,37 @@ impl Conn {
             let msg = rest.get(..len).unwrap_or(rest);
             self.summary.requests = self.summary.requests.saturating_add(1);
             let related = index > 0 && hdr.flags & flags::RELATED != 0;
+            if self.persona.credits.enforce_sequence_window
+                && hdr.command != cmd::CANCEL
+                && !self.consume_sequence(&hdr)
+            {
+                self.anomaly(
+                    AnomalyKind::MalformedHeader,
+                    Some(hdr.command),
+                    format!("MessageId {} outside the granted window", hdr.message_id),
+                    &[],
+                );
+                close = Some(EndReason::ServerClosed {
+                    detail: "message id outside the credit window".into(),
+                });
+                break;
+            }
+            if related
+                && hdr.command == cmd::SESSION_SETUP
+                && self.persona.session.close_on_related_session_setup
+            {
+                self.anomaly(
+                    AnomalyKind::MalformedRequest,
+                    Some(hdr.command),
+                    "SESSION_SETUP inside a related compound",
+                    &[],
+                );
+                built.clear();
+                close = Some(EndReason::ServerClosed {
+                    detail: "related session setup".into(),
+                });
+                break;
+            }
             let req = Request {
                 session_id: if related {
                     chain_session
@@ -634,8 +1141,21 @@ impl Conn {
                 hdr,
                 msg,
             };
+            let undercharged =
+                self.persona.credits.enforce_sequence_window && self.undercharged(&req.hdr, msg);
             let reply = if related && is_error(chain_status) {
                 let mut r = Reply::err(chain_status);
+                r.sign = self.response_key(req.session_id, req.signed());
+                r
+            } else if undercharged {
+                // MS-SMB2 3.3.5.2.5: CreditCharge below what the payload needs.
+                self.anomaly(
+                    AnomalyKind::MalformedHeader,
+                    Some(req.hdr.command),
+                    format!("CreditCharge {} too small", req.hdr.credit_charge),
+                    &[],
+                );
+                let mut r = Reply::err(self.persona.status.invalid_parameter);
                 r.sign = self.response_key(req.session_id, req.signed());
                 r
             } else {
@@ -670,15 +1190,41 @@ impl Conn {
         if let Some(frame) = self.assemble(built) {
             out.frames.push((0, frame));
         }
+        out.frames.extend(self.late_out.drain(..).map(|m| (0u8, m)));
+        self.retired_cipher = None;
         out
+    }
+
+    /// The earliest time a pending operation must be completed.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.pending_reads.iter().map(|r| r.deadline).min()
+    }
+
+    /// Completes the pending operations whose time is up.
+    pub(crate) fn expire(&mut self, now: Instant) -> FrameOutcome {
+        let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_reads)
+            .into_iter()
+            .partition(|r| r.deadline <= now);
+        self.pending_reads = keep;
+        let status = self.persona.status.pipe_empty;
+        for r in due {
+            self.complete_read(&r, status, &[]);
+        }
+        FrameOutcome {
+            frames: self.async_out.drain(..).map(|m| (0u8, m)).collect(),
+            close: None,
+        }
     }
 
     fn build(&mut self, req: &Request<'_>, related: bool, reply: Reply) -> Built {
         let credits = match reply.credits {
-            Some(c) => c,
-            None => self.grant(&req.hdr),
+            Some(c) => {
+                self.seq_high = self.seq_high.saturating_add(u64::from(c));
+                c
+            }
+            None => self.grant(&req.hdr, reply.status),
         };
-        let mut f = flags::SERVER_TO_REDIR;
+        let mut f = flags::SERVER_TO_REDIR | (req.hdr.flags & self.persona.echo_request_flags);
         if related {
             f |= flags::RELATED;
         }
@@ -686,7 +1232,11 @@ impl Conn {
             f |= flags::ASYNC;
         }
         let h = Header {
-            credit_charge: req.hdr.credit_charge,
+            credit_charge: if reply.interim {
+                0
+            } else {
+                req.hdr.credit_charge
+            },
             status: reply.status,
             command: req.hdr.command,
             credits,
@@ -702,11 +1252,17 @@ impl Conn {
         let mut bytes = Vec::with_capacity(HEADER_LEN + reply.body.len());
         h.encode(&mut bytes);
         bytes.extend_from_slice(&reply.body);
+        let seal = if reply.no_encrypt {
+            None
+        } else {
+            self.seal_for(h.session_id, h.tree_id, h.command)
+        };
         Built {
             bytes,
             sign: if reply.no_sign { None } else { reply.sign },
             preauth_session: reply.preauth_session,
             preauth_connection: reply.preauth_connection,
+            seal,
         }
     }
 
@@ -714,6 +1270,7 @@ impl Conn {
         if built.is_empty() {
             return None;
         }
+        let seal = built.first().and_then(|b| b.seal);
         let n = built.len();
         for (i, b) in built.iter_mut().enumerate() {
             if i + 1 < n {
@@ -723,7 +1280,10 @@ impl Conn {
                 let next = u32::try_from(b.bytes.len()).unwrap_or(0);
                 crate::wire::patch(&mut b.bytes, 20, &next.to_le_bytes());
             }
-            if let Some(k) = &b.sign {
+            // Encrypted messages carry no signature (MS-SMB2 3.3.4.1.1).
+            if seal.is_none()
+                && let Some(k) = &b.sign
+            {
                 crypto::sign(k, &mut b.bytes);
             }
         }
@@ -738,6 +1298,11 @@ impl Conn {
                 crypto::preauth_update(&mut s.preauth, &b.bytes);
             }
             frame.extend_from_slice(&b.bytes);
+        }
+        if let Some(sid) = seal
+            && let Some(sealed) = self.seal_message(sid, &frame)
+        {
+            return Some(sealed);
         }
         Some(frame)
     }
@@ -759,6 +1324,25 @@ impl Conn {
                 "request before negotiate",
             );
         }
+        let st = self.persona.status;
+        if command > cmd::OPLOCK_BREAK
+            && let Some(status) = st.unknown_command
+        {
+            self.anomaly(
+                AnomalyKind::UnknownCommand,
+                Some(command),
+                format!("command {command:#06x}"),
+                req.msg,
+            );
+            return Reply::err(status);
+        }
+        if command == cmd::IOCTL
+            && self.persona.ioctl.validate_negotiate_without_session
+            && !self.sessions.contains_key(&req.session_id)
+            && let Some(r) = self.sessionless_validate_negotiate(req)
+        {
+            return r;
+        }
         match command {
             cmd::SESSION_SETUP => return self.session_setup(req).await,
             cmd::CANCEL => return self.cancel(req),
@@ -769,7 +1353,6 @@ impl Conn {
             }
             _ => {}
         }
-        let st = self.persona.status;
         let Some(session) = self.sessions.get(&req.session_id) else {
             self.anomaly(
                 AnomalyKind::UnknownHandle,
@@ -780,9 +1363,36 @@ impl Conn {
             return Reply::err(st.user_session_deleted);
         };
         if !session.valid {
+            if command == cmd::LOGOFF
+                && let Some(status) = self.persona.session.in_progress_logoff_status
+            {
+                return Reply::err(status);
+            }
             return Reply::err(st.access_denied);
         }
-        if let Some(key) = &session.signing_key {
+        if self.encrypt_for.is_none()
+            && self.persona.session.reject_unencrypted
+            && session.cipher.is_some()
+        {
+            // MS-SMB2 3.3.5.2.9 and 3.3.5.2.11: RejectUnencryptedAccess.
+            let tree_requires = command != cmd::TREE_CONNECT
+                && session.trees.get(&req.tree_id).is_some_and(|t| t.encrypt);
+            if session.encrypt_data || tree_requires {
+                self.anomaly(
+                    AnomalyKind::Other,
+                    Some(command),
+                    "unencrypted request where encryption is required",
+                    &[],
+                );
+                let mut r = Reply::err(st.access_denied);
+                r.no_encrypt = true;
+                r.sign = self.response_key(req.session_id, req.signed());
+                return r;
+            }
+        }
+        if self.encrypt_for.is_some() {
+            // Encrypted requests carry no signature (MS-SMB2 3.3.5.2.4).
+        } else if let Some(key) = &session.signing_key {
             if req.signed() {
                 if !crypto::verify(key, req.msg) {
                     self.anomaly(
@@ -802,12 +1412,22 @@ impl Conn {
                 );
                 return Reply::err(st.access_denied);
             }
+        } else if req.signed()
+            && let Some(status) = self.persona.session.signed_request_without_key_status
+        {
+            self.anomaly(
+                AnomalyKind::BadSignature,
+                Some(command),
+                "signed request on a session without a signing key",
+                &[],
+            );
+            return Reply::err(status);
         }
         let sign = self.response_key(req.session_id, req.signed());
         let mut reply = match command {
             cmd::LOGOFF => self.logoff(req),
             cmd::TREE_CONNECT => self.tree_connect(req),
-            cmd::OPLOCK_BREAK => Reply::err(st.invalid_oplock_protocol),
+            cmd::OPLOCK_BREAK => self.break_ack(req),
             cmd::TREE_DISCONNECT
             | cmd::CREATE
             | cmd::CLOSE
@@ -856,7 +1476,7 @@ impl Conn {
                     format!("command {other:#06x}"),
                     req.msg,
                 );
-                Reply::err(st.not_supported)
+                Reply::err(st.unknown_command.unwrap_or(st.not_supported))
             }
         };
         if reply.sign.is_none() {

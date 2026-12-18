@@ -14,8 +14,8 @@ use crate::event::ecs::{
 use crate::event::rshoney::{
     AlertDetail, AnomalyDetail, ArtifactDetail, CommandDetail, ConnectionDetail, ConnectionPhase,
     DatabaseDetail, HoneytokenAction, HoneytokenDetail, HttpDetail, IkeDetail, LdapDetail,
-    LineDetail, OutboundDetail, OutboundVerdict, RdpDetail, SmbDetail, SnmpDetail, SshDetail,
-    TlsDetail, TwinDetail,
+    LineDetail, OutboundDetail, OutboundVerdict, RdpDetail, SensorBlock, SmbDetail, SnmpDetail,
+    SshDetail, TlsDetail, TunnelDetail, TwinDetail,
 };
 use crate::event::{Dataset, Event, EventKind};
 use crate::timestamp::Timestamp;
@@ -102,6 +102,16 @@ pub struct AlertRaised {
     pub alert: AlertDetail,
 }
 
+/// Sensor tunnel or decoy address event: `rshoney.tunnel` plus the sensor's identifier in
+/// `rshoney.sensor.id`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TunnelActivity {
+    /// Sensor concerned (`sns_…`), when there is one.
+    pub sensor_id: Option<String>,
+    /// `rshoney.tunnel`.
+    pub detail: TunnelDetail,
+}
+
 /// The dataset-specific content of an event. One variant per [`Dataset`].
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
@@ -146,6 +156,8 @@ pub enum Payload {
     Alert(AlertRaised),
     /// `rshoney.anomaly`.
     Anomaly(AnomalyDetail),
+    /// `rshoney.tunnel`.
+    Tunnel(TunnelActivity),
 }
 
 impl Payload {
@@ -172,6 +184,7 @@ impl Payload {
             Payload::Twin(_) => Dataset::Twin,
             Payload::Alert(_) => Dataset::Alert,
             Payload::Anomaly(_) => Dataset::Anomaly,
+            Payload::Tunnel(_) => Dataset::Tunnel,
         }
     }
 }
@@ -311,6 +324,18 @@ impl Event {
                 }
                 r.anomaly = Some(a);
             }
+            Payload::Tunnel(t) => {
+                if let Some(action) = t.detail.action {
+                    self.event.event_type = Some(action.event_types());
+                    if self.event.action.is_none() {
+                        self.event.action = Some(action.ecs_action());
+                    }
+                }
+                if let Some(id) = t.sensor_id {
+                    r.sensor.get_or_insert_with(SensorBlock::default).id = Some(id);
+                }
+                r.tunnel = Some(t.detail);
+            }
         }
     }
 
@@ -370,6 +395,10 @@ impl Event {
                 alert: r.alert.clone()?,
             }),
             Dataset::Anomaly => Payload::Anomaly(r.anomaly.clone()?),
+            Dataset::Tunnel => Payload::Tunnel(TunnelActivity {
+                sensor_id: r.sensor.as_ref().and_then(|s| s.id.clone()),
+                detail: r.tunnel.clone()?,
+            }),
         })
     }
 }

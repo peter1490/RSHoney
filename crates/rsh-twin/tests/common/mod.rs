@@ -64,6 +64,8 @@ pub fn pool_config(kinds: Vec<KindConfig>, max_total: usize) -> PoolConfig {
             ready_poll_ms: 10,
             ..DriverTimeouts::default()
         },
+        quotas: Default::default(),
+        replenish_parallelism: 2,
     }
 }
 

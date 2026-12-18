@@ -20,11 +20,26 @@ pub const MIN_SUBSTRING: usize = 4;
 /// Most needles derived from one credential.
 const MAX_NEEDLES: usize = 16;
 
+/// Overwrites a string that held (or may have held) a secret, then frees it.
+pub fn wipe(mut s: String) {
+    use zeroize::Zeroize;
+    s.zeroize();
+}
+
 /// The textual forms of a credential's secret that must not survive outside the credential
-/// section.
+/// section. Zeroised when dropped.
 #[derive(Default)]
 pub struct Needles {
     items: Vec<String>,
+}
+
+impl Drop for Needles {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for s in &mut self.items {
+            s.zeroize();
+        }
+    }
 }
 
 impl std::fmt::Debug for Needles {
@@ -67,18 +82,21 @@ impl Needles {
         if pw.is_empty() {
             return;
         }
+        use zeroize::Zeroize;
         if let Ok(s) = std::str::from_utf8(pw) {
             self.push(s.to_owned());
-            let pct = percent_encode(s);
+            let mut pct = percent_encode(s);
             if pct != s {
                 self.push(pct.clone());
                 self.push(pct.replace("%20", "+"));
             }
+            pct.zeroize();
         }
         let mut basic = user.as_bytes().to_vec();
         basic.push(b':');
         basic.extend_from_slice(pw);
         self.push(b64(&basic));
+        basic.zeroize();
         // SASL PLAIN without and with an authorisation identity equal to the user.
         let mut plain = vec![0u8];
         plain.extend_from_slice(user.as_bytes());
@@ -88,13 +106,18 @@ impl Needles {
         let mut plain2 = user.as_bytes().to_vec();
         plain2.extend_from_slice(&plain);
         self.push(b64(&plain2));
+        plain.zeroize();
+        plain2.zeroize();
         // SASL LOGIN sends the password alone, base64.
         self.push(b64(pw));
     }
 
-    fn push(&mut self, s: String) {
+    fn push(&mut self, mut s: String) {
         if !s.is_empty() && self.items.len() < MAX_NEEDLES && !self.items.contains(&s) {
             self.items.push(s);
+        } else {
+            use zeroize::Zeroize;
+            s.zeroize();
         }
     }
 
@@ -108,12 +131,13 @@ impl Needles {
         let mut n = 0;
         for needle in &self.items {
             if s.as_str() == needle.as_str() {
-                *s = REDACTED.to_owned();
+                wipe(std::mem::replace(s, REDACTED.to_owned()));
                 return n + 1;
             }
             if needle.len() >= MIN_SUBSTRING && s.contains(needle.as_str()) {
                 n += s.matches(needle.as_str()).count();
-                *s = s.replace(needle.as_str(), REDACTED);
+                let clean = s.replace(needle.as_str(), REDACTED);
+                wipe(std::mem::replace(s, clean));
             }
         }
         n

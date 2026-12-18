@@ -118,6 +118,15 @@ impl Default for Thresholds {
     }
 }
 
+/// Keys of an attempt under the pepper that will become current (dual-hash period of a
+/// pepper rotation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NextKeys {
+    pub user: K,
+    pub secret: K,
+    pub pair: K,
+}
+
 /// One attempt as the windows see it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Ev {
@@ -127,6 +136,8 @@ pub(crate) struct Ev {
     pub pair: K,
     pub source: K,
     pub email: bool,
+    /// Keys under the next pepper, during a dual-hash period.
+    pub next: Option<NextKeys>,
 }
 
 /// A pattern whose thresholds were crossed.
@@ -231,6 +242,106 @@ impl WindowState {
 
     pub fn len(&self) -> usize {
         self.events.len()
+    }
+
+    /// Latest time seen.
+    pub fn latest(&self) -> u64 {
+        self.latest
+    }
+
+    /// Events held, oldest first.
+    pub fn events(&self) -> impl Iterator<Item = &Ev> {
+        self.events.iter()
+    }
+
+    /// Rebuilds the state from `events` (oldest first), as if they had been pushed, then
+    /// raises the latest time seen to `latest`. Caps and expiry apply as on [`Self::push`].
+    pub fn restore(&mut self, latest: u64, events: impl IntoIterator<Item = Ev>) {
+        self.clear();
+        for e in events {
+            self.push(e);
+        }
+        self.expire(latest);
+    }
+
+    fn clear(&mut self) {
+        self.latest = 0;
+        self.events.clear();
+        self.users.clear();
+        self.secrets.clear();
+        self.pairs.clear();
+        self.pairs_over = 0;
+        self.sources.clear();
+        self.email_users.clear();
+        self.secret_users.clear();
+        self.user_secrets.clear();
+        self.user_sources.clear();
+        self.secret_sources.clear();
+    }
+
+    /// Switches every event to its next-pepper keys (end of a dual-hash period). Events that
+    /// have none are dropped. Returns how many were dropped.
+    pub fn rekey(&mut self) -> usize {
+        let latest = self.latest;
+        let old: Vec<Ev> = self.events.drain(..).collect();
+        let total = old.len();
+        let kept: Vec<Ev> = old
+            .into_iter()
+            .filter_map(|e| {
+                e.next.map(|n| Ev {
+                    user: n.user,
+                    secret: n.secret,
+                    pair: n.pair,
+                    next: None,
+                    ..e
+                })
+            })
+            .collect();
+        let dropped = total.saturating_sub(kept.len());
+        self.restore(latest, kept);
+        dropped
+    }
+
+    /// Forgets the next-pepper keys of every event.
+    pub fn strip_next(&mut self) {
+        for e in &mut self.events {
+            e.next = None;
+        }
+    }
+
+    /// Attempt-count brute force (for secrets whose keyed hash is unique per exchange, such
+    /// as challenge–response): the user name of `e` was tried at least `min_attempts` times
+    /// in the window. With `min_sources`, that many distinct sources must have contributed.
+    pub fn evaluate_attempts(
+        &self,
+        e: &Ev,
+        min_attempts: u32,
+        min_sources: Option<usize>,
+    ) -> Option<Trigger> {
+        let attempts = self.users.get(&e.user).copied().unwrap_or(0);
+        if attempts < min_attempts.max(1) {
+            return None;
+        }
+        let sources = self.user_sources.get(&e.user).map_or(0, HashMap::len);
+        if min_sources.is_some_and(|n| sources < n) {
+            return None;
+        }
+        let mut counts = BTreeMap::new();
+        counts.insert("attempts_for_user".into(), u64::from(attempts));
+        counts.insert("attempts".into(), len_u64(self.events.len()));
+        counts.insert("distinct_users".into(), len_u64(self.users.len()));
+        if min_sources.is_some() {
+            counts.insert("sources_for_user".into(), len_u64(sources));
+        }
+        let mut thresholds = BTreeMap::new();
+        thresholds.insert("attempts_min_per_user".into(), f64::from(min_attempts));
+        Some(Trigger {
+            kind: FindingKind::BruteForce,
+            subkey: e.user,
+            counts,
+            thresholds,
+            window_start: self.window_start(),
+        })
     }
 
     pub fn window_start(&self) -> u64 {
@@ -414,6 +525,7 @@ mod tests {
                 pair: k(200 + i),
                 source: k(300),
                 email: i % 2 == 0,
+                next: None,
             });
         }
         assert_eq!(w.len(), 50);
@@ -437,6 +549,7 @@ mod tests {
                 pair: k(i),
                 source: k(0),
                 email: false,
+                next: None,
             });
         }
         assert_eq!(w.len(), 10);

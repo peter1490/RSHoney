@@ -9,7 +9,8 @@
 //!   vendor images, QMP snapshot load and revert), and an in-memory driver for tests.
 //! * [`pool`] — [`TwinPool`]: warm twins per kind, session pinning, per-session time and idle
 //!   limits, destroy-and-replace after every session, health monitoring, capacity limits,
-//!   metrics, and the fail-closed freeze driven by [`ContainmentProbe`]s.
+//!   metrics, per-actor and per-source quotas ([`quota`]), concurrent bounded replenishment,
+//!   and the fail-closed freeze driven by [`ContainmentProbe`]s.
 //! * [`policy`] — [`QualificationPolicy`]: which sessions get a twin. Default deny.
 //! * [`relay`] — stream mode (bidirectional copy with a tap) and exchange mode (one request,
 //!   its response and timing) between the attacker and a twin service.
@@ -28,11 +29,13 @@ pub mod id;
 pub mod policy;
 pub mod pool;
 pub mod probe;
+pub mod quota;
 pub mod relay;
 pub mod spec;
 
 pub use driver::{
     DriverCapabilities, EnforcedLimits, MemoryDriver, ServiceEndpoint, TwinDriver, TwinHealth,
+    TwinNetworkIdentity,
 };
 pub use error::{RelayError, TwinError};
 pub use events::{
@@ -44,10 +47,12 @@ pub use policy::{
     Condition, Decision, ExploitStage, Qualification, QualificationPolicy, Rule, SessionFacts,
 };
 pub use pool::{
-    ActivityHandle, DriverTimeouts, KindConfig, KindMetrics, MaintenanceReport, PoolConfig,
-    PoolCounters, PoolMetrics, PoolMode, TwinLease, TwinPool,
+    ActivityHandle, DriverTimeouts, KindConfig, KindMetrics, KindSize, MaintenanceReport,
+    OrphanSweepReport, PoolConfig, PoolCounters, PoolMetrics, PoolMode, ResizeReport, TwinLease,
+    TwinPool,
 };
 pub use probe::{ContainmentProbe, ProbeStatus, StaticProbe};
+pub use quota::{QuotaConfig, Requester};
 pub use relay::{
     Direction, ExchangeLimits, ExchangeOutcome, NullTap, RecordingTap, RelayContext, RelayEnd,
     RelayLimits, RelayMode, RelaySummary, RelayTap, ResponseBoundary, TapChunk, exchange,

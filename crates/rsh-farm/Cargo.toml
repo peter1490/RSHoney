@@ -105,18 +105,20 @@ tracing-subscriber = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1.0"
+# The MySQL service generates each decoy's RSA key pair (password exchange without TLS);
+# same version and features as rsh-proto-mysql. The tests encrypt passwords under it.
+rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# The engines' reference-conversation runners, included in place by the replay tests.
+regex = { workspace = true }
 tempfile = { workspace = true }
 rcgen = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 h2 = "0.4"
 http = "1"
 jsonschema = { version = "0.66.1", default-features = false }
-# The MySQL tests encrypt a password under the persona's RSA key (caching_sha2 full
-# authentication on a plain connection); same version and features as rsh-proto-mysql.
-rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 
 [lints]
 workspace = true

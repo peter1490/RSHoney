@@ -25,6 +25,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
+use crate::state::MemoryState;
+
 /// A stored value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Data {
@@ -248,9 +250,15 @@ pub struct Store {
     limits: StoreLimits,
     started_ms: u64,
     stats: Stats,
+    /// Server-wide state of the connections that bring no [`crate::state::SharedState`] of
+    /// their own.
+    state: MemoryState,
     /// `INFO` counters.
     pub counters: Counters,
 }
+
+/// Commands kept for a slow replica by the store's default replication stream.
+const FEED_CAPACITY: usize = 1024;
 
 /// The overlay is full: the write is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,6 +331,7 @@ impl Store {
             limits,
             started_ms: unix_ms(now),
             stats: Stats::default(),
+            state: MemoryState::new(limits.max_principals, FEED_CAPACITY),
             counters: Counters::default(),
         })
     }
@@ -342,6 +351,7 @@ impl Store {
             limits,
             started_ms: unix_ms(now),
             stats: Stats::default(),
+            state: MemoryState::new(limits.max_principals, FEED_CAPACITY),
             counters: Counters::default(),
         }
     }
@@ -354,6 +364,12 @@ impl Store {
     /// Command and error statistics.
     pub fn stats(&self) -> &Stats {
         &self.stats
+    }
+
+    /// The store's own server-wide state (one per scope, at most `max_principals` scopes): the
+    /// default [`crate::RedisHandler::shared_state`].
+    pub fn shared_state(&self) -> &MemoryState {
+        &self.state
     }
 
     /// Runs `f` on `principal`'s view at `now_ms`.
@@ -426,6 +442,81 @@ impl View<'_> {
             Some(_) => None,
             None => self.seed_entry(db, key),
         }
+    }
+
+    /// Runs `f` on the live entry of `key` without copying an entry of the overlay.
+    pub fn peek<R>(&self, db: u32, key: &[u8], f: impl FnOnce(Option<&Entry>) -> R) -> R {
+        match self.ov.entries.get(&(db, Bytes::copy_from_slice(key))) {
+            Some(Some(e)) if e.expire_at_ms.is_none_or(|t| t > self.now_ms) => f(Some(e)),
+            Some(_) => f(None),
+            None => f(self.seed_entry(db, key).as_ref()),
+        }
+    }
+
+    /// Read-modify-write of `key` in place, without copying the value. `f` sees the live
+    /// entry (`None`: no key), may change, create or remove it (`None`), and returns its
+    /// result with the bytes it added and removed, counted as [`Data::size`] counts them.
+    /// `grow` is the most bytes the change may add: the write is refused before `f` runs when
+    /// the overlay could not hold them.
+    pub fn update<R>(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        grow: usize,
+        f: impl FnOnce(&mut Option<Entry>) -> (R, usize, usize),
+    ) -> Result<R, Full> {
+        let k = (db, Bytes::copy_from_slice(key));
+        let now = self.now_ms;
+        let max_bytes = self.limits.max_bytes;
+        let in_seed = self.in_seed(db, key);
+        let Some(slot) = self.ov.entries.get_mut(&k) else {
+            // First change of the key in this overlay: from a copy of the seed entry.
+            let mut cur = self.seed_entry(db, key);
+            let had = cur.is_some();
+            let base = entry_size(&k.1, &cur);
+            if self.ov.bytes.saturating_add(base).saturating_add(grow) > max_bytes
+                || self.ov.entries.len() >= self.limits.max_keys
+            {
+                return Err(Full);
+            }
+            let (r, _, _) = f(&mut cur);
+            if had || cur.is_some() {
+                self.put(db, k.1, cur)?;
+            }
+            return Ok(r);
+        };
+        if slot
+            .as_ref()
+            .is_some_and(|e| e.expire_at_ms.is_some_and(|t| t <= now))
+        {
+            let old = slot.as_ref().map_or(0, |e| e.data.size());
+            *slot = None;
+            self.ov.bytes = self.ov.bytes.saturating_sub(old);
+        }
+        if self.ov.bytes.saturating_add(grow) > max_bytes {
+            return Err(Full);
+        }
+        // A tombstone costs what a key does (`entry_size`): only the value changes.
+        let (r, added, removed) = f(slot);
+        let emptied = slot.is_none();
+        self.ov.bytes = self.ov.bytes.saturating_add(added).saturating_sub(removed);
+        // A removed key that the seed does not hold needs no tombstone.
+        if emptied
+            && !in_seed
+            && let Some(old) = self.ov.entries.remove(&k)
+        {
+            self.ov.bytes = self.ov.bytes.saturating_sub(entry_size(&k.1, &old));
+        }
+        Ok(r)
+    }
+
+    /// The seed holds `key` (live or not).
+    fn in_seed(&self, db: u32, key: &[u8]) -> bool {
+        !self.ov.flushed.contains(&db)
+            && usize::try_from(db)
+                .ok()
+                .and_then(|i| self.seed.get(i))
+                .is_some_and(|s| s.contains_key(key))
     }
 
     /// Writes `key`.

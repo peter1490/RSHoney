@@ -17,6 +17,8 @@
 //! Telemetry (credentials, requests and their walk pattern, sets, notifications, anomalies)
 //! goes to an [`SnmpObserver`].
 //!
+//! SNMP over TCP (RFC 3430) goes through [`serve_connection`], which feeds the same agent.
+//!
 //! Module map: [`ber`] (codec), [`value`], [`oid`], [`message`] (v1/v2c/v3 messages and
 //! PDUs), [`usm`] (key localisation, HMAC, DES/3DES/AES privacy), [`store`], [`view`],
 //! [`persona`], [`agent`], [`event`], [`stats`], [`import`], [`limits`].
@@ -34,13 +36,18 @@ pub mod oid;
 pub mod persona;
 pub mod stats;
 pub mod store;
+pub mod stream;
 pub mod usm;
 pub mod value;
 pub mod view;
 
-pub use agent::{AgentConfig, AgentError, AmplificationWarning, SERVICE, SnmpAgent, Transmit};
+pub use agent::{
+    AgentConfig, AgentError, AmplificationWarning, NotificationCounters, SERVICE, SnmpAgent,
+    Transmit,
+};
 pub use event::{CollectingObserver, NullObserver, SnmpEvent, SnmpObserver};
 pub use oid::Oid;
 pub use persona::{PersonaError, SnmpPersona};
 pub use store::{ObjectStore, StoreError, TreeDescriptor};
+pub use stream::{StreamEnd, StreamError, StreamSummary, serve_connection};
 pub use value::{Value, ValueType};

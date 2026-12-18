@@ -252,6 +252,17 @@ pub fn externalised_warning(what: &str, config: &VfsConfig) -> Option<String> {
     })
 }
 
+/// The build warning of a per-actor quota (`config.actor_quota`, passed to rsh-vfs as
+/// written) that the world mode ignores: it applies to a shared world only, where it bounds
+/// what each actor adds on top of the world's `quota`.
+pub fn actor_quota_warning(what: &str, config: &VfsConfig) -> Option<String> {
+    (config.actor_quota.is_some() && config.world_mode == rsh_vfs::WorldMode::Private).then(|| {
+        format!(
+            "{what}: actor_quota applies to a shared world only (world_mode: shared); with an overlay per actor, quota is the actor's"
+        )
+    })
+}
+
 /// The end of an actor's session on a filesystem: reports its pending uploads and saves its
 /// overlay into the store. rsh-vfs saves at session end only when `persist.write_through` is
 /// set; the farm saves here whatever that setting says, so that what a session wrote is in

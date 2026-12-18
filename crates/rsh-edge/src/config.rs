@@ -94,6 +94,9 @@ pub struct CaptureConfig {
     pub recv_buffer_bytes: u32,
     /// Largest inner packet accepted from the capture path (0 = the path requirement).
     pub max_packet: u16,
+    /// Attach a classic BPF filter to the capture socket so the kernel copies only decoy
+    /// packets, ARP and IPv6 neighbour discovery to the sensor (see `bpf`). Off by default.
+    pub socket_filter: bool,
 }
 
 impl Default for CaptureConfig {
@@ -105,6 +108,7 @@ impl Default for CaptureConfig {
             require_forwarding_disabled: true,
             recv_buffer_bytes: 4 << 20,
             max_packet: 0,
+            socket_filter: false,
         }
     }
 }
@@ -391,6 +395,11 @@ impl SensorConfig {
         }
         if self.path.required_inner_mtu < 1280 {
             errs.push("path.required_inner_mtu must be at least 1280".to_owned());
+        }
+        if self.path.reprobe_interval_s != 0
+            && !crate::path::REPROBE_INTERVAL_RANGE.contains(&self.path.reprobe_interval_s)
+        {
+            errs.push("path.reprobe_interval_s must be 0 or 60..=604800".to_owned());
         }
         if self.path.probe_attempts == 0 {
             errs.push("path.probe_attempts must be at least 1".to_owned());

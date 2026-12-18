@@ -9,6 +9,15 @@
 //! * an autonomous system, `AS64500` or `ASN64500` (any case); a bare number only in
 //!   [`ListFormat::Asn`] lists.
 //!
+//! Two other layouts are read:
+//!
+//! * [`ListFormat::TorExitAddresses`]: the Tor exit list format, where each relay is a block
+//!   of `keyword value…` lines; only `ExitAddress <address> <date> <time>` lines carry an
+//!   entry, every other keyword is ignored;
+//! * [`ListFormat::Csv`]: delimited text with the entry in a chosen column (1-based),
+//!   optionally after a header line; fields may be quoted (`"…"`, `""` for a quote), lines
+//!   starting with `#` are comments.
+//!
 //! Parsing never fails as a whole: bad lines are reported in [`ParseReport::issues`] and
 //! skipped, and limits bound memory on hostile or corrupted input.
 
@@ -21,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::lists::{ListClass, ListEngine, ListError, ListMeta, NetList};
 
-/// How to read bare numbers in a list.
+/// The layout of a list, and how to read bare numbers in it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ListFormat {
@@ -30,6 +39,95 @@ pub enum ListFormat {
     Auto,
     /// As [`ListFormat::Auto`], and a bare number is an autonomous-system number.
     Asn,
+    /// Tor exit list: `ExitAddress <address> …` lines, other keywords ignored.
+    TorExitAddresses,
+    /// Delimited text with the entry in one column.
+    Csv(CsvFormat),
+}
+
+/// Layout of a [`ListFormat::Csv`] list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CsvFormat {
+    /// Column holding the entry, counted from 1.
+    pub column: usize,
+    /// Field delimiter.
+    pub delimiter: char,
+    /// The first line that is not a comment is a header, skipped.
+    pub header: bool,
+    /// A bare number in the column is an autonomous-system number.
+    pub bare_asn: bool,
+}
+
+impl Default for CsvFormat {
+    fn default() -> Self {
+        Self {
+            column: 1,
+            delimiter: ',',
+            header: false,
+            bare_asn: false,
+        }
+    }
+}
+
+/// Field `column` (0-based) of one delimited line, quotes removed. `Err` when a quote is
+/// not closed; `Ok(None)` when the line has fewer fields.
+fn csv_field(line: &str, delimiter: char, column: usize) -> Result<Option<String>, ()> {
+    let mut field = String::new();
+    let mut index = 0usize;
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    let mut at_start = true;
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    if index == column {
+                        field.push('"');
+                    }
+                } else {
+                    in_quotes = false;
+                }
+            } else if index == column {
+                field.push(c);
+            }
+            continue;
+        }
+        if c == delimiter {
+            if index == column {
+                return Ok(Some(field));
+            }
+            index = index.saturating_add(1);
+            at_start = true;
+            continue;
+        }
+        if c == '"' && at_start {
+            in_quotes = true;
+            at_start = false;
+            continue;
+        }
+        if !c.is_whitespace() {
+            at_start = false;
+        }
+        if index == column {
+            field.push(c);
+        }
+    }
+    if in_quotes {
+        return Err(());
+    }
+    Ok((index == column).then_some(field))
+}
+
+/// What one line contributes, before the entry is parsed.
+enum Extract<'a> {
+    /// Nothing (comment, blank, ignored keyword, header).
+    Skip,
+    /// The entry text.
+    Token(Cow<'a, str>),
+    /// The line cannot hold an entry.
+    Invalid,
 }
 
 /// Bounds applied while parsing.
@@ -196,8 +294,8 @@ fn parse_range(a: &str, b: &str, max: usize) -> Option<Parsed> {
     }
 }
 
-fn parse_token(token: &str, format: ListFormat, limits: &ParseLimits) -> Option<Parsed> {
-    if let Some(asn) = parse_asn(token, format == ListFormat::Asn) {
+fn parse_token(token: &str, bare_asn: bool, limits: &ParseLimits) -> Option<Parsed> {
+    if let Some(asn) = parse_asn(token, bare_asn) {
         return Some(Parsed::Asn(asn));
     }
     if let Some((a, b)) = token.split_once('-') {
@@ -214,6 +312,56 @@ fn parse_token(token: &str, format: ListFormat, limits: &ParseLimits) -> Option<
 
 /// Parses a text list. Never panics; see the module documentation for accepted forms.
 pub fn parse_list(text: &str, format: ListFormat, limits: &ParseLimits) -> ParseReport {
+    match format {
+        ListFormat::Auto => parse_with(text, limits, false, |l| Extract::Token(first_field(l))),
+        ListFormat::Asn => parse_with(text, limits, true, |l| Extract::Token(first_field(l))),
+        ListFormat::TorExitAddresses => parse_with(text, limits, false, |l| {
+            let mut fields = l.split_whitespace();
+            match fields.next() {
+                Some("ExitAddress") => match fields.next() {
+                    Some(addr) => Extract::Token(Cow::Borrowed(addr)),
+                    None => Extract::Invalid,
+                },
+                _ => Extract::Skip,
+            }
+        }),
+        ListFormat::Csv(c) => {
+            let column = c.column.saturating_sub(1);
+            let mut header_pending = c.header;
+            parse_with(text, limits, c.bare_asn, move |l| {
+                let t = l.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    return Extract::Skip;
+                }
+                if header_pending {
+                    header_pending = false;
+                    return Extract::Skip;
+                }
+                if c.column == 0 {
+                    return Extract::Invalid;
+                }
+                match csv_field(l, c.delimiter, column) {
+                    Ok(Some(f)) => {
+                        let f = f.trim();
+                        if f.is_empty() {
+                            Extract::Invalid
+                        } else {
+                            Extract::Token(Cow::Owned(f.to_owned()))
+                        }
+                    }
+                    Ok(None) | Err(()) => Extract::Invalid,
+                }
+            })
+        }
+    }
+}
+
+fn parse_with<'t>(
+    text: &'t str,
+    limits: &ParseLimits,
+    bare_asn: bool,
+    mut extract: impl FnMut(&'t str) -> Extract<'t>,
+) -> ParseReport {
     let mut report = ParseReport::default();
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (i, line) in text.lines().enumerate() {
@@ -223,7 +371,14 @@ pub fn parse_list(text: &str, format: ListFormat, limits: &ParseLimits) -> Parse
             report.issue(limits, lineno, IssueKind::LineTooLong, line);
             continue;
         }
-        let token = first_field(line);
+        let token = match extract(line) {
+            Extract::Skip => continue,
+            Extract::Invalid => {
+                report.issue(limits, lineno, IssueKind::Invalid, line.trim());
+                continue;
+            }
+            Extract::Token(t) => t,
+        };
         let token = token.as_ref();
         if token.is_empty() {
             continue;
@@ -233,7 +388,7 @@ pub fn parse_list(text: &str, format: ListFormat, limits: &ParseLimits) -> Parse
             report.issue(limits, lineno, IssueKind::EntryLimitReached, token);
             break;
         }
-        match parse_token(token, format, limits) {
+        match parse_token(token, bare_asn, limits) {
             Some(Parsed::Net(net, cleared)) => {
                 if cleared {
                     report.issue(limits, lineno, IssueKind::HostBitsCleared, token);
@@ -307,13 +462,18 @@ pub struct Overlap {
     pub class: ListClass,
     pub reason: Option<String>,
     pub relation: OverlapRelation,
+    /// When the exempt prefix comes from an ASN entry of the list, expanded through an ASN
+    /// database ([`overlaps_with_asns`]): that ASN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_asn: Option<u32>,
 }
 
 /// Reports overlaps between block candidates and lists of the given classes (typically
 /// [`ListClass::is_block_exempt`] classes, or only [`ListClass::Allow`]). At most
 /// `limit_per_candidate` overlaps are reported per candidate.
 ///
-/// Only prefix lists are compared; ASN entries need an ASN database and are not covered.
+/// Only prefix entries are compared; [`overlaps_with_asns`] also expands ASN entries through
+/// an ASN database.
 pub fn overlaps(
     engine: &ListEngine,
     candidates: &[IpNet],
@@ -338,8 +498,72 @@ pub fn overlaps(
                 class: meta.class,
                 reason: meta.reason,
                 relation,
+                via_asn: None,
             });
         }
+    }
+    out
+}
+
+fn relation(cand: IpNet, prefix: IpNet) -> OverlapRelation {
+    if prefix == cand {
+        OverlapRelation::Equal
+    } else if prefix.contains(&cand) {
+        OverlapRelation::CandidateInsideExempt
+    } else {
+        OverlapRelation::ExemptInsideCandidate
+    }
+}
+
+/// [`overlaps`], plus the ASN entries of the lists, expanded to their prefixes through
+/// `asn_db`. ASN-derived overlaps carry [`Overlap::via_asn`]; at most `limit_per_candidate`
+/// overlaps are reported per candidate in all. ASNs the database does not know are reported
+/// nowhere: check [`crate::asndb::AsnPrefixes::missing`] for them.
+pub fn overlaps_with_asns(
+    engine: &ListEngine,
+    candidates: &[IpNet],
+    classes: &[ListClass],
+    limit_per_candidate: usize,
+    asn_db: &crate::asndb::AsnPrefixes,
+) -> Vec<Overlap> {
+    let entries = engine.asn_entries(classes);
+    let table = asn_db.table_for(entries.iter().map(|(asn, _)| *asn));
+    let mut out = Vec::new();
+    for cand in candidates {
+        let cand = crate::prefix::canonical_net(*cand);
+        let mut found = overlaps(engine, &[cand], classes, limit_per_candidate);
+        let covering = table.covering(cand);
+        let within = table.within(cand, limit_per_candidate);
+        'outer: for m in covering.iter().chain(within.iter()) {
+            for asn in m.value.iter() {
+                for (entry_asn, meta) in &entries {
+                    if found.len() >= limit_per_candidate {
+                        break 'outer;
+                    }
+                    if entry_asn != asn {
+                        continue;
+                    }
+                    let dup = found.iter().any(|o| {
+                        o.exempt_prefix == m.prefix
+                            && o.list == meta.name
+                            && o.via_asn == Some(*asn)
+                    });
+                    if !dup {
+                        found.push(Overlap {
+                            candidate: cand,
+                            exempt_prefix: m.prefix,
+                            list: meta.name.clone(),
+                            class: meta.class,
+                            reason: meta.reason.clone(),
+                            relation: relation(cand, m.prefix),
+                            via_asn: Some(*asn),
+                        });
+                    }
+                }
+            }
+        }
+        found.truncate(limit_per_candidate);
+        out.extend(found);
     }
     out
 }
@@ -368,6 +592,9 @@ pub struct ListSource {
     /// Files larger than this are refused.
     #[serde(default = "default_max_list_bytes")]
     pub max_bytes: u64,
+    /// Scheduled refresh through a caller-supplied fetcher ([`crate::refresh`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<crate::refresh::RefreshSpec>,
 }
 
 fn default_max_list_bytes() -> u64 {

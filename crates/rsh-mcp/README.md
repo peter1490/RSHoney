@@ -2,9 +2,11 @@
 
 A Model Context Protocol (MCP) server that gives a SOC's AI assistants **read-only** access to
 decoy intelligence during alert analysis (docs/05 §5). It is a client of the RSHoney REST API
-and nothing else. It offers four tools, and each one maps to one `GET` operation of the API's
-`assist` module. No tool writes, blocks, reveals a secret or downloads captured content. There
-is no generic "call any operation" tool.
+and nothing else. Each tool maps to one `GET` operation: the four `assist` tools are offered by
+default, and five more read tools (custody, lab evidence, hunt queries, sharing partners,
+clustering requests) only when the operator names them in `tools.enabled`. No tool writes,
+blocks, reveals a secret or downloads a file; captured bytes are returned only on explicit
+request, bounded and flagged. There is no generic "call any operation" tool.
 
 The default transport is stdio, where the server never listens on the network. It uses the
 official Rust SDK, [`rmcp`](https://crates.io/crates/rmcp) 3.15.0 (Apache-2.0), with only the
@@ -18,8 +20,36 @@ used the `initialize` handshake only.
 |---|---|---|
 | `search_sessions` | `GET /api/v1/assist/sessions` (`assistSearchSessions`) | `query` (filter language, ≤ `limits.max_query_bytes`, no control or invisible characters), `from`, `to`, `limit` (1–`limits.max_results`, default `limits.default_results`), `sort` (≤ 3 fields), `cursor` (from `next_cursor`) |
 | `lookup_address` | `GET /api/v1/assist/addresses/{ip}` (`assistLookupAddress`) | `ip` (IPv4/IPv6, ≤ 45 chars), `from`, `to` |
-| `exploit_activity` | `GET /api/v1/assist/exploits/{vuln}` (`assistExploitActivity`) | `vulnerability` (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`), `from`, `to` |
+| `exploit_activity` | `GET /api/v1/assist/exploits/{vuln}` (`assistExploitActivity`) | `vulnerability` (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`), `product` (optional profile name, `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`), `from`, `to` |
 | `get_actor` | `GET /api/v1/assist/actors/{id}` (`assistGetActor`) | `actor_id` (the contract's `ActorId` pattern), `from`, `to` |
+
+Opt-in tools (not offered unless `tools.enabled` or `RSH_MCP_TOOLS` names them; all need
+`data.read` only):
+
+| Tool | API operation | Arguments |
+|---|---|---|
+| `session_custody` | `GET /api/v1/sessions/{id}/custody` (`getSessionCustody`) | `session_id` (`SessionId`) |
+| `session_lab_evidence` | `GET /api/v1/sessions/{id}/lab` (`getSessionLabEvidence`, audited by the API) | `session_id`, `include_bytes` (0–`limits.max_captured_bytes`, default 0) |
+| `hunt_query` | `GET /api/v1/hunt-queries` (`buildHuntQuery`) | exactly one of `session_id`, `artifact_sha256` (64 lowercase hex), `directory_match` (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`); optional `from`, `to` (RFC 3339, `from` < `to`, otherwise the API's defaults) |
+| `share_destinations` | `GET /api/v1/share-destinations` (`listShareDestinations`) | none |
+| `cluster_operation` | `GET /api/v1/cluster-operations/{id}` (`getClusterOperation`) | `operation_id` (`ActorOperationId`, `aop_…`) |
+
+* `session_custody` returns the manifest checks (held, digest verified), the seal status, the
+  chain position (does the previous manifest link back), the artifacts and the audit trail;
+  the summary names each failed check.
+* `session_lab_evidence` returns reference-response metadata and SHA-256 digests (length,
+  bytes served, comparison, differences, patched) and the replays with their per-transaction
+  comparisons. Bytes appear only with `include_bytes > 0`: at most that many leading bytes of
+  each response, decoded from a bounded base64 prefix, as
+  `captured_bytes: { captured_hostile_content: true, untrusted_hex, shown_bytes,
+  served_bytes, response_length, truncated }`. They are the first thing dropped when the result
+  exceeds its size cap.
+* `hunt_query` returns the indicators (addresses and hashes validated; accounts, domains and
+  URLs untrusted) and the KQL, Lucene and `kind,value` texts as untrusted text bounded by
+  `limits.max_query_text_chars`. Escaping doubles backslashes and defangs links, so those texts
+  are usually `altered`: not verbatim. `rsh hunt --print kql` gives the verbatim query.
+* `cluster_operation` shows `engine_operation` and, once applied, `undo_names` (the request's
+  own `aop_…` id, which is what an undo names). This server cannot undo.
 
 * Every input schema sets `additionalProperties: false`, and every string has a `maxLength`.
   Unknown arguments are refused.
@@ -29,8 +59,9 @@ used the `initialize` handshake only.
   `limits.default_window_hours` before `to`. A range longer than `limits.max_window_hours` is
   refused. Values are sent in the contract's form (UTC, `Z`). `search_sessions` always sends
   `to`, so a follow-up page can repeat the exact range echoed in `request`.
-* **Products.** The contract's exploit operation takes a vulnerability only. For a product, the
-  tool descriptions point the assistant to `search_sessions` with `profile:<name>*`.
+* **Products.** `exploit_activity` passes `product` to the API (sessions on decoys of that
+  profile only). For a product without a vulnerability, the tool descriptions point the
+  assistant to `search_sessions` with `profile:<name>*`.
 * The search never asks for exports: it never sends `format=csv|jsonl`.
 
 ### Result envelope
@@ -118,25 +149,46 @@ plain text.
 ## Other safety properties
 
 * **API key.** The key comes from an environment variable (default `RSH_MCP_API_KEY`) or from a
-  file (`api.key = { file = "…" }` or `RSH_MCP_API_KEY_FILE`). On Unix the file must not be
-  accessible to group or others. The key is never accepted on the command line or as a tool
-  argument. `Debug` prints `ApiKey(<redacted>)`, and the header is marked sensitive. Every
+  file (`api.key = { file = "…" }` or `RSH_MCP_API_KEY_FILE`). On Unix the file must belong to
+  the effective user running the server and not be accessible to group or others. The key is
+  never accepted on the command line or as a tool argument. It is held in a buffer zeroised on
+  drop (as are the file's bytes and the `Authorization` string built from it). `Debug` prints
+  `ApiKey(<redacted>)`, and the header is marked sensitive. Every
   full occurrence of the key in an API response is overwritten with `*` before parsing, so
   later truncation cannot leave a partial copy. The final result is scrubbed again. An API that
   returned only a fragment of the key would not be caught.
 * **HTTP client.** reqwest with rustls (ring provider, platform verifier; no OpenSSL, no
-  aws-lc). No redirects (a 3xx is `unexpected_status`), no proxy. Total and connect timeouts
+  aws-lc). No redirects (a 3xx is `unexpected_status`). No proxy unless `api.proxy` (or
+  `RSH_MCP_PROXY`) names one: environment proxy variables are ignored, a loopback API is never
+  proxied, the proxy URL may not carry credentials, and `api.proxy_credentials`
+  (`user:password`, from a variable or an owner-only file, zeroised) supplies them. Total and connect timeouts
   are set, and the body is capped whether or not `content-length` is declared. `http://` is
   refused except to a loopback address or `localhost`. Credentials, query or fragment in the
   base URL are refused.
-* **Only four requests exist.** `AssistRequest` has four variants, all `GET`. Their URLs are
-  built segment by segment and re-checked to stay under `<base>/api/v1/assist/`. The client has
-  no generic request method.
+* **Only these requests exist.** `AssistRequest` has one variant per operation above (plus the
+  product form of the exploit request), all `GET`. Their URLs are built segment by segment;
+  the `assist` ones are re-checked to stay under `<base>/api/v1/assist/`, the others to equal
+  their operation's exact path with a validated identifier. The client has no generic request
+  method.
 * **Local bounds.** A cap on requests in flight (`api.max_concurrent_requests`) and a token
   bucket (`api.requests_per_minute`, `api.burst`). Both fail fast with `local_busy` or
   `local_rate_limited` (`retry_after_seconds`). The API's own rate limits apply behind them.
   Incoming MCP messages longer than `limits.max_message_bytes` are discarded unread by the
   SDK's bounded line codec, and the session stays up.
+* **Streamable HTTP** (`--transport http`, or `RSH_MCP_TRANSPORT=http`). It listens on
+  `http.listen`, `127.0.0.1:8765` by default; a non-loopback address is refused unless
+  `http.allow_remote = true` (plain HTTP: put TLS in front). The tools use the same API key as
+  over stdio. Because any local process can reach a socket, every request must also carry
+  `Authorization: Bearer <http.token>` (32–4096 visible ASCII, from `RSH_MCP_HTTP_TOKEN`,
+  another variable or an owner-only file, compared in constant time); without it the answer is
+  `401` before the MCP layer runs. Stateless mode (no `Mcp-Session-Id`, nothing kept between
+  requests), JSON answers, bodies capped at `limits.max_message_bytes` (`413`), at most
+  `http.max_in_flight` requests at once (`503`). The `Host` header must be an allowed host
+  (DNS-rebinding protection), and a request carrying an `Origin` header is refused unless the
+  origin is listed in `http.allowed_origins`.
+* **`outputSchema`** on every tool: the JSON Schema of the result envelope or of the error
+  envelope (`anyOf`), with `additionalProperties: false`, the patterns of validated identifiers
+  and the `Untrusted` object for captured text (`src/schema.rs`).
 * **Logs** go to stderr: tool name, outcome code and duration. They never contain arguments,
   results or the key. Default level `info,rmcp=warn` (`RSH_MCP_LOG`). `RSH_LOG_FORMAT=json`
   gives JSON logs. At `trace`, rmcp logs message payloads, which include attacker data, so
@@ -145,8 +197,9 @@ plain text.
 ## Configuration
 
 TOML file (`--config FILE` or `RSH_MCP_CONFIG`), then environment overrides:
-`RSH_MCP_API_URL`, `RSH_MCP_API_KEY_FILE`, `RSH_MCP_CONSOLE_URL`, and `RSH_MCP_TOOLS`
-(comma-separated). Without a file, `RSH_MCP_API_URL` is enough. Unknown keys are errors.
+`RSH_MCP_API_URL`, `RSH_MCP_API_KEY_FILE`, `RSH_MCP_CONSOLE_URL`, `RSH_MCP_TOOLS`
+(comma-separated), `RSH_MCP_PROXY`, `RSH_MCP_PROXY_CREDENTIALS_FILE`, `RSH_MCP_HTTP_LISTEN` and
+`RSH_MCP_HTTP_TOKEN_FILE`. Without a file, `RSH_MCP_API_URL` is enough. Unknown keys are errors.
 
 ```toml
 [api]
@@ -158,6 +211,9 @@ max_response_bytes = 1048576            # 4 KiB – 16 MiB
 max_concurrent_requests = 4             # 1–64
 requests_per_minute = 60                # 1–6000
 burst = 10                              # 1–1000
+proxy = "http://proxy.example:3128"     # optional; http(s), no credentials in the URL
+no_proxy = ["internal.example", "10.0.0.0/8"]
+proxy_credentials = { file = "/run/secrets/proxy" }   # optional, `user:password`
 
 [console]                               # optional; no links without it
 base_url = "https://console.rshoney.example/"
@@ -179,19 +235,33 @@ max_query_bytes = 1024                  # 1–4096
 default_window_hours = 168              # ≤ max_window_hours
 max_window_hours = 2160
 max_message_bytes = 262144              # 4 KiB – 16 MiB
+max_captured_bytes = 256                # 0–4096: most bytes session_lab_evidence may include
+max_query_text_chars = 8192             # 256–65536: hunt query texts
 
 [tools]
 enabled = ["search_sessions", "lookup_address", "exploit_activity", "get_actor"]
+# opt-in: "session_custody", "session_lab_evidence", "hunt_query", "share_destinations",
+#         "cluster_operation"
 
 [privacy]
 decoy_ids = "show"                      # "omit": decoy identifiers never leave (docs/07 §5.4)
+
+[http]                                  # --transport http only
+listen = "127.0.0.1:8765"               # loopback unless allow_remote = true
+path = "/mcp"
+token = { env = "RSH_MCP_HTTP_TOKEN" }  # or { file = "…" } (owner-only)
+allow_remote = false
+allowed_hosts = []                      # default: localhost, 127.0.0.1, ::1 and the listen address
+allowed_origins = []                    # default: requests with an Origin header are refused
+max_in_flight = 32                      # 1–1024
 ```
 
 `rsh-mcp --check` validates the configuration, then makes one `assistSearchSessions` request
 with `limit=1`. That checks reachability, TLS, the key and `data.read`. It exits 0 when
 everything is fine, 1 when the API check fails, and 2 when the configuration or key is
-invalid. Use a dedicated API key with the **viewer** role: `data.read` is all the four
-operations need.
+invalid. Use a dedicated API key with the **viewer** role: `data.read` is all the tools
+need. `session_lab_evidence` answers can reach 4 MiB (the API's cap): raise
+`api.max_response_bytes` if it fails with `response_too_large`.
 
 ## Registering in an MCP client (generic)
 
@@ -219,9 +289,19 @@ ApiKey::load(&KeySource, &dyn EnvSource) -> Result<ApiKey, KeyError>
 ApiClient::new(&Settings, ApiKey, Arc<dyn rsh_base::Env>) -> Result<ApiClient, BuildError>
   .search_sessions(SearchParams) / .lookup_address(IpAddr, Window)
   .exploit_activity(String, Window) / .get_actor(String, Window)   -> Result<wire::*, ToolError>
+  .exploit_activity_for_product(String, Window, String) / .session_custody(String)
+  .session_lab_evidence(String) / .hunt_query(HuntParams) / .share_destinations()
+  .cluster_operation(String)
+ToolName::ALL (default tools), ToolName::OPT_IN, ToolName::every(), ToolName::parse(&str)
 Tools::new(ApiClient, Settings, Arc<dyn Env>);  Tools::call(ToolName, Option<&JsonObject>)
 McpServer::new(Tools)  // rmcp ServerHandler;  McpServer::run(ToolName, args) -> CallToolResult
 serve_stdio(McpServer, max_message_bytes) / serve_io(McpServer, read, write, max_message_bytes)
+HttpToken::load(&KeySource, &dyn EnvSource) -> Result<HttpToken, KeyError>
+HttpOptions::from_settings(&Settings, HttpToken) -> HttpOptions
+serve_http(McpServer, HttpOptions, shutdown) / serve_http_on(McpServer, TcpListener, HttpOptions, shutdown)
+http::router(McpServer, &HttpOptions) -> (axum::Router, CancellationToken)
+ProxyCredentials::load(&KeySource, &dyn EnvSource);  ApiClient::with_proxy_credentials(&Settings, ApiKey, Option<ProxyCredentials>, env)
+schema::output_schema(ToolName, &Settings) -> serde_json::Value
 sanitize::untrusted(&str, &TextPolicy) -> Untrusted
 ```
 
@@ -261,14 +341,28 @@ Time and the rate limiter's clock come from `rsh_base::Env`.
 
 ## Known gaps
 
-* Streamable-HTTP transport (optional in the task) is not built. The server is stdio only.
-* No `outputSchema` on the tools. The result layout is documented here and fixed by
-  `format`.
-* No proxy support (`no_proxy()`). No owner check on the key file, only the mode. The key
-  is not zeroised in memory.
-* `exploit_activity` cannot take a product: the contract has no such parameter (see below).
+* The streamable-HTTP transport is stateless only: no server-initiated messages, no
+  resumable SSE streams. It speaks plain HTTP; TLS is the job of a reverse proxy. Its bearer
+  token is a static shared secret (no OAuth authorisation server).
+* The `outputSchema` is written by hand from the Rust types in `src/output.rs` and
+  `src/error.rs`; nothing generates it, so a change there must be mirrored in `src/schema.rs`.
+* Proxy credentials are sent with Basic authentication only (no NTLM or Kerberos proxies).
+* Zeroisation covers the buffers this crate owns; copies made inside reqwest or the HTTP
+  stack (header maps, TLS buffers) are outside its reach.
+* The integration tests do not cover the HTTP transport, the proxy path or the owner check yet.
+* The opt-in tools, the `product` argument and the captured-bytes rendering have no tests yet
+  (no fixtures for their responses); their output schemas are written by hand in
+  `src/schema.rs` from `src/evidence.rs`.
+* The directory-match identifier has no pattern in the contract; this server accepts
+  1–128 letters, digits, `-`, `_`, `.`, `:` (an assumption from "SHA-256 prefix of the
+  normalised name").
+* No write tool: undoing a clustering request, notification routes, maintenance windows,
+  reports, roll-up rebuilds and quarantines (`admin.manage`) are not offered over MCP; use
+  the console or `rsh`.
+* Hunt query texts are not verbatim once escaped (backslashes doubled, links defanged).
 * The sort fields and filter fields named in the tool description come from rsh-api's code
   (`session_fields`). They are not fetched from `/api/v1/fields/…`, because that is not an
   `assist` operation.
-* The API audits none of these reads (`x-rsh-audit: none`), so an assistant's lookups leave
-  only the API's access log and this server's stderr log.
+* The API audits none of the `assist` reads (`x-rsh-audit: none`), so those lookups leave
+  only the API's access log and this server's stderr log. `session_lab_evidence` is audited by
+  the API.

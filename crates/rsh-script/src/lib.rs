@@ -13,8 +13,13 @@
 //! * **Bounded.** Fuel (CPU), epoch interruption (wall clock), a resource limiter (memory and
 //!   tables), input and output size limits, a maximum delay. Every trap and violation becomes
 //!   a typed [`ScriptError`]; nothing panics.
-//! * **Verified.** Optional ed25519 signatures over the module bytes, checked against trusted
-//!   keys before compilation ([`signing_message`]).
+//! * **Verified.** Optional ed25519 signatures over the module id and bytes, checked against
+//!   trusted keys before compilation ([`signing_message_for`]; [`signing_message`] for
+//!   signatures over the bytes alone).
+//! * **Operable.** Per-module and per-handler limits ([`CallLimits`]), also given with a module
+//!   when it is replaced ([`ScriptHost::upsert_with_limits`], [`ModuleLimits`]), an on-disk compilation
+//!   cache and a pooling allocator ([`HostConfig`]), serialised changes of the module set and
+//!   hot reload of a module directory ([`ScriptHost::watch_dir`]).
 //!
 //! The ABI is specified in `ABI.md` next to this crate's manifest; the wire types live in
 //! [`rsh_handler_sdk::abi`] and are re-exported here as [`abi`].
@@ -40,20 +45,25 @@ mod host;
 mod metrics;
 mod module;
 mod signature;
+mod watch;
 
 use serde::{Deserialize, Serialize};
 
-pub use config::{HostConfig, SignaturePolicy};
+pub use config::{CallLimits, HostConfig, ModuleLimits, PoolingConfig, SignaturePolicy};
 pub use error::{LoadError, ScriptError};
 pub use host::{CallReport, ScriptHost};
 pub use metrics::HandlerMetrics;
 pub use module::{ModuleInfo, ModuleSet, ModuleSource};
-pub use signature::{SIGNING_DOMAIN, module_digest, signing_message};
+pub use signature::{
+    SIGNING_DOMAIN, SIGNING_DOMAIN_V2, module_digest, signing_message, signing_message_for,
+};
+pub use watch::{DirWatcher, WatchStatus};
 
 /// The handler ABI: wire types and codec shared with handler modules.
 pub use rsh_handler_sdk::abi;
 pub use rsh_handler_sdk::abi::{
-    ConnectionFacts, DeterministicInputs, Invocation, Reply, RequestView, StateSnapshot, TlsFacts,
+    ConnectionFacts, DeterministicInputs, Effects, FlowEvent, Invocation, Reply, RequestView,
+    StateSnapshot, TlsFacts,
 };
 
 /// Which handler to run: a module id from the installed set and a handler name from that

@@ -7,6 +7,7 @@
 
 pub mod ap;
 pub mod error;
+pub mod fast;
 pub mod kdc;
 pub mod kpasswd;
 pub mod padata;

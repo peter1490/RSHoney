@@ -264,7 +264,7 @@ async fn syntax_errors_are_exact_and_unsupported_syntax_is_a_miss() {
     assert!(t.starts_with("-sh: syntax error: unexpected"), "{t}");
     assert!(!sum.degraded);
     let (h, obs) = hooks();
-    let (_, sum) = run_lines(h, "root", "for i in 1 2; do echo $i; done\n").await;
+    let (_, sum) = run_lines(h, "root", "select i in 1 2; do echo $i; done\n").await;
     assert!(sum.degraded);
     assert!(obs.events().iter().any(|e| matches!(
         e,

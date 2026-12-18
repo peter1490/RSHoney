@@ -20,6 +20,7 @@
 //! | `{local_ip}`, `{local_port}` | decoy address |
 //! | `{packet_size}`, `{old_packet_size}` | negotiated and initial packet size |
 //! | `{spid}` | session identifier |
+//! | `{rows}` | rows received by the bulk load being answered |
 //! | `{unix_time}` | seconds since the epoch ([`rsh_base::Env`]) |
 //! | `{rand_hex:N}`, `{rand_digits:N}` | N random hexadecimal digits or digits (1–64) |
 
@@ -61,6 +62,7 @@ enum Var {
     PacketSize,
     OldPacketSize,
     Spid,
+    Rows,
     UnixTime,
     RandHex(u8),
     RandDigits(u8),
@@ -105,6 +107,7 @@ fn parse_var(name: &str) -> Option<Var> {
         "packet_size" => Var::PacketSize,
         "old_packet_size" => Var::OldPacketSize,
         "spid" => Var::Spid,
+        "rows" => Var::Rows,
         "unix_time" => Var::UnixTime,
         other => {
             let (kind, n) = other.split_once(':')?;
@@ -259,6 +262,8 @@ pub struct Vars {
     pub old_packet_size: String,
     /// `{spid}`.
     pub spid: String,
+    /// `{rows}`.
+    pub rows: String,
 }
 
 impl Vars {
@@ -282,6 +287,7 @@ impl Vars {
             Var::PacketSize => out.push_str(&self.packet_size),
             Var::OldPacketSize => out.push_str(&self.old_packet_size),
             Var::Spid => out.push_str(&self.spid),
+            Var::Rows => out.push_str(&self.rows),
             Var::UnixTime => out.push_str(&rsh_base::unix_seconds(env).to_string()),
             Var::RandHex(n) => {
                 let mut b = vec![0u8; usize::from(n)];

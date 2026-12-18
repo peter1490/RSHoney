@@ -5,6 +5,7 @@ import { usePermission } from '@/auth';
 import { Badge, Button, EmptyState, ErrorState, ReasonDialog, useOperation } from '@/components';
 import { DataTable, EntityLink, type ColumnDef } from '@/investigation';
 import { formatTimestamp } from '@/lib/format';
+import { ClusterRequests } from './ClusterRequest';
 import { useActorOperations, useUndoActorOperation } from './data';
 import styles from './actors.module.css';
 
@@ -47,11 +48,27 @@ function undoBlocked(op: ActorOperation): string {
 }
 
 /**
- * The operation history of an actor (`listActorOperations`) with undo. Undo asks for a reason
- * and confirmation; the API refuses it (409) when a later operation in force depends on it, and
- * the dialog shows why.
+ * The operation history of an actor (`listActorOperations`) with undo, and above it the requests
+ * queued for the clustering engine from this view (merge, split, pins: `getClusterOperation`,
+ * with the engine's own operation once applied). Undo asks for a reason and confirmation; the
+ * API refuses it (409) when a later operation in force depends on it, and the dialog shows why.
+ * An undo the API queues for the engine (202) is followed like the other requests.
  */
-export function ActorOperationsTab({ actorId }: { actorId: string }) {
+export function ActorOperationsTab({
+  actorId,
+  requests = [],
+  onFollow,
+  onForget,
+  onReload,
+}: {
+  actorId: string;
+  /** Requests to the clustering engine followed in this view, newest first. */
+  requests?: readonly string[];
+  onFollow: (id: string) => void;
+  onForget: (id: string) => void;
+  /** Reload the actor, once a request changed it. */
+  onReload: () => void;
+}) {
   const list = useActorOperations(actorId);
   const perm = usePermission('intel.write');
   const undo = useUndoActorOperation();
@@ -149,6 +166,7 @@ export function ActorOperationsTab({ actorId }: { actorId: string }) {
 
   return (
     <>
+      <ClusterRequests ids={requests} onFollow={onFollow} onForget={onForget} onReload={onReload} />
       <DataTable
         label="Operations"
         stateKey="ops"
@@ -185,10 +203,21 @@ export function ActorOperationsTab({ actorId }: { actorId: string }) {
           onClose={() => setTarget(null)}
           onConfirm={(reason) =>
             void op
-              .run(() => undo.run(target, reason), {
-                title: 'Operation undone',
-                description: describeAction(target.action),
-              })
+              .run(
+                async () => {
+                  const res = await undo.run(target.id, reason);
+                  if (res.status === 202) onFollow(res.body.id);
+                  else onReload();
+                  return res;
+                },
+                (res) =>
+                  res.status === 202
+                    ? {
+                        title: 'Undo queued for the clustering engine',
+                        description: 'This tab follows it.',
+                      }
+                    : { title: 'Operation undone', description: describeAction(target.action) },
+              )
               .then((ok) => ok && setTarget(null))
           }
         />

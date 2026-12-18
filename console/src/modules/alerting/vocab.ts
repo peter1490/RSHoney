@@ -118,3 +118,20 @@ export const SEVERITY_MEANING: Record<S.Severity, string> = {
   low: 'Known exploits against products we do not run, or brute force with generic word lists.',
   informational: 'Commodity scanning or known research scanners.',
 };
+
+export const RATE_OVERFLOW_LABEL: Record<S.RateOverflow, string> = {
+  digest: 'Fold into a digest',
+  drop: 'Drop (counted)',
+};
+export const RATE_OVERFLOWS = keys(RATE_OVERFLOW_LABEL);
+
+export const WEEKDAY_LABEL: Record<S.Weekday, string> = {
+  monday: 'Mon',
+  tuesday: 'Tue',
+  wednesday: 'Wed',
+  thursday: 'Thu',
+  friday: 'Fri',
+  saturday: 'Sat',
+  sunday: 'Sun',
+};
+export const WEEKDAYS = keys(WEEKDAY_LABEL);

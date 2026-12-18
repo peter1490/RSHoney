@@ -452,6 +452,84 @@ pub struct ConfigParam {
     /// sent, `{arg}`: the value). Optional.
     #[serde(default)]
     pub set_error: Option<ReplySpec>,
+    /// Values `CONFIG SET` accepts; another value gets the kind's error. Optional: any value.
+    #[serde(default)]
+    pub kind: Option<ConfigKind>,
+}
+
+/// The values a configuration parameter accepts. Error replies see `{param}` (the name as
+/// sent) and `{arg}` (the value).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ConfigKind {
+    /// A byte count: decimal digits, optionally followed by one of `units` (case-insensitive,
+    /// `[suffix, multiplier]`).
+    Memory {
+        /// Unit suffixes. Optional, default none (digits only).
+        #[serde(default)]
+        units: Vec<(String, u64)>,
+        /// Reply to another value.
+        error: ReplySpec,
+    },
+    /// A decimal integer within `min..=max`.
+    Integer {
+        /// Smallest value.
+        min: i64,
+        /// Largest value.
+        max: i64,
+        /// Reply to another value.
+        error: ReplySpec,
+    },
+    /// One of `values` (case-insensitive).
+    Choice {
+        /// Accepted values.
+        values: Vec<String>,
+        /// Reply to another value.
+        error: ReplySpec,
+    },
+}
+
+impl ConfigKind {
+    /// The reply to a refused value.
+    pub fn error(&self) -> &ReplySpec {
+        match self {
+            ConfigKind::Memory { error, .. }
+            | ConfigKind::Integer { error, .. }
+            | ConfigKind::Choice { error, .. } => error,
+        }
+    }
+
+    /// `value` read as this kind: `Some(n)` for a number (bytes for memory), `Some(0)` for an
+    /// accepted choice, `None` when the value is refused.
+    pub fn parse(&self, value: &[u8]) -> Option<i64> {
+        let text = std::str::from_utf8(value).ok()?;
+        match self {
+            ConfigKind::Memory { units, .. } => {
+                let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+                let (num, unit) = text.split_at(digits);
+                if num.is_empty() || num.len() > 19 {
+                    return None;
+                }
+                let n: i64 = num.parse().ok()?;
+                if unit.is_empty() {
+                    return Some(n);
+                }
+                let mult = units
+                    .iter()
+                    .find(|(u, _)| u.eq_ignore_ascii_case(unit))
+                    .map(|(_, m)| *m)?;
+                n.checked_mul(i64::try_from(mult).ok()?)
+            }
+            ConfigKind::Integer { min, max, .. } => {
+                let n: i64 = text.parse().ok()?;
+                (n.to_string() == text && (*min..=*max).contains(&n)).then_some(n)
+            }
+            ConfigKind::Choice { values, .. } => values
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case(text))
+                .then_some(0),
+        }
+    }
 }
 
 /// `INFO` layout.
@@ -622,6 +700,10 @@ pub struct Dynamics {
     /// Optional, default 0.
     #[serde(default)]
     pub base_keyspace_misses: u64,
+    /// Writes since the last save when the store was created
+    /// (`{rdb_changes_since_last_save}` until the first save). Optional, default 0.
+    #[serde(default)]
+    pub base_changes_since_save: u64,
 }
 
 /// Replies for commands that would act on the host (never carried out).
@@ -677,6 +759,13 @@ pub struct Replies {
     /// `{master_port}`); the decoy never connects to that host. Optional: `role` stays.
     #[serde(default)]
     pub role_replica: Option<ReplySpec>,
+    /// `BGSAVE` while a background save runs (`persistence.bgsave`). Optional: `bgsave`.
+    #[serde(default)]
+    pub bgsave_in_progress: Option<ReplySpec>,
+    /// `BGREWRITEAOF` while a background save runs: the rewrite waits for it. Optional:
+    /// `bgrewriteaof`.
+    #[serde(default)]
+    pub bgrewriteaof_scheduled: Option<ReplySpec>,
 }
 
 /// A recorded reply for a command the engine does not implement (or a script).
@@ -709,6 +798,37 @@ pub struct PersistenceSpec {
     /// Optional; absent: every directory is accepted.
     #[serde(default)]
     pub existing_dirs: Option<Vec<String>>,
+    /// Compact encodings (listpack, intset, quicklist) as a server writes small values, with
+    /// the thresholds read from the named configuration parameters. Optional; absent: the
+    /// generic encodings (string, list, set, hash).
+    #[serde(default)]
+    pub compact: Option<CompactSpec>,
+    /// Configuration parameter whose value `yes` LZF-compresses strings longer than 20 bytes
+    /// (when that saves four bytes or more). Optional; absent: nothing is compressed.
+    #[serde(default)]
+    pub compression: Option<String>,
+    /// How long a background save "runs" (`BGSAVE`, a replication payload): while it does,
+    /// `INFO` shows it in progress and `BGREWRITEAOF` is scheduled. Optional, default 0.
+    #[serde(default)]
+    pub bgsave: DelaySpec,
+}
+
+/// Configuration parameters holding the thresholds of the compact encodings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactSpec {
+    /// Most fields of a listpack hash.
+    pub hash_max_entries: String,
+    /// Longest field or value of a listpack hash.
+    pub hash_max_value: String,
+    /// Most members of an intset (a set of integers).
+    pub set_max_intset_entries: String,
+    /// Most members of a listpack set.
+    pub set_max_listpack_entries: String,
+    /// Longest member of a listpack set.
+    pub set_max_listpack_value: String,
+    /// List node size: entries if positive, a size class if negative (-1: 4 KiB … -5: 64 KiB).
+    pub list_max_listpack_size: String,
 }
 
 /// Bounds.
@@ -745,10 +865,18 @@ pub struct Limits {
     /// (pipeline depth). Optional, default 1024.
     #[serde(default = "default_max_pipeline")]
     pub max_pipeline: usize,
+    /// Bytes of one value kept in server-wide state (a `CONFIG SET` value, a `REPLICAOF`
+    /// host, an ACL rule); longer ones are cut. Optional, default 4096.
+    #[serde(default = "default_max_state_value")]
+    pub max_state_value: usize,
 }
 
 fn default_max_pipeline() -> usize {
     1024
+}
+
+fn default_max_state_value() -> usize {
+    4096
 }
 
 /// Timeouts in seconds.
@@ -773,6 +901,276 @@ pub struct Pacing {
     /// Added before a miss reply.
     #[serde(default)]
     pub miss: DelaySpec,
+}
+
+/// Replication as a master: `PSYNC` and `SYNC` get a full resynchronisation (an RDB of the
+/// connection's view of the keyspace), then the replication stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicationSpec {
+    /// Replication ID before any replica attached (`{master_replid}`).
+    pub replid: Template,
+    /// ID drawn when the first replica of a scope attaches (the server creates its backlog
+    /// then), e.g. `{rand_hex:40}`. Optional; absent: `replid` stays.
+    #[serde(default)]
+    pub new_replid: Option<Template>,
+    /// Reply to `PSYNC` before the payload (`{replid}`, `{offset}`). `SYNC` gets none.
+    pub fullresync: ReplySpec,
+    /// Delay before that reply (the server forks for the payload). Optional, default 0.
+    #[serde(default)]
+    pub fullresync_delay: DelaySpec,
+    /// Delay before a disk-based payload (`$<length>` then the RDB). Optional, default 0.
+    #[serde(default)]
+    pub payload_delay: DelaySpec,
+    /// Transfer for a replica that announced `REPLCONF capa eof`: `$EOF:<mark>`, the RDB, then
+    /// the mark. Optional; absent: always disk-based.
+    #[serde(default)]
+    pub diskless: Option<DisklessSpec>,
+    /// Bytes written while the payload is prepared. Optional: none.
+    #[serde(default)]
+    pub keepalive: Option<KeepaliveSpec>,
+    /// Auxiliary fields of the streamed RDB, in order (templates see `{replid}`, `{offset}`).
+    /// Optional; empty: `persistence.aux`.
+    #[serde(default)]
+    pub aux: Vec<(String, Template)>,
+    /// Command the master sends on the stream periodically. Optional: none.
+    #[serde(default)]
+    pub ping: Option<PingSpec>,
+    /// `REPLCONF` options the engine answers (`capa eof` and `rdb-only 1` also select the
+    /// transfer). Optional; others are answered from recordings or with the miss.
+    #[serde(default)]
+    pub replconf: Vec<ReplconfOption>,
+    /// Writes of the scope's other connections reach the stream, as received. Optional;
+    /// absent: the stream carries only `ping`.
+    #[serde(default)]
+    pub propagate: Option<PropagateSpec>,
+    /// Reply to `SYNC` / `PSYNC` from a connection already attached. Optional: none.
+    #[serde(default)]
+    pub resync: Option<ReplySpec>,
+    /// Largest RDB sent; a larger view ends the connection with an anomaly. Optional,
+    /// default 64 MiB.
+    #[serde(default = "default_max_payload")]
+    pub max_payload_bytes: usize,
+}
+
+fn default_max_payload() -> usize {
+    64 << 20
+}
+
+/// Writes streamed to an attached replica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PropagateSpec {
+    /// Command sent before a write of another database than the previous one (`{db}`), e.g.
+    /// `["SELECT", "{db}"]`.
+    pub select: Vec<Template>,
+}
+
+/// Diskless transfer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisklessSpec {
+    /// Delay before the payload (`repl-diskless-sync-delay`).
+    #[serde(default)]
+    pub delay: DelaySpec,
+    /// End-of-payload mark, e.g. `{rand_hex:40}`.
+    pub mark: Template,
+}
+
+/// Bytes written periodically while a payload is prepared.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeepaliveSpec {
+    /// The bytes, hexadecimal.
+    pub hex: String,
+    /// Period, milliseconds (at least 1).
+    pub period_ms: u64,
+}
+
+/// Periodic command of the replication stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PingSpec {
+    /// Command and arguments, sent as a RESP array of bulk strings.
+    pub command: Vec<String>,
+    /// Delay after the payload before the first one.
+    #[serde(default)]
+    pub first: DelaySpec,
+    /// Period after that, milliseconds (at least 1).
+    pub period_ms: u64,
+}
+
+/// One `REPLCONF` option.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplconfOption {
+    /// Option name (case-insensitive), e.g. `listening-port`.
+    pub option: String,
+    /// Reply; absent: none (as for acknowledgements).
+    #[serde(default)]
+    pub reply: Option<ReplySpec>,
+}
+
+/// ACL users the engine keeps: `ACL SETUSER`, `DELUSER`, `USERS`, `LIST`, `GETUSER`,
+/// `WHOAMI` and `LOG` are answered from the scope's state, and users created there log in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AclSpec {
+    /// Users the server starts with.
+    pub users: Vec<AclUserSpec>,
+    /// `ACL LIST` line (`{name}`, `{acl_rules}`).
+    pub list_line: Template,
+    /// Rule categories in `ACL LIST` order. Optional, default flags, passwords, keys,
+    /// channels, commands.
+    #[serde(default = "default_rule_order")]
+    pub rule_order: Vec<AclRuleKind>,
+    /// `ACL GETUSER` fields, in order.
+    pub getuser_fields: Vec<AclField>,
+    /// Rules a user created by `ACL SETUSER` starts with. Optional, default none.
+    #[serde(default)]
+    pub new_user_rules: Vec<String>,
+    /// Reply to a rule the engine does not understand (`{arg}`: the rule). Optional: the miss.
+    #[serde(default)]
+    pub bad_rule: Option<ReplySpec>,
+    /// Reply to `ACL DELUSER` of the default user. Optional: the miss.
+    #[serde(default)]
+    pub delete_default: Option<ReplySpec>,
+    /// Deleting the user a connection is logged in as closes that connection (after the
+    /// reply). Optional, default false.
+    #[serde(default)]
+    pub delete_closes: bool,
+    /// `ACL LOG`: entries for refused logins. Optional; absent: `ACL LOG` is answered from
+    /// recordings and nothing is logged.
+    #[serde(default)]
+    pub log: Option<AclLogSpec>,
+    /// Users per scope. Optional, default 64.
+    #[serde(default = "default_acl_users")]
+    pub max_users: usize,
+    /// Rules per user and passwords per user. Optional, default 64.
+    #[serde(default = "default_acl_users")]
+    pub max_rules: usize,
+    /// `ACL LOG` entries per scope. Optional, default 128.
+    #[serde(default = "default_acl_log")]
+    pub max_log: usize,
+}
+
+fn default_rule_order() -> Vec<AclRuleKind> {
+    vec![
+        AclRuleKind::Flags,
+        AclRuleKind::Passwords,
+        AclRuleKind::Keys,
+        AclRuleKind::Channels,
+        AclRuleKind::Commands,
+    ]
+}
+
+fn default_acl_users() -> usize {
+    64
+}
+
+fn default_acl_log() -> usize {
+    128
+}
+
+/// `ACL LOG` entries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AclLogSpec {
+    /// Fields of an entry, in order (`{count}`, `{reason}`, `{context}`, `{object}`,
+    /// `{username}`, `{age_seconds}`, `{client_info}`, `{entry_id}`, `{created_ms}`,
+    /// `{updated_ms}`).
+    pub fields: Vec<(String, ReplySpec)>,
+    /// `{reason}` of a refused login.
+    pub auth_reason: String,
+    /// `{context}` of a refused login.
+    pub auth_context: String,
+    /// `{object}` of a refused login.
+    pub auth_object: String,
+    /// Refused logins of the same user within this many milliseconds share an entry.
+    /// Optional, default 0 (no grouping).
+    #[serde(default)]
+    pub group_ms: u64,
+    /// Entries listed by `ACL LOG` without a count. Optional, default 10.
+    #[serde(default = "default_log_count")]
+    pub default_count: usize,
+}
+
+fn default_log_count() -> usize {
+    10
+}
+
+/// A user the server starts with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AclUserSpec {
+    /// Name.
+    pub name: String,
+    /// Rules, as `ACL LIST` shows them after the name (`on nopass ~* &* +@all`).
+    pub rules: Vec<String>,
+}
+
+/// A category of ACL rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AclRuleKind {
+    /// `on`/`off`, `nopass`, other flags.
+    Flags,
+    /// `#<sha256>` of each password.
+    Passwords,
+    /// `~pattern`.
+    Keys,
+    /// `&pattern`.
+    Channels,
+    /// `+command`, `-@category`…
+    Commands,
+}
+
+/// A field of `ACL GETUSER`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AclField {
+    /// `flags`: array of flags.
+    Flags,
+    /// `passwords`: array of password hashes.
+    Passwords,
+    /// `commands`: command rules, space-separated.
+    Commands,
+    /// `keys`: key patterns, space-separated.
+    Keys,
+    /// `channels`: channel patterns, space-separated.
+    Channels,
+    /// `selectors`: empty array.
+    Selectors,
+}
+
+impl AclField {
+    /// The field name.
+    pub fn name(self) -> &'static str {
+        match self {
+            AclField::Flags => "flags",
+            AclField::Passwords => "passwords",
+            AclField::Commands => "commands",
+            AclField::Keys => "keys",
+            AclField::Channels => "channels",
+            AclField::Selectors => "selectors",
+        }
+    }
+}
+
+/// `maxmemory` enforcement: commands flagged `denyoom` get `errors.oom` while the used memory
+/// exceeds a non-zero `maxmemory` (read with the parameter's `kind`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaxmemorySpec {
+    /// Used memory in bytes, e.g. `{dyn.used_memory}` (what `INFO memory` shows).
+    pub used: Template,
+    /// Configuration parameter holding the limit. Optional, default `maxmemory`.
+    #[serde(default = "default_maxmemory_param")]
+    pub param: String,
+}
+
+fn default_maxmemory_param() -> String {
+    "maxmemory".into()
 }
 
 /// The complete persona.
@@ -845,6 +1243,16 @@ pub struct RedisPersona {
     /// list nothing.
     #[serde(default)]
     pub stats: Option<StatsSpec>,
+    /// Replication as a master. Optional; absent: `PSYNC` and `SYNC` are answered from
+    /// recordings or with the miss.
+    #[serde(default)]
+    pub replication: Option<ReplicationSpec>,
+    /// ACL users kept by the engine. Optional; absent: `ACL` is answered from recordings.
+    #[serde(default)]
+    pub acl: Option<AclSpec>,
+    /// `maxmemory` enforcement. Optional; absent: never enforced.
+    #[serde(default)]
+    pub maxmemory: Option<MaxmemorySpec>,
     /// Decoded `command_table` (not serialised).
     #[serde(skip)]
     pub(crate) table_cache: TableCache,
@@ -1163,6 +1571,68 @@ impl RedisPersona {
         }
         for r in &self.recorded {
             replies.push(("recorded", &r.reply));
+        }
+        for c in &self.config {
+            if let Some(k) = &c.kind {
+                replies.push(("config.kind", k.error()));
+            }
+            if let Some(e) = &c.set_error {
+                replies.push(("config.set_error", e));
+            }
+        }
+        for r in [
+            &self.replies.bgsave_in_progress,
+            &self.replies.bgrewriteaof_scheduled,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            replies.push(("replies", r));
+        }
+        if let Some(r) = &self.replication {
+            // The ID is what `{master_replid}` falls back to: it cannot refer to itself.
+            for t in std::iter::once(&r.replid).chain(r.new_replid.as_ref()) {
+                if t.names().any(|n| matches!(n, "replid" | "master_replid")) {
+                    return Err(perr("replication.replid", "refers to the replication ID"));
+                }
+            }
+            replies.push(("replication.fullresync", &r.fullresync));
+            if let Some(x) = &r.resync {
+                replies.push(("replication.resync", x));
+            }
+            for o in &r.replconf {
+                if let Some(x) = &o.reply {
+                    replies.push(("replication.replconf", x));
+                }
+            }
+            if let Some(k) = &r.keepalive {
+                crate::parse_hex(&k.hex).map_err(|e| perr("replication.keepalive.hex", e))?;
+                if k.period_ms == 0 {
+                    return Err(perr("replication.keepalive.period_ms", "must be > 0"));
+                }
+            }
+            if let Some(pg) = &r.ping
+                && (pg.period_ms == 0 || pg.command.is_empty())
+            {
+                return Err(perr(
+                    "replication.ping",
+                    "period_ms must be > 0 and command not empty",
+                ));
+            }
+            if r.max_payload_bytes == 0 {
+                return Err(perr("replication.max_payload_bytes", "must be > 0"));
+            }
+        }
+        if let Some(a) = &self.acl {
+            for x in [&a.bad_rule, &a.delete_default].into_iter().flatten() {
+                replies.push(("acl", x));
+            }
+            for (_, x) in a.log.iter().flat_map(|l| &l.fields) {
+                replies.push(("acl.log.fields", x));
+            }
+            if a.users.iter().any(|u| u.name.is_empty()) {
+                return Err(perr("acl.users", "user without a name"));
+            }
         }
         for (path, r) in replies {
             r.check(path)?;

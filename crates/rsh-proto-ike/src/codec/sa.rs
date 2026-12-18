@@ -85,7 +85,7 @@ impl Attribute {
     }
 }
 
-fn parse_attributes(bytes: &[u8], limits: &CodecLimits) -> Option<Vec<Attribute>> {
+pub(crate) fn parse_attributes(bytes: &[u8], limits: &CodecLimits) -> Option<Vec<Attribute>> {
     let mut r = Reader::new(bytes);
     let mut out = Vec::new();
     while !r.is_empty() {

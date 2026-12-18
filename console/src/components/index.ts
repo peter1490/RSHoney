@@ -1,5 +1,7 @@
 /** Design-system components. Import from '@/components'. */
 export { Button, ButtonGroup, IconButton, Spinner, cx } from './Button';
+export { ActionLink } from './ActionLink';
+export type { ActionLinkProps } from './ActionLink';
 export type { ButtonProps, ButtonSize, ButtonVariant, IconButtonProps } from './Button';
 export { Checkbox, Field, Textarea, TextInput } from './Input';
 export type { CheckboxProps, FieldProps, TextInputProps } from './Input';

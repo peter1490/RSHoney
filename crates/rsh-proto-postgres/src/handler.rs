@@ -1,8 +1,10 @@
 //! The caller's side of a connection: telemetry sink and the services the engine needs.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use rsh_base::{AuthPolicy, BoxFuture, ConnInfo, RejectAll, TlsUpgrader};
+use rsh_base::{AuthPolicy, BoxFuture, ConnInfo, RejectAll, TlsUpgrader, TokenExchangeFactory};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::classify::{Classifier, Heuristics};
@@ -55,6 +57,122 @@ pub trait PgHandler: Send + Sync + 'static {
     }
     /// Resolves when the engine should stop. Must be level-triggered.
     fn shutdown_signal(&self) -> BoxFuture<'_, ()>;
+    /// Token exchange for GSSAPI and SSPI authentication (NTLM, SPNEGO). `None`: the first
+    /// token is captured and the policy decides on it alone.
+    fn token_exchange(&self) -> Option<&dyn TokenExchangeFactory> {
+        None
+    }
+    /// The session sent `BackendKeyData` with this key: the caller may register it to route
+    /// cancel requests that other connections carry (see [`CancelRegistry`]).
+    fn on_backend_key(&self, _conn: &ConnInfo, _pid: u32, _secret: &[u8]) {}
+    /// A session that sent `BackendKeyData` ended.
+    fn on_backend_end(&self, _conn: &ConnInfo, _pid: u32) {}
+    /// A `CancelRequest` arrived on `conn` (which then closes). The caller may cancel the
+    /// statement of the session that owns the key (see [`CancelRegistry::cancel`]).
+    fn on_cancel_request(&self, _conn: &ConnInfo, _pid: u32, _secret: &[u8]) {}
+    /// Resolves when a cancel request for the session on `conn` arrives. The engine polls it
+    /// only while a statement waits (pacing, responder), and acts on it only when the persona
+    /// defines `query_canceled`. Default: never.
+    fn cancel_signal(&self, _conn: &ConnInfo) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// Routes cancel requests between connections: sessions register their backend key, a
+/// cancel request with a matching key wakes the session's [`PgHandler::cancel_signal`].
+/// Bounded: past `capacity` sessions, new keys are not registered (their cancels are only
+/// recorded).
+#[derive(Debug)]
+pub struct CancelRegistry {
+    capacity: usize,
+    inner: Mutex<CancelInner>,
+}
+
+#[derive(Debug, Default)]
+struct CancelInner {
+    by_key: HashMap<(u32, Vec<u8>), String>,
+    by_session: HashMap<String, (u32, Vec<u8>, Arc<Notify>)>,
+}
+
+impl CancelRegistry {
+    /// A registry for at most `capacity` sessions at once.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            inner: Mutex::new(CancelInner::default()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CancelInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Registers the key of the session `session_id`. Returns `false` when full.
+    pub fn register(&self, session_id: &str, pid: u32, secret: &[u8]) -> bool {
+        let mut g = self.lock();
+        if let Some((p, s, _)) = g.by_session.remove(session_id) {
+            g.by_key.remove(&(p, s));
+        }
+        if g.by_session.len() >= self.capacity {
+            return false;
+        }
+        g.by_key
+            .insert((pid, secret.to_vec()), session_id.to_owned());
+        g.by_session.insert(
+            session_id.to_owned(),
+            (pid, secret.to_vec(), Arc::new(Notify::new())),
+        );
+        true
+    }
+
+    /// Forgets the session.
+    pub fn unregister(&self, session_id: &str) {
+        let mut g = self.lock();
+        if let Some((p, s, _)) = g.by_session.remove(session_id) {
+            g.by_key.remove(&(p, s));
+        }
+    }
+
+    /// Wakes the session that owns `(pid, secret)`, if any is registered and waiting.
+    /// Returns whether the key matched a session.
+    pub fn cancel(&self, pid: u32, secret: &[u8]) -> bool {
+        let g = self.lock();
+        let Some(session) = g.by_key.get(&(pid, secret.to_vec())) else {
+            return false;
+        };
+        if let Some((_, _, n)) = g.by_session.get(session) {
+            n.notify_waiters();
+        }
+        true
+    }
+
+    /// Number of registered sessions.
+    pub fn len(&self) -> usize {
+        self.lock().by_session.len()
+    }
+
+    /// No session is registered.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// A future that resolves at the next cancel of `session_id` (never, when it is not
+    /// registered).
+    pub fn signal(&self, session_id: &str) -> BoxFuture<'static, ()> {
+        let n = self
+            .lock()
+            .by_session
+            .get(session_id)
+            .map(|(_, _, n)| n.clone());
+        Box::pin(async move {
+            match n {
+                Some(n) => n.notified().await,
+                None => std::future::pending().await,
+            }
+        })
+    }
 }
 
 /// Receives events.
@@ -120,6 +238,8 @@ pub struct PgServices {
     admission: Admission,
     pid: Option<u32>,
     shutdown: CancellationToken,
+    tokens: Option<Arc<dyn TokenExchangeFactory>>,
+    cancels: Option<Arc<CancelRegistry>>,
 }
 
 impl Default for PgServices {
@@ -142,7 +262,21 @@ impl PgServices {
             admission: Admission::Accept,
             pid: None,
             shutdown: CancellationToken::new(),
+            tokens: None,
+            cancels: None,
         }
+    }
+
+    /// Sets the token exchange used by GSSAPI and SSPI authentication.
+    pub fn with_token_exchange(mut self, t: Arc<dyn TokenExchangeFactory>) -> Self {
+        self.tokens = Some(t);
+        self
+    }
+
+    /// Routes cancel requests between the connections served with these services.
+    pub fn with_cancel_registry(mut self, r: Arc<CancelRegistry>) -> Self {
+        self.cancels = Some(r);
+        self
     }
 
     /// Sets the event observer.
@@ -221,6 +355,30 @@ impl PgHandler for PgServices {
     }
     fn shutdown_signal(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.shutdown.cancelled())
+    }
+    fn token_exchange(&self) -> Option<&dyn TokenExchangeFactory> {
+        self.tokens.as_deref()
+    }
+    fn on_backend_key(&self, conn: &ConnInfo, pid: u32, secret: &[u8]) {
+        if let Some(r) = &self.cancels {
+            r.register(&conn.session_id, pid, secret);
+        }
+    }
+    fn on_backend_end(&self, conn: &ConnInfo, _pid: u32) {
+        if let Some(r) = &self.cancels {
+            r.unregister(&conn.session_id);
+        }
+    }
+    fn on_cancel_request(&self, _conn: &ConnInfo, pid: u32, secret: &[u8]) {
+        if let Some(r) = &self.cancels {
+            r.cancel(pid, secret);
+        }
+    }
+    fn cancel_signal(&self, conn: &ConnInfo) -> BoxFuture<'_, ()> {
+        match &self.cancels {
+            Some(r) => r.signal(&conn.session_id),
+            None => Box::pin(std::future::pending()),
+        }
     }
 }
 

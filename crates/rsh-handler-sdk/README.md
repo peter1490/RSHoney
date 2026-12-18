@@ -37,7 +37,7 @@ rsh_handler_sdk::export_handlers! { "my-handler" => my_handler }
 | `export_handlers!` | Emits `RSH_HANDLERS` (all targets) and the `rsh_alloc` / `rsh_describe` / `rsh_invoke` exports (wasm32 only) |
 | `Invocation` accessors | `header`, `header_str`, `headers_all`, `path`, `query`, `query_param`, `cookie`, `persona`, `persona_at::<T>(pointer)`, `session`, `actor`, `unix_time_secs`, `random`, `random_or_derived(label, len)` |
 | `fact_at::<T>(&tree, pointer)` | Read a typed fact from an already-parsed persona |
-| `Reply` builder | `respond`, `set_session`, `set_actor`, `add_session`, `add_actor`, `delete`, `route`, `vuln`, `mint_token`, `register_token`, `tag` |
+| `Reply` builder | `respond`, `set_session`, `set_actor`, `add_session`, `add_actor`, `delete`, `route`, `vuln`, `mint_token`, `register_token`, `tag`, `flow_event(flow, event)` and `latency_class(name)` (sent in a version 2 result envelope) |
 | `ResponsePlan` builder | `new(status_line)`, `header`, `body`, `framing`, `delay_ms`, `disposition` |
 | `ResponseSpec` | A response as data (JSON in the persona/profile), rendered with `{placeholder}` substitution |
 | `encoding` | hex, base64 (standard, URL-safe), percent-encoding, query and cookie parsing, SHA-256, HMAC-SHA-256 — all total, no panics |
@@ -85,6 +85,8 @@ vectors. No product algorithm ships in the SDK.
 ## Known gaps
 
 - Only Rust has an SDK; ABI.md §8 describes what another language needs.
-- `persona_at` reparses the persona JSON per call; handlers reading many facts should parse once
-  with `persona()` and use `fact_at`.
+- `persona_at` parses the persona once per call only under the dispatcher (the sandbox and
+  `testing::run`); called directly it parses every time.
+- `Reply::effects` exist only in the result envelope (version 2): other serde formats, such as
+  JSON logs of a reply, skip them.
 - No streaming: request and response bodies are whole buffers, bounded by the host limits.

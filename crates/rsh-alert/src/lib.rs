@@ -34,6 +34,7 @@
 mod absence;
 pub mod alert;
 pub mod backtest;
+pub mod calendar;
 pub mod condition;
 pub mod config;
 pub mod engine;
@@ -46,6 +47,7 @@ mod sequence;
 pub mod state;
 pub mod suppress;
 pub mod template;
+pub mod throttle;
 pub mod time;
 mod window;
 
@@ -56,15 +58,23 @@ pub use alert::{
 pub use backtest::{
     BacktestOptions, BacktestReport, ReplayEnv, RuleBacktest, backtest, backtest_ndjson,
 };
+pub use calendar::{CalendarSpec, DayOfWeek};
 pub use condition::{Condition, EvalCtx};
 pub use config::{EngineConfig, Limits, Quiet};
 pub use engine::{Engine, EngineSnapshot, EngineStats, RestoreReport, RuleStats};
 pub use error::{ConfigError, LoadError, LoadIssue, SnapshotError, StateError};
 pub use route::DestinationSpec;
-pub use rule::{Rule, RuleKind, RulePack};
-pub use state::{MemoryStateExport, MemoryStateStore, StateStore, StateStoreStats};
+pub use rule::{FireMode, Rule, RuleKind, RulePack};
+pub use state::{
+    CacheConfig, CacheStats, CachedStateStore, ImportMode, ImportReport, MemoryStateExport,
+    MemoryStateStore, StateBackend, StateExport, StateStore, StateStoreStats, StateWrite,
+    export_store, import_store,
+};
 pub use suppress::{
     ListKind, MaintenanceSpec, MuteScope, MuteSpec, ScopeFields, SuppressionListSpec,
     SuppressionReport,
+};
+pub use throttle::{
+    DestinationStats, Digest, DigestItem, DigestReason, DigestSpec, Overflow, RateLimitSpec,
 };
 pub use time::{Millis, Timestamp};

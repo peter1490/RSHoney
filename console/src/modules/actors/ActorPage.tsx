@@ -174,12 +174,31 @@ function ActorSkeleton() {
  * then tabs for the profile, sources (pick some to split them out), timeline, ATT&CK view, recent
  * sessions, notes and the operation history with undo. The tab is in the URL.
  */
+/** Requests to the clustering engine a view follows at most. */
+const MAX_FOLLOWED = 10;
+
 export function ActorPage() {
   const { id = '' } = useParams();
   const { search } = useLocation();
   const q = useActor(id);
   const [tabParam] = useSearchParamState('tab', 'overview');
+  const [requestsParam] = useSearchParamState('requests', '');
   const setParams = useSetSearchParams();
+  // Requests queued for the clustering engine from this view, newest first (at most 10).
+  const requests = requestsParam
+    .split(',')
+    .filter((r) => /^aop_[0-7][0-9a-hjkmnp-tv-z]{25}$/.test(r))
+    .slice(0, MAX_FOLLOWED);
+  const follow = (rid: string) =>
+    setParams(
+      {
+        requests: [rid, ...requests.filter((r) => r !== rid)].slice(0, MAX_FOLLOWED).join(','),
+        tab: 'operations',
+      },
+      false,
+    );
+  const forget = (rid: string) =>
+    setParams({ requests: requests.filter((r) => r !== rid).join(',') || null });
   const [dialog, setDialog] = useState<ActorDialog | null>(null);
   const [picked, setPicked] = useState<string[]>([]);
 
@@ -252,6 +271,7 @@ export function ActorPage() {
             onOpen={setDialog}
             preselected={picked}
             onStale={() => void q.refetch()}
+            onQueued={follow}
           />
         }
       />
@@ -392,7 +412,15 @@ export function ActorPage() {
               )}
             </Card>
           )}
-          {tab === 'operations' && <ActorOperationsTab actorId={a.id} />}
+          {tab === 'operations' && (
+            <ActorOperationsTab
+              actorId={a.id}
+              requests={requests}
+              onFollow={follow}
+              onForget={forget}
+              onReload={() => void q.refetch()}
+            />
+          )}
         </TabPanel>
       </div>
     </Page>

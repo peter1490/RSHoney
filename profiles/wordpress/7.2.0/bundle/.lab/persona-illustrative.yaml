@@ -1,0 +1,51 @@
+# ILLUSTRATIVE — the persona values of reference wordpress-7.2.0, extracted from its target
+# definition. For lab replays only: a deployed decoy must use its own persona.
+admin_login: nwt_admin
+categories:
+- News
+- Coffee
+- Tea
+- Logistics
+page_slugs:
+- about
+- contact
+page_titles:
+- About us
+- Contact
+post_slugs:
+- welcome-to-our-new-website
+- brazilian-harvest-update
+- first-flush-teas-now-in-stock
+- our-new-warehouse-in-tilbury
+- spring-price-list
+- meet-us-at-the-london-coffee-festival
+- next-day-delivery-across-the-uk
+- sencha-from-shizuoka
+post_titles:
+- Welcome to our new website
+- Brazilian harvest update
+- First flush teas now in stock
+- Our new warehouse in Tilbury
+- Spring price list
+- Meet us at the London Coffee Festival
+- Next-day delivery across the UK
+- Sencha from Shizuoka
+server_name: www.northwind-trading.example
+site_title: Northwind Trading
+site_url: https://www.northwind-trading.example
+tagline: Wholesale coffee, tea and dry goods since 1998
+tls:
+  l: London
+users:
+  display_names:
+  - John Smith
+  - Maria Lopez
+  - Dev Patel
+  - Emma Wright
+  - Newsletter
+  logins:
+  - jsmith
+  - mlopez
+  - dpatel
+  - ewright
+  - newsletter

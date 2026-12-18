@@ -6,23 +6,45 @@
 //! long and odd names cannot leave it) and enforces the descriptor's quotas. Nothing here
 //! touches the host file system. Names that are not UTF-8 are decoded lossily (rsh-vfs names
 //! are `&str`); the raw bytes stay in the engine's events and the recording.
+//!
+//! An upload is an rsh-vfs handle: opened (created, truncated) when the transfer starts,
+//! written at its position while data arrives, closed when the engine finishes the transfer.
+//! A transfer the engine abandons (refused data connection, write error, connection lost)
+//! leaves its handle to the session, which closes it at the next upload and at the end of
+//! the session ([`ActorFs::close_all`]). Downloads read by path: the engine reads in chunks
+//! with no open or close of its own.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use parking_lot::Mutex;
 use rsh_base::BoxFuture;
 use rsh_proto_ftp::{
     DirEntry, FileKind, FileMeta, FileWriter, FsError, FtpFileSystem, FtpPath, WriteMode,
 };
-use rsh_vfs::{Actor, CreateOptions, FileType, RenameOptions, Stat, VPath, Vfs, VfsError};
+use rsh_vfs::{
+    Actor, FileHandle, FileType, Mode, OpenOptions, RenameOptions, Stat, VPath, Vfs, VfsError,
+};
 
 /// Largest number of bytes asked of the store in one read (the engine reads in chunks).
 const MAX_READ: usize = 1024 * 1024;
+
+/// The upload handles of one session.
+#[derive(Debug, Default)]
+struct Uploads {
+    /// Handles of transfers in progress, by handle id.
+    live: HashMap<u64, FileHandle>,
+    /// Handles of transfers the engine abandoned, to close.
+    orphans: Vec<FileHandle>,
+}
 
 /// One actor's view of the decoy's file system.
 pub struct ActorFs {
     vfs: Arc<Vfs>,
     actor: Actor,
+    /// Bounded by the world's `limits.max_open_handles` (rsh-vfs refuses more).
+    uploads: Arc<Mutex<Uploads>>,
 }
 
 impl std::fmt::Debug for ActorFs {
@@ -93,11 +115,39 @@ fn meta_of(s: &Stat) -> FileMeta {
 impl ActorFs {
     /// The view of `actor`.
     pub fn new(vfs: Arc<Vfs>, actor: Actor) -> Self {
-        Self { vfs, actor }
+        Self {
+            vfs,
+            actor,
+            uploads: Arc::default(),
+        }
     }
 
     fn root() -> VPath {
         VPath::root()
+    }
+
+    /// Closes the handles of transfers the engine abandoned.
+    async fn close_orphans(&self) {
+        let orphans = std::mem::take(&mut self.uploads.lock().orphans);
+        for h in orphans {
+            let _ = self.vfs.close(&self.actor, &h).await;
+        }
+    }
+
+    /// Closes every upload handle still open (end of the session, after the engine
+    /// returned): abandoned transfers and any the engine never finished.
+    pub async fn close_all(&self) {
+        let all: Vec<FileHandle> = {
+            let mut g = self.uploads.lock();
+            let mut v = std::mem::take(&mut g.orphans);
+            v.extend(std::mem::take(&mut g.live).into_values());
+            v
+        };
+        for h in all {
+            if let Err(e) = self.vfs.close(&self.actor, &h).await {
+                tracing::debug!(error = %e, "ftp: upload handle close");
+            }
+        }
     }
 }
 
@@ -158,6 +208,22 @@ impl FtpFileSystem for ActorFs {
         })
     }
 
+    /// `SITE CHMOD`: the permission bits are kept in the actor's overlay (rsh-vfs checks
+    /// that the actor owns the entry, as `chmod(2)` does).
+    fn set_mode<'a>(&'a self, path: &'a FtpPath, mode: u32) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            self.vfs
+                .chmod(
+                    &self.actor,
+                    &Self::root(),
+                    &vfs_path(path),
+                    Mode(mode & 0o7777),
+                )
+                .await
+                .map_err(fs_error)
+        })
+    }
+
     fn remove_file<'a>(&'a self, path: &'a FtpPath) -> BoxFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             self.vfs
@@ -204,16 +270,20 @@ impl FtpFileSystem for ActorFs {
         _now: i64,
     ) -> BoxFuture<'a, Result<Box<dyn FileWriter>, FsError>> {
         Box::pin(async move {
+            self.close_orphans().await;
             let p = vfs_path(path);
-            let root = Self::root();
-            let opts = CreateOptions {
+            let opts = OpenOptions {
+                read: false,
+                write: true,
+                append: false,
+                create: true,
                 exclusive: mode == WriteMode::Unique,
                 truncate: mode == WriteMode::Store && offset == 0,
                 mode: None,
             };
-            let stat = self
+            let (handle, stat) = self
                 .vfs
-                .create(&self.actor, &root, &p, opts)
+                .open(&self.actor, &Self::root(), &p, opts)
                 .await
                 .map_err(fs_error)?;
             let position = match mode {
@@ -221,30 +291,47 @@ impl FtpFileSystem for ActorFs {
                 WriteMode::Store if offset > 0 => {
                     // REST + STOR keeps the first `offset` bytes.
                     let keep = offset.min(stat.size);
-                    self.vfs
-                        .truncate(&self.actor, &root, &p, keep)
-                        .await
-                        .map_err(fs_error)?;
+                    if let Err(e) = self.vfs.set_len(&self.actor, &handle, keep).await {
+                        let _ = self.vfs.close(&self.actor, &handle).await;
+                        return Err(fs_error(e));
+                    }
                     keep
                 }
                 _ => 0,
             };
+            self.uploads.lock().live.insert(handle.id(), handle.clone());
             Ok(Box::new(VfsWriter {
                 vfs: self.vfs.clone(),
                 actor: self.actor.clone(),
                 path: p,
+                handle: Some(handle),
+                uploads: self.uploads.clone(),
                 position,
             }) as Box<dyn FileWriter>)
         })
     }
 }
 
-/// One upload into the overlay.
+/// One upload into the overlay, through its handle.
 struct VfsWriter {
     vfs: Arc<Vfs>,
     actor: Actor,
     path: String,
+    /// `None` once the transfer is finished.
+    handle: Option<FileHandle>,
+    uploads: Arc<Mutex<Uploads>>,
     position: u64,
+}
+
+impl Drop for VfsWriter {
+    /// A transfer dropped without [`FileWriter::finish`] leaves its handle to the session.
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let mut g = self.uploads.lock();
+            g.live.remove(&h.id());
+            g.orphans.push(h);
+        }
+    }
 }
 
 impl FileWriter for VfsWriter {
@@ -253,15 +340,11 @@ impl FileWriter for VfsWriter {
             if chunk.is_empty() {
                 return Ok(());
             }
+            let Some(h) = &self.handle else {
+                return Err(FsError::Other("upload finished".into()));
+            };
             self.vfs
-                .write(
-                    &self.actor,
-                    &VPath::root(),
-                    &self.path,
-                    self.position,
-                    chunk,
-                    true,
-                )
+                .write_at(&self.actor, h, Some(self.position), chunk)
                 .await
                 .map_err(fs_error)?;
             self.position = self
@@ -271,12 +354,25 @@ impl FileWriter for VfsWriter {
         })
     }
 
+    /// Reports the upload (and saves the overlay, as before handles), then closes the
+    /// handle.
     fn finish(self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>> {
+        let mut this = self;
         Box::pin(async move {
-            self.vfs
-                .finish_write(&self.actor, &VPath::root(), &self.path)
-                .await
-                .map_err(fs_error)
+            let finished = this
+                .vfs
+                .finish_write(&this.actor, &VPath::root(), &this.path)
+                .await;
+            let closed = match this.handle.clone() {
+                Some(h) => {
+                    let r = this.vfs.close(&this.actor, &h).await;
+                    this.uploads.lock().live.remove(&h.id());
+                    this.handle = None;
+                    r
+                }
+                None => Ok(()),
+            };
+            finished.and(closed).map_err(fs_error)
         })
     }
 }

@@ -50,6 +50,14 @@ pub struct ShareSpec {
     /// `{{actor}}`, `{{path}}`).
     #[serde(default)]
     pub providers: BTreeMap<String, String>,
+    /// NTFS alternate data streams in the share's world: `name:stream` names a named data
+    /// stream of `name` (rsh-vfs `rules.alternate_streams`). `false` (the default) keeps the
+    /// manifest's own setting; `true` turns streams on even when the manifest leaves them
+    /// off. The SMB engine itself still refuses named streams in `CREATE` names and answers
+    /// stream-information queries from its persona, so the setting reaches what the world
+    /// holds (base entries and their streams) rather than what a client can open.
+    #[serde(default)]
+    pub alternate_streams: bool,
 }
 
 /// An engine filesystem error, as the descriptor names it.

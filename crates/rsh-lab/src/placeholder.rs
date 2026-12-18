@@ -1,6 +1,6 @@
 //! `send` templates: literal bytes (escapes decoded) interleaved with `{{placeholders}}`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rsh_base::Env;
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,233 @@ pub enum Placeholder {
         /// `#name` suffix: same value for every occurrence in one probe run.
         name: Option<String>,
     },
+    /// `{{fact.<dotted.path>}}` (format 2): a persona fact of the target; `<path>.<n>` picks
+    /// element `n` of a list fact.
+    Fact(String),
+    /// `{{var.<name>}}` (format 2): bytes extracted from an earlier response of the same run
+    /// (`recv.extract`).
+    Var(String),
+    /// `{{len:<region>}}`, `{{len.<encoding>:<region>}}` (format 2): the byte length of a
+    /// region of this probe's sent bytes.
+    Len {
+        region: String,
+        enc: LenEnc,
+    },
+    /// `{{begin:<region>}}` (format 2): start of a region (no bytes).
+    Begin(String),
+    /// `{{end:<region>}}` (format 2): end of a region (no bytes).
+    End(String),
+}
+
+impl Placeholder {
+    /// Lowest corpus format that has this placeholder.
+    pub fn min_format(&self) -> u32 {
+        match self {
+            Placeholder::Fact(_)
+            | Placeholder::Var(_)
+            | Placeholder::Len { .. }
+            | Placeholder::Begin(_)
+            | Placeholder::End(_) => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// How a computed length is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LenEnc {
+    /// Decimal digits (`len`).
+    Dec,
+    /// Lower-case hexadecimal digits (`len.hex`), as in chunk sizes.
+    Hex,
+    /// One byte (`len.u8`).
+    U8,
+    /// Two bytes, big / little endian (`len.u16be`, `len.u16le`).
+    U16Be,
+    U16Le,
+    /// Three bytes, little endian (`len.u24le`).
+    U24Le,
+    /// Four bytes, big / little endian (`len.u32be`, `len.u32le`).
+    U32Be,
+    U32Le,
+}
+
+impl LenEnc {
+    /// Width in bytes of the binary encodings (`None`: decimal and hex, whose width depends
+    /// on the value).
+    pub fn width(self) -> Option<usize> {
+        match self {
+            LenEnc::Dec | LenEnc::Hex => None,
+            LenEnc::U8 => Some(1),
+            LenEnc::U16Be | LenEnc::U16Le => Some(2),
+            LenEnc::U24Le => Some(3),
+            LenEnc::U32Be | LenEnc::U32Le => Some(4),
+        }
+    }
+
+    /// The length written in this encoding; `None` when it does not fit.
+    pub fn encode(self, n: usize) -> Option<Vec<u8>> {
+        let v = u64::try_from(n).ok()?;
+        let le = |w: usize| -> Option<Vec<u8>> {
+            (w >= 8 || v >> (8 * w) == 0).then(|| v.to_le_bytes().get(..w).unwrap_or(&[]).to_vec())
+        };
+        Some(match self {
+            LenEnc::Dec => n.to_string().into_bytes(),
+            LenEnc::Hex => format!("{n:x}").into_bytes(),
+            LenEnc::U8 | LenEnc::U16Le | LenEnc::U24Le | LenEnc::U32Le => le(self.width()?)?,
+            LenEnc::U16Be | LenEnc::U32Be => {
+                let mut b = le(self.width()?)?;
+                b.reverse();
+                b
+            }
+        })
+    }
+}
+
+/// Values of format-2 placeholders during one probe run.
+pub struct V2Ctx<'a> {
+    /// Persona facts of the target (flattened dotted keys, list values).
+    pub facts: &'a BTreeMap<String, Vec<String>>,
+    /// Variables extracted so far in this run.
+    pub vars: &'a HashMap<String, Vec<u8>>,
+}
+
+/// One piece of an expanded template, before computed lengths are resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Piece {
+    /// Bytes to send; `Some(expr)` when they are a placeholder's value.
+    Bytes(Vec<u8>, Option<String>),
+    /// A computed length, resolved once its region is known.
+    Len {
+        expr: String,
+        region: String,
+        enc: LenEnc,
+    },
+    /// Region start or end.
+    Begin(String),
+    End(String),
+}
+
+impl Piece {
+    /// Bytes this piece contributes to a region length (binary lengths count their width;
+    /// decimal and hex lengths may not lie inside a region and count 0 here).
+    fn len_in_region(&self) -> usize {
+        match self {
+            Piece::Bytes(b, _) => b.len(),
+            Piece::Len { enc, .. } => enc.width().unwrap_or(0),
+            Piece::Begin(_) | Piece::End(_) => 0,
+        }
+    }
+}
+
+/// A persona fact by dotted path: a single-valued fact, or element `<n>` of a list fact
+/// (`<path>.<n>`).
+pub fn fact_value(facts: &BTreeMap<String, Vec<String>>, path: &str) -> Result<String, String> {
+    if let Some(v) = facts.get(path) {
+        return match v.as_slice() {
+            [one] => Ok(one.clone()),
+            [] => Err(format!("fact {path} has no value")),
+            _ => Err(format!(
+                "fact {path} is a list of {}: use fact.{path}.<index>",
+                v.len()
+            )),
+        };
+    }
+    if let Some((base, idx)) = path.rsplit_once('.')
+        && let Ok(i) = idx.parse::<usize>()
+        && let Some(v) = facts.get(base)
+    {
+        return v
+            .get(i)
+            .cloned()
+            .ok_or_else(|| format!("fact {base} has no element {i}"));
+    }
+    Err(format!("the target has no persona fact {path}"))
+}
+
+/// Lengths of the regions that end within `steps` (pieces of the send steps of a run expanded
+/// so far, in order): each region from its `begin` to its `end`. Errors on a region ended
+/// before it began, begun twice, or holding a decimal or hex length.
+pub fn region_lengths(steps: &[&[Piece]]) -> Result<HashMap<String, usize>, String> {
+    let mut open: BTreeMap<String, usize> = BTreeMap::new();
+    let mut done: HashMap<String, usize> = HashMap::new();
+    for pieces in steps {
+        for p in *pieces {
+            match p {
+                Piece::Begin(r) => {
+                    if open.contains_key(r) || done.contains_key(r) {
+                        return Err(format!("region {r} begins twice"));
+                    }
+                    open.insert(r.clone(), 0);
+                }
+                Piece::End(r) => match open.remove(r) {
+                    Some(n) => {
+                        done.insert(r.clone(), n);
+                    }
+                    None => return Err(format!("region {r} ends without a begin")),
+                },
+                other => {
+                    if let Piece::Len { enc, expr, .. } = other
+                        && enc.width().is_none()
+                        && !open.is_empty()
+                    {
+                        return Err(format!(
+                            "{{{{{expr}}}}} lies inside a region: only fixed-width (binary) lengths may"
+                        ));
+                    }
+                    let add = other.len_in_region();
+                    for n in open.values_mut() {
+                        *n = n.saturating_add(add);
+                    }
+                }
+            }
+        }
+    }
+    // Regions still open end in steps not expanded yet: their lengths are not known (and not
+    // needed: a length is expanded together with the steps that end its region).
+    Ok(done)
+}
+
+/// Bytes and expansion records of one step's pieces, with region lengths known.
+pub fn flatten(
+    pieces: &[Piece],
+    regions: &HashMap<String, usize>,
+) -> Result<(Vec<u8>, Vec<Expansion>), String> {
+    let mut out = Vec::new();
+    let mut exps = Vec::new();
+    for p in pieces {
+        match p {
+            Piece::Bytes(b, expr) => {
+                if let Some(e) = expr {
+                    exps.push(Expansion {
+                        expr: e.clone(),
+                        value: String::from_utf8_lossy(b).into_owned(),
+                        off: out.len(),
+                        len: b.len(),
+                    });
+                }
+                out.extend_from_slice(b);
+            }
+            Piece::Len { expr, region, enc } => {
+                let n = regions
+                    .get(region)
+                    .ok_or_else(|| format!("region {region} is not known yet"))?;
+                let b = enc
+                    .encode(*n)
+                    .ok_or_else(|| format!("length {n} does not fit {{{{{expr}}}}}"))?;
+                exps.push(Expansion {
+                    expr: expr.clone(),
+                    value: String::from_utf8_lossy(&b).into_owned(),
+                    off: out.len(),
+                    len: b.len(),
+                });
+                out.extend_from_slice(&b);
+            }
+            Piece::Begin(_) | Piece::End(_) => {}
+        }
+    }
+    Ok((out, exps))
 }
 
 /// A piece of a `send` template.
@@ -165,7 +392,90 @@ impl SendTemplate {
             .collect()
     }
 
-    /// Produces the bytes to send and the record of every expansion.
+    /// Lowest corpus format that has every placeholder of this template.
+    pub fn min_format(&self) -> u32 {
+        self.parts
+            .iter()
+            .map(|p| match p {
+                TemplatePart::Ph { ph, .. } => ph.min_format(),
+                TemplatePart::Lit(_) => 1,
+            })
+            .max()
+            .unwrap_or(1)
+    }
+
+    /// Placeholders of this template (format 2 included).
+    pub fn placeholders(&self) -> impl Iterator<Item = &Placeholder> {
+        self.parts.iter().filter_map(|p| match p {
+            TemplatePart::Ph { ph, .. } => Some(ph),
+            TemplatePart::Lit(_) => None,
+        })
+    }
+
+    /// Expands every placeholder into pieces (format 2): facts and variables must be known;
+    /// computed lengths stay pieces until their regions are known ([`region_lengths`],
+    /// [`flatten`]).
+    pub fn pieces(&self, ctx: &mut ExpandCtx<'_>, v2: &V2Ctx<'_>) -> Result<Vec<Piece>, String> {
+        let mut out = Vec::new();
+        for part in &self.parts {
+            match part {
+                TemplatePart::Lit(b) => out.push(Piece::Bytes(b.clone(), None)),
+                TemplatePart::Ph { expr, ph } => out.push(match ph {
+                    Placeholder::Fact(path) => {
+                        Piece::Bytes(fact_value(v2.facts, path)?.into_bytes(), Some(expr.clone()))
+                    }
+                    Placeholder::Var(name) => Piece::Bytes(
+                        v2.vars
+                            .get(name)
+                            .cloned()
+                            .ok_or_else(|| format!("variable {name} was not extracted"))?,
+                        Some(expr.clone()),
+                    ),
+                    Placeholder::Len { region, enc } => Piece::Len {
+                        expr: expr.clone(),
+                        region: region.clone(),
+                        enc: *enc,
+                    },
+                    Placeholder::Begin(r) => Piece::Begin(r.clone()),
+                    Placeholder::End(r) => Piece::End(r.clone()),
+                    other => {
+                        Piece::Bytes(self.v1_value(other, ctx).into_bytes(), Some(expr.clone()))
+                    }
+                }),
+            }
+        }
+        Ok(out)
+    }
+
+    fn v1_value(&self, ph: &Placeholder, ctx: &mut ExpandCtx<'_>) -> String {
+        match ph {
+            Placeholder::TargetHost => ctx.target_host.to_owned(),
+            Placeholder::TargetAddr => ctx.target_addr.to_owned(),
+            Placeholder::TargetPort => ctx.target_port.to_string(),
+            Placeholder::ClientAddr => ctx.client_addr.to_owned(),
+            Placeholder::ClientPort => ctx.client_port.to_string(),
+            Placeholder::Rand { kind, len, name } => match name {
+                Some(n) => {
+                    if let Some(v) = ctx.named.get(n) {
+                        v.clone()
+                    } else {
+                        let v = random_string(ctx.env, *kind, *len);
+                        ctx.named.insert(n.clone(), v.clone());
+                        v
+                    }
+                }
+                None => random_string(ctx.env, *kind, *len),
+            },
+            Placeholder::Fact(_)
+            | Placeholder::Var(_)
+            | Placeholder::Len { .. }
+            | Placeholder::Begin(_)
+            | Placeholder::End(_) => String::new(),
+        }
+    }
+
+    /// Produces the bytes to send and the record of every expansion (format 1: format-2
+    /// placeholders, which need [`SendTemplate::pieces`], expand to nothing here).
     pub fn expand(&self, ctx: &mut ExpandCtx<'_>) -> (Vec<u8>, Vec<Expansion>) {
         let mut out = Vec::new();
         let mut exps = Vec::new();
@@ -173,25 +483,10 @@ impl SendTemplate {
             match part {
                 TemplatePart::Lit(b) => out.extend_from_slice(b),
                 TemplatePart::Ph { expr, ph } => {
-                    let value = match ph {
-                        Placeholder::TargetHost => ctx.target_host.to_owned(),
-                        Placeholder::TargetAddr => ctx.target_addr.to_owned(),
-                        Placeholder::TargetPort => ctx.target_port.to_string(),
-                        Placeholder::ClientAddr => ctx.client_addr.to_owned(),
-                        Placeholder::ClientPort => ctx.client_port.to_string(),
-                        Placeholder::Rand { kind, len, name } => match name {
-                            Some(n) => {
-                                if let Some(v) = ctx.named.get(n) {
-                                    v.clone()
-                                } else {
-                                    let v = random_string(ctx.env, *kind, *len);
-                                    ctx.named.insert(n.clone(), v.clone());
-                                    v
-                                }
-                            }
-                            None => random_string(ctx.env, *kind, *len),
-                        },
-                    };
+                    if ph.min_format() > 1 {
+                        continue;
+                    }
+                    let value = self.v1_value(ph, ctx);
                     exps.push(Expansion {
                         expr: expr.clone(),
                         value: value.clone(),
@@ -206,6 +501,12 @@ impl SendTemplate {
     }
 }
 
+fn valid_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn parse_placeholder(expr: &str) -> Result<Placeholder, TemplateError> {
     match expr {
         "target.host" => return Ok(Placeholder::TargetHost),
@@ -214,6 +515,63 @@ fn parse_placeholder(expr: &str) -> Result<Placeholder, TemplateError> {
         "client.addr" => return Ok(Placeholder::ClientAddr),
         "client.port" => return Ok(Placeholder::ClientPort),
         _ => {}
+    }
+    if let Some(path) = expr.strip_prefix("fact.") {
+        let ok = !path.is_empty()
+            && path.split('.').all(|seg| {
+                !seg.is_empty()
+                    && seg
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            });
+        return if ok {
+            Ok(Placeholder::Fact(path.to_owned()))
+        } else {
+            Err(TemplateError::BadName(expr.to_owned()))
+        };
+    }
+    if let Some(name) = expr.strip_prefix("var.") {
+        return if valid_name(name) {
+            Ok(Placeholder::Var(name.to_owned()))
+        } else {
+            Err(TemplateError::BadName(expr.to_owned()))
+        };
+    }
+    for (prefix, marker) in [("begin:", true), ("end:", false)] {
+        if let Some(name) = expr.strip_prefix(prefix) {
+            if !valid_name(name) {
+                return Err(TemplateError::BadName(expr.to_owned()));
+            }
+            return Ok(if marker {
+                Placeholder::Begin(name.to_owned())
+            } else {
+                Placeholder::End(name.to_owned())
+            });
+        }
+    }
+    if let Some(rest) = expr.strip_prefix("len") {
+        let (enc, name) = match rest.split_once(':') {
+            Some((e, n)) => (e, n),
+            None => return Err(TemplateError::Unknown(expr.to_owned())),
+        };
+        let enc = match enc {
+            "" => LenEnc::Dec,
+            ".hex" => LenEnc::Hex,
+            ".u8" => LenEnc::U8,
+            ".u16be" => LenEnc::U16Be,
+            ".u16le" => LenEnc::U16Le,
+            ".u24le" => LenEnc::U24Le,
+            ".u32be" => LenEnc::U32Be,
+            ".u32le" => LenEnc::U32Le,
+            _ => return Err(TemplateError::Unknown(expr.to_owned())),
+        };
+        if !valid_name(name) {
+            return Err(TemplateError::BadName(expr.to_owned()));
+        }
+        return Ok(Placeholder::Len {
+            region: name.to_owned(),
+            enc,
+        });
     }
     let Some(spec) = expr.strip_prefix("rand.") else {
         return Err(TemplateError::Unknown(expr.to_owned()));

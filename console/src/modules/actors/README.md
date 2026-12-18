@@ -17,13 +17,21 @@ name, annotate, merge (confirmation dialog), split (confirmation dialog, also fr
 pin together or apart, and undo from the operation history (confirmation dialog, reason required).
 A 412 shows "Changed by someone else" and reloads; 409 conflicts show the API's detail.
 
+Merge, split and pins may be queued for the clustering engine (202 with a `ClusterOperation`,
+PostgreSQL deployments): the page then says "queued", opens the operations tab and follows the
+request (`getClusterOperation`, asked again every 5 s while pending; URL `requests=aop_…`, newest
+first, 10 at most). The request card shows its status, the engine's own operation
+(`engine_operation`), the actors created, the refusal reason and current revision; Undo is
+offered once applied and names the request's `id`, as the contract says (the workers resolve it
+to `engine_operation`). An undo answered 202 is followed the same way.
+
 Links (`src/app/paths.ts`): `paths.actors`, `paths.actor(id, tab?)`, `paths.campaigns`,
 `paths.campaign(id)`.
 
 ## Operations used
 
-All ten: `listActors`, `getActor`, `updateActor`, `mergeActors`, `splitActor`, `pinActorSources`,
-`listActorOperations`, `undoActorOperation`, `listCampaigns`, `getCampaign`.
+All eleven: `listActors`, `getActor`, `updateActor`, `mergeActors`, `splitActor`, `pinActorSources`,
+`listActorOperations`, `undoActorOperation`, `getClusterOperation`, `listCampaigns`, `getCampaign`.
 
 ## Illustrative
 
@@ -34,6 +42,10 @@ tactic and technique names in `attackMatrixOf` (`src/investigation/AttackMatrix/
 technique ids only.
 
 ## Gaps
+
+- The contract lists no queued clustering requests: only those made in this view (kept in the
+  URL) are followed. The mock answers merge, split and pins at once (200) and has no
+  `getClusterOperation` handler, so the queued path is not exercised in development.
 
 - `ActorDetail.attack` has no tactic or name, so the matrix maps ids locally and puts unknown ids in
   an "Unmapped" column.

@@ -29,6 +29,8 @@ pub const STRICT_S: &str = "kex-strict-s-v00@openssh.com";
 /// Key-exchange methods the engine runs.
 pub const KEX_IMPLEMENTED: &[&str] = &[
     "mlkem768x25519-sha256",
+    "sntrup761x25519-sha512",
+    "sntrup761x25519-sha512@openssh.com",
     "curve25519-sha256",
     "curve25519-sha256@libssh.org",
     "ecdh-sha2-nistp256",
@@ -79,12 +81,16 @@ pub const MAC_IMPLEMENTED: &[&str] = &[
     "hmac-sha1-96-etm@openssh.com",
     "hmac-md5-etm@openssh.com",
     "hmac-md5-96-etm@openssh.com",
+    "umac-64-etm@openssh.com",
+    "umac-128-etm@openssh.com",
     "hmac-sha2-256",
     "hmac-sha2-512",
     "hmac-sha1",
     "hmac-sha1-96",
     "hmac-md5",
     "hmac-md5-96",
+    "umac-64@openssh.com",
+    "umac-128@openssh.com",
 ];
 
 /// Compression methods the engine runs.

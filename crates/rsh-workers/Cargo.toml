@@ -54,6 +54,15 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 # Address prefixes in enrichment lists (same crate and version as rsh-enrich; MIT OR Apache-2.0).
 ipnet = { version = "2.12", features = ["serde"] }
+# Wiping clear secrets held during credential intake (same crate as rsh-credintel; Apache-2.0 OR MIT).
+zeroize = { version = "1.9", features = ["std"] }
+# HTTPS client of the enrichment list fetcher (operator-configured URLs only): rustls with the
+# ring provider and web PKI roots, no OpenSSL; same crates and versions as rsh-store.
+reqwest = { workspace = true, features = ["rustls-no-provider", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
+webpki-roots = "1.0"
+url = "2.5"
 
 [[test]]
 name = "it"

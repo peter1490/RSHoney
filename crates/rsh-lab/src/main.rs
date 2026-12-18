@@ -25,7 +25,7 @@ use rsh_lab::compiler::{
 use rsh_lab::corpus::{Severity, lint_paths, load_set};
 use rsh_lab::differ::{DIFF_SCHEMA, DiffOptions, DiffReport, diff};
 use rsh_lab::report;
-use rsh_lab::score::{GateConfig, GateVerdict, score};
+use rsh_lab::score::{GateConfig, GateVerdict};
 use rsh_lab::target::load_target;
 use rsh_lab::tools::{
     DockerToolRunner, ToolParityReport, ToolSpec, ToolTarget, ToolsConfig, compare_tools,
@@ -59,6 +59,9 @@ enum Cmd {
     Tools(ToolsArgs),
     /// Fidelity score and release gate from a diff (and tool-parity) report.
     Score(ScoreArgs),
+    /// Compare server fingerprints (rsh-fingerprint) and cross-service consistency of
+    /// candidate captures with reference captures.
+    Fingerprints(FingerprintsArgs),
     /// Compile analyses and their captures into an rsh-profile bundle.
     Compile(CompileArgs),
     /// Compile (optional), serve the bundle in-process over TCP, replay the corpus, gate.
@@ -233,8 +236,33 @@ struct ScoreArgs {
     /// Gate configuration (YAML or JSON).
     #[arg(long)]
     gate: Option<PathBuf>,
+    /// Fingerprint report (`rsh-lab fingerprints --json`).
+    #[arg(long)]
+    fingerprints: Option<PathBuf>,
+    /// Consistency report (`rsh-lab fingerprints --consistency`).
+    #[arg(long)]
+    consistency: Option<PathBuf>,
     #[arg(long)]
     out: Option<PathBuf>,
+    #[arg(long)]
+    report: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct FingerprintsArgs {
+    /// Reference capture directories.
+    #[arg(long, num_args = 1.., required = true)]
+    reference: Vec<PathBuf>,
+    /// Candidate capture directories.
+    #[arg(long, num_args = 1.., required = true)]
+    candidate: Vec<PathBuf>,
+    /// Fingerprint report (JSON, `rsh-lab/fingerprints@1`).
+    #[arg(long)]
+    json: Option<PathBuf>,
+    /// Consistency report (JSON, `rsh-lab/consistency@1`).
+    #[arg(long)]
+    consistency: Option<PathBuf>,
+    /// Markdown report of both.
     #[arg(long)]
     report: Option<PathBuf>,
 }
@@ -290,6 +318,13 @@ struct BuildArgs {
     /// KS significance level of the timing test.
     #[arg(long, default_value_t = 0.05)]
     timing_alpha: f64,
+    /// One padding floor for every answer (default: per-class floors for classes with enough
+    /// floor samples).
+    #[arg(long)]
+    global_floor: bool,
+    /// Fewest floor samples a timing class needs for a floor of its own.
+    #[arg(long, default_value_t = rsh_lab::compiler::build::DEFAULT_CLASS_FLOOR_MIN_SAMPLES)]
+    class_floor_min_samples: usize,
     /// Build report (JSON, `rsh-lab/build@1`).
     #[arg(long = "json")]
     json: Option<PathBuf>,
@@ -438,6 +473,43 @@ fn compile_failure(e: &CompileError) -> u8 {
     }
 }
 
+/// Report of a compile that failed: what blocks it, and the runtime forms that would lift it.
+fn compile_failure_markdown(e: &CompileError) -> String {
+    let mut s = String::from("# Compile (failed)\n\n");
+    match e {
+        CompileError::Probes(errs) => {
+            s.push_str(&format!(
+                "{} probe(s) cannot be compiled (strict compile; `--partial` drops them):\n\n",
+                errs.iter()
+                    .map(|x| (x.set.as_str(), x.probe.as_str()))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+            ));
+            for x in errs {
+                s.push_str(&format!("- {x}\n"));
+            }
+            push_runtime_needs(&mut s, &rsh_lab::compiler::runtime_needs(errs));
+        }
+        other => s.push_str(&format!("{other}\n")),
+    }
+    s
+}
+
+fn push_runtime_needs(s: &mut String, needs: &[rsh_lab::compiler::RuntimeNeed]) {
+    if needs.is_empty() {
+        return;
+    }
+    s.push_str("\nRuntime forms the compile needed and rsh-profile or rsh-http do not offer:\n\n");
+    for n in needs {
+        s.push_str(&format!(
+            "- {} ({} probe(s)): {}\n",
+            n.form,
+            n.probes.len(),
+            n.probes.join(", ")
+        ));
+    }
+}
+
 fn compile_markdown(r: &CompileReport) -> String {
     let mut s = format!(
         "# Compile\n\nProfile `{}`, {} route(s), manifest {}.\n\n",
@@ -489,6 +561,33 @@ fn compile_markdown(r: &CompileReport) -> String {
             ));
         }
         s.push('\n');
+        let excluded: Vec<_> = r
+            .proposals
+            .iter()
+            .filter(|p| !p.exclusions.is_empty())
+            .collect();
+        if !excluded.is_empty() {
+            s.push_str(
+                "Exceptions excluded from their rule (the rule refuses these request shapes):\n\n",
+            );
+            for p in excluded {
+                for x in &p.exclusions {
+                    s.push_str(&format!(
+                        "- `{}`: {} (covers {}: {})\n",
+                        p.family,
+                        x.condition,
+                        x.covers.len(),
+                        x.covers
+                            .iter()
+                            .take(5)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            }
+            s.push('\n');
+        }
     }
     for f in &r.flows {
         s.push_str(&format!("- flow ({}): {}\n", f.kind, f.detail));
@@ -508,6 +607,7 @@ fn compile_markdown(r: &CompileReport) -> String {
     for w in &r.warnings {
         s.push_str(&format!("- warning: {w}\n"));
     }
+    push_runtime_needs(&mut s, &r.runtime_needs);
     s
 }
 
@@ -710,11 +810,52 @@ async fn main_inner(cli: Cli) -> Result<u8> {
                 }
                 None => GateConfig::default(),
             };
-            let s = score(&d, t.as_ref(), &gate);
+            let f: Option<rsh_lab::fingerprints::FingerprintReport> = match &a.fingerprints {
+                Some(p) => Some(read_json(p, rsh_lab::fingerprints::FINGERPRINTS_SCHEMA)?),
+                None => None,
+            };
+            let c: Option<rsh_lab::fingerprints::ConsistencyReport> = match &a.consistency {
+                Some(p) => Some(read_json(p, rsh_lab::fingerprints::CONSISTENCY_SCHEMA)?),
+                None => None,
+            };
+            let s = rsh_lab::score::score_with(
+                &d,
+                t.as_ref(),
+                rsh_lab::score::Measured {
+                    fingerprints: f.as_ref(),
+                    consistency: c.as_ref(),
+                },
+                &gate,
+            );
             write_json(&s, a.out.as_deref())?;
             write_report(report::score_markdown(&s), a.report.as_deref())?;
             eprintln!("gate: {:?} (score {:.1})", s.verdict, s.score);
             Ok(if s.verdict == GateVerdict::Pass {
+                0
+            } else {
+                FAILED
+            })
+        }
+        Cmd::Fingerprints(a) => {
+            use rsh_lab::fingerprints::{
+                Observed, compare_consistency, compare_fingerprints, markdown,
+            };
+            let r = Observed::load(&a.reference)?;
+            let c = Observed::load(&a.candidate)?;
+            let f = compare_fingerprints(&r, &c);
+            let k = compare_consistency(&r, &c);
+            if let Some(p) = &a.json {
+                write_json(&f, Some(p))?;
+            }
+            if let Some(p) = &a.consistency {
+                write_json(&k, Some(p))?;
+            }
+            write_report(markdown(&f, &k), a.report.as_deref())?;
+            eprintln!(
+                "fingerprints: {}/{} equal; consistency: {}/{} relations kept",
+                f.passed, f.checked, k.passed, k.checked
+            );
+            Ok(if f.passed == f.checked && k.passed == k.checked {
                 0
             } else {
                 FAILED
@@ -742,6 +883,7 @@ async fn main_inner(cli: Cli) -> Result<u8> {
                 }
                 Err(e) => {
                     eprintln!("rsh-lab: compile failed: {e}");
+                    write_report(compile_failure_markdown(&e), a.report.as_deref())?;
                     Ok(compile_failure(&e))
                 }
             }
@@ -765,6 +907,8 @@ async fn main_inner(cli: Cli) -> Result<u8> {
             let mut opts = BuildOptions::new(a.corpora.clone(), a.captures_out.clone());
             opts.reps = a.reps;
             opts.diff.timing_alpha = a.timing_alpha;
+            opts.class_floors = !a.global_floor;
+            opts.class_floor_min_samples = a.class_floor_min_samples;
             if let Some(p) = &a.persona {
                 opts.persona = Some(load_persona(p)?);
             }

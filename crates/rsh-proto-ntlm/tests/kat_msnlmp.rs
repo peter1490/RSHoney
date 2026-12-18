@@ -68,6 +68,8 @@ fn spec_persona(flags: u32, target_info: Vec<AvTemplate>) -> NtlmPersona {
             empty_field_offset: EmptyOffset::Zero,
             reserved: HexBytes::default(),
             trailing_padding: 0,
+            header: Default::default(),
+            max_len: Default::default(),
         },
         spnego: SpnegoPersona {
             hint_mechs: vec![],
@@ -80,6 +82,9 @@ fn spec_persona(flags: u32, target_info: Vec<AvTemplate>) -> NtlmPersona {
             raw_ntlm_passthrough: true,
         },
         limits: Limits::default(),
+        oem_code_page: Default::default(),
+        checks: Default::default(),
+        connectionless: None,
     }
 }
 

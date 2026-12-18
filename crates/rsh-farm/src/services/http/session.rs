@@ -5,18 +5,34 @@
 //!
 //! 1. a session already handed to a twin stays on the twin (until the twin fails, the gate
 //!    closes or the lease is revoked, after which the profile answers again);
-//! 2. NTLM/Negotiate `Authorization` headers on HTTP/1 step the session's token exchange;
-//! 3. the profile runtime answers (exact, parametric or class route);
+//! 2. NTLM/Negotiate `Authorization` headers on HTTP/1 step the session's token exchange,
+//!    when the profile declares no `token_exchange` extractor of its own (with one, the
+//!    runtime steps the exchange itself through the NTLM factory it was given, on HTTP/1
+//!    and HTTP/2 alike, and step 2 is skipped);
+//! 3. the profile runtime answers (exact, parametric or class route), its NTLM-mechanism
+//!    extractors taking the verdict of the exchange step 2 completed ([`super::verdict`]);
 //! 4. on a miss: the twin when the decoy has one and the session qualifies, else the
 //!    degraded answer, else the connection closes without an answer.
 //!
+//! A request with a body is checked on its head first ([`HttpSession::before_body`],
+//! `Runtime::check_head`): the runtime counts it and steps the extractors that read only the
+//! head, and answers at once when the route says so (`before_body`); otherwise the check is
+//! kept under the request's key (HTTP/1 exchange index, HTTP/2 stream id) and the complete
+//! request is answered with `Runtime::respond_after_head`, which does not count it again.
+//!
 //! Every request yields one `rshoney.http` event with the response source annotated
 //! (`exact`, `class`, `degraded`, `twin`), plus credential, anomaly and twin events.
+//! Credentials the wire engines extract (Basic, Digest) are kept under the request's key
+//! until its answer: reported with it unless the profile reported the same proof (same user,
+//! scheme and response for a challenge–response). For a request answered on its head, they
+//! arrive after the answer and are reported at the next request or at the end of the
+//! session.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use rsh_base::{AuthDecision, CapturedCredential, TokenExchange, TokenStep};
+use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret, TokenExchange, TokenStep};
 use rsh_core::AttackStage;
 use rsh_core::event::{
     AnomalyDetail, Capture, CredentialAttempt as CoreCredential, Event, HeaderField, Http,
@@ -26,14 +42,14 @@ use rsh_core::event::{
 use rsh_fingerprint::{FingerprintKind, Material, Registry};
 use rsh_profile::spec::{OutcomeKindSpec, StageSpec};
 use rsh_profile::{
-    Annotations, CredentialAttempt, HttpRequestView, Miss, Outcome, PlannedHeader, PlannedMessage,
-    RequestContext, ResponsePlan, ResponseSource,
+    Annotations, CredentialAttempt, HeadCheck, HeadOutcome, HttpRequestView, Miss, Outcome,
+    PlannedHeader, PlannedMessage, RequestContext, ResponsePlan, ResponseSource,
 };
 use rsh_recorder::{BodyMeta, BodyRole};
 use rsh_twin::{ExploitStage, SessionFacts};
 
 use super::HttpInstance;
-use super::plan::{ParsedResponse, parse_response};
+use super::plan::{TwinAnswer, head_fields, read_response};
 use super::relay::{self, Attached, History};
 use crate::events::{Basis, annotate_response};
 use crate::metrics::{DecoyCounter, Metrics};
@@ -46,14 +62,21 @@ const MAX_AUTH_TOKEN: usize = 64 * 1024;
 const MAX_EVENT_HEADERS: usize = 128;
 /// Longest header value (in characters) written to an event.
 const MAX_EVENT_VALUE: usize = 4096;
-/// Most engine-captured credentials kept between two requests.
+/// Most engine-captured credentials kept until their request is answered.
 const MAX_PENDING_CREDENTIALS: usize = 16;
+/// Most head checks kept until their request's body is read (HTTP/2 streams run
+/// concurrently; the oldest is dropped beyond this).
+const MAX_PENDING_HEADS: usize = 128;
+/// Most requests answered on their head whose late credentials are still awaited.
+const MAX_EARLY: usize = 8;
 
 static FINGERPRINTS: std::sync::LazyLock<Registry> = std::sync::LazyLock::new(Registry::default);
 
 /// One request, as the wire engine delivered it.
 #[derive(Debug)]
 pub struct ExchangeIn<'a> {
+    /// The request's key on its connection: the HTTP/1 exchange index, the HTTP/2 stream id.
+    pub key: u64,
     /// The lossless request view.
     pub view: &'a HttpRequestView,
     /// The request as HTTP/1 bytes (exact wire bytes for HTTP/1; rebuilt for HTTP/2).
@@ -64,6 +87,34 @@ pub struct ExchangeIn<'a> {
     pub h2: bool,
     /// Whether the method is HEAD (no body in the answer).
     pub head_request: bool,
+    /// The body was already recorded as it streamed (HTTP/2 uploads and tunnels): its
+    /// artifact digest, if one was stored. `None`: the session stores the view's body.
+    pub streamed_body: Option<Option<String>>,
+}
+
+impl<'a> ExchangeIn<'a> {
+    /// A request whose body (if any) the session stores itself.
+    pub fn new(key: u64, view: &'a HttpRequestView, raw: Bytes, h2: bool) -> Self {
+        Self {
+            key,
+            view,
+            raw,
+            head_raw: None,
+            h2,
+            head_request: view.method.eq_ignore_ascii_case(b"HEAD"),
+            streamed_body: None,
+        }
+    }
+}
+
+/// What to do with a request whose head is complete ([`HttpSession::before_body`]).
+#[derive(Debug)]
+pub enum HeadReply {
+    /// Answer now, before the body; the body's fate.
+    Early(Box<ResponsePlan>, rsh_profile::spec::BodyFate),
+    /// Write these interim responses (`before: body` entries, such as `100 Continue`), then
+    /// read the body and call [`HttpSession::exchange`].
+    Read(Vec<rsh_profile::InterimResponse>),
 }
 
 /// What to send back.
@@ -71,13 +122,8 @@ pub struct ExchangeIn<'a> {
 pub enum Reply {
     /// A profile plan (exact, class or degraded).
     Profile(Box<ResponsePlan>),
-    /// A twin's raw HTTP/1 answer.
-    Twin {
-        /// Response bytes.
-        bytes: Bytes,
-        /// Whether the connection must close after it (close-delimited answer).
-        close: bool,
-    },
+    /// A twin's HTTP/1 answer (its bytes, and whether the connection must close after it).
+    Twin(Box<TwinAnswer>),
     /// No answer: close the connection.
     Close,
 }
@@ -93,7 +139,13 @@ struct State {
 
 #[derive(Default)]
 struct Pending {
-    credentials: Vec<CapturedCredential>,
+    /// Engine credentials by request key.
+    credentials: Vec<(u64, CapturedCredential)>,
+    /// Head checks awaiting their request's body, by request key.
+    heads: VecDeque<(u64, HeadCheck)>,
+    /// Requests answered on their head: their key and the credentials the profile reported,
+    /// for the engine's credentials that arrive after the answer.
+    early: VecDeque<(u64, Vec<CapturedCredential>)>,
     h2_fingerprint: Option<String>,
 }
 
@@ -104,6 +156,19 @@ struct NtlmStep {
     reply: Option<(String, String)>,
     credential: Option<(CapturedCredential, AuthDecision)>,
     failure: Option<String>,
+}
+
+/// A request body read as it streamed ([`HttpSession::stream_body`]).
+#[derive(Debug, Default)]
+pub struct StreamedBody {
+    /// The first bytes, up to the limit given.
+    pub kept: Bytes,
+    /// Every byte received.
+    pub received: u64,
+    /// The client ended the stream (`false`: reset, or the connection ended first).
+    pub complete: bool,
+    /// Digest of the stored body, when it was stored.
+    pub body_ref: Option<String>,
 }
 
 /// The HTTP state of one connection.
@@ -199,19 +264,15 @@ fn split_raw_header(raw: &Bytes) -> Option<(Bytes, Bytes)> {
     ))
 }
 
-fn info_from_parsed(p: Option<ParsedResponse>, total: usize) -> ResponseInfo {
-    let bytes = u64::try_from(total).unwrap_or(u64::MAX);
-    match p {
-        Some(p) => ResponseInfo {
-            status: Some(p.status),
-            bytes,
-            body_bytes: u64::try_from(p.body.len()).unwrap_or(u64::MAX),
-            headers: p.headers,
-        },
-        None => ResponseInfo {
-            bytes,
-            ..ResponseInfo::default()
-        },
+fn info_from_twin(a: &TwinAnswer) -> ResponseInfo {
+    ResponseInfo {
+        status: a.status(),
+        bytes: u64::try_from(a.bytes.len()).unwrap_or(u64::MAX),
+        body_bytes: a
+            .body_len()
+            .map(|n| u64::try_from(n).unwrap_or(u64::MAX))
+            .unwrap_or_default(),
+        headers: a.head.as_ref().map(head_fields).unwrap_or_default(),
     }
 }
 
@@ -230,7 +291,21 @@ fn info_from_plan(plan: &ResponsePlan) -> Option<ResponseInfo> {
                 })
                 .collect(),
         }),
-        PlannedMessage::Raw(b) => Some(info_from_parsed(parse_response(b), b.len())),
+        PlannedMessage::Raw(b) => {
+            let bytes = u64::try_from(b.len()).unwrap_or(u64::MAX);
+            Some(match read_response(b, false) {
+                Some(p) => ResponseInfo {
+                    status: p.head.status_code,
+                    bytes,
+                    body_bytes: u64::try_from(p.body.data.len()).unwrap_or(u64::MAX),
+                    headers: head_fields(&p.head),
+                },
+                None => ResponseInfo {
+                    bytes,
+                    ..ResponseInfo::default()
+                },
+            })
+        }
     }
 }
 
@@ -276,33 +351,50 @@ fn set_auth_header(plan: &mut ResponsePlan, scheme: &str, value: &str) -> bool {
     false
 }
 
-fn same_secret(a: &CapturedCredential, b: &CapturedCredential) -> bool {
-    a.username == b.username && a.secret == b.secret
+/// Whether two captures are the same proof: same user and secret, or for a challenge–response
+/// the same scheme and response (the profile's Digest extractor and the engine's write the
+/// challenge inputs in different orders).
+fn same_credential(a: &CapturedCredential, b: &CapturedCredential) -> bool {
+    if a.username != b.username {
+        return false;
+    }
+    match (&a.secret, &b.secret) {
+        (
+            CapturedSecret::ChallengeResponse {
+                scheme: sa,
+                response: ra,
+                ..
+            },
+            CapturedSecret::ChallengeResponse {
+                scheme: sb,
+                response: rb,
+                ..
+            },
+        ) => sa.eq_ignore_ascii_case(sb) && ra == rb,
+        (x, y) => x == y,
+    }
+}
+
+/// The identity a credential is checked under. A Digest credential's `domain` is the realm,
+/// a protection space rather than an account domain: it is dropped, and the verifier reads
+/// the realm from the challenge text.
+fn account_identity(c: &CapturedCredential) -> std::borrow::Cow<'_, CapturedCredential> {
+    match &c.secret {
+        CapturedSecret::ChallengeResponse { scheme, .. }
+            if scheme
+                .get(..12)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http-digest-")) =>
+        {
+            let mut plain = c.clone();
+            plain.domain = None;
+            std::borrow::Cow::Owned(plain)
+        }
+        _ => std::borrow::Cow::Borrowed(c),
+    }
 }
 
 fn is_accept(d: &AuthDecision) -> bool {
     matches!(d, AuthDecision::Accept { .. })
-}
-
-/// Whether a twin's answer is delimited by the connection closing.
-pub fn close_delimited(bytes: &[u8], head_request: bool) -> bool {
-    let Some(p) = parse_response(bytes) else {
-        return true;
-    };
-    if p.headers.iter().any(|(n, v)| {
-        n.eq_ignore_ascii_case(b"connection") && v.trim_ascii().eq_ignore_ascii_case(b"close")
-    }) {
-        return true;
-    }
-    if head_request || p.status == 204 || p.status == 304 || (100..200).contains(&p.status) {
-        return false;
-    }
-    let has = |name: &str| {
-        p.headers
-            .iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case(name.as_bytes()))
-    };
-    !has("content-length") && !has("transfer-encoding")
 }
 
 impl HttpSession {
@@ -316,11 +408,66 @@ impl HttpSession {
         }
     }
 
-    /// A credential the wire engine found (Basic authorization).
-    pub fn engine_credential(&self, credential: CapturedCredential) {
+    /// A credential the wire engine found (Basic or Digest authorization) in the request
+    /// with key `key` (HTTP/1 exchange index, HTTP/2 stream id).
+    pub fn engine_credential(&self, key: u64, credential: CapturedCredential) {
         let mut p = self.pending.lock();
         if p.credentials.len() < MAX_PENDING_CREDENTIALS {
-            p.credentials.push(credential);
+            p.credentials.push((key, credential));
+        }
+    }
+
+    /// The engine credentials of request `key`.
+    fn take_credentials(&self, key: u64) -> Vec<CapturedCredential> {
+        let mut p = self.pending.lock();
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut p.credentials)
+            .into_iter()
+            .partition(|(k, _)| *k == key);
+        p.credentials = rest;
+        mine.into_iter().map(|(_, c)| c).collect()
+    }
+
+    /// Keeps the head check of request `key` for [`Self::exchange`].
+    fn stash_head(&self, key: u64, check: HeadCheck) {
+        let mut p = self.pending.lock();
+        p.heads.retain(|(k, _)| *k != key);
+        if p.heads.len() >= MAX_PENDING_HEADS {
+            p.heads.pop_front();
+        }
+        p.heads.push_back((key, check));
+    }
+
+    fn take_head(&self, key: u64) -> Option<HeadCheck> {
+        let mut p = self.pending.lock();
+        let at = p.heads.iter().position(|(k, _)| *k == key)?;
+        p.heads.remove(at).map(|(_, h)| h)
+    }
+
+    /// Reports the engine credentials of requests answered on their head (they arrive after
+    /// the answer), or with `all` every credential still kept (end of session), leaving out
+    /// those the profile reported with the early answer.
+    async fn flush_late(&self, st: &mut State, all: bool) {
+        let late: Vec<CapturedCredential> = {
+            let mut p = self.pending.lock();
+            let early: Vec<u64> = p.early.iter().map(|(k, _)| *k).collect();
+            let (late, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut p.credentials)
+                .into_iter()
+                .partition(|(k, _)| all || early.contains(k));
+            p.credentials = rest;
+            late.into_iter()
+                .filter(|(k, c)| {
+                    !p.early
+                        .iter()
+                        .any(|(ek, seen)| ek == k && seen.iter().any(|s| same_credential(s, c)))
+                })
+                .map(|(_, c)| c)
+                .collect()
+        };
+        if all {
+            self.pending.lock().early.clear();
+        }
+        if !late.is_empty() {
+            self.credential_events(st, &[], late, None).await;
         }
     }
 
@@ -329,9 +476,14 @@ impl HttpSession {
         self.pending.lock().h2_fingerprint = Some(fp);
     }
 
-    /// Ends the session: detaches the twin, if any.
+    /// Ends the session: reports the engine credentials still kept, drops the head checks
+    /// of requests never answered, detaches the twin, if any.
     pub async fn finish(&self) {
-        let attached = self.state.lock().await.twin.take();
+        let mut st = self.state.lock().await;
+        self.flush_late(&mut st, true).await;
+        self.pending.lock().heads.clear();
+        let attached = st.twin.take();
+        drop(st);
         if let Some(a) = attached {
             self.twin_event(&a, TwinState::Detached, Some("session ended".into()))
                 .await;
@@ -378,7 +530,114 @@ impl HttpSession {
         }
     }
 
+    /// The farm's own NTLM/Negotiate exchange (profiles without a `token_exchange`
+    /// extractor; with one, the runtime steps the exchange).
+    /// Reads a streamed HTTP/2 body to its end: the first `keep` bytes are kept for the
+    /// request view, and the whole body is recorded as it arrives (in bounded memory, the
+    /// recorder's limits applying) when it reaches `http.store_bodies_from` bytes.
+    pub async fn stream_body(
+        &self,
+        body: &mut rsh_http2::RequestBodyStream,
+        keep: usize,
+        label: &str,
+        media_type: Option<String>,
+    ) -> StreamedBody {
+        let threshold = self.inst.http.store_bodies_from.max(1);
+        // The writer opens once the kept prefix would no longer hold what came before it.
+        let open_at = threshold.min(keep.max(1));
+        let mut kept = bytes::BytesMut::new();
+        let mut received: u64 = 0;
+        let mut complete = false;
+        let mut writer: Option<rsh_recorder::BodyWriter> = None;
+        let mut failed = false;
+        while let Some(chunk) = body.next().await {
+            let data = match chunk {
+                rsh_http2::BodyChunk::Data(d) => d,
+                rsh_http2::BodyChunk::Trailers(_) => continue,
+                rsh_http2::BodyChunk::End => {
+                    complete = true;
+                    break;
+                }
+            };
+            let before = usize::try_from(received).unwrap_or(usize::MAX);
+            received = received.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+            let room = keep.saturating_sub(kept.len());
+            kept.extend_from_slice(data.get(..room.min(data.len())).unwrap_or_default());
+            if failed {
+                continue;
+            }
+            if writer.is_none() && before.saturating_add(data.len()) >= open_at {
+                let mut meta = BodyMeta::new(BodyRole::Request);
+                meta.label = Some(label.to_owned());
+                meta.media_type = media_type.clone();
+                match self.ctx.recorder.body_writer(meta).await {
+                    Ok(mut w) => {
+                        // What came before this chunk is in the kept prefix (`open_at` is
+                        // at most `keep`).
+                        let prior = kept.get(..before.min(kept.len())).unwrap_or_default();
+                        if w.write(prior).await.is_err() {
+                            failed = true;
+                        } else {
+                            writer = Some(w);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "streamed body not stored");
+                        failed = true;
+                    }
+                }
+                if failed {
+                    continue;
+                }
+            }
+            if let Some(w) = writer.as_mut()
+                && let Err(e) = w.write(&data).await
+            {
+                tracing::debug!(error = %e, "streamed body not stored");
+                writer = None;
+                failed = true;
+            }
+        }
+        let body_ref = match writer {
+            Some(w) if received >= u64::try_from(threshold).unwrap_or(u64::MAX) => {
+                match w.finish().await {
+                    Ok(entry) => Some(entry.sha256.to_hex()),
+                    Err(e) => {
+                        tracing::debug!(error = %e, "streamed body not stored");
+                        None
+                    }
+                }
+            }
+            // Below the threshold: dropping the writer discards what it wrote.
+            _ => None,
+        };
+        StreamedBody {
+            kept: kept.freeze(),
+            received,
+            complete,
+            body_ref,
+        }
+    }
+
+    /// Notes in the recording what a CONNECT tunnel carried (never relayed anywhere).
+    pub fn tunnel_closed(&self, key: u64, authority: &[u8], body: &StreamedBody) {
+        let _ = self.ctx.recorder.note(
+            "http2_connect_tunnel",
+            None,
+            &serde_json::json!({
+                "stream": key,
+                "authority": capped(authority),
+                "bytes": body.received,
+                "client_ended": body.complete,
+                "sha256": body.body_ref,
+            }),
+        );
+    }
+
     fn ntlm_step(&self, st: &mut State, view: &HttpRequestView) -> Option<NtlmStep> {
+        if self.inst.runtime_exchange {
+            return None;
+        }
         let factory = self.inst.ntlm.as_ref()?;
         let value = header(&view.headers, "authorization")?;
         let auth = match rsh_proto_ntlm::parse_authorization(value, MAX_AUTH_TOKEN) {
@@ -447,10 +706,16 @@ impl HttpSession {
 
     /// One `rshoney.honeytoken` event per token the answer planted.
     async fn honeytoken_events(&self, annotations: &Annotations) {
+        self.honeytoken_events_marked(annotations, None).await;
+    }
+
+    /// [`HttpSession::honeytoken_events`]; `pushed_from`: the answer went out as an HTTP/2
+    /// server push promised on that client stream (noted in the event's `extra`).
+    async fn honeytoken_events_marked(&self, annotations: &Annotations, pushed_from: Option<u32>) {
         let decoy = self.ctx.emitter.stamp().decoy_id.clone();
         let session = self.ctx.conn.session_id.clone();
         for t in &annotations.honeytokens {
-            let detail = self.inst.honeytokens.emitted(
+            let mut detail = self.inst.honeytokens.emitted(
                 &TokenRef {
                     decoy: &decoy,
                     profile: &self.inst.bundle_id,
@@ -461,6 +726,11 @@ impl HttpSession {
                 &session,
                 &format!("route:{}", annotations.route_id),
             );
+            if let Some(n) = pushed_from {
+                detail
+                    .extra
+                    .insert("http2_pushed_from".into(), serde_json::Value::from(n));
+            }
             let event = self.ctx.emitter.event(Payload::Honeytoken(detail));
             self.ctx.emitter.emit(event).await;
         }
@@ -471,6 +741,19 @@ impl HttpSession {
             let s = exploit_stage(stage);
             if stage_rank(s) > stage_rank(st.stage) {
                 st.stage = s;
+                // Remembered for the actor's next connections to this decoy, whatever
+                // service they reach first.
+                if let (Some(t), Some(actor)) = (&self.inst.twins, self.ctx.actor.as_deref()) {
+                    t.note_actor(
+                        &self.ctx.conn.decoy_id,
+                        actor,
+                        crate::twin::QualifiedActor {
+                            exploit_stage: s,
+                            reason: format!("http exploit stage {s:?}"),
+                            ..crate::twin::QualifiedActor::default()
+                        },
+                    );
+                }
             }
         }
     }
@@ -484,13 +767,19 @@ impl HttpSession {
         engine: Vec<CapturedCredential>,
         ntlm: Option<(CapturedCredential, AuthDecision)>,
     ) {
+        // A profile extractor of an NTLM mechanism only carries the farm exchange's verdict:
+        // the exchange's own credential (below) is the one reported. When the runtime runs
+        // the exchange, its attempt is the exchange's credential.
         let mut all: Vec<(CapturedCredential, AuthDecision)> = profile
             .iter()
+            .filter(|a| {
+                self.inst.runtime_exchange || !self.inst.verdicts.applies(&a.credential.mechanism)
+            })
             .map(|a| (a.credential.clone(), a.decision.clone()))
             .collect();
         for c in engine {
-            if !all.iter().any(|(p, _)| same_secret(p, &c)) {
-                let d = self.inst.auth.decide("http", &c);
+            if !all.iter().any(|(p, _)| same_credential(p, &c)) {
+                let d = self.inst.auth.decide("http", &account_identity(&c));
                 all.push((c, d));
             }
         }
@@ -517,10 +806,24 @@ impl HttpSession {
             .twins
             .as_ref()
             .is_some_and(|t| t.watchlisted(self.ctx.actor.as_deref(), conn.peer.ip()));
+        // What earlier sessions of the actor showed on this decoy counts too.
+        let earlier = self.inst.twins.as_ref().and_then(|t| {
+            self.ctx
+                .actor
+                .as_deref()
+                .and_then(|a| t.qualified_actor(&conn.decoy_id, a))
+        });
+        let mut stage = st.stage;
+        if let Some(e) = &earlier
+            && stage_rank(e.exploit_stage) > stage_rank(stage)
+        {
+            stage = e.exploit_stage;
+        }
         SessionFacts {
             session_id: conn.session_id.clone(),
-            exploit_stage: st.stage,
-            honey_credential_used: st.honey_used,
+            exploit_stage: stage,
+            honey_credential_used: st.honey_used
+                || earlier.as_ref().is_some_and(|e| e.honey_credential_used),
             actor_watchlisted: watch,
             source_class: None,
             exposure_class: Some(self.ctx.emitter.stamp().exposure.as_str().to_owned()),
@@ -528,7 +831,11 @@ impl HttpSession {
     }
 
     /// Tries to hand the session to a twin. `None` when the decoy has no twin.
-    async fn try_twin(&self, st: &mut State, ex: &ExchangeIn<'_>) -> Option<Result<Bytes, String>> {
+    async fn try_twin(
+        &self,
+        st: &mut State,
+        ex: &ExchangeIn<'_>,
+    ) -> Option<Result<TwinAnswer, String>> {
         let dt = self.inst.twin.as_ref()?;
         let manager = self.inst.twins.as_ref()?;
         if self.ctx.recorder.must_stop() {
@@ -538,7 +845,9 @@ impl HttpSession {
             return Some(Err("session recording failed".into()));
         }
         let facts = self.session_facts(st);
-        let slot = match manager.acquire(dt, &facts).await {
+        let requester =
+            crate::twin::TwinManager::requester(self.ctx.actor.as_deref(), self.ctx.conn.peer.ip());
+        let slot = match manager.acquire_for(dt, &facts, &requester).await {
             Ok(s) => s,
             Err(r) => {
                 Metrics::inc(&self.ctx.metrics.twin_refused);
@@ -553,13 +862,13 @@ impl HttpSession {
             Err(e) => Err(e),
         };
         match result {
-            Ok(bytes) => {
+            Ok(answer) => {
                 Metrics::inc(&self.ctx.metrics.misses_twin);
                 self.ctx
                     .metrics
                     .decoy(&self.ctx.conn.decoy_id, DecoyCounter::Twin);
                 st.twin = Some(attached);
-                Some(Ok(bytes))
+                Some(Ok(answer))
             }
             Err(e) => {
                 Metrics::inc(&self.ctx.metrics.twin_failures);
@@ -570,14 +879,104 @@ impl HttpSession {
         }
     }
 
+    /// Checks a request on its head, before its body is read (`Runtime::check_head`): the
+    /// runtime counts the request and steps the extractors that read only the head, and
+    /// answers now when the route it selects says so (`before_body`, rsh-profile FORMAT.md
+    /// §4.6): the plan to send and what becomes of the unread body. Otherwise
+    /// [`HeadReply::Read`]: write its interim responses (`HeadCheck::interim`, the route's
+    /// `before: body` entries), read the body, then call [`Self::exchange`] with the same key,
+    /// which completes the check (and does not repeat them).
+    ///
+    /// Not checked: a session already on a twin (the twin answers the whole request), and a
+    /// request carrying an NTLM/Negotiate token when the farm runs the profile's token
+    /// exchange (it steps on the whole request). An early answer is not kept for a later
+    /// twin replay: its body was never read, so the request cannot be replayed whole.
+    pub async fn before_body(&self, ex: ExchangeIn<'_>) -> HeadReply {
+        let mut st = self.state.lock().await;
+        self.flush_late(&mut st, false).await;
+        if st.twin.is_some() {
+            return HeadReply::Read(Vec::new());
+        }
+        if self.inst.ntlm.is_some()
+            && !self.inst.runtime_exchange
+            && let Some(v) = header(&ex.view.headers, "authorization")
+            && !matches!(
+                rsh_proto_ntlm::parse_authorization(v, MAX_AUTH_TOKEN),
+                Ok(None)
+            )
+        {
+            return HeadReply::Read(Vec::new());
+        }
+        let conn = self.ctx.emitter.conn();
+        let rctx = RequestContext {
+            conn: &conn,
+            actor: self.ctx.actor.as_deref(),
+        };
+        let early = match self.inst.runtime.check_head(ex.view, &rctx).await {
+            HeadOutcome::Continue(check) => {
+                let interim = check.interim().to_vec();
+                self.stash_head(ex.key, check);
+                return HeadReply::Read(interim);
+            }
+            HeadOutcome::Answer(a) => a,
+        };
+        let metrics = &self.ctx.metrics;
+        Metrics::inc(&metrics.requests);
+        metrics.decoy(&self.ctx.conn.decoy_id, DecoyCounter::Request);
+        // The engine reports a request's credentials once its answer is chosen: those of
+        // this one come after, and are matched against what the profile reports here.
+        let engine_creds = self.take_credentials(ex.key);
+        let plan = early.plan;
+        {
+            let mut p = self.pending.lock();
+            if p.early.len() >= MAX_EARLY {
+                p.early.pop_front();
+            }
+            p.early.push_back((
+                ex.key,
+                plan.annotations
+                    .credentials
+                    .iter()
+                    .map(|a| a.credential.clone())
+                    .collect(),
+            ));
+        }
+        self.note_stage(&mut st, &plan.annotations);
+        self.credential_events(&mut st, &plan.annotations.credentials, engine_creds, None)
+            .await;
+        let info = info_from_plan(&plan);
+        let mut event = self.http_event(
+            &ex,
+            info.as_ref(),
+            Some(basis_of(plan.annotations.source)),
+            Some(&plan.annotations),
+            None,
+            None,
+            None,
+        );
+        event.response_mut().extra.insert(
+            "before_body".into(),
+            serde_json::to_value(early.body).unwrap_or(serde_json::Value::Null),
+        );
+        self.ctx.emitter.emit(event).await;
+        self.honeytoken_events(&plan.annotations).await;
+        HeadReply::Early(Box::new(plan), early.body)
+    }
+
     /// Answers one request.
     pub async fn exchange(&self, ex: ExchangeIn<'_>) -> Reply {
         let metrics = &self.ctx.metrics;
         Metrics::inc(&metrics.requests);
         metrics.decoy(&self.ctx.conn.decoy_id, DecoyCounter::Request);
         let mut st = self.state.lock().await;
-        let engine_creds = std::mem::take(&mut self.pending.lock().credentials);
-        let body_ref = self.store_body(ex.view).await;
+        self.flush_late(&mut st, false).await;
+        let engine_creds = self.take_credentials(ex.key);
+        // Taken whatever answers: a check left behind would be completed by another request.
+        let head_check = self.take_head(ex.key);
+        let body_ref = match &ex.streamed_body {
+            Some(r) => r.clone(),
+            None => self.store_body(ex.view).await,
+        };
         let (max_requests, max_bytes) = self
             .inst
             .twins
@@ -590,10 +989,10 @@ impl HttpSession {
             && let Some(manager) = self.inst.twins.as_ref()
         {
             match relay::relay(attached, manager, &self.ctx, &ex.raw, ex.head_request).await {
-                Ok(bytes) => {
+                Ok(answer) => {
                     self.credential_events(&mut st, &[], engine_creds, None)
                         .await;
-                    let info = info_from_parsed(parse_response(&bytes), bytes.len());
+                    let info = info_from_twin(&answer);
                     let event = self.http_event(
                         &ex,
                         Some(&info),
@@ -605,8 +1004,7 @@ impl HttpSession {
                     );
                     self.ctx.emitter.emit(event).await;
                     st.history.push(ex.raw.clone(), max_requests, max_bytes);
-                    let close = close_delimited(&bytes, ex.head_request);
-                    return Reply::Twin { bytes, close };
+                    return Reply::Twin(Box::new(answer));
                 }
                 Err(e) => {
                     Metrics::inc(&metrics.twin_failures);
@@ -639,7 +1037,20 @@ impl HttpSession {
             conn: &conn,
             actor: self.ctx.actor.as_deref(),
         };
-        let outcome = self.inst.runtime.respond(ex.view, &rctx).await;
+        // The exchange this request completed decides the profile's NTLM extractors.
+        if let Some((_, decision)) = &ntlm_cred {
+            self.inst.verdicts.set(&conn.session_id, decision.clone());
+        }
+        let outcome = match head_check {
+            Some(check) => {
+                self.inst
+                    .runtime
+                    .respond_after_head(ex.view, &rctx, check)
+                    .await
+            }
+            None => self.inst.runtime.respond(ex.view, &rctx).await,
+        };
+        self.inst.verdicts.clear(&conn.session_id);
         let reply = match outcome {
             Outcome::Answer(mut plan) => {
                 self.note_stage(&mut st, &plan.annotations);
@@ -680,8 +1091,8 @@ impl HttpSession {
                 self.credential_events(&mut st, &miss.credentials, engine_creds, ntlm_cred)
                     .await;
                 match self.try_twin(&mut st, &ex).await {
-                    Some(Ok(bytes)) => {
-                        let info = info_from_parsed(parse_response(&bytes), bytes.len());
+                    Some(Ok(answer)) => {
+                        let info = info_from_twin(&answer);
                         let event = self.http_event(
                             &ex,
                             Some(&info),
@@ -692,8 +1103,7 @@ impl HttpSession {
                             body_ref.as_deref(),
                         );
                         self.ctx.emitter.emit(event).await;
-                        let close = close_delimited(&bytes, ex.head_request);
-                        Reply::Twin { bytes, close }
+                        Reply::Twin(Box::new(answer))
                     }
                     other => {
                         let refusal = other.and_then(Result::err);
@@ -735,6 +1145,70 @@ impl HttpSession {
             }
         };
         st.history.push(ex.raw.clone(), max_requests, max_bytes);
+        reply
+    }
+
+    /// Answers a request the decoy promised itself: an HTTP/2 server push, promised on the
+    /// client's stream `pushed_from`. The client never sent it, so it is not an attacker
+    /// request: no request event, request metrics, credential capture, NTLM step, exploit
+    /// stage, twin relay or replay history. The profile answers it as it answers any request
+    /// (its own state may step, as on the reference server that pushes); a miss with no
+    /// degraded answer is [`Reply::Close`], which the HTTP/2 front turns into no answer on
+    /// the promised stream rather than closing the client's connection. The recording notes
+    /// each push (`http2_push`), and tokens the pushed answer plants are reported with the
+    /// push marked.
+    pub async fn pushed(&self, ex: ExchangeIn<'_>, pushed_from: u32) -> Reply {
+        // Taken like an exchange: the profile answers one request of the connection at a
+        // time.
+        let _st = self.state.lock().await;
+        let conn = self.ctx.emitter.conn();
+        let rctx = RequestContext {
+            conn: &conn,
+            actor: self.ctx.actor.as_deref(),
+        };
+        let outcome = self.inst.runtime.respond(ex.view, &rctx).await;
+        let (reply, plan_note) = match outcome {
+            Outcome::Answer(plan) => {
+                let status = info_from_plan(&plan).and_then(|i| i.status);
+                let note = (
+                    status,
+                    Some(basis_of(plan.annotations.source)),
+                    Some(plan.annotations.route_id.clone()),
+                );
+                self.honeytoken_events_marked(&plan.annotations, Some(pushed_from))
+                    .await;
+                (Reply::Profile(Box::new(plan)), note)
+            }
+            Outcome::Miss(miss) => match miss.degraded {
+                Some(plan) => {
+                    let status = info_from_plan(&plan).and_then(|i| i.status);
+                    let note = (
+                        status,
+                        Some(Basis::Degraded),
+                        Some(plan.annotations.route_id.clone()),
+                    );
+                    self.honeytoken_events_marked(&plan.annotations, Some(pushed_from))
+                        .await;
+                    (Reply::Profile(plan), note)
+                }
+                None => (Reply::Close, (None, None, None)),
+            },
+        };
+        let (status, basis, route) = plan_note;
+        let _ = self.ctx.recorder.note(
+            "http2_push",
+            None,
+            &serde_json::json!({
+                "stream": ex.key,
+                "pushed_from": pushed_from,
+                "method": capped(&ex.view.method),
+                "target": capped(&ex.view.target),
+                "status": status,
+                "basis": basis.map(Basis::as_str),
+                "route": route,
+                "answered": !matches!(reply, Reply::Close),
+            }),
+        );
         reply
     }
 
@@ -906,25 +1380,5 @@ impl HttpSession {
                 .request_body_sha256 = Some(sha.to_owned());
         }
         event
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn close_delimited_answers() {
-        assert!(close_delimited(b"HTTP/1.1 200 OK\r\n\r\nbody", false));
-        assert!(!close_delimited(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody",
-            false
-        ));
-        assert!(close_delimited(
-            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\nbody",
-            false
-        ));
-        assert!(!close_delimited(b"HTTP/1.1 204 No Content\r\n\r\n", false));
-        assert!(!close_delimited(b"HTTP/1.1 200 OK\r\n\r\n", true));
     }
 }

@@ -2,7 +2,7 @@
 //! handler futures, writes responses as flow control and persona delays allow, and applies
 //! the persona's reaction to every violation.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,19 +14,22 @@ use futures::future::{AbortHandle, Aborted, abortable};
 use futures::stream::{FuturesUnordered, StreamExt};
 use rsh_base::{CapturedCredential, CapturedSecret, ConnInfo, Env, Io};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Semaphore, mpsc};
 use tokio::time::Instant;
 
 use crate::frame::{
     self, ErrorCode, FRAME_HEADER_LEN, Frame, FrameError, FrameHeader, MAX_WINDOW, PREFACE,
     PrioritySpec, SettingEntry, SettingId, kind,
 };
-use crate::hpack::{DecodedField, Decoder, EncField, Encoder};
+use crate::hpack::{DecodedField, Decoder, EncField, Encoder, FieldRepresentation};
 use crate::http1::{self, Sniff};
 use crate::persona::{
-    ClientGoawayReaction, EmptyBodyPolicy, EndStreamPlacement, H2Persona, Http1Reaction,
-    LastStreamPolicy, LocalSettings, NameCase, PrefaceFrame, PrefaceTiming, PseudoPlacement,
-    RateLimit, Reaction, RfcDefault, Scheduling, Violation, WindowUpdatePolicy,
+    ClientGoawayReaction, EmptyBodyPolicy, EndStreamPlacement, FlushPolicy, H2Persona,
+    Http1Reaction, LastStreamPolicy, LocalSettings, NameCase, PrefaceFrame, PrefaceTiming,
+    PriorityMode, PriorityShare, PseudoPlacement, PushPlacement, RateLimit, Reaction, RfcDefault,
+    Scheduling, Violation, WindowUpdatePolicy,
 };
+use crate::stream::{BodyChunk, Ctl, RequestBodyStream, ResponseWriter, StreamingRequest};
 use crate::types::{
     AppliedReaction, BodyFraming, ClientFingerprint, CloseReason, EntryMode, GoawayInfo, H2Error,
     H2Event, H2Handler, H2Request, H2Summary, PriorityFrameInfo, Response, ResponseField,
@@ -34,6 +37,8 @@ use crate::types::{
 };
 
 const READ_CHUNK: usize = 16 * 1024;
+/// Largest stream identifier (31 bits).
+const MAX_STREAM_ID: u32 = 0x7fff_ffff;
 
 /// Serves one HTTP/2 connection on `io` until it ends.
 ///
@@ -104,6 +109,29 @@ struct Stream {
     content_length: Option<u64>,
     body_limit_hit: bool,
     abort: Option<AbortHandle>,
+    /// Streamed request: where body parts go.
+    body_tx: Option<mpsc::UnboundedSender<BodyChunk>>,
+    /// Streamed body bytes delivered and not yet taken by the handler.
+    outstanding: u64,
+    /// Response bytes a streaming handler may still queue.
+    budget: Option<Arc<Semaphore>>,
+    /// Current RFC 7540 priority (HEADERS block, then PRIORITY frames).
+    priority: Option<PrioritySpec>,
+    /// RFC 9218 urgency (3 when unsignalled).
+    urgency: u8,
+    /// RFC 9218 incremental flag (false when unsignalled).
+    incremental: bool,
+    /// What a promised request copies from this request (persona `push`).
+    push_source: Option<PushSource>,
+}
+
+/// The parts of a request that its promised requests reuse.
+struct PushSource {
+    method: Bytes,
+    path: Bytes,
+    scheme: Bytes,
+    authority: Bytes,
+    copied: Vec<OutField>,
 }
 
 struct PendingBlock {
@@ -132,10 +160,18 @@ enum Step {
     Data {
         chunk: Bytes,
         end_stream: bool,
+        /// Writer budget released once the chunk is written.
+        release: u32,
     },
     Rst(ErrorCode),
     Goaway(ErrorCode, String),
     Close,
+    /// A PUSH_PROMISE on this stream; the promised stream id is chosen when it is written.
+    PushPromise {
+        fields: Vec<OutField>,
+        method: String,
+        path: String,
+    },
 }
 
 #[derive(Default)]
@@ -143,6 +179,8 @@ struct Job {
     steps: VecDeque<Step>,
     wake_at: Option<Instant>,
     stall_since: Option<Instant>,
+    /// Virtual finishing time under `priority_share: proportional`.
+    pass: u64,
 }
 
 enum StepResult {
@@ -216,6 +254,16 @@ struct Engine {
 
     peer_max_frame: u32,
     peer_initial_window: u32,
+    /// The client's SETTINGS_ENABLE_PUSH (1 until it says otherwise).
+    peer_enable_push: bool,
+    /// The client's SETTINGS_MAX_CONCURRENT_STREAMS (unlimited until it says otherwise).
+    peer_max_concurrent: u32,
+    /// Next promised stream identifier.
+    next_push_id: u32,
+    /// Promises planned on this connection (bounded by `push.max_per_connection`).
+    pushes_planned: u32,
+    /// Virtual time of the proportional scheduler.
+    vtime: u64,
 
     send_conn_window: i64,
     recv_conn_window: i64,
@@ -256,6 +304,16 @@ struct Engine {
 
     started: Instant,
     last_input: Instant,
+
+    /// Handler-side objects (body streams, response writers) talk to the engine here.
+    ctl_tx: mpsc::UnboundedSender<Ctl>,
+    ctl_rx: mpsc::UnboundedReceiver<Ctl>,
+    /// When our SETTINGS must have been acknowledged.
+    settings_ack_deadline: Option<Instant>,
+    /// Offsets in `out` where a transport write ends (`data.flush`).
+    boundaries: Vec<usize>,
+    /// Per violation kind: `Anomaly` events emitted, and occurrences not emitted.
+    anomaly_counts: BTreeMap<Violation, (u32, u32)>,
 }
 
 impl Engine {
@@ -268,7 +326,13 @@ impl Engine {
         let local = persona.local_settings();
         let now = Instant::now();
         let decoder_max = local.header_table_size.max(4096) as usize;
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         Self {
+            ctl_tx,
+            ctl_rx,
+            settings_ack_deadline: None,
+            boundaries: Vec::new(),
+            anomaly_counts: BTreeMap::new(),
             encoder: Encoder::new(persona.hpack.clone()),
             decoder: Decoder::for_connection(decoder_max),
             is_tls: conn.tls.is_some(),
@@ -277,6 +341,11 @@ impl Engine {
             out: BytesMut::new(),
             peer_max_frame: frame::DEFAULT_MAX_FRAME_SIZE,
             peer_initial_window: frame::DEFAULT_INITIAL_WINDOW,
+            peer_enable_push: true,
+            peer_max_concurrent: u32::MAX,
+            next_push_id: 2,
+            pushes_planned: 0,
+            vtime: 0,
             send_conn_window: i64::from(frame::DEFAULT_INITIAL_WINDOW),
             recv_conn_window: i64::from(frame::DEFAULT_INITIAL_WINDOW),
             recv_conn_unacked: 0,
@@ -375,6 +444,9 @@ impl Engine {
                         self.on_plan(sid, plan);
                     }
                 }
+                Some(msg) = self.ctl_rx.recv() => {
+                    self.on_ctl(msg);
+                }
                 _ = tokio::time::sleep_until(deadline) => {
                     self.on_timer(Instant::now());
                 }
@@ -413,6 +485,11 @@ impl Engine {
             let fp = self.fp.fp.clone();
             self.emit(H2Event::ClientFingerprint(fp.clone()));
             self.summary.fingerprint = Some(fp);
+        }
+        for (violation, (_, count)) in std::mem::take(&mut self.anomaly_counts) {
+            if count > 0 {
+                self.emit(H2Event::AnomaliesSuppressed { violation, count });
+            }
         }
         if let Some(reason) = self.stop.take() {
             self.summary.close = reason;
@@ -683,6 +760,9 @@ impl Engine {
         let p = Arc::clone(&self.persona);
         frame::encode_settings(&mut self.out, false, &p.preface.settings);
         self.summary.frames_sent += 1;
+        if let Some(t) = p.timeouts.settings_ack_ms {
+            self.settings_ack_deadline = Some(Instant::now() + ms(t));
+        }
         for f in &p.preface.then {
             match f {
                 PrefaceFrame::WindowUpdate { increment } => {
@@ -726,6 +806,7 @@ impl Engine {
     fn reset_stream(&mut self, sid: u32, code: ErrorCode) {
         frame::encode_rst_stream(&mut self.out, sid, code);
         self.summary.frames_sent += 1;
+        self.boundary(false);
         self.summary.server_resets += 1;
         self.drop_stream(sid);
         self.recently_reset.push_back(sid);
@@ -749,8 +830,30 @@ impl Engine {
             if let Some(a) = s.abort {
                 a.abort();
             }
+            if let Some(b) = &s.budget {
+                b.close();
+            }
+            if s.outstanding > 0 {
+                // Bytes the handler will never take still count against the connection
+                // window: give them back.
+                self.buffered_body = self.buffered_body.saturating_sub(s.outstanding);
+                self.recv_conn_unacked = self.recv_conn_unacked.saturating_add(s.outstanding);
+                self.credit_connection();
+            }
         }
         self.jobs.remove(&sid);
+    }
+
+    /// Ends a transport write here when `data.flush` asks for it after this kind of frame.
+    fn boundary(&mut self, headers: bool) {
+        let mark = match self.persona.data.flush {
+            FlushPolicy::Batch => false,
+            FlushPolicy::AfterHeaders => headers,
+            FlushPolicy::PerFrame => true,
+        };
+        if mark && self.boundaries.last() != Some(&self.out.len()) {
+            self.boundaries.push(self.out.len());
+        }
     }
 
     fn queue_timed(&mut self, kind: TimedKind, delay_ms: u64, flood: Violation) {
@@ -796,13 +899,24 @@ impl Engine {
         }
         if self.write_failed {
             self.out.clear();
+            self.boundaries.clear();
             return false;
         }
         let data = self.out.split().freeze();
+        let cuts = std::mem::take(&mut self.boundaries);
         self.summary.bytes_sent += data.len() as u64;
         let write = async {
-            wr.write_all(&data).await?;
-            wr.flush().await
+            let mut start = 0usize;
+            for end in cuts.iter().copied().chain(std::iter::once(data.len())) {
+                let end = end.min(data.len());
+                if end > start {
+                    wr.write_all(data.get(start..end).unwrap_or_default())
+                        .await?;
+                    wr.flush().await?;
+                    start = end;
+                }
+            }
+            Ok::<(), std::io::Error>(())
         };
         match tokio::time::timeout(ms(self.persona.timeouts.write_ms), write).await {
             Ok(Ok(())) => true,
@@ -875,6 +989,22 @@ impl Engine {
             content_length: None,
             body_limit_hit: false,
             abort: None,
+            body_tx: None,
+            outstanding: 0,
+            budget: None,
+            priority: None,
+            urgency: 3,
+            incremental: false,
+            push_source: None,
+        }
+    }
+
+    /// No frame has opened or reserved `sid` yet.
+    fn is_idle(&self, sid: u32) -> bool {
+        if sid % 2 == 0 {
+            sid >= self.next_push_id
+        } else {
+            sid > self.last_client_stream
         }
     }
 
@@ -883,6 +1013,9 @@ impl Engine {
         let mut d = self.started + ms(t.lifetime_ms);
         if let Some(p) = self.preface_deadline.filter(|_| self.expect_preface) {
             d = d.min(p);
+        }
+        if let Some(s) = self.settings_ack_deadline {
+            d = d.min(s);
         }
         if !self.has_work() && !self.peer_eof {
             d = d.min(self.last_input + ms(t.idle_ms));
@@ -920,6 +1053,18 @@ impl Engine {
                 true,
             );
             return;
+        }
+        if self.settings_ack_deadline.is_some_and(|s| now >= s) {
+            self.settings_ack_deadline = None;
+            let o = self.violation(
+                Violation::SettingsTimeout,
+                None,
+                "SETTINGS not acknowledged".into(),
+                false,
+            );
+            if !o.proceed() {
+                return;
+            }
         }
         if !self.has_work() && !self.peer_eof && now >= self.last_input + ms(t.idle_ms) {
             self.violation(Violation::IdleTimeout, None, "idle connection".into(), true);
@@ -1021,12 +1166,7 @@ impl Engine {
                     stream_id: sid,
                     code,
                 };
-                self.emit(H2Event::Anomaly {
-                    violation: v,
-                    stream_id: stream,
-                    detail,
-                    reaction: applied,
-                });
+                self.emit_anomaly(v, stream, detail, applied);
                 self.reset_stream(sid, code);
                 if fatal {
                     self.stop_with(CloseReason::Violation { violation: v });
@@ -1055,13 +1195,32 @@ impl Engine {
                 Outcome::Continue { deliver: true },
             ),
         };
+        self.emit_anomaly(v, stream, detail, applied);
+        outcome
+    }
+
+    /// Emits an `Anomaly` event unless this kind already reached
+    /// `limits.max_anomaly_events_per_kind` (then it is counted for `AnomaliesSuppressed`).
+    fn emit_anomaly(
+        &mut self,
+        v: Violation,
+        stream: Option<u32>,
+        detail: String,
+        reaction: AppliedReaction,
+    ) {
+        let max = self.persona.limits.max_anomaly_events_per_kind;
+        let c = self.anomaly_counts.entry(v).or_insert((0, 0));
+        if c.0 >= max {
+            c.1 = c.1.saturating_add(1);
+            return;
+        }
+        c.0 = c.0.saturating_add(1);
         self.emit(H2Event::Anomaly {
             violation: v,
             stream_id: stream,
             detail,
-            reaction: applied,
+            reaction,
         });
-        outcome
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1237,6 +1396,14 @@ impl Engine {
             }
             Frame::Unknown {
                 kind,
+                stream_id: 0,
+                payload,
+                ..
+            } if kind == PRIORITY_UPDATE && self.persona.data.priority == PriorityMode::Rfc9218 => {
+                self.on_priority_update(&payload);
+            }
+            Frame::Unknown {
+                kind,
                 flags,
                 stream_id,
                 payload,
@@ -1262,6 +1429,9 @@ impl Engine {
 
     fn on_settings(&mut self, ack: bool, params: Vec<SettingEntry>) {
         if ack {
+            if self.preface_sent {
+                self.settings_ack_deadline = None;
+            }
             return;
         }
         let now = self.env.monotonic();
@@ -1317,6 +1487,8 @@ impl Engine {
             let v = e.value;
             match e.id {
                 SettingId::HEADER_TABLE_SIZE => self.encoder.set_peer_table_size(v),
+                SettingId::ENABLE_PUSH if v <= 1 => self.peer_enable_push = v == 1,
+                SettingId::MAX_CONCURRENT_STREAMS => self.peer_max_concurrent = v,
                 SettingId::ENABLE_PUSH
                 | SettingId::ENABLE_CONNECT_PROTOCOL
                 | SettingId::NO_RFC7540_PRIORITIES
@@ -1497,7 +1669,7 @@ impl Engine {
                     false,
                 );
             }
-        } else if sid > self.last_client_stream {
+        } else if self.is_idle(sid) {
             self.violation(
                 Violation::FrameOnIdleStream,
                 Some(sid),
@@ -1508,7 +1680,7 @@ impl Engine {
     }
 
     fn on_rst_stream(&mut self, sid: u32, code: ErrorCode) {
-        if sid > self.last_client_stream {
+        if self.is_idle(sid) {
             self.violation(
                 Violation::FrameOnIdleStream,
                 Some(sid),
@@ -1524,6 +1696,10 @@ impl Engine {
         });
         if self.streams.contains_key(&sid) {
             self.drop_stream(sid);
+            // A cancelled push is not a client-opened stream: no rapid-reset accounting.
+            if sid % 2 == 0 {
+                return;
+            }
             let now = self.env.monotonic();
             if self
                 .rates
@@ -1569,6 +1745,46 @@ impl Engine {
                 stream_id: sid,
                 spec,
             });
+        }
+        if let Some(s) = self.streams.get_mut(&sid) {
+            s.priority = Some(spec);
+        }
+    }
+
+    /// RFC 9218 PRIORITY_UPDATE: prioritized stream (31 bits), then a priority field value.
+    fn on_priority_update(&mut self, payload: &[u8]) {
+        let now = self.env.monotonic();
+        if self
+            .rates
+            .priority
+            .hit(now, self.persona.limits.priority_flood)
+        {
+            self.violation(
+                Violation::PriorityFlood,
+                None,
+                "PRIORITY_UPDATE flood".into(),
+                false,
+            );
+            return;
+        }
+        let Some(id) = payload.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()) else {
+            self.violation(
+                Violation::InvalidFrameLength,
+                None,
+                "PRIORITY_UPDATE shorter than 4 bytes".into(),
+                false,
+            );
+            return;
+        };
+        let sid = u32::from_be_bytes(id) & 0x7fff_ffff;
+        let value = payload.get(4..).unwrap_or_default();
+        if let Some(s) = self.streams.get_mut(&sid) {
+            if let Some(u) = urgency(value) {
+                s.urgency = u;
+            }
+            if let Some(i) = incremental(value) {
+                s.incremental = i;
+            }
         }
     }
 
@@ -1729,7 +1945,12 @@ impl Engine {
                 }
             }
             if let Some(s) = self.streams.get_mut(&sid) {
-                s.trailers = decoded.fields;
+                match &s.body_tx {
+                    Some(tx) => {
+                        let _ = tx.send(BodyChunk::Trailers(decoded.fields));
+                    }
+                    None => s.trailers = decoded.fields,
+                }
                 if p.end_stream {
                     s.remote_open = false;
                 }
@@ -1774,11 +1995,13 @@ impl Engine {
             );
             return;
         }
-        if self.streams.len() >= self.persona.limits.max_concurrent_streams as usize {
+        // Pushed (even) streams count against the client's limit, not ours.
+        let open = self.streams.keys().filter(|k| *k % 2 == 1).count();
+        if open >= self.persona.limits.max_concurrent_streams as usize {
             self.violation(
                 Violation::ConcurrentStreamsExceeded,
                 Some(sid),
-                format!("{} streams open", self.streams.len()),
+                format!("{open} streams open"),
                 false,
             );
             return;
@@ -1809,7 +2032,27 @@ impl Engine {
         if !self.fp.done {
             self.fingerprint_first_request(p.flags, p.priority, &decoded.fields, &block);
         }
-        let (mut problems, content_length) = validate_request(&decoded.fields);
+        let check = self
+            .persona
+            .connect
+            .check_protocol
+            .then_some(self.local.connect_protocol);
+        let (mut problems, content_length) = validate_request_with(&decoded.fields, check);
+        if self.persona.data.priority == PriorityMode::Rfc9218 {
+            let values = || {
+                decoded
+                    .fields
+                    .iter()
+                    .filter(|f| f.name.as_ref() == b"priority")
+            };
+            if let Some(u) = values().filter_map(|f| urgency(&f.value)).next_back() {
+                s.urgency = u;
+            }
+            if let Some(i) = values().filter_map(|f| incremental(&f.value)).next_back() {
+                s.incremental = i;
+            }
+        }
+        s.priority = p.priority;
         if decoded.truncated {
             problems.push((
                 Violation::HeaderListTooLarge,
@@ -1835,6 +2078,16 @@ impl Engine {
                 s.remote_open = false;
             }
             self.request_complete(sid);
+        } else if let Some(preview) = self.streams.get(&sid).map(|s| H2Request {
+            stream_id: sid,
+            fields: s.fields.clone(),
+            body: Bytes::new(),
+            trailers: Vec::new(),
+            meta: s.meta.clone(),
+            anomalies: s.anomalies.clone(),
+        }) && self.handler.stream_request(&self.conn, &preview)
+        {
+            self.dispatch_streaming(sid);
         }
     }
 
@@ -1938,16 +2191,23 @@ impl Engine {
         let max_body = self.persona.limits.max_request_body_bytes as usize;
         let mut exceeded_cl = false;
         let mut hit_limit = false;
+        // Streamed body bytes are credited when the handler takes them, not now.
+        let mut deferred = 0u64;
         if let Some(s) = self.streams.get_mut(&sid) {
             s.recv_window -= flow;
-            s.recv_unacked += u64::from(flow_len);
             s.meta.data_frames = s.meta.data_frames.saturating_add(1);
             s.meta.body_bytes_received =
                 s.meta.body_bytes_received.saturating_add(data.len() as u64);
             exceeded_cl = s
                 .content_length
                 .is_some_and(|cl| s.meta.body_bytes_received > cl);
-            if !s.dispatched {
+            if let Some(tx) = &s.body_tx {
+                if !data.is_empty() && tx.send(BodyChunk::Data(data.clone())).is_ok() {
+                    deferred = data.len() as u64;
+                    s.outstanding = s.outstanding.saturating_add(deferred);
+                    self.buffered_body += deferred;
+                }
+            } else if !s.dispatched {
                 let room = max_body.saturating_sub(s.body.len());
                 let keep = room.min(data.len());
                 s.body
@@ -1961,10 +2221,12 @@ impl Engine {
                     }
                 }
             }
+            s.recv_unacked += u64::from(flow_len).saturating_sub(deferred);
             if end_stream {
                 s.remote_open = false;
             }
         }
+        self.recv_conn_unacked = self.recv_conn_unacked.saturating_sub(deferred);
         if exceeded_cl {
             match self.violation(
                 Violation::ContentLengthMismatch,
@@ -2076,6 +2338,9 @@ impl Engine {
                 _ => return,
             }
         }
+        if let Some(tx) = self.streams.get_mut(&sid).and_then(|s| s.body_tx.take()) {
+            let _ = tx.send(BodyChunk::End);
+        }
         let dispatched = self.streams.get(&sid).is_none_or(|s| s.dispatched);
         if !dispatched {
             self.dispatch(sid);
@@ -2092,6 +2357,8 @@ impl Engine {
             return;
         }
         s.dispatched = true;
+        let source = push_source(self.persona.push.as_ref(), &s.fields);
+        s.push_source = source;
         let body = std::mem::take(&mut s.body).freeze();
         let req = H2Request {
             stream_id: sid,
@@ -2114,6 +2381,131 @@ impl Engine {
             s.abort = Some(abort);
         }
         self.handlers.push(Box::pin(fut));
+    }
+
+    /// Hands a request over before its body ([`H2Handler::stream_request`]).
+    fn dispatch_streaming(&mut self, sid: u32) {
+        let limits = self.persona.limits;
+        let Some(s) = self.streams.get_mut(&sid) else {
+            return;
+        };
+        if s.dispatched {
+            return;
+        }
+        s.dispatched = true;
+        s.meta.body_streamed = true;
+        let source = push_source(self.persona.push.as_ref(), &s.fields);
+        s.push_source = source;
+        let (tx, rx) = mpsc::unbounded_channel();
+        s.body_tx = Some(tx);
+        let max_queued = limits.max_queued_response_bytes.max(1);
+        let budget = Arc::new(Semaphore::new(max_queued as usize));
+        s.budget = Some(Arc::clone(&budget));
+        let req = H2Request {
+            stream_id: sid,
+            fields: std::mem::take(&mut s.fields),
+            body: Bytes::new(),
+            trailers: Vec::new(),
+            meta: s.meta.clone(),
+            anomalies: s.anomalies.clone(),
+        };
+        self.extract_credentials(sid, &req.fields);
+        self.summary.requests = self.summary.requests.saturating_add(1);
+        let stream = StreamingRequest {
+            request: req,
+            body: RequestBodyStream::new(
+                sid,
+                rx,
+                self.ctl_tx.clone(),
+                limits.max_request_body_bytes as usize,
+            ),
+            writer: ResponseWriter::new(sid, self.ctl_tx.clone(), budget, max_queued),
+        };
+        let handler = Arc::clone(&self.handler);
+        let conn = Arc::clone(&self.conn);
+        let (fut, abort) = abortable(async move {
+            let plan = handler.handle_stream(&conn, stream).await;
+            (sid, plan)
+        });
+        if let Some(s) = self.streams.get_mut(&sid) {
+            s.abort = Some(abort);
+        }
+        self.handlers.push(Box::pin(fut));
+    }
+
+    /// A message from a body stream or a response writer.
+    fn on_ctl(&mut self, msg: Ctl) {
+        match msg {
+            Ctl::Consumed { sid, n } => {
+                let n = n as u64;
+                let Some(s) = self.streams.get_mut(&sid) else {
+                    // Credited when the stream was dropped.
+                    return;
+                };
+                let n = n.min(s.outstanding);
+                s.outstanding -= n;
+                s.recv_unacked = s.recv_unacked.saturating_add(n);
+                self.buffered_body = self.buffered_body.saturating_sub(n);
+                self.recv_conn_unacked = self.recv_conn_unacked.saturating_add(n);
+                self.credit_connection();
+                self.credit_stream(sid);
+            }
+            Ctl::Headers {
+                sid,
+                status,
+                fields,
+                end_stream,
+            } => {
+                if !self.streams.get(&sid).is_some_and(|s| s.local_open) {
+                    return;
+                }
+                let fields = self.out_fields(status, &fields);
+                self.jobs
+                    .entry(sid)
+                    .or_default()
+                    .steps
+                    .push_back(Step::Headers { fields, end_stream });
+            }
+            Ctl::Data {
+                sid,
+                chunk,
+                end_stream,
+                permits,
+            } => {
+                if !self.streams.get(&sid).is_some_and(|s| s.local_open) {
+                    // Nothing will be written: give the budget back.
+                    if let Some(b) = self.streams.get(&sid).and_then(|s| s.budget.as_ref()) {
+                        b.add_permits(permits as usize);
+                    }
+                    return;
+                }
+                let size = self.persona.data.max_frame_size as usize;
+                let mut pieces = split_body(&chunk, &BodyFraming::PolicyDefault, size);
+                if pieces.is_empty() {
+                    pieces.push(Bytes::new());
+                }
+                let n = pieces.len();
+                let job = self.jobs.entry(sid).or_default();
+                for (i, piece) in pieces.into_iter().enumerate() {
+                    let last = i + 1 == n;
+                    job.steps.push_back(Step::Data {
+                        chunk: piece,
+                        end_stream: end_stream && last,
+                        release: if last { permits } else { 0 },
+                    });
+                }
+            }
+            Ctl::Reset { sid, code } => {
+                if !self.streams.contains_key(&sid) {
+                    return;
+                }
+                self.jobs
+                    .entry(sid)
+                    .or_default()
+                    .steps
+                    .push_back(Step::Rst(code));
+            }
+        }
     }
 
     fn extract_credentials(&self, sid: u32, fields: &[DecodedField]) {
@@ -2170,6 +2562,10 @@ impl Engine {
     // -----------------------------------------------------------------------------------------
 
     fn on_plan(&mut self, sid: u32, plan: ResponsePlan) {
+        // What the handler wrote before returning goes first.
+        while let Ok(msg) = self.ctl_rx.try_recv() {
+            self.on_ctl(msg);
+        }
         let Some(s) = self.streams.get_mut(&sid) else {
             return;
         };
@@ -2181,7 +2577,11 @@ impl Engine {
             }
         };
         match plan {
-            ResponsePlan::Respond(r) => self.plan_response(&mut job, r),
+            ResponsePlan::Respond(r) => {
+                let promises = self.plan_pushes(sid, &r);
+                self.plan_response(&mut job, r);
+                self.place_pushes(&mut job, promises);
+            }
             ResponsePlan::Reset { code, delay_ms } => {
                 sleep(&mut job, delay_ms);
                 job.steps.push_back(Step::Rst(code));
@@ -2198,9 +2598,18 @@ impl Engine {
                 sleep(&mut job, delay_ms);
                 job.steps.push_back(Step::Close);
             }
-            ResponsePlan::NoResponse => return,
+            ResponsePlan::NoResponse => {
+                // A streaming handler may have finished the response with its writer.
+                self.maybe_close_stream(sid);
+                return;
+            }
         }
-        self.jobs.insert(sid, job);
+        match self.jobs.get_mut(&sid) {
+            Some(existing) => existing.steps.extend(job.steps),
+            None => {
+                self.jobs.insert(sid, job);
+            }
+        }
     }
 
     fn out_fields(&self, status: Option<u16>, fields: &[ResponseField]) -> Vec<OutField> {
@@ -2255,6 +2664,7 @@ impl Engine {
                         job.steps.push_back(Step::Data {
                             chunk: Bytes::new(),
                             end_stream: true,
+                            release: 0,
                         });
                     }
                 }
@@ -2275,12 +2685,14 @@ impl Engine {
                 job.steps.push_back(Step::Data {
                     chunk,
                     end_stream: last && ends && !has_trailers && !separate,
+                    release: 0,
                 });
             }
             if ends && !has_trailers && (separate || n == 0) {
                 job.steps.push_back(Step::Data {
                     chunk: Bytes::new(),
                     end_stream: true,
+                    release: 0,
                 });
             }
             if has_trailers {
@@ -2305,7 +2717,13 @@ impl Engine {
         if !self.preface_sent || self.jobs.is_empty() {
             return;
         }
-        let ids: Vec<u32> = self.jobs.keys().copied().collect();
+        if self.persona.data.priority_share == PriorityShare::Proportional
+            && self.persona.data.priority != PriorityMode::Ignore
+        {
+            self.pump_shared(now);
+            return;
+        }
+        let ids = self.job_order();
         match self.persona.data.scheduling {
             Scheduling::RoundRobin => loop {
                 let mut progress = false;
@@ -2337,6 +2755,334 @@ impl Engine {
         }
     }
 
+    /// `priority_share: proportional`: one frame at a time to the eligible stream with the
+    /// smallest virtual time, which then advances by the bytes written over the weight.
+    fn pump_shared(&mut self, now: Instant) {
+        let mut blocked: BTreeSet<u32> = BTreeSet::new();
+        loop {
+            if self.stop.is_some() {
+                return;
+            }
+            let ready: Vec<u32> = self
+                .jobs
+                .keys()
+                .copied()
+                .filter(|sid| !blocked.contains(sid))
+                .collect();
+            let Some((sid, weight)) = self.pick_shared(&ready) else {
+                return;
+            };
+            let start = self.jobs.get(&sid).map_or(0, |j| j.pass).max(self.vtime);
+            self.vtime = start;
+            let before = self.out.len();
+            match self.step_job(sid, now) {
+                StepResult::Wrote => {
+                    let cost = (self.out.len().saturating_sub(before).max(1)) as u64;
+                    let advance = cost.saturating_mul(256) / weight.max(1);
+                    if let Some(j) = self.jobs.get_mut(&sid) {
+                        j.pass = start.saturating_add(advance);
+                    }
+                }
+                StepResult::Blocked => {
+                    blocked.insert(sid);
+                }
+                StepResult::Finished => {}
+            }
+        }
+    }
+
+    /// The stream `pump_shared` serves next among `ready`, and its weight (1..=256).
+    fn pick_shared(&self, ready: &[u32]) -> Option<(u32, u64)> {
+        let pass = |sid: &u32| self.jobs.get(sid).map_or(0, |j| j.pass).max(self.vtime);
+        let set: BTreeSet<u32> = ready.iter().copied().collect();
+        match self.persona.data.priority {
+            PriorityMode::Rfc7540 => {
+                let eligible: Vec<u32> = ready
+                    .iter()
+                    .copied()
+                    .filter(|&sid| !self.has_ready_ancestor(sid, &set))
+                    .collect();
+                // A dependency cycle leaves nobody eligible: serve the ready streams.
+                let pool = if eligible.is_empty() {
+                    ready
+                } else {
+                    &eligible
+                };
+                let sid = pool.iter().copied().min_by_key(|sid| (pass(sid), *sid))?;
+                let weight = self
+                    .streams
+                    .get(&sid)
+                    .and_then(|s| s.priority)
+                    .map_or(16, |p| u64::from(p.weight) + 1);
+                Some((sid, weight))
+            }
+            PriorityMode::Rfc9218 | PriorityMode::Ignore => {
+                let urg = |sid: &u32| self.streams.get(sid).map_or(3, |s| s.urgency);
+                let inc = |sid: &u32| self.streams.get(sid).is_some_and(|s| s.incremental);
+                let lowest = ready.iter().map(urg).min()?;
+                let group = ready.iter().copied().filter(|sid| urg(sid) == lowest);
+                let first_sequential = group.clone().filter(|sid| !inc(sid)).min();
+                let sid = group
+                    .filter(|sid| inc(sid) || Some(*sid) == first_sequential)
+                    .min_by_key(|sid| (pass(sid), *sid))?;
+                Some((sid, 256))
+            }
+        }
+    }
+
+    /// Whether an RFC 7540 ancestor of `sid` (bounded walk) is in `ready`.
+    fn has_ready_ancestor(&self, sid: u32, ready: &BTreeSet<u32>) -> bool {
+        const MAX_DEPTH: u32 = 64;
+        let mut cur = sid;
+        for _ in 0..MAX_DEPTH {
+            let Some(dep) = self
+                .streams
+                .get(&cur)
+                .and_then(|s| s.priority)
+                .map(|p| p.dependency)
+                .filter(|&d| d != 0 && d != cur)
+            else {
+                return false;
+            };
+            if dep == sid {
+                return false;
+            }
+            if ready.contains(&dep) {
+                return true;
+            }
+            cur = dep;
+        }
+        false
+    }
+
+    /// The PUSH_PROMISE steps for the response `r` on `sid` (persona `push`).
+    fn plan_pushes(&mut self, sid: u32, r: &Response) -> Vec<Step> {
+        let Some(push) = self.persona.push.as_ref() else {
+            return Vec::new();
+        };
+        if sid % 2 == 0
+            || !self.peer_enable_push
+            || self.draining
+            || self.summary.goaway_sent.is_some()
+            || self.summary.goaway_received.is_some()
+        {
+            return Vec::new();
+        }
+        let Some(src) = self.streams.get(&sid).and_then(|s| s.push_source.as_ref()) else {
+            return Vec::new();
+        };
+        let path_matches = |pattern: &str| match pattern.strip_suffix('*') {
+            Some(prefix) => src.path.starts_with(prefix.as_bytes()),
+            None => src.path.as_ref() == pattern.as_bytes(),
+        };
+        let Some(rule) = push.rules.iter().find(|rule| {
+            src.method.as_ref() == rule.method.as_bytes()
+                && path_matches(&rule.path)
+                && if rule.statuses.is_empty() {
+                    r.status == 200
+                } else {
+                    rule.statuses.contains(&r.status)
+                }
+        }) else {
+            return Vec::new();
+        };
+        let room = push
+            .max_per_connection
+            .saturating_sub(self.pushes_planned)
+            .min(push.max_per_response) as usize;
+        let mut steps = Vec::new();
+        for p in rule.promises.iter().take(room) {
+            let mut fields = Vec::with_capacity(4 + src.copied.len() + p.headers.len());
+            for name in &push.pseudo_order {
+                let value = match name.as_str() {
+                    ":method" => Bytes::from(p.method.clone()),
+                    ":scheme" => src.scheme.clone(),
+                    ":authority" => src.authority.clone(),
+                    _ => Bytes::from(p.path.clone()),
+                };
+                fields.push(OutField {
+                    name: Bytes::from(name.clone()),
+                    value,
+                    sensitive: false,
+                });
+            }
+            fields.extend(src.copied.iter().cloned());
+            fields.extend(p.headers.iter().map(|f| OutField {
+                name: Bytes::from(f.name.clone()),
+                value: Bytes::from(f.value.clone()),
+                sensitive: false,
+            }));
+            steps.push(Step::PushPromise {
+                fields,
+                method: p.method.clone(),
+                path: p.path.clone(),
+            });
+        }
+        self.pushes_planned = self.pushes_planned.saturating_add(steps.len() as u32);
+        steps
+    }
+
+    /// Puts the PUSH_PROMISE steps around the response HEADERS per `push.placement`.
+    fn place_pushes(&self, job: &mut Job, promises: Vec<Step>) {
+        let Some(push) = self.persona.push.as_ref() else {
+            return;
+        };
+        if promises.is_empty() {
+            return;
+        }
+        let Some((at, ends)) = job.steps.iter().enumerate().find_map(|(i, st)| match st {
+            Step::Headers { end_stream, .. } => Some((i, *end_stream)),
+            _ => None,
+        }) else {
+            return;
+        };
+        let at = match push.placement {
+            PushPlacement::AfterHeaders if !ends => at.saturating_add(1),
+            _ => at,
+        };
+        for (k, step) in promises.into_iter().enumerate() {
+            job.steps.insert(at.saturating_add(k), step);
+        }
+    }
+
+    /// Writes a PUSH_PROMISE on `sid` when push is still allowed, opens the promised stream
+    /// and hands its request to the handler.
+    fn write_push_promise(&mut self, sid: u32, fields: &[OutField], method: String, path: String) {
+        let Some(push) = self.persona.push.as_ref() else {
+            return;
+        };
+        let (urgency, incremental) = (push.urgency, push.incremental);
+        let pushed_open = self.streams.keys().filter(|k| *k % 2 == 0).count();
+        let cap = (self.peer_max_concurrent as usize)
+            .min(self.persona.limits.max_concurrent_streams as usize);
+        let allowed = self.peer_enable_push
+            && !self.draining
+            && self.summary.goaway_sent.is_none()
+            && self.summary.goaway_received.is_none()
+            && self.streams.get(&sid).is_some_and(|s| s.local_open)
+            && pushed_open < cap
+            && self.next_push_id <= MAX_STREAM_ID;
+        if !allowed {
+            return;
+        }
+        let promised = self.next_push_id;
+        self.next_push_id = self.next_push_id.saturating_add(2);
+        let enc: Vec<EncField<'_>> = fields
+            .iter()
+            .map(|f| EncField {
+                name: &f.name,
+                value: &f.value,
+                sensitive: f.sensitive,
+            })
+            .collect();
+        let mut block = BytesMut::new();
+        self.encoder.encode(&enc, &mut block);
+        let max_fragment = (self.persona.response_headers.max_fragment_size)
+            .min(self.peer_max_frame)
+            .max(5) as usize;
+        let frames = frame::encode_push_promise(&mut self.out, sid, promised, &block, max_fragment);
+        self.summary.frames_sent += frames as u64;
+        self.summary.pushes_promised = self.summary.pushes_promised.saturating_add(1);
+        self.boundary(true);
+        self.emit(H2Event::PushPromised {
+            stream_id: sid,
+            promised_stream_id: promised,
+            method,
+            path,
+        });
+        let mut s = self.new_stream();
+        s.remote_open = false;
+        s.dispatched = true;
+        s.priority = Some(PrioritySpec {
+            exclusive: false,
+            dependency: sid,
+            weight: 15,
+        });
+        s.urgency = urgency;
+        s.incremental = incremental;
+        s.meta = StreamMeta {
+            header_frames: u32::try_from(frames).unwrap_or(u32::MAX),
+            header_block_len: u32::try_from(block.len()).unwrap_or(u32::MAX),
+            end_stream_on_headers: true,
+            pushed_from: Some(sid),
+            ..StreamMeta::default()
+        };
+        let req = H2Request {
+            stream_id: promised,
+            fields: fields
+                .iter()
+                .map(|f| DecodedField {
+                    name: f.name.clone(),
+                    value: f.value.clone(),
+                    representation: FieldRepresentation::WithoutIndexing,
+                    index: None,
+                    huffman_name: false,
+                    huffman_value: false,
+                })
+                .collect(),
+            body: Bytes::new(),
+            trailers: Vec::new(),
+            meta: s.meta.clone(),
+            anomalies: Vec::new(),
+        };
+        self.streams.insert(promised, s);
+        let handler = Arc::clone(&self.handler);
+        let conn = Arc::clone(&self.conn);
+        let (fut, abort) = abortable(async move {
+            let plan = handler.handle(&conn, req).await;
+            (promised, plan)
+        });
+        if let Some(s) = self.streams.get_mut(&promised) {
+            s.abort = Some(abort);
+        }
+        self.handlers.push(Box::pin(fut));
+    }
+
+    /// Streams with a job, in the order `data.priority` serves them.
+    fn job_order(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.jobs.keys().copied().collect();
+        match self.persona.data.priority {
+            PriorityMode::Ignore => {}
+            PriorityMode::Rfc9218 => {
+                ids.sort_by_key(|sid| (self.streams.get(sid).map_or(3, |s| s.urgency), *sid));
+            }
+            PriorityMode::Rfc7540 => {
+                ids.sort_by_key(|sid| {
+                    let (depth, weight) = self.dependency_rank(*sid);
+                    (depth, std::cmp::Reverse(weight), *sid)
+                });
+            }
+        }
+        ids
+    }
+
+    /// Depth of `sid` in the RFC 7540 dependency tree of open streams (bounded walk) and its
+    /// weight (wire value; 15, weight 16, when unsignalled).
+    fn dependency_rank(&self, sid: u32) -> (u32, u8) {
+        const MAX_DEPTH: u32 = 64;
+        let weight = self
+            .streams
+            .get(&sid)
+            .and_then(|s| s.priority)
+            .map_or(15, |p| p.weight);
+        let mut depth = 0u32;
+        let mut cur = sid;
+        while depth < MAX_DEPTH {
+            let Some(dep) = self
+                .streams
+                .get(&cur)
+                .and_then(|s| s.priority)
+                .map(|p| p.dependency)
+                .filter(|&d| d != 0 && d != cur && self.streams.contains_key(&d))
+            else {
+                break;
+            };
+            depth += 1;
+            cur = dep;
+        }
+        (depth, weight)
+    }
+
     /// Runs `sid`'s job up to and including one frame-producing step.
     fn step_job(&mut self, sid: u32, now: Instant) -> StepResult {
         loop {
@@ -2362,11 +3108,21 @@ impl Engine {
                     self.write_headers(sid, &fields, end_stream);
                     return StepResult::Wrote;
                 }
-                Step::Data { chunk, end_stream } => {
+                Step::Data {
+                    chunk,
+                    end_stream,
+                    release,
+                } => {
                     match self.write_data(sid, chunk, end_stream) {
                         DataOutcome::Done => {
                             if let Some(j) = self.jobs.get_mut(&sid) {
                                 j.stall_since = None;
+                            }
+                            if release > 0
+                                && let Some(b) =
+                                    self.streams.get(&sid).and_then(|s| s.budget.as_ref())
+                            {
+                                b.add_permits(release as usize);
                             }
                         }
                         DataOutcome::Partial(rest) => {
@@ -2375,13 +3131,18 @@ impl Engine {
                                 j.steps.push_front(Step::Data {
                                     chunk: rest,
                                     end_stream,
+                                    release,
                                 });
                             }
                         }
                         DataOutcome::Blocked(chunk) => {
                             if let Some(j) = self.jobs.get_mut(&sid) {
                                 j.stall_since.get_or_insert(now);
-                                j.steps.push_front(Step::Data { chunk, end_stream });
+                                j.steps.push_front(Step::Data {
+                                    chunk,
+                                    end_stream,
+                                    release,
+                                });
                             }
                             return StepResult::Blocked;
                         }
@@ -2403,6 +3164,14 @@ impl Engine {
                     self.stop_with(CloseReason::Handler);
                     return StepResult::Finished;
                 }
+                Step::PushPromise {
+                    fields,
+                    method,
+                    path,
+                } => {
+                    self.write_push_promise(sid, &fields, method, path);
+                    return StepResult::Wrote;
+                }
             }
         }
     }
@@ -2411,7 +3180,7 @@ impl Engine {
         let done = self
             .streams
             .get(&sid)
-            .is_some_and(|s| !s.local_open && !s.remote_open && s.dispatched);
+            .is_some_and(|s| !s.local_open && !s.remote_open && s.dispatched && s.abort.is_none());
         if done && !self.jobs.contains_key(&sid) {
             self.drop_stream(sid);
         }
@@ -2433,6 +3202,7 @@ impl Engine {
             .max(1) as usize;
         frame::encode_header_block(&mut self.out, sid, &block, end_stream, max_fragment);
         self.summary.frames_sent += block.len().div_ceil(max_fragment).max(1) as u64;
+        self.boundary(true);
         if end_stream && let Some(s) = self.streams.get_mut(&sid) {
             s.local_open = false;
         }
@@ -2469,6 +3239,7 @@ impl Engine {
             pad,
         );
         self.summary.frames_sent += 1;
+        self.boundary(false);
         let used = (n + overhead) as i64;
         self.send_conn_window -= used;
         if let Some(s) = self.streams.get_mut(&sid) {
@@ -2508,13 +3279,93 @@ fn split_body(body: &Bytes, framing: &BodyFraming, default: usize) -> Vec<Bytes>
     out
 }
 
+/// Frame type of RFC 9218 PRIORITY_UPDATE.
+const PRIORITY_UPDATE: u8 = 0x10;
+
+/// The urgency (`u=0`..`u=7`) of an RFC 9218 priority field value, if it has one.
+fn urgency(value: &[u8]) -> Option<u8> {
+    value
+        .split(|&b| b == b',')
+        .filter_map(|member| {
+            let m = member.trim_ascii();
+            let v = m.strip_prefix(b"u=")?;
+            match v {
+                [d @ b'0'..=b'7'] => Some(d.saturating_sub(b'0')),
+                _ => None,
+            }
+        })
+        .next_back()
+}
+
+/// The incremental flag (`i`, `i=?1`, `i=?0`) of an RFC 9218 priority field value, if it
+/// has one.
+fn incremental(value: &[u8]) -> Option<bool> {
+    value
+        .split(|&b| b == b',')
+        .filter_map(|member| {
+            let m = member.split(|&b| b == b';').next().unwrap_or_default();
+            match m.trim_ascii() {
+                b"i" | b"i=?1" => Some(true),
+                b"i=?0" => Some(false),
+                _ => None,
+            }
+        })
+        .next_back()
+}
+
+/// What promised requests copy from a request, when the persona pushes.
+fn push_source(
+    push: Option<&crate::persona::PushPolicy>,
+    fields: &[DecodedField],
+) -> Option<PushSource> {
+    let push = push?;
+    let get = |name: &[u8]| {
+        fields
+            .iter()
+            .find(|f| f.name.as_ref() == name)
+            .map(|f| f.value.clone())
+    };
+    let authority = get(b":authority").or_else(|| get(b"host"))?;
+    let copied = push
+        .copy_headers
+        .iter()
+        .filter_map(|name| {
+            fields
+                .iter()
+                .find(|f| f.name.as_ref() == name.as_bytes())
+                .map(|f| OutField {
+                    name: f.name.clone(),
+                    value: f.value.clone(),
+                    sensitive: false,
+                })
+        })
+        .collect();
+    Some(PushSource {
+        method: get(b":method")?,
+        path: get(b":path")?,
+        scheme: get(b":scheme")?,
+        authority,
+        copied,
+    })
+}
+
 fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
 /// Checks a request header list against RFC 9113 §8. Returns the problems found (each kind
 /// once) and the declared content length.
+#[cfg(test)]
 fn validate_request(fields: &[DecodedField]) -> (Vec<(Violation, String)>, Option<u64>) {
+    validate_request_with(fields, None)
+}
+
+/// [`validate_request`]; `connect_protocol` is `Some(advertised)` when `:protocol` is checked
+/// against RFC 8441 (allowed on CONNECT only, and only once advertised).
+fn validate_request_with(
+    fields: &[DecodedField],
+    connect_protocol: Option<bool>,
+) -> (Vec<(Violation, String)>, Option<u64>) {
     let mut problems: Vec<(Violation, String)> = Vec::new();
     let mut add = |v: Violation, d: String| {
         if !problems.iter().any(|(x, _)| *x == v) {
@@ -2581,6 +3432,21 @@ fn validate_request(fields: &[DecodedField]) -> (Vec<(Violation, String)>, Optio
     }
     let has = |n: &[u8]| pseudo.contains(&n);
     let field = |n: &[u8]| fields.iter().find(|f| f.name == n).map(|f| f.value.clone());
+    if let Some(advertised) = connect_protocol
+        && has(b":protocol")
+    {
+        let connect = field(b":method").is_some_and(|m| &m[..] == b"CONNECT");
+        if !connect || !advertised {
+            add(
+                Violation::ProtocolNotEnabled,
+                if connect {
+                    ":protocol without SETTINGS_ENABLE_CONNECT_PROTOCOL".into()
+                } else {
+                    ":protocol on a request that is not CONNECT".into()
+                },
+            );
+        }
+    }
     match field(b":method") {
         None => add(Violation::MissingPseudoHeader, ":method".into()),
         Some(m) if &m[..] == b"CONNECT" && !has(b":protocol") => {

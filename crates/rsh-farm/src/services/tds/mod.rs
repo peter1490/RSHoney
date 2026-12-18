@@ -125,6 +125,7 @@ fn ntlm_factory(
     persona: &TdsPersona,
     name: Option<&str>,
     auth: Arc<HoneyAuth>,
+    tls: Option<&crate::shared::tls::ServiceTls>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Arc<dyn TokenExchangeFactory>>, String> {
     let offered = persona.login.sspi.enabled;
@@ -140,14 +141,15 @@ fn ntlm_factory(
                     "NTLM persona {name} is named but the tds persona does not offer integrated authentication"
                 ));
             }
-            let p = ctx.catalog.ntlm_persona(name).map_err(|e| e.to_string())?;
-            let factory = rsh_proto_ntlm::NtlmFactory::new(
-                p,
-                auth as Arc<dyn AuthPolicy>,
-                ctx.shared.env.clone(),
+            // Extended protection: the login's NTLMv2 channel bindings are checked against
+            // the certificate of the connection's TLS.
+            crate::shared::credentials::ntlm_factory(
+                ctx,
+                name,
+                auth,
+                crate::shared::credentials::tls_bindings(tls),
             )
-            .map_err(|e| format!("NTLM persona {name}: {e}"))?;
-            Ok(Some(Arc::new(factory) as Arc<dyn TokenExchangeFactory>))
+            .map(Some)
         }
     }
 }
@@ -186,14 +188,15 @@ impl TdsInstance {
         if !any_account_for(ctx, rsh_proto_tds::SERVICE) {
             warnings.push("no persona account accepts tds: every login fails".into());
         }
+        let tls = tls::resolve(ctx, &persona, desc.tls.as_ref(), &mut warnings)?;
         let ntlm = ntlm_factory(
             ctx,
             &persona,
             desc.ntlm_persona.as_deref(),
             auth.clone(),
+            tls.as_deref(),
             &mut warnings,
         )?;
-        let tls = tls::resolve(ctx, &persona, desc.tls.as_ref(), &mut warnings)?;
         if desc.captured.is_empty() {
             warnings.push(
                 "the descriptor has no captured answers: statements that would act on the host get the persona's miss"
@@ -327,6 +330,13 @@ impl TdsHandler for SessionHandler {
     fn shutdown_signal(&self) -> BoxFuture<'_, ()> {
         let t = self.cancel.clone();
         Box::pin(async move { t.cancelled_owned().await })
+    }
+
+    // `relay()` stays the engine's default (none): the SQL Server service has no twin path,
+    // so the persona's relay mode is answered as without a relay.
+
+    fn on_bulk_load(&self, _conn: &ConnInfo, load: &rsh_proto_tds::BulkLoad) {
+        self.bridge.bulk_load(load);
     }
 }
 

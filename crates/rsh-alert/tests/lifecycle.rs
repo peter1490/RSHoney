@@ -234,6 +234,8 @@ fn destination_filters() {
         rules: None,
         exclude_rules: vec![],
         when: Some(json!({"field": "tags", "eq": "internal"})),
+        rate_limit: None,
+        digest: None,
     });
     cfg.destinations.push(DestinationSpec {
         name: "email-a".into(),
@@ -243,6 +245,8 @@ fn destination_filters() {
         rules: Some(vec!["r.a".into()]),
         exclude_rules: vec![],
         when: None,
+        rate_limit: None,
+        digest: None,
     });
     let rules = "  - {id: r.a, version: 1, severity: low, title: a, tags: [internal], when: {field: kind, eq: a}}\n  - {id: r.b, version: 1, severity: low, title: b, when: {field: kind, eq: b}}\n";
     let mut e = engine_cfg(pack(rules), env.clone(), cfg);

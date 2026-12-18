@@ -589,7 +589,10 @@ pub fn render_value(t: &TypeInfo, v: &RawValue) -> Option<String> {
             i64::from_le_bytes(b).to_string()
         }
         code::INTN if d.len() == 1 => d[0].to_string(),
-        _ => format!("0x{}", hex::encode(d)),
+        _ => match super::values::render(t, d) {
+            Some(s) => s,
+            None => format!("0x{}", hex::encode(d)),
+        },
     })
 }
 

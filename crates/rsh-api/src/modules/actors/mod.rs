@@ -28,8 +28,8 @@ use crate::list::{ListQuery, ListSpec, NoParams, PageOut, SortSpec};
 use crate::modules::sessions::model::{SessionStore, session_fields};
 use model::*;
 use store::{
-    ACTOR_KIND, AnalystOp, ClusterOpError, ClusterPort, MemoryClusterPort, OpOutcome, actor_fields,
-    campaign_fields, operation_fields, sort_timeline,
+    ACTOR_KIND, AnalystOp, ClusterOpError, ClusterOperation, ClusterPort, MemoryClusterPort,
+    OpOutcome, Submission, actor_fields, campaign_fields, operation_fields, sort_timeline,
 };
 
 /// Module description.
@@ -104,6 +104,11 @@ pub fn register(r: &mut Registrar) {
             .body::<MergeActors>()
             .ok::<OperationResult>(200, "The operation, the survivor and the absorbed actors.")
             .etag()
+            .ok::<ClusterOperation>(
+                202,
+                "Queued for the clustering engine in the workers; follow `getClusterOperation`.",
+            )
+            .response_header("Location", "The queued request (`getClusterOperation`).")
             .error(ErrorCode::Conflict),
         merge_actors,
     );
@@ -120,6 +125,11 @@ pub fn register(r: &mut Registrar) {
             .body::<SplitActor>()
             .ok::<OperationResult>(200, "The operation, the actor and the new actor.")
             .etag()
+            .ok::<ClusterOperation>(
+                202,
+                "Queued for the clustering engine in the workers; follow `getClusterOperation`.",
+            )
+            .response_header("Location", "The queued request (`getClusterOperation`).")
             .error(ErrorCode::Conflict),
         split_actor,
     );
@@ -135,6 +145,11 @@ pub fn register(r: &mut Registrar) {
             .body::<PinSources>()
             .ok::<OperationResult>(200, "The operation and the actors changed.")
             .etag()
+            .ok::<ClusterOperation>(
+                202,
+                "Queued for the clustering engine in the workers; follow `getClusterOperation`.",
+            )
+            .response_header("Location", "The queued request (`getClusterOperation`).")
             .error(ErrorCode::Conflict),
         pin_sources,
     );
@@ -167,8 +182,32 @@ pub fn register(r: &mut Registrar) {
         .path_param::<ActorOpId>("op", "Operation identifier.")
         .body::<UndoOperation>()
         .ok::<OperationResult>(200, "The undo operation and the actors restored.")
+        .ok::<ClusterOperation>(
+            202,
+            "The undo of a request the clustering engine applied, queued for it.",
+        )
+        .response_header("Location", "The queued request (`getClusterOperation`).")
         .error(ErrorCode::Conflict),
         undo_operation,
+    );
+    r.add(
+        Op::get(
+            "/api/v1/cluster-operations/{id}",
+            "getClusterOperation",
+            READ,
+        )
+        .summary("A request queued for the clustering engine, and its outcome")
+        .describe(
+            "Merge, split and pins (and their undo) are applied by the clustering engine in the \
+             workers: the API queues them (`202`) and the engine marks each `applied` (with the \
+             actors it created and its own operation identifier, `engine_operation`) or \
+             `refused` (with the reason; a stale revision gives the actor's current cluster \
+             revision in `current_revision`). An undo names this request's `id`; the workers \
+             resolve it to the engine's operation.",
+        )
+        .path_param::<ActorOpId>("id", "Request identifier.")
+        .ok::<ClusterOperation>(200, "The request."),
+        get_cluster_operation,
     );
     r.add(
         Op::get("/api/v1/campaigns", "listCampaigns", READ)
@@ -225,7 +264,8 @@ async fn list_actors(
     ctx.list(req, source).await
 }
 
-async fn load(ctx: &Ctx, id: ActorId) -> Result<ActorDetail, ApiError> {
+/// The actor page without its sessions (`not_found` when unknown).
+pub(crate) async fn load(ctx: &Ctx, id: ActorId) -> Result<ActorDetail, ApiError> {
     port(ctx)?
         .actor(id)
         .await?
@@ -233,7 +273,7 @@ async fn load(ctx: &Ctx, id: ActorId) -> Result<ActorDetail, ApiError> {
 }
 
 /// Recent sessions of the actor and of the actors it absorbed, newest first.
-async fn recent_sessions(ctx: &Ctx, detail: &mut ActorDetail) -> Result<(), ApiError> {
+pub(crate) async fn recent_sessions(ctx: &Ctx, detail: &mut ActorDetail) -> Result<(), ApiError> {
     let set = session_fields();
     let Some((field, _)) = set.get("actor") else {
         return Ok(());
@@ -305,6 +345,34 @@ async fn precondition(
         IfMatch::Tags(_) => Some(current.revision),
     };
     Ok((current, expect))
+}
+
+/// `202 Accepted` with the queued request.
+fn queued(op: ClusterOperation) -> Response {
+    let location = format!("/api/v1/cluster-operations/{}", op.id);
+    let mut res = (StatusCode::ACCEPTED, axum::Json(op)).into_response();
+    if let Ok(v) = http::HeaderValue::from_str(&location) {
+        res.headers_mut().insert(http::header::LOCATION, v);
+    }
+    res
+}
+
+fn submitted(s: Submission) -> Response {
+    match s {
+        Submission::Applied(out) => respond(vec![out]),
+        Submission::Queued(op) => queued(op),
+    }
+}
+
+async fn get_cluster_operation(
+    ctx: Ctx,
+    ApiPath(id): ApiPath<ActorOpId>,
+) -> Result<axum::Json<ClusterOperation>, ApiError> {
+    port(&ctx)?
+        .cluster_operation(id)
+        .await?
+        .map(axum::Json)
+        .ok_or_else(|| ApiError::not_found("cluster operation"))
 }
 
 fn respond(outcomes: Vec<OpOutcome>) -> Response {
@@ -396,7 +464,7 @@ async fn apply_one(
     let (before, expect) = precondition(ctx, id, if_match).await?;
     audit_plan(ctx, id, &before, std::slice::from_ref(&action), &reason).await?;
     let out = port(ctx)?
-        .apply(AnalystOp {
+        .submit(AnalystOp {
             author: ctx.principal().id.clone(),
             reason,
             action,
@@ -405,7 +473,7 @@ async fn apply_one(
         })
         .await
         .map_err(op_error)?;
-    Ok(respond(vec![out]))
+    Ok(submitted(out))
 }
 
 async fn merge_actors(
@@ -497,25 +565,33 @@ async fn undo_operation(
 ) -> Result<Response, ApiError> {
     check_reason(&body.reason)?;
     let p = port(&ctx)?;
-    let current = p
-        .operation(op)
-        .await?
-        .ok_or_else(|| ApiError::not_found("operation"))?;
+    let before = match p.operation(op).await? {
+        Some(current) => serde_json::to_value(&current).unwrap_or_default(),
+        None => match p.cluster_operation(op).await? {
+            Some(queued) => serde_json::to_value(&queued).unwrap_or_default(),
+            None => return Err(ApiError::not_found("operation")),
+        },
+    };
     ctx.audit(
         AuditEvent::object("actor_operation", op)
-            .before(&current)
+            .before(&before)
             .after(&json!({"undo": op, "reason": body.reason})),
     )
     .await?;
-    let out = p
-        .undo(op, &ctx.principal().id, &body.reason)
+    match p
+        .submit_undo(op, &ctx.principal().id, &body.reason)
         .await
-        .map_err(op_error)?;
-    let result = OperationResult {
-        operations: vec![out.operation],
-        actors: out.actors,
-    };
-    Ok((StatusCode::OK, axum::Json(result)).into_response())
+        .map_err(op_error)?
+    {
+        Submission::Applied(out) => {
+            let result = OperationResult {
+                operations: vec![out.operation],
+                actors: out.actors,
+            };
+            Ok((StatusCode::OK, axum::Json(result)).into_response())
+        }
+        Submission::Queued(q) => Ok(queued(q)),
+    }
 }
 
 async fn list_campaigns(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {

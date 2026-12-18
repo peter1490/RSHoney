@@ -47,6 +47,15 @@ export function useCreateArchive() {
   };
 }
 
+/**
+ * The established CTI partners of the sharing configuration (`listShareDestinations`): the
+ * identifier `shareArtifact` takes, the most restrictive marking each accepts, whether it
+ * accepts samples, and whether a CTI connector is configured at all. Configuration only.
+ */
+export function useShareDestinations(enabled = true) {
+  return useApiQuery('listShareDestinations', {}, { enabled, staleTime: 5 * 60_000 });
+}
+
 /** Shares the artifact with an established CTI partner (`If-Match` with the artifact's tag). */
 export function useShareArtifact() {
   const m = useApiMutation('shareArtifact');

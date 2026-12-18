@@ -167,6 +167,128 @@ pub struct NotificationRoute {
     /// Enabled (default true).
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// At most so many notifications per window (`rate_limit` of an `rsh-alert` destination);
+    /// beyond, they are digested or dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RouteRateLimit>,
+    /// Hold notifications below a severity and release them together (`digest` of an
+    /// `rsh-alert` destination).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<RouteDigest>,
+}
+
+api_enum! {
+    /// What happens to notifications beyond a rate limit (`overflow` of `rsh-alert`).
+    pub enum RateOverflow {
+        /// Folded into a digest released when the window ends.
+        Digest => "digest",
+        /// Dropped and counted.
+        Drop => "drop",
+    }
+}
+
+/// At most `max` notifications per `per` for one destination (`rsh-alert`'s `RateLimitSpec`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RouteRateLimit {
+    /// Notifications allowed per window (at least 1).
+    pub max: u32,
+    /// Window length (`10m`, `1h`; at least `1s`).
+    pub per: String,
+    /// Beyond the limit (default `digest`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow: Option<RateOverflow>,
+    /// Alerts at or above this severity are never rate limited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exempt_min_severity: Option<Severity>,
+}
+
+/// A digest schedule for one destination (`rsh-alert`'s `DigestSpec`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RouteDigest {
+    /// Release held notifications this long after the first one was held (at least `1m`).
+    pub every: String,
+    /// Alerts at or above this severity are delivered at once (default: everything is
+    /// digested).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub immediate_min_severity: Option<Severity>,
+    /// Alerts listed per digest (1 to 1000, default 100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<u32>,
+}
+
+/// Validation through `rsh-alert`'s own loader: the value goes into an engine configuration
+/// (`destinations` or `maintenance`, one entry) that `rsh_alert::Engine::with_config` must
+/// accept. Every problem the engine reports is returned, its location relative to the entry.
+fn engine_accepts(
+    ctx: &Ctx,
+    section: &str,
+    entry: serde_json::Value,
+) -> Result<(), ApiError> {
+    let doc = serde_json::json!({ section: [entry] });
+    let config: rsh_alert::EngineConfig = match serde_json::from_value(doc) {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(ApiError::invalid_field(
+                "",
+                crate::error::clip(&format!("not accepted by the alert engine: {e}"), 500),
+            ));
+        }
+    };
+    let prefix = format!("{section}[0]");
+    match rsh_alert::Engine::with_config(
+        rsh_alert::RulePack::default(),
+        Box::new(rsh_alert::MemoryStateStore::default()),
+        ctx.state.env().clone(),
+        config,
+    ) {
+        Ok(_) => Ok(()),
+        Err(rsh_alert::ConfigError::Load(e)) if !e.issues().is_empty() => {
+            let problems = e.issues().iter().take(100).map(|i| {
+                let loc = i
+                    .location
+                    .trim_start_matches("$.")
+                    .trim_start_matches(prefix.as_str())
+                    .trim_start_matches('.');
+                crate::error::FieldProblem::new(
+                    crate::error::Location::Body,
+                    crate::error::clip(loc, 128),
+                    crate::error::clip(&i.message, 500),
+                )
+            });
+            Err(ApiError::new(crate::error::ErrorCode::ValidationFailed).fields(problems))
+        }
+        Err(e) => Err(ApiError::invalid_field(
+            "",
+            crate::error::clip(&e.to_string(), 500),
+        )),
+    }
+}
+
+impl NotificationRoute {
+    /// The route as an `rsh-alert` destination (`DestinationSpec`'s serde form).
+    pub fn engine_destination(&self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.name,
+            "enabled": self.enabled,
+            "min_severity": self.min_severity,
+            "notify_on": self.notify_on,
+            "rules": if self.rules.is_empty() { None } else { Some(&self.rules) },
+            "exclude_rules": self.exclude_rules,
+            "rate_limit": self.rate_limit.as_ref().map(|r| serde_json::json!({
+                "max": r.max,
+                "per": r.per,
+                "overflow": r.overflow.unwrap_or(RateOverflow::Digest),
+                "exempt_min_severity": r.exempt_min_severity,
+            })),
+            "digest": self.digest.as_ref().map(|d| serde_json::json!({
+                "every": d.every,
+                "immediate_min_severity": d.immediate_min_severity,
+                "max_items": d.max_items.unwrap_or(100),
+            })),
+        })
+    }
 }
 
 impl Resource for NotificationRoute {
@@ -209,7 +331,7 @@ impl Resource for NotificationRoute {
             self.id = Some(NotificationRouteId::generate(ctx.env()));
         }
     }
-    fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
+    fn validate(&self, ctx: &Ctx) -> Result<(), ApiError> {
         if self.name.is_empty()
             || self.name.len() > 64
             || !self
@@ -233,7 +355,18 @@ impl Resource for NotificationRoute {
                 return Err(ApiError::invalid_field(field, "at most 256 rule ids"));
             }
         }
-        Ok(())
+        if let Some(r) = &self.rate_limit
+            && r.per.len() > 32
+        {
+            return Err(ApiError::invalid_field("rate_limit.per", "a duration (`10m`)"));
+        }
+        if let Some(d) = &self.digest
+            && d.every.len() > 32
+        {
+            return Err(ApiError::invalid_field("digest.every", "a duration (`1h`)"));
+        }
+        // The engine's own checks (rate limit and digest bounds, durations, names).
+        engine_accepts(ctx, "destinations", self.engine_destination())
     }
 }
 
@@ -274,6 +407,79 @@ pub struct MaintenanceWindow {
     /// Last repetition starts before this (at most 366 days after the start).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<Timestamp>,
+    /// Most severe firing held back (default: every severity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_severity: Option<Severity>,
+    /// Calendar recurrence (`rsh-alert`'s `calendar`: "first Sunday of the month, 02:00 for
+    /// 3h"). With a calendar, `start` and `end` delimit the period in which occurrences may
+    /// start (at most 366 days) and `repeat_every` / `until` must be absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<MaintenanceCalendar>,
+}
+
+api_enum! {
+    /// A day of the week.
+    pub enum Weekday {
+        /// Monday.
+        Monday => "monday",
+        /// Tuesday.
+        Tuesday => "tuesday",
+        /// Wednesday.
+        Wednesday => "wednesday",
+        /// Thursday.
+        Thursday => "thursday",
+        /// Friday.
+        Friday => "friday",
+        /// Saturday.
+        Saturday => "saturday",
+        /// Sunday.
+        Sunday => "sunday",
+    }
+}
+
+/// Calendar recurrence of a maintenance window (`rsh-alert`'s `CalendarSpec`). Empty
+/// selectors match every value; an occurrence starts at `at` local time on each matching day.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceCalendar {
+    /// Months, 1 to 12.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub months: Vec<u8>,
+    /// Days of the month, 1 to 31, or -1 to -31 from the end (-1: the last day).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub days: Vec<i8>,
+    /// Days of the week.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weekdays: Vec<Weekday>,
+    /// Which occurrence of the weekday in the month, 1 to 5 or -1 to -5 (needs `weekdays`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nth: Vec<i8>,
+    /// Local start time, `HH:MM` or `HH:MM:SS`.
+    pub at: String,
+    /// Length of each occurrence (`3h`; 1m to 7d).
+    pub duration: String,
+    /// Fixed offset of local time from UTC, `+HH:MM` or `-HH:MM` (default `+00:00`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utc_offset: Option<String>,
+}
+
+impl MaintenanceWindow {
+    /// The window as an `rsh-alert` maintenance spec (`MaintenanceSpec`'s serde form).
+    pub fn engine_maintenance(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.key(),
+            "reason": self.reason,
+            "decoys": self.decoys,
+            "sensors": self.sensors,
+            "sensor_groups": self.sensor_groups,
+            "start": self.start,
+            "end": self.end,
+            "repeat_every": self.repeat_every,
+            "until": self.until,
+            "max_severity": self.max_severity,
+            "calendar": self.calendar,
+        })
+    }
 }
 
 impl Resource for MaintenanceWindow {
@@ -307,7 +513,21 @@ impl Resource for MaintenanceWindow {
             self.id = Some(MaintenanceWindowId::generate(ctx.env()));
         }
     }
-    fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
+    fn validate(&self, ctx: &Ctx) -> Result<(), ApiError> {
+        self.validate_structure()?;
+        // The engine's own checks (calendar selectors, times, offsets, overlap, over windows).
+        let mut entry = self.engine_maintenance();
+        if self.id.is_none() {
+            entry["id"] = serde_json::Value::String("new".into());
+        }
+        engine_accepts(ctx, "maintenance", entry)
+    }
+}
+
+impl MaintenanceWindow {
+    /// The API's own bounds: targets, one window at most 7 days, a series or a calendar
+    /// period at most 366 days.
+    fn validate_structure(&self) -> Result<(), ApiError> {
         if !text_ok(&self.reason, 1, 1000) {
             return Err(ApiError::invalid_field("reason", "1 to 1000 characters"));
         }
@@ -329,6 +549,28 @@ impl Resource for MaintenanceWindow {
                 "decoys",
                 "identifiers of 1 to 128 visible characters",
             ));
+        }
+        if let Some(c) = &self.calendar {
+            if self.repeat_every.is_some() || self.until.is_some() {
+                return Err(ApiError::invalid_field(
+                    "calendar",
+                    "a calendar window uses start and end as its period; drop repeat_every and \
+                     until",
+                ));
+            }
+            if c.at.len() > 8 || c.duration.len() > 32 || c.utc_offset.as_ref().is_some_and(|o| o.len() > 8) {
+                return Err(ApiError::invalid_field("calendar", "malformed time, duration or offset"));
+            }
+            if c.months.len() > 12 || c.days.len() > 62 || c.weekdays.len() > 7 || c.nth.len() > 10 {
+                return Err(ApiError::invalid_field("calendar", "too many selector entries"));
+            }
+            return match self.end.duration_since(self.start) {
+                Some(d) if !d.is_zero() && d <= MAX_SERIES => Ok(()),
+                _ => Err(ApiError::invalid_field(
+                    "end",
+                    "after the start, a period of at most 366 days",
+                )),
+            };
         }
         match self.end.duration_since(self.start) {
             Some(d) if !d.is_zero() && d <= MAX_WINDOW => {}

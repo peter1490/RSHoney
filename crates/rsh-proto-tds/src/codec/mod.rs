@@ -12,16 +12,21 @@
 //! | [`types`] | `TYPE_INFO` and `TYPE_VARBYTE` (column and parameter types and values) |
 //! | [`token`] | response token encoders and a tolerant token-stream decoder |
 //! | [`request`] | SQL batch, remote procedure call, transaction manager, federated token |
+//! | [`smp`] | session multiplexing (MARS) header |
+//! | [`bulk`] | bulk-load data (`COLMETADATA` and rows) |
 //! | [`ucs2`] | UTF-16LE text helpers |
 
+pub mod bulk;
 mod cursor;
 pub mod login7;
 pub mod packet;
 pub mod prelogin;
 pub mod request;
+pub mod smp;
 pub mod token;
 pub mod types;
 pub mod ucs2;
+pub(crate) mod values;
 
 pub use cursor::CodecError;
 pub(crate) use cursor::Cursor;

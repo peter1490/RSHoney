@@ -26,8 +26,8 @@ use url::Url;
 
 use super::lifecycle::{EXPIRE_VALUE, RETENTION_TAG, lifecycle_rules, render_lifecycle_xml};
 use super::{
-    ByteStream, OBJECTS_DIR, ObjectInfo, ObjectKind, ObjectStoreExt, PutOptions, STAGING_DIR,
-    collect_bounded, digest_from_key, len_u64, object_key, verifying,
+    ByteStream, MAX_VERSIONS, OBJECTS_DIR, ObjectInfo, ObjectKind, ObjectStoreExt, ObjectVersion,
+    PutOptions, STAGING_DIR, collect_bounded, digest_from_key, len_u64, object_key, verifying,
 };
 use crate::config::{ObjectLockMode, S3Config, SseConfig};
 use crate::error::{StoreError, StoreResult};
@@ -40,8 +40,13 @@ use crate::retention::RetentionPolicy;
 const MAX_ATTEMPTS: u32 = 3;
 /// S3 allows at most this many parts.
 const MAX_PARTS: u16 = 10_000;
-/// Largest object a single `CopyObject` can copy (5 GiB).
+/// Largest object a single `CopyObject` can copy (5 GiB); above, `UploadPartCopy`.
 const COPY_LIMIT: u64 = 5 << 30;
+/// Preferred part size of a multipart copy (1 GiB: few requests, well inside S3's 5 MiB to
+/// 5 GiB part limits).
+const COPY_PART: u64 = 1 << 30;
+/// Smallest part S3 accepts (except the last).
+const MIN_PART: u64 = 5 << 20;
 /// Largest error or XML response read.
 const MAX_XML: usize = 8 << 20;
 
@@ -614,6 +619,78 @@ impl S3ObjectStore {
         error_in_body("copy", resp).await
     }
 
+    /// Copies `from` (of `size` bytes) to `to` with a multipart upload of `UploadPartCopy`
+    /// parts (objects above the 5 GiB `CopyObject` limit). The new object gets this store's
+    /// write headers (encryption, object lock, the retention tag when `expirable`). Aborts on
+    /// any failure.
+    async fn copy_multipart(
+        &self,
+        from: &str,
+        to: &str,
+        size: u64,
+        expirable: bool,
+    ) -> StoreResult<()> {
+        if size == 0 {
+            return Err(StoreError::invalid("multipart copy of an empty object"));
+        }
+        let part = COPY_PART
+            .max(size.div_ceil(u64::from(MAX_PARTS)))
+            .max(MIN_PART);
+        if part > COPY_LIMIT {
+            return Err(StoreError::LimitExceeded {
+                what: "multipart copy size",
+                limit: COPY_LIMIT.saturating_mul(u64::from(MAX_PARTS)),
+            });
+        }
+        let source = format!("/{}/{}", self.bucket.name(), encode_key(from));
+        let upload_id = self.create_multipart(to, expirable).await?;
+        let result = async {
+            let mut etags = Vec::new();
+            let mut start = 0u64;
+            let mut number: u16 = 0;
+            while start < size {
+                number = number.checked_add(1).filter(|n| *n <= MAX_PARTS).ok_or(
+                    StoreError::LimitExceeded {
+                        what: "multipart parts",
+                        limit: u64::from(MAX_PARTS),
+                    },
+                )?;
+                let end = start.saturating_add(part).min(size);
+                let req = Request::new("upload_part_copy", Method::Put, self.bucket.object_url(to))
+                    .query("partNumber", number.to_string())
+                    .query("uploadId", upload_id.clone())
+                    .header("x-amz-copy-source", source.clone())
+                    .header(
+                        "x-amz-copy-source-range",
+                        format!("bytes={start}-{}", end.saturating_sub(1)),
+                    );
+                let resp = self.expect_success(req).await?;
+                let body = bounded_text(resp, 64 << 10).await;
+                if body.contains("<Error>") {
+                    let code = xml_text(&body, "Code").unwrap_or_default();
+                    let msg = format!("S3 upload_part_copy: {code}");
+                    return Err(if matches!(code.as_str(), "InternalError" | "SlowDown") {
+                        StoreError::Unavailable(msg)
+                    } else {
+                        StoreError::Rejected(msg)
+                    });
+                }
+                let etag = xml_text(&body, "ETag")
+                    .map(|e| e.replace("&quot;", "\""))
+                    .filter(|e| !e.is_empty() && e.len() <= 256)
+                    .ok_or_else(|| StoreError::Rejected("S3 upload_part_copy: no ETag".into()))?;
+                etags.push(etag);
+                start = end;
+            }
+            self.complete_multipart(to, &upload_id, &etags).await
+        }
+        .await;
+        if result.is_err() {
+            self.abort_multipart(to, &upload_id).await;
+        }
+        result
+    }
+
     async fn delete_key(&self, key: &str) -> StoreResult<()> {
         let req = Request::new("delete", Method::Delete, self.bucket.object_url(key));
         let resp = self.call(req).await?;
@@ -748,7 +825,9 @@ impl S3ObjectStore {
             let (sha256, size) = self.multipart(&key, &mut parts, opts).await?;
             return Ok(StoredObject { sha256, size });
         }
-        // Digest unknown until the end: upload to a staging key, then copy into place.
+        // Digest unknown until the end: upload to a staging key, then copy into place (one
+        // `CopyObject` up to 5 GiB, `UploadPartCopy` parts above).
+        let expirable = opts.expirable;
         let staging = self.staging_key();
         let (sha256, size) = self.multipart(&staging, &mut parts, opts).await?;
         let key = self.key(&sha256);
@@ -757,10 +836,7 @@ impl S3ObjectStore {
                 return Ok(());
             }
             if size > COPY_LIMIT {
-                return Err(StoreError::LimitExceeded {
-                    what: "unverified streamed object size (pass the expected digest)",
-                    limit: COPY_LIMIT,
-                });
+                return self.copy_multipart(&staging, &key, size, expirable).await;
             }
             self.copy(&staging, &key).await
         }
@@ -819,6 +895,79 @@ impl S3ObjectStore {
             }
         }
         Ok(out)
+    }
+
+    /// `ListObjectVersions` restricted to `key`: its versions and delete markers, newest
+    /// first, at most [`MAX_VERSIONS`].
+    async fn versions_of(&self, key: &str) -> StoreResult<Vec<ObjectVersion>> {
+        let mut out = Vec::new();
+        let mut markers: Option<(String, String)> = None;
+        loop {
+            let mut req =
+                Request::new("list_versions", Method::Get, self.bucket.base_url().clone())
+                    .query("versions", "")
+                    .query("prefix", key)
+                    .query("max-keys", "1000");
+            if let Some((k, v)) = &markers {
+                req = req.query("key-marker", k.clone());
+                req = req.query("version-id-marker", v.clone());
+            }
+            let resp = self.expect_success(req).await?;
+            let text = bounded_text(resp, MAX_XML).await;
+            for (tag, block) in xml_blocks(&text, &["Version", "DeleteMarker"]) {
+                if out.len() >= MAX_VERSIONS {
+                    return Ok(out);
+                }
+                if xml_text(block, "Key").map(|k| xml_unescape(&k)).as_deref() != Some(key) {
+                    continue;
+                }
+                out.push(ObjectVersion {
+                    version_id: xml_text(block, "VersionId")
+                        .filter(|v| !v.is_empty() && v.len() <= 1024),
+                    size: xml_text(block, "Size")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0),
+                    last_modified: xml_text(block, "LastModified").and_then(|s| {
+                        s.parse::<jiff::Timestamp>()
+                            .ok()
+                            .and_then(|t| Timestamp::from_unix_nanos(t.as_nanosecond()))
+                    }),
+                    is_latest: xml_text(block, "IsLatest").as_deref() == Some("true"),
+                    delete_marker: tag == "DeleteMarker",
+                });
+            }
+            let truncated = xml_text(&text, "IsTruncated").as_deref() == Some("true");
+            let next = (
+                xml_text(&text, "NextKeyMarker").map(|k| xml_unescape(&k)),
+                xml_text(&text, "NextVersionIdMarker"),
+            );
+            match next {
+                (Some(k), Some(v)) if truncated && k == key && !v.is_empty() && v.len() <= 1024 => {
+                    if markers.as_ref().is_some_and(|(_, last)| *last == v) {
+                        // No progress: refuse to loop.
+                        return Ok(out);
+                    }
+                    markers = Some((k, v));
+                }
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    /// Deletes one version (or delete marker) of `key`.
+    async fn delete_version(&self, key: &str, version_id: &str) -> StoreResult<()> {
+        let req = Request::new(
+            "delete_version",
+            Method::Delete,
+            self.bucket.object_url(key),
+        )
+        .query("versionId", version_id);
+        let resp = self.call(req).await?;
+        if resp.status().is_success() || resp.status() == 404 {
+            Ok(())
+        } else {
+            Err(read_failure("delete_version", resp).await.error)
+        }
     }
 
     async fn legal_hold_of(&self, key: &str) -> StoreResult<bool> {
@@ -917,6 +1066,38 @@ impl ObjectStoreExt for S3ObjectStore {
             }
             self.delete_key(&key).await?;
             Ok(true)
+        })
+    }
+
+    fn versions<'a>(
+        &'a self,
+        sha256: &'a Sha256Digest,
+    ) -> BoxFuture<'a, StoreResult<Vec<ObjectVersion>>> {
+        Box::pin(async move { self.versions_of(&self.key(sha256)).await })
+    }
+
+    fn purge_versions<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(async move {
+            let key = self.key(sha256);
+            let versions = self.versions_of(&key).await?;
+            if versions.is_empty() {
+                return Ok(0);
+            }
+            let live = versions.iter().any(|v| v.is_latest && !v.delete_marker);
+            if live && self.shared.cfg.object_lock.is_some() && self.legal_hold_of(&key).await? {
+                return Err(StoreError::Forbidden(format!(
+                    "object {sha256} is under legal hold"
+                )));
+            }
+            let mut removed = 0u64;
+            for v in &versions {
+                match &v.version_id {
+                    Some(id) => self.delete_version(&key, id).await?,
+                    None => self.delete_key(&key).await?,
+                }
+                removed = removed.saturating_add(1);
+            }
+            Ok(removed)
         })
     }
 
@@ -1133,6 +1314,45 @@ async fn error_in_body(op: &'static str, resp: reqwest::Response) -> StoreResult
         });
     }
     Ok(())
+}
+
+/// The `<tag>…</tag>` blocks of `body` whose tag is one of `tags`, in document order.
+fn xml_blocks<'b>(body: &'b str, tags: &[&'static str]) -> Vec<(&'static str, &'b str)> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let next = tags
+            .iter()
+            .filter_map(|t| rest.find(&format!("<{t}>")).map(|i| (i, *t)))
+            .min_by_key(|(i, _)| *i);
+        let Some((i, tag)) = next else {
+            return out;
+        };
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let Some(after) = rest.get(i.saturating_add(open.len())..) else {
+            return out;
+        };
+        let Some(end) = after.find(&close) else {
+            return out;
+        };
+        if let Some(block) = after.get(..end) {
+            out.push((tag, block));
+        }
+        match after.get(end.saturating_add(close.len())..) {
+            Some(r) => rest = r,
+            None => return out,
+        }
+    }
+}
+
+/// The five predefined XML entities.
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// Text of the first `<tag>` element, bounded and without control characters.

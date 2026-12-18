@@ -5,8 +5,6 @@ use crate::sink::MailParam;
 
 /// Longest verb accepted.
 const MAX_VERB: usize = 32;
-/// Longest path (RFC 5321 §4.5.3.1.3).
-const MAX_PATH: usize = 256;
 /// Most ESMTP parameters on one command.
 const MAX_PARAMS: usize = 16;
 
@@ -82,7 +80,10 @@ pub(crate) fn split_verb<'a>(line: &'a [u8], rules: &SyntaxRules) -> VerbParse<'
             }
         }
     }
-    let verb_end = s.iter().position(|&b| b == b' ').unwrap_or(s.len());
+    let verb_end = s
+        .iter()
+        .position(|&b| b == b' ' || (rules.tab_separates && b == b'\t'))
+        .unwrap_or(s.len());
     let (verb_raw, rest) = s.split_at(verb_end);
     let args = rest.get(1..).unwrap_or(&[]);
     let valid = !verb_raw.is_empty()
@@ -115,25 +116,40 @@ pub(crate) struct PathArgs {
     pub non_ascii: bool,
     /// ESMTP parameters (keyword upper case).
     pub params: Vec<MailParam>,
+    /// The parameters as sent, in the same order (for `{param}`).
+    pub raw_params: Vec<String>,
+}
+
+/// Why a MAIL or RCPT argument was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathError {
+    /// The keyword (`FROM:`, `TO:`) or the path is missing.
+    Command,
+    /// The path is there but is not a valid address.
+    Address,
+    /// The parameters after the path cannot be split.
+    Params,
 }
 
 /// Parses `FROM:<path> params` or `TO:<path> params`.
 ///
-/// `keyword` is `FROM:` or `TO:`; `null_ok` allows the null path `<>`.
+/// `keyword` is `FROM:` or `TO:`; `null_ok` allows the null path `<>`; `max_path` bounds the
+/// path length.
 pub(crate) fn parse_path(
     args: &[u8],
     keyword: &[u8],
     rules: &SyntaxRules,
     null_ok: bool,
-) -> Result<PathArgs, ()> {
-    let kw = args.get(..keyword.len()).ok_or(())?;
+    max_path: usize,
+) -> Result<PathArgs, PathError> {
+    let kw = args.get(..keyword.len()).ok_or(PathError::Command)?;
     if !kw.eq_ignore_ascii_case(keyword) {
-        return Err(());
+        return Err(PathError::Command);
     }
     let mut rest = args.get(keyword.len()..).unwrap_or(&[]);
     if rest.first().is_some_and(|b| is_ws(*b)) {
         if !rules.allow_space_after_colon {
-            return Err(());
+            return Err(PathError::Command);
         }
         while let [first, r @ ..] = rest {
             if is_ws(*first) {
@@ -143,28 +159,45 @@ pub(crate) fn parse_path(
             }
         }
     }
+    if trim_ws(rest).is_empty() {
+        return Err(PathError::Command);
+    }
     let (path, after) = if rest.first() == Some(&b'<') {
-        let inner = rest.get(1..).unwrap_or(&[]);
-        let close = find_closing_bracket(inner).ok_or(())?;
+        let mut inner = rest.get(1..).unwrap_or(&[]);
+        let mut depth = 1usize;
+        while rules.nested_brackets && depth < 8 && inner.first() == Some(&b'<') {
+            inner = inner.get(1..).unwrap_or(&[]);
+            depth += 1;
+        }
+        let close = find_closing_bracket(inner).ok_or(PathError::Address)?;
         let (p, a) = inner.split_at(close);
-        (p, a.get(1..).unwrap_or(&[]))
+        let mut a = a.get(1..).unwrap_or(&[]);
+        for _ in 1..depth {
+            a = a.strip_prefix(b">").ok_or(PathError::Address)?;
+        }
+        (p, a)
     } else if rules.allow_missing_brackets {
         let end = rest.iter().position(|&b| b == b' ').unwrap_or(rest.len());
         rest.split_at(end)
     } else {
-        return Err(());
+        return Err(PathError::Address);
     };
-    if path.len() > MAX_PATH {
-        return Err(());
+    if path.len() > max_path {
+        return Err(PathError::Address);
     }
-    let path = std::str::from_utf8(path).map_err(|_| ())?;
+    let path = std::str::from_utf8(path).map_err(|_| PathError::Address)?;
     let address = strip_source_route(path);
-    validate_address(address, null_ok)?;
-    let params = parse_params(after)?;
+    validate_address(address, null_ok, rules.allow_bare_local_part)
+        .map_err(|()| PathError::Address)?;
+    if !after.is_empty() && after.first() != Some(&b' ') {
+        return Err(PathError::Address);
+    }
+    let (params, raw_params) = parse_params(after).map_err(|()| PathError::Params)?;
     Ok(PathArgs {
         address: address.to_owned(),
         non_ascii: !address.is_ascii(),
         params,
+        raw_params,
     })
 }
 
@@ -187,7 +220,7 @@ fn find_closing_bracket(s: &[u8]) -> Option<usize> {
 }
 
 /// Removes an obsolete source route (`@a,@b:user@c` → `user@c`).
-fn strip_source_route(path: &str) -> &str {
+pub(crate) fn strip_source_route(path: &str) -> &str {
     if path.starts_with('@')
         && let Some((_, mailbox)) = path.split_once(':')
     {
@@ -196,7 +229,7 @@ fn strip_source_route(path: &str) -> &str {
     path
 }
 
-fn validate_address(addr: &str, null_ok: bool) -> Result<(), ()> {
+fn validate_address(addr: &str, null_ok: bool, bare_local: bool) -> Result<(), ()> {
     if addr.is_empty() {
         return if null_ok { Ok(()) } else { Err(()) };
     }
@@ -206,7 +239,14 @@ fn validate_address(addr: &str, null_ok: bool) -> Result<(), ()> {
     if addr.eq_ignore_ascii_case("postmaster") {
         return Ok(());
     }
-    let (local, domain) = addr.rsplit_once('@').ok_or(())?;
+    let Some((local, domain)) = addr.rsplit_once('@') else {
+        let quoted = addr.len() >= 2 && addr.starts_with('"') && addr.ends_with('"');
+        return if bare_local && (quoted || !addr.contains([' ', '\t'])) {
+            Ok(())
+        } else {
+            Err(())
+        };
+    };
     if local.is_empty() || domain.is_empty() {
         return Err(());
     }
@@ -220,11 +260,13 @@ fn validate_address(addr: &str, null_ok: bool) -> Result<(), ()> {
     Ok(())
 }
 
-/// Parses ` KEY[=VALUE] KEY[=VALUE]…` after the path.
-pub(crate) fn parse_params(s: &[u8]) -> Result<Vec<MailParam>, ()> {
+/// Parses ` KEY[=VALUE] KEY[=VALUE]…` after the path. Returns the parameters and their
+/// tokens as sent.
+pub(crate) fn parse_params(s: &[u8]) -> Result<(Vec<MailParam>, Vec<String>), ()> {
     let mut out = Vec::new();
+    let mut raw = Vec::new();
     if s.is_empty() {
-        return Ok(out);
+        return Ok((out, raw));
     }
     if s.first() != Some(&b' ') {
         return Err(());
@@ -248,7 +290,7 @@ pub(crate) fn parse_params(s: &[u8]) -> Result<Vec<MailParam>, ()> {
         }
         let value = match v {
             Some(v) => {
-                if v.is_empty() || v.iter().any(|b| *b < 0x21 || *b == b'=' || *b == 0x7f) {
+                if v.iter().any(|b| *b < 0x21 || *b == b'=' || *b == 0x7f) {
                     return Err(());
                 }
                 Some(String::from_utf8(v.to_vec()).map_err(|_| ())?)
@@ -259,8 +301,36 @@ pub(crate) fn parse_params(s: &[u8]) -> Result<Vec<MailParam>, ()> {
             keyword: String::from_utf8_lossy(k).to_ascii_uppercase(),
             value,
         });
+        raw.push(String::from_utf8_lossy(tok).into_owned());
     }
-    Ok(out)
+    Ok((out, raw))
+}
+
+/// Decodes RFC 3461 xtext (`+HH` escapes). `None` when it is not valid xtext.
+pub(crate) fn xtext_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while let Some(&c) = b.get(i) {
+        if c == b'+' {
+            let hex = b.get(i + 1..i + 3)?;
+            let hs = std::str::from_utf8(hex).ok()?;
+            if !hs
+                .bytes()
+                .all(|x| x.is_ascii_digit() || (b'A'..=b'F').contains(&x))
+            {
+                return None;
+            }
+            out.push(u8::from_str_radix(hs, 16).ok()?);
+            i += 3;
+        } else if (0x21..=0x7e).contains(&c) && c != b'=' {
+            out.push(c);
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Parses `BDAT <size> [LAST]`.
@@ -300,6 +370,11 @@ mod tests {
             require_helo: true,
             params_require_ehlo: true,
             require_smtputf8_for_non_ascii: true,
+            truncate_at_nul: false,
+            strip_trailing_cr: false,
+            tab_separates: false,
+            allow_bare_local_part: false,
+            nested_brackets: false,
         }
     }
 
@@ -333,30 +408,39 @@ mod tests {
     #[test]
     fn parses_paths() {
         let r = rules();
-        let p = parse_path(b"FROM:<a@b.test> SIZE=10 BODY=8BITMIME", b"FROM:", &r, true).unwrap();
+        let p = parse_path(
+            b"FROM:<a@b.test> SIZE=10 BODY=8BITMIME",
+            b"FROM:",
+            &r,
+            true,
+            256,
+        )
+        .unwrap();
         assert_eq!(p.address, "a@b.test");
         assert_eq!(p.params.len(), 2);
         assert_eq!(p.params[0].value.as_deref(), Some("10"));
         assert_eq!(
-            parse_path(b"from: <>", b"FROM:", &r, true).unwrap().address,
+            parse_path(b"from: <>", b"FROM:", &r, true, 256)
+                .unwrap()
+                .address,
             ""
         );
-        assert!(parse_path(b"TO:<>", b"TO:", &r, false).is_err());
-        assert!(parse_path(b"FROM:a@b", b"FROM:", &r, true).is_err());
+        assert!(parse_path(b"TO:<>", b"TO:", &r, false, 256).is_err());
+        assert!(parse_path(b"FROM:a@b", b"FROM:", &r, true, 256).is_err());
         assert_eq!(
-            parse_path(b"TO:<@x,@y:u@d>", b"TO:", &r, false)
+            parse_path(b"TO:<@x,@y:u@d>", b"TO:", &r, false, 256)
                 .unwrap()
                 .address,
             "u@d"
         );
         assert_eq!(
-            parse_path(b"TO:<\"a>b\"@d>", b"TO:", &r, false)
+            parse_path(b"TO:<\"a>b\"@d>", b"TO:", &r, false, 256)
                 .unwrap()
                 .address,
             "\"a>b\"@d"
         );
-        assert!(parse_path(b"TO:<postmaster>", b"TO:", &r, false).is_ok());
-        assert!(parse_path(b"FROM:<a@b>X", b"FROM:", &r, true).is_err());
+        assert!(parse_path(b"TO:<postmaster>", b"TO:", &r, false, 256).is_ok());
+        assert!(parse_path(b"FROM:<a@b>X", b"FROM:", &r, true, 256).is_err());
     }
 
     #[test]
@@ -373,8 +457,11 @@ mod tests {
         fn parsers_never_panic(input in proptest::collection::vec(any::<u8>(), 0..300)) {
             let r = rules();
             let _ = split_verb(&input, &r);
-            let _ = parse_path(&input, b"FROM:", &r, true);
-            let _ = parse_path(&input, b"TO:", &r, false);
+            let _ = parse_path(&input, b"FROM:", &r, true, 256);
+            let _ = parse_path(&input, b"TO:", &r, false, 256);
+            if let Ok(t) = std::str::from_utf8(&input) {
+                let _ = xtext_decode(t);
+            }
             let _ = parse_bdat(&input);
             let _ = parse_params(&input);
         }

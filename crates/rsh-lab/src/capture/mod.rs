@@ -139,6 +139,65 @@ pub fn store_run(w: &mut CaptureWriter, mut raw: RawRun) -> Result<(), LabError>
 }
 
 /// Runs `set` against `target` and writes `<out_root>/<capture_id>/`. Returns that directory.
+/// Restarts the reference with the target's restart command (argv, no shell; lab
+/// configuration, never network input), then waits until `service` accepts a TCP connection.
+pub async fn restart_reference(
+    r: &crate::target::RestartSpec,
+    target: &TargetDef,
+    service: &str,
+) -> Result<(), LabError> {
+    let (prog, args) = r
+        .argv
+        .split_first()
+        .ok_or_else(|| LabError::Invalid("restart: empty argv".into()))?;
+    let status = tokio::time::timeout(
+        Duration::from_millis(r.timeout_ms),
+        tokio::process::Command::new(prog)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .map_err(|_| {
+        LabError::Invalid(format!(
+            "restart: {prog} did not finish in {} ms",
+            r.timeout_ms
+        ))
+    })?
+    .map_err(|e| LabError::Invalid(format!("restart: {prog}: {e}")))?;
+    if !status.success() {
+        return Err(LabError::Invalid(format!(
+            "restart: {prog} exited with {status}"
+        )));
+    }
+    let svc = target
+        .service(service)
+        .ok_or_else(|| LabError::Invalid(format!("restart: no service {service:?}")))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(r.ready_ms);
+    loop {
+        let attempt = tokio::time::timeout(
+            Duration::from_millis(1000),
+            tokio::net::TcpStream::connect((svc.host.as_str(), svc.port)),
+        )
+        .await;
+        if matches!(attempt, Ok(Ok(_))) {
+            // The accepting socket can precede the server's readiness: settle briefly.
+            tokio::time::sleep(Duration::from_millis(r.settle_ms)).await;
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(LabError::Invalid(format!(
+                "restart: service {service} not accepting after {} ms",
+                r.ready_ms
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 pub async fn capture(
     set: &ProbeSet,
     target: &TargetDef,
@@ -185,12 +244,18 @@ pub async fn capture(
         runs: 0,
     };
     let mut runnable = Vec::new();
+    let restart = target.restart();
     let mut w = CaptureWriter::create(out_root, manifest)?;
     for p in selected {
         if target.service(&p.service).is_none() {
             w.skip(
                 &p.id,
                 &format!("service {:?} not in target definition", p.service),
+            );
+        } else if p.fresh_server && restart.is_none() {
+            w.skip(
+                &p.id,
+                "needs a fresh server (fresh_server: true) and the target defines no product.deployment.restart",
             );
         } else {
             runnable.push(p);
@@ -204,6 +269,11 @@ pub async fn capture(
                 seq,
                 rep,
             };
+            if p.fresh_server
+                && let Some(r) = &restart
+            {
+                restart_reference(r, target, &p.service).await?;
+            }
             let raw = run_probe(p, &set.set, target, &opts.rig, env.clone(), &ids).await;
             tracing::debug!(probe = %p.id, rep, outcome = ?raw.run.outcome.kind, "probe run");
             store_run(&mut w, raw)?;

@@ -11,7 +11,7 @@ packet crates.
 
 | Module | Role |
 |---|---|
-| `wire` | Lossless IPv4 / TCP / UDP / ICMP parsing (raw headers and options kept verbatim) and exact building. IPv6: header parse only. |
+| `wire` | Lossless IPv4 / IPv6 / TCP / UDP / ICMP / ICMPv6 parsing (raw headers and options kept verbatim) and exact building. IPv6 extension-header walk (bounded), fragment header, neighbour solicitation and advertisement. |
 | `persona` | The persona model (below) and `NetPersona::validate`. |
 | `surface` | Per-address port tables: open / closed / filtered, TCP and UDP. Filtered ports are silent or answer an ICMP unreachable code. |
 | `stack` | Sans-IO core. `handle_packet(now, bytes)` and `poll(now)` return `Actions`. |
@@ -31,12 +31,24 @@ stack.accept(port) -> Option<Accepted>;             // Accepted { conn, local, r
 stack.connect(now, local, remote) -> Result<ConnId, ConnError>;
 stack.recv(id, &mut buf) / send(id, &data) / shutdown(id) / close(id) / abort(id);
 stack.send_udp(local, remote, &payload); stack.take() -> Actions; stack.status(id) -> Option<ConnStatus>;
+Stack::new_extended(config, ExtendedLimits::default(), env)?; // fragment, cookie, IPv6, SACK bounds
+// Live changes: connections in progress are kept.
+stack.set_surface(addr, surface) -> Result<(), StackError>;          // StackError::UnknownHost
+stack.set_persona(addr, Arc<NetPersona>) -> Result<(), StackError>;  // new connections and replies
+stack.add_host(HostConfig) -> Result<(), StackError>; stack.remove_host(addr) -> bool;
+stack.surface(addr) -> Option<&Surface>; stack.conn_persona(id) -> Option<&Arc<NetPersona>>;
+stack.set_nodelay(id, bool); stack.send_urgent(id, &data) -> Result<usize, _>; stack.recv_urgent(id) -> Result<Option<u8>, _>;
 
 // Async bridge.
 let (net, task) = NetStack::spawn(stack, device /* impl PacketIo */, env, observer, BridgeConfig::default());
 let mut l: TcpListener = net.listen(80).await?;        // NetError::PortNotOpen / PortInUse
 let s: TcpStream = l.accept().await?;                  // AsyncRead + AsyncWrite = rsh_base::Io
 s.conn_info("decoy-id", "session-id") -> rsh_base::ConnInfo; s.client_syn() -> Option<&Arc<ClientSyn>>;
+let h: AbortHandle = s.abort_handle(); // Clone; h.abort() sends a RST through the stack now,
+h.reset_on_drop();                     // or RST instead of FIN when the stream is dropped
+s.set_nodelay(true); s.take_urgent() -> Option<u8>;
+net.set_surface(addr, surface).await?; net.set_persona(addr, persona).await?;
+net.add_host(host).await?; net.remove_host(addr).await? -> bool; // NetError::Stack(StackError)
 net.connect(local, remote).await?; net.bind_udp(53).await? /* recv(), send_to() */; net.shutdown().await;
 MemPacketIo::pair(cap) / MemPacketIo::new(cap) -> (MemPacketIo, MemPeer);
 TunPacketIo::open(name, mtu, queue) // cfg(target_os = "linux")
@@ -53,7 +65,7 @@ osprobe::fingerprint(&[ProbeResult]) -> OsFingerprint; // lines SEQ OPS WIN ECN 
 - `TcpProbe`: segments to ports without a connection.
 - `Udp` and `Icmp`.
 - `Established` and `Closed` (reason and byte counts).
-- `Anomaly`: bad checksums, fragments, IP options, reserved bits (for example Nmap's ECN probe), IPv6, unknown protocol, malformed options.
+- `Anomaly`: bad checksums, fragments (and overlaps, conflicting overlaps, timeouts, invalid fragments), IP options, reserved bits (for example Nmap's ECN probe), IPv6 when unserved, IPv6 extension headers and routing headers, unknown protocol, malformed options, conflicting TCP retransmissions, urgent data, data in a SYN, bad neighbour solicitations.
 - `Limit`: which limit was hit.
 - `EventsDropped`.
 
@@ -96,6 +108,19 @@ YAML or JSON with `deny_unknown_fields`. In YAML, enums are single-key maps, rea
   - `timestamp_reply`, `address_mask_reply`, `protocol_unreachable`.
 - `udp.closed_port`: `port_unreachable | silent`.
 
+Added fields (all optional; omitted they keep the earlier behaviour):
+
+- `ip.fragments`: `{timeout_ms, overlap, time_exceeded, min_fragment_payload}`. Absent: fragments are dropped with an anomaly. `overlap` is `first | last | discard | {rules: {new_starts_before, same_start_new_longer, same_start_new_not_longer, new_starts_after}}`, each `old | new` (the Novak/Paxson overlap cases). `time_exceeded` answers a timed-out datagram whose first fragment arrived with ICMP time exceeded (code 1).
+- `tcp.syn_data`: `discard` (default) `| queue` (held, delivered when the handshake completes) `| accept` (acknowledged in the SYN-ACK).
+- `tcp.syn_cookies`: `{when: overflow | always, mss_table, counter_bits, mss_bits, period_ms, valid_periods, syn_ack_options, options_in_timestamp}`. Cookie layout: counter in the top `counter_bits`, MSS index below it, keyed hash below that. `syn_ack_options` replaces the SYN-ACK layout of cookie replies; `options_in_timestamp` keeps window scale, SACK and ECN in the low 6 TSval bits, else a cookie connection negotiates none of them.
+- `tcp.connection.reassembly`: the same overlap policies, applied to out-of-order TCP data.
+- `tcp.connection.sack_recovery`: retransmit holes from received SACK blocks (RFC 6675 style). SACK blocks are sent whenever SACK was negotiated and the layout has the new `sack_blocks` slot in `segment_options`.
+- `tcp.connection.nagle`: RFC 896 coalescing of small segments (the bridge's `set_nodelay` turns it off).
+- `tcp.connection.urgent`: `{pointer: after_last | at_last, out_of_band}` (RFC 6093 conventions; `out_of_band` holds the urgent byte apart, read with `recv_urgent`).
+- `ipv6`: `{hop_limit, traffic_class, flow_label: zero | echo | per_flow | random, per_class, mss, echo, errors: {max_reply_len, unused, rate_limit}, unknown_next_header, neighbor: {router, override_flag, link_address, answer_dad}, fragments}`. Needed to serve an IPv6 address.
+
+`ExtendedLimits` (serde, with defaults) bounds fragment queues, fragments per datagram and fragment bytes, the client-SYN cache of cookie handshakes, IPv6 extension headers walked, and SACK ranges remembered.
+
 `StackLimits` (serde, with defaults) bounds:
 
 - Connections: global and per source.
@@ -126,8 +151,7 @@ Not expressible today:
 - PSH or other extra flags on the SYN-ACK.
 - Per-class TCP options on resets beyond fixed slots.
 - IP options in replies.
-- IPv6 behaviour (Nmap `-6` probes, flow label, hop limit).
-- Fragment handling or reassembly quirks.
+- IPv6 OS-detection lines (`osprobe` sends IPv4 probes only).
 - Timing signatures beyond the retransmission schedules and rate limits.
 - `SP` variance shaping beyond the ISN modes provided.
 
@@ -159,9 +183,10 @@ The machinery is in place and proven on illustrative values. The open questions 
 
 ## Known gaps
 
-- IPv4 fragments are dropped with an anomaly (no reassembly). IPv6 is reported, not served.
-- No SACK blocks are sent or used. There is no Nagle or urgent-data semantics. Data carried in a SYN is discarded.
-- No SYN cookies: limits drop excess SYNs.
-- Reassembly policy is first-wins only.
+- The new mechanisms (fragment and TCP overlap policies, SACK, SYN cookies, Nagle, urgent data, SYN data, IPv6) compile and are wired, but have no tests of their own yet, and no persona has values for them captured from a real system.
+- IPv6: no router or redirect handling, no path-MTU (packet too big) on output, no IPv6 option processing (hop-by-hop options are walked, not interpreted). ICMPv6 errors quote as much as fits `errors.max_reply_len`. ICMPv6 destination-unreachable codes are mapped from the surface's ICMPv4 filter code.
+- SYN cookies: no SYN-ACK retransmission (inherent), and the client SYN of a cookie handshake is kept only in a bounded cache (`max_cookie_syns`).
+- `set_persona` applies to new connections and stateless replies; connections in progress keep their persona. Listeners are not opened or closed by `set_surface`: the application listens on newly opened ports.
+- The bridge exposes urgent receive (`take_urgent`) but not urgent send; `Stack::send_urgent` exists.
 - The observer is called synchronously in the driver task, so it must be quick.
 - A write before the handshake completes returns `ConnError::NotConnected` (non-blocking-socket semantics). The bridge's `connect` waits for the handshake.

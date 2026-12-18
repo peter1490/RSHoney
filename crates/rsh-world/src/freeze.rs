@@ -243,6 +243,8 @@ pub fn diff(a: &World, b: &World) -> Result<Diff, WorldError> {
     for f in [
         "address_plan.public_ranges",
         "address_plan.private_supernet",
+        "address_plan.prefix6",
+        "address_plan.public_prefix6",
     ] {
         if at(&va, f) != at(&vb, f) {
             changes.push(EntityChange {

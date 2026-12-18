@@ -42,8 +42,8 @@ impl Default for AttributorConfig {
             limits: Limits::default(),
             combine: CombineConfig::default(),
             ids: IdsMapping::default(),
-            tool_min_confidence: 0.5,
-            stage_min_confidence: 0.4,
+            tool_min_confidence: crate::defaults::TOOL_MIN_CONFIDENCE,
+            stage_min_confidence: crate::defaults::STAGE_MIN_CONFIDENCE,
         }
     }
 }
@@ -287,7 +287,10 @@ impl Attributor {
                 .as_deref()
                 .is_some_and(|p| annotated_packs.contains(&p));
             let (source, conf) = if certain {
-                (SourceKind::PackSignature, 1.0)
+                (
+                    SourceKind::PackSignature,
+                    self.cfg.combine.certain_confidence.clamp(0.0, 1.0),
+                )
             } else {
                 (SourceKind::Signature, s.yields.confidence)
             };

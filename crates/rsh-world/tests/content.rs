@@ -272,7 +272,8 @@ fn cms_shells_and_logs_sit_on_the_right_hosts() {
             .iter()
             .find(|h| h.id == s.host)
             .unwrap_or_else(|| panic!("host"));
-        assert!(h.decoy);
+        // Decoys, plus a few lived-in background servers.
+        assert!(h.decoy || (h.role != HostRole::Workstation && !h.role.is_network_device()));
         for p in &s.processes {
             assert!(p.started >= h.last_boot);
         }

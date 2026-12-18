@@ -49,6 +49,20 @@ pub struct PgServiceDescriptor {
     pub actor_state: Option<ActorStateSpec>,
     /// Event bridge bounds.
     pub bridge: BridgeLimits,
+    /// NTLM persona (`ntlm-persona/<name>`) that runs the NTLM and SPNEGO tokens of the
+    /// persona's `gss` and `sspi` authentication rules. Optional: absent, the first token is
+    /// captured and the credential policy decides on it alone.
+    #[serde(default)]
+    pub ntlm_persona: Option<String>,
+    /// Most sessions of the surface whose backend key is registered at once, so that a
+    /// `CancelRequest` on another connection reaches the session it names (acted upon only
+    /// when the persona defines `query_canceled`). Not visible to the client.
+    #[serde(default = "default_cancel_keys")]
+    pub cancel_keys: usize,
+}
+
+fn default_cancel_keys() -> usize {
+    4096
 }
 
 /// How the first packet's `GSSENCRequest` is answered.

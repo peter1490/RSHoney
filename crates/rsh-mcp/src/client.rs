@@ -1,5 +1,6 @@
-//! The API client. It can issue exactly four requests, all `GET`, all under
-//! `api/v1/assist/`: there is no generic request method. Redirects are not followed, bodies
+//! The API client. It can issue exactly the requests of [`AssistRequest`], all `GET`: the four
+//! `assist` operations under `api/v1/assist/` and five other read operations, each checked
+//! against its exact path. There is no generic request method. Redirects are not followed, bodies
 //! are capped, timeouts are bounded, and problem documents become [`ToolError`]s that carry
 //! the API's code and nothing from this host.
 
@@ -16,9 +17,12 @@ use crate::config::Settings;
 use crate::error::{LocalCode, ToolError};
 use crate::limiter::{Gate, Refusal};
 use crate::sanitize::TextPolicy;
-use crate::secret::ApiKey;
+use crate::secret::{ApiKey, ProxyCredentials};
 use crate::time_range::Window;
-use crate::wire::{ActorReport, AddressReport, ExploitReport, Problem, SessionPage};
+use crate::wire::{
+    ActorReport, AddressReport, ExploitReport, Problem, SessionPage, WireClusterOp, WireCustody,
+    WireHunt, WireLab, WireShareDestinations,
+};
 
 /// Parameters of `assistSearchSessions` (all validated by the tool layer).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -35,7 +39,29 @@ pub struct SearchParams {
     pub window: Option<Window>,
 }
 
-/// One of the four `assist` operations.
+/// The subject of a hunt query (exactly one, as `buildHuntQuery` requires).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HuntSubject {
+    /// A session (`SessionId`).
+    Session(String),
+    /// An artifact (`Sha256Digest`).
+    Artifact(String),
+    /// A directory-match row identifier.
+    DirectoryMatch(String),
+}
+
+/// Parameters of `buildHuntQuery` (validated by the tool layer, checked again here).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HuntParams {
+    /// What to hunt for.
+    pub subject: HuntSubject,
+    /// Window start (canonical timestamp), or the API's default.
+    pub from: Option<String>,
+    /// Window end (canonical timestamp), or now.
+    pub to: Option<String>,
+}
+
+/// One of the read operations this server calls.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssistRequest {
     /// `GET /api/v1/assist/sessions`.
@@ -46,6 +72,20 @@ pub enum AssistRequest {
     ExploitActivity(String, Window),
     /// `GET /api/v1/assist/actors/{id}` (`id` checked by [`crate::ids::is_actor_id`]).
     GetActor(String, Window),
+    /// `GET /api/v1/assist/exploits/{vuln}?product=…` (`product` checked by
+    /// [`crate::ids::is_product`]).
+    ExploitActivityForProduct(String, Window, String),
+    /// `GET /api/v1/sessions/{id}/custody`.
+    SessionCustody(String),
+    /// `GET /api/v1/sessions/{id}/lab`.
+    SessionLabEvidence(String),
+    /// `GET /api/v1/hunt-queries`.
+    HuntQuery(HuntParams),
+    /// `GET /api/v1/share-destinations`.
+    ShareDestinations,
+    /// `GET /api/v1/cluster-operations/{id}` (`id` checked by
+    /// [`crate::ids::is_actor_operation_id`]).
+    ClusterOperation(String),
 }
 
 impl AssistRequest {
@@ -54,9 +94,39 @@ impl AssistRequest {
         match self {
             AssistRequest::SearchSessions(_) => "assistSearchSessions",
             AssistRequest::LookupAddress(..) => "assistLookupAddress",
-            AssistRequest::ExploitActivity(..) => "assistExploitActivity",
+            AssistRequest::ExploitActivity(..) | AssistRequest::ExploitActivityForProduct(..) => {
+                "assistExploitActivity"
+            }
             AssistRequest::GetActor(..) => "assistGetActor",
+            AssistRequest::SessionCustody(_) => "getSessionCustody",
+            AssistRequest::SessionLabEvidence(_) => "getSessionLabEvidence",
+            AssistRequest::HuntQuery(_) => "buildHuntQuery",
+            AssistRequest::ShareDestinations => "listShareDestinations",
+            AssistRequest::ClusterOperation(_) => "getClusterOperation",
         }
+    }
+
+    /// The exact path (relative to the base) of the operations outside `assist`, once their
+    /// identifiers are checked; `None` for the `assist` operations (checked by prefix).
+    fn exact_path(&self) -> Result<Option<String>, ToolError> {
+        let invalid = || ToolError::local(LocalCode::InvalidArgument);
+        Ok(Some(match self {
+            AssistRequest::SessionCustody(id) if crate::ids::is_session_id(id) => {
+                format!("api/v1/sessions/{id}/custody")
+            }
+            AssistRequest::SessionLabEvidence(id) if crate::ids::is_session_id(id) => {
+                format!("api/v1/sessions/{id}/lab")
+            }
+            AssistRequest::HuntQuery(_) => "api/v1/hunt-queries".to_owned(),
+            AssistRequest::ShareDestinations => "api/v1/share-destinations".to_owned(),
+            AssistRequest::ClusterOperation(id) if crate::ids::is_actor_operation_id(id) => {
+                format!("api/v1/cluster-operations/{id}")
+            }
+            AssistRequest::SessionCustody(_)
+            | AssistRequest::SessionLabEvidence(_)
+            | AssistRequest::ClusterOperation(_) => return Err(invalid()),
+            _ => return Ok(None),
+        }))
     }
 
     /// The request URL under `base`.
@@ -70,12 +140,13 @@ impl AssistRequest {
                 q.push(("to", t.clone()));
             }
         };
+        let exact = self.exact_path()?;
         {
             let mut segs = url.path_segments_mut().map_err(|()| invalid())?;
-            segs.pop_if_empty().extend(["api", "v1", "assist"]);
+            segs.pop_if_empty().extend(["api", "v1"]);
             match self {
                 AssistRequest::SearchSessions(p) => {
-                    segs.push("sessions");
+                    segs.extend(["assist", "sessions"]);
                     if let Some(q) = &p.q {
                         query.push(("q", q.clone()));
                     }
@@ -91,41 +162,86 @@ impl AssistRequest {
                     }
                 }
                 AssistRequest::LookupAddress(ip, w) => {
-                    segs.extend(["addresses", &ip.to_string()]);
+                    segs.extend(["assist", "addresses", &ip.to_string()]);
                     window(&mut query, w);
                 }
                 AssistRequest::ExploitActivity(v, w) => {
                     if !crate::ids::is_vuln_id(v) {
                         return Err(invalid());
                     }
-                    segs.extend(["exploits", v.as_str()]);
+                    segs.extend(["assist", "exploits", v.as_str()]);
                     window(&mut query, w);
+                }
+                AssistRequest::ExploitActivityForProduct(v, w, product) => {
+                    if !crate::ids::is_vuln_id(v) || !crate::ids::is_product(product) {
+                        return Err(invalid());
+                    }
+                    segs.extend(["assist", "exploits", v.as_str()]);
+                    window(&mut query, w);
+                    query.push(("product", product.clone()));
                 }
                 AssistRequest::GetActor(a, w) => {
                     if !crate::ids::is_actor_id(a) {
                         return Err(invalid());
                     }
-                    segs.extend(["actors", a.as_str()]);
+                    segs.extend(["assist", "actors", a.as_str()]);
                     window(&mut query, w);
+                }
+                AssistRequest::SessionCustody(id) => {
+                    segs.extend(["sessions", id.as_str(), "custody"]);
+                }
+                AssistRequest::SessionLabEvidence(id) => {
+                    segs.extend(["sessions", id.as_str(), "lab"]);
+                }
+                AssistRequest::HuntQuery(h) => {
+                    segs.push("hunt-queries");
+                    let (name, id, ok) = match &h.subject {
+                        HuntSubject::Session(id) => ("session", id, crate::ids::is_session_id(id)),
+                        HuntSubject::Artifact(id) => ("artifact", id, crate::ids::is_sha256(id)),
+                        HuntSubject::DirectoryMatch(id) => {
+                            ("directory_match", id, crate::ids::is_directory_match_id(id))
+                        }
+                    };
+                    if !ok {
+                        return Err(invalid());
+                    }
+                    query.push((name, id.clone()));
+                    for (k, t) in [("from", &h.from), ("to", &h.to)] {
+                        if let Some(t) = t {
+                            if crate::ids::canonical_timestamp(t).is_none() {
+                                return Err(invalid());
+                            }
+                            query.push((k, t.clone()));
+                        }
+                    }
+                }
+                AssistRequest::ShareDestinations => {
+                    segs.push("share-destinations");
+                }
+                AssistRequest::ClusterOperation(id) => {
+                    segs.extend(["cluster-operations", id.as_str()]);
                 }
             }
         }
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
-        // Defence in depth: whatever the inputs, the request stays under the assist prefix.
-        let prefix = format!("{}api/v1/assist/", base.path());
-        if !url.path().starts_with(&prefix)
-            || url.path().contains("/../")
-            || url.origin() != base.origin()
-        {
+        // Defence in depth: whatever the inputs, the request stays under the assist prefix, or
+        // on the exact path of its operation.
+        let in_place = match &exact {
+            Some(rel) => url.path() == format!("{}{rel}", base.path()),
+            None => url
+                .path()
+                .starts_with(&format!("{}api/v1/assist/", base.path())),
+        };
+        if !in_place || url.path().contains("/../") || url.origin() != base.origin() {
             return Err(invalid());
         }
         Ok(url)
     }
 }
 
-/// HTTP client for the `assist` operations.
+/// HTTP client for the read operations of [`AssistRequest`].
 pub struct ApiClient {
     http: reqwest::Client,
     base: Url,
@@ -151,8 +267,28 @@ pub struct BuildError(String);
 
 impl ApiClient {
     /// Builds the client: rustls with the ring provider and the platform verifier, no
-    /// redirects, no proxy, bounded timeouts.
+    /// redirects, bounded timeouts, and the configured proxy (none otherwise; environment
+    /// proxy variables are ignored). Proxy credentials, when configured, are read from the
+    /// process environment or their file.
     pub fn new(settings: &Settings, key: ApiKey, env: Arc<dyn Env>) -> Result<Self, BuildError> {
+        let creds = match (&settings.proxy, &settings.config.api.proxy_credentials) {
+            (Some(_), Some(source)) => Some(
+                ProxyCredentials::load(source, &crate::config::ProcessEnv)
+                    .map_err(|e| BuildError(format!("proxy credentials: {e}")))?,
+            ),
+            _ => None,
+        };
+        Self::with_proxy_credentials(settings, key, creds, env)
+    }
+
+    /// As [`ApiClient::new`], with the proxy credentials given (`None`: an unauthenticated
+    /// proxy, or no proxy).
+    pub fn with_proxy_credentials(
+        settings: &Settings,
+        key: ApiKey,
+        proxy_credentials: Option<ProxyCredentials>,
+        env: Arc<dyn Env>,
+    ) -> Result<Self, BuildError> {
         use rustls_platform_verifier::BuilderVerifierExt;
         let api = &settings.config.api;
         // The ring provider without the post-quantum hybrid group is the project convention
@@ -165,15 +301,29 @@ impl ApiClient {
             .with_platform_verifier()
             .map_err(|e| BuildError(e.to_string()))?
             .with_no_client_auth();
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
             .timeout(Duration::from_secs(api.timeout_secs))
             .connect_timeout(Duration::from_secs(api.connect_timeout_secs))
             .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .pool_max_idle_per_host(api.max_concurrent_requests)
-            .build()
-            .map_err(|e| BuildError(e.to_string()))?;
+            .pool_max_idle_per_host(api.max_concurrent_requests);
+        builder = match &settings.proxy {
+            Some(url) => {
+                let mut proxy = reqwest::Proxy::all(url.as_str())
+                    .map_err(|e| BuildError(format!("proxy: {}", e.without_url())))?;
+                if !api.no_proxy.is_empty() {
+                    proxy = proxy.no_proxy(reqwest::NoProxy::from_string(&api.no_proxy.join(",")));
+                }
+                if let Some(c) = &proxy_credentials {
+                    let (user, password) = c.parts();
+                    proxy = proxy.basic_auth(user, password);
+                }
+                // An explicit proxy also turns off the environment's proxy variables.
+                builder.proxy(proxy)
+            }
+            None => builder.no_proxy(),
+        };
+        let http = builder.build().map_err(|e| BuildError(e.to_string()))?;
         if key.header_value().is_none() {
             return Err(BuildError("the API key cannot be sent as a header".into()));
         }
@@ -219,6 +369,42 @@ impl ApiClient {
     /// `assistGetActor`.
     pub async fn get_actor(&self, actor: String, w: Window) -> Result<ActorReport, ToolError> {
         self.get(&AssistRequest::GetActor(actor, w)).await
+    }
+
+    /// `assistExploitActivity` restricted to one product.
+    pub async fn exploit_activity_for_product(
+        &self,
+        vuln: String,
+        w: Window,
+        product: String,
+    ) -> Result<ExploitReport, ToolError> {
+        self.get(&AssistRequest::ExploitActivityForProduct(vuln, w, product))
+            .await
+    }
+
+    /// `getSessionCustody`.
+    pub async fn session_custody(&self, session: String) -> Result<WireCustody, ToolError> {
+        self.get(&AssistRequest::SessionCustody(session)).await
+    }
+
+    /// `getSessionLabEvidence` (an audited read).
+    pub async fn session_lab_evidence(&self, session: String) -> Result<WireLab, ToolError> {
+        self.get(&AssistRequest::SessionLabEvidence(session)).await
+    }
+
+    /// `buildHuntQuery`.
+    pub async fn hunt_query(&self, p: HuntParams) -> Result<WireHunt, ToolError> {
+        self.get(&AssistRequest::HuntQuery(p)).await
+    }
+
+    /// `listShareDestinations`.
+    pub async fn share_destinations(&self) -> Result<WireShareDestinations, ToolError> {
+        self.get(&AssistRequest::ShareDestinations).await
+    }
+
+    /// `getClusterOperation`.
+    pub async fn cluster_operation(&self, id: String) -> Result<WireClusterOp, ToolError> {
+        self.get(&AssistRequest::ClusterOperation(id)).await
     }
 
     async fn get<T: DeserializeOwned>(&self, req: &AssistRequest) -> Result<T, ToolError> {

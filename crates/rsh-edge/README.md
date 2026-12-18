@@ -27,6 +27,7 @@ attacker ◄── reply, byte-identical ◄── sensor (AF_PACKET injection) 
 | `src/frame.rs` | Inner framing. Data packets travel bare (0 bytes added). Control messages are IPv6 packets from the RFC 6666 discard prefix, next header 253. Packets whose length field disagrees with their length travel in a 42-byte lossless envelope. |
 | `src/tunnel.rs` | Sans-IO WireGuard session over `boringtun::noise::Tunn`: state machine, liveness, back-off, roaming detection. |
 | `src/path.rs` | Path-capacity probe and verdict (see *Full-size packets*). |
+| `src/bpf.rs` | The classic BPF capture filter compiled from the decoy set (portable data; attached on Linux). |
 | `src/limit.rs` | Integer token buckets: per-source and global capture caps, reply cap. |
 | `src/sensor.rs` | `SensorCore`: the sans-IO sensor (capture → checks → tunnel; tunnel → checks → injection). |
 | `src/hub.rs` | `Hub` (sans-IO) and `hub::spawn` (tokio runner on a caller-provided `UdpSocket`). |
@@ -87,9 +88,11 @@ selection_seed: 0
 tunnel:   { persistent_keepalive_secs: 10, dead_after_secs: 35, retry_min_ms: 1000, retry_max_ms: 30000,
             bind: null, pending_queue_packets: 64, pending_max_age_ms: 1000, send_buffer_bytes: 0, recv_buffer_bytes: 0 }
 path:     { required_inner_mtu: 1500, allow_outer_fragmentation: true, on_insufficient: refuse,   # or degrade
-            probe_timeout_ms: 1000, probe_attempts: 3, search_floor: 576, assume: null }
+            probe_timeout_ms: 1000, probe_attempts: 3, search_floor: 576, assume: null,
+            reprobe_interval_s: 0 }                              # 0 = never; else 60..=604800
 capture:  { interface: eth0, link_min_payload: 46, kernel_drop: true, require_forwarding_disabled: true,
-            recv_buffer_bytes: 4194304, max_packet: 0 }          # 0 = required_inner_mtu
+            recv_buffer_bytes: 4194304, max_packet: 0,           # 0 = required_inner_mtu
+            socket_filter: false }                               # classic BPF filter on the capture socket
 claim:    { addresses: ["198.51.100.20"], probe_count: 3, probe_interval_ms: 1000, probe_wait_ms: 2000, announce: true }
 capture_caps: { per_source_pps: 2000, per_source_burst: 4000, ipv4_source_prefix: 32, ipv6_source_prefix: 64,
                 source_table_size: 65536, source_idle_secs: 120, global_pps: 50000, global_burst: 100000,
@@ -135,6 +138,14 @@ core; if the core refuses, the rules are reverted. If no node is up within
   The next hop is learned from the source MAC of the frames that carried the attacker's
   packets (a bounded table, 65,536 entries, falling back to the last router seen). Injected
   frames are invisible to local taps (`tcpdump` on the sensor does not show them).
+* **Capture filter** (`capture.socket_filter: true`). A classic BPF program built from the
+  decoy set (`bpf::capture_filter`) is attached to the capture socket with
+  `SO_ATTACH_FILTER` before the bind and replaced atomically when the decoy set changes
+  (apply or rollback). It passes ARP, IPv6 neighbour discovery and packets whose destination
+  is a decoy, and drops frames the host sent or that were for other hosts, so non-decoy
+  traffic is no longer copied to user space (`not_decoy` and `skipped_outgoing` then stay
+  near zero). If the program cannot be built (over 4,096 instructions) or attached, the
+  socket stays unfiltered and the user-space checks apply as before.
 * **Receive offload.** GRO/LRO coalesce segments before the taps. A coalesced frame exceeds
   the configured size, is dropped as `oversize` and raises `offload_suspected`. Disable
   offload on the capture interface (`ethtool -K <if> gro off lro off`).
@@ -165,6 +176,9 @@ no extra framing.
 3. Each verdict is reported as a `path_report` event with a plain-language message, for
    example: "path carries at most 1440 inner bytes unfragmented; 1500-byte inner packets
    travel as fragmented 1560-byte outer datagrams".
+4. With `path.reprobe_interval_s` set, the probe runs again that long after each verdict
+   while the tunnel is up. The previous verdict (eligibility and steady DF mode) stays in
+   force until the new one, which is applied and reported like the first.
 
 ## Timing, queues and drop policies
 
@@ -290,7 +304,10 @@ Assumed, not verified:
 
 ## Known gaps and follow-ups
 
-* No periodic re-probe of the path; a verdict holds until the tunnel comes up again.
+* The path re-probe is periodic only (`reprobe_interval_s`); a reconnect or a roam does not
+  trigger one by itself. The re-probe, the BPF filter program and its attachment compile on
+  both targets but have no tests of their own yet, and the filter has not run on a real
+  kernel.
 * GRO/LRO is detected (`offload_suspected`), not disabled by the sensor.
 * On-link claims expose the interface MAC (its OUI is a fingerprint). Set a suitable MAC on
   the interface; the sensor does not change link settings.
@@ -304,8 +321,13 @@ Assumed, not verified:
   where only the tunnel may leave the network.
 * The reverse path of probes (hub to sensor) is not probed separately; the hub's kernel
   fragments its replies when needed.
-* The capture socket sees all traffic on the capture interface; non-decoy packets are
-  classified and ignored (`not_decoy`). A BPF socket filter would remove that cost (it needs
-  more `unsafe`).
+* Without `capture.socket_filter` the capture socket sees all traffic on the capture
+  interface; non-decoy packets are classified and ignored (`not_decoy`). The filter's
+  `SO_ATTACH_FILTER` call lives in `src/linux/sys.rs` under the same audit rules as the other
+  socket options. VLAN-tagged frames are not matched by the filter.
 * `rsh-edge run` reads `privileges.uid/gid`. Pre-shared key files changed at run time must be
   readable by that uid.
+* Revocation is in memory on the hub: `Hub::unrevoke` / `HubHandle::unrevoke` lift it (the key
+  can be authorised again; `reinstate` lifts it and authorises in one step), but a hub
+  restarted from its configuration forgets both revocations and reinstatements; persisting
+  them belongs to the control plane. Neither path has tests yet.

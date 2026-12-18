@@ -12,19 +12,24 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use crate::auth;
-use crate::command::{self, VerbParse, trim_ws};
+use crate::command::{self, PathArgs, PathError, VerbParse, trim_ws};
 use crate::data::DotDecoder;
 use crate::events::{
     AnomalyKind, EndReason, LineEndingSeen, SmtpEvent, SmtpEventKind, StartTlsOutcome,
 };
 use crate::handler::SmtpHandler;
 use crate::persona::{
-    BareLfPolicy, EndOfData, ErrorCount, ErrorEnforce, FinalToken, FlushPolicy, MechanismKind,
-    OverLongLine, OversizeAction, SmtpPersona, StartTlsPipelined, VerifyBehaviour, ViolationAction,
+    AuthCheck, BareLfPolicy, BdatCheck, DataCheck, EndOfData, ErrorCount, ErrorEnforce, EtrnCheck,
+    FinalToken, FlushPolicy, ForbiddenCommands, HeloCharset, HeloValidation, MailCheck,
+    MechanismKind, OverLongLine, OversizeAction, ProxyCheck, RcptCheck, SizeCount, SmtpPersona,
+    SoftDelayScope, StartTlsCheck, StartTlsPipelined, SyntaxRules, VerifyBehaviour,
+    ViolationAction,
 };
 use crate::policy::{QueryPurpose, RecipientDecision, RecipientQuery};
 use crate::reply::{EnhancedPlacement, Reply};
-use crate::sink::{Envelope, MailParam, MessageOutcome, MessageWriter, Transfer};
+use crate::sink::{
+    DsnRequest, Envelope, MailParam, MessageOutcome, MessageWriter, RecipientDsn, Transfer,
+};
 use crate::stream::{EXCERPT, Line, READ_CHUNK, Stream, StreamError};
 use crate::template::{RenderContext, Template};
 use crate::{SERVICE, SmtpSummary};
@@ -33,6 +38,10 @@ use crate::{SERVICE, SmtpSummary};
 const MAX_REPLY_CODES: usize = 16;
 /// Most distinct capability-use events per connection.
 const MAX_CAPABILITY_EVENTS: usize = 64;
+/// Most XCLIENT / XFORWARD attributes kept per connection.
+const MAX_PROXY_ATTRS: usize = 16;
+/// Longest anomaly detail built from client text, in characters.
+const MAX_DETAIL_CHARS: usize = 256;
 
 /// What the loop does next.
 #[derive(Debug)]
@@ -52,6 +61,11 @@ struct Extra<'a> {
     chunk_size: Option<u64>,
     mechanism: Option<&'a str>,
     challenge: Option<&'a str>,
+    param: Option<&'a str>,
+    address: Option<&'a str>,
+    domain: Option<&'a str>,
+    notify: Option<&'a str>,
+    orcpt: Option<&'a str>,
 }
 
 struct Helo {
@@ -104,13 +118,66 @@ struct Incoming {
     stored: u64,
     hasher: Sha256,
     truncated: bool,
+    lines: LineCount,
+}
+
+/// Size with every line counted as content plus CRLF ([`SizeCount::NormalisedLines`]).
+#[derive(Default)]
+struct LineCount {
+    total: u64,
+    current: u64,
+    last_cr: bool,
+}
+
+impl LineCount {
+    fn feed(&mut self, chunk: &[u8]) {
+        for piece in chunk.split_inclusive(|&b| b == b'\n') {
+            match piece.split_last() {
+                Some((b'\n', content)) => {
+                    let cr = match content.last() {
+                        Some(&b) => b == b'\r',
+                        None => self.last_cr,
+                    };
+                    let len = self
+                        .current
+                        .saturating_add(content.len() as u64)
+                        .saturating_sub(u64::from(cr));
+                    self.total = self.total.saturating_add(len).saturating_add(2);
+                    self.current = 0;
+                    self.last_cr = false;
+                }
+                Some((&last, _)) => {
+                    self.current = self.current.saturating_add(piece.len() as u64);
+                    self.last_cr = last == b'\r';
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn value(&self) -> u64 {
+        if self.current > 0 {
+            self.total.saturating_add(self.current).saturating_add(2)
+        } else {
+            self.total
+        }
+    }
 }
 
 impl Incoming {
+    /// `{size}` of the message under the persona's counting rule.
+    fn counted(&self, rule: SizeCount) -> u64 {
+        match rule {
+            SizeCount::Raw => self.size,
+            SizeCount::NormalisedLines => self.lines.value(),
+        }
+    }
+
     async fn absorb(&mut self, chunk: &[u8], limit: Option<u64>) {
         if chunk.is_empty() {
             return;
         }
+        self.lines.feed(chunk);
         let len = chunk.len() as u64;
         let room = limit.map_or(u64::MAX, |l| l.saturating_sub(self.stored));
         let take = usize::try_from(room.min(len)).unwrap_or(chunk.len());
@@ -164,7 +231,24 @@ struct Transaction {
     smtputf8: bool,
     declared_size: Option<u64>,
     bdat: Option<Incoming>,
+    rcpt_params: Vec<Vec<MailParam>>,
+    ret: Option<String>,
+    envid: Option<String>,
+    dsn_rcpts: Vec<RecipientDsn>,
 }
+
+/// What MAIL parameters declared.
+#[derive(Default)]
+struct MailFacts {
+    body: Option<String>,
+    smtputf8: bool,
+    size: Option<u64>,
+    ret: Option<String>,
+    envid: Option<String>,
+}
+
+/// A refused MAIL or RCPT parameter: the reply and the parameter as sent.
+type ParamRefusal<'a> = (&'a Reply, Option<String>);
 
 /// Outcome of reading one SASL response line.
 enum Sasl {
@@ -194,6 +278,11 @@ pub(crate) struct Session {
     credentials: u32,
     replies_this_cmd: Vec<u16>,
     used_caps: BTreeSet<(String, Option<String>)>,
+    /// A refused BDAT chunk left a failed transfer (`data.bdat_discarded`).
+    bdat_failed: bool,
+    junk: u32,
+    xclient: Vec<MailParam>,
+    xforward: Vec<MailParam>,
 }
 
 impl Session {
@@ -241,6 +330,10 @@ impl Session {
             credentials: 0,
             replies_this_cmd: Vec::new(),
             used_caps: BTreeSet::new(),
+            bdat_failed: false,
+            junk: 0,
+            xclient: Vec::new(),
+            xforward: Vec::new(),
         }
     }
 
@@ -284,8 +377,13 @@ impl Session {
     async fn greet(&mut self) -> Flow {
         let p = self.persona.clone();
         let g = &p.greeting;
-        if g.delay_ms > 0 {
-            let delay = Duration::from_millis(g.delay_ms);
+        let window = if g.delay_ms > 0 {
+            g.delay_ms
+        } else {
+            g.early_talker_window_ms
+        };
+        if window > 0 {
+            let delay = Duration::from_millis(window);
             let started = Instant::now();
             match self.stream.fill(delay).await {
                 Ok(()) => {
@@ -334,13 +432,13 @@ impl Session {
         self.commands = self.commands.saturating_add(1);
         self.replies_this_cmd.clear();
         self.line_anomalies(&line);
-        let parsed = command::split_verb(&line.content, &p.syntax);
+        let content = command_text(&line.content, &p.syntax);
+        let parsed = command::split_verb(content, &p.syntax);
         let (verb_label, redacted_raw) = match &parsed {
             VerbParse::Empty => (String::new(), None),
             VerbParse::Invalid { label } => (label.clone(), None),
-            VerbParse::Verb { verb, args } => {
+            VerbParse::Verb { verb, .. } => {
                 let redacted = if verb == "AUTH" {
-                    let _ = args;
                     redact_auth(&line.content)
                 } else {
                     None
@@ -348,7 +446,7 @@ impl Session {
                 (verb.clone(), redacted)
             }
         };
-        let flow = self.handle_line(&line, parsed).await;
+        let flow = self.handle_line(&line, content, parsed).await;
         let (raw, redacted) = match redacted_raw {
             Some(r) => (r, true),
             None => (line.content.clone(), false),
@@ -364,7 +462,7 @@ impl Session {
         flow
     }
 
-    async fn handle_line(&mut self, line: &Line, parsed: VerbParse<'_>) -> Flow {
+    async fn handle_line(&mut self, line: &Line, content: &[u8], parsed: VerbParse<'_>) -> Flow {
         let p = self.persona.clone();
         if self.error_limit_pending {
             return self
@@ -392,11 +490,34 @@ impl Session {
                 OverLongLine::Truncate => {}
             }
         }
-        let verb = match &parsed {
-            VerbParse::Verb { verb, .. } => verb.as_str(),
-            _ => "",
+        if !matches!(parsed, VerbParse::Empty) {
+            if let Some(r) = &p.replies.invalid_utf8
+                && std::str::from_utf8(content).is_err()
+            {
+                self.anomaly(
+                    AnomalyKind::InvalidUtf8,
+                    "command line is not valid UTF-8".into(),
+                    Some(content),
+                );
+                return self.send(r, &Extra::default()).await;
+            }
+            if let Some(f) = &p.replies.forbidden
+                && let Some(why) = forbidden_line(f, content, &p.syntax)
+            {
+                self.anomaly(AnomalyKind::ForbiddenCommand, why.into(), Some(content));
+                return self.send(&f.reply, &Extra::default()).await;
+            }
+        }
+        let (verb, known) = match &parsed {
+            VerbParse::Verb { verb, .. } => (verb.as_str(), self.is_served(verb)),
+            _ => ("", false),
         };
-        if self.stream.buffered() > 0 && verb != "STARTTLS" {
+        let pipe = &p.pipelining;
+        if self.stream.buffered() > 0
+            && verb != "STARTTLS"
+            && !pipe.exempt.iter().any(|v| v == verb)
+            && (known || pipe.check_unknown_commands)
+        {
             if self.pipelining_violation(verb) {
                 let raw = self.stream.excerpt();
                 self.anomaly(
@@ -404,7 +525,7 @@ impl Session {
                     format!("input pipelined after {verb:?}"),
                     Some(&raw),
                 );
-                match &p.pipelining.violation {
+                match &pipe.violation {
                     ViolationAction::Tolerate => {}
                     ViolationAction::DiscardInput => {
                         self.stream.discard_buffer();
@@ -433,8 +554,49 @@ impl Session {
                 };
                 self.send(&p.replies.unknown_command, &extra).await
             }
-            VerbParse::Verb { verb, args } => self.dispatch(&verb, args, line).await,
+            VerbParse::Verb { verb, args } => match self.dispatch(&verb, args, line).await {
+                Flow::Continue => self.count_junk(&verb).await,
+                close => close,
+            },
         }
+    }
+
+    /// The verb is answered by something other than the unknown-command reply.
+    fn is_served(&self, verb: &str) -> bool {
+        let p = &self.persona;
+        if p.custom_commands.contains_key(verb) {
+            return true;
+        }
+        if p.disabled_commands.iter().any(|v| v == verb) {
+            return false;
+        }
+        match verb {
+            "HELO" | "EHLO" | "MAIL" | "RCPT" | "DATA" | "RSET" | "NOOP" | "HELP" | "QUIT"
+            | "VRFY" | "EXPN" | "STARTTLS" | "AUTH" => true,
+            "BDAT" => self.caps().has("CHUNKING"),
+            "ETRN" => p.etrn.is_some(),
+            "XCLIENT" => p.xclient.is_some(),
+            "XFORWARD" => p.xforward.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Counts a command without effect; past the persona's limit it counts as an error.
+    async fn count_junk(&mut self, verb: &str) -> Flow {
+        let p = self.persona.clone();
+        let Some(j) = &p.errors.junk else {
+            return Flow::Continue;
+        };
+        if !j.commands.iter().any(|v| v == verb) {
+            return Flow::Continue;
+        }
+        let before = self.junk;
+        self.junk = self.junk.saturating_add(1);
+        if before < j.limit {
+            return Flow::Continue;
+        }
+        self.errors = self.errors.saturating_add(1);
+        self.check_error_limit().await
     }
 
     async fn dispatch(&mut self, verb: &str, args: &[u8], line: &Line) -> Flow {
@@ -446,13 +608,20 @@ impl Session {
             };
             return self.send(r, &extra).await;
         }
+        if !self.is_served(verb) {
+            let extra = Extra {
+                command: Some(verb),
+                ..Extra::default()
+            };
+            return self.send(&p.replies.unknown_command, &extra).await;
+        }
         match verb {
             "HELO" => self.cmd_hello(args, line, false).await,
             "EHLO" => self.cmd_hello(args, line, true).await,
             "MAIL" => self.cmd_mail(args).await,
             "RCPT" => self.cmd_rcpt(args).await,
             "DATA" => self.cmd_data(args).await,
-            "BDAT" if self.caps().has("CHUNKING") => self.cmd_bdat(args).await,
+            "BDAT" => self.cmd_bdat(args).await,
             "RSET" => self.cmd_rset(args).await,
             "NOOP" => self.send(&p.replies.noop, &Extra::default()).await,
             "HELP" => self.send(&p.replies.help, &Extra::default()).await,
@@ -464,6 +633,9 @@ impl Session {
             "EXPN" => self.cmd_verify(args, QueryPurpose::Expn).await,
             "STARTTLS" => self.cmd_starttls(args).await,
             "AUTH" => self.cmd_auth(args).await,
+            "ETRN" => self.cmd_etrn(args).await,
+            "XCLIENT" => self.cmd_proxy(args, line, true).await,
+            "XFORWARD" => self.cmd_proxy(args, line, false).await,
             _ => {
                 let extra = Extra {
                     command: Some(verb),
@@ -488,6 +660,31 @@ impl Session {
                 &p.helo.syntax
             };
             return self.send(r, &Extra::default()).await;
+        }
+        if let Some(v) = &p.helo.validation
+            && let Err(why) = validate_helo(name, v)
+        {
+            self.anomaly(
+                AnomalyKind::InvalidHeloName,
+                format!(
+                    "{} name refused: {why}",
+                    if esmtp { "EHLO" } else { "HELO" }
+                ),
+                Some(name),
+            );
+            let reply = if esmtp {
+                v.ehlo_reply.as_ref().or(v.reply.as_ref())
+            } else {
+                v.reply.as_ref()
+            };
+            if let Some(r) = reply {
+                let shown = String::from_utf8_lossy(name).into_owned();
+                let extra = Extra {
+                    param: Some(&shown),
+                    ..Extra::default()
+                };
+                return self.send(r, &extra).await;
+            }
         }
         let name: String = String::from_utf8_lossy(name).chars().take(255).collect();
         self.abort_transaction().await;
@@ -533,136 +730,107 @@ impl Session {
 
     async fn cmd_mail(&mut self, args: &[u8]) -> Flow {
         let p = self.persona.clone();
-        if p.syntax.require_helo && self.helo.is_none() {
-            return self.send(&p.replies.need_helo, &Extra::default()).await;
+        let parsed = command::parse_path(args, b"FROM:", &p.syntax, true, p.limits.max_path_length);
+        for check in &p.check_order.mail {
+            let refusal = match check {
+                MailCheck::NeedHelo => {
+                    (p.syntax.require_helo && self.helo.is_none()).then_some(&p.replies.need_helo)
+                }
+                MailCheck::Nested => self.tx.is_some().then_some(&p.mail.nested),
+                MailCheck::AfterBdat => p
+                    .mail
+                    .after_bdat
+                    .as_ref()
+                    .filter(|_| self.tx.is_none() && self.bdat_failed),
+                MailCheck::TooManyMessages => p
+                    .limits
+                    .max_messages
+                    .filter(|max| self.messages >= *max)
+                    .map(|_| p.mail.too_many_messages.as_ref().unwrap_or(&p.mail.nested)),
+                MailCheck::AuthRequired => (p.auth.required_for_mail && self.auth.is_none())
+                    .then_some(&p.mail.auth_required),
+                MailCheck::Syntax => parsed.as_ref().err().map(|e| match e {
+                    PathError::Address => p.mail.address_syntax.as_ref().unwrap_or(&p.mail.syntax),
+                    PathError::Command | PathError::Params => &p.mail.syntax,
+                }),
+            };
+            if let Some(r) = refusal {
+                return self.send(r, &Extra::default()).await;
+            }
         }
-        if self.tx.is_some() {
-            return self.send(&p.mail.nested, &Extra::default()).await;
-        }
-        if let Some(max) = p.limits.max_messages
-            && self.messages >= max
-        {
-            let r = p.mail.too_many_messages.as_ref().unwrap_or(&p.mail.nested);
-            return self.send(r, &Extra::default()).await;
-        }
-        if p.auth.required_for_mail && self.auth.is_none() {
-            return self.send(&p.mail.auth_required, &Extra::default()).await;
-        }
-        let Ok(path) = command::parse_path(args, b"FROM:", &p.syntax, true) else {
+        let Ok(path) = parsed else {
             return self.send(&p.mail.syntax, &Extra::default()).await;
         };
-        let esmtp = self.helo.as_ref().is_some_and(|h| h.esmtp);
-        let mut body: Option<String> = None;
-        let mut smtputf8 = false;
-        let mut size: Option<u64> = None;
-        let mut rejection: Option<&Reply> = None;
-        let mut seen = BTreeSet::new();
-        for prm in &path.params {
-            if !seen.insert(prm.keyword.clone()) {
-                rejection = Some(&p.mail.param_syntax);
-                break;
-            }
-            let needed = match prm.keyword.as_str() {
-                "SIZE" => "SIZE",
-                "BODY" => "8BITMIME",
-                "SMTPUTF8" => "SMTPUTF8",
-                "AUTH" => "AUTH",
-                "RET" | "ENVID" => "DSN",
-                _ => {
-                    rejection = Some(&p.mail.param_not_implemented);
-                    break;
-                }
-            };
-            if !self.caps().has(needed) || (p.syntax.params_require_ehlo && !esmtp) {
-                rejection = Some(&p.mail.param_not_implemented);
-                break;
-            }
-            let value = prm.value.as_deref();
-            let ok = match prm.keyword.as_str() {
-                "SIZE" => match value.map(str::parse::<u64>) {
-                    Some(Ok(n)) => {
-                        size = Some(n);
-                        true
-                    }
-                    _ => false,
-                },
-                "BODY" => match value.map(str::to_ascii_uppercase).as_deref() {
-                    Some("7BIT" | "8BITMIME") => {
-                        body = value.map(str::to_ascii_uppercase);
-                        true
-                    }
-                    Some("BINARYMIME") if self.caps().has("BINARYMIME") => {
-                        body = Some("BINARYMIME".into());
-                        true
-                    }
-                    _ => false,
-                },
-                "SMTPUTF8" => {
-                    smtputf8 = true;
-                    value.is_none()
-                }
-                _ => value.is_some(),
-            };
-            if !ok {
-                rejection = Some(&p.mail.param_syntax);
-                break;
-            }
-        }
-        if rejection.is_none()
+        let mut checked = self.mail_params(&p, &path);
+        if checked.is_ok()
             && path.non_ascii
             && p.syntax.require_smtputf8_for_non_ascii
-            && !smtputf8
+            && !checked.as_ref().is_ok_and(|f| f.smtputf8)
         {
-            rejection = Some(&p.mail.syntax);
+            checked = Err((
+                p.mail.address_syntax.as_ref().unwrap_or(&p.mail.syntax),
+                None,
+            ));
         }
-        if rejection.is_none()
+        if let Ok(f) = &checked
             && let (Some(declared), Some(max), true) = (
-                size,
+                f.size,
                 p.limits.max_message_size,
                 p.limits.check_declared_size_at_mail,
             )
             && declared > max
         {
-            rejection = Some(&p.mail.size_exceeded);
+            checked = Err((&p.mail.size_exceeded, None));
         }
-        let accepted = rejection.is_none();
         self.emit(SmtpEventKind::MailFrom {
             address: path.address.clone(),
             params: path.params.clone(),
-            accepted,
+            accepted: checked.is_ok(),
         });
-        if let Some(r) = rejection {
-            let extra = Extra {
-                sender: Some(&path.address),
-                size,
-                ..Extra::default()
-            };
-            return self.send(r, &extra).await;
-        }
-        if size.is_some() {
+        let facts = match checked {
+            Ok(f) => f,
+            Err((r, param)) => {
+                let size = path
+                    .params
+                    .iter()
+                    .find(|x| x.keyword == "SIZE")
+                    .and_then(|x| x.value.as_deref())
+                    .and_then(|v| v.parse::<u64>().ok());
+                let extra = Extra {
+                    sender: Some(&path.address),
+                    size,
+                    param: param.as_deref(),
+                    ..Extra::default()
+                };
+                return self.send(r, &extra).await;
+            }
+        };
+        if facts.size.is_some() {
             self.capability_used("SIZE", None);
         }
-        if let Some(b) = &body {
+        if let Some(b) = &facts.body {
             self.capability_used("8BITMIME", Some(b.clone()));
         }
-        if smtputf8 {
+        if facts.smtputf8 {
             self.capability_used("SMTPUTF8", None);
         }
-        if path
-            .params
-            .iter()
-            .any(|x| matches!(x.keyword.as_str(), "RET" | "ENVID"))
-        {
-            self.capability_used("DSN", None);
+        if let Some(detail) = dsn_detail(&path.params) {
+            self.capability_used("DSN", Some(detail));
         }
+        self.bdat_failed = false;
+        let size = facts.size;
         self.tx = Some(Transaction {
             mail_from: path.address.clone(),
             params: path.params,
             rcpts: Vec::new(),
-            body,
-            smtputf8,
-            declared_size: size,
+            body: facts.body,
+            smtputf8: facts.smtputf8,
+            declared_size: facts.size,
             bdat: None,
+            rcpt_params: Vec::new(),
+            ret: facts.ret,
+            envid: facts.envid,
+            dsn_rcpts: Vec::new(),
         });
         let extra = Extra {
             sender: Some(&path.address),
@@ -672,10 +840,100 @@ impl Session {
         self.send(&p.mail.ok, &extra).await
     }
 
+    /// Checks the MAIL parameters against the advertised extensions and the persona's rules.
+    fn mail_params<'p>(
+        &self,
+        p: &'p SmtpPersona,
+        path: &PathArgs,
+    ) -> Result<MailFacts, ParamRefusal<'p>> {
+        let m = &p.mail;
+        let esmtp = self.helo.as_ref().is_some_and(|h| h.esmtp);
+        let caps = self.caps();
+        let mut facts = MailFacts::default();
+        let mut seen = BTreeSet::new();
+        for (i, prm) in path.params.iter().enumerate() {
+            let raw = path.raw_params.get(i).cloned();
+            let kw = prm.keyword.as_str();
+            if !m.allow_duplicate_params && !seen.insert(kw) {
+                return Err((&m.param_syntax, raw));
+            }
+            let needed = match kw {
+                "SIZE" => "SIZE",
+                "BODY" => "8BITMIME",
+                "SMTPUTF8" => "SMTPUTF8",
+                "AUTH" => "AUTH",
+                "RET" | "ENVID" => "DSN",
+                _ => return Err((&m.param_not_implemented, raw)),
+            };
+            let exempt = m.params_without_extension.iter().any(|x| x == kw);
+            if !exempt && (!caps.has(needed) || (p.syntax.params_require_ehlo && !esmtp)) {
+                return Err((&m.param_not_implemented, raw));
+            }
+            let bad = m.param_value_errors.get(kw).unwrap_or(&m.param_syntax);
+            let missing = m.param_missing_value.as_ref().unwrap_or(&m.param_syntax);
+            let value = prm.value.as_deref();
+            match (kw, value) {
+                ("SMTPUTF8", None) => facts.smtputf8 = true,
+                ("SMTPUTF8", Some(_)) => return Err((bad, raw)),
+                (_, None) => return Err((missing, raw)),
+                ("SIZE", Some(v)) => {
+                    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err((bad, raw));
+                    }
+                    match v.parse::<u64>() {
+                        Ok(n) => facts.size = Some(n),
+                        Err(_) => return Err((m.size_overflow.as_ref().unwrap_or(bad), raw)),
+                    }
+                }
+                ("BODY", Some(v)) => {
+                    let up = v.to_ascii_uppercase();
+                    let ok = matches!(up.as_str(), "7BIT" | "8BITMIME")
+                        || (up == "BINARYMIME" && caps.has("BINARYMIME"));
+                    if !ok {
+                        return Err((bad, raw));
+                    }
+                    facts.body = Some(up);
+                }
+                ("RET", Some(v)) => {
+                    let up = v.to_ascii_uppercase();
+                    if dsn_checked(m, "RET") && !matches!(up.as_str(), "FULL" | "HDRS") {
+                        return Err((bad, raw));
+                    }
+                    facts.ret = Some(up);
+                }
+                ("ENVID", Some(v)) => {
+                    let decoded = command::xtext_decode(v);
+                    if dsn_checked(m, "ENVID") && decoded.as_ref().is_none_or(|d| d.len() > 100) {
+                        return Err((bad, raw));
+                    }
+                    facts.envid = Some(decoded.unwrap_or_else(|| v.to_owned()));
+                }
+                _ => {}
+            }
+        }
+        Ok(facts)
+    }
+
     async fn cmd_rcpt(&mut self, args: &[u8]) -> Flow {
         let p = self.persona.clone();
-        if p.syntax.require_helo && self.helo.is_none() {
-            return self.send(&p.replies.need_helo, &Extra::default()).await;
+        let parsed = command::parse_path(args, b"TO:", &p.syntax, false, p.limits.max_path_length);
+        for check in &p.check_order.rcpt {
+            let refusal = match check {
+                RcptCheck::NeedHelo => {
+                    (p.syntax.require_helo && self.helo.is_none()).then_some(&p.replies.need_helo)
+                }
+                RcptCheck::NeedMail => self.tx.is_none().then_some(&p.rcpt.need_mail),
+                RcptCheck::AfterBdat => p.rcpt.after_bdat.as_ref().filter(|_| {
+                    self.bdat_failed || self.tx.as_ref().is_some_and(|t| t.bdat.is_some())
+                }),
+                RcptCheck::Syntax => parsed.as_ref().err().map(|e| match e {
+                    PathError::Address => p.rcpt.address_syntax.as_ref().unwrap_or(&p.rcpt.syntax),
+                    PathError::Command | PathError::Params => &p.rcpt.syntax,
+                }),
+            };
+            if let Some(r) = refusal {
+                return self.send(r, &Extra::default()).await;
+            }
         }
         let Some((sender, rcpt_count, smtputf8)) = self
             .tx
@@ -684,42 +942,38 @@ impl Session {
         else {
             return self.send(&p.rcpt.need_mail, &Extra::default()).await;
         };
-        let Ok(path) = command::parse_path(args, b"TO:", &p.syntax, false) else {
+        let Ok(path) = parsed else {
             return self.send(&p.rcpt.syntax, &Extra::default()).await;
         };
-        let esmtp = self.helo.as_ref().is_some_and(|h| h.esmtp);
-        let mut rejection: Option<&Reply> = None;
-        for prm in &path.params {
-            let known = matches!(prm.keyword.as_str(), "NOTIFY" | "ORCPT");
-            if !known || !self.caps().has("DSN") || (p.syntax.params_require_ehlo && !esmtp) {
-                rejection = Some(&p.mail.param_not_implemented);
-                break;
-            }
-            if prm.value.is_none() {
-                rejection = Some(&p.mail.param_syntax);
-                break;
-            }
-        }
+        let shown = if p.recipients.unquote_local_part {
+            unquote_local(&path.address)
+        } else {
+            path.address.clone()
+        };
+        let (mut rejection, notify, orcpt) = self.rcpt_params(&p, &path);
         if rejection.is_none()
             && path.non_ascii
             && p.syntax.require_smtputf8_for_non_ascii
             && !smtputf8
         {
-            rejection = Some(&p.rcpt.syntax);
+            rejection = Some((
+                p.rcpt.address_syntax.as_ref().unwrap_or(&p.rcpt.syntax),
+                None,
+            ));
         }
         if rejection.is_none() && rcpt_count >= p.limits.max_recipients as usize {
-            rejection = Some(&p.rcpt.too_many);
+            rejection = Some((&p.rcpt.too_many, None));
         }
-        let extra_addr = path.address.clone();
-        if let Some(r) = rejection {
+        if let Some((r, param)) = rejection {
             self.emit(SmtpEventKind::RcptTo {
                 address: path.address,
                 decision: None,
                 accepted: false,
             });
             let extra = Extra {
-                recipient: Some(&extra_addr),
+                recipient: Some(&shown),
                 sender: Some(&sender),
+                param: param.as_deref(),
                 ..Extra::default()
             };
             return self.send(r, &extra).await;
@@ -730,7 +984,7 @@ impl Session {
             .check(RecipientQuery {
                 conn: &self.conn,
                 persona: &p,
-                address: &path.address,
+                address: &shown,
                 sender: Some(&sender),
                 authenticated_as: self.auth.as_deref(),
                 purpose: QueryPurpose::Rcpt,
@@ -746,13 +1000,22 @@ impl Session {
         };
         if accepted && let Some(tx) = self.tx.as_mut() {
             tx.rcpts.push(path.address.clone());
+            tx.rcpt_params.push(path.params.clone());
+            if notify.is_some() || orcpt.is_some() {
+                tx.dsn_rcpts.push(RecipientDsn {
+                    address: path.address.clone(),
+                    notify: notify
+                        .as_deref()
+                        .map(|n| n.split(',').map(str::to_ascii_uppercase).collect())
+                        .unwrap_or_default(),
+                    orcpt: orcpt
+                        .as_deref()
+                        .map(|o| command::xtext_decode(o).unwrap_or_else(|| o.to_owned())),
+                });
+            }
         }
-        if path
-            .params
-            .iter()
-            .any(|x| x.keyword == "NOTIFY" || x.keyword == "ORCPT")
-        {
-            self.capability_used("DSN", None);
+        if let Some(detail) = dsn_detail(&path.params) {
+            self.capability_used("DSN", Some(detail));
         }
         self.emit(SmtpEventKind::RcptTo {
             address: path.address,
@@ -760,16 +1023,65 @@ impl Session {
             accepted,
         });
         let extra = Extra {
-            recipient: Some(&extra_addr),
+            recipient: Some(&shown),
             sender: Some(&sender),
+            notify: notify.as_deref(),
+            orcpt: orcpt.as_deref(),
             ..Extra::default()
         };
         self.send(reply, &extra).await
     }
 
+    /// Checks the RCPT parameters. Returns the refusal, if any, and the DSN values.
+    fn rcpt_params<'p>(
+        &self,
+        p: &'p SmtpPersona,
+        path: &PathArgs,
+    ) -> (Option<ParamRefusal<'p>>, Option<String>, Option<String>) {
+        let m = &p.mail;
+        let esmtp = self.helo.as_ref().is_some_and(|h| h.esmtp);
+        let caps = self.caps();
+        let mut notify = None;
+        let mut orcpt = None;
+        for (i, prm) in path.params.iter().enumerate() {
+            let raw = path.raw_params.get(i).cloned();
+            let kw = prm.keyword.as_str();
+            let known = matches!(kw, "NOTIFY" | "ORCPT");
+            let exempt = m.params_without_extension.iter().any(|x| x == kw);
+            if !known || (!exempt && (!caps.has("DSN") || (p.syntax.params_require_ehlo && !esmtp)))
+            {
+                return (Some((&m.param_not_implemented, raw)), notify, orcpt);
+            }
+            let Some(v) = prm.value.as_deref() else {
+                let missing = m.param_missing_value.as_ref().unwrap_or(&m.param_syntax);
+                return (Some((missing, raw)), notify, orcpt);
+            };
+            let bad = m.param_value_errors.get(kw).unwrap_or(&m.param_syntax);
+            if kw == "NOTIFY" {
+                if dsn_checked(m, "NOTIFY") && !valid_notify(v) {
+                    return (Some((bad, raw)), notify, orcpt);
+                }
+                notify = Some(v.to_owned());
+            } else {
+                if dsn_checked(m, "ORCPT") && !valid_orcpt(v) {
+                    return (Some((bad, raw)), notify, orcpt);
+                }
+                orcpt = Some(v.to_owned());
+            }
+        }
+        (None, notify, orcpt)
+    }
+
     /// The envelope of the current transaction.
     fn envelope(&self, transfer: Transfer) -> Option<Envelope> {
         let tx = self.tx.as_ref()?;
+        let dsn = (tx.ret.is_some() || tx.envid.is_some() || !tx.dsn_rcpts.is_empty()).then(|| {
+            DsnRequest {
+                ret: tx.ret.clone(),
+                envid: tx.envid.clone(),
+                recipients: tx.dsn_rcpts.clone(),
+            }
+        });
         Some(Envelope {
             client_name: self.helo.as_ref().map(|h| h.name.clone()),
             esmtp: self.helo.as_ref().is_some_and(|h| h.esmtp),
@@ -782,6 +1094,10 @@ impl Session {
             smtputf8: tx.smtputf8,
             declared_size: tx.declared_size,
             transfer,
+            rcpt_params: tx.rcpt_params.clone(),
+            dsn,
+            xclient: self.xclient.clone(),
+            xforward: self.xforward.clone(),
         })
     }
 
@@ -796,6 +1112,7 @@ impl Session {
             stored: 0,
             hasher: Sha256::new(),
             truncated: false,
+            lines: LineCount::default(),
         }
     }
 
@@ -823,21 +1140,32 @@ impl Session {
 
     async fn cmd_data(&mut self, args: &[u8]) -> Flow {
         let p = self.persona.clone();
-        if !trim_ws(args).is_empty() {
-            return self.send(&p.data.syntax, &Extra::default()).await;
-        }
-        if p.syntax.require_helo && self.helo.is_none() {
-            return self.send(&p.replies.need_helo, &Extra::default()).await;
+        let need_mail = p.data.need_mail.as_ref().unwrap_or(&p.rcpt.need_mail);
+        for check in &p.check_order.data {
+            let refusal = {
+                let tx = self.tx.as_ref();
+                match check {
+                    DataCheck::Syntax => (!trim_ws(args).is_empty()).then_some(&p.data.syntax),
+                    DataCheck::NeedHelo => (p.syntax.require_helo && self.helo.is_none())
+                        .then_some(&p.replies.need_helo),
+                    DataCheck::NeedMail => tx.is_none().then_some(need_mail),
+                    DataCheck::BadSequence => (self.bdat_failed
+                        || tx.is_some_and(|t| {
+                            t.bdat.is_some() || t.body.as_deref() == Some("BINARYMIME")
+                        }))
+                    .then_some(&p.replies.bad_sequence),
+                    DataCheck::NeedRcpt => tx
+                        .is_some_and(|t| t.rcpts.is_empty())
+                        .then_some(&p.data.need_rcpt),
+                }
+            };
+            if let Some(r) = refusal {
+                return self.send(r, &Extra::default()).await;
+            }
         }
         let Some(tx) = self.tx.as_ref() else {
-            return self.send(&p.rcpt.need_mail, &Extra::default()).await;
+            return self.send(need_mail, &Extra::default()).await;
         };
-        if tx.bdat.is_some() || tx.body.as_deref() == Some("BINARYMIME") {
-            return self.send(&p.replies.bad_sequence, &Extra::default()).await;
-        }
-        if tx.rcpts.is_empty() {
-            return self.send(&p.data.need_rcpt, &Extra::default()).await;
-        }
         let declared_8bit = tx.body.as_deref() == Some("8BITMIME");
         if let Flow::Close(r) = self.send(&p.data.start, &Extra::default()).await {
             return Flow::Close(r);
@@ -900,7 +1228,7 @@ impl Session {
             }
         }
         self.data_anomalies(&decoder, declared_8bit);
-        self.complete_message(msg, deferred).await
+        self.complete_message(msg, deferred, false).await
     }
 
     fn data_anomalies(&mut self, d: &DotDecoder, declared_8bit: bool) {
@@ -932,16 +1260,23 @@ impl Session {
     }
 
     /// Ends a fully received message and sends the final reply.
-    async fn complete_message(&mut self, msg: Incoming, deferred: Option<&Reply>) -> Flow {
+    async fn complete_message(
+        &mut self,
+        msg: Incoming,
+        deferred: Option<&Reply>,
+        bdat: bool,
+    ) -> Flow {
         let p = self.persona.clone();
         let truncated = msg.truncated;
-        let size = msg.size;
+        let size = msg.counted(p.data.size_count);
         let will_accept = !truncated && deferred.is_none();
         let queue_id = will_accept.then(|| self.render_template(&p.data.queue_id));
         let stored = self
             .close_message(msg, true, will_accept, queue_id.clone())
             .await;
         self.tx = None;
+        self.bdat_failed = false;
+        self.xforward.clear();
         let extra = Extra {
             queue_id: queue_id.as_deref(),
             size: Some(size),
@@ -957,28 +1292,103 @@ impl Session {
             return self.send(&p.data.failed, &extra).await;
         }
         self.messages = self.messages.saturating_add(1);
-        self.send(&p.data.accepted, &extra).await
+        if p.errors.reset_on_message {
+            self.errors = 0;
+        }
+        if p.errors.junk.as_ref().is_some_and(|j| j.reset_on_message) {
+            self.junk = 0;
+        }
+        let reply = if bdat {
+            p.data.bdat_accepted.as_ref().unwrap_or(&p.data.accepted)
+        } else {
+            &p.data.accepted
+        };
+        self.send(reply, &extra).await
     }
 
     async fn cmd_bdat(&mut self, args: &[u8]) -> Flow {
         let p = self.persona.clone();
-        let Ok((size, last)) = command::parse_bdat(args) else {
-            return self.send(&p.data.bdat_syntax, &Extra::default()).await;
+        let d = &p.data;
+        let parsed = command::parse_bdat(args);
+        let need_mail = d.need_mail.as_ref().unwrap_or(&p.rcpt.need_mail);
+        let mut refusal: Option<&Reply> = None;
+        for check in &p.check_order.bdat {
+            match check {
+                BdatCheck::Syntax => {
+                    if parsed.is_err() {
+                        return self.send(&d.bdat_syntax, &Extra::default()).await;
+                    }
+                }
+                BdatCheck::TooLarge => {
+                    if let (Ok((size, _)), Some(r)) = (&parsed, &d.bdat_too_large)
+                        && d.bdat_chunk_limit
+                            .or(p.limits.max_message_size)
+                            .is_some_and(|l| *size > l)
+                    {
+                        let extra = Extra {
+                            chunk_size: Some(*size),
+                            ..Extra::default()
+                        };
+                        return self.send(r, &extra).await;
+                    }
+                }
+                BdatCheck::AfterError => {
+                    if let (Ok((size, last)), Some(r), true) =
+                        (&parsed, &d.bdat_discarded, self.bdat_failed)
+                    {
+                        let (size, last) = (*size, *last);
+                        self.capability_used("CHUNKING", None);
+                        if let Err(f) = self.discard_exact(size).await {
+                            return f;
+                        }
+                        if last {
+                            self.abort_transaction().await;
+                        }
+                        let extra = Extra {
+                            chunk_size: Some(size),
+                            ..Extra::default()
+                        };
+                        return self.send(r, &extra).await;
+                    }
+                }
+                BdatCheck::NeedHelo => {
+                    if p.syntax.require_helo && self.helo.is_none() {
+                        refusal = Some(&p.replies.need_helo);
+                    }
+                }
+                BdatCheck::NeedMail => {
+                    if self.tx.is_none() {
+                        refusal = Some(need_mail);
+                    }
+                }
+                BdatCheck::NeedRcpt => {
+                    if self.tx.as_ref().is_some_and(|t| t.rcpts.is_empty()) {
+                        refusal = Some(&d.need_rcpt);
+                    }
+                }
+            }
+            if refusal.is_some() {
+                break;
+            }
+        }
+        let Ok((size, last)) = parsed else {
+            return self.send(&d.bdat_syntax, &Extra::default()).await;
         };
         self.capability_used("CHUNKING", None);
-        let refusal: Option<&Reply> = if p.syntax.require_helo && self.helo.is_none() {
-            Some(&p.replies.need_helo)
-        } else {
-            match self.tx.as_ref() {
-                None => Some(&p.rcpt.need_mail),
-                Some(tx) if tx.rcpts.is_empty() => Some(&p.data.need_rcpt),
-                Some(_) => None,
-            }
-        };
+        if refusal.is_none() && self.tx.is_none() {
+            refusal = Some(need_mail);
+        }
         if let Some(r) = refusal {
             // The chunk is still read off the wire (RFC 3030), then refused.
             if let Err(f) = self.discard_exact(size).await {
                 return f;
+            }
+            if d.bdat_discarded.is_some() {
+                if last {
+                    self.abort_transaction().await;
+                } else {
+                    self.bdat_failed = true;
+                }
             }
             return self.send(r, &Extra::default()).await;
         }
@@ -1043,7 +1453,7 @@ impl Session {
             let Some(msg) = self.tx.as_mut().and_then(|t| t.bdat.take()) else {
                 return Flow::Continue;
             };
-            return self.complete_message(msg, None).await;
+            return self.complete_message(msg, None, true).await;
         }
         let total = self
             .tx
@@ -1095,8 +1505,14 @@ impl Session {
             QueryPurpose::Expn => &p.expn,
             _ => &p.vrfy,
         };
-        let arg = String::from_utf8_lossy(trim_ws(args)).into_owned();
-        let (known, unknown, not_local, syntax) = match behaviour {
+        let mut arg = String::from_utf8_lossy(trim_ws(args)).into_owned();
+        if self.caps().has("SMTPUTF8")
+            && let Some((head, opt)) = arg.rsplit_once([' ', '\t'])
+            && opt.eq_ignore_ascii_case("SMTPUTF8")
+        {
+            arg = head.trim_end_matches([' ', '\t']).to_owned();
+        }
+        let (known, unknown, not_local, syntax, missing) = match behaviour {
             VerifyBehaviour::Static { reply } => {
                 let extra = Extra {
                     recipient: Some(&arg),
@@ -1109,16 +1525,27 @@ impl Session {
                 unknown,
                 not_local,
                 syntax,
-            } => (known, unknown, not_local, syntax),
+                missing,
+            } => (known, unknown, not_local, syntax, missing),
         };
-        let mut addr = arg.trim_start_matches('<').trim_end_matches('>').to_owned();
-        if addr.is_empty() || addr.chars().any(|c| c.is_control() || c == ' ') {
+        if arg.is_empty() {
+            let r = missing.as_ref().unwrap_or(syntax);
+            return self.send(r, &Extra::default()).await;
+        }
+        let bare = command::strip_source_route(arg.trim_start_matches('<').trim_end_matches('>'));
+        let shown = if p.recipients.unquote_local_part {
+            unquote_local(bare)
+        } else {
+            bare.to_owned()
+        };
+        if shown.is_empty() || bare.chars().any(|c| c.is_control() || c == ' ') {
             let extra = Extra {
                 recipient: Some(&arg),
                 ..Extra::default()
             };
             return self.send(syntax, &extra).await;
         }
+        let mut addr = shown.clone();
         if !addr.contains('@')
             && !addr.eq_ignore_ascii_case("postmaster")
             && let Some(d) = p.recipients.domains.first()
@@ -1144,6 +1571,7 @@ impl Session {
         };
         let extra = Extra {
             recipient: Some(&arg),
+            address: Some(&shown),
             ..Extra::default()
         };
         self.send(reply, &extra).await
@@ -1152,18 +1580,25 @@ impl Session {
     async fn cmd_starttls(&mut self, args: &[u8]) -> Flow {
         let p = self.persona.clone();
         let s = &p.starttls;
-        if !trim_ws(args).is_empty() {
-            return self.send(&s.syntax, &Extra::default()).await;
-        }
-        if self.tls.is_some() {
-            return self.send(&s.already_active, &Extra::default()).await;
-        }
         let handler = self.handler.clone();
-        let Some(upgrader) = handler.tls_upgrader() else {
+        let upgrader = handler.tls_upgrader();
+        for check in &p.check_order.starttls {
+            let refusal = match check {
+                StartTlsCheck::Syntax => (!trim_ws(args).is_empty()).then_some(&s.syntax),
+                StartTlsCheck::AlreadyActive => self.tls.is_some().then_some(&s.already_active),
+                StartTlsCheck::Unavailable => {
+                    (upgrader.is_none() || !self.caps().has("STARTTLS")).then_some(&s.unavailable)
+                }
+            };
+            if let Some(r) = refusal {
+                return self.send(r, &Extra::default()).await;
+            }
+        }
+        let Some(upgrader) = upgrader else {
             return self.send(&s.unavailable, &Extra::default()).await;
         };
-        if !self.caps().has("STARTTLS") {
-            return self.send(&s.unavailable, &Extra::default()).await;
+        if self.tls.is_some() {
+            return self.send(&s.already_active, &Extra::default()).await;
         }
         let pending = self.stream.buffered();
         let mut discarded = 0u64;
@@ -1246,18 +1681,6 @@ impl Session {
             }
             None => (args, None),
         };
-        if mech_raw.is_empty() {
-            return self.send(&a.syntax, &Extra::default()).await;
-        }
-        if p.syntax.require_helo && self.helo.is_none() {
-            return self.send(&p.replies.need_helo, &Extra::default()).await;
-        }
-        if self.auth.is_some() {
-            return self.send(&a.already_authenticated, &Extra::default()).await;
-        }
-        if self.tx.is_some() {
-            return self.send(&a.in_transaction, &Extra::default()).await;
-        }
         let mech: String = String::from_utf8_lossy(mech_raw)
             .chars()
             .take(64)
@@ -1269,27 +1692,28 @@ impl Session {
             ..Extra::default()
         };
         let caps = self.caps().clone();
-        if !caps.auth_mechs.contains(&mech) && !a.accept_unadvertised {
-            // Index 1: TLS, not authenticated (AUTH is refused once authenticated).
-            let offered_under_tls = self
-                .caps
-                .get(1)
-                .is_some_and(|c| c.auth_mechs.contains(&mech));
-            let r = if self.tls.is_none() && offered_under_tls {
-                a.encryption_required.as_ref().unwrap_or(&a.unsupported)
-            } else if caps.auth_mechs.is_empty() {
-                a.not_advertised.as_ref().unwrap_or(&a.unsupported)
-            } else {
-                &a.unsupported
+        for check in &p.check_order.auth {
+            let refusal = match check {
+                AuthCheck::NotAdvertised => (caps.auth_mechs.is_empty() && !a.accept_unadvertised)
+                    .then(|| a.not_advertised.as_ref().unwrap_or(&a.unsupported)),
+                AuthCheck::Syntax => mech_raw.is_empty().then_some(&a.syntax),
+                AuthCheck::NeedHelo => {
+                    (p.syntax.require_helo && self.helo.is_none()).then_some(&p.replies.need_helo)
+                }
+                AuthCheck::AlreadyAuthenticated => {
+                    self.auth.is_some().then_some(&a.already_authenticated)
+                }
+                AuthCheck::InTransaction => self.tx.is_some().then_some(&a.in_transaction),
+                AuthCheck::Mechanism => self.mechanism_refusal(&mech, &caps, initial.is_some()),
             };
-            return self.send(r, &extra).await;
+            if let Some(r) = refusal {
+                let r = r.clone();
+                return self.send(&r, &extra).await;
+            }
         }
         let Some(kind) = a.mechanisms.get(&mech) else {
             return self.send(&a.unsupported, &extra).await;
         };
-        if initial.is_some() && !a.allow_initial_response {
-            return self.send(&a.syntax, &extra).await;
-        }
         self.capability_used("AUTH", Some(mech.clone()));
         let initial = match initial {
             None => None,
@@ -1317,7 +1741,229 @@ impl Session {
             MechanismKind::TokenExchange { mechanism } => {
                 self.auth_token(&mech, mechanism.clone(), initial).await
             }
+            MechanismKind::Xoauth2 => self.auth_oauth(&mech, false, initial).await,
+            MechanismKind::OAuthBearer => self.auth_oauth(&mech, true, initial).await,
         }
+    }
+
+    /// The reply refusing `mech` (not offered, not served, or an initial response where the
+    /// persona forbids one), if any.
+    fn mechanism_refusal(&self, mech: &str, caps: &Caps, has_initial: bool) -> Option<&Reply> {
+        let a = &self.persona.auth;
+        if !caps.auth_mechs.iter().any(|m| m == mech) && !a.accept_unadvertised {
+            // Index 1: TLS, not authenticated (AUTH is refused once authenticated).
+            let offered_under_tls = self
+                .caps
+                .get(1)
+                .is_some_and(|c| c.auth_mechs.iter().any(|m| m == mech));
+            let r = if self.tls.is_none() && offered_under_tls {
+                a.encryption_required.as_ref().unwrap_or(&a.unsupported)
+            } else if caps.auth_mechs.is_empty() {
+                a.not_advertised.as_ref().unwrap_or(&a.unsupported)
+            } else {
+                &a.unsupported
+            };
+            return Some(r);
+        }
+        if !a.mechanisms.contains_key(mech) {
+            return Some(&a.unsupported);
+        }
+        if has_initial && !a.allow_initial_response {
+            return Some(&a.syntax);
+        }
+        None
+    }
+
+    /// XOAUTH2 or OAUTHBEARER (RFC 7628): the bearer token is the captured secret.
+    async fn auth_oauth(&mut self, mech: &str, bearer: bool, initial: Option<Vec<u8>>) -> Flow {
+        let p = self.persona.clone();
+        let data = match initial {
+            Some(d) => d,
+            None => match self.prompt(&p.auth.token_initial_prompt, None, mech).await {
+                Sasl::Data(d) => d,
+                Sasl::Cancel => return self.cancelled(mech, None).await,
+                Sasl::Stop(f) => return f,
+            },
+        };
+        let parsed = if bearer {
+            auth::parse_oauthbearer(&data)
+        } else {
+            auth::parse_xoauth2(&data)
+        };
+        let (username, token) = match parsed {
+            Some(r) => (r.user.map(|u| auth::text(&u)), r.token.unwrap_or_default()),
+            None => {
+                self.anomaly(
+                    AnomalyKind::MalformedSasl,
+                    format!("{mech} response without an auth=Bearer field"),
+                    Some(data.get(..data.len().min(EXCERPT)).unwrap_or(&[])),
+                );
+                (None, data)
+            }
+        };
+        let cred = CapturedCredential {
+            mechanism: if bearer { "oauthbearer" } else { "xoauth2" }.into(),
+            username,
+            domain: None,
+            workstation: self.helo.as_ref().map(|h| h.name.clone()),
+            secret: auth::secret_from_bytes(token),
+        };
+        let decision = self.decide(&cred).await;
+        if matches!(decision, AuthDecision::Reject)
+            && let Some(tpl) = &p.auth.oauth_error
+        {
+            self.record_credential(cred, None, decision);
+            let doc = self.render_template(tpl);
+            let b64 = auth::encode_b64(doc.as_bytes());
+            if let Sasl::Stop(f) = self
+                .prompt(&p.auth.challenge_prompt, Some(&b64), mech)
+                .await
+            {
+                return f;
+            }
+            let extra = Extra {
+                mechanism: Some(mech),
+                ..Extra::default()
+            };
+            return self.send(&p.auth.failed, &extra).await;
+        }
+        self.finish_auth(mech, cred, None, decision).await
+    }
+
+    async fn cmd_etrn(&mut self, args: &[u8]) -> Flow {
+        let p = self.persona.clone();
+        let Some(e) = &p.etrn else {
+            return self
+                .send(&p.replies.unknown_command, &Extra::default())
+                .await;
+        };
+        let arg = String::from_utf8_lossy(trim_ws(args)).into_owned();
+        let words = arg.split([' ', '\t']).filter(|w| !w.is_empty()).count();
+        let domain = arg.strip_prefix(['@', '#']).unwrap_or(&arg).to_owned();
+        for check in &p.check_order.etrn {
+            let refusal = match check {
+                EtrnCheck::InTransaction => self.tx.is_some().then_some(&e.in_transaction),
+                EtrnCheck::NeedHelo => e.need_helo.as_ref().filter(|_| self.helo.is_none()),
+                EtrnCheck::Syntax => {
+                    if words != 1 {
+                        Some(&e.syntax)
+                    } else if !valid_domain(&domain) {
+                        Some(e.invalid.as_ref().unwrap_or(&e.syntax))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(r) = refusal {
+                let extra = Extra {
+                    domain: Some(&domain),
+                    ..Extra::default()
+                };
+                return self.send(r, &extra).await;
+            }
+        }
+        self.capability_used(
+            "ETRN",
+            Some(domain.chars().take(MAX_DETAIL_CHARS).collect()),
+        );
+        let listed = e.domains.iter().any(|d| d.eq_ignore_ascii_case(&domain));
+        let extra = Extra {
+            domain: Some(&domain),
+            ..Extra::default()
+        };
+        self.send(if listed { &e.ok } else { &e.refused }, &extra)
+            .await
+    }
+
+    /// XCLIENT (`xclient`) or XFORWARD. The claimed attributes are reported and, when the
+    /// persona accepts them, recorded for the envelope; the connection itself is unchanged.
+    async fn cmd_proxy(&mut self, args: &[u8], line: &Line, xclient: bool) -> Flow {
+        let p = self.persona.clone();
+        let (verb, cfg) = if xclient {
+            ("XCLIENT", &p.xclient)
+        } else {
+            ("XFORWARD", &p.xforward)
+        };
+        let Some(c) = cfg else {
+            return self
+                .send(&p.replies.unknown_command, &Extra::default())
+                .await;
+        };
+        let arg = trim_ws(args);
+        if !arg.is_empty() {
+            let detail: String = String::from_utf8_lossy(arg)
+                .chars()
+                .take(MAX_DETAIL_CHARS)
+                .collect();
+            let kind = if xclient {
+                AnomalyKind::XclientAttempt
+            } else {
+                AnomalyKind::XforwardAttempt
+            };
+            self.anomaly(kind, detail, Some(&line.content));
+        }
+        for check in &p.check_order.proxy {
+            let refusal = match check {
+                ProxyCheck::InTransaction => self.tx.is_some().then_some(&c.in_transaction),
+                ProxyCheck::Syntax => arg.is_empty().then_some(&c.syntax),
+                ProxyCheck::Authorization => (!c.allowed).then_some(&c.unauthorized),
+            };
+            if let Some(r) = refusal {
+                return self.send(r, &Extra::default()).await;
+            }
+        }
+        let mut attrs: Vec<MailParam> = Vec::new();
+        for tok in arg
+            .split(|&b| b == b' ' || b == b'\t')
+            .filter(|t| !t.is_empty())
+        {
+            let bad = c.bad_attribute.as_ref().unwrap_or(&c.syntax);
+            if attrs.len() >= MAX_PROXY_ATTRS {
+                return self.send(&c.syntax, &Extra::default()).await;
+            }
+            let Some(eq) = tok.iter().position(|&b| b == b'=') else {
+                return self.send(bad, &Extra::default()).await;
+            };
+            let (name, value) = tok.split_at(eq);
+            let value = value.get(1..).unwrap_or(&[]);
+            if name.is_empty()
+                || !name
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            {
+                return self.send(bad, &Extra::default()).await;
+            }
+            let name = String::from_utf8_lossy(name).to_ascii_uppercase();
+            if !c.attributes.is_empty() && !c.attributes.iter().any(|a| *a == name) {
+                return self.send(bad, &Extra::default()).await;
+            }
+            let raw = String::from_utf8_lossy(value).into_owned();
+            let value = command::xtext_decode(&raw).unwrap_or(raw);
+            attrs.retain(|a| a.keyword != name);
+            attrs.push(MailParam {
+                keyword: name,
+                value: Some(value),
+            });
+        }
+        let names = attrs
+            .iter()
+            .map(|a| a.keyword.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.capability_used(verb, Some(names));
+        if xclient {
+            self.abort_transaction().await;
+            self.helo = None;
+            self.xclient = attrs;
+        } else {
+            for a in attrs {
+                self.xforward.retain(|x| x.keyword != a.keyword);
+                if self.xforward.len() < MAX_PROXY_ATTRS {
+                    self.xforward.push(a);
+                }
+            }
+        }
+        self.send(&c.ok, &Extra::default()).await
     }
 
     /// Sends `prompt` and reads one SASL response.
@@ -1645,10 +2291,13 @@ impl Session {
 
     fn pipelining_violation(&self, verb: &str) -> bool {
         let allowed = self.helo.as_ref().is_some_and(|h| h.esmtp) && self.caps().has("PIPELINING");
-        let group_end = matches!(
-            verb,
-            "EHLO" | "HELO" | "DATA" | "VRFY" | "EXPN" | "TURN" | "QUIT" | "NOOP" | "AUTH"
-        );
+        let group_end = match &self.persona.pipelining.group_end {
+            Some(list) => list.iter().any(|v| v == verb),
+            None => matches!(
+                verb,
+                "EHLO" | "HELO" | "DATA" | "VRFY" | "EXPN" | "TURN" | "QUIT" | "NOOP" | "AUTH"
+            ),
+        };
         !allowed || group_end
     }
 
@@ -1672,6 +2321,9 @@ impl Session {
         c.max_size = p.limits.max_message_size;
         c.helo = self.helo.as_ref().map(|h| h.name.as_str());
         c.sender = self.tx.as_ref().map(|t| t.mail_from.as_str());
+        c.ret = self.tx.as_ref().and_then(|t| t.ret.as_deref());
+        c.envid = self.tx.as_ref().and_then(|t| t.envid.as_deref());
+        c.echo_max = p.limits.echo_max_chars;
         c
     }
 
@@ -1691,6 +2343,11 @@ impl Session {
         c.chunk_size = extra.chunk_size;
         c.mechanism = extra.mechanism;
         c.challenge = extra.challenge;
+        c.param = extra.param;
+        c.address = extra.address;
+        c.domain = extra.domain;
+        c.notify = extra.notify;
+        c.orcpt = extra.orcpt;
         reply.render(&c)
     }
 
@@ -1702,26 +2359,30 @@ impl Session {
         })
     }
 
+    /// The soft-limit delay applies to the next reply (`counts`: it is an error reply). The
+    /// count is taken before the reply's own error is added.
+    fn soft_delay_due(&self, counts: bool) -> bool {
+        let e = &self.persona.errors;
+        let reached = e.soft_delay_ms > 0 && e.soft_limit.is_some_and(|s| self.errors >= s);
+        match e.soft_delay_scope {
+            SoftDelayScope::Errors => counts && reached,
+            SoftDelayScope::AllReplies => reached,
+        }
+    }
+
     /// Sends a reply under the persona's delay, error and close rules.
     async fn send(&mut self, reply: &Reply, extra: &Extra<'_>) -> Flow {
         let p = self.persona.clone();
         let bytes = self.render(reply, extra);
         let counts = self.counts_as_error(reply);
-        let mut delay = reply.delay_ms;
+        let soft = self.soft_delay_due(counts);
         if counts {
             self.errors = self.errors.saturating_add(1);
-            if p.errors.soft_limit.is_some_and(|s| self.errors > s) {
-                delay = delay.saturating_add(p.errors.soft_delay_ms);
-            }
-        }
-        if delay > 0 {
-            if let Err(e) = self.stream.flush().await {
-                return self.write_failure(e);
-            }
-            tokio::time::sleep(Duration::from_millis(delay)).await;
         }
         self.record_reply(reply.code);
-        self.stream.queue(&bytes);
+        if let Err(e) = self.write_reply(&bytes, reply.delay_ms, soft).await {
+            return self.write_failure(e);
+        }
         if (p.pipelining.flush == FlushPolicy::EachReply || reply.close)
             && let Err(e) = self.stream.flush().await
         {
@@ -1730,7 +2391,16 @@ impl Session {
         if reply.close {
             return Flow::Close(EndReason::PolicyClose);
         }
-        if counts && p.errors.limit.is_some_and(|l| self.errors >= l) {
+        if counts {
+            return self.check_error_limit().await;
+        }
+        Flow::Continue
+    }
+
+    /// Enforces the hard error limit once it is reached.
+    async fn check_error_limit(&mut self) -> Flow {
+        let p = self.persona.clone();
+        if p.errors.limit.is_some_and(|l| self.errors >= l) && !self.error_limit_pending {
             self.emit(SmtpEventKind::ErrorLimitReached {
                 errors: self.errors,
             });
@@ -1744,6 +2414,47 @@ impl Session {
             }
         }
         Flow::Continue
+    }
+
+    /// Queues rendered reply bytes after the reply's own delay and, when `soft`, the
+    /// soft-limit delay (before every line when the persona says so).
+    async fn write_reply(
+        &mut self,
+        bytes: &[u8],
+        own_delay: u64,
+        soft: bool,
+    ) -> Result<(), StreamError> {
+        let e = &self.persona.errors;
+        let soft_ms = if soft { e.soft_delay_ms } else { 0 };
+        if soft_ms > 0 && e.soft_delay_per_line {
+            let mut delay = own_delay.saturating_add(soft_ms);
+            for line in bytes.split_inclusive(|&b| b == b'\n') {
+                self.delayed_queue(line, delay).await?;
+                delay = soft_ms;
+            }
+            Ok(())
+        } else {
+            self.delayed_queue(bytes, own_delay.saturating_add(soft_ms))
+                .await
+        }
+    }
+
+    async fn delayed_queue(&mut self, bytes: &[u8], delay_ms: u64) -> Result<(), StreamError> {
+        if delay_ms == 0 {
+            self.stream.queue(bytes);
+            return Ok(());
+        }
+        let delay = Duration::from_millis(delay_ms);
+        if self.persona.pipelining.flush_before_delay {
+            self.stream.flush().await?;
+            tokio::time::sleep(delay).await;
+            self.stream.queue(bytes);
+            Ok(())
+        } else {
+            tokio::time::sleep(delay).await;
+            self.stream.queue(bytes);
+            self.stream.flush().await
+        }
     }
 
     /// Sends a reply and closes with `reason`, whatever the reply's own flags say. Not counted
@@ -1760,12 +2471,12 @@ impl Session {
         extra: &Extra<'_>,
     ) -> Flow {
         let bytes = self.render(reply, extra);
-        if reply.delay_ms > 0 {
-            let _ = self.stream.flush().await;
-            tokio::time::sleep(Duration::from_millis(reply.delay_ms)).await;
-        }
+        let soft = self.persona.errors.soft_delay_scope == SoftDelayScope::AllReplies
+            && self.soft_delay_due(false);
         self.record_reply(reply.code);
-        self.stream.queue(&bytes);
+        if let Err(e) = self.write_reply(&bytes, reply.delay_ms, soft).await {
+            return self.write_failure(e);
+        }
         match self.stream.flush().await {
             Ok(()) => Flow::Close(reason),
             Err(e) => self.write_failure(e),
@@ -1833,8 +2544,11 @@ impl Session {
         Flow::Close(EndReason::SessionLimit)
     }
 
-    /// Drops the current transaction, finishing a BDAT message in progress as incomplete.
+    /// Drops the current transaction, finishing a BDAT message in progress as incomplete and
+    /// ending a failed BDAT transfer.
     async fn abort_transaction(&mut self) {
+        self.bdat_failed = false;
+        self.xforward.clear();
         if let Some(msg) = self.tx.take().and_then(|t| t.bdat) {
             self.close_message(msg, false, false, None).await;
         }
@@ -1905,6 +2619,169 @@ impl Session {
         };
         self.seq = self.seq.saturating_add(1);
         self.handler.on_event(&self.conn, &event);
+    }
+}
+
+/// The part of a command line that is parsed, under the persona's NUL and CR rules.
+fn command_text<'a>(line: &'a [u8], rules: &SyntaxRules) -> &'a [u8] {
+    let mut s = line;
+    if rules.truncate_at_nul
+        && let Some(i) = s.iter().position(|&b| b == 0)
+    {
+        s = s.get(..i).unwrap_or(&[]);
+    }
+    if rules.strip_trailing_cr {
+        while let [rest @ .., b'\r'] = s {
+            s = rest;
+        }
+    }
+    s
+}
+
+/// Why a line is refused before parsing, if it is.
+fn forbidden_line(f: &ForbiddenCommands, line: &[u8], rules: &SyntaxRules) -> Option<&'static str> {
+    let mut s = line;
+    if rules.allow_leading_whitespace {
+        s = trim_ws(s);
+    }
+    let first_end = s
+        .iter()
+        .position(|&b| b == b' ' || b == b'\t')
+        .unwrap_or(s.len());
+    let first = s.get(..first_end).unwrap_or(&[]);
+    if first.is_empty() {
+        return None;
+    }
+    if f.verbs
+        .iter()
+        .any(|v| v.as_bytes().eq_ignore_ascii_case(first))
+    {
+        return Some("forbidden verb");
+    }
+    if f.header_lines && first.contains(&b':') {
+        return Some("mail header sent as a command");
+    }
+    if f.non_letter_start && !first.first().is_some_and(u8::is_ascii_alphabetic) {
+        return Some("command does not start with a letter");
+    }
+    None
+}
+
+/// Checks a HELO/EHLO argument against the persona's rules.
+fn validate_helo(name: &[u8], v: &HeloValidation) -> Result<(), &'static str> {
+    if v.single_word && name.iter().any(|&b| b == b' ' || b == b'\t') {
+        return Err("more than one word");
+    }
+    if v.max_length.is_some_and(|m| name.len() > m) {
+        return Err("too long");
+    }
+    if name.first() == Some(&b'[') {
+        let Some(inner) = name.strip_prefix(b"[").and_then(|x| x.strip_suffix(b"]")) else {
+            return Err("unterminated address literal");
+        };
+        if v.validate_literals {
+            let text = std::str::from_utf8(inner).map_err(|_| "invalid address literal")?;
+            let ok = match text.get(..5) {
+                Some(tag) if tag.eq_ignore_ascii_case("IPv6:") => text
+                    .get(5..)
+                    .is_some_and(|a| a.parse::<std::net::Ipv6Addr>().is_ok()),
+                _ => text.parse::<std::net::Ipv4Addr>().is_ok(),
+            };
+            if !ok {
+                return Err("invalid address literal");
+            }
+        }
+        return Ok(());
+    }
+    let allowed = |b: u8| match v.charset {
+        HeloCharset::Any => !b.is_ascii_control(),
+        HeloCharset::Hostname => b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'),
+        HeloCharset::StrictHostname => b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'),
+    };
+    if !name
+        .iter()
+        .all(|&b| allowed(b) || (b == b' ' && !v.single_word))
+    {
+        return Err("characters not allowed");
+    }
+    if v.require_dot && !name.contains(&b'.') {
+        return Err("no dot in the name");
+    }
+    Ok(())
+}
+
+fn dsn_checked(m: &crate::persona::MailConfig, keyword: &str) -> bool {
+    m.dsn_checks.iter().any(|k| k == keyword)
+}
+
+/// The DSN parameters of a command as sent (`RET=HDRS ENVID=x`), if any.
+fn dsn_detail(params: &[MailParam]) -> Option<String> {
+    let parts: Vec<String> = params
+        .iter()
+        .filter(|x| matches!(x.keyword.as_str(), "RET" | "ENVID" | "NOTIFY" | "ORCPT"))
+        .map(|x| match &x.value {
+            Some(v) => format!("{}={v}", x.keyword),
+            None => x.keyword.clone(),
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" ").chars().take(MAX_DETAIL_CHARS).collect())
+}
+
+/// `NOTIFY=NEVER` or a list of `SUCCESS`, `FAILURE`, `DELAY` (RFC 3461 §4.1).
+fn valid_notify(v: &str) -> bool {
+    let items: Vec<String> = v.split(',').map(str::to_ascii_uppercase).collect();
+    if items.len() == 1 && items.first().is_some_and(|x| x == "NEVER") {
+        return true;
+    }
+    !items.is_empty()
+        && items
+            .iter()
+            .all(|x| matches!(x.as_str(), "SUCCESS" | "FAILURE" | "DELAY"))
+}
+
+/// `ORCPT=addr-type;xtext` (RFC 3461 §4.2).
+fn valid_orcpt(v: &str) -> bool {
+    let Some((kind, addr)) = v.split_once(';') else {
+        return false;
+    };
+    !kind.is_empty()
+        && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && command::xtext_decode(addr).is_some_and(|a| !a.is_empty())
+}
+
+/// A domain name (letters, digits and hyphens in dot-separated labels) or an address literal.
+fn valid_domain(d: &str) -> bool {
+    if let Some(inner) = d.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+        return !inner.is_empty() && !inner.contains([' ', '[', ']']);
+    }
+    !d.is_empty()
+        && d.len() <= 255
+        && d.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// `"local part"@domain` → `local part@domain`.
+fn unquote_local(addr: &str) -> String {
+    match addr.rsplit_once('@') {
+        Some((local, domain))
+            if local.len() >= 2 && local.starts_with('"') && local.ends_with('"') =>
+        {
+            let inner = local.get(1..local.len().saturating_sub(1)).unwrap_or(local);
+            format!(
+                "{}@{domain}",
+                inner.replace("\\\"", "\"").replace("\\\\", "\\")
+            )
+        }
+        None if addr.len() >= 2 && addr.starts_with('"') && addr.ends_with('"') => addr
+            .get(1..addr.len().saturating_sub(1))
+            .unwrap_or(addr)
+            .to_owned(),
+        _ => addr.to_owned(),
     }
 }
 

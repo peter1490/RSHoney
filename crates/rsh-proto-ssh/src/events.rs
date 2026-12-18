@@ -118,6 +118,12 @@ pub struct AuthAttempt {
     pub new_password: Option<String>,
     /// Keyboard-interactive: all responses (lossy).
     pub responses: Vec<String>,
+    /// Public key: the certificate, when the key is one.
+    #[serde(default)]
+    pub certificate: Option<crate::userkey::Certificate>,
+    /// Public key: what a security key reported with its signature.
+    #[serde(default)]
+    pub security_key: Option<crate::userkey::SecurityKeySignature>,
 }
 
 /// Direction of channel data.

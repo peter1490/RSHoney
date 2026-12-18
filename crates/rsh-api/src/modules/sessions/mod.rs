@@ -3,6 +3,8 @@
 //! by hash through the object store, session actions ([`actions`]) and replay ([`replay`]).
 
 pub mod actions;
+pub mod evidence;
+pub mod hunt;
 pub mod model;
 pub mod objects;
 pub mod replay;
@@ -35,7 +37,8 @@ pub const MODULE: ModuleInfo = ModuleInfo {
     name: "sessions",
     title: "Sessions",
     description: "Search sessions over every field of the event schema, saved searches, export, \
-                  session detail with transactions, and evidence download by hash.",
+                  session detail with transactions, evidence download by hash, the custody \
+                  record and the lab's reference responses and replay results.",
     status: ModuleStatus::Complete,
 };
 
@@ -121,6 +124,8 @@ pub fn register(r: &mut Registrar) {
         objects::download,
     );
     register_actions(r);
+    evidence::register(r);
+    hunt::register(r);
     crud::<SavedSearch, SavedSearch>(
         r,
         "/api/v1/saved-searches",
@@ -283,7 +288,17 @@ pub struct SessionDetail {
     pub transactions_truncated: bool,
     /// Evidence links.
     pub links: Vec<EvidenceLink>,
+    /// Protected credential records of the session (no clear secret), when the store keeps
+    /// them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_records: Vec<model::CredentialRecordView>,
+    /// Enrichment of the source that completed after the session's events were processed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enrichment_updates: Vec<model::EnrichmentUpdateView>,
 }
+
+/// Most credential records and enrichment updates shown on the detail view (each).
+pub const MAX_DETAIL_INTAKE: usize = 200;
 
 /// A link to evidence in the object store.
 #[derive(Serialize, JsonSchema)]
@@ -337,10 +352,12 @@ async fn detail(
     ctx: Ctx,
     ApiPath(id): ApiPath<SessionId>,
 ) -> Result<Json<SessionDetail>, ApiError> {
-    let (record, truncated): (SessionRecord, bool) = store(&ctx)?
+    let sessions = store(&ctx)?;
+    let (record, truncated): (SessionRecord, bool) = sessions
         .get(id, MAX_DETAIL_TRANSACTIONS)
         .await?
         .ok_or_else(|| ApiError::not_found("session"))?;
+    let intake = sessions.intake(id, MAX_DETAIL_INTAKE).await?;
     let mut links = Vec::new();
     if let Some(c) = record.summary.capture_sha256 {
         links.push(link(
@@ -371,6 +388,8 @@ async fn detail(
         transactions,
         transactions_truncated: truncated,
         links,
+        credential_records: intake.credential_records,
+        enrichment_updates: intake.enrichment_updates,
     }))
 }
 

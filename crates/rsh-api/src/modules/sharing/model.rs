@@ -177,6 +177,9 @@ pub struct TwoPerson {
     /// Decision comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// The platform approval the request is decided through (listed in `/api/v1/approvals`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<crate::ids::ApprovalId>,
 }
 
 /// A decision on a two-person request.
@@ -238,6 +241,23 @@ fn default_max_entries() -> u32 {
     100_000
 }
 
+api_enum! {
+    /// Who writes a feed.
+    pub enum FeedOrigin {
+        /// Created through the API; entries are added through the API.
+        Api => "api",
+        /// Written by the pipeline (the workers' publish stage): read-only through the API, its
+        /// entries are the indicators the pipeline published to it.
+        Pipeline => "pipeline",
+    }
+}
+
+impl Default for FeedOrigin {
+    fn default() -> Self {
+        Self::Api
+    }
+}
+
 /// A feed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -278,6 +298,9 @@ pub struct Feed {
     /// TLP 2.0 marking, when the creator set one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tlp: Option<Tlp>,
+    /// Who writes the feed (`pipeline` feeds are read-only here).
+    #[serde(default)]
+    pub origin: FeedOrigin,
 }
 
 impl Feed {
@@ -757,6 +780,12 @@ pub fn feed_fields() -> &'static FieldSet {
                 "/audience",
                 "Audience.",
                 crate::enum_values!(Audience),
+            )
+            .enumeration(
+                "origin",
+                "/origin",
+                "Who writes the feed.",
+                crate::enum_values!(FeedOrigin),
             )
             .sortable()
             .keyword("recipient", "/recipient", "External recipient.")

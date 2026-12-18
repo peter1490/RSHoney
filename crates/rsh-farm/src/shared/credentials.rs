@@ -34,20 +34,34 @@ pub fn any_account_for(ctx: &DecoyContext<'_>, service: &str) -> bool {
 }
 
 /// The NTLM/SPNEGO exchange factory of the catalogue's NTLM persona `name`, deciding with
-/// `auth`.
+/// `auth`. `bindings` tells the exchanges the channel bindings of each connection (the
+/// `tls-server-end-point` hash of the certificate a TLS connection was served, see
+/// [`crate::shared::tls::ServiceTls::channel_bindings`]) for the persona's EPA check;
+/// without it the check reports `not_checked`.
 pub fn ntlm_factory(
     ctx: &DecoyContext<'_>,
     name: &str,
     auth: Arc<HoneyAuth>,
+    bindings: Option<Arc<dyn rsh_proto_ntlm::ChannelBindingSource>>,
 ) -> Result<Arc<dyn TokenExchangeFactory>, String> {
     let persona = ctx.catalog.ntlm_persona(name).map_err(|e| e.to_string())?;
-    let factory = rsh_proto_ntlm::NtlmFactory::new(
+    let mut factory = rsh_proto_ntlm::NtlmFactory::new(
         persona,
         auth as Arc<dyn AuthPolicy>,
         ctx.shared.env.clone(),
     )
     .map_err(|e| format!("NTLM persona {name}: {e}"))?;
+    if let Some(b) = bindings {
+        factory = factory.with_channel_bindings(b);
+    }
     Ok(Arc::new(factory))
+}
+
+/// The channel-binding source of a service's TLS, as [`ntlm_factory`] takes it.
+pub fn tls_bindings(
+    tls: Option<&crate::shared::tls::ServiceTls>,
+) -> Option<Arc<dyn rsh_proto_ntlm::ChannelBindingSource>> {
+    tls.map(|t| t.channel_bindings() as Arc<dyn rsh_proto_ntlm::ChannelBindingSource>)
 }
 
 /// The NTLM factory a descriptor names (`name`) for an engine persona that offers a token
@@ -61,6 +75,7 @@ pub fn ntlm_factory_for(
     offered: Option<String>,
     absent: &str,
     auth: Arc<HoneyAuth>,
+    bindings: Option<Arc<dyn rsh_proto_ntlm::ChannelBindingSource>>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Arc<dyn TokenExchangeFactory>>, String> {
     match (name, offered) {
@@ -72,7 +87,7 @@ pub fn ntlm_factory_for(
             if offered.is_none() {
                 warnings.push(format!("NTLM persona {name} is named but {absent}"));
             }
-            ntlm_factory(ctx, name, auth).map(Some)
+            ntlm_factory(ctx, name, auth, bindings).map(Some)
         }
     }
 }

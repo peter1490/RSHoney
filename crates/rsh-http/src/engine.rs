@@ -13,8 +13,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 use crate::anomaly::{Anomaly, AnomalySink, Phase};
-use crate::auth::{authorizations, basic_credential};
+use crate::auth::{authorizations, basic_credential, digest_credential};
 use crate::body::{BodyFraming, BodyProgress, BodyReader, RequestBody};
+use crate::edit::edit_response_head;
 use crate::event::{EndReason, HttpEvent, HttpSummary, PlanSource};
 use crate::exchange::{
     Exchange, ExchangeInput, HeadState, HeadStep, Request, RequestTiming, UnparseableCause,
@@ -23,7 +24,8 @@ use crate::exchange::{
 use crate::handler::{BodyAction, BodyInfo, HttpHandler, TakenStream};
 use crate::plan::{After, Payload, ResponsePlan};
 use crate::policy::{
-    ConnPolicy, FramingErrorAction, LeftoverAction, OnEof, OnTimeout, PolicyError, TimeoutRule,
+    ConnPolicy, FramingErrorAction, HeaderTimerStart, LeftoverAction, LingerOnClose, MinRate,
+    OnEof, OnHalfClose, OnLimit, OnTimeout, PolicyError, TimeoutRule,
 };
 
 /// Failure to serve a connection at all. Peer behaviour (resets, timeouts, garbage) is not an
@@ -89,7 +91,9 @@ pub async fn serve_connection_with_abort<I: Io>(
         handler: handler.as_ref(),
         env: env.as_ref(),
         origin,
+        accepted: Instant::now(),
         shut: false,
+        peer_eof: false,
     };
     let max = Duration::from_millis(policy.timeouts.max_connection_ms);
     let outcome = tokio::time::timeout(max, engine.run(&mut stats)).await;
@@ -134,6 +138,32 @@ fn micros(d: Duration) -> u64 {
 
 fn deadline(rule: Option<&TimeoutRule>) -> Option<Instant> {
     rule.and_then(|r| in_ms(r.after_ms))
+}
+
+/// The deadline of a phase that started at `start`, after `bytes` were received during it
+/// (a minimum rate extends the timeout with them).
+fn phase_deadline(
+    start: Instant,
+    rule: Option<&TimeoutRule>,
+    rate: Option<&MinRate>,
+    bytes: u64,
+) -> Option<Instant> {
+    let r = rule?;
+    let ms = match rate {
+        Some(rate) => rate.extended_ms(r.after_ms, bytes),
+        None => r.after_ms,
+    };
+    start.checked_add(Duration::from_millis(ms))
+}
+
+/// The earlier of two optional deadlines, and whether it is the second one.
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> (Option<Instant>, bool) {
+    match (a, b) {
+        (Some(x), Some(y)) if y < x => (Some(y), true),
+        (Some(x), _) => (Some(x), false),
+        (None, Some(y)) => (Some(y), true),
+        (None, None) => (None, false),
+    }
 }
 
 /// `ms` from now; `None` when that is beyond what the clock can represent (no deadline).
@@ -229,7 +259,11 @@ struct Engine<'a, I> {
     handler: &'a dyn HttpHandler,
     env: &'a dyn Env,
     origin: Duration,
+    /// When the connection was handed to the engine (tokio clock).
+    accepted: Instant,
     shut: bool,
+    /// The client closed its sending side (a read returned 0).
+    peer_eof: bool,
 }
 
 impl<I: Io> Engine<'_, I> {
@@ -280,12 +314,14 @@ impl<I: Io> Engine<'_, I> {
             Exchange::Request(r) => Some(&r.head),
             Exchange::Unparseable(u) => u.partial.as_ref(),
         };
+        let method = head.map(|h| h.method.as_slice()).unwrap_or_default();
         let credentials: Vec<HttpEvent> = head
             .map(authorizations)
             .unwrap_or_default()
             .iter()
             .filter_map(|a| {
-                basic_credential(a).map(|credential| HttpEvent::Credential {
+                let credential = basic_credential(a).or_else(|| digest_credential(a, method));
+                credential.map(|credential| HttpEvent::Credential {
                     index,
                     header: a.header,
                     proxy: a.proxy,
@@ -310,13 +346,19 @@ impl<I: Io> Engine<'_, I> {
     }
 
     async fn read_more(&mut self, until: Option<Instant>, stats: &mut Stats) -> ReadResult {
+        if self.peer_eof {
+            return ReadResult::Eof;
+        }
         loop {
             let r = match timeout_opt(until, self.io.read(&mut self.tmp)).await {
                 Ok(r) => r,
                 Err(_) => return ReadResult::Timeout,
             };
             return match r {
-                Ok(0) => ReadResult::Eof,
+                Ok(0) => {
+                    self.peer_eof = true;
+                    ReadResult::Eof
+                }
                 Ok(n) => {
                     let n = n.min(self.tmp.len());
                     self.buf
@@ -343,18 +385,46 @@ impl<I: Io> Engine<'_, I> {
     async fn exchange(&mut self, index: u64, stats: &mut Stats) -> Flow {
         let p = self.policy;
         let last_allowed = p.max_requests.is_some_and(|m| index.saturating_add(1) >= m);
+        let rule = p.timeouts.header.as_ref();
+        let header_rate = p.timeouts.header_min_rate.as_ref();
+        let wait_start = if index == 0 {
+            self.accepted
+        } else {
+            Instant::now()
+        };
+        // The header timer may run while the engine still waits for the first byte.
+        let early_start = match p.timeouts.header_start {
+            HeaderTimerStart::FirstByte => None,
+            HeaderTimerStart::Accept => (index == 0).then_some(wait_start),
+            HeaderTimerStart::WaitStart => Some(wait_start),
+        };
 
         if self.buf.is_empty() {
-            let rule = if index == 0 {
+            let idle_rule = if index == 0 {
                 p.timeouts.initial_idle.as_ref()
             } else {
                 p.timeouts.keepalive_idle.as_ref()
             };
-            match self.read_more(deadline(rule), stats).await {
+            let header_until = early_start.and_then(|s| phase_deadline(s, rule, header_rate, 0));
+            let (until, header_first) = earliest(deadline(idle_rule), header_until);
+            match self.read_more(until, stats).await {
                 ReadResult::Data => {}
                 ReadResult::Eof => return Flow::End(EndReason::ClientClosed),
                 ReadResult::Error(e) => {
                     return Flow::End(EndReason::ReadError { kind: io_kind(&e) });
+                }
+                ReadResult::Timeout if header_first => {
+                    let u = unparseable(
+                        Bytes::new(),
+                        UnparseableCause::Timeout { phase: Phase::Head },
+                        vec![Anomaly::IncompleteAtTimeout { phase: Phase::Head }],
+                        None,
+                        p,
+                    );
+                    let ex = Exchange::Unparseable(Box::new(u));
+                    return self
+                        .on_timeout(rule, Phase::Head, index, last_allowed, ex, stats)
+                        .await;
                 }
                 ReadResult::Timeout => {
                     let u = unparseable(
@@ -366,21 +436,22 @@ impl<I: Io> Engine<'_, I> {
                     );
                     let ex = Exchange::Unparseable(Box::new(u));
                     return self
-                        .on_timeout(rule, Phase::Idle, index, last_allowed, ex, stats)
+                        .on_timeout(idle_rule, Phase::Idle, index, last_allowed, ex, stats)
                         .await;
                 }
             }
         }
 
         let first_byte_us = self.now_us();
-        let rule = p.timeouts.header.as_ref();
-        let until = deadline(rule);
+        let head_start = early_start.unwrap_or_else(Instant::now);
         let mut hs = HeadState::new();
         let end = loop {
             let step = hs.step(&self.buf, p);
             if step != HeadStep::NeedMore {
                 break HeadEnd::Step(step);
             }
+            let received = u64::try_from(self.buf.len()).unwrap_or(u64::MAX);
+            let until = phase_deadline(head_start, rule, header_rate, received);
             match self.read_more(until, stats).await {
                 ReadResult::Data => {}
                 ReadResult::Eof => break HeadEnd::Eof,
@@ -425,12 +496,28 @@ impl<I: Io> Engine<'_, I> {
                     .await
             }
             HeadEnd::Step(HeadStep::Limit(a)) => {
+                let on_limit = match &a {
+                    Anomaly::RequestLineTooLong { .. } => &p.on_limit.request_line,
+                    Anomaly::HeaderLineTooLong { .. } => &p.on_limit.header_line,
+                    Anomaly::TooManyHeaders { .. } => &p.on_limit.headers,
+                    Anomaly::HeadTooLarge { .. } => &p.on_limit.head,
+                    _ => &OnLimit::Delegate,
+                };
+                let how = match on_limit {
+                    OnLimit::Delegate => How::Handler,
+                    OnLimit::Close => How::Given(
+                        Box::new(ResponsePlan::silent(After::Close)),
+                        PlanSource::Policy,
+                    ),
+                    OnLimit::Plan { plan } => {
+                        How::Given(Box::new(plan.clone()), PlanSource::Policy)
+                    }
+                };
                 early.push(a);
                 let raw = self.buf.split().freeze();
                 let u = unparseable(raw, UnparseableCause::Limit, early, fb, p);
                 let ex = Exchange::Unparseable(Box::new(u));
-                self.answer(index, last_allowed, ex, How::Handler, lost, stats)
-                    .await
+                self.answer(index, last_allowed, ex, how, lost, stats).await
             }
             HeadEnd::Eof => {
                 early.push(Anomaly::IncompleteAtEof { phase: Phase::Head });
@@ -498,6 +585,19 @@ impl<I: Io> Engine<'_, I> {
                 .await;
             let early = match action {
                 BodyAction::Read { interim } => {
+                    let ip = &p.interim;
+                    let interim = if interim.is_empty()
+                        && ph.expect_continue
+                        && !ip.expect_continue.is_empty()
+                        && (wants_body || !ip.only_with_body)
+                        && ip
+                            .min_version
+                            .is_none_or(|min| ph.head.parsed_version.is_some_and(|v| v >= min))
+                    {
+                        ip.expect_continue.clone()
+                    } else {
+                        interim
+                    };
                     if !interim.is_empty() {
                         let plan = ResponsePlan {
                             interim,
@@ -575,14 +675,39 @@ impl<I: Io> Engine<'_, I> {
             framing_lost: framing == BodyFraming::Invalid || !complete,
             ..PostFlags::default()
         };
+        // A complete request: has the client already closed its sending side?
+        let half_closed = matches!(body_end, BodyEnd::Done | BodyEnd::Failed)
+            && match p.half_close.detect_ms {
+                Some(ms) => self.probe_eof(ms, stats).await,
+                None => false,
+            };
+        let mut anomalies = ph.sink.finish();
+        if half_closed && !anomalies.contains(&Anomaly::ClientHalfClosed) {
+            anomalies.push(Anomaly::ClientHalfClosed);
+        }
         let request = Request {
             head: ph.head,
             body,
-            anomalies: ph.sink.finish(),
+            anomalies,
             timing,
             expect_continue: ph.expect_continue,
         };
         let ex = Exchange::Request(Box::new(request));
+        if half_closed {
+            match &p.half_close.on_request {
+                OnHalfClose::Answer => {}
+                OnHalfClose::Close => {
+                    self.emit_input(index, &ex);
+                    return Flow::End(EndReason::ClientClosed);
+                }
+                OnHalfClose::Plan { plan } => {
+                    let how = How::Given(Box::new(plan.clone()), PlanSource::Policy);
+                    return self
+                        .answer(index, last_allowed, ex, how, flags, stats)
+                        .await;
+                }
+            }
+        }
         match body_end {
             BodyEnd::Eof => match p.eof.incomplete_body {
                 OnEof::Close => {
@@ -616,19 +741,53 @@ impl<I: Io> Engine<'_, I> {
         sink: &mut AnomalySink,
         stats: &mut Stats,
     ) -> Result<BodyEnd, std::io::Error> {
-        let until = deadline(self.policy.timeouts.body.as_ref());
+        let rule = self.policy.timeouts.body.as_ref();
+        let rate = self.policy.timeouts.body_min_rate.as_ref();
+        let start = Instant::now();
+        let before = stats.bytes_in;
         loop {
             match reader.advance(&self.buf, sink) {
                 BodyProgress::Done => return Ok(BodyEnd::Done),
                 BodyProgress::Failed => return Ok(BodyEnd::Failed),
                 BodyProgress::NeedMore => {}
             }
+            let received = stats.bytes_in.saturating_sub(before);
+            let until = phase_deadline(start, rule, rate, received);
             match self.read_more(until, stats).await {
                 ReadResult::Data => {}
                 ReadResult::Eof => return Ok(BodyEnd::Eof),
                 ReadResult::Timeout => return Ok(BodyEnd::Timeout),
                 ReadResult::Error(e) => return Err(e),
             }
+        }
+    }
+
+    /// Looks for the client's end of stream for up to `ms` (0: only what has arrived). Data
+    /// that arrives instead is kept for the next request and ends the wait.
+    async fn probe_eof(&mut self, ms: u64, stats: &mut Stats) -> bool {
+        if self.peer_eof {
+            return true;
+        }
+        let until = Instant::now().checked_add(Duration::from_millis(ms));
+        let r = match until {
+            // A zero wait still polls the read once: tokio polls the future before the timer.
+            Some(u) => tokio::time::timeout_at(u, self.io.read(&mut self.tmp)).await,
+            None => Ok(self.io.read(&mut self.tmp).await),
+        };
+        match r {
+            Ok(Ok(0)) => {
+                self.peer_eof = true;
+                true
+            }
+            Ok(Ok(n)) => {
+                let n = n.min(self.tmp.len());
+                self.buf
+                    .extend_from_slice(self.tmp.get(..n).unwrap_or_default());
+                stats.bytes_in = stats.bytes_in.saturating_add(n as u64);
+                false
+            }
+            // A read error is met again by the next read; a timeout means still open.
+            Ok(Err(_)) | Err(_) => false,
         }
     }
 
@@ -682,14 +841,26 @@ impl<I: Io> Engine<'_, I> {
             index,
             last_allowed,
             exchange,
+            peer_closed: self.peer_eof,
         };
-        let (plan, source) = match how {
+        let (mut plan, source) = match how {
             How::Handler => (
                 self.handler.respond(self.conn, &input).await,
                 PlanSource::Handler,
             ),
             How::Given(plan, source) => (*plan, source),
         };
+        if last_allowed {
+            let rule = &self.policy.last_request;
+            if !rule.edits.is_empty() {
+                plan.response = edit_response_head(&plan.response, &rule.edits);
+            }
+            if plan.after == After::KeepAlive
+                && let Some(a) = rule.after
+            {
+                plan.after = a;
+            }
+        }
         let w = self.execute(&plan, stats).await;
         self.emit(HttpEvent::ResponseSent {
             index,
@@ -755,7 +926,20 @@ impl<I: Io> Engine<'_, I> {
                 }
                 Flow::Next
             }
-            After::Close => Flow::End(EndReason::Plan { after }),
+            After::Close => {
+                let l = &self.policy.linger;
+                let unread = !self.buf.is_empty() || flags.framing_lost || flags.drain.is_some();
+                let linger = match l.on_close {
+                    LingerOnClose::Never => false,
+                    LingerOnClose::WhenUnread => unread,
+                    LingerOnClose::Always => true,
+                };
+                if linger {
+                    let ms = l.close_linger_ms;
+                    self.lingering_close(ms, stats).await;
+                }
+                Flow::End(EndReason::Plan { after })
+            }
             After::Reset => Flow::Reset,
             After::HalfClose { linger_ms } => {
                 self.shutdown().await;
@@ -810,15 +994,41 @@ impl<I: Io> Engine<'_, I> {
         result
     }
 
+    /// The lingering close of `After::Close` (`linger.on_close`): reads and discards for up
+    /// to `linger_ms`, with the FIN sent first or last as `linger.shutdown_first` says.
+    async fn lingering_close(&mut self, linger_ms: u64, stats: &mut Stats) {
+        let first = self.policy.linger.shutdown_first;
+        if first {
+            self.shutdown().await;
+        }
+        self.linger(linger_ms, stats).await;
+        if !first {
+            self.shutdown().await;
+        }
+    }
+
     async fn linger(&mut self, linger_ms: u64, stats: &mut Stats) {
         self.buf.clear();
+        let l = &self.policy.linger;
         let until = in_ms(linger_ms);
+        let idle = l.read_timeout_ms;
+        let max_bytes = l.max_bytes;
         let mut discarded = 0u64;
-        loop {
-            match timeout_opt(until, self.io.read(&mut self.tmp)).await {
-                Ok(Ok(n)) if n > 0 => {
+        while !self.peer_eof {
+            let step = match idle.and_then(in_ms) {
+                Some(i) => earliest(until, Some(i)).0,
+                None => until,
+            };
+            match timeout_opt(step, self.io.read(&mut self.tmp)).await {
+                Ok(Ok(0)) => {
+                    self.peer_eof = true;
+                }
+                Ok(Ok(n)) => {
                     discarded = discarded.saturating_add(n as u64);
                     stats.bytes_in = stats.bytes_in.saturating_add(n as u64);
+                    if max_bytes.is_some_and(|m| discarded >= m) {
+                        break;
+                    }
                 }
                 _ => break,
             }

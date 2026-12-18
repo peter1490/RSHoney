@@ -253,6 +253,22 @@ pub trait ShellFs: Send + Sync {
     fn set_owner(&mut self, path: &VPath, uid: u32, gid: u32) -> Result<(), FsError>;
     fn set_mtime(&mut self, path: &VPath, mtime: i64) -> Result<(), FsError>;
     fn symlink(&mut self, target: &str, link: &VPath, who: Creator) -> Result<(), FsError>;
+
+    /// Whether [`ShellFs::link`] creates hard links. When `false` (the default), `ln`
+    /// without `-s` is reported as a miss instead of being emulated.
+    fn supports_links(&self) -> bool {
+        false
+    }
+
+    /// Creates a hard link: `new` becomes another name of the object `existing` names (a
+    /// symbolic link in the last position is linked itself, not followed). Directories
+    /// cannot be linked ([`FsError::PermissionDenied`]). The default refuses with
+    /// [`FsError::Invalid`]; implementations that link also return `true` from
+    /// [`ShellFs::supports_links`].
+    fn link(&mut self, existing: &VPath, new: &VPath) -> Result<(), FsError> {
+        let _ = (existing, new);
+        Err(FsError::Invalid)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -279,6 +295,22 @@ struct Node {
     content: Option<Content>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     children: BTreeMap<String, Node>,
+    /// A name of a shared object (hard link): its metadata and content are in
+    /// [`MemFs::shared`]; `meta` keeps the kind and link target for path resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<u64>,
+}
+
+/// An object with several names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SharedObj {
+    meta: FileMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<Content>,
+    /// Names in the tree. Kept apart from `meta.nlink`, which a persona may set to any
+    /// displayed value: the object is freed when its last name goes, whatever `nlink` says.
+    #[serde(default)]
+    names: u32,
 }
 
 /// An in-memory [`ShellFs`] with size limits.
@@ -290,6 +322,11 @@ pub struct MemFs {
     next_inode: u64,
     max_bytes: u64,
     max_nodes: u64,
+    /// Objects with several names (hard links), by identifier.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    shared: BTreeMap<u64, SharedObj>,
+    #[serde(default)]
+    next_shared: u64,
 }
 
 const MAX_HOPS: usize = 16;
@@ -318,12 +355,15 @@ impl MemFs {
                 },
                 content: None,
                 children: BTreeMap::new(),
+                link: None,
             },
             used_bytes: 0,
             nodes: 1,
             next_inode: 3,
             max_bytes,
             max_nodes,
+            shared: BTreeMap::new(),
+            next_shared: 1,
         }
     }
 
@@ -342,13 +382,6 @@ impl MemFs {
                 continue;
             }
             let mtime = e.mtime.unwrap_or(spec.default_mtime);
-            let kind = e.kind.unwrap_or(if e.target.is_some() {
-                FileKind::Symlink
-            } else if e.content.is_some() || e.content_b64.is_some() || e.size.is_some() {
-                FileKind::File
-            } else {
-                FileKind::Dir
-            });
             // Parents.
             let mut cur = VPath::root();
             for c in path.parent().components() {
@@ -364,6 +397,20 @@ impl MemFs {
                         .map_err(|err| DialectError::new(&loc, err.to_string()))?;
                 }
             }
+            if let Some(t) = &e.link {
+                let target =
+                    VPath::parse(t).map_err(|err| DialectError::new(&loc, err.to_string()))?;
+                fs.link(&target, &path)
+                    .map_err(|err| DialectError::new(&loc, err.to_string()))?;
+                continue;
+            }
+            let kind = e.kind.unwrap_or(if e.target.is_some() {
+                FileKind::Symlink
+            } else if e.content.is_some() || e.content_b64.is_some() || e.size.is_some() {
+                FileKind::File
+            } else {
+                FileKind::Dir
+            });
             let who = Creator {
                 uid: e.uid.unwrap_or(0),
                 gid: e.gid.unwrap_or(0),
@@ -403,9 +450,9 @@ impl MemFs {
             };
             res.map_err(|err| DialectError::new(&loc, err.to_string()))?;
             if let Some(n) = e.nlink
-                && let Some(node) = fs.lookup_mut(&path)
+                && let Ok((meta, _)) = fs.obj_mut(&path)
             {
-                node.meta.nlink = n;
+                meta.nlink = n;
             }
         }
         Ok(fs)
@@ -430,6 +477,66 @@ impl MemFs {
             cur = cur.children.get_mut(c)?;
         }
         Some(cur)
+    }
+
+    /// Metadata of an entry (of its shared object, for a hard link).
+    fn meta_of<'a>(&'a self, n: &'a Node) -> &'a FileMeta {
+        match n.link.and_then(|id| self.shared.get(&id)) {
+            Some(s) => &s.meta,
+            None => &n.meta,
+        }
+    }
+
+    /// Content of an entry (of its shared object, for a hard link).
+    fn content_of<'a>(&'a self, n: &'a Node) -> Option<&'a Content> {
+        match n.link {
+            Some(id) => self.shared.get(&id).and_then(|s| s.content.as_ref()),
+            None => n.content.as_ref(),
+        }
+    }
+
+    /// Mutable metadata and content of the object at the resolved path `real`.
+    fn obj_mut(&mut self, real: &VPath) -> Result<(&mut FileMeta, &mut Option<Content>), FsError> {
+        let link = self.lookup(real).ok_or(FsError::NotFound)?.link;
+        match link {
+            Some(id) => {
+                let s = self.shared.get_mut(&id).ok_or(FsError::Invalid)?;
+                Ok((&mut s.meta, &mut s.content))
+            }
+            None => {
+                let n = self.lookup_mut(real).ok_or(FsError::NotFound)?;
+                Ok((&mut n.meta, &mut n.content))
+            }
+        }
+    }
+
+    /// Shared objects named in the tree at `node`, once per name.
+    fn links_in(node: &Node, out: &mut Vec<u64>) {
+        let mut stack = vec![node];
+        while let Some(n) = stack.pop() {
+            if let Some(id) = n.link {
+                out.push(id);
+            }
+            stack.extend(n.children.values());
+        }
+    }
+
+    /// One name of each object in `ids` is gone: an object left without names is freed.
+    fn unref(&mut self, ids: Vec<u64>) {
+        for id in ids {
+            let gone = match self.shared.get_mut(&id) {
+                Some(s) => {
+                    s.meta.nlink = s.meta.nlink.saturating_sub(1);
+                    s.names = s.names.saturating_sub(1);
+                    s.names == 0
+                }
+                None => false,
+            };
+            if gone && let Some(s) = self.shared.remove(&id) {
+                let b = s.content.map_or(0, |c| c.data.len() as u64);
+                self.used_bytes = self.used_bytes.saturating_sub(b);
+            }
+        }
     }
 
     /// Resolves symbolic links. With `follow_last`, a link in the last position is followed
@@ -516,11 +623,11 @@ impl MemFs {
 
     fn set_pad(&mut self, path: &VPath, pad: u64) -> Result<(), FsError> {
         let real = self.real(path, true)?;
-        let node = self.lookup_mut(&real).ok_or(FsError::NotFound)?;
-        if let Some(c) = &mut node.content {
+        let (meta, content) = self.obj_mut(&real)?;
+        if let Some(c) = content {
             c.pad = pad;
-            node.meta.size = c.len();
-            node.meta.blocks = blocks_for(node.meta.size);
+            meta.size = c.len();
+            meta.blocks = blocks_for(meta.size);
         }
         Ok(())
     }
@@ -551,6 +658,7 @@ impl MemFs {
                 },
                 content: None,
                 children: BTreeMap::new(),
+                link: None,
             },
         )
     }
@@ -569,11 +677,11 @@ impl MemFs {
 
 impl ShellFs for MemFs {
     fn stat(&self, path: &VPath) -> Result<FileMeta, FsError> {
-        self.node(path, true).map(|n| n.meta.clone())
+        self.node(path, true).map(|n| self.meta_of(n).clone())
     }
 
     fn lstat(&self, path: &VPath) -> Result<FileMeta, FsError> {
-        self.node(path, false).map(|n| n.meta.clone())
+        self.node(path, false).map(|n| self.meta_of(n).clone())
     }
 
     fn canonicalize(&self, path: &VPath) -> Result<VPath, FsError> {
@@ -586,7 +694,7 @@ impl ShellFs for MemFs {
         match n.meta.kind {
             FileKind::Dir => Err(FsError::IsADirectory),
             FileKind::File => {
-                let c = n.content.as_ref().ok_or(FsError::Invalid)?;
+                let c = self.content_of(n).ok_or(FsError::Invalid)?;
                 if c.len() > max as u64 {
                     return Err(FsError::TooLarge);
                 }
@@ -607,7 +715,7 @@ impl ShellFs for MemFs {
             .iter()
             .map(|(name, c)| DirEntry {
                 name: name.clone(),
-                meta: c.meta.clone(),
+                meta: self.meta_of(c).clone(),
             })
             .collect())
     }
@@ -647,19 +755,20 @@ impl ShellFs for MemFs {
                         pad: 0,
                     }),
                     children: BTreeMap::new(),
+                    link: None,
                 },
             )?;
         }
         let max_bytes = self.max_bytes;
         let used = self.used_bytes;
-        let node = self.lookup_mut(&real).ok_or(FsError::NotFound)?;
-        match node.meta.kind {
+        let (meta, content) = self.obj_mut(&real)?;
+        match meta.kind {
             FileKind::Dir => return Err(FsError::IsADirectory),
             FileKind::File => {}
             // Writes to devices and pipes vanish.
             _ => return Ok(()),
         }
-        let content = node.content.get_or_insert(Content {
+        let content = content.get_or_insert(Content {
             data: Vec::new(),
             pad: 0,
         });
@@ -687,9 +796,9 @@ impl ShellFs for MemFs {
             content.data = data.to_vec();
             content.pad = 0;
         }
-        node.meta.size = content.len();
-        node.meta.blocks = blocks_for(node.meta.size);
-        node.meta.mtime = who.now;
+        meta.size = content.len();
+        meta.blocks = blocks_for(meta.size);
+        meta.mtime = who.now;
         self.used_bytes = new_used;
         Ok(())
     }
@@ -714,6 +823,7 @@ impl ShellFs for MemFs {
                 },
                 content: None,
                 children: BTreeMap::new(),
+                link: None,
             },
         )
     }
@@ -737,6 +847,9 @@ impl ShellFs for MemFs {
         let (n, b) = Self::count_tree(&removed);
         self.nodes = self.nodes.saturating_sub(n);
         self.used_bytes = self.used_bytes.saturating_sub(b);
+        let mut ids = Vec::new();
+        Self::links_in(&removed, &mut ids);
+        self.unref(ids);
         Ok(())
     }
 
@@ -769,10 +882,15 @@ impl ShellFs for MemFs {
             Some(_) => return Err(FsError::NotADirectory),
             None => return Err(FsError::NotFound),
         }
-        if let Some(existing) = self.lookup(&to_real)
-            && existing.meta.kind == FileKind::Dir
-        {
-            return Err(FsError::IsADirectory);
+        if let Some(existing) = self.lookup(&to_real) {
+            if existing.meta.kind == FileKind::Dir {
+                return Err(FsError::IsADirectory);
+            }
+            // Two names of one object: nothing to do (POSIX `rename`).
+            let src_link = self.lookup(&src_real).and_then(|n| n.link);
+            if src_link.is_some() && src_link == existing.link {
+                return Ok(());
+            }
         }
         let parent = self.lookup_mut(&from_parent).ok_or(FsError::NotFound)?;
         let node = parent
@@ -788,6 +906,9 @@ impl ShellFs for MemFs {
             let (n, b) = Self::count_tree(&old);
             self.nodes = self.nodes.saturating_sub(n);
             self.used_bytes = self.used_bytes.saturating_sub(b);
+            let mut ids = Vec::new();
+            Self::links_in(&old, &mut ids);
+            self.unref(ids);
         }
         if is_dir && let Some(dest) = self.lookup_mut(&to_parent) {
             dest.meta.nlink = dest.meta.nlink.saturating_add(1);
@@ -797,23 +918,23 @@ impl ShellFs for MemFs {
 
     fn set_mode(&mut self, path: &VPath, mode: u32) -> Result<(), FsError> {
         let real = self.real(path, true)?;
-        let n = self.lookup_mut(&real).ok_or(FsError::NotFound)?;
-        n.meta.mode = mode & 0o7777;
+        let (meta, _) = self.obj_mut(&real)?;
+        meta.mode = mode & 0o7777;
         Ok(())
     }
 
     fn set_owner(&mut self, path: &VPath, uid: u32, gid: u32) -> Result<(), FsError> {
         let real = self.real(path, true)?;
-        let n = self.lookup_mut(&real).ok_or(FsError::NotFound)?;
-        n.meta.uid = uid;
-        n.meta.gid = gid;
+        let (meta, _) = self.obj_mut(&real)?;
+        meta.uid = uid;
+        meta.gid = gid;
         Ok(())
     }
 
     fn set_mtime(&mut self, path: &VPath, mtime: i64) -> Result<(), FsError> {
         let real = self.real(path, true)?;
-        let n = self.lookup_mut(&real).ok_or(FsError::NotFound)?;
-        n.meta.mtime = mtime;
+        let (meta, _) = self.obj_mut(&real)?;
+        meta.mtime = mtime;
         Ok(())
     }
 
@@ -837,8 +958,76 @@ impl ShellFs for MemFs {
                 },
                 content: None,
                 children: BTreeMap::new(),
+                link: None,
             },
         )
+    }
+
+    fn supports_links(&self) -> bool {
+        true
+    }
+
+    fn link(&mut self, existing: &VPath, new: &VPath) -> Result<(), FsError> {
+        // The source: a symbolic link in the last position is linked itself.
+        let src = self.real(existing, false)?;
+        let src_node = self.lookup(&src).ok_or(FsError::NotFound)?;
+        if src_node.meta.kind == FileKind::Dir {
+            return Err(FsError::PermissionDenied);
+        }
+        let src_link = src_node.link;
+        // The destination: checked in full before anything changes.
+        let name = new.file_name().ok_or(FsError::Exists)?.to_owned();
+        let dst_parent = self.real(&new.parent(), true)?;
+        match self.lookup(&dst_parent) {
+            Some(p) if p.meta.kind != FileKind::Dir => return Err(FsError::NotADirectory),
+            Some(p) if p.children.contains_key(&name) => return Err(FsError::Exists),
+            Some(_) => {}
+            None => return Err(FsError::NotFound),
+        }
+        if self.nodes >= self.max_nodes {
+            return Err(FsError::NoSpace);
+        }
+        // A first extra name turns the object into a shared one; its content moves, so the
+        // byte count does not change.
+        let id = match src_link {
+            Some(id) if self.shared.contains_key(&id) => id,
+            Some(_) => return Err(FsError::Invalid),
+            None => {
+                let id = self.next_shared;
+                if self.shared.contains_key(&id) {
+                    return Err(FsError::Invalid);
+                }
+                self.next_shared = self.next_shared.checked_add(1).ok_or(FsError::NoSpace)?;
+                let node = self.lookup_mut(&src).ok_or(FsError::NotFound)?;
+                let obj = SharedObj {
+                    meta: node.meta.clone(),
+                    content: node.content.take(),
+                    names: 1,
+                };
+                node.link = Some(id);
+                self.shared.insert(id, obj);
+                id
+            }
+        };
+        let obj = self.shared.get_mut(&id).ok_or(FsError::Invalid)?;
+        obj.names = obj.names.checked_add(1).ok_or(FsError::NoSpace)?;
+        obj.meta.nlink = obj.meta.nlink.saturating_add(1);
+        // The new name keeps a copy of the kind and link target for path resolution.
+        let meta = obj.meta.clone();
+        let res = self.insert_node(
+            &dst_parent.join(&name),
+            Node {
+                meta,
+                content: None,
+                children: BTreeMap::new(),
+                link: Some(id),
+            },
+        );
+        if res.is_err() {
+            // Not reachable after the checks above; keeps the counts right regardless.
+            self.unref(vec![id]);
+        }
+        res
     }
 }
 
@@ -902,6 +1091,10 @@ pub struct FsEntrySpec {
     pub nlink: Option<u32>,
     #[serde(default)]
     pub rdev: Option<(u32, u32)>,
+    /// Makes this entry a hard link to the earlier entry at this absolute path (it shares
+    /// that entry's metadata and content; other fields are ignored).
+    #[serde(default)]
+    pub link: Option<String>,
 }
 
 #[derive(Deserialize)]

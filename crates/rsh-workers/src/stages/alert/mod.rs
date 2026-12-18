@@ -11,6 +11,16 @@
 //! (`alert:<alr_id>:opened`, `…:renotified:<n>`, `…:updated:<count>`, `…:closed`), after the
 //! rate caps ([`caps`]).
 //!
+//! **Digests.** Notifications a destination's digest schedule or rate limit withheld are
+//! released by the engine as digests (on its tick when due, and every
+//! `digests.flush_every_secs` of lane time for all of them); each becomes one published
+//! [`DerivedRecord::Alert`] with action `digest`, keyed `alert:digest:<destination>:<ms>`.
+//!
+//! **State.** With an [`AlertStateStore`] (the binary hands it rsh-store's keyed documents),
+//! the engine's first-seen memory is also written to the store after each committed
+//! checkpoint and reloaded at a cold start ([`persist`]); otherwise it lives in the
+//! checkpoints only.
+//!
 //! **Partition.** `Single`: rules that need a global view are part of the default model
 //! (first-seen values, sequences keyed by actor across addresses, global deduplication and
 //! the global rate cap). The engine runs on the lane clock (event time) and draws alert
@@ -19,6 +29,7 @@
 
 mod caps;
 mod clock;
+pub mod persist;
 mod view;
 
 use std::collections::BTreeMap;
@@ -28,7 +39,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use rsh_alert::{
-    Alert, AlertAction, Engine, EngineConfig, EngineSnapshot, MemoryStateStore, RulePack,
+    Alert, AlertAction, CachedStateStore, Digest, DigestReason, Engine, EngineConfig,
+    EngineSnapshot, MemoryStateStore, RulePack, StateStore, StateWrite,
 };
 use rsh_core::Severity;
 use serde::{Deserialize, Serialize};
@@ -48,6 +60,8 @@ use crate::stages::sessionise::activity_time;
 
 use self::caps::{Capped, Caps, Pending};
 use self::clock::{LaneEnv, UNSET};
+use self::persist::{Persist, PersistTally, Warm};
+pub use self::persist::{AlertStateStore, StatePersistConfig};
 
 /// Stage name.
 pub const NAME: &str = "alert";
@@ -164,6 +178,29 @@ impl Default for InputConfig {
     }
 }
 
+/// Digest records.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DigestConfig {
+    /// Digests become records.
+    pub emit: bool,
+    /// Every this much lane time, every held digest is released (`flush_digests`), whatever
+    /// the destinations' schedules; 0 leaves the release to the schedules.
+    pub flush_every_secs: u64,
+    /// Rule name of digest records.
+    pub rule: String,
+}
+
+impl Default for DigestConfig {
+    fn default() -> Self {
+        Self {
+            emit: true,
+            flush_every_secs: 3600,
+            rule: "pipeline.alert-digest".into(),
+        }
+    }
+}
+
 /// Bounds on the text of a record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -207,6 +244,10 @@ pub struct AlertStageConfig {
     pub text: TextLimits,
     /// On a tick the lane clock advances to at least `now` minus this.
     pub tick_lag_secs: u64,
+    /// Digest records.
+    pub digests: DigestConfig,
+    /// First-seen memory in rsh-store.
+    pub state: StatePersistConfig,
 }
 
 impl Default for AlertStageConfig {
@@ -219,6 +260,8 @@ impl Default for AlertStageConfig {
             inputs: InputConfig::default(),
             text: TextLimits::default(),
             tick_lag_secs: 60,
+            digests: DigestConfig::default(),
+            state: StatePersistConfig::default(),
         }
     }
 }
@@ -282,7 +325,14 @@ impl AlertStageConfig {
         if self.rules_file.is_none() && self.engine_file.is_some() {
             return Err("engine_file is set but rules_file is not".into());
         }
-        Ok(())
+        let d = &self.digests;
+        if d.flush_every_secs > 30 * 86_400 {
+            return Err("digests.flush_every_secs must be at most 2592000".into());
+        }
+        if d.rule.is_empty() || d.rule.len() > 128 {
+            return Err("digests.rule must be 1 to 128 characters".into());
+        }
+        self.state.validate()
     }
 }
 
@@ -337,21 +387,54 @@ pub fn registration() -> StageRegistration {
             rules = pack.rules.len(),
             "alert rules loaded"
         );
+        let persist = if cfg.state.enabled {
+            setup
+                .services
+                .get::<AlertStateStore>()
+                .map(|s| Persist::new(cfg.state.clone(), s.0))
+        } else {
+            None
+        };
+        if persist.is_none() {
+            tracing::info!(
+                stage = NAME,
+                "alert first-seen memory kept in the checkpoints only (no state store)"
+            );
+        }
         let shared = Arc::new(Shared {
             cfg,
             pack,
             engine_cfg,
         });
         let env = setup.env.clone();
+        let check_only = setup.check_only;
         let factory = move |lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
             let clock = Arc::new(LaneEnv::new(env.clone()));
+            let store: Box<dyn StateStore> = match &persist {
+                Some(_) => Box::new(CachedStateStore::new(shared.cfg.state.cache.clone())),
+                None => Box::new(MemoryStateStore::default()),
+            };
             let engine = Engine::with_config(
                 shared.pack.clone(),
-                Box::new(MemoryStateStore::default()),
+                store,
                 clock.clone(),
                 shared.engine_cfg.clone(),
             )
             .map_err(|e| WorkerError::setup(NAME, format!("engine configuration: {e}")))?;
+            // Cold-start reload, in the background from the start (the first item waits
+            // for it, bounded); a restored checkpoint carries the memory as well.
+            let warm = match &persist {
+                Some(p) if !check_only && tokio::runtime::Handle::try_current().is_ok() => {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let p = p.clone();
+                    let namespaces = engine.state_namespaces();
+                    tokio::spawn(async move {
+                        let _ = tx.send(p.load(namespaces).await);
+                    });
+                    Some(rx)
+                }
+                _ => None,
+            };
             Ok(Box::new(AlertStage {
                 shared: shared.clone(),
                 engine,
@@ -359,6 +442,11 @@ pub fn registration() -> StageRegistration {
                 caps: Caps::default(),
                 ticks: 0,
                 lane,
+                persist: persist.clone(),
+                warm,
+                warm_waited: false,
+                staged: Vec::new(),
+                last_digest_flush_ms: None,
             }))
         };
         Ok(Arc::new(factory) as Arc<dyn crate::stage::LaneFactory>)
@@ -375,6 +463,12 @@ struct Snapshot {
     ticks: u64,
     engine: EngineSnapshot,
     caps: Caps,
+    /// First-seen writes taken at the barrier and not yet in the store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    state_writes: Vec<StateWrite>,
+    /// Lane time of the last forced digest release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_digest_flush_ms: Option<i64>,
 }
 
 /// The stage instance of one lane.
@@ -386,6 +480,16 @@ struct AlertStage {
     ticks: u64,
     #[allow(dead_code)]
     lane: LaneInfo,
+    /// The store of the first-seen memory.
+    persist: Option<Persist>,
+    /// The cold-start reload, until applied.
+    warm: Option<tokio::sync::oneshot::Receiver<Warm>>,
+    /// The first item already waited for the reload.
+    warm_waited: bool,
+    /// First-seen writes taken at a barrier (checkpoint id, write), oldest first.
+    staged: Vec<(u64, StateWrite)>,
+    /// Lane time of the last forced digest release.
+    last_digest_flush_ms: Option<i64>,
 }
 
 fn severity_of(s: rsh_alert::Severity) -> Severity {
@@ -496,6 +600,84 @@ fn record_of(alert: &Alert, action: &str, t: &TextLimits) -> AlertRecord {
     }
 }
 
+fn digest_reason(r: DigestReason) -> &'static str {
+    match r {
+        DigestReason::Scheduled => "scheduled",
+        DigestReason::RateLimited => "rate_limited",
+    }
+}
+
+/// The record of a released digest.
+fn digest_record(d: &Digest, rule: &str, t: &TextLimits) -> AlertRecord {
+    use std::collections::BTreeSet;
+    let mut sessions: BTreeSet<&String> = BTreeSet::new();
+    let mut actors: BTreeSet<&String> = BTreeSet::new();
+    let mut sources: BTreeSet<&String> = BTreeSet::new();
+    for item in &d.items {
+        let e = &item.alert.entities;
+        sessions.extend(e.session.iter());
+        actors.extend(e.actor.iter());
+        sources.extend(e.source.iter());
+    }
+    let severity = d
+        .by_severity
+        .keys()
+        .max()
+        .copied()
+        .map_or(Severity::Informational, severity_of);
+    let destination = clean(&d.destination, 128);
+    let mut reasons = vec![
+        format!("destination: {destination}"),
+        format!("reason: {}", digest_reason(d.reason)),
+        format!("window: {} .. {}", d.from.to_rfc3339(), d.to.to_rfc3339()),
+        format!("notifications: {}", d.total),
+        format!("alerts: {} listed, {} omitted", d.items.len(), d.omitted),
+    ];
+    for item in d.items.iter().take(t.max_listed) {
+        let a = &item.alert;
+        let held: u64 = item.reasons.values().copied().fold(0, u64::saturating_add);
+        reasons.push(format!(
+            "alert: {} {} ({:?}) x{held}",
+            a.id, a.rule_id, a.severity
+        ));
+    }
+    reasons.truncate(t.max_reasons);
+    AlertRecord {
+        rule: clean(rule, 128),
+        severity,
+        title: clean(
+            &format!(
+                "Digest for {destination}: {} notification(s) held ({})",
+                d.total,
+                digest_reason(d.reason)
+            ),
+            t.max_title_chars,
+        ),
+        dedup_key: clean(&format!("{rule}/{destination}/{}", d.to.0), 256),
+        sessions: listed(sessions.into_iter(), t.max_listed),
+        actors: listed(actors.into_iter(), t.max_listed),
+        reasons: reasons
+            .iter()
+            .map(|r| clean(r, t.max_reason_chars))
+            .collect(),
+        alert_id: None,
+        action: RecordAction::Digest,
+        status: AlertState::Open,
+        count: d.total,
+        first_seen: rsh_core::Timestamp::from_unix_millis(d.from.0),
+        last_seen: rsh_core::Timestamp::from_unix_millis(d.to.0),
+        sources: listed(sources.into_iter(), t.max_listed),
+        summary: Some(clean(
+            &format!(
+                "{} alert(s), {} notification(s) withheld from {destination}",
+                d.items.len().saturating_add(usize::try_from(d.omitted).unwrap_or(usize::MAX)),
+                d.total
+            ),
+            t.max_reason_chars,
+        )),
+    }
+}
+
 fn hints_of(alert: &Alert) -> PartitionHints {
     PartitionHints {
         session: alert.entities.session.iter().next().cloned(),
@@ -572,7 +754,28 @@ impl AlertStage {
         let text = self.cfg().text.clone();
         let mut new = Vec::new();
         let mut suppressed = 0u64;
+        let mut digests = 0u64;
         for a in actions {
+            if let AlertAction::Digest { digest } = &a {
+                digests = digests.saturating_add(1);
+                let dg = &self.cfg().digests;
+                if !dg.emit {
+                    continue;
+                }
+                let rec = digest_record(digest, &dg.rule, &text);
+                let key = format!(
+                    "alert:digest:{}:{}",
+                    crate::idempotency::sanitize_key_part(&digest.destination),
+                    digest.to.0
+                );
+                new.push((
+                    dg.rule.clone(),
+                    rec.severity,
+                    PartitionHints::default(),
+                    Derived::published(key, DerivedRecord::Alert(rec)),
+                ));
+                continue;
+            }
             let (alert, action, key) = match &a {
                 AlertAction::Opened { alert, .. } if emit.opened => {
                     (alert, "opened", format!("alert:{}:opened", alert.id))
@@ -618,6 +821,9 @@ impl AlertStage {
         }
         if suppressed > 0 {
             cx.count("firings_suppressed", suppressed);
+        }
+        if digests > 0 {
+            cx.count("digests_released", digests);
         }
         self.release(new, cx)
     }
@@ -707,6 +913,48 @@ impl AlertStage {
         actions
     }
 
+    /// Applies the cold-start reload once it is there. `wait`: block up to the configured
+    /// wait (first item only).
+    async fn apply_warm(&mut self, wait: bool, cx: &StageContext<'_>) {
+        let Some(rx) = self.warm.as_mut() else {
+            return;
+        };
+        let got = if wait {
+            let limit = self
+                .persist
+                .as_ref()
+                .map_or(Duration::ZERO, Persist::warm_wait);
+            match tokio::time::timeout(limit, rx).await {
+                Ok(r) => Some(r.ok()),
+                Err(_) => None,
+            }
+        } else {
+            match rx.try_recv() {
+                Ok(w) => Some(Some(w)),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => Some(None),
+            }
+        };
+        let Some(result) = got else {
+            if wait {
+                cx.count("state_reload_late", 1);
+            }
+            return;
+        };
+        self.warm = None;
+        let mut loaded = 0u64;
+        for (ns, entries) in result.unwrap_or_default() {
+            match self.engine.warm_state(&ns, entries) {
+                Ok(n) => loaded = loaded.saturating_add(n),
+                Err(e) => tracing::warn!(stage = NAME, error = %e, "alert state: reload refused"),
+            }
+        }
+        if loaded > 0 {
+            cx.count("state_reloaded", loaded);
+            tracing::info!(stage = NAME, entries = loaded, "alert first-seen memory reloaded");
+        }
+    }
+
     fn tick_lag_ms(&self) -> i64 {
         i64::try_from(self.cfg().tick_lag_secs)
             .unwrap_or(i64::MAX / 1000)
@@ -723,6 +971,11 @@ impl Stage for AlertStage {
     ) -> Result<(), StageError> {
         if !item.is_active() {
             return Ok(());
+        }
+        if self.warm.is_some() {
+            let wait = !self.warm_waited;
+            self.warm_waited = true;
+            self.apply_warm(wait, cx).await;
         }
         let docs = self.documents(item, cx);
         if docs.is_empty() && self.caps.queued() == 0 {
@@ -743,15 +996,82 @@ impl Stage for AlertStage {
         self.clock.advance_to(floor);
         self.ticks = self.ticks.saturating_add(1);
         self.clock.begin_tick(NAME, self.ticks);
-        let now = clock::from_ms(self.clock.clock_ms());
-        let actions = self.engine.tick(now);
+        if self.warm.is_some() {
+            self.apply_warm(false, cx).await;
+        }
+        let now_ms = self.clock.clock_ms();
+        let now = clock::from_ms(now_ms);
+        let mut actions = self.engine.tick(now);
+        let every = i64::try_from(self.cfg().digests.flush_every_secs)
+            .unwrap_or(i64::MAX / 1000)
+            .saturating_mul(1000);
+        if every > 0 && now_ms != UNSET {
+            match self.last_digest_flush_ms {
+                None => self.last_digest_flush_ms = Some(now_ms),
+                Some(last) if now_ms.saturating_sub(last) >= every => {
+                    actions.extend(self.engine.flush_digests());
+                    self.last_digest_flush_ms = Some(now_ms);
+                }
+                Some(_) => {}
+            }
+        }
         self.clock.end_item();
+        if self.persist.is_some() {
+            cx.gauge(
+                "state_writes_pending",
+                (self.engine.pending_state_writes() + self.staged.len()) as f64,
+            );
+        }
         let out = self.records(actions, cx);
         cx.gauge("open_alerts", self.engine.open_alerts().len() as f64);
         for p in out {
             cx.emit(p.derived.key.clone(), p.hints, vec![p.derived]);
         }
         Ok(())
+    }
+
+    fn before_snapshot(&mut self, checkpoint: u64) {
+        if self.persist.is_none() {
+            return;
+        }
+        // Everything written so far: the snapshot holds it until the store does.
+        let room = self.shared.cfg.state.cache.max_pending.saturating_sub(self.staged.len());
+        let writes = self.engine.take_state_writes(room);
+        self.staged
+            .extend(writes.into_iter().map(|w| (checkpoint, w)));
+    }
+
+    async fn on_checkpoint_committed(&mut self, checkpoint: u64) {
+        let Some(p) = self.persist.clone() else {
+            return;
+        };
+        let split = self.staged.partition_point(|(b, _)| *b <= checkpoint);
+        if split == 0 {
+            return;
+        }
+        let mut ready: Vec<StateWrite> = self.staged.drain(..split).map(|(_, w)| w).collect();
+        // Beyond the per-commit budget: back to the engine, taken again at the next barrier.
+        let over = if ready.len() > p.max_writes() {
+            ready.split_off(p.max_writes())
+        } else {
+            Vec::new()
+        };
+        let mut t = PersistTally::default();
+        let mut failed = p.write_all(ready, &mut t).await;
+        failed.extend(over);
+        if !failed.is_empty() {
+            self.engine.requeue_state_writes(failed);
+        }
+        if t.written > 0 || t.too_large > 0 || t.failed > 0 {
+            tracing::debug!(
+                stage = NAME,
+                written = t.written,
+                too_large = t.too_large,
+                failed = t.failed,
+                requeued = t.requeued,
+                "alert state written"
+            );
+        }
     }
 
     fn snapshot(&self) -> Result<Option<Vec<u8>>, StageError> {
@@ -761,6 +1081,8 @@ impl Stage for AlertStage {
             ticks: self.ticks,
             engine: self.engine.snapshot(),
             caps: self.caps.clone(),
+            state_writes: self.staged.iter().map(|(_, w)| w.clone()).collect(),
+            last_digest_flush_ms: self.last_digest_flush_ms,
         };
         serde_json::to_vec(&snap)
             .map(Some)
@@ -791,6 +1113,20 @@ impl Stage for AlertStage {
         }
         self.ticks = snap.ticks;
         self.caps = snap.caps;
+        self.last_digest_flush_ms = snap.last_digest_flush_ms;
+        self.staged.clear();
+        if !snap.state_writes.is_empty() {
+            if self.persist.is_some() {
+                // Not confirmed written: they go out with the next checkpoint.
+                self.engine.requeue_state_writes(snap.state_writes);
+            } else {
+                tracing::warn!(
+                    stage = NAME,
+                    writes = snap.state_writes.len(),
+                    "alert state writes in the checkpoint, but no state store: kept in memory only"
+                );
+            }
+        }
         Ok(())
     }
 }

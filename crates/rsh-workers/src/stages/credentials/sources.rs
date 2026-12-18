@@ -72,7 +72,16 @@ fn read(path: &Path) -> Result<String, String> {
 // Keys
 // ------------------------------------------------------------------------------------------
 
-/// One key in a key file.
+/// Largest key file [`KeyFile::load`] reads, bytes.
+pub const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
+
+/// Most keys of one kind in a key file.
+pub const MAX_KEY_FILE_KEYS: usize = 256;
+
+/// Longest key id in a key file, bytes.
+pub const MAX_KEY_ID_BYTES: usize = 128;
+
+/// One key in a key file, as written.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeyLine {
@@ -83,14 +92,13 @@ struct KeyLine {
     current: bool,
 }
 
-/// A key file: encryption keys and peppers.
-///
-/// ```yaml
-/// encryption:
-///   - { id: enc-2026-12, key_hex: "<64 hex digits>", current: true }
-/// peppers:
-///   - { id: pep-2026-12, key_hex: "<64 hex digits>", current: true }
-/// ```
+impl Drop for KeyLine {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key_hex.zeroize();
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeyFileDoc {
@@ -100,39 +108,193 @@ struct KeyFileDoc {
     peppers: Vec<KeyLine>,
 }
 
-fn parse_key(line: &KeyLine) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(line.key_hex.trim()).map_err(|_| format!("key `{}`: not hexadecimal", line.id))?;
-    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| format!("key `{}`: must be 32 bytes", line.id))
+/// One key of a [`KeyFile`]. The material is wiped on drop and never printed.
+pub struct KeyFileEntry {
+    /// Key id.
+    pub id: KeyId,
+    /// Whether the file marks it current (after [`KeyFile`]'s choice: exactly one entry of
+    /// each kind is current).
+    pub current: bool,
+    key: zeroize::Zeroizing<[u8; 32]>,
 }
 
-/// Loads a key file into an [`InMemoryKeyProvider`]. Error messages never contain key
-/// material.
-pub fn load_key_file(path: &Path) -> Result<InMemoryKeyProvider, String> {
-    let text = read(path)?;
-    let doc: KeyFileDoc = serde_yaml_ng::from_str(&text)
-        .map_err(|e| format!("{}: {}", path.display(), strip_values(&e.to_string())))?;
-    if doc.encryption.is_empty() || doc.peppers.is_empty() {
+impl std::fmt::Debug for KeyFileEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyFileEntry")
+            .field("id", &self.id.as_str())
+            .field("current", &self.current)
+            .field("key", &"[redacted]")
+            .finish()
+    }
+}
+
+/// The credentials key file (`stages.credentials.keys_file`), parsed: encryption keys that
+/// seal attempted secrets, and peppers that key their hashes.
+///
+/// ```yaml
+/// encryption:
+///   - { id: enc-2026-12, key_hex: "<64 hex digits>", current: true }
+/// peppers:
+///   - { id: pep-2026-12, key_hex: "<64 hex digits>", current: true }
+/// ```
+///
+/// Of each kind, the last entry marked `current` is current (the last entry when none is).
+/// Every key is loaded, so retired encryption keys still open old seals and retired peppers
+/// still serve a rotation's `previous` period. Error messages name the file and the key id,
+/// never key material. Readers other than the workers (the API's seal opener) use
+/// [`KeyFile::encryption_provider`] instead of decoding the format themselves.
+pub struct KeyFile {
+    encryption: Vec<KeyFileEntry>,
+    peppers: Vec<KeyFileEntry>,
+}
+
+impl std::fmt::Debug for KeyFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyFile")
+            .field("encryption", &self.encryption)
+            .field("peppers", &self.peppers)
+            .finish()
+    }
+}
+
+fn parse_key(line: &KeyLine, origin: &str) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    // Both buffers are wiped when dropped.
+    let bytes = zeroize::Zeroizing::new(
+        hex::decode(line.key_hex.trim())
+            .map_err(|_| format!("{origin}: key `{}` is not hexadecimal", line.id))?,
+    );
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    if bytes.len() != 32 {
+        return Err(format!("{origin}: key `{}` must be 32 bytes", line.id));
+    }
+    key.copy_from_slice(bytes.as_slice());
+    Ok(key)
+}
+
+fn entries(lines: &[KeyLine], kind: &str, origin: &str) -> Result<Vec<KeyFileEntry>, String> {
+    if lines.len() > MAX_KEY_FILE_KEYS {
         return Err(format!(
-            "{}: needs at least one encryption key and one pepper",
-            path.display()
+            "{origin}: more than {MAX_KEY_FILE_KEYS} {kind} keys"
         ));
     }
-    let keys = InMemoryKeyProvider::new();
-    let pick_current = |lines: &[KeyLine]| -> usize {
-        lines
-            .iter()
-            .rposition(|l| l.current)
-            .unwrap_or(lines.len().saturating_sub(1))
-    };
-    let ec = pick_current(&doc.encryption);
-    for (i, l) in doc.encryption.iter().enumerate() {
-        keys.add_encryption_key(KeyId::new(l.id.clone()), parse_key(l)?, i == ec);
+    let current = lines
+        .iter()
+        .rposition(|l| l.current)
+        .unwrap_or(lines.len().saturating_sub(1));
+    let mut out: Vec<KeyFileEntry> = Vec::with_capacity(lines.len());
+    for (i, l) in lines.iter().enumerate() {
+        let id = l.id.trim();
+        if id.is_empty() || id.len() > MAX_KEY_ID_BYTES {
+            return Err(format!(
+                "{origin}: {kind} key ids must be 1..={MAX_KEY_ID_BYTES} bytes"
+            ));
+        }
+        if out.iter().any(|e| e.id.as_str() == id) {
+            return Err(format!("{origin}: {kind} key `{id}` appears twice"));
+        }
+        out.push(KeyFileEntry {
+            id: KeyId::new(id.to_owned()),
+            current: i == current,
+            key: parse_key(l, origin)?,
+        });
     }
-    let pc = pick_current(&doc.peppers);
-    for (i, l) in doc.peppers.iter().enumerate() {
-        keys.add_pepper(KeyId::new(l.id.clone()), parse_key(l)?, i == pc);
+    Ok(out)
+}
+
+fn provider_of(keys: &InMemoryKeyProvider, enc: &[KeyFileEntry], peppers: &[KeyFileEntry]) {
+    for e in enc {
+        keys.add_encryption_key(e.id.clone(), *e.key, e.current);
     }
-    Ok(keys)
+    for e in peppers {
+        keys.add_pepper(e.id.clone(), *e.key, e.current);
+    }
+}
+
+impl KeyFile {
+    /// Reads and parses `path` (at most [`MAX_KEY_FILE_BYTES`]).
+    pub fn load(path: &Path) -> Result<Self, String> {
+        use std::io::Read;
+        let shown = path.display().to_string();
+        let file = std::fs::File::open(path).map_err(|e| format!("{shown}: {e}"))?;
+        let mut text = zeroize::Zeroizing::new(String::new());
+        file.take(MAX_KEY_FILE_BYTES.saturating_add(1))
+            .read_to_string(&mut text)
+            .map_err(|e| format!("{shown}: {e}"))?;
+        if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_KEY_FILE_BYTES {
+            return Err(format!(
+                "{shown}: larger than {MAX_KEY_FILE_BYTES} bytes"
+            ));
+        }
+        Self::parse(&text, &shown)
+    }
+
+    /// Parses key-file text; `origin` names it in errors.
+    pub fn parse(text: &str, origin: &str) -> Result<Self, String> {
+        let doc: KeyFileDoc = serde_yaml_ng::from_str(text)
+            .map_err(|e| format!("{origin}: {}", strip_values(&e.to_string())))?;
+        Ok(Self {
+            encryption: entries(&doc.encryption, "encryption", origin)?,
+            peppers: entries(&doc.peppers, "pepper", origin)?,
+        })
+    }
+
+    /// The encryption keys, in file order.
+    pub fn encryption_keys(&self) -> &[KeyFileEntry] {
+        &self.encryption
+    }
+
+    /// The peppers, in file order.
+    pub fn peppers(&self) -> &[KeyFileEntry] {
+        &self.peppers
+    }
+
+    /// Id of the current encryption key.
+    pub fn current_encryption_key_id(&self) -> Option<&KeyId> {
+        self.encryption.iter().find(|e| e.current).map(|e| &e.id)
+    }
+
+    /// Id of the current pepper.
+    pub fn current_pepper_id(&self) -> Option<&KeyId> {
+        self.peppers.iter().find(|e| e.current).map(|e| &e.id)
+    }
+
+    /// Every key in a provider. Needs at least one encryption key and one pepper (the
+    /// credentials stage seals and hashes).
+    pub fn provider(&self) -> Result<InMemoryKeyProvider, String> {
+        if self.encryption.is_empty() || self.peppers.is_empty() {
+            return Err("key file needs at least one encryption key and one pepper".to_owned());
+        }
+        let keys = InMemoryKeyProvider::new();
+        provider_of(&keys, &self.encryption, &self.peppers);
+        Ok(keys)
+    }
+
+    /// The encryption keys only, for a reader that opens seals and never hashes (peppers
+    /// are left out of its memory). Needs at least one encryption key.
+    pub fn encryption_provider(&self) -> Result<InMemoryKeyProvider, String> {
+        if self.encryption.is_empty() {
+            return Err("key file has no encryption key".to_owned());
+        }
+        let keys = InMemoryKeyProvider::new();
+        provider_of(&keys, &self.encryption, &[]);
+        Ok(keys)
+    }
+}
+
+/// Loads a key file into an [`InMemoryKeyProvider`] holding every key (see [`KeyFile`]).
+/// Error messages never contain key material.
+pub fn load_key_file(path: &Path) -> Result<InMemoryKeyProvider, String> {
+    KeyFile::load(path)?
+        .provider()
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Loads only the encryption keys of a key file (see [`KeyFile::encryption_provider`]): what
+/// a seal opener needs. Error messages never contain key material.
+pub fn load_encryption_keys(path: &Path) -> Result<InMemoryKeyProvider, String> {
+    KeyFile::load(path)?
+        .encryption_provider()
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// YAML errors may quote the offending text; keep only the location.

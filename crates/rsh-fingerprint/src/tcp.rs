@@ -8,8 +8,10 @@
 //!   The p0f-style raw form ([`TcpSignature::p0f_raw`]) writes `observed+distance` instead;
 //! * `olen` — IPv4 options length in bytes (0 for IPv6);
 //! * `mss` — MSS option value, `0` when absent;
-//! * `wsize,scale` — raw TCP window (always decimal here; p0f may print `mss*N`, kept in
-//!   details as `window_multiple`) and window-scale shift, `0` when absent;
+//! * `wsize,scale` — TCP window as p0f writes it in a raw signature (`mss*N` or `mtu*N` when
+//!   the window is a multiple of an MSS or MTU candidate, see [`window_form`], else the
+//!   decimal value) and window-scale shift, `0` when absent. [`TcpSignature::raw_window_signature`]
+//!   keeps the decimal window;
 //! * `olayout` — option kinds in order: `eol+N` (N padding bytes after EOL), `nop`, `mss`,
 //!   `ws`, `sok`, `sack`, `ts`, `?K` for any other kind K;
 //! * `quirks` — comma-separated, in this order: `df`, `id+`, `id-`, `ecn`, `0+`, `flow`,
@@ -17,8 +19,9 @@
 //!   `bad`;
 //! * `pclass` — `0` without payload, `+` with payload.
 //!
-//! The quirk definitions follow the p0f v3 README. Implemented from that description; not
-//! compared with p0f output.
+//! The quirk definitions follow the p0f v3 README. The window normalisation follows p0f v3's
+//! `detect_win_multi` (`fp_tcp.c`) and the MTU inference its `fingerprint_mtu` (`fp_mtu.c`).
+//! Implemented from those sources; not compared with p0f output.
 
 use std::net::IpAddr;
 
@@ -143,7 +146,13 @@ pub struct TcpPacket {
     pub options_malformed: bool,
     /// Payload bytes present after the TCP header (as captured).
     pub payload_len: usize,
+    /// The first payload bytes (at most [`PAYLOAD_HEAD`]), to recognise the protocol.
+    #[serde(default)]
+    pub payload_head: Vec<u8>,
 }
+
+/// Payload bytes kept in [`TcpPacket::payload_head`].
+pub const PAYLOAD_HEAD: usize = 16;
 
 fn parse_options(raw: &[u8]) -> (Vec<TcpOption>, bool) {
     let mut out = Vec::new();
@@ -219,7 +228,70 @@ struct IpPart {
     payload_end: usize,
 }
 
-fn parse_ipv4(p: &[u8]) -> Result<IpPart, FingerprintError> {
+const PROTO_TCP: u8 = 6;
+const PROTO_UDP: u8 = 17;
+
+fn not_proto(want: u8) -> &'static str {
+    if want == PROTO_UDP {
+        "IP payload is not UDP"
+    } else {
+        "IP payload is not TCP"
+    }
+}
+
+/// A UDP datagram with the IP fields the JA4+ latency and protocol fingerprints use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdpPacket {
+    /// 4 or 6.
+    pub ip_version: u8,
+    /// Source address.
+    pub src: IpAddr,
+    /// Destination address.
+    pub dst: IpAddr,
+    /// TTL / hop limit.
+    pub ttl: u8,
+    /// Source port.
+    pub src_port: u16,
+    /// Destination port.
+    pub dst_port: u16,
+    /// UDP payload as captured (bounded by the UDP length field).
+    pub payload: Vec<u8>,
+}
+
+/// Parses a raw IPv4 or IPv6 packet (starting at the IP header) carrying UDP.
+pub fn parse_udp_packet(packet: &[u8]) -> Result<UdpPacket, FingerprintError> {
+    let ip = match packet.first().map(|b| b >> 4) {
+        Some(4) => parse_ipv4(packet, PROTO_UDP)?,
+        Some(6) => parse_ipv6(packet, PROTO_UDP)?,
+        Some(_) => return Err(FingerprintError::Malformed("not an IP packet".into())),
+        None => return Err(FingerprintError::Truncated("empty packet")),
+    };
+    let seg = packet
+        .get(ip.payload_start..ip.payload_end)
+        .ok_or(FingerprintError::Truncated("UDP header"))?;
+    let mut r = Reader::new(seg);
+    let src_port = r.u16().ok_or(FingerprintError::Truncated("UDP header"))?;
+    let dst_port = r.u16().ok_or(FingerprintError::Truncated("UDP header"))?;
+    let len = usize::from(r.u16().ok_or(FingerprintError::Truncated("UDP header"))?);
+    let _csum = r.u16().ok_or(FingerprintError::Truncated("UDP header"))?;
+    // A length below the header (0 for IPv6 jumbograms) means "up to the IP payload end".
+    let body = if len >= 8 {
+        r.take_up_to(len.saturating_sub(8))
+    } else {
+        r.rest()
+    };
+    Ok(UdpPacket {
+        ip_version: ip.version,
+        src: ip.src,
+        dst: ip.dst,
+        ttl: ip.ttl,
+        src_port,
+        dst_port,
+        payload: body.to_vec(),
+    })
+}
+
+fn parse_ipv4(p: &[u8], want: u8) -> Result<IpPart, FingerprintError> {
     let mut r = Reader::new(p);
     let vihl = r.u8().ok_or(FingerprintError::Truncated("IPv4 header"))?;
     let ihl = usize::from(vihl & 0x0f) * 4;
@@ -242,8 +314,8 @@ fn parse_ipv4(p: &[u8]) -> Result<IpPart, FingerprintError> {
     if p.len() < ihl {
         return Err(FingerprintError::Truncated("IPv4 options"));
     }
-    if proto != 6 {
-        return Err(FingerprintError::Unsupported("IP payload is not TCP"));
+    if proto != want {
+        return Err(FingerprintError::Unsupported(not_proto(want)));
     }
     if frag & 0x1fff != 0 {
         return Err(FingerprintError::Unsupported("non-first IPv4 fragment"));
@@ -275,7 +347,7 @@ fn parse_ipv4(p: &[u8]) -> Result<IpPart, FingerprintError> {
     })
 }
 
-fn parse_ipv6(p: &[u8]) -> Result<IpPart, FingerprintError> {
+fn parse_ipv6(p: &[u8], want: u8) -> Result<IpPart, FingerprintError> {
     let mut r = Reader::new(p);
     let first = r.u32().ok_or(FingerprintError::Truncated("IPv6 header"))?;
     let payload_len = usize::from(r.u16().ok_or(FingerprintError::Truncated("IPv6 header"))?);
@@ -295,7 +367,7 @@ fn parse_ipv6(p: &[u8]) -> Result<IpPart, FingerprintError> {
     // Walk at most 8 extension headers.
     for _ in 0..8 {
         match next {
-            6 => break,
+            n if n == want => break,
             0 | 43 | 60 => {
                 let nh = r
                     .u8()
@@ -331,10 +403,10 @@ fn parse_ipv6(p: &[u8]) -> Result<IpPart, FingerprintError> {
                 ext.push(next);
                 next = nh;
             }
-            _ => return Err(FingerprintError::Unsupported("IPv6 payload is not TCP")),
+            _ => return Err(FingerprintError::Unsupported(not_proto(want))),
         }
     }
-    if next != 6 {
+    if next != want {
         return Err(FingerprintError::LimitExceeded("IPv6 extension headers"));
     }
     let start = r.position();
@@ -359,8 +431,8 @@ fn parse_ipv6(p: &[u8]) -> Result<IpPart, FingerprintError> {
 /// Parses a raw IPv4 or IPv6 packet (starting at the IP header) carrying TCP.
 pub fn parse_packet(packet: &[u8]) -> Result<TcpPacket, FingerprintError> {
     let ip = match packet.first().map(|b| b >> 4) {
-        Some(4) => parse_ipv4(packet)?,
-        Some(6) => parse_ipv6(packet)?,
+        Some(4) => parse_ipv4(packet, PROTO_TCP)?,
+        Some(6) => parse_ipv6(packet, PROTO_TCP)?,
         Some(_) => return Err(FingerprintError::Malformed("not an IP packet".into())),
         None => return Err(FingerprintError::Truncated("empty packet")),
     };
@@ -409,6 +481,7 @@ pub fn parse_packet(packet: &[u8]) -> Result<TcpPacket, FingerprintError> {
         options_raw: options_raw.to_vec(),
         options_malformed,
         payload_len: r.remaining(),
+        payload_head: r.take_up_to(PAYLOAD_HEAD).to_vec(),
     })
 }
 
@@ -421,6 +494,109 @@ pub fn initial_ttl(ttl: u8) -> u8 {
         65..=128 => 128,
         _ => 255,
     }
+}
+
+/// Header bytes of a minimal IPv4 + TCP packet (p0f `MIN_TCP4`).
+const MIN_TCP4: u32 = 40;
+/// Header bytes of a minimal IPv6 + TCP packet (p0f `MIN_TCP6`).
+const MIN_TCP6: u32 = 60;
+
+/// How the window is written in a signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "form", rename_all = "snake_case")]
+pub enum WindowForm {
+    /// The decimal window.
+    #[default]
+    Value,
+    /// `mss*N`.
+    MssMultiple {
+        /// N.
+        factor: u16,
+    },
+    /// `mtu*N`.
+    MtuMultiple {
+        /// N.
+        factor: u16,
+    },
+}
+
+/// p0f's window multiplier detection (`detect_win_multi`): the first candidate that divides
+/// the window, in p0f's order — MSS; MSS - 12 when timestamps are on (TSval non-zero); the
+/// MSS of a 1500-byte IPv4 MTU, and minus 12; the same for IPv6 (IPv6 only); then as MTU:
+/// MSS + 40, MSS + the packet's own header length, MSS + 60 (IPv6 only), 1500; then the
+/// peer's SYN MSS and minus 12 (SYN-ACK only). Nothing when the window is 0 or the MSS
+/// below 100.
+pub fn window_form(
+    window: u16,
+    mss: u16,
+    tsval_nonzero: bool,
+    ipv6: bool,
+    header_len: u32,
+    peer_syn_mss: Option<u16>,
+) -> WindowForm {
+    let win = u32::from(window);
+    let mss = u32::from(mss);
+    if win == 0 || mss < 100 {
+        return WindowForm::Value;
+    }
+    let mut candidates: Vec<(u32, bool)> = Vec::with_capacity(12);
+    candidates.push((mss, false));
+    if tsval_nonzero {
+        candidates.push((mss.saturating_sub(12), false));
+    }
+    candidates.push((1500 - MIN_TCP4, false));
+    candidates.push((1500 - MIN_TCP4 - 12, false));
+    if ipv6 {
+        candidates.push((1500 - MIN_TCP6, false));
+        candidates.push((1500 - MIN_TCP6 - 12, false));
+    }
+    candidates.push((mss.saturating_add(MIN_TCP4), true));
+    candidates.push((mss.saturating_add(header_len), true));
+    if ipv6 {
+        candidates.push((mss.saturating_add(MIN_TCP6), true));
+    }
+    candidates.push((1500, true));
+    if let Some(peer) = peer_syn_mss.filter(|m| *m > 0) {
+        candidates.push((u32::from(peer), false));
+        candidates.push((u32::from(peer).saturating_sub(12), false));
+    }
+    for (div, mtu) in candidates {
+        if div != 0 && win % div == 0 {
+            let factor = u16::try_from(win / div).unwrap_or(u16::MAX);
+            return if mtu {
+                WindowForm::MtuMultiple { factor }
+            } else {
+                WindowForm::MssMultiple { factor }
+            };
+        }
+    }
+    WindowForm::Value
+}
+
+/// The link MTU p0f infers from the MSS (`fingerprint_mtu`): MSS + 40 over IPv4, MSS + 60
+/// over IPv6. `None` without an MSS.
+pub fn inferred_mtu(mss: Option<u16>, ip_version: u8) -> Option<u16> {
+    let mss = mss.filter(|m| *m > 0)?;
+    let add = if ip_version == 6 { MIN_TCP6 } else { MIN_TCP4 };
+    u16::try_from(u32::from(mss).saturating_add(add)).ok()
+}
+
+/// One entry of a link-type table: an exact MTU and its label (p0f's `[mtu]` section). The
+/// crate ships no table; load one compiled from a reference database.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MtuLabel {
+    /// The MTU.
+    pub mtu: u16,
+    /// What it indicates (for example a link or tunnel type).
+    pub label: String,
+}
+
+/// The label of `mtu` in `table` (exact match, first entry wins), as p0f does.
+pub fn link_type(mtu: u16, table: &[MtuLabel]) -> Option<&str> {
+    table
+        .iter()
+        .find(|e| e.mtu == mtu)
+        .map(|e| e.label.as_str())
 }
 
 /// A passive TCP signature.
@@ -448,15 +624,33 @@ pub struct TcpSignature {
     pub payload: bool,
     /// Whether the packet was a SYN-ACK.
     pub syn_ack: bool,
+    /// How the window is written in the signature.
+    #[serde(default)]
+    pub window_form: WindowForm,
+    /// IP plus TCP header bytes, options included (IPv6 extension headers excluded).
+    #[serde(default)]
+    pub header_len: u32,
 }
 
 impl TcpSignature {
+    fn window_text(&self) -> String {
+        match self.window_form {
+            WindowForm::Value => self.window.to_string(),
+            WindowForm::MssMultiple { factor } => format!("mss*{factor}"),
+            WindowForm::MtuMultiple { factor } => format!("mtu*{factor}"),
+        }
+    }
+
     fn tail(&self) -> String {
+        self.tail_with(&self.window_text())
+    }
+
+    fn tail_with(&self, window: &str) -> String {
         format!(
             "{}:{}:{},{}:{}:{}:{}",
             self.ip_options_len,
             self.mss.unwrap_or(0),
-            self.window,
+            window,
             self.window_scale.unwrap_or(0),
             self.olayout.join(","),
             self.quirks.join(","),
@@ -480,20 +674,43 @@ impl TcpSignature {
         )
     }
 
-    /// `mss*N` when the window is a non-zero multiple of the MSS (p0f notation), if any.
+    /// The normalised signature with the decimal window instead of `mss*N` / `mtu*N`.
+    pub fn raw_window_signature(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.ip_version,
+            self.initial_ttl,
+            self.tail_with(&self.window.to_string())
+        )
+    }
+
+    /// `mss*N` or `mtu*N` when the window is written as a multiple (p0f notation), if any.
     pub fn window_multiple(&self) -> Option<String> {
-        let mss = self.mss.filter(|m| *m > 0)?;
-        (self.window > 0 && self.window.is_multiple_of(mss))
-            .then(|| format!("mss*{}", self.window / mss))
+        match self.window_form {
+            WindowForm::Value => None,
+            _ => Some(self.window_text()),
+        }
+    }
+
+    /// The link MTU inferred from the MSS (see [`inferred_mtu`]).
+    pub fn inferred_mtu(&self) -> Option<u16> {
+        inferred_mtu(self.mss, self.ip_version)
     }
 }
 
 /// Builds the signature of a parsed packet.
 pub fn signature(p: &TcpPacket) -> TcpSignature {
+    signature_with_peer_mss(p, None)
+}
+
+/// Builds the signature of a SYN-ACK knowing the MSS of the SYN it answers, which p0f also
+/// tries as a window divisor.
+pub fn signature_with_peer_mss(p: &TcpPacket, peer_syn_mss: Option<u16>) -> TcpSignature {
     let mut olayout = Vec::new();
     let mut mss = None;
     let mut ws = None;
     let mut ts1_zero = false;
+    let mut tsval_nonzero = false;
     let mut ts2_nonzero = false;
     let mut eol_nonzero = false;
     for o in &p.options {
@@ -518,6 +735,7 @@ pub fn signature(p: &TcpPacket) -> TcpSignature {
             TcpOption::Sack { .. } => "sack".into(),
             TcpOption::Timestamp { tsval, tsecr } => {
                 ts1_zero |= *tsval == 0;
+                tsval_nonzero |= *tsval != 0;
                 ts2_nonzero |= *tsecr != 0;
                 "ts".into()
             }
@@ -555,7 +773,29 @@ pub fn signature(p: &TcpPacket) -> TcpSignature {
     q(eol_nonzero, "opt+");
     q(ws.is_some_and(|w| w > 14), "exws");
     q(p.options_malformed, "bad");
+    let ip_hdr = if v4 {
+        20usize.saturating_add(p.ip_options_len)
+    } else {
+        40
+    };
+    let header_len = u32::try_from(
+        ip_hdr
+            .saturating_add(20)
+            .saturating_add(p.options_raw.len()),
+    )
+    .unwrap_or(u32::MAX);
+    let syn_ack = f & flags::SYN != 0 && f & flags::ACK != 0;
+    let window_form = window_form(
+        p.window,
+        mss.unwrap_or(0),
+        tsval_nonzero,
+        !v4,
+        header_len,
+        peer_syn_mss.filter(|_| syn_ack),
+    );
     TcpSignature {
+        window_form,
+        header_len,
         ip_version: p.ip_version,
         ttl: p.ttl,
         initial_ttl: initial_ttl(p.ttl),
@@ -566,13 +806,15 @@ pub fn signature(p: &TcpPacket) -> TcpSignature {
         olayout,
         quirks: quirks.into_iter().map(str::to_owned).collect(),
         payload: p.payload_len > 0,
-        syn_ack: f & flags::SYN != 0 && f & flags::ACK != 0,
+        syn_ack,
     }
 }
 
 /// TCP SYN or SYN-ACK fingerprint of a raw packet. Fails if the packet is neither.
 /// Kind is [`FingerprintKind::TcpSyn`] or [`FingerprintKind::TcpSynAck`]; value is the
-/// normalised signature, `raw_string` the p0f raw form.
+/// normalised signature, `raw_string` the p0f raw form. Details: `observed_ttl`,
+/// `window_multiple`, `raw_window` (the signature with the decimal window), `inferred_mtu`,
+/// `ipv6_ext_headers`, `src`, `dst`, `dst_port`.
 pub fn tcp_fingerprint(packet: &[u8]) -> Result<Fingerprint, FingerprintError> {
     let p = parse_packet(packet)?;
     if p.flags & flags::SYN == 0 {
@@ -587,6 +829,8 @@ pub fn tcp_fingerprint(packet: &[u8]) -> Result<Fingerprint, FingerprintError> {
     Ok(Fingerprint::new(kind, s.signature(), Some(s.p0f_raw()))
         .with_detail("observed_ttl", s.ttl)
         .with_detail("window_multiple", s.window_multiple())
+        .with_detail("raw_window", s.raw_window_signature())
+        .with_detail("inferred_mtu", s.inferred_mtu())
         .with_detail("ipv6_ext_headers", p.ipv6_ext_headers.clone())
         .with_detail("src", p.src.to_string())
         .with_detail("dst", p.dst.to_string())
@@ -716,11 +960,15 @@ mod tests {
         let s = signature(&p);
         assert_eq!(
             s.signature(),
-            "4:64:0:1460:64240,7:mss,sok,ts,nop,ws:df,id+:0"
+            "4:64:0:1460:mss*44,7:mss,sok,ts,nop,ws:df,id+:0"
         );
         assert_eq!(
             s.p0f_raw(),
-            "4:64+0:0:1460:64240,7:mss,sok,ts,nop,ws:df,id+:0"
+            "4:64+0:0:1460:mss*44,7:mss,sok,ts,nop,ws:df,id+:0"
+        );
+        assert_eq!(
+            s.raw_window_signature(),
+            "4:64:0:1460:64240,7:mss,sok,ts,nop,ws:df,id+:0"
         );
         assert_eq!(s.window_multiple(), Some("mss*44".to_owned()));
     }

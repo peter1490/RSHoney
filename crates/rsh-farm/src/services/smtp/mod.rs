@@ -156,6 +156,7 @@ impl SmtpInstance {
             desc.ntlm_persona.as_deref(),
             &offered,
             auth.clone(),
+            tls.tls.as_deref(),
             &mut warnings,
         )?;
         if !persona.auth.mechanisms.is_empty() && !any_account_for(ctx, rsh_proto_smtp::SERVICE) {

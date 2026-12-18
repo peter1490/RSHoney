@@ -194,14 +194,18 @@ pub struct CombineConfig {
     pub min_report_confidence: f64,
     /// Confidence of a `pack_route` contribution.
     pub pack_route_confidence: f64,
+    /// Confidence of a certain finding (a vuln-pack signature on a route annotated with its
+    /// pack). Default [`crate::defaults::CERTAIN_CONFIDENCE`].
+    pub certain_confidence: f64,
 }
 
 impl Default for CombineConfig {
     fn default() -> Self {
         Self {
-            max_uncertain_confidence: 0.99,
-            min_report_confidence: 0.2,
-            pack_route_confidence: 0.3,
+            max_uncertain_confidence: crate::defaults::MAX_UNCERTAIN_CONFIDENCE,
+            min_report_confidence: crate::defaults::MIN_REPORT_CONFIDENCE,
+            pack_route_confidence: crate::defaults::PACK_ROUTE_CONFIDENCE,
+            certain_confidence: crate::defaults::CERTAIN_CONFIDENCE,
         }
     }
 }
@@ -278,7 +282,7 @@ pub(crate) fn combine(
                 .iter()
                 .any(|c| c.source == SourceKind::PackSignature);
             let confidence = if certain {
-                1.0
+                cfg.certain_confidence.clamp(0.0, 1.0)
             } else {
                 let items: Vec<(SourceKind, f64)> =
                     members.iter().map(|c| (c.source, c.confidence)).collect();

@@ -20,6 +20,7 @@ sha1 = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+tokio = { workspace = true }
 
 aes = "0.9"
 cbc = "0.2"

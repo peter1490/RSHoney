@@ -128,6 +128,36 @@ pub enum AnomalyKind {
         /// Flags byte.
         flags: u8,
     },
+    /// A would-be replica asked for the binary log or registered itself (its password, if
+    /// any, is reported as a credential).
+    ReplicationCommand {
+        /// `binlog_dump`, `binlog_dump_gtid` or `register_replica`.
+        command: String,
+        /// Server id the replica gives.
+        server_id: u32,
+        /// Flags (dumps).
+        flags: u16,
+        /// Binary log file asked for.
+        file: Option<String>,
+        /// Position asked for.
+        position: Option<u64>,
+        /// Bytes of the GTID set.
+        gtid_bytes: Option<u32>,
+        /// Host the replica reports.
+        host: Option<String>,
+        /// User the replica reports.
+        user: Option<String>,
+        /// Port the replica reports.
+        port: Option<u16>,
+    },
+    /// A cursor could not be opened within `session.cursors` limits: the rows were sent at
+    /// once, as for a statement without a cursor.
+    CursorLimit {
+        /// Cursors already open.
+        open: usize,
+        /// Bytes the open cursors hold.
+        bytes: usize,
+    },
     /// The handshake response after TLS carries other capability flags than the SSL
     /// request (the persona says which ones the engine used).
     TlsCapabilitiesDiffer {

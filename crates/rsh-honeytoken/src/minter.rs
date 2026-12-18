@@ -8,12 +8,14 @@ use rsh_base::{Env, unix_seconds};
 use crate::envelope::{Layout, Payload, Tier, open, seal, week_of};
 use crate::error::{HoneytokenError, Result};
 use crate::keys::{DerivedKeys, KeyId, KeyState, Keyring, expand};
-use crate::kind::{AssembleContext, CarrierDomain, SealedPart, TokenKind, kind_secret};
+use crate::kind::{
+    AssembleContext, CarrierDomain, DecoyKeyPair, SealedPart, TokenKind, kind_secret,
+};
 use crate::scanner::Scanner;
 use crate::spec::KindSpec;
 use crate::types::{
     Discriminator, DiscriminatorCode, ExactValue, KeyStanding, Placement, PlacementId, Token,
-    TokenPart,
+    TokenPart, TokenTrip,
 };
 
 /// Minter configuration.
@@ -136,6 +138,67 @@ impl Engine {
 
     pub(crate) fn kind_index(&self, id: &str) -> Option<usize> {
         self.kinds.iter().position(|k| k.id() == id)
+    }
+
+    /// The other text carriers of the token a MAC `trip` came from, re-sealed with the same
+    /// placement, discriminator code and issue week: `(role, rendering)`. Carriers whose
+    /// payload cannot be reconstructed (discriminator field of another width, unknown issue
+    /// week) are skipped.
+    pub(crate) fn reseal_siblings(&self, trip: &TokenTrip) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let Some(kid) = trip.key_id else {
+            return out;
+        };
+        let Some(keys) = self.keyring.derived_by_id(kid) else {
+            return out;
+        };
+        let Some(ki) = self.kind_index(&trip.kind) else {
+            return out;
+        };
+        let Some(kind) = self.kinds.get(ki) else {
+            return out;
+        };
+        for &ci in self.by_kind.get(ki).map(Vec::as_slice).unwrap_or_default() {
+            let Some(entry) = self.carriers.get(ci) else {
+                continue;
+            };
+            let Some(carrier) = kind.carriers().get(entry.carrier) else {
+                continue;
+            };
+            if carrier.role == trip.role {
+                continue;
+            }
+            let CarrierDomain::Text(format) = &carrier.domain else {
+                continue;
+            };
+            let tier = entry.layout.tier;
+            if trip.placement.0 > tier.max_placement() {
+                continue;
+            }
+            let disc = match trip.discriminator {
+                None => 0,
+                Some(code) if u32::from(code.bits) == tier.disc_bits() => code.value,
+                Some(_) => continue,
+            };
+            let week = match (tier.week_bits(), trip.issued_week) {
+                (0, _) => 0,
+                (bits, Some(w)) => week_bucket(w, bits),
+                (_, None) => continue,
+            };
+            let payload = Payload {
+                placement: trip.placement.0,
+                disc,
+                week,
+            };
+            let Some(value) = seal(keys, &entry.domain, format.size(), entry.layout, payload)
+            else {
+                continue;
+            };
+            if let Some(text) = format.render(&value) {
+                out.push((carrier.role.clone(), text));
+            }
+        }
+        out
     }
 }
 
@@ -441,6 +504,28 @@ impl Minter {
             return Err(HoneytokenError::UnknownKind(kind.to_owned()));
         }
         Ok(kind_secret(keys, kind, label, len.min(4096)))
+    }
+
+    /// The asymmetric key pair the decoy application needs to accept tokens of `kind` minted
+    /// under `key_id` (RS*/ES* JWTs): private key (PKCS#8 PEM), public key (SPKI PEM) and JWK.
+    /// Deterministic in (platform key, kind).
+    pub fn decoy_key_pair(&self, kind: &str, key_id: KeyId) -> Result<DecoyKeyPair> {
+        let keys = self
+            .engine
+            .keyring
+            .derived_by_id(key_id)
+            .ok_or(HoneytokenError::KeyUnavailable(key_id))?;
+        let k = self
+            .engine
+            .kind_index(kind)
+            .and_then(|i| self.engine.kinds.get(i))
+            .ok_or_else(|| HoneytokenError::UnknownKind(kind.to_owned()))?;
+        let secret = |label: &str, len: usize| kind_secret(keys, kind, label, len.min(4096));
+        k.decoy_key_pair(&secret).unwrap_or_else(|| {
+            Err(HoneytokenError::Descriptor(format!(
+                "kind `{kind}` has no asymmetric decoy key"
+            )))
+        })
     }
 
     /// A scanner sharing this minter's keys and kinds. `env` supplies scan time (issue-week

@@ -43,6 +43,24 @@ pub struct MyServiceDescriptor {
     pub limits: SessionLimits,
     /// Event bridge bounds.
     pub bridge: BridgeLimits,
+    /// Server-wide state shared by the decoy's connections, as one server process keeps it.
+    /// Optional: absent, connection ids are drawn from the persona's range and no
+    /// `caching_sha2_password` cache is kept (every login takes full authentication).
+    #[serde(default)]
+    pub server: Option<ServerState>,
+}
+
+/// What one MySQL server keeps across its connections, per decoy (kept across rebuilds of
+/// the decoy, reset when the node restarts, as a server restart resets it).
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerState {
+    /// The first connection id after a start; each connection takes the next one (MySQL
+    /// 8.4: 9, the ids below belong to its background threads).
+    pub first_connection_id: u32,
+    /// Accounts the `caching_sha2_password` cache holds at most (persona
+    /// `auth.fast_auth: cached`); `FLUSH PRIVILEGES` empties it.
+    pub auth_cache_capacity: usize,
 }
 
 /// Which statements are stored as captured files and how they are answered.

@@ -437,6 +437,7 @@ fn invalid_configuration_is_refused() {
             signatures: rsh_script::SignaturePolicy {
                 required: true,
                 trusted_keys: vec![],
+                ..rsh_script::SignaturePolicy::default()
             },
             ..HostConfig::default()
         },
@@ -444,6 +445,7 @@ fn invalid_configuration_is_refused() {
             signatures: rsh_script::SignaturePolicy {
                 required: false,
                 trusted_keys: vec!["zz".into()],
+                ..rsh_script::SignaturePolicy::default()
             },
             ..HostConfig::default()
         },

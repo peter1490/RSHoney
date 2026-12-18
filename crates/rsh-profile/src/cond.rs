@@ -7,8 +7,8 @@ use rsh_base::ConnInfo;
 
 use crate::request::{RequestParts, normalise};
 use crate::spec::{
-    AuthStateSpec, BytesMatchSpec, ConditionSpec, FieldFromSpec, NormaliseSpec, OccurrenceSpec,
-    OrderModeSpec, RangeSpec,
+    AuthFailureSpec, AuthStateSpec, BytesMatchSpec, ConditionSpec, CountScopeSpec, FieldFromSpec,
+    NormaliseSpec, OccurrenceSpec, OrderModeSpec, RangeSpec,
 };
 use crate::state::{FlowInstance, FlowValue};
 use crate::template::FlowNames;
@@ -155,10 +155,11 @@ impl BytesMatcher {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PatSeg {
     Lit(Vec<u8>),
-    Param {
-        prefix: Vec<u8>,
-        name: String,
-        suffix: Vec<u8>,
+    /// `lits[0] {names[0]} lits[1] {names[1]} … lits[n]`: one literal more than parameters;
+    /// the literals between two parameters are not empty.
+    Params {
+        lits: Vec<Vec<u8>>,
+        names: Vec<String>,
     },
 }
 
@@ -192,44 +193,76 @@ impl PathPattern {
         let mut rest = None;
         let mut names: Vec<String> = Vec::new();
         for (i, part) in parts.iter().enumerate() {
-            let open = part.find('{');
-            let close = part.find('}');
-            match (open, close) {
-                (None, None) => segs.push(PatSeg::Lit(part.as_bytes().to_vec())),
-                (Some(o), Some(c)) if o < c => {
-                    if part[c + 1..].contains(['{', '}']) || part[..o].contains('}') {
-                        return Err(format!("segment `{part}` has more than one parameter"));
-                    }
-                    let inner = &part[o + 1..c];
-                    if let Some(name) = inner.strip_suffix('*') {
-                        if o != 0 || c + 1 != part.len() || i + 1 != parts.len() {
-                            return Err(format!("`{{{inner}}}` must be the whole last segment"));
-                        }
-                        if !valid_param_name(name) {
-                            return Err(format!("invalid parameter name `{name}`"));
-                        }
-                        if names.iter().any(|n| n == name) {
-                            return Err(format!("duplicate parameter `{name}`"));
-                        }
-                        names.push(name.to_owned());
-                        rest = Some(name.to_owned());
-                    } else {
-                        if !valid_param_name(inner) {
-                            return Err(format!("invalid parameter name `{inner}`"));
-                        }
-                        if names.iter().any(|n| n == inner) {
-                            return Err(format!("duplicate parameter `{inner}`"));
-                        }
-                        names.push(inner.to_owned());
-                        segs.push(PatSeg::Param {
-                            prefix: part.as_bytes()[..o].to_vec(),
-                            name: inner.to_owned(),
-                            suffix: part.as_bytes()[c + 1..].to_vec(),
-                        });
-                    }
-                }
-                _ => return Err(format!("unbalanced braces in segment `{part}`")),
+            if !part.contains(['{', '}']) {
+                segs.push(PatSeg::Lit(part.as_bytes().to_vec()));
+                continue;
             }
+            // Split the segment into literals and `{name}` placeholders.
+            let mut lits: Vec<Vec<u8>> = Vec::new();
+            let mut seg_names: Vec<String> = Vec::new();
+            let mut cur = *part;
+            loop {
+                let Some(o) = cur.find('{') else {
+                    if cur.contains('}') {
+                        return Err(format!("unbalanced braces in segment `{part}`"));
+                    }
+                    lits.push(cur.as_bytes().to_vec());
+                    break;
+                };
+                let lit = &cur[..o];
+                if lit.contains('}') {
+                    return Err(format!("unbalanced braces in segment `{part}`"));
+                }
+                if !seg_names.is_empty() && lit.is_empty() {
+                    return Err(format!(
+                        "segment `{part}` has two adjacent parameters; separate them with literal text"
+                    ));
+                }
+                let after = &cur[o + 1..];
+                let c = after
+                    .find('}')
+                    .ok_or_else(|| format!("unbalanced braces in segment `{part}`"))?;
+                let inner = &after[..c];
+                if inner.contains('{') {
+                    return Err(format!("unbalanced braces in segment `{part}`"));
+                }
+                lits.push(lit.as_bytes().to_vec());
+                seg_names.push(inner.to_owned());
+                cur = &after[c + 1..];
+            }
+            if let [only] = seg_names.as_slice()
+                && let Some(name) = only.strip_suffix('*')
+            {
+                let whole = lits.iter().all(Vec::is_empty);
+                if !whole || i + 1 != parts.len() {
+                    return Err(format!("`{{{only}}}` must be the whole last segment"));
+                }
+                if !valid_param_name(name) {
+                    return Err(format!("invalid parameter name `{name}`"));
+                }
+                if names.iter().any(|n| n == name) {
+                    return Err(format!("duplicate parameter `{name}`"));
+                }
+                names.push(name.to_owned());
+                rest = Some(name.to_owned());
+                continue;
+            }
+            for n in &seg_names {
+                if n.ends_with('*') {
+                    return Err(format!("`{{{n}}}` must be the whole last segment"));
+                }
+                if !valid_param_name(n) {
+                    return Err(format!("invalid parameter name `{n}`"));
+                }
+                if names.iter().any(|x| x == n) {
+                    return Err(format!("duplicate parameter `{n}`"));
+                }
+                names.push(n.clone());
+            }
+            segs.push(PatSeg::Params {
+                lits,
+                names: seg_names,
+            });
         }
         Ok(Self {
             segs,
@@ -238,6 +271,59 @@ impl PathPattern {
             ci,
             names,
         })
+    }
+
+    /// First position at or after `from` where `needle` occurs in `hay`.
+    fn find_from(&self, hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+        let tail = hay.get(from..)?;
+        if needle.is_empty() || needle.len() > tail.len() {
+            return None;
+        }
+        tail.windows(needle.len())
+            .position(|w| self.lit_eq(w, needle))
+            .and_then(|p| p.checked_add(from))
+    }
+
+    /// Captures of one multi-parameter segment: each parameter but the last ends at the
+    /// first occurrence of the literal after it (leftmost split); every capture is non-empty.
+    fn match_params(
+        &self,
+        lits: &[Vec<u8>],
+        names: &[String],
+        part: &[u8],
+        out: &mut Vec<(String, Vec<u8>)>,
+    ) -> Option<()> {
+        let first = lits.first()?;
+        let last = lits.last()?;
+        let min = first
+            .len()
+            .checked_add(last.len())?
+            .checked_add(names.len())?;
+        if part.len() < min {
+            return None;
+        }
+        let (head, tail) = part.split_at(first.len());
+        let (mid, end) = tail.split_at(tail.len().checked_sub(last.len())?);
+        if !self.lit_eq(head, first) || !self.lit_eq(end, last) {
+            return None;
+        }
+        let mut pos = 0usize;
+        let count = names.len();
+        for (k, name) in names.iter().enumerate() {
+            if k + 1 == count {
+                let v = mid.get(pos..)?;
+                if v.is_empty() {
+                    return None;
+                }
+                out.push((name.clone(), v.to_vec()));
+                break;
+            }
+            let sep = lits.get(k + 1)?;
+            let at = self.find_from(mid, sep, pos.checked_add(1)?)?;
+            out.push((name.clone(), mid.get(pos..at)?.to_vec()));
+            pos = at.checked_add(sep.len())?;
+        }
+        Some(())
     }
 
     fn lit_eq(&self, a: &[u8], b: &[u8]) -> bool {
@@ -275,21 +361,8 @@ impl PathPattern {
                         return None;
                     }
                 }
-                PatSeg::Param {
-                    prefix,
-                    name,
-                    suffix,
-                } => {
-                    let min = prefix.len().checked_add(suffix.len())?.checked_add(1)?;
-                    if part.len() < min {
-                        return None;
-                    }
-                    let (head, tail) = part.split_at(prefix.len());
-                    let (mid, end) = tail.split_at(tail.len() - suffix.len());
-                    if !self.lit_eq(head, prefix) || !self.lit_eq(end, suffix) {
-                        return None;
-                    }
-                    out.push((name.clone(), mid.to_vec()));
+                PatSeg::Params { lits, names } => {
+                    self.match_params(lits, names, part, &mut out)?;
                 }
             }
         }
@@ -354,6 +427,11 @@ pub(crate) enum Cond {
     Auth {
         state: AuthStateSpec,
         extractor: Option<usize>,
+        failure: Option<AuthFailureSpec>,
+    },
+    RequestCount {
+        scope: CountScopeSpec,
+        range: Range,
     },
 }
 
@@ -520,12 +598,35 @@ pub(crate) fn compile_cond(
                 ),
                 None => None,
             };
+            if a.failure.is_some() && a.state != AuthStateSpec::Failed {
+                return Err(here("`failure` goes with `state: failed`".into()));
+            }
             Cond::Auth {
                 state: a.state,
                 extractor,
+                failure: a.failure,
             }
         }
+        ConditionSpec::RequestCount(r) => Cond::RequestCount {
+            scope: r.scope,
+            range: Range {
+                min: r.min,
+                max: r.max,
+            },
+        },
     })
+}
+
+/// Where an extractor's authentication stands after this request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AuthPhase {
+    /// A verdict was reached (`accepted` says which).
+    #[default]
+    Done,
+    /// A multi-leg exchange continues: the answer carries the challenge.
+    Challenge,
+    /// The client's token or response was malformed, out of sequence or stale.
+    Failed,
 }
 
 /// Result of credential extraction for one extractor.
@@ -533,6 +634,36 @@ pub(crate) fn compile_cond(
 pub(crate) struct AuthRecord {
     pub extractor: usize,
     pub accepted: bool,
+    pub phase: AuthPhase,
+    /// Why, when `phase` is [`AuthPhase::Failed`].
+    pub failure: Option<AuthFailureSpec>,
+}
+
+/// Request counts this request sees (this request included), by scope; `None` when the
+/// profile reads no count of that scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RequestCounts {
+    pub session: Option<i64>,
+    pub actor: Option<i64>,
+    pub decoy: Option<i64>,
+}
+
+impl RequestCounts {
+    pub(crate) fn get(&self, scope: CountScopeSpec) -> Option<i64> {
+        match scope {
+            CountScopeSpec::Session => self.session,
+            CountScopeSpec::Actor => self.actor,
+            CountScopeSpec::Decoy => self.decoy,
+        }
+    }
+
+    pub(crate) fn set(&mut self, scope: CountScopeSpec, v: i64) {
+        match scope {
+            CountScopeSpec::Session => self.session = Some(v),
+            CountScopeSpec::Actor => self.actor = Some(v),
+            CountScopeSpec::Decoy => self.decoy = Some(v),
+        }
+    }
 }
 
 /// What conditions are evaluated against.
@@ -542,6 +673,7 @@ pub(crate) struct EvalInput<'a> {
     pub params: &'a [(String, Vec<u8>)],
     pub flows: &'a [FlowInstance],
     pub auth: &'a [AuthRecord],
+    pub counts: RequestCounts,
 }
 
 fn order_matches(actual: &[&[u8]], wanted: &[Vec<u8>], mode: OrderModeSpec) -> bool {
@@ -688,20 +820,59 @@ impl Cond {
                 }
                 text.as_ref().is_none_or(|m| m.matches(&v.to_bytes()))
             }
-            Cond::Auth { state, extractor } => {
+            Cond::Auth {
+                state,
+                extractor,
+                failure,
+            } => {
                 let relevant: Vec<&AuthRecord> = i
                     .auth
                     .iter()
                     .filter(|a| extractor.is_none_or(|e| e == a.extractor))
                     .collect();
+                let done = || relevant.iter().filter(|a| a.phase == AuthPhase::Done);
                 match state {
                     AuthStateSpec::None => relevant.is_empty(),
-                    AuthStateSpec::Accepted => relevant.iter().any(|a| a.accepted),
+                    AuthStateSpec::Accepted => done().any(|a| a.accepted),
                     AuthStateSpec::Rejected => {
-                        !relevant.is_empty() && relevant.iter().all(|a| !a.accepted)
+                        done().next().is_some() && done().all(|a| !a.accepted)
                     }
+                    AuthStateSpec::Challenged => {
+                        relevant.iter().any(|a| a.phase == AuthPhase::Challenge)
+                    }
+                    AuthStateSpec::Failed => relevant.iter().any(|a| {
+                        a.phase == AuthPhase::Failed && failure.is_none_or(|f| a.failure == Some(f))
+                    }),
                 }
             }
+            Cond::RequestCount { scope, range } => {
+                i.counts.get(*scope).is_some_and(|n| range.contains(n))
+            }
+        }
+    }
+
+    /// Whether evaluating this condition reads the request body.
+    pub(crate) fn reads_body(&self) -> bool {
+        match self {
+            Cond::All(v) | Cond::Any(v) => v.iter().any(Cond::reads_body),
+            Cond::Not(c) => c.reads_body(),
+            Cond::Body { .. } => true,
+            Cond::Field { from, .. } => *from == FieldFromSpec::Form,
+            _ => false,
+        }
+    }
+
+    /// Adds the scopes of the request counts this condition reads to `out`.
+    pub(crate) fn count_scopes(&self, out: &mut Vec<CountScopeSpec>) {
+        match self {
+            Cond::All(v) | Cond::Any(v) => v.iter().for_each(|c| c.count_scopes(out)),
+            Cond::Not(c) => c.count_scopes(out),
+            Cond::RequestCount { scope, .. } => {
+                if !out.contains(scope) {
+                    out.push(*scope);
+                }
+            }
+            _ => {}
         }
     }
 }

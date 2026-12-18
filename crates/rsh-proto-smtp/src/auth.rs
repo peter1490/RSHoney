@@ -72,6 +72,74 @@ pub(crate) fn split_cram(b: &[u8]) -> (Vec<u8>, Vec<u8>) {
     }
 }
 
+/// A bearer-token response (XOAUTH2 or OAUTHBEARER).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct OAuthResponse {
+    /// `user=` (XOAUTH2) or the GS2 `a=` authorisation identity (OAUTHBEARER).
+    pub user: Option<Vec<u8>>,
+    /// The token after `auth=Bearer `.
+    pub token: Option<Vec<u8>>,
+    /// `host=` and `port=` (OAUTHBEARER), as sent.
+    pub host: Option<Vec<u8>>,
+    pub port: Option<Vec<u8>>,
+}
+
+/// Value of `key=` in a `^A`-separated key/value list.
+fn kv_fields(b: &[u8], out: &mut OAuthResponse) {
+    for field in b.split(|&x| x == 0x01) {
+        let Some(eq) = field.iter().position(|&x| x == b'=') else {
+            continue;
+        };
+        let (k, v) = field.split_at(eq);
+        let v = v.get(1..).unwrap_or(&[]);
+        if k.eq_ignore_ascii_case(b"user") {
+            out.user = Some(v.to_vec());
+        } else if k.eq_ignore_ascii_case(b"auth") {
+            let token = match v.iter().position(|&x| x == b' ') {
+                Some(sp)
+                    if v.get(..sp)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(b"Bearer")) =>
+                {
+                    trim_ws(v.get(sp + 1..).unwrap_or(&[]))
+                }
+                _ => v,
+            };
+            out.token = Some(token.to_vec());
+        } else if k.eq_ignore_ascii_case(b"host") {
+            out.host = Some(v.to_vec());
+        } else if k.eq_ignore_ascii_case(b"port") {
+            out.port = Some(v.to_vec());
+        }
+    }
+}
+
+/// Parses `user=<u>^Aauth=Bearer <t>^A^A`. `None` when no `auth=` field is present.
+pub(crate) fn parse_xoauth2(b: &[u8]) -> Option<OAuthResponse> {
+    let mut out = OAuthResponse::default();
+    kv_fields(b, &mut out);
+    out.token.is_some().then_some(out)
+}
+
+/// Parses an RFC 7628 client response: `gs2-header ^A kvpairs ^A`. The GS2 header is
+/// `n,a=<authzid>,` (or `y,`/`p=…`). `None` when it does not have that shape.
+pub(crate) fn parse_oauthbearer(b: &[u8]) -> Option<OAuthResponse> {
+    let sep = b.iter().position(|&x| x == 0x01)?;
+    let (gs2, rest) = b.split_at(sep);
+    let mut parts = gs2.split(|&x| x == b',');
+    let flag = parts.next()?;
+    if !matches!(flag.first(), Some(b'n' | b'y' | b'p')) {
+        return None;
+    }
+    let mut out = OAuthResponse::default();
+    for p in parts {
+        if let Some(a) = p.strip_prefix(b"a=") {
+            out.user = Some(a.to_vec());
+        }
+    }
+    kv_fields(rest.get(1..).unwrap_or(&[]), &mut out);
+    out.token.is_some().then_some(out)
+}
+
 /// Hex HMAC-MD5 of `challenge` keyed with `password` (RFC 2195).
 pub(crate) fn cram_md5_digest(password: &[u8], challenge: &[u8]) -> Option<String> {
     let mut mac = <Hmac<Md5> as KeyInit>::new_from_slice(password).ok()?;

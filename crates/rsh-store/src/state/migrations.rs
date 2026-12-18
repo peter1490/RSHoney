@@ -52,6 +52,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "pipeline",
         sql: include_str!("sql/0003_pipeline.sql"),
     },
+    Migration {
+        version: 4,
+        name: "intake",
+        sql: include_str!("sql/0004_intake.sql"),
+    },
 ];
 
 /// The schema version this build expects: the last migration, with a checksum over all of
@@ -99,6 +104,17 @@ pub fn render_init_files() -> Vec<(String, String)> {
 pub fn pipeline_tables_ddl() -> String {
     let mut s = String::new();
     for t in super::pipeline::tables() {
+        s.push_str(&t.ddl());
+        s.push('\n');
+    }
+    s
+}
+
+/// The intake tables of migration 4 as generated from their specifications
+/// ([`super::pipeline::intake_tables`]).
+pub fn intake_tables_ddl() -> String {
+    let mut s = String::new();
+    for t in super::pipeline::intake_tables() {
         s.push_str(&t.ddl());
         s.push('\n');
     }

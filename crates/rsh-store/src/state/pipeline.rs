@@ -3,7 +3,9 @@
 //! triage works on.
 //!
 //! They arrive with migration 0003 and are listed by [`super::model::all_tables`], not by
-//! [`super::model::tables`] (whose set is frozen with migration 0002). Every value an
+//! [`super::model::tables`] (whose set is frozen with migration 0002). Migration 0004 adds the
+//! intake tables ([`intake_tables`]): protected credential records, late enrichment updates
+//! and quarantined events, which the workers wrote only as generic documents before. Every value an
 //! attacker could influence (paths, user names, user agents, tool names…) is stored as data
 //! and bound as a parameter; the writers bound list lengths and text sizes.
 //!
@@ -29,6 +31,12 @@ pub mod kind {
         Finding => "fnd",
         /// A link between two sources, or a source and something else.
         SourceLink => "slk",
+        /// A protected credential record (migration 0004).
+        CredentialRecord => "crd",
+        /// A full enrichment result that arrived after its event (migration 0004).
+        EnrichmentUpdate => "enu",
+        /// An event the pipeline quarantined (migration 0004).
+        Quarantine => "qrn",
     }
 }
 
@@ -330,7 +338,177 @@ entity! {
     }
 }
 
-/// The pipeline tables, in creation order.
+entity! {
+    /// A protected credential record (rsh-credintel), as the credentials stage produced it:
+    /// the capture context, the user name as received, keyed hashes and the shape of the
+    /// secret. It holds no clear secret and no sealed material: those stay in the record's
+    /// document, which only the reveal path reads. Rows follow the credential retention
+    /// (`RetentionPolicy::credentials_days`, [`crate::jobs::Jobs::expire_credentials`]).
+    pub struct CredentialRow {
+        table: "credential_records",
+        id: kind::CredentialRecord,
+        fields: {
+            /// rsh-credintel record identifier (`cred_…`).
+            record_id: String,
+            /// The pipeline's record key (idempotence).
+            record_key: String,
+            /// Record format version.
+            schema_version: i64,
+            /// Capture time.
+            observed_at: Timestamp,
+            /// Decoy.
+            decoy_id: Option<String>,
+            /// Product profile served.
+            product: Option<String>,
+            /// Engine protocol (`ssh`, `http`…).
+            service: String,
+            /// Source address.
+            source_ip: Option<IpAddr>,
+            /// Source port.
+            source_port: Option<i64>,
+            /// Session.
+            session_id: Option<String>,
+            /// Source class from enrichment.
+            source_class: Option<String>,
+            /// Whether the decoy is an internal tripwire.
+            internal_decoy: bool,
+            /// Mechanism (`password`, `ntlm`, `basic`…).
+            mechanism: String,
+            /// User name as received (lossy text, bounded).
+            username: Option<String>,
+            /// Domain, realm or database as received (bounded).
+            auth_domain: Option<String>,
+            /// Client-declared workstation (bounded).
+            workstation: Option<String>,
+            /// Keyed hash of the canonical user name, `<key id>:<hex>`.
+            user_hash: Option<String>,
+            /// Kind of secret (`none`, `plaintext`, `challenge_response`, `hash`, `public_key`).
+            secret_kind: String,
+            /// Scheme of a challenge–response or hash, algorithm of a public key.
+            secret_scheme: Option<String>,
+            /// Keyed hash of the full secret, `<key id>:<hex>` (grouping and equality).
+            secret_hash: Option<String>,
+            /// Keyed hash of the (user name, secret) pair, `<key id>:<hex>`.
+            pair_hash: Option<String>,
+            /// SHA-256 fingerprint of an offered public key.
+            public_key_fingerprint: Option<String>,
+            /// Length of the secret as received, bytes.
+            secret_len: i64,
+            /// Whether the sealed copy was truncated.
+            truncated: bool,
+            /// Whether sealed material includes an offline-cracking line.
+            crackable: bool,
+            /// Whether sealed material exists (in the record's document).
+            sealed: bool,
+            /// Shape features of a clear-text password and other open detail (bounded).
+            detail: serde_json::Value,
+        },
+        unique: [["record_id"]],
+        references: [],
+        checks: [],
+        indexes: [["observed_at"], ["source_ip"], ["session_id"], ["secret_hash"], ["user_hash"]],
+        soft_delete: false,
+        history: false,
+    }
+}
+
+entity! {
+    /// A full enrichment result that completed after its event was processed: what changed
+    /// and the main facts of the new context, the full context bounded in `context`.
+    pub struct EnrichmentRow {
+        table: "enrichment_updates",
+        id: kind::EnrichmentUpdate,
+        fields: {
+            /// The pipeline's record key (idempotence).
+            record_key: String,
+            /// Source address.
+            source_ip: Option<IpAddr>,
+            /// Session of the event that requested it.
+            session_id: Option<String>,
+            /// Key of the event that requested it.
+            event_key: String,
+            /// When the enrichment completed.
+            enriched_at: Timestamp,
+            /// Fields that differ from the fast-path context.
+            changed: Vec<String>,
+            /// Autonomous system.
+            asn: Option<i64>,
+            /// Its organisation.
+            as_org: Option<String>,
+            /// Country (ISO 3166 alpha-2).
+            country: Option<String>,
+            /// Reverse DNS name.
+            reverse_dns: Option<String>,
+            /// Whether the name resolves back to the address.
+            reverse_dns_confirmed: bool,
+            /// Network classes set (`hosting`, `tor`, `research_scanner`…).
+            classes: Vec<String>,
+            /// Whether the address is on an allow-list.
+            allow_listed: bool,
+            /// The full context (bounded).
+            context: serde_json::Value,
+        },
+        unique: [["record_key"]],
+        references: [],
+        checks: [],
+        indexes: [["enriched_at"], ["source_ip"], ["session_id"]],
+        soft_delete: false,
+        history: false,
+    }
+}
+
+entity! {
+    /// An event the pipeline quarantined, with the reason. The payload itself is not stored
+    /// here (it is in the dead-letter stream); only its digest and length.
+    pub struct QuarantineRow {
+        table: "quarantines",
+        id: kind::Quarantine,
+        fields: {
+            /// The pipeline's record key (idempotence).
+            record_key: String,
+            /// Stage that quarantined it.
+            stage: String,
+            /// Reason code (`oversize`, `malformed_json`, `schema_mismatch`…).
+            code: String,
+            /// Detail (sanitised, bounded).
+            detail: String,
+            /// Bus subject.
+            subject: Option<String>,
+            /// Stream.
+            stream: Option<String>,
+            /// Sequence in the stream.
+            stream_sequence: Option<i64>,
+            /// Producer.
+            producer: Option<String>,
+            /// SHA-256 of the payload, hexadecimal.
+            payload_sha256: String,
+            /// Payload size, bytes.
+            payload_len: i64,
+            /// When it was quarantined (pipeline clock).
+            quarantined_at: Timestamp,
+        },
+        unique: [["record_key"]],
+        references: [],
+        checks: [],
+        indexes: [["quarantined_at"], ["code"], ["producer"]],
+        soft_delete: false,
+        history: false,
+    }
+}
+
+/// The intake tables of migration 0004 (credential records, enrichment updates, quarantines),
+/// in creation order.
+pub fn intake_tables() -> Vec<&'static super::table::TableSpec> {
+    use super::entity::Entity;
+    vec![
+        CredentialRow::TABLE,
+        EnrichmentRow::TABLE,
+        QuarantineRow::TABLE,
+    ]
+}
+
+/// The pipeline tables of migration 0003, in creation order (the intake tables of migration
+/// 0004 are [`intake_tables`]).
 pub fn tables() -> Vec<&'static super::table::TableSpec> {
     use super::entity::Entity;
     vec![

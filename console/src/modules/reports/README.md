@@ -32,8 +32,8 @@ rendering → ready (or failed for PDF) one read at a time. Validation and `next
 
 ## Gaps
 
-- The contract serves no rendered content: "read as a page" is not possible; the page says so
-  and offers the file. The download assumes the renderer stores its output in the object store
-  under the digest (`downloadObject`); the API's README says there is no download route yet.
+- Rendered output is served only as an attachment (`downloadObject` by `ReportOutput.sha256`,
+  the four formats: HTML, Markdown, JSON, PDF): "read as a page" is not offered, and an HTML
+  report is never rendered in the console.
 - No update, pause or delete of schedules; nothing runs schedules yet.
 - The rendering state is not a catalog field: the list cannot be filtered on it.

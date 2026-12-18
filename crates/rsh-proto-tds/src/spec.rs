@@ -279,8 +279,95 @@ pub enum SqlType {
         /// Maximum length.
         len: u32,
     },
+    /// `real` (fixed).
+    Flt4,
+    /// `money` (fixed).
+    Money,
+    /// `smallmoney` (fixed).
+    SmallMoney,
+    /// `smalldatetime` (fixed).
+    SmallDatetime,
+    /// Nullable money of `len` bytes (4: `smallmoney`, 8: `money`).
+    MoneyN {
+        /// Width.
+        len: u8,
+    },
+    /// `decimal(precision, scale)`.
+    Decimal {
+        /// Precision (1–38).
+        precision: u8,
+        /// Scale (0–precision).
+        scale: u8,
+    },
+    /// `numeric(precision, scale)`.
+    Numeric {
+        /// Precision (1–38).
+        precision: u8,
+        /// Scale (0–precision).
+        scale: u8,
+    },
+    /// `date`.
+    Date,
+    /// `time(scale)`.
+    Time {
+        /// Fractional-second scale (0–7).
+        scale: u8,
+    },
+    /// `datetime2(scale)`.
+    DateTime2 {
+        /// Fractional-second scale (0–7).
+        scale: u8,
+    },
+    /// `datetimeoffset(scale)`.
+    DateTimeOffset {
+        /// Fractional-second scale (0–7).
+        scale: u8,
+    },
+    /// `xml` without a schema collection.
+    Xml,
+    /// `text`; the column carries no table name.
+    Text {
+        /// Declared maximum length.
+        len: u32,
+        /// Collation.
+        collation: Collation,
+    },
+    /// `ntext`; the column carries no table name.
+    NText {
+        /// Declared maximum length.
+        len: u32,
+        /// Collation.
+        collation: Collation,
+    },
+    /// `image`; the column carries no table name.
+    Image {
+        /// Declared maximum length.
+        len: u32,
+    },
     /// Any `TYPE_INFO`, given as raw bytes.
     Raw(HexBytes),
+}
+
+/// Bytes of a `decimal` / `numeric` value (sign included) for a precision.
+fn decimal_len(precision: u8) -> Result<u8, CodecError> {
+    Ok(match precision {
+        1..=9 => 5,
+        10..=19 => 9,
+        20..=28 => 13,
+        29..=38 => 17,
+        _ => {
+            return Err(CodecError::Limit(format!(
+                "precision {precision} outside 1..=38"
+            )));
+        }
+    })
+}
+
+fn checked_scale(scale: u8) -> Result<u8, CodecError> {
+    if scale > 7 {
+        return Err(CodecError::Limit(format!("scale {scale} outside 0..=7")));
+    }
+    Ok(scale)
 }
 
 impl SqlType {
@@ -361,6 +448,60 @@ impl SqlType {
                 collation: None,
             },
             SqlType::Variant { len } => TypeInfo::Variant { len: *len },
+            SqlType::Flt4 => TypeInfo::Fixed { ty: code::FLT4 },
+            SqlType::Money => TypeInfo::Fixed { ty: code::MONEY },
+            SqlType::SmallMoney => TypeInfo::Fixed { ty: code::MONEY4 },
+            SqlType::SmallDatetime => TypeInfo::Fixed { ty: code::DATETIM4 },
+            SqlType::MoneyN { len } => TypeInfo::ByteLen {
+                ty: code::MONEYN,
+                len: *len,
+            },
+            SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale } => {
+                if scale > precision {
+                    return Err(CodecError::Limit(format!(
+                        "scale {scale} above precision {precision}"
+                    )));
+                }
+                TypeInfo::Decimal {
+                    ty: if matches!(self, SqlType::Decimal { .. }) {
+                        code::DECIMALN
+                    } else {
+                        code::NUMERICN
+                    },
+                    len: decimal_len(*precision)?,
+                    precision: *precision,
+                    scale: *scale,
+                }
+            }
+            SqlType::Date => TypeInfo::Date,
+            SqlType::Time { scale } => TypeInfo::Scaled {
+                ty: code::TIMEN,
+                scale: checked_scale(*scale)?,
+            },
+            SqlType::DateTime2 { scale } => TypeInfo::Scaled {
+                ty: code::DATETIME2N,
+                scale: checked_scale(*scale)?,
+            },
+            SqlType::DateTimeOffset { scale } => TypeInfo::Scaled {
+                ty: code::DATETIMEOFFSETN,
+                scale: checked_scale(*scale)?,
+            },
+            SqlType::Xml => TypeInfo::Xml { schema: None },
+            SqlType::Text { len, collation } => TypeInfo::LongLen {
+                ty: code::TEXT,
+                len: *len,
+                collation: Some(collation.0),
+            },
+            SqlType::NText { len, collation } => TypeInfo::LongLen {
+                ty: code::NTEXT,
+                len: *len,
+                collation: Some(collation.0),
+            },
+            SqlType::Image { len } => TypeInfo::LongLen {
+                ty: code::IMAGE,
+                len: *len,
+                collation: None,
+            },
             SqlType::Raw(h) => {
                 let mut c = crate::codec::Cursor::new(&h.0);
                 let t = crate::codec::types::parse_type_info(&mut c)?;
@@ -554,14 +695,20 @@ fn encode_value_spec(
                 code::BIGVARCHAR | code::BIGCHAR | code::TEXT => {
                     Ok(RawValue::new(text_to_single_byte(&s)))
                 }
-                code::BIGVARBINARY | code::BIGBINARY => Ok(RawValue::new(s.into_bytes())),
-                _ => {
-                    let i: i64 = s
-                        .trim()
-                        .parse()
-                        .map_err(|_| format!("`{s}` is not an integer for this column"))?;
-                    encode_int(t, i)
+                code::BIGVARBINARY | code::BIGBINARY | code::IMAGE => {
+                    Ok(RawValue::new(s.into_bytes()))
                 }
+                code::XML => Ok(RawValue::new(ucs2::encode(&s))),
+                _ => match crate::codec::values::encode_text(t, &s) {
+                    Some(b) => Ok(RawValue::new(b)),
+                    None => {
+                        let i: i64 = s
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("`{s}` is not a value for this column"))?;
+                        encode_int(t, i)
+                    }
+                },
             }
         }
     }
@@ -576,12 +723,18 @@ fn encode_int(t: &TypeInfo, i: i64) -> Result<RawValue, String> {
             code::INT4 => int_bytes(i, 4),
             code::INT8 => int_bytes(i, 8),
             code::FLT8 => Some((i as f64).to_le_bytes().to_vec()),
+            code::FLT4 => Some((i as f32).to_le_bytes().to_vec()),
+            code::MONEY | code::MONEY4 => {
+                crate::codec::values::encode_text(&TypeInfo::Fixed { ty: *ty }, &i.to_string())
+            }
             _ => None,
         },
+        TypeInfo::Decimal { .. } => crate::codec::values::encode_text(t, &i.to_string()),
         TypeInfo::ByteLen { ty, len } => match *ty {
             code::INTN | code::BITN => int_bytes(i, usize::from(*len)),
             code::FLTN if *len == 8 => Some((i as f64).to_le_bytes().to_vec()),
             code::FLTN if *len == 4 => Some((i as f32).to_le_bytes().to_vec()),
+            code::MONEYN => crate::codec::values::encode_text(t, &i.to_string()),
             _ => None,
         },
         TypeInfo::ShortLen { ty, .. } => match *ty {

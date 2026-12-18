@@ -12,6 +12,7 @@ mod select;
 mod table;
 mod v1;
 mod v2;
+mod xauth;
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -452,16 +453,21 @@ impl Responder {
             self.counters.drop(DropReason::StaleAuthorization);
             return Vec::new();
         };
-        let Some(mut sa) = self.sas.remove(&key) else {
+        let Some(mut sa) = self.sas.take(&key) else {
             self.counters.drop(DropReason::StaleAuthorization);
             return Vec::new();
         };
+        self.sas.clear_ticket(ticket.0);
+        sa.ticket = None;
         let accepted = matches!(decision, AuthDecision::Accept { .. });
         let mut out = Out::default();
-        match key.version {
+        let keep = match key.version {
             IkeVersion::V1 => self.v1_finish(now, &mut sa, accepted, &mut out),
-            IkeVersion::V2 => self.v2_finish(now, &mut sa, accepted, &mut out),
-        }
+            IkeVersion::V2 => {
+                self.v2_finish(now, &mut sa, accepted, &mut out);
+                false
+            }
+        };
         let conn = self.sa_conn(&sa);
         self.emit(IkeEvent::Exchange(ExchangeEvent {
             conn: conn.clone(),
@@ -473,11 +479,17 @@ impl Responder {
             responses: out.responses.iter().cloned().map(HexBytes).collect(),
             outcome: out.outcome.clone(),
         }));
-        self.emit(IkeEvent::SaClosed(SaClosedEvent {
-            conn,
-            reason: CloseReason::Finished,
-            requests: sa.requests,
-        }));
+        if keep {
+            self.restore_sa(sa);
+        } else {
+            let requests = sa.requests;
+            self.discard_sa(sa);
+            self.emit(IkeEvent::SaClosed(SaClosedEvent {
+                conn,
+                reason: CloseReason::Finished,
+                requests,
+            }));
+        }
         out.actions
     }
 
@@ -575,11 +587,24 @@ impl Responder {
         matches_persona_key: Option<bool>,
         certificates: Vec<Vec<u8>>,
     ) {
+        self.emit_credential_checked(conn, credential, matches_persona_key, certificates, None);
+    }
+
+    /// [`Self::emit_credential`] with the verification of a signature attempt.
+    pub(crate) fn emit_credential_checked(
+        &self,
+        conn: &ConnInfo,
+        credential: &CapturedCredential,
+        matches_persona_key: Option<bool>,
+        certificates: Vec<Vec<u8>>,
+        signature: Option<crate::event::SignatureCheck>,
+    ) {
         self.emit(IkeEvent::Credential(CredentialEvent {
             conn: conn.clone(),
             credential: credential.clone(),
             matches_persona_key,
             certificates: certificates.into_iter().map(HexBytes).collect(),
+            signature,
         }));
     }
 
@@ -858,6 +883,66 @@ impl Responder {
         Some((wire, delay))
     }
 
+    /// Sends several IKE messages as one response (fragments, or messages that go together):
+    /// one delay for all, sent in order, each within the amplification budget `amp`. Returns
+    /// the wire bytes sent and the delay, or `None` when nothing could be sent (a message
+    /// withheld stops the ones after it).
+    pub(crate) fn send_all_to(
+        &mut self,
+        req: &Dest,
+        out: &mut Out,
+        amp: &mut Amp,
+        messages: Vec<Vec<u8>>,
+        kind: ResponseKind,
+    ) -> Option<(Vec<Vec<u8>>, Duration)> {
+        let delay = self.delay(kind);
+        let limit = self.amp_limit(amp.request_len);
+        let mut sent = Vec::with_capacity(messages.len());
+        for ike_bytes in messages {
+            let wire = if req.nat_t_port {
+                let mut v = codec::NON_ESP_MARKER.to_vec();
+                v.extend_from_slice(&ike_bytes);
+                v
+            } else {
+                ike_bytes
+            };
+            if amp.sent.saturating_add(wire.len()) > limit {
+                self.counters.drop(DropReason::Amplification);
+                self.emit(IkeEvent::Amplification(AmplificationEvent {
+                    conn: self.conn(req.peer, req.local, &req.i_spi),
+                    request_len: amp.request_len,
+                    already_sent: amp.sent,
+                    withheld: wire.len(),
+                    limit,
+                }));
+                break;
+            }
+            let d = Datagram {
+                local: req.local,
+                peer: req.peer,
+                bytes: wire.clone(),
+            };
+            if delay.is_zero() {
+                self.count_sent(wire.len());
+                out.actions.push(Action::Send(d));
+            } else if self.pending_sends >= self.config.limits.max_pending_sends {
+                self.counters.drop(DropReason::PendingSendsFull);
+                break;
+            } else {
+                self.pending_sends = self.pending_sends.saturating_add(1);
+                self.push_timer(req.now.saturating_add(delay), TimerKind::Send(d));
+            }
+            amp.sent = amp.sent.saturating_add(wire.len());
+            out.responses.push(wire.clone());
+            sent.push(wire);
+        }
+        if sent.is_empty() {
+            None
+        } else {
+            Some((sent, delay))
+        }
+    }
+
     /// Sends a stateless reaction.
     pub(crate) fn react(
         &mut self,
@@ -1007,9 +1092,11 @@ impl Responder {
         if sa.generation != generation || sa.expires <= now {
             return;
         }
-        let Some(bytes) = sa.last_response.clone() else {
+        let all = sa.last_responses();
+        if all.is_empty() {
             return;
-        };
+        }
+        let total: usize = all.iter().map(Vec::len).fold(0, usize::saturating_add);
         let limit = limit_of(self, sa.amp.request_len);
         let conn = self.sa_conn(sa);
         let (already, request_len, number) = (
@@ -1017,13 +1104,13 @@ impl Responder {
             sa.amp.request_len,
             sa.retransmits_sent.saturating_add(1),
         );
-        if already.saturating_add(bytes.len()) > limit {
+        if already.saturating_add(total) > limit {
             self.counters.drop(DropReason::Amplification);
             self.emit(IkeEvent::Amplification(AmplificationEvent {
                 conn,
                 request_len,
                 already_sent: already,
-                withheld: bytes.len(),
+                withheld: total,
                 limit,
             }));
             if let Some(sa) = self.sas.get_mut(&key) {
@@ -1040,13 +1127,9 @@ impl Responder {
         let Some(sa) = self.sas.get_mut(&key) else {
             return;
         };
-        sa.amp.sent = sa.amp.sent.saturating_add(bytes.len());
+        sa.amp.sent = sa.amp.sent.saturating_add(total);
         sa.retransmits_sent = number;
-        let d = Datagram {
-            local: sa.local,
-            peer: sa.peer,
-            bytes: bytes.clone(),
-        };
+        let (local, peer) = (sa.local, sa.peer);
         sa.retransmit_due = next.map(|iv| {
             scheduled
                 .max(now.saturating_sub(Duration::from_millis(iv)))
@@ -1054,12 +1137,14 @@ impl Responder {
         });
         let due = sa.retransmit_due;
         self.counters.retransmissions = self.counters.retransmissions.saturating_add(1);
-        self.count_sent(bytes.len());
-        actions.push(Action::Send(d));
+        for bytes in all {
+            self.count_sent(bytes.len());
+            actions.push(Action::Send(Datagram { local, peer, bytes }));
+        }
         self.emit(IkeEvent::Retransmission(RetransmissionEvent {
             conn,
             number,
-            len: bytes.len(),
+            len: total,
         }));
         if let Some(due) = due {
             self.push_timer(due, TimerKind::Retransmit(key, generation));
@@ -1180,6 +1265,7 @@ impl Responder {
             stage,
             last_request: req.ike.to_vec(),
             last_response: None,
+            last_extra: Vec::new(),
             retransmits_sent: 0,
             retransmit_due: None,
             generation: 0,
@@ -1212,30 +1298,34 @@ impl Responder {
                 out.outcome = "duplicate:ignored".into();
             }
             crate::persona::DuplicatePolicy::ResendLastResponse => {
-                let Some(last) = sa.last_response.clone() else {
+                let all = sa.last_responses();
+                if all.is_empty() {
                     out.outcome = "duplicate:nothing_to_resend".into();
                     return;
-                };
+                }
+                let total: usize = all.iter().map(Vec::len).fold(0, usize::saturating_add);
                 let limit = self.amp_limit(req.wire.len());
-                if last.len() > limit {
+                if total > limit {
                     self.counters.drop(DropReason::Amplification);
                     self.emit(IkeEvent::Amplification(AmplificationEvent {
                         conn: self.sa_conn(sa),
                         request_len: req.wire.len(),
                         already_sent: 0,
-                        withheld: last.len(),
+                        withheld: total,
                         limit,
                     }));
                     out.outcome = "duplicate:withheld".into();
                     return;
                 }
-                self.count_sent(last.len());
-                out.responses.push(last.clone());
-                out.actions.push(Action::Send(Datagram {
-                    local: sa.local,
-                    peer: sa.peer,
-                    bytes: last,
-                }));
+                for last in all {
+                    self.count_sent(last.len());
+                    out.responses.push(last.clone());
+                    out.actions.push(Action::Send(Datagram {
+                        local: sa.local,
+                        peer: sa.peer,
+                        bytes: last,
+                    }));
+                }
                 out.outcome = "duplicate:resent".into();
             }
         }

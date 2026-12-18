@@ -18,6 +18,7 @@ use parking_lot::Mutex;
 use rsh_base::TlsSummary;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::inflate::{InflateFormat, InflateMark};
 use crate::manifest::LimitKind;
 use crate::session::SessionShared;
 use crate::stamp::Stamp;
@@ -35,6 +36,10 @@ pub(crate) struct StreamState {
     truncated: bool,
     ended: bool,
     frozen: bool,
+    /// Items before this index were written out by a spill (their payloads are released).
+    spilled: usize,
+    /// Where each direction turns compressed, if the caller said so.
+    inflate: [Option<InflateMark>; 2],
 }
 
 /// The recording side of one stream, shared by its [`RecordingIo`] and [`StreamHandle`]s.
@@ -79,12 +84,59 @@ impl StreamTap {
                 truncated: false,
                 ended: false,
                 frozen: false,
+                spilled: 0,
+                inflate: [None, None],
             }),
         }
     }
 
     fn now(&self) -> Stamp {
         Stamp::now(self.session.env())
+    }
+
+    /// The stream's identifier.
+    pub(crate) fn id(&self) -> StreamId {
+        self.id
+    }
+
+    /// The compression marks of both directions (inbound, outbound).
+    pub(crate) fn inflate_marks(&self) -> [Option<InflateMark>; 2] {
+        self.state.lock().inflate
+    }
+
+    /// Marks `dir` as compressed from `offset` (bytes seen in that direction; `None`: from
+    /// now). The first mark of a direction wins. Refused once frozen, or when the session's
+    /// stream allowance for compression is used up.
+    fn set_inflate(&self, dir: Direction, offset: Option<u64>, format: InflateFormat) -> bool {
+        let first_for_stream = {
+            let st = self.state.lock();
+            if st.frozen {
+                return false;
+            }
+            if st.inflate.get(dir.index()).is_none_or(Option::is_some) {
+                return false;
+            }
+            st.inflate.iter().all(Option::is_none)
+        };
+        if first_for_stream && !self.session.admit_inflate_stream() {
+            return false;
+        }
+        let mut st = self.state.lock();
+        if st.frozen {
+            return false;
+        }
+        let seen = match dir {
+            Direction::Inbound => st.t.bytes_seen.inbound,
+            Direction::Outbound => st.t.bytes_seen.outbound,
+        };
+        let offset = offset.unwrap_or(seen);
+        match st.inflate.get_mut(dir.index()) {
+            Some(slot @ None) => {
+                *slot = Some(InflateMark { offset, format });
+                true
+            }
+            _ => false,
+        }
     }
 
     fn record_data(&self, dir: Direction, data: &[u8]) {
@@ -139,7 +191,51 @@ impl StreamTap {
         }
         if let Some((kind, detail)) = hit {
             self.session.limit_hit(kind, Some(self.id), detail);
+        } else {
+            self.session.maybe_spill();
         }
+    }
+
+    /// For a spill: the items recorded since the last spill and up to `cut` (monotonic), as a
+    /// transcript of their own sharing the payloads, with the index the spill ends at. `None`
+    /// once frozen or when nothing new was recorded.
+    pub(crate) fn spill_peek(&self, cut: std::time::Duration) -> Option<(Transcript, usize)> {
+        let st = self.state.lock();
+        if st.frozen {
+            return None;
+        }
+        let len = st.t.items.len();
+        let start = st.spilled.min(len);
+        let rest = st.t.items.get(start..).unwrap_or(&[]);
+        let end = rest
+            .iter()
+            .position(|i| i.mono().is_some_and(|m| m > cut))
+            .map_or(len, |p| start.saturating_add(p));
+        if end <= start {
+            return None;
+        }
+        let mut part = Transcript::new(st.t.id, st.t.spec.clone(), st.t.opened);
+        part.tls = st.t.tls.clone();
+        part.items = st.t.items.get(start..end).unwrap_or(&[]).to_vec();
+        Some((part, end))
+    }
+
+    /// After a successful spill up to item `end`: drops the payloads of the spilled items (the
+    /// items stay, so counters, gaps and ends remain exact) and returns the bytes released.
+    pub(crate) fn spill_commit(&self, end: usize) -> u64 {
+        let mut st = self.state.lock();
+        let len = st.t.items.len();
+        let start = st.spilled.min(len);
+        let end = end.min(len);
+        let mut freed = 0u64;
+        for item in st.t.items.iter_mut().take(end).skip(start) {
+            if let TranscriptItem::Data { data, .. } = item {
+                freed = freed.saturating_add(data.len() as u64);
+                *data = bytes::Bytes::new();
+            }
+        }
+        st.spilled = st.spilled.max(end);
+        freed
     }
 
     fn record_fin(&self, dir: Direction) {
@@ -205,12 +301,13 @@ impl StreamTap {
         t
     }
 
-    /// Stops recording and hands over the transcript. A stream still open gets an
-    /// `OpenAtFinish` end.
-    pub(crate) fn freeze(&self, at: Stamp) -> Transcript {
+    /// Stops recording and hands over the transcript, with the index of the first item not
+    /// yet spilled. A stream still open gets an `OpenAtFinish` end.
+    pub(crate) fn freeze_spilled(&self, at: Stamp) -> (Transcript, usize) {
         let mut st = self.state.lock();
+        let spilled = st.spilled;
         if st.frozen {
-            return st.t.clone();
+            return (st.t.clone(), spilled);
         }
         st.flush_gaps();
         if !st.ended {
@@ -226,7 +323,7 @@ impl StreamTap {
         // Hand the transcript over (memory is released when the session is written); a
         // snapshot taken later sees an empty stream.
         let empty = Transcript::new(self.id, st.t.spec.clone(), st.t.opened);
-        std::mem::replace(&mut st.t, empty)
+        (std::mem::replace(&mut st.t, empty), spilled)
     }
 
     fn fail_closed_error(&self) -> Option<io::Error> {
@@ -277,6 +374,19 @@ impl StreamHandle {
     /// A copy of what has been recorded so far (pending gaps included).
     pub fn snapshot(&self) -> Transcript {
         self.tap.snapshot()
+    }
+
+    /// Says that `dir` of this stream is compressed (`format`) from byte `offset` of that
+    /// direction (counting every byte that crossed, recorded or not; `None`: from the bytes
+    /// seen so far, i.e. what crosses next). The stream is still recorded byte for byte; the
+    /// session's captures then also carry `inflated.pcapng` with the decoded bytes, bounded
+    /// by `RecorderConfig::inflate` (see [`crate::inflate`]). For IMAP `COMPRESS=DEFLATE`:
+    /// mark the outbound direction right after writing the tagged `OK`, and the inbound one
+    /// at the offset just past the `COMPRESS` command line. Returns whether the mark was
+    /// taken: the first mark of a direction wins; marks are refused once the session is
+    /// finishing or `inflate.max_streams` streams are marked.
+    pub fn inflate_from(&self, dir: Direction, offset: Option<u64>, format: InflateFormat) -> bool {
+        self.tap.set_inflate(dir, offset, format)
     }
 }
 

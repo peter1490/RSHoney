@@ -1,5 +1,5 @@
 import { Eye, EyeOff } from 'lucide-react';
-import { useState } from 'react';
+import { Fragment, useState, type ReactNode } from 'react';
 import type { CredentialAttempt } from '@/api/schemas';
 import { useAuth, usePermission } from '@/auth';
 import { Button, Card, Dialog, describeApiError } from '@/components';
@@ -7,37 +7,115 @@ import { formatTimestamp } from '@/lib/format';
 import { useRevealSecret } from './data';
 import styles from './credentials.module.css';
 
-const SECRET_KIND_LABEL: Record<string, string> = {
+const SECRET_TYPE_LABEL: Record<string, string> = {
+  password: 'Password',
   plaintext: 'Password',
   plaintext_bytes: 'Password (bytes)',
   hash: 'Hash',
   challenge_response: 'Challenge and response',
-  public_key: 'Public key',
+  public_key: 'Public key (offered, not a secret)',
 };
 
-/** Renders a revealed secret as text only: whatever the attacker typed is data, never markup. */
+const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+
+/** Text of a secret field: as given, in monospace, never interpreted. */
+function Value({ value }: { value: string | null }) {
+  if (value === null || value === '') return <>—</>;
+  return <span className={`${styles.mono} ${styles.note}`}>{value}</span>;
+}
+
+/** The primary value of a revealed secret, announced as the clear secret. */
+function ClearValue({ text }: { text: string }) {
+  return (
+    <output aria-label="Clear secret" className={`${styles.mono} ${styles.note}`}>
+      {text}
+    </output>
+  );
+}
+
+/**
+ * Renders a revealed secret as text only: whatever the attacker typed is data, never markup.
+ * The API answers in rsh-credintel's form (`type`: `password`, `challenge_response`, `hash`,
+ * `public_key`); the older captured form (`kind`) is still read. Anything else is shown as JSON
+ * text.
+ */
 function SecretValue({ secret }: { secret: unknown }) {
   const s = (typeof secret === 'object' && secret !== null ? secret : {}) as Record<
     string,
     unknown
   >;
-  const kind = typeof s.kind === 'string' ? s.kind : 'unknown';
-  const text =
-    kind === 'plaintext' && typeof s.password === 'string'
-      ? s.password
-      : kind === 'hash' && typeof s.value === 'string'
-        ? `${typeof s.scheme === 'string' ? `${s.scheme}: ` : ''}${s.value}`
-        : JSON.stringify(secret);
+  const type = str(s.type) ?? str(s.kind) ?? 'unknown';
+  const form = SECRET_TYPE_LABEL[type] ?? type;
+  let rows: (readonly [string, ReactNode])[];
+  switch (type) {
+    case 'password': {
+      const text = str(s.text);
+      const hex = str(s.hex);
+      rows = [
+        [
+          'Clear text',
+          text !== null ? (
+            <ClearValue text={text} />
+          ) : (
+            <span className={styles.muted}>Not valid UTF-8: see the bytes</span>
+          ),
+        ],
+        ['Bytes (hex)', text === null && hex ? <ClearValue text={hex} /> : <Value value={hex} />],
+      ];
+      break;
+    }
+    case 'hash': {
+      const text = str(s.text);
+      const hex = str(s.hex);
+      // Older form: `value`.
+      const value = str(s.value);
+      rows = [
+        ['Scheme', <Value value={str(s.scheme)} />],
+        ['Hash', <ClearValue text={text ?? value ?? hex ?? ''} />],
+        ...(hex && (text ?? value) ? [['Bytes (hex)', <Value value={hex} />] as const] : []),
+      ];
+      break;
+    }
+    case 'challenge_response': {
+      const crackable = str(s.crackable);
+      rows = [
+        ['Scheme', <Value value={str(s.scheme)} />],
+        ['Challenge (hex)', <Value value={str(s.challenge)} />],
+        ['Response (hex)', <Value value={str(s.response)} />],
+        [
+          'Offline-cracking line',
+          crackable !== null ? (
+            <ClearValue text={crackable} />
+          ) : (
+            <span className={styles.muted}>None</span>
+          ),
+        ],
+      ];
+      break;
+    }
+    case 'public_key':
+      rows = [
+        ['Algorithm', <Value value={str(s.algorithm)} />],
+        ['Fingerprint (SHA-256)', <ClearValue text={str(s.fingerprint_sha256) ?? ''} />],
+        ['Key (hex)', <Value value={str(s.blob)} />],
+      ];
+      break;
+    case 'plaintext':
+      rows = [['Clear text', <ClearValue text={str(s.password) ?? ''} />]];
+      break;
+    default:
+      rows = [['Clear text', <ClearValue text={JSON.stringify(secret)} />]];
+  }
   return (
     <dl className={styles.dl}>
       <dt>Form</dt>
-      <dd>{SECRET_KIND_LABEL[kind] ?? kind}</dd>
-      <dt>Clear text</dt>
-      <dd>
-        <output aria-label="Clear secret" className={`${styles.mono} ${styles.note}`}>
-          {text}
-        </output>
-      </dd>
+      <dd>{form}</dd>
+      {rows.map(([label, value]) => (
+        <Fragment key={label}>
+          <dt>{label}</dt>
+          <dd>{value}</dd>
+        </Fragment>
+      ))}
     </dl>
   );
 }

@@ -7,7 +7,7 @@ use crate::algorithms::{self, KexInit, Negotiated, md5_hex};
 use crate::cipher::{Direction, Protection, cipher_spec, mac_spec};
 use crate::events::{AnomalyKind, EndReason, SshEvent};
 use crate::kex::{self, DhGroup, KexMethod, SharedSecret};
-use crate::persona::Extension;
+use crate::persona::{Extension, Reaction};
 use crate::wire::{Reader, Writer, mpint_magnitude};
 
 /// Context of a key exchange once both KEXINITs are known.
@@ -50,6 +50,13 @@ pub(crate) enum KexState {
     AwaitNewKeys(Box<PendingKeys>),
 }
 
+impl KexCtx {
+    /// Whether the packet being handled is the client's wrong guess (cleared once taken).
+    pub(crate) fn take_ignore_next(&mut self) -> bool {
+        std::mem::take(&mut self.ignore_next)
+    }
+}
+
 impl KexState {
     /// Whether the client has sent KEXINIT but not yet NEWKEYS.
     pub(crate) fn client_in_kex(&self) -> bool {
@@ -90,6 +97,13 @@ impl Session {
         let payload = KexInit::from_proposal(&proposal, cookie).encode();
         self.our_kexinit = Some(payload.clone());
         self.send(payload)?;
+        if proposal.first_kex_packet_follows
+            && let Some(g) = &self.persona.transport.server_guess
+            && (!self.first_kex_done || g.on_rekey)
+            && let Some(guess) = crate::persona::decode_hex(&g.payload_hex)
+        {
+            self.send(guess)?;
+        }
         self.out_kex_active = true;
         if matches!(self.kex, KexState::Idle) {
             self.kex = KexState::SentInit;
@@ -133,16 +147,34 @@ impl Session {
         Ok(())
     }
 
+    /// A key-exchange message out of sequence. During a strict initial exchange (when the
+    /// persona says so) this is a strict-KEX violation. With `close`, the connection ends
+    /// unless the reaction is `unimplemented` (answer and carry on).
+    async fn kex_sequence_violation(&mut self, detail: String, close: bool) -> Flow {
+        let v = &self.persona.violations;
+        let (kind, reaction) =
+            if self.strict && !self.first_kex_done && v.strict_kex_covers_sequence {
+                (AnomalyKind::StrictKex, v.strict_kex.clone())
+            } else {
+                (
+                    AnomalyKind::KexUnexpectedMessage,
+                    v.kex_unexpected_message.clone(),
+                )
+            };
+        let carry_on = !close || reaction == Reaction::Unimplemented;
+        self.react(kind, reaction, detail.clone()).await?;
+        if carry_on {
+            Ok(())
+        } else {
+            Err(closed(&detail))
+        }
+    }
+
     pub(crate) async fn on_kexinit(&mut self, payload: Vec<u8>) -> Flow {
         if self.kex.client_in_kex() {
             return self
-                .violation(
-                    AnomalyKind::KexUnexpectedMessage,
-                    |v| &v.kex_unexpected_message,
-                    "KEXINIT during key exchange",
-                )
-                .await
-                .and(Err(closed("KEXINIT during key exchange")));
+                .kex_sequence_violation("KEXINIT during key exchange".into(), true)
+                .await;
         }
         let rekey = self.first_kex_done;
         if rekey && matches!(self.kex, KexState::Idle) && !self.persona.rekey.accept_client_rekey {
@@ -203,6 +235,7 @@ impl Session {
             .map_err(|_| closed("own KEXINIT unparsable"))?;
         if !rekey {
             self.seen_first_kexinit = true;
+            self.client_host_key_algorithms = client.server_host_key_algorithms.clone();
             let client_strict = client
                 .kex_algorithms
                 .iter()
@@ -217,11 +250,16 @@ impl Session {
                 .iter()
                 .any(|k| k == algorithms::EXT_INFO_C);
             if self.strict && self.packets_before_kexinit > 0 {
+                let v = &self.persona.violations;
+                let reaction = v
+                    .strict_kex_not_first
+                    .clone()
+                    .unwrap_or_else(|| v.strict_kex.clone());
                 return self
-                    .violation(
+                    .react(
                         AnomalyKind::StrictKex,
-                        |v| &v.strict_kex,
-                        "KEXINIT was not the first packet",
+                        reaction,
+                        "KEXINIT was not the first packet".into(),
                     )
                     .await
                     .and(Err(closed("strict kex")));
@@ -267,9 +305,15 @@ impl Session {
                 .await
                 .and(Err(closed("unimplemented algorithm")));
         };
-        let guessed_wrong = client.first_kex_packet_follows
-            && (client.kex_algorithms.first() != Some(&negotiated.kex)
-                || client.server_host_key_algorithms.first() != Some(&negotiated.host_key));
+        let guessed_wrong = match self.persona.transport.client_guess {
+            crate::persona::ClientGuess::Rfc => {
+                client.first_kex_packet_follows
+                    && (client.kex_algorithms.first() != Some(&negotiated.kex)
+                        || client.server_host_key_algorithms.first() != Some(&negotiated.host_key))
+            }
+            crate::persona::ClientGuess::AlwaysIgnore => client.first_kex_packet_follows,
+            crate::persona::ClientGuess::NeverIgnore => false,
+        };
         self.kex = KexState::Negotiated(Box::new(KexCtx {
             method,
             negotiated,
@@ -309,12 +353,8 @@ impl Session {
     }
 
     async fn kex_out_of_order(&mut self, m: u8) -> Flow {
-        self.violation(
-            AnomalyKind::KexUnexpectedMessage,
-            |v| &v.kex_unexpected_message,
-            format!("key-exchange message {m} out of sequence"),
-        )
-        .await
+        self.kex_sequence_violation(format!("key-exchange message {m} out of sequence"), false)
+            .await
     }
 
     async fn bad_kex_value(&mut self, detail: String) -> Flow {
@@ -597,13 +637,8 @@ impl Session {
         let KexState::AwaitNewKeys(pending) = state else {
             self.kex = state;
             return self
-                .violation(
-                    AnomalyKind::KexUnexpectedMessage,
-                    |v| &v.kex_unexpected_message,
-                    "NEWKEYS out of sequence",
-                )
-                .await
-                .and(Err(closed("NEWKEYS out of sequence")));
+                .kex_sequence_violation("NEWKEYS out of sequence".into(), true)
+                .await;
         };
         let pending = *pending;
         self.dec.set_protection(pending.opening);

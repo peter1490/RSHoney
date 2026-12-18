@@ -9,12 +9,22 @@
 //! short delays folded into the reply, the engine's lock never held across an await) and the
 //! engine's telemetry through [`datagram::Aggregator`] (per source and window, under a global
 //! budget). See `README.md` in this directory, which also covers the `ike` service.
+//!
+//! A TCP surface with protocol `snmp` serves SNMP over TCP (RFC 3430) with
+//! `rsh_proto_snmp::stream::serve_connection`, bounded by the persona's `safety.stream`. The
+//! UDP and TCP surfaces of one decoy port share one agent (object tree, write overlays,
+//! counters, USM state) when they are built from the same documents, as a real agent's
+//! transports do ([`SnmpService`] keeps the shared cores). Notifications the persona
+//! schedules (`notifications.send`) leave through the UDP surface's timer hook, from the
+//! decoy's first address and the surface port until a datagram names the local address.
 
 pub use crate::shared::datagram;
 pub mod descriptor;
 pub mod telemetry;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -24,12 +34,15 @@ use rsh_base::{
     AuthDecision, AuthPolicy, BoxFuture, BoxedIo, CapturedCredential, CapturedSecret, ConnInfo,
     Env, Transport,
 };
+use rsh_core::Timestamp;
+use rsh_core::event::{Payload, SnmpDetail};
 use rsh_proto_snmp::persona::{DelayDesc, KeyDesc, OverBudget};
 use rsh_proto_snmp::{
     AgentConfig, ObjectStore, SERVICE, SnmpAgent, SnmpEvent, SnmpObserver, SnmpPersona,
     TreeDescriptor, import,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::services::{
     DatagramIn, DatagramOut, DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd,
@@ -113,16 +126,27 @@ impl AuthPolicy for SnmpAuth {
     }
 }
 
+/// The agent, shared by the datagram driver and the stream connections of its surfaces.
+pub type SharedAgent = Arc<std::sync::Mutex<SnmpAgent>>;
+
+/// The agent behind its lock. The lock is never held across an await; a holder that
+/// panicked leaves the agent as it was (the stream path reports it unavailable instead).
+fn agent_of(agent: &std::sync::Mutex<SnmpAgent>) -> std::sync::MutexGuard<'_, SnmpAgent> {
+    agent
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The agent as the datagram driver sees it.
 pub struct SnmpEngine {
-    agent: SnmpAgent,
+    agent: SharedAgent,
     events: Arc<EventBuffer<SnmpEvent>>,
 }
 
 impl std::fmt::Debug for SnmpEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SnmpEngine")
-            .field("tracked_sources", &self.agent.tracked_sources())
+            .field("tracked_sources", &agent_of(&self.agent).tracked_sources())
             .finish_non_exhaustive()
     }
 }
@@ -147,7 +171,7 @@ impl Engine for SnmpEngine {
         local: SocketAddr,
         bytes: &[u8],
     ) -> Step<SnmpEvent> {
-        let tx = self.agent.handle_datagram(now, peer, local, bytes);
+        let tx = agent_of(&self.agent).handle_datagram(now, peer, local, bytes);
         Step {
             outs: outs(tx),
             events: self.events.drain(),
@@ -155,7 +179,7 @@ impl Engine for SnmpEngine {
     }
 
     fn timeout(&mut self, now: Duration) -> Step<SnmpEvent> {
-        let tx = self.agent.handle_timeout(now);
+        let tx = agent_of(&self.agent).handle_timeout(now);
         Step {
             outs: outs(tx),
             events: self.events.drain(),
@@ -163,15 +187,15 @@ impl Engine for SnmpEngine {
     }
 
     fn next_timeout(&mut self) -> Option<Duration> {
-        self.agent.poll_timeout()
+        agent_of(&self.agent).poll_timeout()
     }
 
     fn pending(&self) -> usize {
-        self.agent.pending_responses()
+        agent_of(&self.agent).pending_responses()
     }
 
     fn flush(&mut self) -> Vec<SnmpEvent> {
-        self.agent.flush_summaries();
+        agent_of(&self.agent).flush_summaries();
         self.events.drain()
     }
 }
@@ -195,22 +219,57 @@ pub struct SnmpState {
     pub telemetry: AggregatorStats,
 }
 
-/// One built SNMP surface.
-pub struct SnmpInstance {
-    profile: String,
+/// What the surfaces of one decoy port share: the agent, its datagram driver and its
+/// telemetry.
+pub struct SnmpCore {
+    agent: SharedAgent,
     driver: Driver<SnmpEngine>,
     telemetry: Mutex<Aggregator>,
     mapper: Mapper,
     events: Arc<EventBuffer<SnmpEvent>>,
     env: Arc<dyn Env>,
     warnings: Vec<String>,
+    /// Digest of every input of the build (documents, facts, persona accounts, addresses):
+    /// a core is shared only between surfaces built from the same inputs.
+    fingerprint: String,
+    /// UDP surfaces served by this core (their timer hook drives the agent's timers).
+    udp_surfaces: AtomicUsize,
+}
+
+impl std::fmt::Debug for SnmpCore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnmpCore")
+            .field("udp_surfaces", &self.udp_surfaces.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+/// One built SNMP surface (UDP datagrams or TCP streams) over its core.
+pub struct SnmpInstance {
+    profile: String,
+    transport: Transport,
+    core: Arc<SnmpCore>,
 }
 
 impl std::fmt::Debug for SnmpInstance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SnmpInstance")
             .field("profile", &self.profile)
+            .field("transport", &self.transport)
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SnmpInstance {
+    fn drop(&mut self) {
+        if self.transport == Transport::Udp {
+            let _ =
+                self.core
+                    .udp_surfaces
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        Some(n.saturating_sub(1))
+                    });
+        }
     }
 }
 
@@ -252,31 +311,121 @@ fn listed<T: std::fmt::Display>(items: impl Iterator<Item = T>) -> String {
         .join("; ")
 }
 
-impl SnmpInstance {
-    /// Builds the instance for one surface.
-    pub fn build(ctx: &DecoyContext<'_>) -> Result<Self, String> {
+/// The documents and facts a core is built from.
+struct Inputs {
+    desc: SnmpServiceDescriptor,
+    persona_text: String,
+    tree_text: Option<String>,
+    walk_text: Option<String>,
+    facts: std::collections::BTreeMap<String, String>,
+    warnings: Vec<String>,
+    fingerprint: String,
+}
+
+impl Inputs {
+    fn load(ctx: &DecoyContext<'_>) -> Result<Self, String> {
         let name = ctx.binding.profile.name();
         let mut warnings = Vec::new();
-        let desc: SnmpServiceDescriptor =
-            parse_yaml(&format!("snmp/{name}"), &load(ctx, "snmp", name)?)?;
+        let desc_text = load(ctx, "snmp", name)?;
+        let desc: SnmpServiceDescriptor = parse_yaml(&format!("snmp/{name}"), &desc_text)?;
+        let persona_text = load(ctx, "snmp-persona", &desc.persona)?;
+        let tree_text = desc
+            .tree
+            .as_ref()
+            .map(|t| load(ctx, "snmp-tree", t))
+            .transpose()?;
+        let walk_text = desc
+            .walk
+            .as_ref()
+            .map(|w| load(ctx, "snmp-walk", w))
+            .transpose()?;
+        let facts = resolve_facts(ctx, "snmp-fact", &desc.facts, &mut warnings)?;
+        let mut h = Sha256::new();
+        for part in [
+            desc_text.as_str(),
+            persona_text.as_str(),
+            tree_text.as_deref().unwrap_or_default(),
+            walk_text.as_deref().unwrap_or_default(),
+        ] {
+            h.update(part.len().to_le_bytes());
+            h.update(part.as_bytes());
+        }
+        h.update(serde_json::to_vec(&facts).unwrap_or_default());
+        h.update(serde_json::to_vec(&ctx.persona.persona.accounts).unwrap_or_default());
+        h.update(serde_json::to_vec(&ctx.decoy.addresses).unwrap_or_default());
+        Ok(Self {
+            desc,
+            persona_text,
+            tree_text,
+            walk_text,
+            facts,
+            warnings,
+            fingerprint: hex::encode(h.finalize()),
+        })
+    }
+}
+
+impl SnmpInstance {
+    /// Builds the instance for one surface, with an agent of its own.
+    pub fn build(ctx: &DecoyContext<'_>) -> Result<Self, String> {
+        let core = SnmpCore::build(ctx, Inputs::load(ctx)?)?;
+        Ok(Self::over(ctx, Arc::new(core)))
+    }
+
+    /// The instance of `ctx`'s surface over `core`.
+    fn over(ctx: &DecoyContext<'_>, core: Arc<SnmpCore>) -> Self {
+        if ctx.surface.transport == Transport::Udp {
+            core.udp_surfaces.fetch_add(1, Ordering::Relaxed);
+        }
+        Self {
+            profile: ctx.binding.profile.to_string(),
+            transport: ctx.surface.transport,
+            core,
+        }
+    }
+
+    /// Bounded state (monitoring and tests).
+    pub fn state(&self) -> SnmpState {
+        self.core.state()
+    }
+
+    /// The engine's statistics and drop counters, as JSON (monitoring and tests).
+    pub fn engine_counters(&self) -> serde_json::Value {
+        self.core.engine_counters()
+    }
+}
+
+impl SnmpCore {
+    /// Builds the agent and its plumbing from `inputs`.
+    fn build(ctx: &DecoyContext<'_>, inputs: Inputs) -> Result<Self, String> {
+        let Inputs {
+            desc,
+            persona_text,
+            tree_text,
+            walk_text,
+            facts,
+            mut warnings,
+            fingerprint,
+        } = inputs;
+        let name = ctx.binding.profile.name();
         desc.node
             .validate()
             .map_err(|e| format!("snmp/{name}: {e}"))?;
         let what = format!("snmp-persona/{}", desc.persona);
-        let mut persona = SnmpPersona::from_yaml(&load(ctx, "snmp-persona", &desc.persona)?)
-            .map_err(|e| format!("{what}: {e}"))?;
-        let facts = resolve_facts(ctx, "snmp-fact", &desc.facts, &mut warnings)?;
+        let mut persona =
+            SnmpPersona::from_yaml(&persona_text).map_err(|e| format!("{what}: {e}"))?;
         persona.facts.extend(facts);
         for w in persona.validate().map_err(|e| format!("{what}: {e}"))? {
             warnings.push(format!("{what}: {w}"));
         }
 
-        let tree = match (&desc.tree, &desc.walk) {
-            (Some(t), None) => TreeDescriptor::from_yaml(&load(ctx, "snmp-tree", t)?)
-                .map_err(|e| format!("snmp-tree/{t}: {e}"))?,
-            (None, Some(w)) => {
+        let tree = match (&desc.tree, &desc.walk, &tree_text, &walk_text) {
+            (Some(t), None, Some(text), _) => {
+                TreeDescriptor::from_yaml(text).map_err(|e| format!("snmp-tree/{t}: {e}"))?
+            }
+            (None, Some(w), _, Some(text)) => {
                 let source = format!("snmp-walk/{w}");
-                let (tree, report) = import::import_walk(&load(ctx, "snmp-walk", w)?, &source);
+                let (tree, report) = import::import_walk(text, &source);
                 if report.imported == 0 {
                     return Err(format!("{source}: no instance imported"));
                 }
@@ -368,6 +517,7 @@ impl SnmpInstance {
             ));
         }
 
+        let notifies = !persona.notifications.send.is_empty();
         let env = ctx.shared.env.clone();
         let events = Arc::new(EventBuffer::new(desc.node.max_engine_events));
         let auth = SnmpAuth::new(ctx.auth.clone(), desc.community_accounts.clone());
@@ -392,10 +542,35 @@ impl SnmpInstance {
         }
         // Whatever the report caused is not traffic.
         events.drain();
+        // Scheduled notifications leave from the decoy's address (the first one of the
+        // family of the first receiver) and the surface port, until a datagram names the
+        // local address the agent answers from.
+        if notifies {
+            let wants_v6 = agent
+                .persona()
+                .notifications
+                .send
+                .first()
+                .is_some_and(|n| n.to.is_ipv6());
+            let address = ctx
+                .decoy
+                .addresses
+                .iter()
+                .find(|a| a.is_ipv6() == wants_v6)
+                .or(ctx.decoy.addresses.first());
+            match address {
+                Some(a) => agent.set_notification_source(SocketAddr::new(*a, ctx.surface.port)),
+                None => warnings.push(
+                    "the persona schedules notifications but the decoy has no address: they leave only after a first datagram"
+                        .into(),
+                ),
+            }
+        }
+        let agent: SharedAgent = Arc::new(std::sync::Mutex::new(agent));
         let now = env.monotonic();
         let settings = desc.node.clone();
         Ok(Self {
-            profile: ctx.binding.profile.to_string(),
+            agent: agent.clone(),
             driver: Driver::new(
                 SnmpEngine {
                     agent,
@@ -412,16 +587,19 @@ impl SnmpInstance {
             events,
             env,
             warnings,
+            fingerprint,
+            udp_surfaces: AtomicUsize::new(0),
         })
     }
 
     /// Bounded state (monitoring and tests).
     pub fn state(&self) -> SnmpState {
         let (tracked_sources, overlay_sources, pending_responses) = self.driver.with_engine(|e| {
+            let a = agent_of(&e.agent);
             (
-                e.agent.tracked_sources(),
-                e.agent.overlay_sources(),
-                e.agent.pending_responses(),
+                a.tracked_sources(),
+                a.overlay_sources(),
+                a.pending_responses(),
             )
         });
         SnmpState {
@@ -438,10 +616,90 @@ impl SnmpInstance {
     /// The engine's statistics and drop counters, as JSON (monitoring and tests).
     pub fn engine_counters(&self) -> serde_json::Value {
         self.driver.with_engine(|e| {
+            let a = agent_of(&e.agent);
             serde_json::json!({
-                "drops": e.agent.drops().snapshot(),
+                "drops": a.drops().snapshot(),
+                "notifications": a.notification_counters(),
             })
         })
+    }
+
+    /// Publishes the telemetry the agent produced outside a datagram (stream connections),
+    /// with `emitter` and `current` as the connection being served.
+    async fn publish_pending(&self, emitter: &crate::events::Emitter, current: &ConnInfo) {
+        let pending = self.events.drain();
+        let events = {
+            let now = self.env.monotonic();
+            let wall = Timestamp::now(self.env.as_ref());
+            let mut agg = self.telemetry.lock();
+            let mut out = Vec::new();
+            for ev in pending {
+                for item in self.mapper.items(ev, emitter) {
+                    if let Some(e) = agg.offer(now, wall, item, current) {
+                        out.push(e);
+                    }
+                }
+            }
+            for s in agg.close_due(now) {
+                out.push(datagram::summary_event(
+                    emitter,
+                    telemetry::summary_payload(&s),
+                    &s,
+                ));
+            }
+            out
+        };
+        for e in events {
+            emitter.emit(e).await;
+        }
+    }
+
+    /// Serves one SNMP-over-TCP connection with the shared agent.
+    async fn serve_stream(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
+        {
+            // The connection's window: its events are stamped with this session.
+            let now = self.env.monotonic();
+            let wall = Timestamp::now(self.env.as_ref());
+            self.telemetry
+                .lock()
+                .datagram(now, wall, &ctx.conn, ctx.actor.as_deref(), 0);
+        }
+        let served = rsh_proto_snmp::stream::serve_connection(
+            io,
+            ctx.emitter.conn(),
+            self.agent.clone(),
+            ctx.env.clone(),
+        );
+        let result = tokio::select! {
+            r = served => Some(r),
+            () = ctx.cancel.cancelled() => None,
+        };
+        self.publish_pending(&ctx.emitter, &ctx.conn).await;
+        match result {
+            Some(Ok(summary)) => {
+                let mut d = SnmpDetail::default();
+                let x = &mut d.extra;
+                x.insert("transport".into(), serde_json::json!("tcp"));
+                x.insert("messages".into(), serde_json::json!(summary.messages));
+                x.insert("responses".into(), serde_json::json!(summary.responses));
+                x.insert("bytes_in".into(), serde_json::json!(summary.bytes_in));
+                x.insert("bytes_out".into(), serde_json::json!(summary.bytes_out));
+                x.insert("end".into(), serde_json::json!(summary.end));
+                if !summary.unframed.is_empty() {
+                    x.insert(
+                        "unframed_hex".into(),
+                        serde_json::json!(hex::encode(&summary.unframed)),
+                    );
+                }
+                ctx.emitter.emit(ctx.emitter.event(Payload::Snmp(d))).await;
+                SessionEnd::reason(datagram::variant_name(&summary.end))
+            }
+            Some(Err(e)) => {
+                tracing::debug!(error = %e, "snmp stream ended on an i/o error");
+                SessionEnd::reason("io_error")
+            }
+            None => SessionEnd::reason("cancelled"),
+        }
     }
 
     async fn handle(self: Arc<Self>, d: DatagramIn, ctx: SessionCtx) -> Vec<Bytes> {
@@ -464,15 +722,18 @@ impl ServiceInstance for SnmpInstance {
     }
 
     fn warnings(&self) -> Vec<String> {
-        self.warnings.clone()
+        self.core.warnings.clone()
     }
 
-    fn serve(self: Arc<Self>, _io: BoxedIo, _ctx: SessionCtx) -> BoxFuture<'static, SessionEnd> {
-        Box::pin(async { SessionEnd::reason("unsupported_transport") })
+    fn serve(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> BoxFuture<'static, SessionEnd> {
+        if self.transport != Transport::Tcp {
+            return Box::pin(async { SessionEnd::reason("unsupported_transport") });
+        }
+        Box::pin(self.core.clone().serve_stream(io, ctx))
     }
 
     fn datagram(self: Arc<Self>, d: DatagramIn, ctx: SessionCtx) -> BoxFuture<'static, Vec<Bytes>> {
-        Box::pin(self.handle(d, ctx))
+        Box::pin(async move { self.core.clone().handle(d, ctx).await })
     }
 
     fn wants_tick(&self) -> bool {
@@ -481,12 +742,20 @@ impl ServiceInstance for SnmpInstance {
 
     fn tick(self: Arc<Self>, now: Duration, ctx: TickCtx) -> BoxFuture<'static, Vec<DatagramOut>> {
         Box::pin(async move {
+            let core = &self.core;
+            if self.transport == Transport::Tcp && core.udp_surfaces.load(Ordering::Relaxed) > 0 {
+                // A UDP surface of the same agent drives its timers and sends what they
+                // release; only the streams' telemetry is published here.
+                core.publish_pending(&ctx.emitter, &ctx.emitter.conn())
+                    .await;
+                return Vec::new();
+            }
             datagram::tick(
-                &self.driver,
-                &self.telemetry,
+                &core.driver,
+                &core.telemetry,
                 now,
                 &ctx,
-                |ev, emitter| self.mapper.items(ev, emitter),
+                |ev, emitter| core.mapper.items(ev, emitter),
                 telemetry::summary_payload,
             )
             .await
@@ -495,11 +764,12 @@ impl ServiceInstance for SnmpInstance {
 
     fn shutdown(self: Arc<Self>, ctx: TickCtx) -> BoxFuture<'static, ()> {
         Box::pin(async move {
+            let core = &self.core;
             datagram::shutdown(
-                &self.driver,
-                &self.telemetry,
+                &core.driver,
+                &core.telemetry,
                 &ctx,
-                |ev, emitter| self.mapper.items(ev, emitter),
+                |ev, emitter| core.mapper.items(ev, emitter),
                 telemetry::summary_payload,
             )
             .await;
@@ -512,6 +782,9 @@ impl ServiceInstance for SnmpInstance {
 #[derive(Default)]
 pub struct SnmpService {
     built: Mutex<Vec<Weak<SnmpInstance>>>,
+    /// Cores by decoy, profile binding and port, shared by the UDP and TCP surfaces built
+    /// from the same inputs.
+    cores: Mutex<HashMap<String, Weak<SnmpCore>>>,
 }
 
 impl std::fmt::Debug for SnmpService {
@@ -544,11 +817,32 @@ impl Service for SnmpService {
     }
 
     fn transports(&self) -> &'static [Transport] {
-        &[Transport::Udp]
+        &[Transport::Udp, Transport::Tcp]
     }
 
     fn build(&self, ctx: &DecoyContext<'_>) -> Result<Arc<dyn ServiceInstance>, String> {
-        let instance = Arc::new(SnmpInstance::build(ctx)?);
+        let inputs = Inputs::load(ctx)?;
+        let key = format!(
+            "{}|{}|{}",
+            ctx.decoy.id, ctx.binding.profile, ctx.surface.port
+        );
+        let existing = {
+            let mut cores = self.cores.lock();
+            cores.retain(|_, w| w.strong_count() > 0);
+            cores
+                .get(&key)
+                .and_then(Weak::upgrade)
+                .filter(|c| c.fingerprint == inputs.fingerprint)
+        };
+        let core = match existing {
+            Some(c) => c,
+            None => {
+                let c = Arc::new(SnmpCore::build(ctx, inputs)?);
+                self.cores.lock().insert(key, Arc::downgrade(&c));
+                c
+            }
+        };
+        let instance = Arc::new(SnmpInstance::over(ctx, core));
         let mut b = self.built.lock();
         b.retain(|w| w.strong_count() > 0);
         b.push(Arc::downgrade(&instance));

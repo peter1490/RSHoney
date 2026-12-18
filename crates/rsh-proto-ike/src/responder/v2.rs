@@ -11,13 +11,15 @@ use rsh_base::{CapturedCredential, CapturedSecret};
 use crate::codec::{
     self, Anomaly, AuthV2, Body, Header, IdV2, IkeVersion, KeV2, Payload, SaV2, Writer, flags, pt,
 };
-use crate::crypto::dh;
 use crate::crypto::ikev2::{self, V2Suite};
+use crate::crypto::{dh, sigauth};
 use crate::event::{
     AnomalyDetail, CloseReason, ConfigRequestEvent, DropReason, IdentitySource, IkeEvent,
     ProtocolAnomaly,
 };
-use crate::persona::{CookieDemand, Reaction, ResponseKind, V2Persona, V2Template};
+use crate::persona::{
+    CookieDemand, Reaction, ResponseKind, SignatureAnswer, V2Persona, V2Template,
+};
 
 use super::build::{self, ElemCtx};
 use super::select;
@@ -35,6 +37,8 @@ pub(crate) const EXCH_INFORMATIONAL: u8 = 37;
 const N_NAT_DETECTION_SOURCE_IP: u16 = 16388;
 const N_NAT_DETECTION_DESTINATION_IP: u16 = 16389;
 const N_COOKIE: u16 = 16390;
+/// `IKEV2_FRAGMENTATION_SUPPORTED` (RFC 7383 §2.3).
+const N_FRAGMENTATION_SUPPORTED: u16 = 16430;
 
 const V2: IkeVersion = IkeVersion::V2;
 
@@ -367,6 +371,7 @@ impl Responder {
             sa_v2: Some(&resp_sa),
             ke: Some(&kp.public),
             ke_group: group.id(),
+            ke_reserved: p2.ke_reserved,
             nonce: Some(&nr),
             ..ElemCtx::default()
         };
@@ -407,7 +412,7 @@ impl Responder {
         }));
         if let Some((wire, delay)) = self.send(req, out, &mut sa.amp, bytes, ResponseKind::V2SaInit)
         {
-            sa.last_response = Some(wire);
+            sa.set_last_response(wire);
             self.arm_retransmit(&mut sa, req.now.saturating_add(delay));
         }
         out.outcome = "sa_init_sent".into();
@@ -680,6 +685,7 @@ impl Responder {
         match auth {
             Some(a) => {
                 let signed = ikev2::signed_octets(prf, &st.msg1, &st.nr, &st.keys.sk_pi, &idi_b);
+                let mut check = None;
                 let (credential, matches) = if a.method == 2 {
                     let matches = self
                         .lookup_psk(&p2.auth.psk, &identity)
@@ -700,6 +706,19 @@ impl Responder {
                         matches,
                     )
                 } else {
+                    check = match &p2.auth.signature {
+                        Some(cfg) if self.expensive_ok(req.now) => Some(sigauth::check(
+                            sigauth::Proto::V2,
+                            u64::from(a.method),
+                            &a.data,
+                            &signed,
+                            &certs,
+                            cfg,
+                            rsh_base::unix_seconds(self.env.as_ref()),
+                        )),
+                        _ => None,
+                    };
+                    let matches = check.as_ref().and_then(|c| sigauth::matches(c.verdict));
                     (
                         CapturedCredential {
                             mechanism: "ikev2-signature".into(),
@@ -713,14 +732,28 @@ impl Responder {
                                 crackable: None,
                             },
                         },
-                        None,
+                        matches,
                     )
                 };
-                self.emit_credential(&conn, &credential, matches, certs);
+                let direct = match (&p2.auth.signature, &check) {
+                    (Some(cfg), Some(c)) => match sigauth::answer(cfg, c.verdict) {
+                        SignatureAnswer::Policy => None,
+                        SignatureAnswer::Reject => Some(false),
+                        SignatureAnswer::Accept => Some(true),
+                    },
+                    _ => None,
+                };
+                self.emit_credential_checked(&conn, &credential, matches, certs, check);
                 let mut st = st;
                 st.pending_msg_id = msg_id;
                 sa.v2 = Some(st);
                 self.disarm_retransmit(sa);
+                if let Some(accepted) = direct {
+                    // The persona answers the verdict itself: no question to the farm.
+                    self.v2_finish(req.now, sa, accepted, out);
+                    self.close(sa, CloseReason::Finished);
+                    return false;
+                }
                 sa.stage = Stage::V2AwaitAuth;
                 self.authorize(out, sa, credential);
                 out.outcome = "auth_captured".into();
@@ -760,14 +793,19 @@ impl Responder {
                     };
                     let tpl = &flow.first_response;
                     let payloads = build::v2_payloads(&tpl.payloads, tpl.payload_header_byte, &ctx);
-                    let bytes = self.v2_sealed(sa, &st, EXCH_AUTH, msg_id, tpl, payloads);
+                    let parts = self.v2_sealed_parts(sa, &st, EXCH_AUTH, msg_id, tpl, payloads);
                     sa.v2 = Some(st);
                     sa.stage = Stage::V2Eap;
-                    if let Some(b) = bytes
-                        && let Some((wire, delay)) =
-                            self.send(req, out, &mut sa.amp, b, ResponseKind::V2Auth)
+                    if let Some(parts) = parts
+                        && let Some((wires, delay)) = self.send_all_to(
+                            &Dest::from_req(req),
+                            out,
+                            &mut sa.amp,
+                            parts,
+                            ResponseKind::V2Auth,
+                        )
                     {
-                        sa.last_response = Some(wire);
+                        sa.set_last_responses(wires);
                         self.arm_retransmit(sa, req.now.saturating_add(delay));
                     }
                     out.outcome = "eap_request_sent".into();
@@ -780,8 +818,16 @@ impl Responder {
                         tpl.payload_header_byte,
                         &ElemCtx::default(),
                     );
-                    if let Some(b) = self.v2_sealed(sa, &st, EXCH_AUTH, msg_id, tpl, payloads) {
-                        self.send(req, out, &mut sa.amp, b, ResponseKind::V2Auth);
+                    if let Some(parts) =
+                        self.v2_sealed_parts(sa, &st, EXCH_AUTH, msg_id, tpl, payloads)
+                    {
+                        self.send_all_to(
+                            &Dest::from_req(req),
+                            out,
+                            &mut sa.amp,
+                            parts,
+                            ResponseKind::V2Auth,
+                        );
                     }
                     sa.v2 = Some(st);
                     out.outcome = "no_auth_payload".into();
@@ -873,7 +919,7 @@ impl Responder {
         let tpl = &p2.informational_response;
         let payloads =
             build::v2_payloads(&tpl.payloads, tpl.payload_header_byte, &ElemCtx::default());
-        if let Some(b) = self.v2_sealed(
+        if let Some(parts) = self.v2_sealed_parts(
             sa,
             &st,
             EXCH_INFORMATIONAL,
@@ -881,7 +927,13 @@ impl Responder {
             tpl,
             payloads,
         ) {
-            self.send(req, out, &mut sa.amp, b, ResponseKind::V2Informational);
+            self.send_all_to(
+                &Dest::from_req(req),
+                out,
+                &mut sa.amp,
+                parts,
+                ResponseKind::V2Informational,
+            );
         }
         sa.v2 = Some(st);
         if delete {
@@ -919,7 +971,7 @@ impl Responder {
             ..ElemCtx::default()
         };
         let payloads = build::v2_payloads(&tpl.payloads, tpl.payload_header_byte, &ctx);
-        let bytes = self.v2_sealed(sa, &st, EXCH_AUTH, st.pending_msg_id, tpl, payloads);
+        let bytes = self.v2_sealed_parts(sa, &st, EXCH_AUTH, st.pending_msg_id, tpl, payloads);
         let dest = Dest {
             now,
             peer: sa.peer,
@@ -933,7 +985,7 @@ impl Responder {
             "auth_rejected"
         };
         out.outcome = match bytes {
-            Some(b) => match self.send_to(&dest, out, &mut sa.amp, b, ResponseKind::V2Auth) {
+            Some(b) => match self.send_all_to(&dest, out, &mut sa.amp, b, ResponseKind::V2Auth) {
                 Some(_) => label.to_owned(),
                 None => format!("{label}:withheld"),
             },
@@ -978,15 +1030,119 @@ impl Responder {
                         payload_header_byte: spec.payload_header_byte,
                         payloads: Vec::new(),
                     };
-                    self.v2_sealed(sa, &st, h.exchange_type, h.message_id, &tpl, vec![p])
+                    self.v2_sealed_parts(sa, &st, h.exchange_type, h.message_id, &tpl, vec![p])
                 })
-                .and_then(|b| self.send(req, out, &mut sa.amp, b, ResponseKind::Reaction));
+                .and_then(|b| {
+                    self.send_all_to(
+                        &Dest::from_req(req),
+                        out,
+                        &mut sa.amp,
+                        b,
+                        ResponseKind::Reaction,
+                    )
+                });
         sa.v2 = Some(st);
         out.outcome = if sent.is_some() {
             format!("reaction:{label}")
         } else {
             format!("reaction:{label}:withheld")
         };
+    }
+
+    /// [`Responder::v2_sealed`], as RFC 7383 fragments (`HDR, SKF { inner part }` each) when
+    /// the persona fragments responses this long and the initiator sent
+    /// `IKEV2_FRAGMENTATION_SUPPORTED` in its IKE_SA_INIT request.
+    fn v2_sealed_parts(
+        &self,
+        sa: &Sa,
+        st: &V2State,
+        exchange_type: u8,
+        message_id: u32,
+        tpl: &V2Template,
+        inner: Vec<Payload>,
+    ) -> Option<Vec<Vec<u8>>> {
+        let p2 = self.persona.ikev2.as_ref()?;
+        let whole = self.v2_sealed(sa, st, exchange_type, message_id, tpl, inner.clone())?;
+        let Some(limit) = p2.fragmentation.fragment_responses_over else {
+            return Some(vec![whole]);
+        };
+        if whole.len() <= limit
+            || inner.is_empty()
+            || !st.client_notifies.contains(&N_FRAGMENTATION_SUPPORTED)
+        {
+            return Some(vec![whole]);
+        }
+        let (first, inner_bytes) = build::encode_chain(inner)?;
+        let encr = st.suite.encr;
+        let iv_len = encr.iv_len();
+        let icv_len = st.suite.icv_len();
+        let aligned = encr.needs_alignment();
+        let unit = if aligned { encr.block_len() } else { 4 };
+        let extra = usize::from(p2.padding.extra_blocks).saturating_mul(unit);
+        let overhead = codec::HEADER_LEN
+            .saturating_add(8)
+            .saturating_add(iv_len)
+            .saturating_add(icv_len);
+        let Some(room) = limit.checked_sub(overhead) else {
+            return Some(vec![whole]);
+        };
+        let room = if aligned {
+            room / encr.block_len().max(1) * encr.block_len()
+        } else {
+            room
+        };
+        let chunk = room.saturating_sub(extra.saturating_add(1));
+        if chunk == 0 {
+            return Some(vec![whole]);
+        }
+        let count = inner_bytes.len().div_ceil(chunk);
+        let total = u16::try_from(count).ok()?;
+        let mut out = Vec::with_capacity(count);
+        for (i, part) in inner_bytes.chunks(chunk).enumerate() {
+            let number = u16::try_from(i.saturating_add(1)).ok()?;
+            let plaintext = build::v2_plaintext(
+                part,
+                &p2.padding,
+                encr.block_len(),
+                !aligned,
+                self.env.as_ref(),
+            );
+            let iv = self.random(iv_len);
+            let skf_len = 8usize
+                .saturating_add(iv.len())
+                .saturating_add(plaintext.len())
+                .saturating_add(icv_len);
+            let header = Header {
+                initiator_spi: sa.key.i_spi,
+                responder_spi: sa.key.r_spi,
+                next_payload: pt::V2_SKF,
+                version: tpl.version,
+                exchange_type,
+                flags: tpl.flags,
+                message_id,
+                length: u32::try_from(codec::HEADER_LEN.saturating_add(skf_len)).ok()?,
+            };
+            let mut w = Writer::new();
+            header.encode(&mut w);
+            w.u8(if number == 1 { first } else { pt::NONE });
+            w.u8(tpl.payload_header_byte);
+            w.u16(u16::try_from(skf_len).ok()?);
+            w.u16(number);
+            w.u16(total);
+            let prefix = w.into_vec();
+            out.push(
+                ikev2::seal(
+                    &st.suite,
+                    &st.keys.sk_er,
+                    &st.keys.sk_ar,
+                    &prefix,
+                    &iv,
+                    &plaintext,
+                )
+                .ok()?,
+            );
+        }
+        Some(out)
     }
 
     /// An encrypted IKEv2 message: `HDR, SK { inner }`, header fields from `tpl`.
@@ -1010,7 +1166,7 @@ impl Responder {
             &inner_bytes,
             &p2.padding,
             encr.block_len(),
-            encr.is_aead(),
+            !encr.needs_alignment(),
             self.env.as_ref(),
         );
         let iv = self.random(encr.iv_len());

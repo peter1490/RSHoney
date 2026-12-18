@@ -25,9 +25,10 @@ use crate::sinks::{
 };
 use crate::source::{BusSource, JsonlSource, MessageSource};
 use crate::stage::Services;
-use crate::stages::publish::{DeliveryLedger, StoreDeliveryLedger};
+use crate::stages::publish::{DeliveryLedger, LedgerStats, StoreDeliveryLedger};
 use crate::state::{
     FileStateBackend, KvStateBackend, MemoryStateBackend, StateBackend, StoreStateBackend,
+    SweepStats,
 };
 
 /// The bus, as the traits the pipeline uses.
@@ -90,64 +91,10 @@ impl BusHandles {
         }
     }
 
-    /// Prometheus text of the bus telemetry.
+    /// Prometheus text of the bus telemetry (rsh-bus's `prometheus_text`, every metric
+    /// named `rsh_workers_bus_*`).
     pub fn render_metrics(&self) -> String {
-        let s = self.telemetry.metrics.snapshot();
-        let mut o = String::new();
-        let mut g = |name: &str, help: &str, kind: &str, v: u64| {
-            o.push_str(&format!(
-                "# HELP rsh_workers_bus_{name} {help}\n# TYPE rsh_workers_bus_{name} {kind}\nrsh_workers_bus_{name} {v}\n"
-            ));
-        };
-        g(
-            "connected",
-            "Bus connection up (1).",
-            "gauge",
-            u64::from(s.connected),
-        );
-        g(
-            "delivered_total",
-            "Deliveries received.",
-            "counter",
-            s.delivered,
-        );
-        g(
-            "redeliveries_total",
-            "Redeliveries received.",
-            "counter",
-            s.redeliveries,
-        );
-        g(
-            "acked_total",
-            "Deliveries acknowledged.",
-            "counter",
-            s.acked,
-        );
-        g(
-            "nakked_total",
-            "Deliveries negatively acknowledged.",
-            "counter",
-            s.nakked,
-        );
-        g(
-            "dead_lettered_total",
-            "Messages dead-lettered.",
-            "counter",
-            s.dead_lettered,
-        );
-        g(
-            "published_total",
-            "Messages published.",
-            "counter",
-            s.published,
-        );
-        g(
-            "publish_failures_total",
-            "Publish failures.",
-            "counter",
-            s.publish_failures,
-        );
-        o
+        rsh_bus::prometheus_text(&self.telemetry.metrics.snapshot(), "rsh_workers_bus", &[])
     }
 }
 
@@ -184,7 +131,9 @@ pub fn build_store(
 }
 
 /// Adds what the stages take from rsh-store to `services` (the object store for the malware
-/// stage, the delivery ledger for the publish stage), unless `services` already has them.
+/// stage, the delivery ledger for the publish stage, the keyed documents holding the cluster
+/// stage's analyst operation queue, the alert stage's first-seen memory and the analysts'
+/// verdicts the novelty stage applies), unless `services` already has them.
 pub fn store_services(
     mut services: Services,
     cfg: &WorkersConfig,
@@ -194,9 +143,31 @@ pub fn store_services(
         services.insert(store.backends.objects.clone());
     }
     if cfg.store.delivery_ledger && services.get::<Arc<dyn DeliveryLedger>>().is_none() {
-        let ledger: Arc<dyn DeliveryLedger> =
-            StoreDeliveryLedger::spawn(store.sinks.docs.clone(), 4096);
+        let ledger = StoreDeliveryLedger::spawn(store.sinks.docs.clone(), 4096);
+        services.insert(ledger.stats());
+        let ledger: Arc<dyn DeliveryLedger> = ledger;
         services.insert(ledger);
+    }
+    if services
+        .get::<crate::stages::cluster::ClusterOpsStore>()
+        .is_none()
+    {
+        let docs: Arc<dyn rsh_core::ports::ActorStateStore> = store.backends.docs.clone();
+        services.insert(crate::stages::cluster::ClusterOpsStore(docs));
+    }
+    if services
+        .get::<crate::stages::alert::AlertStateStore>()
+        .is_none()
+    {
+        let docs: Arc<dyn rsh_core::ports::ActorStateStore> = store.backends.docs.clone();
+        services.insert(crate::stages::alert::AlertStateStore(docs));
+    }
+    if services
+        .get::<crate::stages::novelty::NoveltyVerdictStore>()
+        .is_none()
+    {
+        let docs: Arc<dyn rsh_core::ports::ActorStateStore> = store.backends.docs.clone();
+        services.insert(crate::stages::novelty::NoveltyVerdictStore(docs));
     }
     services
 }
@@ -349,33 +320,109 @@ pub fn build_sinks(
     })
 }
 
+/// Builds the checkpoint backend of `cfg`, with the statistics of its orphan sweep when it
+/// has one (the chunked backends).
+pub async fn build_state_with_stats(
+    cfg: &StateConfig,
+    bus: Option<&BusHandles>,
+    store: Option<&StoreBackends>,
+) -> Result<(Arc<dyn StateBackend>, Option<Arc<SweepStats>>), WorkerError> {
+    Ok(match cfg {
+        StateConfig::Store {
+            name,
+            chunk_bytes,
+            orphan_sweep,
+        } => {
+            let s =
+                store.ok_or_else(|| WorkerError::config("state.store needs the store section"))?;
+            let b = StoreStateBackend::new(s.docs.clone(), name, *chunk_bytes)
+                .map_err(|e| WorkerError::config(format!("state.store: {e}")))?
+                .with_orphan_sweep(*orphan_sweep);
+            let stats = b.sweep_stats();
+            (Arc::new(b), Some(stats))
+        }
+        StateConfig::Memory => (Arc::new(MemoryStateBackend::new()), None),
+        StateConfig::File { path } => (Arc::new(FileStateBackend::new(path.clone())), None),
+        StateConfig::Kv {
+            bucket,
+            namespace,
+            chunk_bytes,
+            orphan_sweep,
+        } => {
+            let b = bus.ok_or_else(|| WorkerError::config("state.kv needs a bus"))?;
+            let kv = b.kv.open_kv(bucket).await?;
+            let b =
+                KvStateBackend::new(kv, namespace, *chunk_bytes)?.with_orphan_sweep(*orphan_sweep);
+            let stats = b.sweep_stats();
+            (Arc::new(b), Some(stats))
+        }
+    })
+}
+
 /// Builds the checkpoint backend of `cfg`.
 pub async fn build_state(
     cfg: &StateConfig,
     bus: Option<&BusHandles>,
     store: Option<&StoreBackends>,
 ) -> Result<Arc<dyn StateBackend>, WorkerError> {
-    Ok(match cfg {
-        StateConfig::Store { name, chunk_bytes } => {
-            let s =
-                store.ok_or_else(|| WorkerError::config("state.store needs the store section"))?;
-            Arc::new(
-                StoreStateBackend::new(s.docs.clone(), name, *chunk_bytes)
-                    .map_err(|e| WorkerError::config(format!("state.store: {e}")))?,
-            )
-        }
-        StateConfig::Memory => Arc::new(MemoryStateBackend::new()),
-        StateConfig::File { path } => Arc::new(FileStateBackend::new(path.clone())),
-        StateConfig::Kv {
-            bucket,
-            namespace,
-            chunk_bytes,
-        } => {
-            let b = bus.ok_or_else(|| WorkerError::config("state.kv needs a bus"))?;
-            let kv = b.kv.open_kv(bucket).await?;
-            Arc::new(KvStateBackend::new(kv, namespace, *chunk_bytes)?)
-        }
-    })
+    Ok(build_state_with_stats(cfg, bus, store).await?.0)
+}
+
+/// Prometheus text of the checkpoint orphan sweep.
+pub fn render_sweep_metrics(s: &SweepStats) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut o = String::new();
+    for (name, help, v) in [
+        ("sweeps_total", "Orphan sweeps run.", s.sweeps.load(Relaxed)),
+        (
+            "deleted_total",
+            "Orphan checkpoint keys deleted.",
+            s.deleted.load(Relaxed),
+        ),
+        (
+            "truncated_total",
+            "Sweeps that hit their listing or delete bound.",
+            s.truncated.load(Relaxed),
+        ),
+        (
+            "failed_total",
+            "Sweeps that failed.",
+            s.failed.load(Relaxed),
+        ),
+    ] {
+        o.push_str(&format!(
+            "# HELP rsh_workers_checkpoint_orphan_{name} {help}\n# TYPE rsh_workers_checkpoint_orphan_{name} counter\nrsh_workers_checkpoint_orphan_{name} {v}\n"
+        ));
+    }
+    o
+}
+
+/// Prometheus text of the publish stage's delivery ledger writer.
+pub fn render_ledger_metrics(s: &LedgerStats) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut o = String::new();
+    for (name, help, v) in [
+        (
+            "written_total",
+            "Delivered ids written to the ledger.",
+            s.written.load(Relaxed),
+        ),
+        (
+            "dropped_total",
+            "Delivered ids not queued (queue full).",
+            s.dropped.load(Relaxed),
+        ),
+        (
+            "failed_total",
+            "Ledger writes that failed.",
+            s.failed.load(Relaxed),
+        ),
+    ] {
+        o.push_str(&format!(
+            "# HELP rsh_workers_delivery_ledger_{name} {help}\n# TYPE rsh_workers_delivery_ledger_{name} counter\nrsh_workers_delivery_ledger_{name} {v}\n"
+        ));
+    }
+    o
 }
 
 /// A pipeline builder from the configuration (without sinks, state or source).
@@ -504,11 +551,13 @@ pub async fn run(
         tracing::info!(?report, "topology provisioned");
     }
     let store = build_store(&cfg, env.clone())?;
-    let services = match &store {
+    let mut services = match &store {
         Some(s) => store_services(services, &cfg, s),
         None => services,
     };
-    let state = build_state(&cfg.state, Some(&bus), store.as_ref().map(|s| &s.backends)).await?;
+    let baseline_job = start_baseline_job(&cfg, store.as_ref(), env.clone(), &mut services).await?;
+    let (state, sweep_stats) =
+        build_state_with_stats(&cfg.state, Some(&bus), store.as_ref().map(|s| &s.backends)).await?;
     let sinks = build_sinks(&cfg.sinks, Some(&bus), store.as_ref().map(|s| &s.sinks))?;
     let metrics = Arc::new(Metrics::default());
     let ops_cancel = shutdown.child_token();
@@ -522,6 +571,16 @@ pub async fn run(
         if let Some(s) = &store {
             let sinks = s.sinks.clone();
             ops_state.add_metrics(Arc::new(move || render_store_metrics(&sinks)));
+        }
+        if let Some((job, _)) = &baseline_job {
+            let job = job.clone();
+            ops_state.add_metrics(Arc::new(move || job.render_metrics()));
+        }
+        if let Some(st) = sweep_stats.clone() {
+            ops_state.add_metrics(Arc::new(move || render_sweep_metrics(&st)));
+        }
+        if let Some(st) = services.get::<Arc<LedgerStats>>() {
+            ops_state.add_metrics(Arc::new(move || render_ledger_metrics(&st)));
         }
         let (addr, h) = crate::ops::spawn(listener, ops_state.clone(), ops_cancel.clone())?;
         tracing::info!(%addr, "ops endpoint listening");
@@ -554,7 +613,58 @@ pub async fn run(
     if let Some(h) = ops_task {
         let _ = h.await;
     }
+    if let Some((job, (cancel, task))) = baseline_job {
+        cancel.cancel();
+        let _ = task.await;
+        // The final checkpoint handed the last deltas over: store them.
+        if let Err(e) = job.flush().await {
+            tracing::warn!(error = %e, "novelty baseline: final merge failed (the lanes keep the deltas)");
+        }
+    }
     result
+}
+
+/// A running baseline job: the job, and how to stop its timer.
+type BaselineJobHandle = (
+    Arc<crate::stages::novelty::BaselineJob>,
+    (CancellationToken, tokio::task::JoinHandle<()>),
+);
+
+/// Opens the novelty baseline job when `store.novelty_baseline.enabled` and the store is in
+/// use, inserts its sink in `services` (unless one is there) and starts its timer.
+async fn start_baseline_job(
+    cfg: &WorkersConfig,
+    store: Option<&StoreHandles>,
+    env: Arc<dyn Env>,
+    services: &mut Services,
+) -> Result<Option<BaselineJobHandle>, WorkerError> {
+    use crate::stages::novelty::{BaselineJob, DeltaSink, NoveltyConfig};
+    let settings = &cfg.store.novelty_baseline;
+    if !settings.enabled || services.get::<Arc<dyn DeltaSink>>().is_some() {
+        return Ok(None);
+    }
+    let Some(store) = store else {
+        return Err(WorkerError::config(
+            "store.novelty_baseline.enabled needs the store (a store sink or state backend)",
+        ));
+    };
+    let novelty: NoveltyConfig = match cfg.stages.get("novelty") {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+            .map_err(|e| WorkerError::config(format!("stages.novelty: {e}")))?,
+        _ => NoveltyConfig::default(),
+    };
+    let job = BaselineJob::open(
+        store.backends.docs.clone(),
+        settings,
+        novelty.engine.state.clone(),
+        env,
+    )
+    .await?;
+    services.insert(job.sink());
+    let cancel = CancellationToken::new();
+    let task = job.clone().spawn(cancel.clone());
+    tracing::info!(name = %settings.name, "novelty baseline job running");
+    Ok(Some((job, (cancel, task))))
 }
 
 /// Where a replay reads from.
@@ -568,6 +678,16 @@ pub enum ReplayInput {
         stream: String,
         /// Consumer.
         consumer: String,
+    },
+    /// An ephemeral consumer the replay creates on `stream`, starting at the first message
+    /// stored at or after `from` (no scan of older messages) and ending at `to`. Needs a
+    /// credential allowed to create consumers; the server removes the consumer after its
+    /// inactivity threshold.
+    BusFrom {
+        /// Stream.
+        stream: String,
+        /// Only subjects matching one of these patterns (empty: all).
+        filter_subjects: Vec<String>,
     },
 }
 
@@ -648,8 +768,10 @@ pub async fn replay(
         cfg.sinks.publish = PublishSinkConfig::None;
     }
     cfg.validate()?;
-    let needs_bus = matches!(args.input, ReplayInput::Bus { .. })
-        || matches!(cfg.sinks.publish, PublishSinkConfig::Bus { .. });
+    let needs_bus = matches!(
+        args.input,
+        ReplayInput::Bus { .. } | ReplayInput::BusFrom { .. }
+    ) || matches!(cfg.sinks.publish, PublishSinkConfig::Bus { .. });
     let bus = if needs_bus {
         Some(BusHandles::connect(&cfg.bus, env.clone()).await?)
     } else {
@@ -677,6 +799,18 @@ pub async fn replay(
                 .ok_or_else(|| WorkerError::config("replay from the bus needs a bus"))?;
             let c = b.consumers.bind_consumer(stream, consumer).await?;
             Box::new(BusSource::new(vec![c]).replay(from, to))
+        }
+        ReplayInput::BusFrom {
+            stream,
+            filter_subjects,
+        } => {
+            let b = bus
+                .as_ref()
+                .ok_or_else(|| WorkerError::config("replay from the bus needs a bus"))?;
+            let mut spec = rsh_bus::StartTimeSpec::new(stream.clone(), from);
+            spec.filter_subjects = filter_subjects.clone();
+            let c = b.consumers.bind_from_time(&spec).await?;
+            Box::new(BusSource::new(vec![c]).replay_until(from, to))
         }
     };
     let metrics = Arc::new(Metrics::default());

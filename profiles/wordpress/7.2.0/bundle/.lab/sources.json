@@ -1,0 +1,44 @@
+{
+  "schema": "rsh-lab/sources@1",
+  "config": {
+    "profile": {
+      "id": "wordpress-7.2.0",
+      "vendor": "WordPress.org (core archive); Debian 13 packages (local image)",
+      "name": "WordPress",
+      "version": "7.2.0",
+      "build": "wordpress-7.2.tar.gz sha256 acacf7a3a824549863e0815ad0f6b2733af8e57483957d44144bf1ba0fa8fc40 on rshlab/wordpress-lamp:deb13-apache2.4.71-php8.4.28-mariadb11.8.9",
+      "platform": "linux",
+      "captured": null
+    },
+    "allow_literals": [],
+    "generalise": {
+      "parametric": true,
+      "class_rules": true,
+      "holdout": 0.34,
+      "min_members": 3
+    },
+    "partial": false,
+    "inline_body_max": 256,
+    "gate": {
+      "tool_parity": 1.0,
+      "byte_parity": 1.0,
+      "detector_hits": 0,
+      "consistency_contradictions": 0,
+      "fingerprints_equal": true,
+      "timing_test": true
+    },
+    "leftover_min_len": 4,
+    "idle_close_ms": 1000
+  },
+  "sources": [
+    {
+      "set": "wordpress",
+      "version": 1,
+      "sha256": "995ca4eb4f389785c6fee61c4fcceb11553978884903fe9946c4172d0873d8f5",
+      "analysis": "lab/out/work/wp720/analysis.json",
+      "captures": [
+        "lab/out/captures/wordpress-7.2.0-A-immediate-20261217T152532Z-0616"
+      ]
+    }
+  ]
+}

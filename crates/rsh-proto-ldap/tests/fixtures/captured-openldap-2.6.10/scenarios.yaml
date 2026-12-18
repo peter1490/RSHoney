@@ -1,0 +1,1219 @@
+# Client conversations replayed against the reference (lab `openldap-2.6.10`) and against the
+# engine with the captured persona. Format: tests/parity/scenario.rs. Persona-specific values
+# (base DN, users, lab passwords) are those of the fictional lab persona Northwind Trading.
+scenarios:
+  # ------------------------------------------------------------------------------------------
+  # Root DSE
+  # ------------------------------------------------------------------------------------------
+  - id: rootdse-default
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 0 }
+      - recv: {}
+  - id: rootdse-plus
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 0, attrs: ["+"] }
+      - recv: {}
+  - id: rootdse-star-plus
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 0, attrs: ["*", "+"] }
+      - recv: {}
+  - id: rootdse-named-mixed-case
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 0, attrs: [NAMINGCONTEXTS, supportedcontrol, supportedSASLMechanisms, SubschemaSubentry, vendorName, supportedLDAPVersion, OBJECTCLASS] }
+      - recv: {}
+  - id: rootdse-named-reverse-order
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 0, attrs: [subschemaSubentry, supportedLDAPVersion, supportedFeatures, supportedExtension, supportedControl, namingContexts, configContext, structuralObjectClass, objectClass, entryDN] }
+      - recv: {}
+  - id: rootdse-no-attrs
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 0, attrs: ["1.1"] }
+      - recv: {}
+  - id: rootdse-types-only
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 0, types_only: true, attrs: ["*", "+"] }
+      - recv: {}
+  - id: rootdse-filter-match
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 0, filter: "(supportedLDAPVersion=3)", attrs: [supportedLDAPVersion] }
+      - recv: {}
+  - id: rootdse-filter-oc
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 0, filter: "(objectClass=OpenLDAProotDSE)" }
+      - recv: {}
+  - id: rootdse-filter-nomatch
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 0, filter: "(cn=nothing)" }
+      - recv: {}
+  - id: rootdse-filter-and
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 0, filter: "(&(objectClass=*)(namingContexts=*))", attrs: [namingContexts] }
+      - recv: {}
+  - id: rootdse-scope-one
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 1 }
+      - recv: {}
+  - id: rootdse-scope-sub
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 2, attrs: ["1.1"] }
+      - recv: {}
+  - id: rootdse-sizelimit-1
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 0, size: 1 }
+      - recv: {}
+  - id: rootdse-two-in-a-row
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 0, attrs: [namingContexts] }
+      - recv: {}
+      - send: { id: 2, op: search, base: "", scope: 0, attrs: [supportedLDAPVersion] }
+      - recv: {}
+
+  # ------------------------------------------------------------------------------------------
+  # Subschema
+  # ------------------------------------------------------------------------------------------
+  - id: schema-default
+    steps:
+      - send: { id: 1, op: search, base: "cn=Subschema", scope: 0, filter: "(objectClass=subschema)" }
+      - recv: {}
+  - id: schema-plus
+    steps:
+      - send: { id: 1, op: search, base: "cn=Subschema", scope: 0, filter: "(objectClass=subschema)", attrs: ["+"] }
+      - recv: {}
+  - id: schema-star-plus
+    steps:
+      - send: { id: 1, op: search, base: "cn=Subschema", scope: 0, filter: "(objectClass=*)", attrs: ["*", "+"] }
+      - recv: {}
+  - id: schema-object-classes
+    steps:
+      - send: { id: 1, op: search, base: "cn=subschema", scope: 0, filter: "(objectClass=*)", attrs: [objectClasses] }
+      - recv: {}
+  - id: schema-attribute-types
+    steps:
+      - send: { id: 1, op: search, base: "cn=Subschema", scope: 0, filter: "(objectClass=subschema)", attrs: [attributeTypes] }
+      - recv: {}
+  - id: schema-scope-one
+    steps:
+      - send: { id: 1, op: search, base: "cn=Subschema", scope: 1 }
+      - recv: {}
+  - id: schema-scope-sub
+    steps:
+      - send: { id: 1, op: search, base: "cn=Subschema", scope: 2, attrs: [cn] }
+      - recv: {}
+
+  # ------------------------------------------------------------------------------------------
+  # Simple binds
+  # ------------------------------------------------------------------------------------------
+  - id: bind-anonymous-whoami
+    steps:
+      - send: { id: 1, op: bind }
+      - recv: {}
+      - send: { id: 2, op: extended, oid: 1.3.6.1.4.1.4203.1.11.3 }
+      - recv: {}
+  - id: bind-user-ok-whoami
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: extended, oid: 1.3.6.1.4.1.4203.1.11.3 }
+      - recv: {}
+  - id: bind-user-ok-then-wrong
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "wrong" }
+      - recv: {}
+      - send: { id: 3, op: extended, oid: 1.3.6.1.4.1.4203.1.11.3 }
+      - recv: {}
+  - id: bind-user-upper-case-dn
+    steps:
+      - send: { id: 1, op: bind, name: "UID=JSmith,OU=People,DC=Northwind-Trading,DC=Example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: extended, oid: 1.3.6.1.4.1.4203.1.11.3 }
+      - recv: {}
+  - id: bind-user-dn-spaces
+    steps:
+      - send: { id: 1, op: bind, name: "uid=mlopez, ou=people, dc=northwind-trading, dc=example", password: "Welcome123" }
+      - recv: {}
+      - send: { id: 2, op: extended, oid: 1.3.6.1.4.1.4203.1.11.3 }
+      - recv: {}
+  - id: bind-service-ok
+    steps:
+      - send: { id: 1, op: bind, name: "uid=svc-backup,ou=services,dc=northwind-trading,dc=example", password: "backup-2019" }
+      - recv: {}
+      - send: { id: 2, op: extended, oid: 1.3.6.1.4.1.4203.1.11.3 }
+      - recv: {}
+  - id: bind-admin-ok
+    steps:
+      - send: { id: 1, op: bind, name: "cn=admin,dc=northwind-trading,dc=example", password: "LabAdmin-2026" }
+      - recv: {}
+      - send: { id: 2, op: extended, oid: 1.3.6.1.4.1.4203.1.11.3 }
+      - recv: {}
+  - id: bind-admin-wrong
+    steps:
+      - send: { id: 1, op: bind, name: "cn=admin,dc=northwind-trading,dc=example", password: "wrong" }
+      - recv: {}
+  - id: bind-user-wrong-repeated
+    steps:
+      - send: { id: 1, op: bind, name: "uid=dpatel,ou=people,dc=northwind-trading,dc=example", password: "x1" }
+      - recv: {}
+      - send: { id: 2, op: bind, name: "uid=dpatel,ou=people,dc=northwind-trading,dc=example", password: "x2" }
+      - recv: {}
+      - send: { id: 3, op: bind, name: "uid=dpatel,ou=people,dc=northwind-trading,dc=example", password: "x3" }
+      - recv: {}
+      - send: { id: 4, op: bind, name: "uid=dpatel,ou=people,dc=northwind-trading,dc=example", password: "x4" }
+      - recv: {}
+      - send: { id: 5, op: bind, name: "uid=dpatel,ou=people,dc=northwind-trading,dc=example", password: "x5" }
+      - recv: {}
+      - send: { id: 6, op: bind, name: "uid=dpatel,ou=people,dc=northwind-trading,dc=example", password: "P@ssw0rd-IT" }
+      - recv: {}
+  - id: bind-unknown-user-in-context
+    steps:
+      - send: { id: 1, op: bind, name: "uid=nobody,ou=people,dc=northwind-trading,dc=example", password: "secret" }
+      - recv: {}
+  - id: bind-entry-without-password
+    steps:
+      - send: { id: 1, op: bind, name: "ou=people,dc=northwind-trading,dc=example", password: "secret" }
+      - recv: {}
+  - id: bind-group-entry
+    steps:
+      - send: { id: 1, op: bind, name: "cn=it-admins,ou=groups,dc=northwind-trading,dc=example", password: "secret" }
+      - recv: {}
+  - id: bind-outside-context
+    steps:
+      - send: { id: 1, op: bind, name: "cn=admin,dc=example,dc=com", password: "secret" }
+      - recv: {}
+  - id: bind-config-dn
+    steps:
+      - send: { id: 1, op: bind, name: "cn=admin,cn=config", password: "secret" }
+      - recv: {}
+  - id: bind-empty-name-with-password
+    steps:
+      - send: { id: 1, op: bind, name: "", password: "secret" }
+      - recv: {}
+  - id: bind-name-no-password-user
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "" }
+      - recv: {}
+  - id: bind-bare-name
+    steps:
+      - send: { id: 1, op: bind, name: "jsmith", password: "Northwind2026!" }
+      - recv: {}
+  - id: bind-upn
+    steps:
+      - send: { id: 1, op: bind, name: "jsmith@northwind-trading.example", password: "Northwind2026!" }
+      - recv: {}
+  - id: bind-down-level
+    steps:
+      - send: { id: 1, op: bind, name: "NORTHWIND\\jsmith", password: "Northwind2026!" }
+      - recv: {}
+  - id: bind-unknown-attribute-type
+    steps:
+      - send: { id: 1, op: bind, name: "foo=bar,dc=northwind-trading,dc=example", password: "x" }
+      - recv: {}
+  - id: bind-trailing-comma
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example,", password: "x" }
+      - recv: {}
+  - id: bind-v2-then-v3
+    steps:
+      - send: { id: 1, op: bind, version: 2 }
+      - recv: {}
+      - send: { id: 2, op: bind }
+      - recv: {}
+  - id: bind-v1
+    steps:
+      - send: { id: 1, op: bind, version: 1 }
+      - recv: {}
+  - id: bind-v0
+    steps:
+      - send: { id: 1, op: bind, version: 0 }
+      - recv: {}
+  - id: bind-v127
+    steps:
+      - send: { id: 1, op: bind, version: 127 }
+      - recv: {}
+  - id: bind-v3-wrong-pw-v2-name
+    steps:
+      - send: { id: 1, op: bind, version: 2, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+  - id: bind-critical-unknown-control
+    steps:
+      - send: { id: 1, op: bind, controls: [{ oid: 1.2.3.4.5.6.7.8, critical: true }] }
+      - recv: {}
+  - id: bind-noncritical-unknown-control
+    steps:
+      - send: { id: 1, op: bind, controls: [{ oid: 1.2.3.4.5.6.7.8, critical: false }] }
+      - recv: {}
+
+  # ------------------------------------------------------------------------------------------
+  # SASL
+  # ------------------------------------------------------------------------------------------
+  - id: sasl-external
+    steps:
+      - send: { id: 1, op: sasl, mech: EXTERNAL }
+      - recv: {}
+  - id: sasl-external-lower
+    steps:
+      - send: { id: 1, op: sasl, mech: external }
+      - recv: {}
+  - id: sasl-external-with-authzid
+    steps:
+      - send: { id: 1, op: sasl, mech: EXTERNAL, creds: "dn:uid=jsmith,ou=people,dc=northwind-trading,dc=example" }
+      - recv: {}
+  - id: sasl-plain
+    steps:
+      - send: { id: 1, op: sasl, mech: PLAIN, creds_hex: "006a736d697468004e6f72746877696e643230323621" }
+      - recv: {}
+  - id: sasl-gssapi
+    steps:
+      - send: { id: 1, op: sasl, mech: GSSAPI }
+      - recv: {}
+  - id: sasl-digest-lower
+    steps:
+      - send: { id: 1, op: sasl, mech: digest-md5 }
+      - recv: {}
+  - id: sasl-gss-spnego
+    steps:
+      - send: { id: 1, op: sasl, mech: GSS-SPNEGO, creds_hex: "6082" }
+      - recv: {}
+  - id: sasl-empty-mech
+    steps:
+      - send: { id: 1, op: sasl, mech: "" }
+      - recv: {}
+  - id: sasl-long-mech
+    steps:
+      - send: { id: 1, op: sasl, mech: "ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789" }
+      - recv: {}
+  - id: sasl-then-simple
+    steps:
+      - send: { id: 1, op: sasl, mech: DIGEST-MD5 }
+      - recv: {}
+      - send: { id: 2, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+  - id: sasl-external-after-starttls
+    steps:
+      - send: { id: 1, op: extended, oid: 1.3.6.1.4.1.1466.20037 }
+      - recv: {}
+      - starttls: {}
+      - send: { id: 2, op: sasl, mech: EXTERNAL }
+      - recv: {}
+
+  # ------------------------------------------------------------------------------------------
+  # Extended operations
+  # ------------------------------------------------------------------------------------------
+  - id: whoami-admin
+    steps:
+      - send: { id: 1, op: bind, name: "cn=admin,dc=northwind-trading,dc=example", password: "LabAdmin-2026" }
+      - recv: {}
+      - send: { id: 2, op: extended, oid: 1.3.6.1.4.1.4203.1.11.3 }
+      - recv: {}
+  - id: whoami-with-value
+    steps:
+      - send: { id: 1, op: extended, oid: 1.3.6.1.4.1.4203.1.11.3, value_hex: "0401" }
+      - recv: {}
+  - id: passmod-anon-empty
+    steps:
+      - send: { id: 1, op: extended, oid: 1.3.6.1.4.1.4203.1.11.1 }
+      - recv: {}
+  - id: passmod-anon-value
+    steps:
+      - send: { id: 1, op: passmod, user: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", old: "OldPw", new: "Rsh-New" }
+      - recv: {}
+  - id: passmod-user-wrong-old
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: passmod, old: "WrongOld", new: "Rsh-New-1" }
+      - recv: {}
+  - id: passmod-user-other-user
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: passmod, user: "uid=mlopez,ou=people,dc=northwind-trading,dc=example", new: "Rsh-New-1" }
+      - recv: {}
+  - id: passmod-user-bad-value
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: extended, oid: 1.3.6.1.4.1.4203.1.11.1, value_hex: "0401ff" }
+      - recv: {}
+  - id: cancel-anon
+    steps:
+      - send: { id: 1, op: extended, oid: 1.3.6.1.1.8 }
+      - recv: {}
+  - id: cancel-unknown-id
+    steps:
+      - send: { id: 1, op: extended, oid: 1.3.6.1.1.8, value_hex: "3003020163" }
+      - recv: {}
+  - id: txn-start-anon
+    steps:
+      - send: { id: 1, op: extended, oid: 1.3.6.1.1.21.1 }
+      - recv: {}
+  - id: txn-end-anon
+    steps:
+      - send: { id: 1, op: extended, oid: 1.3.6.1.1.21.3 }
+      - recv: {}
+  - id: unknown-extended-with-value
+    steps:
+      - send: { id: 1, op: extended, oid: 1.2.3.4, value_hex: "0102" }
+      - recv: {}
+  - id: extended-not-an-oid
+    steps:
+      - send: { id: 1, op: extended, oid: "hello" }
+      - recv: {}
+  - id: starttls-twice
+    steps:
+      - send: { id: 1, op: extended, oid: 1.3.6.1.4.1.1466.20037 }
+      - recv: {}
+      - starttls: {}
+      - send: { id: 2, op: extended, oid: 1.3.6.1.4.1.1466.20037 }
+      - recv: {}
+      - send: { id: 3, op: extended, oid: 1.3.6.1.4.1.4203.1.11.3 }
+      - recv: {}
+  - id: starttls-with-value
+    steps:
+      - send: { id: 1, op: extended, oid: 1.3.6.1.4.1.1466.20037, value_hex: "00" }
+      - recv: {}
+  - id: starttls-after-bind
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: extended, oid: 1.3.6.1.4.1.1466.20037 }
+      - recv: {}
+      - starttls: {}
+      - send: { id: 3, op: extended, oid: 1.3.6.1.4.1.4203.1.11.3 }
+      - recv: {}
+  - id: starttls-then-bind-ok
+    steps:
+      - send: { id: 1, op: extended, oid: 1.3.6.1.4.1.1466.20037 }
+      - recv: {}
+      - starttls: {}
+      - send: { id: 2, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 3, op: extended, oid: 1.3.6.1.4.1.4203.1.11.3 }
+      - recv: {}
+  - id: starttls-on-ldaps
+    service: ldaps
+    steps:
+      - send: { id: 1, op: extended, oid: 1.3.6.1.4.1.1466.20037 }
+      - recv: {}
+      - send: { id: 2, op: extended, oid: 1.3.6.1.4.1.4203.1.11.3 }
+      - recv: {}
+  - id: ldaps-bind-ok-whoami
+    service: ldaps
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: extended, oid: 1.3.6.1.4.1.4203.1.11.3 }
+      - recv: {}
+
+  # ------------------------------------------------------------------------------------------
+  # Searches
+  # ------------------------------------------------------------------------------------------
+  - id: search-base-entry
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 0 }
+      - recv: {}
+  - id: search-base-entry-plus
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 0, attrs: ["*", "+"] }
+      - recv: {}
+  - id: search-user-plus
+    steps:
+      - send: { id: 1, op: search, base: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", scope: 0, attrs: ["+"] }
+      - recv: {}
+  - id: search-sub-plus
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["*", "+"] }
+      - recv: {}
+  - id: search-one-level-base
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 1, attrs: ["1.1"] }
+      - recv: {}
+  - id: search-one-level-people
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 1, attrs: [uid] }
+      - recv: {}
+  - id: search-children-scope
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 3, attrs: ["1.1"] }
+      - recv: {}
+  - id: search-sub-people
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 2, attrs: [cn, mail] }
+      - recv: {}
+  - id: search-base-upper-case
+    steps:
+      - send: { id: 1, op: search, base: "OU=People,DC=Northwind-Trading,DC=Example", scope: 0, attrs: [ou] }
+      - recv: {}
+  - id: search-base-spaces
+    steps:
+      - send: { id: 1, op: search, base: "ou=people, dc=northwind-trading, dc=example", scope: 1, attrs: ["1.1"] }
+      - recv: {}
+  - id: search-no-such-entry
+    steps:
+      - send: { id: 1, op: search, base: "uid=nobody,ou=people,dc=northwind-trading,dc=example", scope: 0 }
+      - recv: {}
+  - id: search-no-such-deep
+    steps:
+      - send: { id: 1, op: search, base: "cn=a,cn=b,ou=groups,dc=northwind-trading,dc=example", scope: 2 }
+      - recv: {}
+  - id: search-no-such-context-parent
+    steps:
+      - send: { id: 1, op: search, base: "dc=example", scope: 2 }
+      - recv: {}
+  - id: search-invalid-dn
+    steps:
+      - send: { id: 1, op: search, base: "not a dn", scope: 2 }
+      - recv: {}
+  - id: search-unknown-attr-type-dn
+    steps:
+      - send: { id: 1, op: search, base: "foo=bar,dc=northwind-trading,dc=example", scope: 0 }
+      - recv: {}
+  - id: search-cn-config-sub
+    steps:
+      - send: { id: 1, op: search, base: "cn=config", scope: 2, attrs: ["1.1"] }
+      - recv: {}
+  - id: search-monitor-sub
+    steps:
+      - send: { id: 1, op: search, base: "cn=monitor", scope: 2, attrs: ["1.1"] }
+      - recv: {}
+  - id: filter-substring-initial
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(cn=J*)", attrs: [cn] }
+      - recv: {}
+  - id: filter-substring-final
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(mail=*@northwind-trading.example)", attrs: [mail] }
+      - recv: {}
+  - id: filter-substring-any
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(cn=*a*e*)", attrs: [cn] }
+      - recv: {}
+  - id: filter-and
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(&(objectClass=inetOrgPerson)(uid=d*))", attrs: [uid] }
+      - recv: {}
+  - id: filter-or
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(|(uid=jsmith)(uid=mlopez)(cn=staff))", attrs: ["1.1"] }
+      - recv: {}
+  - id: filter-not
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(!(objectClass=posixAccount))", attrs: ["1.1"] }
+      - recv: {}
+  - id: filter-ge
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(uidNumber>=10002)", attrs: [uidNumber] }
+      - recv: {}
+  - id: filter-le
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(uidNumber<=10002)", attrs: [uidNumber] }
+      - recv: {}
+  - id: filter-approx
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(cn~=John Smith)", attrs: [cn] }
+      - recv: {}
+  - id: filter-extensible-exact
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(uid:caseExactMatch:=jsmith)", attrs: [uid] }
+      - recv: {}
+  - id: filter-extensible-dn
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(ou:dn:=people)", attrs: ["1.1"] }
+      - recv: {}
+  - id: filter-case-insensitive-value
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(objectclass=INETORGPERSON)", attrs: ["1.1"] }
+      - recv: {}
+  - id: filter-present-phone
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(telephoneNumber=*)", attrs: [telephoneNumber] }
+      - recv: {}
+  - id: filter-phone-format
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(telephoneNumber=+442079460321)", attrs: ["1.1"] }
+      - recv: {}
+  - id: filter-userpassword-present-anon
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(userPassword=*)", attrs: ["1.1"] }
+      - recv: {}
+  - id: filter-unknown-attribute
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(fooBar=x)", attrs: ["1.1"] }
+      - recv: {}
+  - id: filter-not-unknown-attribute
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(!(fooBar=x))", attrs: ["1.1"] }
+      - recv: {}
+  - id: filter-member-dn
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(member=UID=DPATEL,OU=PEOPLE,DC=NORTHWIND-TRADING,DC=EXAMPLE)", attrs: [cn] }
+      - recv: {}
+  - id: filter-entrydn
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(entryDN=uid=jsmith,ou=people,dc=northwind-trading,dc=example)", attrs: [entryDN] }
+      - recv: {}
+  - id: filter-has-subordinates
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(hasSubordinates=TRUE)", attrs: [hasSubordinates] }
+      - recv: {}
+  - id: filter-create-timestamp
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(createTimestamp>=20200101000000Z)", attrs: [createTimestamp] }
+      - recv: {}
+  - id: attrs-mixed-case
+    steps:
+      - send: { id: 1, op: search, base: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", scope: 0, attrs: [CN, Mail, UIDNUMBER, givenname] }
+      - recv: {}
+  - id: attrs-request-order
+    steps:
+      - send: { id: 1, op: search, base: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", scope: 0, attrs: [loginShell, mail, cn, objectClass] }
+      - recv: {}
+  - id: attrs-alias-names
+    steps:
+      - send: { id: 1, op: search, base: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", scope: 0, attrs: [commonName, surname, userid, givenName] }
+      - recv: {}
+  - id: attrs-oid-names
+    steps:
+      - send: { id: 1, op: search, base: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", scope: 0, attrs: [2.5.4.3, 0.9.2342.19200300.100.1.1] }
+      - recv: {}
+  - id: attrs-unknown
+    steps:
+      - send: { id: 1, op: search, base: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", scope: 0, attrs: [fooBar, cn] }
+      - recv: {}
+  - id: attrs-with-option
+    steps:
+      - send: { id: 1, op: search, base: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", scope: 0, attrs: ["cn;lang-en", "sn;binary"] }
+      - recv: {}
+  - id: attrs-star-and-named-operational
+    steps:
+      - send: { id: 1, op: search, base: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", scope: 0, attrs: ["*", entryUUID, modifyTimestamp] }
+      - recv: {}
+  - id: attrs-one-one-and-cn
+    steps:
+      - send: { id: 1, op: search, base: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", scope: 0, attrs: ["1.1", cn] }
+      - recv: {}
+  - id: attrs-types-only
+    steps:
+      - send: { id: 1, op: search, base: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", scope: 0, types_only: true }
+      - recv: {}
+  - id: attrs-userpassword-anon
+    steps:
+      - send: { id: 1, op: search, base: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", scope: 0, attrs: [userPassword, cn] }
+      - recv: {}
+  - id: attrs-userpassword-self
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: search, base: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", scope: 0, attrs: [userPassword] }
+      - recv: {}
+  - id: attrs-userpassword-other-user
+    steps:
+      - send: { id: 1, op: bind, name: "uid=mlopez,ou=people,dc=northwind-trading,dc=example", password: "Welcome123" }
+      - recv: {}
+      - send: { id: 2, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 1, attrs: [userPassword] }
+      - recv: {}
+  - id: search-authenticated-sub
+    steps:
+      - send: { id: 1, op: bind, name: "uid=mlopez,ou=people,dc=northwind-trading,dc=example", password: "Welcome123" }
+      - recv: {}
+      - send: { id: 2, op: search, base: "dc=northwind-trading,dc=example", scope: 2 }
+      - recv: {}
+  - id: size-limit-1
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, size: 1, attrs: ["1.1"] }
+      - recv: {}
+  - id: size-limit-exact
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, size: 10, attrs: ["1.1"] }
+      - recv: {}
+  - id: size-limit-filtered
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, size: 1, filter: "(uid=jsmith)", attrs: ["1.1"] }
+      - recv: {}
+  - id: time-limit-1
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, time: 1, attrs: ["1.1"] }
+      - recv: {}
+  - id: deref-always
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 1, deref: 3, attrs: ["1.1"] }
+      - recv: {}
+  - id: bad-scope
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 7, attrs: ["1.1"] }
+      - recv: { until: idle, idle_ms: 500 }
+  - id: bad-deref
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, deref: 9, attrs: ["1.1"] }
+      - recv: { until: idle, idle_ms: 500 }
+  - id: negative-size-limit
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, size: -1, attrs: ["1.1"] }
+      - recv: { until: idle, idle_ms: 500 }
+  - id: paged-3
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: 1.2.840.113556.1.4.319, critical: true, paged: { size: 3 } }] }
+      - recv: {}
+      - send: { id: 2, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: 1.2.840.113556.1.4.319, critical: true, paged: { size: 3, cookie: last } }] }
+      - recv: {}
+      - send: { id: 3, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: 1.2.840.113556.1.4.319, critical: true, paged: { size: 3, cookie: last } }] }
+      - recv: {}
+      - send: { id: 4, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: 1.2.840.113556.1.4.319, critical: true, paged: { size: 3, cookie: last } }] }
+      - recv: {}
+  - id: paged-noncritical-filtered
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(objectClass=inetOrgPerson)", attrs: [uid], controls: [{ oid: 1.2.840.113556.1.4.319, paged: { size: 2 } }] }
+      - recv: {}
+      - send: { id: 2, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(objectClass=inetOrgPerson)", attrs: [uid], controls: [{ oid: 1.2.840.113556.1.4.319, paged: { size: 2, cookie: last } }] }
+      - recv: {}
+  - id: paged-abandon-with-zero
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: 1.2.840.113556.1.4.319, paged: { size: 2 } }] }
+      - recv: {}
+      - send: { id: 2, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: 1.2.840.113556.1.4.319, paged: { size: 0, cookie: last } }] }
+      - recv: {}
+  - id: paged-bad-cookie
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: 1.2.840.113556.1.4.319, paged: { size: 2, cookie: "hex:0102030405060708" } }] }
+      - recv: {}
+  - id: paged-larger-than-result
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 1, attrs: ["1.1"], controls: [{ oid: 1.2.840.113556.1.4.319, paged: { size: 50 } }] }
+      - recv: {}
+  - id: paged-size-zero-first
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: 1.2.840.113556.1.4.319, paged: { size: 0 } }] }
+      - recv: {}
+  - id: paged-with-sizelimit
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, size: 2, attrs: ["1.1"], controls: [{ oid: 1.2.840.113556.1.4.319, paged: { size: 5 } }] }
+      - recv: {}
+  - id: paged-bad-value
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: 1.2.840.113556.1.4.319, critical: true, value_hex: "0401ff" }] }
+      - recv: {}
+  - id: sort-critical
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 1, attrs: ["1.1"], controls: [{ oid: 1.2.840.113556.1.4.473, critical: true, sort: [{ attr: uid }] }] }
+      - recv: {}
+  - id: sort-noncritical
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 1, attrs: ["1.1"], controls: [{ oid: 1.2.840.113556.1.4.473, critical: false, sort: [{ attr: cn, reverse: true }] }] }
+      - recv: {}
+  - id: unknown-critical-control-search
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 0, attrs: ["1.1"], controls: [{ oid: 1.2.3.4.5, critical: true }] }
+      - recv: {}
+  - id: manage-dsa-it
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 1, attrs: ["1.1"], controls: [{ oid: 2.16.840.1.113730.3.4.2, critical: true }] }
+      - recv: {}
+  - id: subentries-control
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 1, attrs: ["1.1"], controls: [{ oid: 1.3.6.1.4.1.4203.1.10.1, critical: true, value_hex: "0101ff" }] }
+      - recv: {}
+  - id: assertion-control-false
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 0, attrs: ["1.1"], controls: [{ oid: 1.3.6.1.1.12, critical: true, value_hex: "a3080402646304026e6f" }] }
+      - recv: {}
+
+  # ------------------------------------------------------------------------------------------
+  # Compare
+  # ------------------------------------------------------------------------------------------
+  - id: compare-false
+    steps:
+      - send: { id: 1, op: compare, dn: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", attr: uid, value: mlopez }
+      - recv: {}
+  - id: compare-case
+    steps:
+      - send: { id: 1, op: compare, dn: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", attr: CN, value: "JOHN  smith" }
+      - recv: {}
+  - id: compare-missing-attribute
+    steps:
+      - send: { id: 1, op: compare, dn: "uid=mlopez,ou=people,dc=northwind-trading,dc=example", attr: telephoneNumber, value: "1" }
+      - recv: {}
+  - id: compare-undefined-type
+    steps:
+      - send: { id: 1, op: compare, dn: "uid=mlopez,ou=people,dc=northwind-trading,dc=example", attr: fooBar, value: "1" }
+      - recv: {}
+  - id: compare-no-such-entry
+    steps:
+      - send: { id: 1, op: compare, dn: "uid=nobody,ou=people,dc=northwind-trading,dc=example", attr: uid, value: nobody }
+      - recv: {}
+  - id: compare-invalid-dn
+    steps:
+      - send: { id: 1, op: compare, dn: "not a dn", attr: uid, value: x }
+      - recv: {}
+  - id: compare-userpassword-anon
+    steps:
+      - send: { id: 1, op: compare, dn: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", attr: userPassword, value: "Northwind2026!" }
+      - recv: {}
+  - id: compare-root-dse
+    steps:
+      - send: { id: 1, op: compare, dn: "", attr: supportedLDAPVersion, value: "3" }
+      - recv: {}
+  - id: compare-member-dn
+    steps:
+      - send: { id: 1, op: compare, dn: "cn=it-admins,ou=groups,dc=northwind-trading,dc=example", attr: member, value: "UID=DPATEL,OU=People,DC=Northwind-Trading,DC=Example" }
+      - recv: {}
+  - id: compare-outside
+    steps:
+      - send: { id: 1, op: compare, dn: "cn=x,dc=example,dc=com", attr: cn, value: x }
+      - recv: {}
+
+  # ------------------------------------------------------------------------------------------
+  # Writes
+  # ------------------------------------------------------------------------------------------
+  - id: moddn-anon
+    steps:
+      - send: { id: 1, op: mod_dn, dn: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", new_rdn: "uid=jsmith2", delete_old: true }
+      - recv: {}
+  - id: modify-anon-missing-entry
+    steps:
+      - send: { id: 1, op: modify, dn: "uid=nobody,ou=people,dc=northwind-trading,dc=example", changes: [{ op: replace, attr: description, values: [x] }] }
+      - recv: {}
+  - id: modify-anon-invalid-dn
+    steps:
+      - send: { id: 1, op: modify, dn: "not a dn", changes: [{ op: replace, attr: description, values: [x] }] }
+      - recv: {}
+  - id: add-anon-outside
+    steps:
+      - send: { id: 1, op: add, dn: "cn=x,dc=example,dc=com", attrs: { objectClass: [person], cn: [x], sn: [x] } }
+      - recv: {}
+  - id: delete-anon-missing
+    steps:
+      - send: { id: 1, op: delete, dn: "cn=nobody,dc=northwind-trading,dc=example" }
+      - recv: {}
+  - id: modify-user-own-description
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: modify, dn: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", changes: [{ op: replace, attr: description, values: [x] }] }
+      - recv: {}
+  - id: modify-user-other-entry
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: modify, dn: "uid=mlopez,ou=people,dc=northwind-trading,dc=example", changes: [{ op: replace, attr: title, values: [x] }] }
+      - recv: {}
+  - id: modify-user-missing-entry
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: modify, dn: "uid=nobody,ou=people,dc=northwind-trading,dc=example", changes: [{ op: replace, attr: description, values: [x] }] }
+      - recv: {}
+  - id: add-user
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: add, dn: "uid=rshlab,ou=people,dc=northwind-trading,dc=example", attrs: { objectClass: [account], uid: [rshlab] } }
+      - recv: {}
+  - id: add-user-missing-parent
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: add, dn: "uid=rshlab,ou=nowhere,dc=northwind-trading,dc=example", attrs: { objectClass: [account], uid: [rshlab] } }
+      - recv: {}
+  - id: add-user-existing
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: add, dn: "uid=mlopez,ou=people,dc=northwind-trading,dc=example", attrs: { objectClass: [account], uid: [mlopez] } }
+      - recv: {}
+  - id: delete-user-own-entry
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: delete, dn: "uid=jsmith,ou=people,dc=northwind-trading,dc=example" }
+      - recv: {}
+  - id: delete-user-non-leaf
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: delete, dn: "ou=people,dc=northwind-trading,dc=example" }
+      - recv: {}
+  - id: moddn-user
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: mod_dn, dn: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", new_rdn: "uid=jsmith2", delete_old: true }
+      - recv: {}
+  - id: compare-user-userpassword-self
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: compare, dn: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", attr: userPassword, value: "Northwind2026!" }
+      - recv: {}
+
+  # ------------------------------------------------------------------------------------------
+  # Abandon, unbind, close
+  # ------------------------------------------------------------------------------------------
+  - id: abandon-unknown-then-search
+    steps:
+      - send: { id: 1, op: abandon, target: 42 }
+      - recv: { until: idle, idle_ms: 400 }
+      - send: { id: 2, op: search, base: "", scope: 0, attrs: [supportedLDAPVersion] }
+      - recv: {}
+  - id: abandon-own-id
+    steps:
+      - send: { id: 1, op: abandon, target: 1 }
+      - recv: { until: idle, idle_ms: 400 }
+      - send: { id: 2, op: extended, oid: 1.3.6.1.4.1.4203.1.11.3 }
+      - recv: {}
+  - id: search-then-abandon-pipelined
+    steps:
+      - send_hex: "3044020101633f041f64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01020a0100020100020100010100870b6f626a656374436c61737330003006020102500101"
+      - recv: { until: idle, idle_ms: 500 }
+  - id: unbind-then-close
+    steps:
+      - send: { id: 1, op: unbind }
+      - recv: { until: close }
+  - id: unbind-with-pipelined-search
+    steps:
+      - send_hex: "30050201014200302502010263200400"
+      - send_hex: "0a01000a0100020100020100010100870b6f626a656374436c6173733000"
+      - recv: { until: close }
+  - id: bind-then-unbind
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send: { id: 2, op: unbind }
+      - recv: { until: close }
+  - id: client-close
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 0, attrs: [supportedLDAPVersion] }
+      - recv: {}
+      - close: {}
+  - id: pipelined-three
+    steps:
+      - send_hex: "300c020101600702010304008000301e02010277198017312e332e362e312e342e312e343230332e312e31312e333025020103632004000a01000a0100020100020100010100870b6f626a656374436c6173733000"
+      - recv: { until: idle, idle_ms: 500 }
+
+  # ------------------------------------------------------------------------------------------
+  # Malformed input
+  # ------------------------------------------------------------------------------------------
+  - id: mal-zero-length-sequence
+    steps:
+      - send_hex: "3000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-msgid-not-integer
+    steps:
+      - send_hex: "30050401014200"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-msgid-negative
+    steps:
+      - send_hex: "3025020181632004000a01000a0100020100020100010100870b6f626a656374436c6173733000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-msgid-too-large
+    steps:
+      - send_hex: "302902058000000001632004000a01000a0100020100020100010100870b6f626a656374436c6173733000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-msgid-max
+    steps:
+      - send_hex: "302802047fffffff632004000a01000a0100020100020100010100870b6f626a656374436c6173733000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-missing-op
+    steps:
+      - send_hex: "3003020101"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-unknown-op
+    steps:
+      - send_hex: "30070201017e020500"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-unknown-op-primitive
+    steps:
+      - send_hex: "30050201015e00"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-response-from-client
+    steps:
+      - send_hex: "300c02010161070a010004000400"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-search-empty
+    steps:
+      - send_hex: "30050201016300"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-search-missing-filter
+    steps:
+      - send_hex: "30180201016313"
+      - send_hex: "04000a01000a01000201000201000101003000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-search-bad-filter-tag
+    steps:
+      - send_hex: "301c0201016317"
+      - send_hex: "04000a01000a0100020100020100010100"
+      - send_hex: "8f0261623000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-search-scope-string
+    steps:
+      - send_hex: "3025020101632004000401000a0100020100020100010100870b6f626a656374436c6173733000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-bind-empty
+    steps:
+      - send_hex: "30050201016000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-bind-auth-tag-1
+    steps:
+      - send_hex: "300c020101600702010304008100"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-bind-auth-tag-2
+    steps:
+      - send_hex: "300c020101600702010304008200"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-bind-auth-tag-9
+    steps:
+      - send_hex: "300c020101600702010304008900"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-bind-sasl-not-constructed
+    steps:
+      - send_hex: "3014020101600f0201030400830845585445524e414c"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-extended-empty
+    steps:
+      - send_hex: "30050201017700"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-extended-name-wrong-tag
+    steps:
+      - send_hex: "300a0201017705810331"
+      - send_hex: "2e32"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-compare-empty
+    steps:
+      - send_hex: "30050201016e00"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-modify-empty
+    steps:
+      - send_hex: "30050201016600"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-add-empty
+    steps:
+      - send_hex: "30050201016800"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-delete-constructed
+    steps:
+      - send_hex: "30070201016a020400"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-abandon-not-integer
+    steps:
+      - send_hex: "30050201015000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-unbind-with-content
+    steps:
+      - send_hex: "30060201014201ff"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-trailing-element
+    steps:
+      - send_hex: "300f020101600702010304008000040100"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-bad-controls
+    steps:
+      - send_hex: "3010020101600702010304008000a0020400"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-non-minimal-length
+    steps:
+      - send_hex: "30810c020101600702010304008000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-long4-length
+    steps:
+      - send_hex: "30840000000c020101600702010304008000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-indefinite-length
+    steps:
+      - send_hex: "3080020101600702010304008000"
+      - send_hex: "0000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-non-minimal-integer
+    steps:
+      - send_hex: "300d02020001600702010304008000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-boolean-non-canonical
+    steps:
+      - send_hex: "3025020101632004000a01000a0100020100020100010101870b6f626a656374436c6173733000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-constructed-string
+    steps:
+      - send_hex: "3010020101600b020103240404000400"
+      - send_hex: "8000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-high-tag-op
+    steps:
+      - send_hex: "300d020101"
+      - send_hex: "7f0007020103040080"
+      - send_hex: "00"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-wrong-envelope-complete
+    steps:
+      - send_hex: "040548454c4c4f"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-wrong-envelope-partial
+    steps:
+      - send_hex: "0410414243"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-envelope-incomplete
+    steps:
+      - send_hex: "3010020101"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-valid-after-garbage-tag
+    steps:
+      - send_hex: "0500300c020101600702010304008000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-oversized-just-below
+    steps:
+      # SEQUENCE with a declared content of 262143 bytes, then nothing more.
+      - send_hex: "308303ffff"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-oversized-just-above
+    steps:
+      - send_hex: "3083040000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-two-byte-tag-header-only
+    steps:
+      - send_hex: "1f"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-length-octets-5
+    steps:
+      - send_hex: "30850000000005"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-after-good-request
+    steps:
+      - send: { id: 1, op: search, base: "", scope: 0, attrs: [supportedLDAPVersion] }
+      - recv: {}
+      - send_hex: "310702010160020500"
+      - recv: { until: idle, idle_ms: 600 }
+
+  # ------------------------------------------------------------------------------------------
+  # Entry order: scope walk versus index candidates
+  # ------------------------------------------------------------------------------------------
+  - id: order-one-level-groups
+    steps:
+      - send: { id: 1, op: search, base: "ou=groups,dc=northwind-trading,dc=example", scope: 1, attrs: ["1.1"] }
+      - recv: {}
+  - id: order-sub-groups
+    steps:
+      - send: { id: 1, op: search, base: "ou=groups,dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"] }
+      - recv: {}
+  - id: order-sub-people-indexed-oc
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 2, filter: "(objectClass=inetOrgPerson)", attrs: ["1.1"] }
+      - recv: {}
+  - id: order-one-people-indexed-oc
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 1, filter: "(objectClass=inetOrgPerson)", attrs: ["1.1"] }
+      - recv: {}
+  - id: order-sub-people-uid-present
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 2, filter: "(uid=*)", attrs: ["1.1"] }
+      - recv: {}
+  - id: order-children-people
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 3, attrs: ["1.1"] }
+      - recv: {}
+  - id: order-one-root-filter-ou
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 1, filter: "(ou=*)", attrs: ["1.1"] }
+      - recv: {}
+  - id: order-one-root-indexed-oc
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 1, filter: "(objectClass=organizationalUnit)", attrs: ["1.1"] }
+      - recv: {}
+  - id: order-sub-people-or-indexed
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 2, filter: "(|(uid=mlopez)(uid=dpatel))", attrs: ["1.1"] }
+      - recv: {}
+  - id: order-sub-people-not
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 2, filter: "(!(uid=jsmith))", attrs: ["1.1"] }
+      - recv: {}
+  - id: order-sub-people-gidnumber
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 2, filter: "(gidNumber=10000)", attrs: ["1.1"] }
+      - recv: {}
+  - id: order-sub-people-and-indexed-unindexed
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 2, filter: "(&(objectClass=inetOrgPerson)(mail=*))", attrs: ["1.1"] }
+      - recv: {}
+  - id: order-sub-people-uidnumber-ge
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 2, filter: "(uidNumber>=10002)", attrs: ["1.1"] }
+      - recv: {}
+  - id: order-sub-root-indexed-oc
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, filter: "(objectClass=organizationalUnit)", attrs: ["1.1"] }
+      - recv: {}
+  - id: order-paged-people
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: "1.2.840.113556.1.4.319", paged: { size: 2, cookie: "" } }] }
+      - recv: {}
+      - send: { id: 2, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: "1.2.840.113556.1.4.319", paged: { size: 2, cookie: last } }] }
+      - recv: {}
+  - id: order-sizelimit-one-root
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 1, size: 2, attrs: ["1.1"] }
+      - recv: {}
+  - id: order-sizelimit-sub-people
+    steps:
+      - send: { id: 1, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 2, size: 2, attrs: ["1.1"] }
+      - recv: {}
+  # ------------------------------------------------------------------------------------------
+  # Paging cookies
+  # ------------------------------------------------------------------------------------------
+  - id: paged-old-cookie
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: "1.2.840.113556.1.4.319", paged: { size: 2, cookie: "" } }] }
+      - recv: {}
+      - send: { id: 2, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: "1.2.840.113556.1.4.319", paged: { size: 2, cookie: last } }] }
+      - recv: {}
+      - send: { id: 3, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: "1.2.840.113556.1.4.319", paged: { size: 2, cookie: "hex:0200000000000000" } }] }
+      - recv: {}
+  - id: paged-forged-future-cookie
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: "1.2.840.113556.1.4.319", paged: { size: 2, cookie: "" } }] }
+      - recv: {}
+      - send: { id: 2, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: "1.2.840.113556.1.4.319", paged: { size: 2, cookie: "hex:0700000000000000" } }] }
+      - recv: {}
+  - id: paged-cookie-other-filter
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: "1.2.840.113556.1.4.319", paged: { size: 2, cookie: "" } }] }
+      - recv: {}
+      - send: { id: 2, op: search, base: "ou=people,dc=northwind-trading,dc=example", scope: 1, filter: "(uid=*)", attrs: ["1.1"], controls: [{ oid: "1.2.840.113556.1.4.319", paged: { size: 2, cookie: last } }] }
+      - recv: {}
+  - id: paged-negative-size
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: "1.2.840.113556.1.4.319", value_hex: "300702020fff0401" }] }
+      - recv: {}
+  - id: paged-size-zero-then-cookie
+    steps:
+      - send: { id: 1, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: "1.2.840.113556.1.4.319", paged: { size: 0, cookie: "" } }] }
+      - recv: {}
+      - send: { id: 2, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["1.1"], controls: [{ oid: "1.2.840.113556.1.4.319", paged: { size: 2, cookie: last } }] }
+      - recv: {}
+  # ------------------------------------------------------------------------------------------
+  # Directory dump as the rootDN (every stored and operational attribute)
+  # ------------------------------------------------------------------------------------------
+  - id: admin-dump
+    steps:
+      - send: { id: 1, op: bind, name: "cn=admin,dc=northwind-trading,dc=example", password: "LabAdmin-2026" }
+      - recv: {}
+      - send: { id: 2, op: search, base: "dc=northwind-trading,dc=example", scope: 2, attrs: ["*", "+"] }
+      - recv: {}
+  - id: admin-rootdse-star-plus
+    steps:
+      - send: { id: 1, op: bind, name: "cn=admin,dc=northwind-trading,dc=example", password: "LabAdmin-2026" }
+      - recv: {}
+      - send: { id: 2, op: search, base: "", scope: 0, attrs: ["*", "+"] }
+      - recv: {}
+  # ------------------------------------------------------------------------------------------
+  # Size limits of the message reader
+  # ------------------------------------------------------------------------------------------
+  - id: mal-oversized-authenticated
+    steps:
+      - send: { id: 1, op: bind, name: "uid=jsmith,ou=people,dc=northwind-trading,dc=example", password: "Northwind2026!" }
+      - recv: {}
+      - send_hex: "3083040000"
+      - recv: { until: idle, idle_ms: 600 }
+  - id: mal-abandon-not-integer-then-search
+    steps:
+      - send_hex: "30050201015000"
+      - recv: { until: idle, idle_ms: 400 }
+      - send: { id: 2, op: search, base: "", scope: 0, attrs: ["supportedLDAPVersion"] }
+      - recv: { until: idle, idle_ms: 600 }

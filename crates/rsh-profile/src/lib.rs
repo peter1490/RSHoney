@@ -6,6 +6,7 @@
 //! ```text
 //! profile.yaml          identity, source, surfaces, gate, variables, layers, texts
 //! routes/*.yaml         request matchers and response templates
+//! interim/*.yaml        interim (1xx) responses preceding routes' answers
 //! flows/*.yaml          per-session / per-actor state machines
 //! vuln-packs/<id>/      pack.yaml, routes/*.yaml, flows/*.yaml
 //! blobs/<sha256>        content-addressed bodies and static assets
@@ -28,10 +29,13 @@
 
 #![forbid(unsafe_code)]
 
+mod auth;
 mod bundle;
+mod coding;
 mod compile;
 mod cond;
 mod error;
+mod extras;
 mod generators;
 mod hooks;
 mod lit;
@@ -52,22 +56,27 @@ pub use bundle::{
 pub use error::{
     BundleError, Diagnostic, InstantiateError, Location, RenderError, Severity, StateError,
 };
+pub use extras::{AuthVerdict, ExternalVerdict, MAX_EXTERNAL_VERDICTS, RequestExtras};
 pub use generators::{GenContext, Generator, GeneratorFactory, GeneratorRegistry};
 pub use hooks::{
-    HandlerCall, HandlerError, HandlerHost, HandlerResponse, HoneytokenRequest, HoneytokenSource,
-    SignatureVerifier,
+    HandlerAnswer, HandlerCall, HandlerEffects, HandlerError, HandlerEvent, HandlerHost,
+    HandlerMutation, HandlerOp, HandlerResponse, HandlerScope, HandlerState, HandlerToken,
+    HandlerValue, HoneytokenRequest, HoneytokenSource, SignatureVerifier,
 };
 pub use lit::{ByteLit, TemplateSource};
 pub use model::Limits;
 pub use plan::{
     Annotations, ChunkPlan, ConnectionDisposition, CredentialAttempt, EarlyAnswer, Framing,
-    HandoffDescriptor, HoneytokenEmission, HttpMessage, LineEnding, MatchTier, Miss, MissReason,
-    Outcome, PlannedHeader, PlannedMessage, ResponsePlan, ResponseSource, StateChange,
-    VulnAnnotation,
+    HandoffDescriptor, HoneytokenEmission, HttpMessage, InterimResponse, LineEnding, MatchTier,
+    Miss, MissReason, Outcome, PlannedHeader, PlannedMessage, ResponsePlan, ResponseSource,
+    StateChange, TimingPlan, VulnAnnotation,
 };
 pub use render::StateTtls;
 pub use request::HttpRequestView;
-pub use runtime::{DecoyConfig, RequestContext, Runtime, RuntimeDeps, SeededFile, TextRequest};
+pub use runtime::{
+    DecoyConfig, HeadCheck, HeadOutcome, RequestContext, Runtime, RuntimeDeps, SeededFile,
+    TextRequest,
+};
 pub use state::{FlowInstance, FlowValue, MemoryStateStore, ScopeKey, StateKey, StateStore};
 pub use template::escape_template;
 pub use text::{TextInput, TextState, TextTemplates};
