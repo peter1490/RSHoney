@@ -5,7 +5,7 @@ use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ber::{self, BerError, LengthForm, Reader, Tag, Tlv};
+use crate::ber::{self, BerError, Class, LengthForm, Reader, Tag, Tlv};
 use crate::octets::Octets;
 
 /// An attribute value assertion.
@@ -56,11 +56,44 @@ pub enum Filter {
     Extensible(Extensible),
     /// A filter choice this codec does not know, preserved as received. Evaluates to
     /// Undefined.
+    ///
+    /// Encodes back to `raw` while `raw` is one element holding exactly the other fields
+    /// ([`ber::element_is`]), so the identifier, length form and contents go back on the wire
+    /// as they arrived; otherwise (a value built or edited in code) from the fields, with the
+    /// encoder's length form.
     Unknown {
+        /// Tag number.
         tag: u32,
         constructed: bool,
+        /// Contents octets (without end-of-contents octets for an indefinite length).
         content: Octets,
+        /// Tag class: `context` for a choice number this codec does not know; any other
+        /// class is the [`ber::Deviation::NonContextFilter`] deviation. Records written
+        /// before this field existed read as `context`.
+        #[serde(default = "context_class")]
+        class: Class,
+        /// The whole element as received (identifier, length and contents octets); empty
+        /// when the value was not decoded.
+        #[serde(default)]
+        raw: Octets,
     },
+}
+
+fn context_class() -> Class {
+    Class::Context
+}
+
+impl Filter {
+    /// An unknown filter element, kept as received.
+    fn unknown(tlv: &Tlv<'_>) -> Filter {
+        Filter::Unknown {
+            tag: tlv.tag.number,
+            constructed: tlv.tag.constructed,
+            content: Octets(tlv.value.to_vec()),
+            class: tlv.tag.class,
+            raw: Octets(tlv.raw.to_vec()),
+        }
+    }
 }
 
 /// Bounds applied while decoding or parsing a filter.
@@ -124,15 +157,11 @@ fn decode_inner(
 ) -> Result<Filter, BerError> {
     budget.take(depth)?;
     let tag = tlv.tag;
-    if tag.class != ber::Class::Context {
+    if tag.class != Class::Context {
         if r.ctx().deviate(ber::Deviation::NonContextFilter).is_err() {
             return Err(BerError::malformed("filter choice is not context-specific"));
         }
-        return Ok(Filter::Unknown {
-            tag: tag.number,
-            constructed: tag.constructed,
-            content: Octets(tlv.value.to_vec()),
-        });
+        return Ok(Filter::unknown(tlv));
     }
     let f = match (tag.number, tag.constructed) {
         (0 | 1, true) => {
@@ -216,11 +245,7 @@ fn decode_inner(
                 dn_attributes,
             })
         }
-        (n, constructed) => Filter::Unknown {
-            tag: n,
-            constructed,
-            content: Octets(tlv.value.to_vec()),
-        },
+        _ => Filter::unknown(tlv),
     };
     Ok(f)
 }
@@ -286,7 +311,20 @@ pub fn encode_filter(out: &mut Vec<u8>, f: &Filter, form: LengthForm) {
             tag,
             constructed,
             content,
-        } => ber::push_tlv(out, Tag::ctx(*tag, *constructed), content, form),
+            class,
+            raw,
+        } => {
+            let t = Tag {
+                class: *class,
+                constructed: *constructed,
+                number: *tag,
+            };
+            if ber::element_is(raw, t, content) {
+                out.extend_from_slice(raw);
+            } else {
+                ber::push_tlv(out, t, content, form);
+            }
+        }
     }
 }
 
@@ -405,8 +443,21 @@ impl Filter {
                 out.push_str(":=");
                 escape_value(out, &e.value);
             }
-            Filter::Unknown { tag, content, .. } => {
-                let _ = write!(out, "?{tag}:{}", hex::encode(content.as_bytes()));
+            Filter::Unknown {
+                tag,
+                content,
+                class,
+                ..
+            } => {
+                // Not RFC 4515 (which has no form for it): `?` then the tag number, prefixed
+                // by the class when it is not context-specific, then the contents in hex.
+                let class = match class {
+                    Class::Context => "",
+                    Class::Universal => "univ-",
+                    Class::Application => "app-",
+                    Class::Private => "priv-",
+                };
+                let _ = write!(out, "?{class}{tag}:{}", hex::encode(content.as_bytes()));
             }
         }
         out.push(')');

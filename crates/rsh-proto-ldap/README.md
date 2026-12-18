@@ -67,6 +67,16 @@ operation, controls, unknown operations kept raw), `filter`, `dn`, `schema`, `va
 evaluation with a step budget), `persona`, `events`, `overlay`, `shapes`, `cldap`, and the
 private `server` (`mod.rs` framing/dispatch/reactions, `bind.rs`, `search.rs`, `ops.rs`).
 
+Elements the codec cannot interpret are kept as received and re-encode byte for byte:
+`ProtocolOp::Unknown` and `LdapMessage::trailing` hold the raw element; `Filter::Unknown`
+(an unknown choice number, or any non-context class when `tolerance.non_context_filter`
+lets it through) and `BindAuth::Other` (vendor authentication choices) hold the decoded
+`class` (filters), `tag`, `constructed` and `content` plus `raw`, the element as received,
+which the encoder emits whenever it still matches those fields (`ber::element_is`); a value
+built in code (`raw` empty) encodes from the fields. Known elements are re-encoded in the
+model's normal form (minimal lengths and integers, reassembled strings, `0xFF` for TRUE);
+the deviations seen are reported, and the caller keeps the raw stream.
+
 ## Persona reference (`LdapPersona`, YAML or JSON)
 
 Enums with data are written as single-key maps (`equality: {attribute: cn}`); internally
@@ -135,8 +145,10 @@ round's changes.
 
 ## Verified and assumed
 
-Verified by tests (all in `tests/`, 73 tests): codec known-answer vectors and round trips of
+Verified by 78 tests (unit tests included): codec known-answer vectors and round trips of
 every operation in every length form; each BER deviation rejected or tolerated and reported;
+unknown filter elements of every class and vendor authentication choices re-encoded exactly
+as received (non-minimal, indefinite, high-tag-number forms);
 filter tables (all forms, three-valued logic, bitwise and in-chain rules, constructed
 attributes, bounded work); byte-exact answers of two differing personas; every bind outcome;
 SASL multi-leg exchanges with a scripted token exchange; PLAIN; vendor choices; StartTLS with
@@ -144,7 +156,11 @@ a throw-away certificate including pipelined bytes; paging, sorting, range retri
 time and work limits; abandon while streaming; access per identity; overlay isolation and
 bound; honeytokens; CLDAP and its amplification bound; 100 000 entries (built in ~1.3 s,
 ~78 MiB; indexed lookups in under a millisecond; a full scan in ~0.2 s in a debug build);
-property tests on arbitrary and mutated input (no panic, bounded, every connection ends).
+property tests on arbitrary and mutated input (no panic, bounded, every connection ends,
+whatever decodes re-encodes to bytes that decode to the same message, for mutations of every
+operation). `PROPTEST_CASES=<n>` sets the number of cases of every property test (the
+mutation properties were last run with 5 000 000 and 3 000 000 cases, the others with
+20 000).
 
 Interoperability verified with `ldap3` 0.12.1 (root query, binds, paged search, who-am-I,
 StartTLS) and the OpenLDAP 2.4.28 command-line clients shipped with macOS (`ldapsearch`,
@@ -175,6 +191,11 @@ captured:
   schema-checked writes, subtree rename, generated passwords, cancel and static extended
   operations, persistent search, content sync, VLV, declared controls, aliases, subentries,
   and CLDAP directory answers.
+- The message model drops what a known element carries beyond its grammar: tolerated
+  trailing elements inside a control, AVA, `not`, substrings, extensible match or operation
+  (reported as `trailing_data`), and an explicit `dnAttributes FALSE` (re-encoded as absent,
+  unlike control criticality, which keeps explicit FALSE). Only the raw stream and
+  `filter_raw` keep those bytes.
 - Content sync serves only the principal's own overlay changes; no other source of change
   exists. Persistent search behaves the same way.
 - Vendor change-tracking controls (dirsync and similar) are only as faithful as their

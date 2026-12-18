@@ -49,10 +49,18 @@ pub enum BindAuth {
     },
     /// Any other context tag (reserved or vendor choices), preserved. The persona maps tag
     /// numbers to behaviours.
+    ///
+    /// Encodes back to `raw` while `raw` is one context-specific element holding exactly the
+    /// other fields ([`ber::element_is`]), so its identifier and length form go back on the
+    /// wire as they arrived; otherwise from the fields, with the encoding style's length form.
     Other {
         tag: u32,
         constructed: bool,
         content: Octets,
+        /// The whole element as received (identifier, length and contents octets); empty
+        /// when the value was not decoded.
+        #[serde(default)]
+        raw: Octets,
     },
 }
 
@@ -541,6 +549,7 @@ fn decode_op(
                     tag: n,
                     constructed,
                     content: Octets(a.value.to_vec()),
+                    raw: Octets(a.raw.to_vec()),
                 },
             };
             ProtocolOp::BindRequest(BindRequest {
@@ -814,9 +823,12 @@ impl Enc<'_> {
                         tag,
                         constructed,
                         content,
+                        raw,
                     } => {
                         let t = Tag::ctx(*tag, *constructed);
-                        if *constructed {
+                        if ber::element_is(raw, t, content) {
+                            c.extend_from_slice(raw);
+                        } else if *constructed {
                             self.cons(&mut c, t, content);
                         } else {
                             self.prim(&mut c, t, content);

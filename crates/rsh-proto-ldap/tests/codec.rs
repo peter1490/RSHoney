@@ -142,6 +142,7 @@ fn every_operation() -> Vec<LdapMessage> {
                 tag: 10,
                 constructed: false,
                 content: Octets(b"NTLMSSP".to_vec()),
+                raw: Octets::default(),
             },
         }),
         ProtocolOp::BindResponse {
@@ -249,6 +250,19 @@ fn every_operation() -> Vec<LdapMessage> {
     out
 }
 
+/// `m` without the wire bytes the decoder keeps for the elements it does not interpret
+/// (`raw` of a vendor authentication choice), which values built in code leave empty.
+fn without_raw(mut m: LdapMessage) -> LdapMessage {
+    if let ProtocolOp::BindRequest(BindRequest {
+        auth: BindAuth::Other { raw, .. },
+        ..
+    }) = &mut m.op
+    {
+        *raw = Octets::default();
+    }
+    m
+}
+
 #[test]
 fn every_operation_round_trips_in_every_length_form() {
     let forms = [
@@ -259,7 +273,9 @@ fn every_operation_round_trips_in_every_length_form() {
     ];
     for m in every_operation() {
         let minimal = encode_minimal(&m);
-        assert_eq!(dec(&minimal), m, "{m:?}");
+        let d = dec(&minimal);
+        assert_eq!(encode_minimal(&d), minimal, "{m:?}");
+        assert_eq!(without_raw(d), m, "{m:?}");
         for f in forms {
             let style = EncodingStyle {
                 message: f,
@@ -274,7 +290,8 @@ fn every_operation_round_trips_in_every_length_form() {
             };
             let d = decode_message(&bytes, DecodeLimits::default(), lenient)
                 .unwrap_or_else(|e| panic!("{f:?} {m:?}: {e:?}"));
-            assert_eq!(d.message, m);
+            assert_eq!(encode_message(&d.message, &style), bytes, "{f:?} {m:?}");
+            assert_eq!(without_raw(d.message), m);
             if f != LengthForm::Minimal {
                 assert!(d.deviations.contains(&Deviation::NonMinimalLength));
             }
@@ -475,6 +492,213 @@ fn malformed_messages_are_refused() {
         matches!(&m.op, ProtocolOp::SearchRequest(s) if matches!(s.filter, Filter::Unknown { .. }))
     );
     assert_eq!(encode_minimal(&m), wire);
+}
+
+/// A search request (message 1) carrying `filter` as its filter element.
+fn search_with_filter(filter: &[u8]) -> Vec<u8> {
+    let body = cat(&[
+        &tlv(0x04, b""),
+        &tlv(0x0a, &[0]),
+        &tlv(0x0a, &[0]),
+        &tlv(0x02, &[0]),
+        &tlv(0x02, &[0]),
+        &tlv(0x01, &[0]),
+        filter,
+        &tlv(0x30, b""),
+    ]);
+    tlv(0x30, &cat(&[&tlv(0x02, &[1]), &tlv(0x63, &body)]))
+}
+
+/// (filter element, class, tag number, constructed, contents, deviations).
+type UnknownCase = (Vec<u8>, ber::Class, u32, bool, Vec<u8>, Vec<Deviation>);
+
+#[test]
+fn unknown_filter_elements_keep_class_and_wire_form() {
+    let and_body = tlv(0x87, b"cn");
+    let mut indefinite = vec![0xbe, 0x80];
+    indefinite.extend_from_slice(&and_body);
+    indefinite.extend_from_slice(&[0, 0]);
+    let cases: Vec<UnknownCase> = vec![
+        // `and`'s number in every other class (the x86_64 CI case was APPLICATION 0).
+        (
+            tlv(0x60, &and_body),
+            ber::Class::Application,
+            0,
+            true,
+            and_body.clone(),
+            vec![Deviation::NonContextFilter],
+        ),
+        (
+            tlv(0xe0, &and_body),
+            ber::Class::Private,
+            0,
+            true,
+            and_body.clone(),
+            vec![Deviation::NonContextFilter],
+        ),
+        (
+            tlv(0x30, &and_body),
+            ber::Class::Universal,
+            16,
+            true,
+            and_body.clone(),
+            vec![Deviation::NonContextFilter],
+        ),
+        // `present`'s number, primitive, in APPLICATION class.
+        (
+            tlv(0x47, b"cn"),
+            ber::Class::Application,
+            7,
+            false,
+            b"cn".to_vec(),
+            vec![Deviation::NonContextFilter],
+        ),
+        // An unknown context choice with a non-minimal length.
+        (
+            vec![0x8f, 0x81, 0x01, b'x'],
+            ber::Class::Context,
+            15,
+            false,
+            b"x".to_vec(),
+            vec![Deviation::NonMinimalLength],
+        ),
+        // An unknown context choice in high-tag-number form.
+        (
+            vec![0x9f, 0x0f, 0x01, b'x'],
+            ber::Class::Context,
+            15,
+            false,
+            b"x".to_vec(),
+            vec![Deviation::HighTagForm],
+        ),
+        // An unknown constructed context choice with an indefinite length.
+        (
+            indefinite,
+            ber::Class::Context,
+            30,
+            true,
+            and_body.clone(),
+            vec![Deviation::IndefiniteLength],
+        ),
+    ];
+    for (element, class, number, cons, content, devs) in cases {
+        let wire = search_with_filter(&element);
+        let d = decode_message(&wire, DecodeLimits::default(), Tolerance::lenient())
+            .unwrap_or_else(|e| panic!("{element:02x?}: {e:?}"));
+        assert_eq!(d.deviations, devs, "{element:02x?}");
+        let ProtocolOp::SearchRequest(s) = &d.message.op else {
+            panic!("{:?}", d.message.op)
+        };
+        assert_eq!(
+            s.filter,
+            Filter::Unknown {
+                tag: number,
+                constructed: cons,
+                content: Octets(content),
+                class,
+                raw: Octets(element.clone()),
+            }
+        );
+        // Re-encoded exactly as received, and decodes to the same model.
+        assert_eq!(encode_minimal(&d.message), wire, "{element:02x?}");
+        assert_eq!(dec_lenient(&encode_minimal(&d.message)), d.message);
+        // Each stays refused when its deviation is not tolerated.
+        assert!(decode_message(&wire, DecodeLimits::default(), strict()).is_err());
+    }
+    // A non-context element inside `and` is kept with its class too.
+    let inner = tlv(0x47, b"cn");
+    let wire = search_with_filter(&tlv(0xa0, &cat(&[&tlv(0x87, b"sn"), &inner])));
+    let m = dec_lenient(&wire);
+    let ProtocolOp::SearchRequest(s) = &m.op else {
+        panic!("{:?}", m.op)
+    };
+    assert!(matches!(&s.filter, Filter::And(v) if matches!(
+        v.get(1),
+        Some(Filter::Unknown { class: ber::Class::Application, tag: 7, .. })
+    )));
+    assert_eq!(s.filter.to_string(), "(&(sn=*)(?app-7:636e))");
+    assert_eq!(encode_minimal(&m), wire);
+    // A value built in code (no raw bytes) encodes from its fields, class included.
+    let built = Filter::Unknown {
+        tag: 0,
+        constructed: true,
+        content: Octets(and_body.clone()),
+        class: ber::Class::Private,
+        raw: Octets::default(),
+    };
+    let mut out = Vec::new();
+    rsh_proto_ldap::filter::encode_filter(&mut out, &built, LengthForm::Minimal);
+    assert_eq!(out, tlv(0xe0, &and_body));
+    // Raw bytes that no longer agree with the fields are not used.
+    let stale = Filter::Unknown {
+        tag: 0,
+        constructed: true,
+        content: Octets(and_body.clone()),
+        class: ber::Class::Private,
+        raw: Octets(tlv(0x60, &and_body)),
+    };
+    let mut out2 = Vec::new();
+    rsh_proto_ldap::filter::encode_filter(&mut out2, &stale, LengthForm::Minimal);
+    assert_eq!(out2, out);
+    // Records written before `class` and `raw` existed read as context-specific.
+    let old: Filter =
+        serde_json::from_str(r#"{"unknown":{"tag":15,"constructed":false,"content":"x"}}"#)
+            .unwrap();
+    assert_eq!(
+        old,
+        Filter::Unknown {
+            tag: 15,
+            constructed: false,
+            content: Octets::from("x"),
+            class: ber::Class::Context,
+            raw: Octets::default(),
+        }
+    );
+    let back: Filter = serde_json::from_str(&serde_json::to_string(&s.filter).unwrap()).unwrap();
+    assert_eq!(back, s.filter);
+}
+
+#[test]
+fn vendor_authentication_choices_keep_their_wire_form() {
+    // [10] in high-tag form with a non-minimal length, then [9] constructed and indefinite.
+    let neg = vec![0x9f, 0x0a, 0x81, 0x03, b'N', b'E', b'G'];
+    let mut disc = vec![0xa9, 0x80];
+    disc.extend_from_slice(&tlv(0x04, b"x"));
+    disc.extend_from_slice(&[0, 0]);
+    for (auth, tag, cons, content) in [
+        (neg, 10u32, false, b"NEG".to_vec()),
+        (disc, 9, true, tlv(0x04, b"x")),
+    ] {
+        let wire = tlv(
+            0x30,
+            &cat(&[
+                &tlv(0x02, &[1]),
+                &tlv(0x60, &cat(&[&tlv(0x02, &[3]), &tlv(0x04, b"u"), &auth])),
+            ]),
+        );
+        assert!(decode_message(&wire, DecodeLimits::default(), strict()).is_err());
+        let m = dec_lenient(&wire);
+        assert_eq!(
+            m.op,
+            ProtocolOp::BindRequest(BindRequest {
+                version: 3,
+                name: Octets::from("u"),
+                auth: BindAuth::Other {
+                    tag,
+                    constructed: cons,
+                    content: Octets(content),
+                    raw: Octets(auth.clone()),
+                },
+            })
+        );
+        assert_eq!(encode_minimal(&m), wire, "{auth:02x?}");
+    }
+}
+
+fn dec_lenient(b: &[u8]) -> LdapMessage {
+    decode_message(b, DecodeLimits::default(), Tolerance::lenient())
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .message
 }
 
 #[test]

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use common::gate::assert_bytes_gate;
 use common::{Faults, ShiftEnv};
 use rsh_base::{Env, SystemEnv};
 use rsh_lab::analysis::{AnalyzeOptions, analyze};
@@ -19,6 +20,7 @@ use rsh_lab::compiler::{CompilerConfig, Source, compile, write_bundle};
 use rsh_lab::corpus::load_set;
 use rsh_lab::score::GateVerdict;
 use rsh_lab::target::load_target;
+use rsh_profile::spec::{DistributionSpec, ProfileSpec};
 
 pub async fn cap(
     root: &Path,
@@ -42,9 +44,10 @@ pub async fn cap(
         .unwrap()
 }
 
-/// Build options for the tests. The differ runs one KS test per route class at `timing_alpha`
-/// without a multiple-comparison correction; like `e2e_http.rs`, the tests use 0.001 so a
-/// faithful replica with many small classes does not fail by chance.
+/// Build options for the tests: the defaults, with the timing family at a family-wise level of
+/// 0.001 as in `e2e_http.rs`. The tests assert the gate through [`common::gate`]: bytes, and a
+/// timing family measured and reflected in the verdicts; whether it passes depends on the load
+/// on the host (see there).
 pub fn build_opts(corpus: &Path, out: &Path) -> BuildOptions {
     let mut o = BuildOptions::new(vec![corpus.to_path_buf()], out.to_path_buf());
     o.diff.timing_alpha = 0.001;
@@ -149,23 +152,9 @@ async fn faithful_round_trip_passes_the_gate() {
     let b = build(&out, std::slice::from_ref(&src), &opts, sys)
         .await
         .unwrap();
-    for d in &b.diffs {
-        for p in &d.probes {
-            assert!(
-                p.passed,
-                "{}: {:#?}",
-                p.probe,
-                p.findings.iter().take(4).collect::<Vec<_>>()
-            );
-        }
-    }
-    assert_eq!(
-        b.report.verdict,
-        GateVerdict::Pass,
-        "{:#?}\n{:#?}",
-        b.report.sets,
-        b.diffs.iter().map(|d| &d.timing).collect::<Vec<_>>()
-    );
+    // Every probe byte-identical to the reference, the timing family measured and the verdicts
+    // following from it (its own verdict depends on the host's load: `common::gate`).
+    assert_bytes_gate(&b);
     // One floor, measured through the rig, and one replica capture per repetition; the
     // calibration captures are not left behind.
     let reps = usize::try_from(build_opts(&corpus, root).reps).unwrap();
@@ -315,13 +304,7 @@ async fn generalisation_accepted_when_it_holds() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        b.report.verdict,
-        GateVerdict::Pass,
-        "{:#?}\n{:#?}",
-        b.report.sets,
-        b.diffs.iter().map(|d| &d.timing).collect::<Vec<_>>()
-    );
+    assert_bytes_gate(&b);
     assert!(b.report.probes.iter().any(|p| p.tier == "class"));
     assert!(b.report.probes.iter().any(|p| p.tier == "parametric"));
 }
@@ -449,12 +432,7 @@ async fn generalisation_rejected_with_counter_example_and_holdout() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        b.report.verdict,
-        GateVerdict::Pass,
-        "{:#?}",
-        b.report.probes
-    );
+    assert_bytes_gate(&b);
     // (2) A trained member is special: the counter-example names both members and the byte.
     let (trained_probe, trained_path) = path_of(&p0.trained[p0.trained.len() - 1]);
     let dir = root.join("trained");
@@ -559,7 +537,8 @@ async fn stateful_login_flow_told_apart_by_history_when_positions_overlap() {
 }
 
 /// Captures the login server answering `probes`, checks the analysis, compiles (a session flow
-/// carrying the issued value), builds and gates the bundle; returns the compile.
+/// carrying the issued value), builds and gates the bundle (every answer replayed byte for byte:
+/// the flow's state reached the replica's answers); returns the compile.
 async fn login_flow(probes: &str) -> rsh_lab::compiler::Compiled {
     let tmp = tmp();
     let root = tmp.path.as_path();
@@ -622,13 +601,7 @@ async fn login_flow(probes: &str) -> rsh_lab::compiler::Compiled {
     )
     .await
     .unwrap();
-    assert_eq!(
-        b.report.verdict,
-        GateVerdict::Pass,
-        "{:#?}\n{:#?}",
-        b.report,
-        b.diffs.iter().map(|d| &d.probes).collect::<Vec<_>>()
-    );
+    assert_bytes_gate(&b);
     c
 }
 
@@ -813,14 +786,22 @@ async fn learn_adds_routes_without_breaking_others() {
     let mut o = build_opts(&demo_corpus, &root.join("replica"));
     o.corpora.push(family_corpus);
     let b = build(&out2, &[demo, family], &o, sys).await.unwrap();
-    assert_eq!(b.report.verdict, GateVerdict::Pass, "{:#?}", b.report);
+    assert_bytes_gate(&b);
     assert_eq!(b.report.sets.len(), 2);
 }
 
+/// Fresh captures of a changed reference are classified: content change, new variability,
+/// behavioural change (header order, or a timing class that no longer passes).
+///
+/// A timing item compares the latencies of two sessions of a local server on a shared host, so
+/// whether a class with a narrow spread passes depends on the host's load (`common::gate`): the
+/// byte changes are read from the byte checks' items alone, every report is checked for
+/// consistency (a timing item is behavioural and counts in its probe's class), and timing drift
+/// is asserted on a server 30 ms slower, a margin no scheduling noise reaches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drift_detects_each_change_class() {
     use common::FamilyMode;
-    use rsh_lab::compiler::drift::{DriftClass, drift};
+    use rsh_lab::compiler::drift::{DriftClass, DriftReport, drift};
     let tmp = tmp();
     let root = tmp.path.as_path();
     let (corpus, src, s0) = family_reference(root, None).await;
@@ -848,20 +829,49 @@ async fn drift_detects_each_change_class() {
             Captures::load(&[d]).unwrap()
         }
     };
-    let same = drift(&src, &fresh(FamilyMode::Normal, "same").await, &opts);
-    assert!(same.is_clean(), "{:#?}", same.items);
-    assert_eq!(same.unchanged, same.compared);
-    let classes = |r: &rsh_lab::compiler::drift::DriftReport, probe: &str| {
-        r.probes
-            .iter()
-            .find(|p| p.probe == probe)
-            .and_then(|p| p.class)
+    // Every probe compared; a probe's class is the most severe of its items, timing items
+    // included, and those are behavioural.
+    let consistent = |r: &DriftReport| {
+        assert_eq!(r.compared, 9, "{:#?}", r.notes);
+        assert_eq!(
+            r.unchanged + r.by_class.values().sum::<usize>(),
+            r.compared,
+            "{r:#?}"
+        );
+        for p in &r.probes {
+            let most = r
+                .items
+                .iter()
+                .filter(|i| i.probe == p.probe)
+                .map(|i| i.class)
+                .max();
+            assert_eq!(p.class, most, "{}: {:#?}", p.probe, r.items);
+        }
+        for i in r.items.iter().filter(|i| i.check == "timing") {
+            assert_eq!(i.class, DriftClass::BehaviouralChange, "{i:#?}");
+        }
     };
+    // The class of a probe's byte changes (timing items left out).
+    let classes = |r: &DriftReport, probe: &str| {
+        r.items
+            .iter()
+            .filter(|i| i.probe == probe && i.check != "timing")
+            .map(|i| i.class)
+            .max()
+    };
+    let same = drift(&src, &fresh(FamilyMode::Normal, "same").await, &opts);
+    consistent(&same);
+    assert!(
+        same.items.iter().all(|i| i.check == "timing"),
+        "{:#?}",
+        same.items
+    );
     let content = drift(
         &src,
         &fresh(FamilyMode::ContentChange, "content").await,
         &opts,
     );
+    consistent(&content);
     assert_eq!(
         classes(&content, "doc-alpha"),
         Some(DriftClass::ContentChange),
@@ -870,6 +880,7 @@ async fn drift_detects_each_change_class() {
     );
     assert_eq!(classes(&content, "miss-git"), None, "{:#?}", content.items);
     let vary = drift(&src, &fresh(FamilyMode::RandomEtag, "vary").await, &opts);
+    consistent(&vary);
     assert_eq!(
         classes(&vary, "doc-alpha"),
         Some(DriftClass::NewVariability),
@@ -882,6 +893,7 @@ async fn drift_detects_each_change_class() {
             .any(|i| i.segment.as_deref().is_some_and(|s| s.contains("etag")))
     );
     let behaviour = drift(&src, &fresh(FamilyMode::HeaderOrder, "order").await, &opts);
+    consistent(&behaviour);
     assert_eq!(
         classes(&behaviour, "miss-git"),
         Some(DriftClass::BehaviouralChange),
@@ -890,6 +902,25 @@ async fn drift_detects_each_change_class() {
     );
     let md = rsh_lab::compiler::drift::markdown(&behaviour);
     assert!(md.contains("behavioural-change"));
+    // Same bytes 30 ms later: no byte change, and the one class with enough samples for a test
+    // of its own (`unknown-path`: 16 reference answers, 12 fresh) fails it for each member. The
+    // `/docs/` probes are one-probe classes (4 against 3 answers) that only the omnibus test
+    // covers, and drift reports class tests only.
+    let slow = drift(&src, &fresh(FamilyMode::Slow, "slow").await, &opts);
+    consistent(&slow);
+    assert!(
+        slow.items.iter().all(|i| i.check == "timing"),
+        "{:#?}",
+        slow.items
+    );
+    let mut timed: Vec<&str> = slow.items.iter().map(|i| i.probe.as_str()).collect();
+    timed.sort_unstable();
+    assert_eq!(
+        timed,
+        ["miss-admin", "miss-backup", "miss-git", "miss-old-page"],
+        "{:#?}",
+        slow.items
+    );
 }
 
 const EARLY: &str = r#"  - id: get-root
@@ -957,13 +988,7 @@ async fn early_answer_round_trip(drain: bool) {
     )
     .await
     .unwrap();
-    assert_eq!(
-        b.report.verdict,
-        GateVerdict::Pass,
-        "{:#?}\n{:#?}",
-        b.report,
-        b.diffs.iter().map(|d| &d.probes).collect::<Vec<_>>()
-    );
+    assert_bytes_gate(&b);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -993,8 +1018,20 @@ const TIMED: &str = r#"  - id: plain
       - recv: { until: close, timeout_ms: 5000 }
 "#;
 
+/// Median of sorted samples (upper median).
+fn median(sorted: &[u64]) -> u64 {
+    sorted.get(sorted.len() / 2).copied().unwrap_or(0)
+}
+
 /// The same answer given at two speeds to two kinds of request is two routes, each with its
-/// latency class; identical requests in two classes stay one route.
+/// latency class; identical requests in two classes stay one route. The compiled latency model
+/// is the reference's own first-byte times, class by class, and the replica answers each class
+/// at its own speed.
+///
+/// The speeds (2 and 30 ms) are far apart so that the assertions hold under any load the host
+/// may carry: the compiled model is compared sample for sample, and the replayed medians only
+/// have to fall on the right side of the midpoint between the two speeds, about 14 ms from
+/// either. The timing family's own verdict is not asserted (`common::gate`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answers_given_at_different_speeds_keep_their_latency() {
     let tmp = tmp();
@@ -1047,26 +1084,101 @@ async fn answers_given_at_different_speeds_keep_their_latency() {
         "{:?}",
         c.report.warnings
     );
+    // The compiled latency model is the reference's first-byte times, per latency class: the
+    // slow answers alone, the fast answers of both classes pooled, nothing else.
+    let reference = |classes: &[&str]| -> Vec<u64> {
+        let mut v: Vec<u64> = src
+            .analysis
+            .probes
+            .iter()
+            .filter(|p| classes.contains(&p.route_class.as_str()))
+            .flat_map(|p| {
+                p.responses
+                    .iter()
+                    .flat_map(|r| r.response_us.iter().copied())
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    let slow = reference(&["slow"]);
+    let fast = reference(&["fast", "fast-again"]);
+    assert_eq!((slow.len(), fast.len()), (10, 20));
+    let profile: ProfileSpec =
+        rsh_profile::spec::from_yaml("profile.yaml", &c.files["profile.yaml"])
+            .unwrap_or_else(|e| panic!("{e:?}"));
+    let model = &profile.latency.classes;
+    assert_eq!(
+        model.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["pool.fast.fast-again", "slow"],
+        "{model:#?}"
+    );
+    assert_eq!(model["slow"], DistributionSpec::QuantilesUs(slow.clone()));
+    assert_eq!(
+        model["pool.fast.fast-again"],
+        DistributionSpec::QuantilesUs(fast.clone())
+    );
+    // The reference waited 30 ms before a slow answer and 2 ms before a fast one.
+    let (ref_slow, ref_fast) = (median(&slow), median(&fast));
+    assert!(
+        ref_slow.saturating_sub(ref_fast) >= 20_000,
+        "slow {slow:?}, fast {fast:?}"
+    );
     let out = root.join("bundle");
     write_bundle(&c, &out).unwrap();
-    let b = build(
-        &out,
-        std::slice::from_ref(&src),
-        &build_opts(&corpus, &root.join("replica")),
-        sys,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        b.report.verdict,
-        GateVerdict::Pass,
-        "{:#?}\n{:#?}",
-        b.report,
-        b.diffs
+    let opts = build_opts(&corpus, &root.join("replica"));
+    let b = build(&out, std::slice::from_ref(&src), &opts, sys)
+        .await
+        .unwrap();
+    assert_bytes_gate(&b);
+    // Every answer was timed on both sides, class by class, and the omnibus test covers the
+    // three classes.
+    let d = &b.diffs[0];
+    let class = |name: &str| {
+        d.timing
             .iter()
-            .map(|d| (&d.timing, &d.timing_procedure))
-            .collect::<Vec<_>>()
+            .find(|t| t.class == name)
+            .unwrap_or_else(|| panic!("no timing class {name}: {:#?}", d.timing))
+    };
+    assert_eq!(d.timing.len(), 3, "{:#?}", d.timing);
+    let reps = usize::try_from(opts.reps).unwrap();
+    for name in ["fast", "fast-again", "slow"] {
+        let t = class(name);
+        assert_eq!((t.reference_n, t.candidate_n), (10, reps), "{t:#?}");
+        assert_eq!(
+            b.report.residuals_by_class_us.get(name).map(|(n, _)| *n),
+            Some(reps),
+            "every answer paired with its target: {:?}",
+            b.report.residuals_by_class_us
+        );
+    }
+    assert_eq!(
+        d.timing_procedure
+            .as_ref()
+            .and_then(|p| p.omnibus.as_ref())
+            .map(|o| o.strata),
+        Some(3),
+        "{:#?}",
+        d.timing_procedure
     );
+    // Replayed, each class keeps its speed: its median first byte lies on its own side of the
+    // midpoint between the reference's two speeds.
+    let mid = ref_slow.midpoint(ref_fast);
+    let replayed = |name: &str| class(name).candidate_median_us;
+    assert!(
+        replayed("slow") > mid,
+        "slow answered at {} µs, fast reference {ref_fast} µs, slow reference {ref_slow} µs: {:#?}",
+        replayed("slow"),
+        d.timing
+    );
+    for name in ["fast", "fast-again"] {
+        assert!(
+            replayed(name) < mid,
+            "{name} answered at {} µs, fast reference {ref_fast} µs, slow reference {ref_slow} µs: {:#?}",
+            replayed(name),
+            d.timing
+        );
+    }
 }
 
 const MIXED: &str = r#"  - id: miss-a

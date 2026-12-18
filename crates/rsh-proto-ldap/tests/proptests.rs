@@ -59,6 +59,113 @@ fn valid_messages() -> Vec<Vec<u8>> {
     ]
 }
 
+/// One message of every other operation and of every optional part, as seeds for mutation:
+/// the vendor authentication choice, every filter choice, writes, responses with referrals,
+/// extended and intermediate messages, controls with and without criticality and value.
+fn other_messages() -> Vec<Vec<u8>> {
+    use rsh_proto_ldap::ProtocolOp as Op;
+    use rsh_proto_ldap::msg::{
+        AddRequest, BindAuth, BindRequest, Change, CompareRequest, Control, LdapResult,
+        ModifyDnRequest, ModifyRequest, PartialAttribute, SearchResultEntry,
+    };
+    let result = LdapResult {
+        code: 10,
+        matched_dn: Octets::from("dc=example"),
+        message: Octets::from("see"),
+        referral: Some(vec![Octets::from("ldap://a/")]),
+    };
+    let attr = PartialAttribute {
+        name: Octets::from("cn"),
+        values: vec![Octets::from("a"), Octets(vec![0xff, 0x00])],
+    };
+    let ops = vec![
+        Op::BindRequest(BindRequest {
+            version: 3,
+            name: Octets::from("CORP\\alice"),
+            auth: BindAuth::Other {
+                tag: 10,
+                constructed: false,
+                content: Octets::from("NTLMSSP"),
+                raw: Octets::default(),
+            },
+        }),
+        search(
+            BASE,
+            1,
+            "(&(!(cn~=x))(sn<=b)(cn=*a*b*)(cn:dn:2.5.13.5:=Fred)(|(a=*)(:1.2.3:=x)))",
+            &["*"],
+        ),
+        Op::ModifyRequest(ModifyRequest {
+            dn: Octets::from("cn=a"),
+            changes: vec![Change {
+                operation: 2,
+                modification: attr.clone(),
+            }],
+        }),
+        Op::AddRequest(AddRequest {
+            dn: Octets::from("cn=b"),
+            attributes: vec![attr.clone()],
+        }),
+        Op::DelRequest(Octets::from("cn=c")),
+        Op::ModifyDnRequest(ModifyDnRequest {
+            dn: Octets::from("cn=d"),
+            new_rdn: Octets::from("cn=e"),
+            delete_old_rdn: true,
+            new_superior: Some(Octets::from("dc=y")),
+        }),
+        Op::CompareRequest(CompareRequest {
+            dn: Octets::from("cn=f"),
+            ava: Ava {
+                attribute: Octets::from("cn"),
+                value: Octets::from("f"),
+            },
+        }),
+        Op::ExtendedRequest {
+            name: Octets::from("1.3.6.1.4.1.4203.1.11.1"),
+            value: Some(Octets(vec![0x30, 0x03, 0x80, 0x01, 0x61])),
+        },
+        Op::BindResponse {
+            result: result.clone(),
+            server_sasl_creds: Some(Octets(vec![9])),
+        },
+        Op::SearchResultEntry(SearchResultEntry {
+            dn: Octets::from("cn=a"),
+            attributes: vec![attr],
+        }),
+        Op::SearchResultReference(vec![Octets::from("ldap://c/")]),
+        Op::ExtendedResponse {
+            result,
+            name: Some(Octets::from("1.2")),
+            value: Some(Octets(vec![1, 2])),
+        },
+        Op::IntermediateResponse {
+            name: Some(Octets::from("1.3")),
+            value: Some(Octets(vec![3])),
+        },
+        Op::UnbindRequest,
+    ];
+    let mut out: Vec<Vec<u8>> = ops
+        .into_iter()
+        .zip(10..)
+        .map(|(op, id)| encode_minimal(&LdapMessage::new(id, op)))
+        .collect();
+    let mut with_controls = LdapMessage::new(99, simple_bind("", ""));
+    with_controls.controls = Some(vec![
+        Control {
+            oid: Octets::from("1.2.840.113556.1.4.319"),
+            criticality: Some(false),
+            value: Some(Octets(vec![0x30, 0x00])),
+        },
+        Control {
+            oid: Octets::from("9.9.9"),
+            criticality: None,
+            value: None,
+        },
+    ]);
+    out.push(encode_minimal(&with_controls));
+    out
+}
+
 fn mutate(mut v: Vec<u8>, edits: &[(usize, u8, u8)]) -> Vec<u8> {
     for &(pos, byte, kind) in edits {
         if v.is_empty() {
@@ -76,6 +183,52 @@ fn mutate(mut v: Vec<u8>, edits: &[(usize, u8, u8)]) -> Vec<u8> {
         }
     }
     v
+}
+
+/// The re-decode property of `mutated_messages_never_panic_and_redecode` for one input.
+fn redecodes_to_itself(m: &[u8]) {
+    let lim = DecodeLimits::default();
+    if let Ok(d) = decode_message(m, lim, Tolerance::lenient()) {
+        let again = encode_minimal(&d.message);
+        let d2 = decode_message(&again, lim, Tolerance::lenient());
+        assert_eq!(d2.map(|x| x.message).ok(), Some(d.message));
+    }
+}
+
+/// CI (x86_64) minimal failing input of `mutated_messages_never_panic_and_redecode`:
+/// `which = 3, edits = [(1985085009092179752, 96, 72)]`. It overwrites octet 43 of the paged
+/// search, the filter's identifier `0xA0` (`and`, context-specific 0, constructed), with
+/// `0x60` (APPLICATION 0, constructed). The decoder kept the element as an unknown filter
+/// but not its class, so it re-encoded as `0xA0` and came back as `and`.
+#[test]
+fn regression_non_context_filter_keeps_its_class() {
+    const MUTATED: &str = "30818c020104635f041264633d636f72702c64633d6578616d706c650a01020a01\
+        000201000201000101006031a315040b6f626a656374436c6173730406706572736f6ea118a40c0402636e\
+        3006800161820162a508040375696404016330070402636e04012ba02630240416312e322e3834302e3131\
+        333535362e312e342e3331390101ff040730050201050400";
+    let base = valid_messages().swap_remove(3);
+    assert_eq!(base.get(43), Some(&0xa0));
+    let m = mutate(base, &[(1985085009092179752, 96, 72)]);
+    assert_eq!(hex::encode(&m), MUTATED);
+    let d = decode_message(&m, DecodeLimits::default(), Tolerance::lenient()).expect("decodes");
+    assert_eq!(d.deviations, vec![ber::Deviation::NonContextFilter]);
+    let rsh_proto_ldap::ProtocolOp::SearchRequest(s) = &d.message.op else {
+        panic!("{:?}", d.message.op)
+    };
+    assert!(matches!(
+        s.filter,
+        Filter::Unknown {
+            class: ber::Class::Application,
+            tag: 0,
+            constructed: true,
+            ..
+        }
+    ));
+    // Re-encoded exactly as received.
+    assert_eq!(encode_minimal(&d.message), m);
+    redecodes_to_itself(&m);
+    // Refused outright when the persona does not tolerate non-context filters.
+    assert!(decode_message(&m, DecodeLimits::default(), Tolerance::default()).is_err());
 }
 
 fn attr() -> impl Strategy<Value = Octets> {
@@ -172,6 +325,15 @@ fn filter() -> impl Strategy<Value = Filter> {
     })
 }
 
+/// `default` cases, or the count in `PROPTEST_CASES` (which proptest itself only applies to
+/// configurations that leave `cases` at its default), for longer local runs.
+fn cases(default: u32) -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -180,7 +342,7 @@ fn rt() -> tokio::runtime::Runtime {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 512, failure_persistence: None, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: cases(512), failure_persistence: None, ..ProptestConfig::default() })]
 
     #[test]
     fn arbitrary_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..600)) {
@@ -214,6 +376,22 @@ proptest! {
     }
 
     #[test]
+    fn mutated_operations_of_every_kind_redecode(
+        which in any::<prop::sample::Index>(),
+        edits in proptest::collection::vec((any::<usize>(), any::<u8>(), any::<u8>()), 1..6),
+    ) {
+        let seeds = other_messages();
+        let m = mutate(seeds[which.index(seeds.len())].clone(), &edits);
+        let lim = DecodeLimits::default();
+        if let Ok(d) = decode_message(&m, lim, Tolerance::lenient()) {
+            let again = encode_minimal(&d.message);
+            let d2 = decode_message(&again, lim, Tolerance::lenient());
+            prop_assert!(d2.is_ok());
+            prop_assert_eq!(d2.map(|x| x.message).ok(), Some(d.message));
+        }
+    }
+
+    #[test]
     fn filter_strings_never_panic(s in "[()&|!=*~<>:a-zA-Z0-9.,\\\\ ]{0,80}") {
         if let Ok(f) = Filter::parse_str(&s) {
             let again = Filter::parse_str(&f.to_string());
@@ -229,7 +407,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: cases(256), failure_persistence: None, ..ProptestConfig::default() })]
 
     #[test]
     fn arbitrary_filters_evaluate_within_budget(f in filter()) {
@@ -280,7 +458,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 48, failure_persistence: None, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: cases(48), failure_persistence: None, ..ProptestConfig::default() })]
 
     #[test]
     fn connections_always_end(

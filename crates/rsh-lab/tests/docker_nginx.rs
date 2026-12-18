@@ -4,6 +4,8 @@
 //! is not available locally (never pull). Containers and networks are prefixed `rsh-lab` and
 //! removed afterwards.
 
+mod common;
+
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -304,7 +306,6 @@ probes:
 async fn nginx_compiled_bundle_passes_the_gate() {
     use rsh_lab::compiler::build::{BuildOptions, build};
     use rsh_lab::compiler::{CompilerConfig, Source, compile, write_bundle};
-    use rsh_lab::score::GateVerdict;
     if docker(&["info", "--format", "{{.ServerVersion}}"]).is_none() {
         eprintln!("SKIP: docker not available");
         return;
@@ -395,16 +396,7 @@ async fn nginx_compiled_bundle_passes_the_gate() {
     let b = build(&out, std::slice::from_ref(&src), &bo, env)
         .await
         .unwrap();
-    assert_eq!(
-        b.report.verdict,
-        GateVerdict::Pass,
-        "{:#?}\n{:#?}",
-        b.report,
-        b.diffs.iter().map(|d| &d.timing).collect::<Vec<_>>()
-    );
-    assert!(
-        b.report.probes.iter().all(|p| p.tier != "failed"),
-        "{:#?}",
-        b.report.probes
-    );
+    // Every probe byte-identical to nginx at its compiled tier, the timing family measured and
+    // the verdicts following from it (its own verdict depends on the host's load).
+    common::gate::assert_bytes_gate(&b);
 }

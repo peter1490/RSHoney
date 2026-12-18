@@ -446,6 +446,7 @@ async fn vendor_authentication_choices() {
                 tag,
                 constructed: false,
                 content: Octets(content.to_vec()),
+                raw: Octets::default(),
             },
         })
     };

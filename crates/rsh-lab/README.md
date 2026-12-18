@@ -266,8 +266,21 @@ the compile with the field and the probe named (`--partial` drops such probes an
   servers (`tests/rig.rs`), including FIN, RST, client close, timeouts.
 - Compiler, verified: `tests/docker_nginx.rs` compiles a bundle from captures of a real
   `nginx:1.30.9-alpine` container (exact routes, a class rule accepted by hold-out, HEAD,
-  malformed requests, keep-alive) and the build gate passes against it. The other compiler
-  tests use synthetic servers in `tests/common`.
+  malformed requests, keep-alive) and the build gate's byte component passes against it,
+  every probe at its compiled tier. The other compiler tests use synthetic servers in
+  `tests/common`.
+- What the tests assert about timing: in the build and drift tests the reference is a local
+  server or container, so both sides of the timing family are wall-clock latencies measured
+  at different moments on the test host, and a CPU burst elsewhere shifts samples by
+  hundreds of microseconds, more than the spread of a class answered after a fixed sleep.
+  Those tests assert the byte component, that the timing family was measured and that the
+  verdicts follow from it, not that it passed (`tests/common/gate.rs`). Timing is asserted
+  where the outcome does not depend on the host: the statistics on fixed samples (differ and
+  stats unit tests), a candidate or a reference 30 ms slower failing the family (`e2e_http.rs`,
+  the drift test), and the compiled latency model equal to the reference's samples with the
+  replayed classes on the right side of the midpoint between a 2 ms and a 30 ms answer
+  (`answers_given_at_different_speeds_keep_their_latency`). The timing gate's pass on real
+  references is verified through the CLI on a quiet host (below), not in `cargo test`.
 - Lab references, verified through the CLI (10 reference runs per probe, corpus `http-core`
   v1, variant A; bundles, reports and the commands in `profiles/`): nginx 1.30.9 and nginx
   1.28.3 each compile **without `--partial`** (176 probes: 157 TCP probes compiled, 154 exact

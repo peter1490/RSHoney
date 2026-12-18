@@ -766,6 +766,49 @@ pub fn tlv(tag: Tag, content: &[u8], form: LengthForm) -> Vec<u8> {
     out
 }
 
+/// Whether `raw` is exactly one complete element whose tag is `tag` and whose contents are
+/// `content`, in any identifier and length form (high-tag-number form, non-minimal or
+/// indefinite length).
+///
+/// Elements the codec keeps as received ([`crate::Filter::Unknown`],
+/// [`crate::msg::BindAuth::Other`]) carry both their decoded fields and their raw bytes; the
+/// encoder re-emits the raw bytes only while this holds, so a value edited in code is never
+/// shadowed by stale bytes.
+pub fn element_is(raw: &[u8], tag: Tag, content: &[u8]) -> bool {
+    // Lenient and unbounded in size: `raw` already passed the decoder's checks, and only the
+    // header is parsed here (no recursion into the contents).
+    let ctx = DecodeCtx::new(
+        DecodeLimits {
+            max_message_bytes: usize::MAX,
+            ..DecodeLimits::default()
+        },
+        Tolerance::lenient(),
+    );
+    let Ok((t, after_tag)) = parse_tag(raw, 0, &ctx) else {
+        return false;
+    };
+    let Ok((len, after_len)) = parse_len(raw, after_tag, &ctx) else {
+        return false;
+    };
+    if t != tag {
+        return false;
+    }
+    match len {
+        Len::Definite(n) => {
+            after_len.checked_add(n) == Some(raw.len()) && raw.get(after_len..) == Some(content)
+        }
+        Len::Indefinite => {
+            let Some(end) = raw.len().checked_sub(2) else {
+                return false;
+            };
+            tag.constructed
+                && end >= after_len
+                && raw.get(end..) == Some(&[0u8, 0][..])
+                && raw.get(after_len..end) == Some(content)
+        }
+    }
+}
+
 /// Contents of one definite-length element at the start of `el` (tag and length skipped),
 /// `None` when the header does not parse or the contents are truncated.
 pub fn content_of(el: &[u8]) -> Option<&[u8]> {
@@ -884,6 +927,34 @@ mod tests {
             assert_eq!(t.tag, Tag::ctx(n, false));
             assert_eq!(t.value, b"x");
         }
+    }
+
+    #[test]
+    fn element_is_accepts_every_form_and_only_matching_fields() {
+        let t = Tag::ctx(9, true);
+        let short = [0xa9, 0x02, 0x04, 0x00];
+        let long = [0xa9, 0x82, 0x00, 0x02, 0x04, 0x00];
+        let high = [0xbf, 0x09, 0x02, 0x04, 0x00];
+        let indef = [0xa9, 0x80, 0x04, 0x00, 0x00, 0x00];
+        for raw in [&short[..], &long, &high, &indef] {
+            assert!(element_is(raw, t, &[0x04, 0x00]), "{raw:02x?}");
+            assert!(!element_is(raw, Tag::app(9, true), &[0x04, 0x00]));
+            assert!(!element_is(raw, Tag::ctx(9, false), &[0x04, 0x00]));
+            assert!(!element_is(raw, t, &[0x04, 0x01]));
+        }
+        // Truncated, extended, empty, indefinite on a primitive.
+        assert!(!element_is(&short[..3], t, &[0x04]));
+        assert!(!element_is(
+            &[0xa9, 0x02, 0x04, 0x00, 0x00],
+            t,
+            &[0x04, 0x00]
+        ));
+        assert!(!element_is(&[], t, &[]));
+        assert!(!element_is(
+            &[0x89, 0x80, 0x00, 0x00],
+            Tag::ctx(9, false),
+            &[]
+        ));
     }
 
     #[test]

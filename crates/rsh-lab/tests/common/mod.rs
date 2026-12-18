@@ -6,6 +6,8 @@
 //! server closes the connection after one response (FIN, or RST when asked).
 #![allow(dead_code)]
 
+pub mod gate;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -278,6 +280,8 @@ pub enum FamilyMode {
     /// The query is ignored: `/docs/x?a=1` is the document `x`, and a 404 reflects the path
     /// without its query.
     QueryIgnored,
+    /// Every answer 30 ms later (same bytes).
+    Slow,
 }
 
 /// A server with path families: `/docs/<name>` documents, everything else a 404 that reflects
@@ -312,7 +316,8 @@ pub async fn start_family_mode(
                 {
                     path.truncate(q);
                 }
-                tokio::time::sleep(Duration::from_micros(1_500)).await;
+                let slower = if mode == FamilyMode::Slow { 30_000 } else { 0 };
+                tokio::time::sleep(Duration::from_micros(1_500 + slower)).await;
                 let date = http_date(env.now());
                 let etag = if mode == FamilyMode::RandomEtag {
                     let mut r = [0u8; 8];
