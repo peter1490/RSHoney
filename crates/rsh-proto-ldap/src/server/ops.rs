@@ -685,7 +685,7 @@ impl Conn {
             return p.writes.anonymous;
         };
         // Refusal after the existence checks (refuse mode with checks).
-        let refusal = overlay.is_none().then(|| match op {
+        let refusal = overlay.is_none().then_some(match op {
             ProtocolOp::AddRequest(_) => Outcome::AddRefused,
             ProtocolOp::DelRequest(_) => Outcome::DeleteRefused,
             ProtocolOp::ModifyRequest(_) => Outcome::ModifyRefused,

@@ -169,6 +169,9 @@ fn window_table(v: &Value) -> Table {
     view_table(v, &[("recurrence (summary)", recurrence_summary(spec))])
 }
 
+/// A computed table column: its header and the function giving a row's cell.
+type ComputedColumn<'a> = (&'a str, fn(&Value) -> String);
+
 /// Prints a list: the page as received in the JSON formats, else a table of the given
 /// columns plus computed ones.
 fn print_rows(
@@ -176,7 +179,7 @@ fn print_rows(
     r: &ListResult,
     all: bool,
     cols: &[(&str, &str)],
-    computed: &[(&str, fn(&Value) -> String)],
+    computed: &[ComputedColumn<'_>],
 ) -> Result<(), CliError> {
     if ctx.out.format != OutputFormat::Table {
         return print_list(ctx, r, None, all);
@@ -214,7 +217,7 @@ async fn list_rows(
     op_id: &str,
     l: &ListArgs,
     cols: &[(&str, &str)],
-    computed: &[(&str, fn(&Value) -> String)],
+    computed: &[ComputedColumn<'_>],
 ) -> Result<Exit, CliError> {
     let op = ctx.op(op_id)?;
     let mut call = Call::new(op);
@@ -259,18 +262,33 @@ async fn create(
     Ok(resp)
 }
 
+/// The entity a replace or delete acts on.
+struct ReplaceTarget<'a> {
+    /// The replace or delete operation.
+    op_id: &'a str,
+    /// The read operation that serves the entity tag.
+    get_id: &'a str,
+    /// The entity's id.
+    id: &'a str,
+    /// The entity tag given on the command line.
+    if_match: Option<&'a str>,
+}
+
 /// Checks a replace (or delete, without body), confirms, reads the entity tag unless given,
 /// sends it and prints the answer.
 async fn replace(
     ctx: &mut Ctx<'_>,
-    op_id: &str,
-    get_id: &str,
-    id: &str,
-    if_match: Option<&str>,
+    target: ReplaceTarget<'_>,
     body: Option<&Value>,
     what: &str,
     render: Option<&dyn Fn(&Value) -> Table>,
 ) -> Result<Exit, CliError> {
+    let ReplaceTarget {
+        op_id,
+        get_id,
+        id,
+        if_match,
+    } = target;
     let op = ctx.op(op_id)?;
     let build = |tag: &str| {
         let call = Call::new(op).path("id", id).if_match(Some(tag));
@@ -411,10 +429,12 @@ pub async fn routes(ctx: &mut Ctx<'_>, c: RoutesCmd) -> Result<Exit, CliError> {
             let body = read_spec(ctx, &spec)?;
             replace(
                 ctx,
-                "replaceNotificationRoute",
-                "getNotificationRoute",
-                &id,
-                if_match.as_deref(),
+                ReplaceTarget {
+                    op_id: "replaceNotificationRoute",
+                    get_id: "getNotificationRoute",
+                    id: &id,
+                    if_match: if_match.as_deref(),
+                },
                 Some(&body),
                 &format!("replace notification route {id}"),
                 Some(&route_table),
@@ -424,10 +444,12 @@ pub async fn routes(ctx: &mut Ctx<'_>, c: RoutesCmd) -> Result<Exit, CliError> {
         RoutesCmd::Delete(DeleteArgs { id, if_match }) => {
             replace(
                 ctx,
-                "deleteNotificationRoute",
-                "getNotificationRoute",
-                &id,
-                if_match.as_deref(),
+                ReplaceTarget {
+                    op_id: "deleteNotificationRoute",
+                    get_id: "getNotificationRoute",
+                    id: &id,
+                    if_match: if_match.as_deref(),
+                },
                 None,
                 &format!("delete notification route {id}"),
                 None,
@@ -610,10 +632,12 @@ pub async fn maintenance(ctx: &mut Ctx<'_>, c: MaintenanceCmd) -> Result<Exit, C
             );
             replace(
                 ctx,
-                "replaceMaintenanceWindow",
-                "getMaintenanceWindow",
-                &id,
-                if_match.as_deref(),
+                ReplaceTarget {
+                    op_id: "replaceMaintenanceWindow",
+                    get_id: "getMaintenanceWindow",
+                    id: &id,
+                    if_match: if_match.as_deref(),
+                },
                 Some(&body),
                 &what,
                 Some(&window_table),
@@ -623,10 +647,12 @@ pub async fn maintenance(ctx: &mut Ctx<'_>, c: MaintenanceCmd) -> Result<Exit, C
         MaintenanceCmd::Delete(DeleteArgs { id, if_match }) => {
             replace(
                 ctx,
-                "deleteMaintenanceWindow",
-                "getMaintenanceWindow",
-                &id,
-                if_match.as_deref(),
+                ReplaceTarget {
+                    op_id: "deleteMaintenanceWindow",
+                    get_id: "getMaintenanceWindow",
+                    id: &id,
+                    if_match: if_match.as_deref(),
+                },
                 None,
                 &format!("delete maintenance window {id}"),
                 None,

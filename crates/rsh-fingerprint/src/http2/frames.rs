@@ -134,7 +134,7 @@ fn priority_of(stream_id: u32, p: &[u8]) -> Option<Http2Priority> {
 }
 
 fn settings_of(p: &[u8], anomalies: &mut Vec<String>) -> Vec<(u16, u32)> {
-    if p.len() % 6 != 0 {
+    if !p.len().is_multiple_of(6) {
         push(
             anomalies,
             format!("SETTINGS length {} not a multiple of 6", p.len()),
@@ -158,7 +158,7 @@ fn push(anomalies: &mut Vec<String>, a: String) {
 }
 
 /// Strips padding (PADDED flag) from a HEADERS payload; returns the rest.
-fn unpad<'a>(p: &'a [u8], flags: u8) -> Result<&'a [u8], FingerprintError> {
+fn unpad(p: &[u8], flags: u8) -> Result<&[u8], FingerprintError> {
     if flags & FLAG_PADDED == 0 {
         return Ok(p);
     }

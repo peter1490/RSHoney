@@ -1067,7 +1067,6 @@ impl ShellEngine {
         let recursive = opts.has('R') && !opts.has('d');
         let headers = operands.len() > 1 || recursive;
         // A stack: with -R each directory's subdirectories are listed right after it.
-        let mut dirs = dirs;
         dirs.reverse();
         let mut budget = self.ctx.limits.max_tree_entries;
         while let Some((op, p)) = dirs.pop() {

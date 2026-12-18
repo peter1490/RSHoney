@@ -79,10 +79,7 @@ fn words(command: &str) -> Option<Vec<String>> {
             }
             '\\' => {
                 in_word = true;
-                match chars.next() {
-                    Some(x) => cur.push(x),
-                    None => return None,
-                }
+                cur.push(chars.next()?);
             }
             ';' | '|' | '&' | '<' | '>' | '`' | '$' | '(' | ')' | '\n' | '\r' => return None,
             other => {

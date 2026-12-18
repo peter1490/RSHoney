@@ -48,6 +48,9 @@ struct RootAttr {
     ping: bool,
 }
 
+/// Whether an entry was sent, the answer datagrams, and the honeytokens they carried.
+type Answer = (bool, Vec<Vec<u8>>, Vec<(String, Option<String>)>);
+
 #[derive(Clone, Copy, Debug)]
 struct Bucket {
     /// Tokens × 1000.
@@ -289,12 +292,7 @@ impl CldapResponder {
 
     /// Builds the answer datagrams; returns whether an entry was sent and the honeytokens
     /// it carried.
-    fn answer(
-        &self,
-        now: SystemTime,
-        id: i64,
-        req: &SearchRequest,
-    ) -> (bool, Vec<Vec<u8>>, Vec<(String, Option<String>)>) {
+    fn answer(&self, now: SystemTime, id: i64, req: &SearchRequest) -> Answer {
         let p = &self.persona;
         let store = self.directory.as_ref();
         let schema = store.schema();

@@ -227,7 +227,7 @@ impl Session {
         let (created, deleted) = self.with_state(|s| {
             (
                 s.acl_users.iter().find(|u| u.name == name).cloned(),
-                s.acl_deleted.iter().any(|d| *d == name),
+                s.acl_deleted.contains(&name),
             )
         });
         match created {
@@ -428,7 +428,7 @@ impl Session {
     fn acl_deluser(&mut self, spec: &AclSpec, args: &[Bytes]) -> Option<Done> {
         let default = self.p.auth.default_user.clone();
         let names: Vec<String> = args.iter().skip(2).map(|a| lossy(a)).collect();
-        if names.iter().any(|n| *n == default) {
+        if names.contains(&default) {
             let r = spec.delete_default.as_ref()?;
             self.admin("ACL DELUSER", args);
             return Some(Done::reply(self.err(r, "acl|deluser", args)));

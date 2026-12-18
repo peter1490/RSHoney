@@ -290,7 +290,7 @@ pub fn to_event(e: &TunnelEvent, node: &str, env: &dyn Env) -> Event {
 }
 
 fn heartbeat_section(h: &Heartbeat) -> SensorHeartbeat {
-    let state = serde_json::to_value(&h.tunnel)
+    let state = serde_json::to_value(h.tunnel)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned));
     let drops: std::collections::BTreeMap<String, u64> = serde_json::to_value(&h.drops)

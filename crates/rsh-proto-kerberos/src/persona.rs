@@ -1296,7 +1296,7 @@ impl KdcPersona {
         check_hex("tickets.transited_hex", &t.transited_hex, 1024)?;
         if let Some(pac) = &t.pac {
             crate::pac::Sid::parse(&pac.domain_sid)
-                .map_err(|e| perr("tickets.pac.domain_sid", &e.to_string()))?;
+                .map_err(|e| perr("tickets.pac.domain_sid", e.to_string()))?;
             if pac.buffers.len() > 32 {
                 return Err(perr("tickets.pac.buffers", "more than 32 buffers"));
             }
@@ -1318,7 +1318,7 @@ impl KdcPersona {
                 ("dns_domain_name", &pac.dns_domain_name),
             ] {
                 if v.len() > 256 {
-                    return Err(perr("tickets.pac", &format!("{field} longer than 256")));
+                    return Err(perr("tickets.pac", format!("{field} longer than 256")));
                 }
             }
         }

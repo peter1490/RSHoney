@@ -531,15 +531,15 @@ impl Parser<'_> {
             self.pos += 1;
         }
         let fd = if input { 0 } else { fd.unwrap_or(1) };
-        if self.peek() == Some('&') {
-            if let Some(n) = self.at(1).and_then(|c| c.to_digit(10)) {
-                self.pos += 2;
-                return Ok(Redir {
-                    fd,
-                    append,
-                    target: Target::Fd(u8::try_from(n).unwrap_or(1)),
-                });
-            }
+        if self.peek() == Some('&')
+            && let Some(n) = self.at(1).and_then(|c| c.to_digit(10))
+        {
+            self.pos += 2;
+            return Ok(Redir {
+                fd,
+                append,
+                target: Target::Fd(u8::try_from(n).unwrap_or(1)),
+            });
         }
         self.skip_spaces();
         let word = self.word(&['&', '|', '<', '>']);

@@ -2072,7 +2072,7 @@ impl<'p> Interp<'p> {
 
     fn field_index(&self, v: &Val) -> RResult<usize> {
         let n = v.num();
-        if !(n >= 0.0) {
+        if n.is_nan() || n < 0.0 {
             return Err(AwkError::Runtime("negative field index".into()));
         }
         let i = n.trunc();
@@ -2119,7 +2119,7 @@ impl<'p> Interp<'p> {
     }
 
     fn set_nf(&mut self, n: f64) -> RResult<()> {
-        if !(n >= 0.0) {
+        if n.is_nan() || n < 0.0 {
             return Err(AwkError::Runtime("negative NF".into()));
         }
         if n > self.lim.max_array_entries as f64 {

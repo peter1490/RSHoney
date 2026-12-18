@@ -484,7 +484,7 @@ impl InMemoryCredStore {
         };
         // Newest first, so the bucket and aggregate caps keep recent data.
         let mut order: Vec<&BucketSnapshot> = snap.buckets.iter().collect();
-        order.sort_by(|a, b| b.start_ms.cmp(&a.start_ms));
+        order.sort_by_key(|b| std::cmp::Reverse(b.start_ms));
         let max_buckets = lim.max_buckets.max(1);
         let max_aggs = lim.max_aggregates.max(1);
         for bs in order {

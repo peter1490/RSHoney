@@ -140,10 +140,10 @@ impl OpOutcome {
         let mut out = Vec::new();
         for e in &self.changes {
             match &e.change {
-                Change::ActorCreated { actor, .. } | Change::ActorRevived { actor, .. } => {
-                    if !out.contains(actor) {
-                        out.push(actor.clone());
-                    }
+                Change::ActorCreated { actor, .. } | Change::ActorRevived { actor, .. }
+                    if !out.contains(actor) =>
+                {
+                    out.push(actor.clone());
                 }
                 _ => {}
             }

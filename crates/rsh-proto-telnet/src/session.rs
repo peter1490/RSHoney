@@ -771,10 +771,8 @@ impl<'a> Engine<'a> {
         match TelnetOption(option) {
             TelnetOption::CHARSET => self.answer_charset(data),
             TelnetOption::LINEMODE => self.answer_linemode(data),
-            TelnetOption::START_TLS => {
-                if data == [TLS_FOLLOWS] && self.tls_allowed() {
-                    self.tls_requested = true;
-                }
+            TelnetOption::START_TLS if data == [TLS_FOLLOWS] && self.tls_allowed() => {
+                self.tls_requested = true;
             }
             _ => {}
         }

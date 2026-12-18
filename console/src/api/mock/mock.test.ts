@@ -80,23 +80,42 @@ describe('mock transport: contract enforcement', () => {
       roles: ['admin', 'auditor'],
       grants: ['credentials.cleartext', 'evidence.download'],
     });
+    const call = transport.call as unknown as (
+      id: OperationId,
+      args: object,
+    ) => Promise<{ status: number }>;
+    const session = testWorld().sessions[0]?.summary.id ?? '';
+    // Reads whose contract requires one of several optional query parameters. The choice is
+    // stated in the operation's description, so it is not in `requiredQuery`: each is refused
+    // without one (400, like the API) and answered with the one given here.
+    const choice: Partial<Record<OperationId, object>> = {
+      // "Name exactly one subject: `session`, `artifact` (SHA-256) or `directory_match`".
+      buildHuntQuery: { query: { session } },
+    };
     const reads = [...transport.handled].filter((id) => {
       const meta = OPERATIONS[id] as OperationMeta;
       return (
         meta.method === 'GET' && meta.pathParams.length === 0 && meta.requiredQuery.length === 0
       );
     });
-    expect(reads).toEqual(expect.arrayContaining(['getOverview', 'searchSessions', 'whoAmI']));
+    expect(reads).toEqual(
+      expect.arrayContaining(['getOverview', 'searchSessions', 'whoAmI', ...Object.keys(choice)]),
+    );
     for (const id of reads) {
       const meta = OPERATIONS[id] as OperationMeta;
       if (Object.values(meta.success).includes('blob')) continue;
-      const res = await transport.call(id as 'getOverview', {});
+      const args = choice[id];
+      if (args)
+        expect(await rejection(call(id, {})), id).toMatchObject({
+          status: 400,
+          code: 'invalid_parameter',
+        });
+      const res = await call(id, args ?? {});
       expect(res.status, id).toBe(200);
     }
     // And the path-parameter reads of the reference modules.
-    const id = testWorld().sessions[0]?.summary.id ?? '';
-    await transport.call('getSession', { path: { id } });
-    await transport.call('getSessionReplay', { path: { id }, query: { kind: 'http' } });
+    await transport.call('getSession', { path: { id: session } });
+    await transport.call('getSessionReplay', { path: { id: session }, query: { kind: 'http' } });
     await transport.call('getListFields', { path: { operation_id: 'searchSessions' } });
     const saved = await transport.call('listSavedSearches', {});
     const first = saved.body.items[0];

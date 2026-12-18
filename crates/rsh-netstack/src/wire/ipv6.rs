@@ -144,11 +144,7 @@ pub fn walk<'a>(p: &Ipv6Packet<'a>, max_headers: usize) -> Result<Ipv6Chain<'a>,
     let mut fragment = None;
     let mut routing_segments_left = None;
     let mut misplaced_hop_by_hop = false;
-    loop {
-        match nh {
-            next::HOP_BY_HOP | next::ROUTING | next::DEST_OPTS | next::AH | next::FRAGMENT => {}
-            _ => break,
-        }
+    while let next::HOP_BY_HOP | next::ROUTING | next::DEST_OPTS | next::AH | next::FRAGMENT = nh {
         if kinds.len() >= max_headers {
             return Err(WireError::BadHeaderLength);
         }

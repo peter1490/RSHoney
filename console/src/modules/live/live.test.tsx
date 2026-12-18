@@ -143,8 +143,10 @@ describe('Live feed', () => {
     expect(router.state.location.search).toContain('paused=1');
     await stream.send(event(1));
     await stream.send(event(2));
+    // Updates reach the page in batches (`onBatch`, at most every 250 ms): once the batch is
+    // delivered, both wait in the pause queue and neither has reached the table.
+    expect(await screen.findByText(/Paused: 2 updates waiting/)).toBeInTheDocument();
     expect(within(grid).getAllByRole('row')).toHaveLength(2);
-    expect(screen.getByText(/Paused: 2 updates waiting/)).toBeInTheDocument();
 
     await user.click(screen.getAllByRole('button', { name: 'Resume' })[0] as HTMLElement);
     await waitFor(() => expect(within(grid).getAllByRole('row')).toHaveLength(4));

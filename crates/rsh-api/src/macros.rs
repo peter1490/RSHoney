@@ -6,21 +6,29 @@
 
 /// Declares a closed string enum with `as_str`, `ALL`, `FromStr`, `Display`, serde and JSON
 /// Schema.
+///
+/// Extra derives go in one `#[derive(..)]` after the enum's doc comment; with
+/// `#[derive(Default)]`, mark the default variant `#[default]` after its doc comment.
 macro_rules! api_enum {
     (
         $(#[doc = $tdoc:literal])*
+        $(#[derive($($derive:ident),+ $(,)?)])?
         pub enum $name:ident {
             $(
                 $(#[doc = $doc:literal])*
+                // `$dflt` is never written: it only carries the optional marker to the output.
+                $(#[default $($dflt:tt)?])?
                 $var:ident => $s:literal
             ),+ $(,)?
         }
     ) => {
         $(#[doc = $tdoc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        $(#[derive($($derive),+)])?
         pub enum $name {
             $(
                 $(#[doc = $doc])*
+                $(#[default $($dflt)?])?
                 $var,
             )+
         }

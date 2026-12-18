@@ -434,15 +434,14 @@ fn end_point_hash(cert: &[u8]) -> Option<Vec<u8>> {
             13 => H::S512,
             _ => return None,
         }
-    } else if let Some(last) = oid.strip_prefix(ECDSA_SHA2).and_then(single) {
+    } else {
+        let last = oid.strip_prefix(ECDSA_SHA2).and_then(single)?;
         match last {
             1 | 2 => H::S256,
             3 => H::S384,
             4 => H::S512,
             _ => return None,
         }
-    } else {
-        return None;
     };
     Some(match h {
         H::S256 => Sha256::digest(cert).to_vec(),

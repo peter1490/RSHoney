@@ -180,6 +180,9 @@ fn fit(points: &[&Point]) -> Option<(i64, i64)> {
         .then_some((offset, step))
 }
 
+/// Replacements per (candidate, header): byte ranges and the expression that replaces each.
+type HeaderEdits = BTreeMap<(usize, usize), Vec<(Range<usize>, String)>>;
+
 /// Turns literal numbers that follow the request count into `request_count(…)` values.
 fn count_values(cands: &mut [Cand], out: &mut Vec<FlowReport>) {
     let mut groups: BTreeMap<(String, usize), Vec<Point>> = BTreeMap::new();
@@ -214,7 +217,7 @@ fn count_values(cands: &mut [Cand], out: &mut Vec<FlowReport>) {
         }
     }
     // Replacements per (candidate, header): ranges and the expression, right to left.
-    let mut edits: BTreeMap<(usize, usize), Vec<(Range<usize>, String)>> = BTreeMap::new();
+    let mut edits: HeaderEdits = BTreeMap::new();
     for ((shape, _), points) in &groups {
         let positions: std::collections::BTreeSet<i64> = points.iter().map(|p| p.n).collect();
         if positions.len() < MIN_POSITIONS {
@@ -508,13 +511,10 @@ fn last_request(
         if p.reachable != m || !matches!(p.fates.get(last_k), Some(ConnectionSpec::Close)) {
             continue;
         }
-        let Some((ri, r)) = cands
+        let (ri, r) = cands
             .iter()
             .enumerate()
-            .find(|(_, c)| c.probe == l.probe && c.exchange == prev_k)
-        else {
-            return None;
-        };
+            .find(|(_, c)| c.probe == l.probe && c.exchange == prev_k)?;
         if r.key.id() != l.key.id()
             || rest_of(&r.emitted.response) != rest_of(&l.emitted.response)
             || rsh_profile::spec::to_yaml(&r.vars).ok() != rsh_profile::spec::to_yaml(&l.vars).ok()

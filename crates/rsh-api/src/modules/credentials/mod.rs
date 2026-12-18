@@ -97,6 +97,10 @@ pub struct StoredAttempt {
     pub secret: SecretField,
 }
 
+/// A stored attempt with the record identifier its seal is bound to, when known (see
+/// [`CredentialStore::get_bound`]).
+pub type BoundAttempt = (StoredAttempt, Option<String>);
+
 /// Read side of credential attempts (the events store in production).
 pub trait CredentialStore: Send + Sync + 'static {
     /// Attempts matching `query`.
@@ -115,7 +119,7 @@ pub trait CredentialStore: Send + Sync + 'static {
     fn get_bound(
         &self,
         id: CredentialAttemptId,
-    ) -> BoxFuture<'_, Result<Option<(StoredAttempt, Option<String>)>, StoreError>> {
+    ) -> BoxFuture<'_, Result<Option<BoundAttempt>, StoreError>> {
         Box::pin(async move { Ok(self.get(id).await?.map(|a| (a, None))) })
     }
 }
@@ -665,7 +669,7 @@ async fn reveal(
     // anything else with the API's secret box.
     let opener = binding
         .as_deref()
-        .and_then(|b| ctx.state.port::<dyn seals::SealedSecretOpener>().map(|o| (b, o)));
+        .zip(ctx.state.port::<dyn seals::SealedSecretOpener>());
     // Audit first: a reveal that cannot be recorded does not happen.
     let record = ctx
         .audit(AuditEvent::object("credential_attempt", id).detail(json!({

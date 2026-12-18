@@ -1000,6 +1000,8 @@ pub struct DigestArgs {
 }
 
 /// `rsh maintenance`.
+// Boxing `Create` would change this public enum's variant type; it is parsed once per run.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 pub enum MaintenanceCmd {
     /// List maintenance windows.

@@ -818,6 +818,8 @@ fn d_maintain() -> u64 {
 /// Twin drivers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+// Boxing the Docker variant's field would change this public enum's field type.
+#[allow(clippy::large_enum_variant)]
 pub enum TwinDriverConfig {
     /// In memory: every twin service resolves to a fixed address (development and tests).
     Memory {

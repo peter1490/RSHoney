@@ -116,9 +116,11 @@ Verified by tests in this directory:
 - Generated contract up to date with `../schemas/openapi.json` (digest check).
 - HTTP transport: URL building and path encoding, bearer token, problem documents, 412 versus
   428, 429 `Retry-After`, 202 records, 401 and sign-in redirects, abort, network errors.
-- Mock: every handled read answers a schema-valid response; 401, 400, 403 (`forbidden`,
-  `grant_required`), 428, 412, 422 like the API; "not mocked" for missing handlers; module
-  ownership; determinism, documentation ranges, `.example` names, no clock reads.
+- Mock: every handled read answers a schema-valid response (a read whose contract asks for one
+  of several query parameters, such as `buildHuntQuery`, with one, and 400 without); 401, 400,
+  403 (`forbidden`, `grant_required`), 428, 412, 422 like the API; "not mocked" for missing
+  handlers; module ownership; determinism, documentation ranges, `.example` names, no clock
+  reads.
 - Access decisions from `whoAmI` (direct, named grant with expiry and revocation, two-person),
   never granting what `whoAmI` does not report.
 - OIDC PKCE adapter with fakes: S256 challenge, state check, origin and window filtering,
@@ -179,5 +181,4 @@ captured from a reference system`). Documentation address ranges only, `.example
   the URL, `requests`), not those made elsewhere; the actors mock answers them at once (200).
 - The share-partner list (`listShareDestinations`) has no mock handler, so in development the
   share dialog falls back to the typed partner identifier, as it does when the read fails.
-- Existing tests were not rerun after this change (code-only mode).
 - No end-to-end browser tests.

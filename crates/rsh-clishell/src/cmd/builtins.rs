@@ -126,9 +126,10 @@ impl CmdEngine {
         let arg = arg.replace('"', "");
         let arg = arg.trim();
         if arg.is_empty() {
-            let mut r = Res::default();
-            r.stdout = format!("{}\n", self.cwd()).into_bytes();
-            return r;
+            return Res {
+                stdout: format!("{}\n", self.cwd()).into_bytes(),
+                ..Default::default()
+            };
         }
         let mut ch = arg.chars();
         if let (Some(c), Some(':'), None) = (ch.next(), ch.next(), ch.next())
@@ -145,9 +146,10 @@ impl CmdEngine {
                 drive: d,
                 comps: self.cwds.get(&d).cloned().unwrap_or_default(),
             };
-            let mut r = Res::default();
-            r.stdout = format!("{}\n", wp.show()).into_bytes();
-            return r;
+            return Res {
+                stdout: format!("{}\n", wp.show()).into_bytes(),
+                ..Default::default()
+            };
         }
         let target = self.resolve(arg).and_then(|(vp, shown)| {
             let m = self.fs.stat(&vp)?;
@@ -196,7 +198,7 @@ impl CmdEngine {
         let mut out = String::new();
         let len = digits.len();
         for (i, c) in digits.chars().enumerate() {
-            if i > 0 && (len - i) % 3 == 0 {
+            if i > 0 && (len - i).is_multiple_of(3) {
                 out.push_str(&sep);
             }
             out.push(c);
@@ -268,10 +270,7 @@ impl CmdEngine {
                 if seen > cap {
                     break;
                 }
-                let entries = match self.matches_in(&d, &pattern) {
-                    Ok(v) => v,
-                    Err(_) => Vec::new(),
-                };
+                let entries = self.matches_in(&d, &pattern).unwrap_or_default();
                 if recursive && let Ok(all) = self.matches_in(&d, "*") {
                     let mut subs: Vec<WinPath> = all
                         .into_iter()

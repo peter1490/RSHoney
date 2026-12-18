@@ -118,8 +118,7 @@ impl Session {
             || c.ca_signature != SignatureCheck::Valid
             || !pol
                 .trusted_ca_fingerprints
-                .iter()
-                .any(|f| *f == c.ca_fingerprint_sha256)
+                .contains(&c.ca_fingerprint_sha256)
         {
             return false;
         }

@@ -1001,7 +1001,7 @@ impl Engine {
 
     /// No frame has opened or reserved `sid` yet.
     fn is_idle(&self, sid: u32) -> bool {
-        if sid % 2 == 0 {
+        if sid.is_multiple_of(2) {
             sid >= self.next_push_id
         } else {
             sid > self.last_client_stream
@@ -1697,7 +1697,7 @@ impl Engine {
         if self.streams.contains_key(&sid) {
             self.drop_stream(sid);
             // A cancelled push is not a client-opened stream: no rapid-reset accounting.
-            if sid % 2 == 0 {
+            if sid.is_multiple_of(2) {
                 return;
             }
             let now = self.env.monotonic();
@@ -2860,7 +2860,7 @@ impl Engine {
         let Some(push) = self.persona.push.as_ref() else {
             return Vec::new();
         };
-        if sid % 2 == 0
+        if sid.is_multiple_of(2)
             || !self.peer_enable_push
             || self.draining
             || self.summary.goaway_sent.is_some()

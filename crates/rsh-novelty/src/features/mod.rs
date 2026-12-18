@@ -566,8 +566,11 @@ fn layers_over(base: &View, field_end: usize, max_layers: usize, plus: bool) -> 
     }
 }
 
+/// A `(start, end)` index range into a byte slice.
+type IndexRange = (usize, usize);
+
 /// `key[=value]` pairs of form-encoded bytes, as index ranges into `bytes`.
-fn form_pairs_in(bytes: &[u8], max: usize) -> Vec<((usize, usize), Option<(usize, usize)>)> {
+fn form_pairs_in(bytes: &[u8], max: usize) -> Vec<(IndexRange, Option<IndexRange>)> {
     let mut out = Vec::new();
     let mut start = 0usize;
     for i in 0..=bytes.len() {

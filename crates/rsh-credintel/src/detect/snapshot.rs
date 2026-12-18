@@ -473,7 +473,7 @@ impl Detectors {
                 scope: scope_snapshot(s),
             })
             .collect();
-        scopes.sort_by(|a, b| a.source.cmp(&b.source));
+        scopes.sort_by_key(|a| a.source);
         let reuse = self
             .reuse
             .pairs_in_order()
@@ -509,7 +509,7 @@ impl Detectors {
                 }
             })
             .collect();
-        wordlist.sort_by(|a, b| a.source.cmp(&b.source));
+        wordlist.sort_by_key(|a| a.source);
         let mut dedup: Vec<DedupEntrySnapshot> = self
             .dedup
             .entries()

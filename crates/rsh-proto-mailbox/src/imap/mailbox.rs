@@ -229,6 +229,14 @@ pub(super) struct ListOpts {
     status: Vec<String>,
 }
 
+/// What a STORE command changes: the operation, `.SILENT`, the flags and `UNCHANGEDSINCE`.
+pub(super) struct StoreChange {
+    pub(super) op: FlagOp,
+    pub(super) silent: bool,
+    pub(super) flags: Vec<String>,
+    pub(super) unchanged_since: Option<u64>,
+}
+
 /// Ranges of `known` (sorted, merged) holding no UID of `present` (ascending), at most `max`.
 fn missing_ranges(known: &[(u32, u32)], present: &[u32], max: usize) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
@@ -1902,11 +1910,14 @@ impl Session {
         tag: &str,
         uid: bool,
         set: &SeqSet,
-        op: FlagOp,
-        silent: bool,
-        flags: Vec<String>,
-        unchanged_since: Option<u64>,
+        change: StoreChange,
     ) -> R {
+        let StoreChange {
+            op,
+            silent,
+            flags,
+            unchanged_since,
+        } = change;
         let p = Arc::clone(&self.p);
         if unchanged_since.is_some() && !self.enable_condstore() {
             return self

@@ -373,7 +373,7 @@ fn is_head_part_key(key: &str) -> bool {
 /// Counts a commit; whether the sweep is due.
 fn sweep_due(inc: &Mutex<IncrementalState>, sweep: &OrphanSweep) -> bool {
     let mut g = inc.lock();
-    let due = sweep.every > 0 && g.commits % u64::from(sweep.every) == 0;
+    let due = sweep.every > 0 && g.commits.is_multiple_of(u64::from(sweep.every));
     g.commits = g.commits.saturating_add(1);
     due
 }

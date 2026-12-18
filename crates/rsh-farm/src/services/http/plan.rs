@@ -318,6 +318,9 @@ fn data_delay(timing: &TimingPlan, body_len: usize, max_frame: u32) -> u64 {
     ceil_ms(total / frames)
 }
 
+/// A status code, header fields and body, as [`to_h2`] reads them from a planned answer.
+type H2Parts = (u16, Vec<(Bytes, Bytes)>, Bytes);
+
 /// The HTTP/2 plan for a profile answer; `max_frame` is the persona's
 /// `data.max_frame_size` (to spread a timing plan over the DATA frames).
 pub fn to_h2(plan: &ResponsePlan, max_frame: u32) -> H2Plan {
@@ -332,7 +335,7 @@ pub fn to_h2(plan: &ResponsePlan, max_frame: u32) -> H2Plan {
         ConnectionDisposition::Hang(_) => return H2Plan::NoResponse,
         _ => {}
     }
-    let parsed: Option<(u16, Vec<(Bytes, Bytes)>, Bytes)> = match &plan.message {
+    let parsed: Option<H2Parts> = match &plan.message {
         None => {
             return H2Plan::Close { delay_ms };
         }

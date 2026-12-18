@@ -4,7 +4,9 @@
  * Mock of the `admin` API module, following `crates/rsh-api/src/modules/admin/` and
  * `crates/rsh-api/src/audit.rs`: API keys (token shown once), named grants, the hash-chained
  * audit log, integrations with write-only secrets, retention with floors, single sign-on
- * settings, two-person administrative changes, backups (202 records) and the licence register.
+ * settings, two-person administrative changes, backups (202 records), the licence register, and
+ * the pipeline maintenance of `crates/rsh-api/src/modules/admin/pipeline.rs` (roll-up rebuilds,
+ * quarantined events by reason code).
  * Data is illustrative: `.example` names, documentation addresses, time from `ctx.now`.
  */
 
@@ -60,6 +62,11 @@ export const RETENTION_FLOORS: S.RetentionFloors = {
   captures_days: 30,
 };
 export const AUDIT_MIN_DAYS = 395;
+/** Widest roll-up rebuild, days (`MAX_REBUILD_DAYS`, `admin/pipeline.rs` of the API). */
+export const MAX_REBUILD_DAYS = 31;
+/** Most quarantined events listed (`MAX_QUARANTINES`), and the default (`listQuarantines`). */
+export const MAX_QUARANTINES = 500;
+const DEFAULT_QUARANTINES = 100;
 /** `RetentionPolicy::default` (crates/rsh-store/src/retention.rs). */
 export const DEFAULT_RETENTION: S.RetentionSettings = {
   events_hot_days: 90,
@@ -135,6 +142,98 @@ function expiry(field: string, at: string | null | undefined, maxDays: number, n
   if (!Number.isFinite(t) || t <= now || t > limit)
     invalid(field, `must be in the future and at most ${maxDays} days ahead`, 'policy_violation');
   return iso(t);
+}
+
+// --- Pipeline maintenance (crates/rsh-api/src/modules/admin/pipeline.rs) ----------------------
+
+/** Start of the UTC day holding `t` (`day_floor`). */
+const dayFloor = (t: number) => Math.floor(t / DAY) * DAY;
+/** End of the UTC day holding `t` (exclusive), or `t` itself at midnight (`day_ceil`). */
+const dayCeil = (t: number) => (dayFloor(t) === t ? t : dayFloor(t) + DAY);
+
+type QuarantineShape = Omit<S.QuarantineView, 'quarantined_at' | 'payload_sha256'>;
+
+/**
+ * Quarantined events (the pipeline's `quarantines` rows), newest first: reason codes of the
+ * ingest stage, the bus position, and the payload's digest and length (the payload itself stays
+ * in the dead-letter stream). Absent optional fields are omitted, as the API serialises them.
+ */
+function seedQuarantines(seed: number, now: number): S.QuarantineView[] {
+  const json: QuarantineShape = {
+    stage: 'ingest',
+    code: 'malformed_json',
+    detail: 'expected value at line 1 column 1',
+    subject: 'rsh.events.http',
+    stream: 'EVENTS',
+    producer: 'farm-edge-01',
+    payload_len: 214,
+  };
+  const schema: QuarantineShape = {
+    stage: 'ingest',
+    code: 'schema_mismatch',
+    detail: 'at @timestamp: invalid type: integer `5`, expected a string',
+    subject: 'rsh.events.ssh',
+    stream: 'EVENTS',
+    producer: 'farm-edge-02',
+    payload_len: 17,
+  };
+  // Attacker bytes quoted by the parser's message: text, never markup.
+  const hostileJson: QuarantineShape = {
+    ...json,
+    detail: `expected \`,\` or \`}\` at line 1 column 88 near ${HOSTILE.markup}`,
+    payload_len: 4_310,
+  };
+  const oversize: QuarantineShape = {
+    stage: 'ingest',
+    code: 'oversize',
+    detail: '2097152 bytes, limit 1048576',
+    subject: 'rsh.events.http',
+    stream: 'EVENTS',
+    producer: 'farm-edge-03',
+    payload_len: 2_097_152,
+  };
+  const dataset: QuarantineShape = {
+    stage: 'ingest',
+    code: 'unknown_dataset',
+    detail: 'at event.dataset: unknown dataset',
+    subject: 'rsh.events.smtp',
+    stream: 'EVENTS',
+    payload_len: 903,
+  };
+  const version: QuarantineShape = {
+    stage: 'ingest',
+    code: 'unsupported_schema_version',
+    detail: 'Rsh-Schema-Version 2 is not read by this build',
+    subject: 'rsh.events.ftp',
+    producer: 'farm-lab-01',
+    payload_len: 1_204,
+  };
+  // Newest first; malformed JSON is the most frequent reason.
+  const pattern = [json, schema, json, hostileJson, json, oversize, schema, json, dataset, json];
+  return Array.from({ length: 30 }, (_, i) => {
+    const shape = i === 17 ? version : (pattern[i % pattern.length] ?? json);
+    return {
+      ...shape,
+      quarantined_at: iso(now - (i * 137 + 11) * MINUTE),
+      ...(shape.stream ? { stream_sequence: 884_102 - i * 37 } : {}),
+      payload_sha256: fakeSha256(`${seed}:quarantine:${i}`),
+    };
+  });
+}
+
+/** Quarantined events per reason code, most frequent first (`quarantine_codes`). */
+function quarantineCodes(events: readonly S.QuarantineView[]): S.QuarantineCode[] {
+  const counts = new Map<string, number>();
+  for (const q of events) counts.set(q.code, (counts.get(q.code) ?? 0) + 1);
+  return [...counts]
+    .map(([code, count]) => ({ code, count }))
+    .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
+}
+
+function queryProblem(field: string, message: string): never {
+  problem('invalid_parameter', `${field}: ${message}`, {
+    errors: [{ location: 'query', field, message }],
+  });
 }
 
 // --- Audit log -----------------------------------------------------------------------------
@@ -1214,6 +1313,9 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
     return l;
   };
 
+  // Pipeline maintenance -------------------------------------------------------------------
+  const quarantined = seedQuarantines(ctx.seed, now);
+
   // Handlers ---------------------------------------------------------------------------------
   const handlers: MockHandlers = {
     // API keys
@@ -1687,6 +1789,53 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
         { status: 204 },
       );
       return { status: 204, body: undefined };
+    },
+
+    // Pipeline maintenance
+    listQuarantines: (req) => {
+      const limit = req.query.limit ?? DEFAULT_QUARANTINES;
+      if (limit === 0 || limit > MAX_QUARANTINES) queryProblem('limit', `1 to ${MAX_QUARANTINES}`);
+      const code = req.query.code?.trim() || null;
+      if (code !== null && (new TextEncoder().encode(code).length > 128 || CONTROL.test(code)))
+        queryProblem('code', 'at most 128 characters, no control characters');
+      return {
+        status: 200,
+        body: {
+          codes: quarantineCodes(quarantined),
+          items: quarantined.filter((q) => code === null || q.code === code).slice(0, limit),
+        },
+      };
+    },
+    rebuildRollups: (req) => {
+      const reason = req.body.reason.trim();
+      textOk('reason', reason, 3, 1000);
+      // Whole UTC days: `from` down to its midnight, `to` up to the next one.
+      const from = dayFloor(Date.parse(req.body.from));
+      const to = dayCeil(Date.parse(req.body.to));
+      const bad = (message: string) => invalid('to', message, 'invalid_time_range');
+      if (!Number.isFinite(from) || !Number.isFinite(to)) bad('dates out of range');
+      if (to <= from) bad('`to` must be after `from`');
+      if (from > now) bad('`from` is in the future');
+      const days = Math.round((to - from) / DAY);
+      if (days > MAX_REBUILD_DAYS) bad(`at most ${MAX_REBUILD_DAYS} days per rebuild`);
+      // The audit record (who, why, which days) is written before the store is asked.
+      log(
+        req.principal,
+        'rebuildRollups',
+        'POST /api/v1/admin/rollups/rebuild',
+        { kind: 'rollups', id: 'events' },
+        { detail: { from: iso(from), to: iso(to), days, reason } },
+      );
+      return {
+        status: 200,
+        body: {
+          from: iso(from),
+          to: iso(to),
+          days,
+          requested_by: by(req.principal),
+          completed_at: iso(now),
+        },
+      };
     },
   };
 

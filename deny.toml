@@ -54,6 +54,11 @@ ignore = [
     # chrono is flagged unmaintained; it arrives only through ntlmclient, a
     # dev-dependency of rsh-proto-ntlm used as a test oracle. Not shipped.
     { id = "RUSTSEC-2026-0543", reason = "dev-dependency only (ntlmclient test oracle); revisit 2027-03-31" },
+    # pin-utils is flagged unmaintained (repository archived); it arrives only
+    # through async-imap, a dev-dependency of rsh-proto-mailbox used as a real
+    # IMAP client in tests. Not shipped, and it is a macro crate, not a parser.
+    # Owner: rsh-proto-mailbox. Remove when async-imap drops pin-utils.
+    { id = "RUSTSEC-2026-0441", reason = "dev-dependency only (async-imap test client); revisit 2027-03-31" },
 ]
 
 # ---------------------------------------------------------------------------

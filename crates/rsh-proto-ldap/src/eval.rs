@@ -76,6 +76,9 @@ pub struct EntryView<'a> {
     pub id: Option<EntryId>,
 }
 
+/// Predicate hiding a canonical key on a given entry.
+type EntryHiddenFn<'a> = dyn Fn(&str, &Entry) -> bool + Sync + 'a;
+
 /// Evaluation context.
 pub struct Evaluator<'a> {
     pub store: &'a dyn DirectoryStore,
@@ -83,7 +86,7 @@ pub struct Evaluator<'a> {
     /// Canonical keys hidden from the requester.
     pub hidden: &'a (dyn Fn(&str) -> bool + Sync),
     /// Canonical keys hidden from the requester on a given entry (self-only attributes).
-    pub entry_hidden: Option<&'a (dyn Fn(&str, &Entry) -> bool + Sync)>,
+    pub entry_hidden: Option<&'a EntryHiddenFn<'a>>,
     pub now: SystemTime,
     steps: Cell<u64>,
     max_steps: u64,

@@ -1528,7 +1528,7 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
             p.sp()?;
             let mut unchanged_since = None;
             if p.eat(b'(') {
-                if p.keyword()?.to_ascii_uppercase() != "UNCHANGEDSINCE" {
+                if !p.keyword()?.eq_ignore_ascii_case("UNCHANGEDSINCE") {
                     return syn("unknown STORE modifier");
                 }
                 p.sp()?;

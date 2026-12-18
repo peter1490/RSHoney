@@ -206,6 +206,9 @@ pub(crate) struct AssignParams<'a> {
     pub max_lineage: usize,
 }
 
+/// Per affected actor: the sources it lost and whether it was retired.
+type ForgottenActors = Vec<(ActorId, Vec<SourceId>, bool)>;
+
 /// The registry.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Actors {
@@ -295,7 +298,7 @@ impl Actors {
         max_retired: usize,
         max_lineage: usize,
         listed: usize,
-    ) -> (Vec<(ActorId, Vec<SourceId>, bool)>, Vec<Change>) {
+    ) -> (ForgottenActors, Vec<Change>) {
         let mut lost: BTreeMap<ActorId, Vec<SourceId>> = BTreeMap::new();
         for s in sources {
             if let Some(a) = self.of_source.get(s) {

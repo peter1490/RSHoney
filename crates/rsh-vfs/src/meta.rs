@@ -226,7 +226,7 @@ impl SecurityDescriptor {
             SecurityFormat::PosixAclXattr => {
                 self.data.len() >= 4
                     && self.data.get(..4) == Some(&[2, 0, 0, 0][..])
-                    && (self.data.len() - 4) % 8 == 0
+                    && (self.data.len() - 4).is_multiple_of(8)
             }
         }
     }

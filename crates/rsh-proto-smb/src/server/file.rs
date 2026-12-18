@@ -109,7 +109,7 @@ fn parse_basic_info(data: &[u8], is_dir: bool) -> Result<crate::fs::BasicInfo, B
     };
     // 0, -1 and -2 leave the time alone; any other negative value is invalid.
     let time = |t: u64| match i64::from_le_bytes(t.to_le_bytes()) {
-        0 | -1 | -2 => Ok(None),
+        -2..=0 => Ok(None),
         v if v < 0 => Err(BasicError::Invalid),
         _ => Ok(Some(t)),
     };

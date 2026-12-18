@@ -539,62 +539,6 @@ pub fn next_run(
     Timestamp::from_unix_seconds(candidate)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ts(s: &str) -> Timestamp {
-        Timestamp::parse(s).unwrap()
-    }
-
-    #[test]
-    fn calendar_round_trip() {
-        for z in [-1_000_000i64, -1, 0, 1, 19_723, 20_454, 2_000_000] {
-            let (y, m, d) = civil_from_days(z);
-            assert_eq!(days_from_civil(y, m, d), z);
-        }
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(days_from_civil(2026, 1, 1), 20_454);
-    }
-
-    #[test]
-    fn next_runs() {
-        // 2026-01-01 is a Thursday.
-        let now = ts("2026-01-01T10:00:00Z");
-        assert_eq!(
-            next_run(now, Cadence::Daily, 9, None, None),
-            Some(ts("2026-01-02T09:00:00Z"))
-        );
-        assert_eq!(
-            next_run(now, Cadence::Daily, 11, None, None),
-            Some(ts("2026-01-01T11:00:00Z"))
-        );
-        assert_eq!(
-            next_run(now, Cadence::Weekly, 8, Some(Weekday::Monday), None),
-            Some(ts("2026-01-05T08:00:00Z"))
-        );
-        assert_eq!(
-            next_run(now, Cadence::Weekly, 8, Some(Weekday::Thursday), None),
-            Some(ts("2026-01-08T08:00:00Z"))
-        );
-        assert_eq!(
-            next_run(now, Cadence::Monthly, 6, None, Some(1)),
-            Some(ts("2026-02-01T06:00:00Z"))
-        );
-        assert_eq!(
-            next_run(
-                ts("2026-12-20T00:00:00Z"),
-                Cadence::Monthly,
-                6,
-                None,
-                Some(15)
-            ),
-            Some(ts("2027-01-15T06:00:00Z"))
-        );
-        assert_eq!(next_run(now, Cadence::Weekly, 8, None, None), None);
-    }
-}
-
 /// Most bytes a rendered report may have.
 pub const MAX_OUTPUT_BYTES: usize = 64 << 20;
 
@@ -730,5 +674,61 @@ impl ReportRenderer for StoredReportRenderer {
                 .map_err(|e| e.to_string())?
                 .map(|v| v.value))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ts(s: &str) -> Timestamp {
+        Timestamp::parse(s).unwrap()
+    }
+
+    #[test]
+    fn calendar_round_trip() {
+        for z in [-1_000_000i64, -1, 0, 1, 19_723, 20_454, 2_000_000] {
+            let (y, m, d) = civil_from_days(z);
+            assert_eq!(days_from_civil(y, m, d), z);
+        }
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(days_from_civil(2026, 1, 1), 20_454);
+    }
+
+    #[test]
+    fn next_runs() {
+        // 2026-01-01 is a Thursday.
+        let now = ts("2026-01-01T10:00:00Z");
+        assert_eq!(
+            next_run(now, Cadence::Daily, 9, None, None),
+            Some(ts("2026-01-02T09:00:00Z"))
+        );
+        assert_eq!(
+            next_run(now, Cadence::Daily, 11, None, None),
+            Some(ts("2026-01-01T11:00:00Z"))
+        );
+        assert_eq!(
+            next_run(now, Cadence::Weekly, 8, Some(Weekday::Monday), None),
+            Some(ts("2026-01-05T08:00:00Z"))
+        );
+        assert_eq!(
+            next_run(now, Cadence::Weekly, 8, Some(Weekday::Thursday), None),
+            Some(ts("2026-01-08T08:00:00Z"))
+        );
+        assert_eq!(
+            next_run(now, Cadence::Monthly, 6, None, Some(1)),
+            Some(ts("2026-02-01T06:00:00Z"))
+        );
+        assert_eq!(
+            next_run(
+                ts("2026-12-20T00:00:00Z"),
+                Cadence::Monthly,
+                6,
+                None,
+                Some(15)
+            ),
+            Some(ts("2027-01-15T06:00:00Z"))
+        );
+        assert_eq!(next_run(now, Cadence::Weekly, 8, None, None), None);
     }
 }

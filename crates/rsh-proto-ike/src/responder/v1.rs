@@ -1021,8 +1021,9 @@ impl Responder {
             Option<ikev1::V1Keys>,
             Vec<Payload>,
         );
+        type Fallback = (Option<Zeroizing<Vec<u8>>>, Option<ikev1::V1Keys>);
         let mut chosen: Option<Chosen> = None;
-        let mut fallback: Option<(Option<Zeroizing<Vec<u8>>>, Option<ikev1::V1Keys>)> = None;
+        let mut fallback: Option<Fallback> = None;
         for (i, (owner, psk, skeyid)) in attempts.into_iter().enumerate() {
             let keys = st.shared.as_ref().and_then(|g| {
                 ikev1::derive(suite.hash, &skeyid, g, &phase1_of(sa, &st), suite.encr).ok()

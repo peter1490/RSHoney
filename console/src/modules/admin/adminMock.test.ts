@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError, OPERATIONS } from '@/api';
 import type { Role } from '@/api/schemas';
-import { testRuntime, type TestRuntime } from '@/test/utils';
+import { testRuntime, TEST_NOW, type TestRuntime } from '@/test/utils';
 import { DEFAULT_RETENTION } from './adminMock';
+
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
 
 async function as(runtime: TestRuntime, name: string, roles: Role[]) {
   await runtime.auth.signIn({ identity: { name, roles, grants: [] } });
@@ -24,7 +27,9 @@ describe('admin mock', () => {
     const mine = Object.entries(OPERATIONS)
       .filter(([, o]) => o.module === 'admin' || o.module === 'approvals')
       .map(([id]) => id);
-    expect(mine).toHaveLength(40);
+    // 40, and the pipeline maintenance of the admin module: rebuildRollups, listQuarantines.
+    expect(mine).toHaveLength(42);
+    expect(mine).toEqual(expect.arrayContaining(['rebuildRollups', 'listQuarantines']));
     for (const id of mine) expect(t.handled.has(id as never), id).toBe(true);
   });
 
@@ -211,5 +216,106 @@ describe('admin mock', () => {
       path: { id: added.body.id },
       ifMatch: replaced.body.meta.etag,
     });
+  });
+
+  it('lists quarantined events by reason code, newest first, with the payload digest only', async () => {
+    const t = testRuntime({ roles: ['admin'] }).transport;
+    const all = await t.call('listQuarantines', {});
+    const { codes, items } = all.body;
+    expect(items.length).toBeGreaterThan(10);
+    expect(codes[0]?.code).toBe('malformed_json');
+    for (let i = 1; i < codes.length; i++)
+      expect(codes[i - 1]?.count ?? 0).toBeGreaterThanOrEqual(codes[i]?.count ?? 0);
+    // Every quarantined event is counted under its code (fewer than the default limit here).
+    expect(codes.reduce((n, c) => n + c.count, 0)).toBe(items.length);
+    for (let i = 1; i < items.length; i++)
+      expect(Date.parse(items[i - 1]?.quarantined_at ?? '')).toBeGreaterThan(
+        Date.parse(items[i]?.quarantined_at ?? ''),
+      );
+    for (const q of items) {
+      expect(q.payload_sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(Object.keys(q)).not.toContain('payload');
+    }
+
+    const oversize = await t.call('listQuarantines', { query: { code: ' oversize ', limit: 2 } });
+    expect(oversize.body.items).toHaveLength(2);
+    expect(oversize.body.items.map((q) => q.code)).toEqual(['oversize', 'oversize']);
+    expect(oversize.body.codes).toEqual(codes);
+
+    for (const query of [
+      { limit: 0 },
+      { limit: 501 },
+      { code: 'a'.repeat(129) },
+      { code: 'a\u0007' },
+    ])
+      expect(
+        await failure(t.call('listQuarantines', { query })),
+        JSON.stringify(query),
+      ).toMatchObject({ status: 400, code: 'invalid_parameter' });
+    const analyst = testRuntime({ roles: ['analyst'] }).transport;
+    expect(await failure(analyst.call('listQuarantines', {}))).toMatchObject({
+      status: 403,
+      code: 'forbidden',
+    });
+  });
+
+  it('rebuilds roll-ups over whole UTC days, at most 31, audited with who and why', async () => {
+    const t = testRuntime({ roles: ['admin'], name: 'Rollup Admin' }).transport;
+    const at = (ms: number) => new Date(ms).toISOString();
+    const midnight = Math.floor(TEST_NOW / DAY) * DAY;
+    const reason = 'Events re-delivered after the bus outage';
+    const done = await t.call('rebuildRollups', {
+      body: { from: at(midnight - 3 * DAY + 5 * HOUR), to: at(midnight - DAY + HOUR), reason },
+    });
+    expect(done.status).toBe(200);
+    expect(done.body).toEqual({
+      from: at(midnight - 3 * DAY),
+      to: at(midnight),
+      days: 3,
+      requested_by: 'dev-rollup.admin',
+      completed_at: at(TEST_NOW),
+    });
+    const audit = await t.call('listAuditRecords', {
+      query: { q: 'action:rebuildRollups', limit: 10 },
+    });
+    expect(audit.body.items).toHaveLength(1);
+    expect(audit.body.items[0]).toMatchObject({
+      actor: { id: 'dev-rollup.admin' },
+      object: { kind: 'rollups', id: 'events' },
+      detail: { from: at(midnight - 3 * DAY), to: at(midnight), days: 3, reason },
+    });
+
+    const refused = async (from: number, to: number) =>
+      failure(t.call('rebuildRollups', { body: { from: at(from), to: at(to), reason } }));
+    for (const [from, to] of [
+      [midnight - 32 * DAY, midnight], // 32 days
+      [midnight, midnight - DAY], // backwards
+      [midnight + DAY + HOUR, midnight + 3 * DAY], // in the future
+    ] as const)
+      expect(await refused(from, to)).toMatchObject({
+        status: 400,
+        code: 'invalid_time_range',
+        fieldErrors: [expect.objectContaining({ field: 'to' })],
+      });
+    // 31 whole days is the widest rebuild.
+    const widest = await t.call('rebuildRollups', {
+      body: { from: at(midnight - 31 * DAY), to: at(midnight), reason },
+    });
+    expect(widest.body.days).toBe(31);
+    expect(
+      await failure(
+        t.call('rebuildRollups', {
+          body: { from: at(midnight - DAY), to: at(midnight), reason: ' x ' },
+        }),
+      ),
+    ).toMatchObject({ status: 422, code: 'validation_failed' });
+    const analyst = testRuntime({ roles: ['analyst'] }).transport;
+    expect(
+      await failure(
+        analyst.call('rebuildRollups', {
+          body: { from: at(midnight - DAY), to: at(midnight), reason },
+        }),
+      ),
+    ).toMatchObject({ status: 403, code: 'forbidden' });
   });
 });

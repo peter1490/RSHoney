@@ -776,7 +776,7 @@ impl Engine {
                     updates.push(upd(c, at, UpdateKind::Suppressed { suppression: sid }));
                 }
                 let active = c.state.is_active();
-                protect(self.state.as_mut(), &c.product().to_owned(), c, active);
+                protect(self.state.as_mut(), c.product(), c, active);
                 Some(id)
             }
             Err(_) => None,
@@ -959,7 +959,7 @@ impl Engine {
             c.follow_ups.push(ev);
         }
         let active = c.state.is_active();
-        protect(self.state.as_mut(), &c.product().to_owned(), c, active);
+        protect(self.state.as_mut(), c.product(), c, active);
         self.refresh(&id, at, "follow-up", updates);
     }
 
@@ -1230,7 +1230,7 @@ impl Engine {
                 },
             ));
             let active = c.state.is_active();
-            protect(self.state.as_mut(), &c.product().to_owned(), c, active);
+            protect(self.state.as_mut(), c.product(), c, active);
         }
         if let Some(sid) = sup_id {
             self.spread_suppression(&sid, at, &mut updates);
@@ -1267,7 +1267,7 @@ impl Engine {
                 },
             ));
             let active = c.state.is_active();
-            protect(self.state.as_mut(), &c.product().to_owned(), c, active);
+            protect(self.state.as_mut(), c.product(), c, active);
         }
         self.refresh_all(at, "verdict reverted", &mut updates);
         Ok(updates)
@@ -1337,7 +1337,7 @@ impl Engine {
                         verdict: None,
                     },
                 ));
-                protect(self.state.as_mut(), &c.product().to_owned(), c, false);
+                protect(self.state.as_mut(), c.product(), c, false);
             }
         }
     }
@@ -1371,7 +1371,7 @@ impl Engine {
                             verdict: None,
                         },
                     ));
-                    protect(self.state.as_mut(), &c.product().to_owned(), c, true);
+                    protect(self.state.as_mut(), c.product(), c, true);
                 }
             }
         }
@@ -1532,7 +1532,7 @@ impl Engine {
             c.history.pop_front();
         }
         let active = c.state.is_active();
-        protect(self.state.as_mut(), &c.product().to_owned(), c, active);
+        protect(self.state.as_mut(), c.product(), c, active);
     }
 
     /// The data the lab needs to replay a candidate against reference builds.

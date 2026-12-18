@@ -1934,7 +1934,7 @@ impl Session {
                 return self.send(bad, &Extra::default()).await;
             }
             let name = String::from_utf8_lossy(name).to_ascii_uppercase();
-            if !c.attributes.is_empty() && !c.attributes.iter().any(|a| *a == name) {
+            if !c.attributes.is_empty() && !c.attributes.contains(&name) {
                 return self.send(bad, &Extra::default()).await;
             }
             let raw = String::from_utf8_lossy(value).into_owned();

@@ -436,7 +436,7 @@ fn artifact_of(p: &Parts) -> Option<StoredArtifact> {
     };
     apply_files(&mut artifact, &p.files);
     let mut files: Vec<&FileSeen> = p.files.iter().collect();
-    files.sort_by(|a, b| b.at.cmp(&a.at));
+    files.sort_by_key(|f| std::cmp::Reverse(f.at));
     let mut recent_sightings: Vec<ArtifactSighting> = files
         .iter()
         .take(MAX_LIST)

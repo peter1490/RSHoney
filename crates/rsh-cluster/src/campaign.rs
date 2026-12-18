@@ -619,8 +619,7 @@ impl Campaigns {
                 a.originator.clone_from(&b.originator);
             }
             a.resumptions.extend(b.resumptions.iter().cloned());
-            a.resumptions
-                .sort_by(|x, y| x.resumed_at.cmp(&y.resumed_at));
+            a.resumptions.sort_by_key(|x| x.resumed_at);
             let excess = a.resumptions.len().saturating_sub(64);
             a.resumptions.drain(..excess);
             a.activities = a.activities.saturating_add(b.activities);

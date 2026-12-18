@@ -21,6 +21,9 @@ use crate::wire::{Put, Reader, filetime_from_unix, from_utf16le};
 /// A negotiate context: (type, data).
 type NegContext = (u16, Vec<u8>);
 
+/// Response contexts with the chosen signing algorithm and cipher.
+type NegContexts = (Vec<NegContext>, Option<u16>, Option<u16>);
+
 /// Negotiate context types.
 const CTX_PREAUTH: u16 = 0x0001;
 const CTX_ENCRYPTION: u16 = 0x0002;
@@ -138,10 +141,7 @@ impl Conn {
     }
 
     /// Response contexts for 3.1.1; `Err` carries the status when the request is unusable.
-    fn negotiate_contexts(
-        &self,
-        client: &[(u16, Vec<u8>)],
-    ) -> Result<(Vec<NegContext>, Option<u16>, Option<u16>), u32> {
+    fn negotiate_contexts(&self, client: &[(u16, Vec<u8>)]) -> Result<NegContexts, u32> {
         let mut out = Vec::new();
         let mut signing = None;
         let mut cipher = None;

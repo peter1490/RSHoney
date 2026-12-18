@@ -1183,8 +1183,13 @@ impl Session {
                     unchanged_since,
                 },
             ) => {
-                self.cmd_store(tag, uid, &set, op, silent, flags, unchanged_since)
-                    .await
+                let change = mailbox::StoreChange {
+                    op,
+                    silent,
+                    flags,
+                    unchanged_since,
+                };
+                self.cmd_store(tag, uid, &set, change).await
             }
             ("COPY" | "MOVE", Args::Copy { set, mailbox }) => {
                 let is_move = verb == "MOVE";

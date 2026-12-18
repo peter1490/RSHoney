@@ -1726,7 +1726,7 @@ impl FtpPersona {
             check_verb(&format!("command_delays.{verb}"), verb)?;
             d.check(&format!("command_delays.{verb}"))?;
         }
-        for (k, _) in &self.commands.type_.values {
+        for k in self.commands.type_.values.keys() {
             if k.is_empty()
                 || k.len() > 16
                 || k.bytes()

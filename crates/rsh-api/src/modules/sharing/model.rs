@@ -243,18 +243,14 @@ fn default_max_entries() -> u32 {
 
 api_enum! {
     /// Who writes a feed.
+    #[derive(Default)]
     pub enum FeedOrigin {
         /// Created through the API; entries are added through the API.
+        #[default]
         Api => "api",
         /// Written by the pipeline (the workers' publish stage): read-only through the API, its
         /// entries are the indicators the pipeline published to it.
         Pipeline => "pipeline",
-    }
-}
-
-impl Default for FeedOrigin {
-    fn default() -> Self {
-        Self::Api
     }
 }
 

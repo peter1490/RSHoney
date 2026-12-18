@@ -548,12 +548,13 @@ impl FeatureExtractor {
         }
         match obs_stage {
             Some(Stage::Trigger) => t.last_trigger_ms = Some(obs.ts_ms),
-            Some(s) if s >= Stage::PayloadDelivery => {
-                if t.last_trigger_ms.is_some_and(|tr| {
-                    obs.ts_ms >= tr && obs.ts_ms - tr <= self.cfg.follow_up_window_ms
-                }) {
-                    t.automatic_follow_up = true;
-                }
+            Some(s)
+                if s >= Stage::PayloadDelivery
+                    && t.last_trigger_ms.is_some_and(|tr| {
+                        obs.ts_ms >= tr && obs.ts_ms - tr <= self.cfg.follow_up_window_ms
+                    }) =>
+            {
+                t.automatic_follow_up = true;
             }
             _ => {}
         }

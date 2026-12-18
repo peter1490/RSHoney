@@ -1,8 +1,9 @@
 # Administration module (`/admin`)
 
 The back office of the platform (docs/05-admin-backend.md §2.16, §4, §5, §8) on the real API
-contract: API modules `admin` (33 operations) and `approvals` (7 operations). Every operation is
-called by a page; none is machine-only.
+contract: API modules `admin` (35 operations) and `approvals` (7 operations). Every operation is
+called by a page except the pipeline maintenance (`rebuildRollups`, `listQuarantines`), which the
+mock answers but no page shows yet (see Gaps).
 
 ## Pages
 
@@ -55,7 +56,11 @@ mock follows the Rust handlers in `crates/rsh-api/src/modules/admin` and `authz/
 rules). Illustrative, not captured from a deployment: every seeded record, the SSO settings, the
 licence register, backup sizes and locations. The approvals mock keeps its own object revisions
 (it cannot read the fleet module's decoys) and accepts any well-formed `dcy_`/`ksw_` id. A queued
-backup reads as succeeded on its next read.
+backup reads as succeeded on its next read. Pipeline maintenance follows
+`crates/rsh-api/src/modules/admin/pipeline.rs`: `rebuildRollups` widens the range to whole UTC days
+(at most 31, not in the future, `invalid_time_range` on `to`), audits who and why, and answers at
+once; `listQuarantines` lists 30 seeded quarantined events of the ingest stage's reason codes (one
+with a `HOSTILE` detail), newest first, filtered by `code`, `limit` 1–500, with counts per code.
 
 ## Tests
 
@@ -70,6 +75,8 @@ Run `npm run check:module -- admin`.
   "New request" form only offers the contract's kinds until the contract is regenerated.
 - Re-pointing an audit-forwarding integration has no admin-change operation: the page shows the
   API's `approval_required` and offers the forwarding operations only.
+- No page for the pipeline maintenance yet: rebuilding roll-ups and the quarantine view
+  (`rebuildRollups`, `listQuarantines`) have mock handlers and tests only.
 - The grants catalog has no `state` field: the state filter applies to the loaded rows.
 - Approvals filed by other modules link here; a deception engineer holds `decoys.expose`
   (two-person) but not `admin.manage`/`audit.read`, so the registry hides this module from them.

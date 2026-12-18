@@ -867,10 +867,8 @@ impl Cond {
         match self {
             Cond::All(v) | Cond::Any(v) => v.iter().for_each(|c| c.count_scopes(out)),
             Cond::Not(c) => c.count_scopes(out),
-            Cond::RequestCount { scope, .. } => {
-                if !out.contains(scope) {
-                    out.push(*scope);
-                }
+            Cond::RequestCount { scope, .. } if !out.contains(scope) => {
+                out.push(*scope);
             }
             _ => {}
         }

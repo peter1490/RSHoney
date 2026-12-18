@@ -1780,7 +1780,7 @@ impl SnmpAgent {
             return (fail(err(w.refused), 1), false);
         }
         let limits = self.persona.safety.overlay.clone();
-        let venc = self.persona.encoding.values.clone();
+        let venc = self.persona.encoding.values;
         let mut staged: Vec<SetCell> = Vec::new();
         for (k, vb) in p.varbinds.iter().enumerate() {
             let idx = k + 1;

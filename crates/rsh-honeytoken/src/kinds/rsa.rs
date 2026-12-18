@@ -44,7 +44,7 @@ fn small_primes() -> &'static [u32] {
             if out
                 .iter()
                 .take_while(|p| **p * **p <= n)
-                .all(|p| n % p != 0)
+                .all(|p| !n.is_multiple_of(*p))
             {
                 out.push(n);
             }
@@ -203,7 +203,7 @@ impl RsaKey {
         prefix: &BigUint,
         random: &mut dyn FnMut(u32, usize) -> Vec<u8>,
     ) -> Option<Self> {
-        if bits % 16 != 0 || bits < 1024 || prefix.bits() != u64::from(PREFIX_BITS) {
+        if !bits.is_multiple_of(16) || bits < 1024 || prefix.bits() != u64::from(PREFIX_BITS) {
             return None;
         }
         let k = bits / 2;
@@ -228,7 +228,7 @@ impl RsaKey {
             let Some(p) = next_prime(&(&start + r), &limit) else {
                 continue;
             };
-            let q0 = (&t).div_ceil(&p);
+            let q0 = t.div_ceil(&p);
             let Some(q) = next_prime(&q0, &limit) else {
                 continue;
             };
