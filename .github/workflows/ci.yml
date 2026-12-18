@@ -81,7 +81,19 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    env:
+      # No debug info in the test binaries (disk). A failing assertion still
+      # reports its file and line; only backtrace frames lose line numbers.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
+      # The workspace links about 350 test binaries, more than the hosted
+      # runner's free disk holds. Remove preinstalled toolchains this job
+      # never uses; Docker stays.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
