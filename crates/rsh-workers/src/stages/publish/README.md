@@ -163,6 +163,14 @@ Delivery is at-least-once, never at-most-once:
 - Without one, a send in flight at a crash is repeated once, with the same publication id
   (`…::without_a_ledger_a_send_in_flight_at_a_crash_is_repeated_with_the_same_id`).
 - At shutdown, queues get up to `drain_grace_ms` to drain, after the final checkpoint commits.
+- A stage instance dropped while it runs (pipeline killed, or a drain that timed out while the
+  queues were draining) stops its engines from sending: each destination's sink is wrapped in
+  a gate closed on drop, so the engine's workers dead-letter what they still hold (class
+  `Dropped`, not sent) and the next run sends it from its restored outbox. Only a send already
+  under way completes: at most one batch per destination is repeated per crash
+  (`…::redelivery_after_kills_gives_the_same_decisions_and_no_lost_publication`). The gate is
+  needed because rsh-publish's `DeliveryEngine::shutdown` takes its workers out of the engine
+  before waiting for them, so dropping that future detaches them instead of aborting them.
 
 ## Configuration: `stages.publish`
 

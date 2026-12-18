@@ -337,6 +337,92 @@ proptest! {
     }
 }
 
+/// The minimal case CI found (`cc 166c42be…` in `props.proptest-regressions`), replayed as a
+/// plain test: one source fills its evidence while two behaviour sketches arrive; the
+/// sketches used to be held on top of the cap (17 values for a cap of 16).
+#[test]
+fn ci_case_sketches_on_a_full_source_stay_within_the_cap() {
+    let item = |k: usize, v: &[u8], p: Option<f64>| (k, v.to_vec(), p);
+    let observe = |items, behaviour| Step::Observe {
+        source: 10,
+        secs: 0,
+        items,
+        behaviour,
+        activity: None,
+    };
+    let address = b"\x20\x0d\xf1\x65\xec\xf8\xe9\xf8\xb2\x84\x11\xc8\xed\x6d\x48\xb7\x1b\x80\xac\x53\x52\x69\xf2\x3d\x79\xf9\x72\x95\xa7";
+    let noise = b"\x24\x5d\xd0\x34\x08\x64\x75\x01\x14\xc1\x7c\x80\x14\x4e\xba\x8a\x3d\x1e\xfa\xd6\x56\x9f\x72\x24\x9a\x12\x84\x59\xf5\x87";
+    let steps = vec![
+        observe(
+            vec![item(0, b"\xc3(\0", None), item(0, b"10.0.0.1", None)],
+            None,
+        ),
+        observe(
+            vec![
+                item(0, b"2001:db8::1", None),
+                item(1, b"   ", None),
+                item(1, b"\xff\xfe", None),
+            ],
+            None,
+        ),
+        observe(
+            vec![
+                item(1, b"\xc3(\0", None),
+                item(0, b"198.51.100.0/24", None),
+                item(0, b"../../etc/passwd", None),
+            ],
+            None,
+        ),
+        observe(
+            vec![
+                item(2, b"\xff\xfe", None),
+                item(3, b"   ", None),
+                item(0, b"   ", None),
+                item(1, b"10.0.0.1", None),
+            ],
+            Some((vec![Vec::new(); 3], Vec::new())),
+        ),
+        observe(
+            vec![
+                item(0, b"a", Some(-1.0)),
+                item(9, b"B", Some(0.012_572_433_590_880_141)),
+                item(16, address, Some(f64::INFINITY)),
+            ],
+            Some((
+                [
+                    &b"10.0.0.1"[..],
+                    b"198.51.100.0/24",
+                    b"2001:db8::1",
+                    b"Ba\x80",
+                    b"   ",
+                    noise,
+                    b"10.0.0.1",
+                    b"10.0.0.1",
+                    b"\xc3(\0",
+                    b"",
+                ]
+                .iter()
+                .map(|v| v.to_vec())
+                .collect(),
+                vec![26_402],
+            )),
+        ),
+    ];
+    let mut c = engine_with(small_caps());
+    for st in steps {
+        run(&mut c, st);
+        check_invariants(&c);
+        assert!(
+            c.evidence_count(&s(10)) <= 16,
+            "{}",
+            c.evidence_count(&s(10))
+        );
+    }
+    assert_eq!(c.evidence_count(&s(10)), 16);
+    assert_eq!(c.stats().counters.evidence_evicted, 1);
+    assert_eq!(c.stats().counters.evidence_refused, 0);
+}
+
 #[test]
 fn work_per_observation_is_bounded() {
     // The worst observation the limits allow, against a populated engine, stays fast.

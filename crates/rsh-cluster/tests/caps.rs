@@ -265,6 +265,89 @@ fn maintain_evicts_old_weak_evidence_but_keeps_strong() {
 }
 
 #[test]
+fn behaviour_sketches_count_toward_the_evidence_cap() {
+    // Regression (property case `cc 166c42be…`): sketches were held on top of a full
+    // evidence map, so one source could hold `max_evidence_per_source` values plus
+    // `max_sketches_per_source` sketches. They now share the one cap, and the existing rule
+    // chooses what to forget: the least recently seen weak value (behaviour is weak).
+    let mut cfg = ClusterConfig::default();
+    cfg.limits.max_evidence_per_source = 4;
+    let mut c = engine_with(cfg);
+    let a = src("a");
+    ingest(
+        &mut c,
+        obs("a", 0)
+            .with(EvidenceKind::HoneytokenIssued, "tok-1")
+            .with(EvidenceKind::HoneytokenIssued, "tok-2")
+            .with(EvidenceKind::HoneytokenIssued, "tok-3"),
+    );
+    assert_eq!(c.evidence_count(&a), 3);
+    let sessions = [
+        ["ls", "id", "uname -a", "wget x"],
+        ["cd /tmp", "curl y", "chmod +x y", "./y"],
+        ["cat /etc/passwd", "w", "last", "history -c"],
+    ];
+    for (i, seq) in (0u64..).zip(sessions) {
+        let r = ingest(
+            &mut c,
+            obs("a", 10 + i).with_behaviour(seq, vec![200, 300, 250]),
+        );
+        assert_eq!(r.accepted_items, 1, "session {i}");
+        assert_eq!(c.evidence_count(&a), 4, "session {i}");
+    }
+    let n = c.stats().counters;
+    assert_eq!(
+        n.evidence_evicted, 2,
+        "each new sketch replaced the older one"
+    );
+    assert_eq!(n.evidence_refused, 0);
+    assert_eq!(
+        n.sketches_evicted, 0,
+        "the sketch cap (8) was never reached"
+    );
+    // The other direction: a new value evicts the held sketch, never a honeytoken.
+    ingest(
+        &mut c,
+        obs("a", 20).with(EvidenceKind::HoneytokenIssued, "tok-4"),
+    );
+    assert_eq!(c.evidence_count(&a), 4);
+    assert_eq!(c.stats().counters.evidence_evicted, 3);
+    for i in 1..=4u64 {
+        let user = format!("user{i}");
+        ingest(
+            &mut c,
+            obs(&user, 30 + i).with(EvidenceKind::HoneytokenUsed, format!("tok-{i}")),
+        );
+        assert!(same(&c, "a", &user), "tok-{i} is still held");
+    }
+    check_invariants(&c);
+}
+
+#[test]
+fn a_source_holding_only_strong_shared_values_refuses_a_sketch() {
+    let mut cfg = ClusterConfig::default();
+    cfg.limits.max_evidence_per_source = 2;
+    let mut c = engine_with(cfg);
+    for (s, t) in [("b", 0), ("a", 1)] {
+        ingest(
+            &mut c,
+            obs(s, t)
+                .with(EvidenceKind::HoneytokenIssued, "tok-1")
+                .with(EvidenceKind::HoneytokenIssued, "tok-2"),
+        );
+    }
+    let r = ingest(
+        &mut c,
+        obs("a", 2).with_behaviour(["ls", "id", "uname -a", "wget x"], vec![200, 300, 250]),
+    );
+    assert_eq!((r.accepted_items, r.dropped_items), (0, 1));
+    assert_eq!(c.evidence_count(&src("a")), 2);
+    let n = c.stats().counters;
+    assert_eq!((n.evidence_evicted, n.evidence_refused), (0, 1));
+    check_invariants(&c);
+}
+
+#[test]
 fn bounded_index_falls_back_to_the_frequency_sketch() {
     let mut cfg = ClusterConfig::default();
     cfg.limits.max_indexed_values = 300;

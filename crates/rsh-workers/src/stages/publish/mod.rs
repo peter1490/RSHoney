@@ -53,7 +53,7 @@ pub use self::ledger::{DeliveryLedger, LedgerStats, StoreDeliveryLedger};
 pub use self::package::{PackageConfig, load_signer};
 use config::ItemClass;
 use observe::Observations;
-use outbox::{Delivery, Entry, OutboxState, Tracker};
+use outbox::{Delivery, Entry, Gate, GatedSink, OutboxState, Tracker};
 use policy::{Global, Proposal};
 
 use bounded::Bounded;
@@ -416,13 +416,14 @@ impl Publish {
             self.shared.log.clone(),
             self.shared.durable.clone(),
         ));
+        let gate = Gate::new();
         let mut engines = BTreeMap::new();
         for d in &self.shared.dests {
             let Some(sink) = &d.sink else {
                 continue;
             };
             let spec = DestinationSpec {
-                sink: sink.clone(),
+                sink: Arc::new(GatedSink::new(sink.clone(), gate.clone())),
                 opsec: d.opsec.clone(),
                 policy: d.cfg.lane.clone(),
                 min_severity: None,
@@ -438,6 +439,7 @@ impl Publish {
         }
         self.delivery = Some(Delivery::new(
             engines,
+            gate,
             tracker,
             self.shared.env.clone(),
             self.shared.cfg.delivery.clone(),

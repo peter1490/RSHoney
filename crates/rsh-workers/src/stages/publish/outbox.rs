@@ -2,17 +2,19 @@
 //! handed to rsh-publish's delivery engine only once a checkpoint holding the decision has
 //! committed, so a crash before that commit replays the decision instead of having already
 //! sent it. Delivery outcomes come back through a tracking [`DeliveryLog`]; dead letters are
-//! resubmitted after a delay a bounded number of times. Every queue is bounded.
+//! resubmitted after a delay a bounded number of times. Every queue is bounded. The engines
+//! send through a [`GatedSink`], so nothing is sent once the stage's [`Delivery`] is gone.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use rsh_base::Env;
-use rsh_publish::DeliveryItem;
+use rsh_base::{BoxFuture, Env};
 use rsh_publish::delivery::{DeliveryEngine, DeliveryLog, DeliveryRecord, Outcome};
+use rsh_publish::sink::ResponseClass;
+use rsh_publish::{Batch, DeliveryError, DeliveryItem, Receipt, Sink};
 use serde::{Deserialize, Serialize};
 
 use super::bounded::Bounded;
@@ -187,9 +189,71 @@ impl DeliveryLog for Tracker {
     }
 }
 
+/// Whether a stage's engines may still send; shared by the [`Delivery`] and its sinks.
+#[derive(Clone, Debug)]
+pub(super) struct Gate(Arc<AtomicBool>);
+
+impl Gate {
+    /// An open gate.
+    pub(super) fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn close(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// A destination's sink as the stage hands it to its delivery engine: it refuses to send once
+/// the stage's [`Delivery`] is dropped.
+///
+/// The engine's workers are tasks of their own. Dropping an engine aborts them, but
+/// `DeliveryEngine::shutdown` takes them out of the engine before waiting for them, so when the
+/// stage is dropped while it is closing (the pipeline killed, or a drain that timed out, during
+/// [`Delivery::close`]), the workers are detached rather than stopped. They would go on sending
+/// everything queued while the next run, restored from the last checkpoint, submits the same
+/// publications again: every one of them repeated. Behind the gate they dead-letter what they
+/// still hold without sending it (the next run sends it from its restored outbox); only a send
+/// already under way completes, which is the at-least-once window of a crash.
+pub(super) struct GatedSink {
+    inner: Arc<dyn Sink>,
+    gate: Gate,
+}
+
+impl GatedSink {
+    /// `inner`, sending while `gate` is open.
+    pub(super) fn new(inner: Arc<dyn Sink>, gate: Gate) -> Self {
+        Self { inner, gate }
+    }
+}
+
+impl Sink for GatedSink {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn deliver<'a>(&'a self, batch: &'a Batch) -> BoxFuture<'a, Result<Receipt, DeliveryError>> {
+        if self.gate.is_open() {
+            return self.inner.deliver(batch);
+        }
+        Box::pin(async {
+            Err(DeliveryError::permanent(
+                ResponseClass::Dropped,
+                "the publish stage stopped: not sent, left to the next run",
+            ))
+        })
+    }
+}
+
 /// The running side of the outbox: engines, outcome tracking and commit marks.
 pub(super) struct Delivery {
     engines: BTreeMap<String, DeliveryEngine>,
+    /// Closed on drop: the engines' sinks stop sending (see [`GatedSink`]).
+    gate: Gate,
     tracker: Arc<Tracker>,
     /// `(checkpoint, next_seq)`: entries staged before `next_seq` are committed once
     /// `checkpoint` is.
@@ -204,15 +268,26 @@ fn mono_ms(env: &dyn Env) -> u64 {
     u64::try_from(env.monotonic().as_millis()).unwrap_or(u64::MAX)
 }
 
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        // Before the engines drop (and abort the workers they still hold): workers a
+        // cancelled `close` left detached stop sending too.
+        self.gate.close();
+    }
+}
+
 impl Delivery {
+    /// `engines` must send through [`GatedSink`]s on `gate`.
     pub(super) fn new(
         engines: BTreeMap<String, DeliveryEngine>,
+        gate: Gate,
         tracker: Arc<Tracker>,
         env: Arc<dyn Env>,
         cfg: DeliveryConfig,
     ) -> Self {
         Self {
             engines,
+            gate,
             tracker,
             marks: Mutex::new(VecDeque::new()),
             committed: AtomicU64::new(0),

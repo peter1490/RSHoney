@@ -1028,13 +1028,21 @@ impl DeliveryEngine {
         let mut report = DrainReport::default();
         let deadline = tokio::time::Instant::now() + grace;
         for (name, h) in self.lanes.iter_mut() {
-            let Some(mut task) = h.task.take() else {
+            // The handle stays in its lane while it is awaited: if this future is dropped
+            // part-way (the caller was cancelled), `Drop` still finds and aborts the worker.
+            // Taking it out first would detach a worker that keeps delivering.
+            let Some(task) = h.task.as_mut() else {
                 continue;
             };
-            match tokio::time::timeout_at(deadline, &mut task).await {
-                Ok(_) => report.drained.push(name.clone()),
+            match tokio::time::timeout_at(deadline, task).await {
+                Ok(_) => {
+                    h.task = None;
+                    report.drained.push(name.clone());
+                }
                 Err(_) => {
-                    task.abort();
+                    if let Some(task) = h.task.take() {
+                        task.abort();
+                    }
                     let env = self.shared.env.as_ref();
                     let letters = h.lane.lock().abandon(Timestamp::now(env), env);
                     report.dead_lettered = report.dead_lettered.saturating_add(letters.len());

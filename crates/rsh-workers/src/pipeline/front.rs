@@ -396,6 +396,13 @@ impl Front {
     }
 
     async fn tick(&mut self) -> Result<(), Closed> {
+        // Nothing may follow the final barrier: the commit task stops once it is committed, so
+        // what a later tick emitted would be dropped unwritten, or fail the merger in front of
+        // the commit task. Without the tick, its work is redone from the final checkpoint by
+        // the next run. (A failed final checkpoint clears `final_sent` and ticks resume.)
+        if self.final_sent {
+            return Ok(());
+        }
         let Some(router) = self.router.as_mut() else {
             return Ok(());
         };

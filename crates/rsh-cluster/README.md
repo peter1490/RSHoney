@@ -241,9 +241,11 @@ depth), `output` (identifier prefixes, singleton events).
 ## Hostile input and limits
 
 Every limit is explicit in `limits`: items per observation (256), value length (1 MiB),
-evidence per source (512, weak evidence evicted first), sketches per source (8), links per
-source (128, weakest evicted), evidence pairs per link (64), candidates per observation
-(4096), indexed values (2 M; singletons forgotten first, then the sketch answers), postings
+values per source (512, evidence entries and behaviour sketches together: the least recently
+seen weak value is evicted first, then the least recently seen value no other source holds; a
+source holding only strong, shared values refuses new ones), sketches per source (8, the
+oldest replaced), links per source (128, weakest evicted), evidence pairs per link (64),
+candidates per observation (4096), indexed values (2 M; singletons forgotten first, then the sketch answers), postings
 per value (capped at the discount's zero point), region size (5000), sources (5 M; new ones
 refused), activity strings, campaigns, participants, operations, lineage and notes. There is
 no `unwrap`, `expect` or unchecked indexing on input-derived data. Property tests feed
@@ -291,6 +293,8 @@ Nothing here is calibrated on real traffic.
 * Nothing here calls `expire` on a schedule: the worker stage must (after `maintain`).
 * Evicted weak evidence stops creating new links, but links already stored keep their
   evidence pairs as history.
+* `restore` does not trim sources to a smaller `max_evidence_per_source` than the snapshot was
+  taken with; a source is brought back under the cap when it next gains a value.
 * Cold start: before populations are known, common values link sources temporarily, and
   `settle` corrects this as counts grow. Seeding populations from a previous deployment or
   priors would help.
@@ -303,5 +307,6 @@ Nothing here is calibrated on real traffic.
 `cargo test` runs: unit tests (29); `links` (17: each evidence kind links correctly and not
 incorrectly, a public fingerprint across 1 000 sources links nobody, discounting, priors,
 infrastructure never alone); `clustering` (8: chain vs clique, ID stability, lineage, drift,
-order permutation proptest); `analyst` (10); `campaigns` (4); `caps` (9); `snapshot` (4);
-`benchmark` (1); `props` (6); plus the doctest.
+order permutation proptest); `analyst` (10); `campaigns` (4); `caps` (11); `snapshot` (4);
+`benchmark` (1); `props` (7, one a replay of a case CI found, whose seed is kept in
+`tests/props.proptest-regressions`); plus the doctest.

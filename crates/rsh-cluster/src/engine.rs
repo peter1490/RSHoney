@@ -439,6 +439,97 @@ fn usize_of(v: u32) -> usize {
     usize::try_from(v).unwrap_or(usize::MAX)
 }
 
+/// A value a source forgets to make room for a new one.
+enum Victim {
+    /// An evidence entry.
+    Evidence(IndexKey),
+    /// A behaviour sketch, by position.
+    Sketch(usize),
+}
+
+/// The value to forget when a source is full: the least recently seen weak value
+/// (infrastructure, fingerprint or behaviour, sketches included), else the least recently
+/// seen value no other source shares. Ties break on the value's key. `None` when every value
+/// held is strong and shared.
+fn eviction_victim(st: &SourceState, index: &Index) -> Option<Victim> {
+    let weak_evidence = st
+        .evidence
+        .iter()
+        .filter(|(k, _)| k.kind.is_weak())
+        .map(|(k, e)| ((e.last_seen, *k), Victim::Evidence(*k)));
+    let sketches = st.sketches.iter().enumerate().map(|(i, s)| {
+        (
+            (
+                s.last_seen,
+                IndexKey::new(EvidenceKind::Behaviour, s.digest),
+            ),
+            Victim::Sketch(i),
+        )
+    });
+    weak_evidence
+        .chain(sketches)
+        .min_by_key(|(order, _)| *order)
+        .map(|(_, v)| v)
+        .or_else(|| {
+            st.evidence
+                .iter()
+                .filter(|(k, _)| index.df(k) <= 1)
+                .min_by_key(|(k, e)| (e.last_seen, **k))
+                .map(|(k, _)| Victim::Evidence(*k))
+        })
+}
+
+/// Removes sketch `i` of `src`, and the postings of the keys no other sketch of the source
+/// still derives. Returns false when there is no such sketch.
+fn forget_sketch(st: &mut SourceState, i: usize, src: &SourceId, index: &mut Index) -> bool {
+    if i >= st.sketches.len() {
+        return false;
+    }
+    let gone = st.sketches.remove(i);
+    let still: BTreeSet<IndexKey> = st
+        .sketches
+        .iter()
+        .flat_map(StoredSketch::derived_keys)
+        .collect();
+    for k in gone.derived_keys() {
+        if !still.contains(&k) {
+            index.remove_posting(&k, src);
+        }
+    }
+    true
+}
+
+/// Makes room for one more value of `src`. A source holds at most `max` values, evidence
+/// entries and behaviour sketches together; while it is full, the value chosen by
+/// [`eviction_victim`] is forgotten. Returns false, counting a refusal, when nothing may be
+/// forgotten.
+fn make_room(
+    st: &mut SourceState,
+    src: &SourceId,
+    index: &mut Index,
+    c: &mut Counters,
+    max: u32,
+) -> bool {
+    let cap = usize_of(max);
+    while st.evidence.len().saturating_add(st.sketches.len()) >= cap {
+        let forgotten = match eviction_victim(st, index) {
+            Some(Victim::Evidence(k)) => {
+                index.remove_posting(&k, src);
+                st.evidence.remove(&k).is_some()
+            }
+            Some(Victim::Sketch(i)) => forget_sketch(st, i, src, index),
+            None => false,
+        };
+        if !forgotten {
+            c.evidence_refused = c.evidence_refused.saturating_add(1);
+            st.anomalies = st.anomalies.saturating_add(1);
+            return false;
+        }
+        c.evidence_evicted = c.evidence_evicted.saturating_add(1);
+    }
+    true
+}
+
 fn clean_string(s: &str, max: usize) -> (String, bool) {
     let mut out = String::new();
     let mut changed = false;
@@ -785,32 +876,8 @@ impl Clusterer {
             c.items_accepted = c.items_accepted.saturating_add(1);
             return Some(key);
         }
-        if st.evidence.len() >= usize_of(lim.max_evidence_per_source) {
-            let index = &self.st.index;
-            let victim = st
-                .evidence
-                .iter()
-                .filter(|(k, _)| k.kind.is_weak())
-                .min_by_key(|(k, e)| (e.last_seen, **k))
-                .or_else(|| {
-                    st.evidence
-                        .iter()
-                        .filter(|(k, _)| index.df(k) <= 1)
-                        .min_by_key(|(k, e)| (e.last_seen, **k))
-                })
-                .map(|(k, _)| *k);
-            match victim {
-                Some(v) => {
-                    st.evidence.remove(&v);
-                    self.st.index.remove_posting(&v, src);
-                    c.evidence_evicted = c.evidence_evicted.saturating_add(1);
-                }
-                None => {
-                    c.evidence_refused = c.evidence_refused.saturating_add(1);
-                    st.anomalies = st.anomalies.saturating_add(1);
-                    return None;
-                }
-            }
+        if !make_room(st, src, &mut self.st.index, c, lim.max_evidence_per_source) {
+            return None;
         }
         let display = display_value(&canonical, usize_of(lim.max_display_len));
         st.evidence.insert(
@@ -864,20 +931,15 @@ impl Clusterer {
                 .enumerate()
                 .min_by_key(|(_, s)| (s.last_seen, s.digest))
                 .map(|(i, _)| i);
-            if let Some(i) = oldest {
-                let gone = st.sketches.remove(i);
-                let still: BTreeSet<IndexKey> = st
-                    .sketches
-                    .iter()
-                    .flat_map(StoredSketch::derived_keys)
-                    .collect();
-                for k in gone.derived_keys() {
-                    if !still.contains(&k) {
-                        self.st.index.remove_posting(&k, src);
-                    }
-                }
+            if let Some(i) = oldest
+                && forget_sketch(st, i, src, &mut self.st.index)
+            {
                 c.sketches_evicted = c.sketches_evicted.saturating_add(1);
             }
+        }
+        // A sketch is one of the source's values: it counts toward the per-source cap.
+        if !make_room(st, src, &mut self.st.index, c, lim.max_evidence_per_source) {
+            return None;
         }
         let bands = sketch.bands(self.cfg.behaviour.bands);
         let held: BTreeSet<IndexKey> = st

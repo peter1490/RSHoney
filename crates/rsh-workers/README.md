@@ -172,7 +172,9 @@ rsh-workers replay --stream EVENTS --consumer replay-1 …   # through a dedicat
 derived sink, memory checkpoints, rsh-store's in-memory doubles, the in-process bus) unless
 `development: true`, `--dev` or `RSH_WORKERS_DEV=1`. On SIGTERM it stops reading, drains the
 lanes, writes a final checkpoint (stages get `on_checkpoint_committed` for it) and acknowledges
-what it covers. `--check` validates the configuration, the stage plan and every file the
+what it covers. Nothing enters the lanes after the final barrier, not even a tick: the commit
+task stops once that checkpoint is committed, so a later tick's output could not be written
+(a failed final checkpoint lets ticks resume until it is retried). `--check` validates the configuration, the stage plan and every file the
 stages name, prints the store connection with secrets as `[redacted]` and the overrides
 applied (names, never values), then asks the bus and each store backend for its health
 (read-only: no provisioning, migration or write; the schema must be current). It exits

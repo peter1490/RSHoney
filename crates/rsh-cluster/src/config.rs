@@ -402,9 +402,13 @@ pub struct Limits {
     pub max_value_len: u32,
     /// Characters of a value kept for display.
     pub max_display_len: u32,
-    /// Distinct values held per source.
+    /// Distinct values held per source, evidence entries and behaviour sketches together.
+    /// When full, the least recently seen weak value (infrastructure, fingerprint or
+    /// behaviour) is forgotten first, then the least recently seen value no other source
+    /// holds; a source holding only strong, shared values refuses new ones.
     pub max_evidence_per_source: u32,
-    /// Behaviour sketches held per source.
+    /// Behaviour sketches held per source (the oldest is replaced); they also count toward
+    /// `max_evidence_per_source`.
     pub max_sketches_per_source: u32,
     /// Links stored per source.
     pub max_links_per_source: u32,
