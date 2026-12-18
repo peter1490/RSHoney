@@ -592,7 +592,8 @@ pub(crate) enum COp {
     Equals(Vec<u8>),
     Prefix(Vec<u8>),
     Suffix(Vec<u8>),
-    Contains(memmem::Finder<'static>),
+    // Boxed: the searcher is several hundred bytes on x86_64, far larger than the other variants.
+    Contains(Box<memmem::Finder<'static>>),
     In(Vec<Vec<u8>>),
     Regex(Regex),
     Num(NumRange),
@@ -716,7 +717,7 @@ fn compile_leaf(
         OpSpec::Contains(l) => {
             check_len("contains", l)?;
             (
-                COp::Contains(memmem::Finder::new(l).into_owned()),
+                COp::Contains(Box::new(memmem::Finder::new(l).into_owned())),
                 lit_anchor(l),
             )
         }
